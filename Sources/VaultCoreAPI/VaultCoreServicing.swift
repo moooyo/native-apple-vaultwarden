@@ -83,6 +83,17 @@ public protocol VaultItemServicing: Sendable {
         collectionIDs: [String],
         repromptPassword: String?
     ) async throws -> CipherSummary
+    func cloneCipher(
+        accountID: String,
+        cipherID: String,
+        repromptPassword: String?
+    ) async throws -> CipherSummary
+    func deletePasskey(
+        accountID: String,
+        cipherID: String,
+        credentialID: String,
+        repromptPassword: String?
+    ) async throws -> CipherDetailView
     func trashCipher(accountID: String, cipherID: String) async throws
     func restoreCipher(accountID: String, cipherID: String) async throws
     func archiveCipher(accountID: String, cipherID: String) async throws
@@ -177,6 +188,23 @@ public protocol VaultToolsServicing: Sendable {
         accountID: String,
         masterPassword: String
     ) async throws -> TwoFactorRecoveryCode
+    func checkVaultBreaches(accountID: String) async throws -> VaultBreachReport
+    func checkCipherPasswordBreach(
+        accountID: String,
+        cipherID: String,
+        repromptPassword: String?
+    ) async throws -> PasswordBreachCheckResult
+    func changeMasterPassword(
+        accountID: String,
+        currentPassword: String,
+        newPassword: String,
+        hint: String?
+    ) async throws -> AccountCredentialChangeResult
+    func changeKDF(
+        accountID: String,
+        masterPassword: String,
+        newParameters: KdfParameters
+    ) async throws -> AccountCredentialChangeResult
 }
 
 public extension VaultItemServicing {
@@ -188,6 +216,25 @@ public extension VaultItemServicing {
     ) async throws -> CipherSummary {
         _ = (accountID, cipherID, collectionIDs, repromptPassword)
         throw VaultCoreError.invalidInput("Updating organization collections is unavailable.")
+    }
+
+    func cloneCipher(
+        accountID: String,
+        cipherID: String,
+        repromptPassword: String? = nil
+    ) async throws -> CipherSummary {
+        _ = (accountID, cipherID, repromptPassword)
+        throw VaultCoreError.invalidInput("Cloning items is unavailable.")
+    }
+
+    func deletePasskey(
+        accountID: String,
+        cipherID: String,
+        credentialID: String,
+        repromptPassword: String? = nil
+    ) async throws -> CipherDetailView {
+        _ = (accountID, cipherID, credentialID, repromptPassword)
+        throw VaultCoreError.invalidInput("Deleting passkeys is unavailable.")
     }
 }
 
@@ -235,6 +282,39 @@ public extension VaultToolsServicing {
     ) async throws -> TwoFactorRecoveryCode {
         _ = (accountID, masterPassword)
         throw VaultCoreError.invalidInput("Two-factor recovery code is unavailable.")
+    }
+
+    func checkVaultBreaches(accountID: String) async throws -> VaultBreachReport {
+        _ = accountID
+        throw VaultCoreError.invalidInput("Breach check is unavailable.")
+    }
+
+    func checkCipherPasswordBreach(
+        accountID: String,
+        cipherID: String,
+        repromptPassword: String? = nil
+    ) async throws -> PasswordBreachCheckResult {
+        _ = (accountID, cipherID, repromptPassword)
+        throw VaultCoreError.invalidInput("Breach check is unavailable.")
+    }
+
+    func changeMasterPassword(
+        accountID: String,
+        currentPassword: String,
+        newPassword: String,
+        hint: String?
+    ) async throws -> AccountCredentialChangeResult {
+        _ = (accountID, currentPassword, newPassword, hint)
+        throw VaultCoreError.invalidInput("Changing master password is unavailable.")
+    }
+
+    func changeKDF(
+        accountID: String,
+        masterPassword: String,
+        newParameters: KdfParameters
+    ) async throws -> AccountCredentialChangeResult {
+        _ = (accountID, masterPassword, newParameters)
+        throw VaultCoreError.invalidInput("Changing KDF settings is unavailable.")
     }
 }
 

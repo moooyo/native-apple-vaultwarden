@@ -610,6 +610,32 @@ final class XPCVaultCoreClient: VaultCoreServicing, CoreRPCClientTransport, @unc
         )
     }
 
+    func cloneCipher(
+        accountID: String,
+        cipherID: String,
+        repromptPassword: String?
+    ) async throws -> CipherSummary {
+        try await rpcClient.cloneCipher(
+            accountID: accountID,
+            cipherID: cipherID,
+            repromptPassword: repromptPassword
+        )
+    }
+
+    func deletePasskey(
+        accountID: String,
+        cipherID: String,
+        credentialID: String,
+        repromptPassword: String?
+    ) async throws -> CipherDetailView {
+        try await rpcClient.deletePasskey(
+            accountID: accountID,
+            cipherID: cipherID,
+            credentialID: credentialID,
+            repromptPassword: repromptPassword
+        )
+    }
+
     func trashCipher(accountID: String, cipherID: String) async throws {
         try await rpcClient.trashCipher(accountID: accountID, cipherID: cipherID)
     }
@@ -889,6 +915,48 @@ final class XPCVaultCoreClient: VaultCoreServicing, CoreRPCClientTransport, @unc
 
     func healthReport(accountID: String) async throws -> VaultHealthReport {
         try await rpcClient.healthReport(accountID: accountID)
+    }
+
+    func checkVaultBreaches(accountID: String) async throws -> VaultBreachReport {
+        try await rpcClient.checkVaultBreaches(accountID: accountID)
+    }
+
+    func checkCipherPasswordBreach(
+        accountID: String,
+        cipherID: String,
+        repromptPassword: String?
+    ) async throws -> PasswordBreachCheckResult {
+        try await rpcClient.checkCipherPasswordBreach(
+            accountID: accountID,
+            cipherID: cipherID,
+            repromptPassword: repromptPassword
+        )
+    }
+
+    func changeMasterPassword(
+        accountID: String,
+        currentPassword: String,
+        newPassword: String,
+        hint: String?
+    ) async throws -> AccountCredentialChangeResult {
+        try await rpcClient.changeMasterPassword(
+            accountID: accountID,
+            currentPassword: currentPassword,
+            newPassword: newPassword,
+            hint: hint
+        )
+    }
+
+    func changeKDF(
+        accountID: String,
+        masterPassword: String,
+        newParameters: KdfParameters
+    ) async throws -> AccountCredentialChangeResult {
+        try await rpcClient.changeKDF(
+            accountID: accountID,
+            masterPassword: masterPassword,
+            newParameters: newParameters
+        )
     }
 
     func upgradeLegacyCipherKeys(accountID: String) async throws -> CipherKeyUpgradeSummary {

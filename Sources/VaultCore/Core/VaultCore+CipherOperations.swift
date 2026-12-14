@@ -498,6 +498,103 @@ extension VaultContainer {
         )
     }
 
+    /// Creates a clean personal duplicate of `cipherID`, preserving type, fields, notes, folder,
+    /// and credentials while stripping passkeys, password history, attachments, and organization ownership.
+    public func cloneCipher(
+        accountID: String,
+        cipherID: String,
+        repromptPassword: String? = nil
+    ) async throws -> CipherSummary {
+        try await requireUnlocked(accountID: accountID)
+        let existing = try await loadResolvedCipherRow(accountID: accountID, cipherID: cipherID)
+        guard existing.deletedDate == nil else {
+            throw VaultCoreError.invalidInput("Restore this item from Trash before cloning it.")
+        }
+        guard existing.viewPassword else {
+            throw VaultCoreError.invalidInput("This item cannot be cloned due to organization permissions.")
+        }
+        try await requireRepromptVerificationIfNeeded(
+            accountID: accountID,
+            reprompt: existing.reprompt,
+            repromptPassword: repromptPassword
+        )
+
+        let source = try await decryptSingleRow(accountID: accountID, row: existing)
+        let clonedLogin: PlaintextLogin? = source.login.map { login in
+            PlaintextLogin(
+                username: login.username,
+                password: login.password,
+                totp: login.totp,
+                uris: login.uris,
+                passkeys: []
+            )
+        }
+        let clonedDraft = PlaintextCipher(
+            id: nil,
+            type: source.type,
+            name: "\(source.name) - Clone",
+            notes: source.notes,
+            folderID: source.folderID,
+            organizationID: nil,
+            collectionIDs: [],
+            favorite: false,
+            reprompt: source.reprompt,
+            login: clonedLogin,
+            card: source.card,
+            identity: source.identity,
+            secureNote: source.secureNote,
+            sshKey: source.sshKey,
+            fields: source.fields,
+            passwordHistory: []
+        )
+        return try await createPlaintextCipher(accountID: accountID, draft: clonedDraft)
+    }
+
+    /// Removes a single passkey (`credentialID`) from a login cipher, persisting the update
+    /// through the standard online/outbox pipeline and refreshing AutoFill passkey identities.
+    public func deletePasskey(
+        accountID: String,
+        cipherID: String,
+        credentialID: String,
+        repromptPassword: String? = nil
+    ) async throws -> CipherDetailView {
+        try await requireUnlocked(accountID: accountID)
+        let trimmedCredID = credentialID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedCredID.isEmpty else {
+            throw VaultCoreError.invalidInput("Passkey credential ID is required.")
+        }
+
+        let existing = try await loadResolvedCipherRow(accountID: accountID, cipherID: cipherID)
+        guard existing.edit else {
+            throw VaultCoreError.invalidInput("This item cannot be edited.")
+        }
+        guard existing.deletedDate == nil else {
+            throw VaultCoreError.invalidInput("Restore this item from Trash before editing passkeys.")
+        }
+        guard existing.type == CipherType.login.rawValue else {
+            throw VaultCoreError.invalidInput("Passkeys only apply to login items.")
+        }
+        try await requireRepromptVerificationIfNeeded(
+            accountID: accountID,
+            reprompt: existing.reprompt,
+            repromptPassword: repromptPassword
+        )
+
+        var updated = try await decryptSingleRow(accountID: accountID, row: existing)
+        guard var login = updated.login else {
+            throw VaultCoreError.invalidInput("Passkey not found on this item.")
+        }
+        let beforeCount = login.passkeys.count
+        login.passkeys.removeAll { ($0.credentialID ?? "").trimmingCharacters(in: .whitespacesAndNewlines) == trimmedCredID }
+        guard login.passkeys.count < beforeCount else {
+            throw VaultCoreError.invalidInput("Passkey not found on this item.")
+        }
+        updated.login = login
+
+        _ = try await updatePlaintextCipher(accountID: accountID, cipher: updated)
+        return try await cipherDetail(accountID: accountID, cipherID: existing.id)
+    }
+
     /// Updates collection assignments for an organization-owned cipher
     /// (`PUT /api/ciphers/{id}/collections`) and commits the updated local row and summary index.
     public func updateCipherCollections(

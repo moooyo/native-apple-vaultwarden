@@ -628,6 +628,180 @@ extension VaultContainer {
         }
     }
 
+    /// Runs an opt-in Have I Been Pwned k-anonymity password breach check across all active
+    /// readable login ciphers in `accountID`, deduplicating identical passwords in memory so
+    /// each unique password hash prefix is queried at most once.
+    public func checkVaultBreaches(accountID: String) async throws -> VaultBreachReport {
+        try await requireUnlocked(accountID: accountID)
+
+        let rows: [CipherRow]
+        do {
+            rows = try await database.ciphers(accountID: accountID, scope: .active)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        struct CandidateItem: Sendable {
+            let cipherID: String
+            let cipherName: String
+            let username: String?
+            let sha1Key: String
+        }
+
+        var scannedLoginCount = 0
+        var skippedCount = 0
+        var candidates: [CandidateItem] = []
+        var uniquePasswordBytesBySHA1: [String: Data] = [:]
+
+        defer {
+            for key in Array(uniquePasswordBytesBySHA1.keys) {
+                uniquePasswordBytesBySHA1[key]?.withUnsafeMutableBytes(SecureBytes.erase)
+            }
+            uniquePasswordBytesBySHA1.removeAll(keepingCapacity: false)
+        }
+
+        for row in rows where row.type == CipherType.login.rawValue {
+            guard row.viewPassword else {
+                skippedCount += 1
+                continue
+            }
+            guard let plaintext = try? await decryptSingleRow(accountID: accountID, row: row) else {
+                skippedCount += 1
+                continue
+            }
+            guard let password = plaintext.login?.password, !password.isEmpty else {
+                continue
+            }
+            scannedLoginCount += 1
+            var passwordBytes = Data(password.utf8)
+            let parts = HIBPBreachChecker.sha1PrefixAndSuffix(for: passwordBytes)
+            let digest = parts.prefix + parts.suffix
+            if uniquePasswordBytesBySHA1[digest] == nil {
+                uniquePasswordBytesBySHA1[digest] = passwordBytes
+            } else {
+                passwordBytes.withUnsafeMutableBytes(SecureBytes.erase)
+            }
+            candidates.append(
+                CandidateItem(
+                    cipherID: row.id,
+                    cipherName: plaintext.name,
+                    username: plaintext.login?.username,
+                    sha1Key: digest
+                )
+            )
+        }
+
+        try await requireUnlocked(accountID: accountID)
+
+        let checker = hibpChecker
+        let workItems = Array(uniquePasswordBytesBySHA1)
+        let maxConcurrency = 4
+        var exposureBySHA1: [String: Int] = [:]
+        exposureBySHA1.reserveCapacity(workItems.count)
+
+        do {
+            try await withThrowingTaskGroup(of: (String, Int).self) { group in
+                var nextIndex = 0
+                let initialBatch = min(maxConcurrency, workItems.count)
+                while nextIndex < initialBatch {
+                    let (sha1Key, bytes) = workItems[nextIndex]
+                    nextIndex += 1
+                    group.addTask {
+                        let result = try await checker.check(passwordBytes: bytes)
+                        return (sha1Key, result.exposureCount)
+                    }
+                }
+
+                while let (sha1Key, exposureCount) = try await group.next() {
+                    if exposureCount > 0 {
+                        exposureBySHA1[sha1Key] = exposureCount
+                    }
+                    try await requireUnlocked(accountID: accountID)
+                    if nextIndex < workItems.count {
+                        let (nextKey, nextBytes) = workItems[nextIndex]
+                        nextIndex += 1
+                        group.addTask {
+                            let result = try await checker.check(passwordBytes: nextBytes)
+                            return (nextKey, result.exposureCount)
+                        }
+                    }
+                }
+            }
+        } catch let error as VaultCoreError {
+            throw error
+        } catch {
+            throw VaultCoreError.network(statusCode: nil, message: error.localizedDescription)
+        }
+
+        try await requireUnlocked(accountID: accountID)
+
+        let findings: [BreachFinding] = candidates.compactMap { item in
+            guard let count = exposureBySHA1[item.sha1Key], count > 0 else { return nil }
+            return BreachFinding(
+                cipherID: item.cipherID,
+                cipherName: item.cipherName,
+                username: item.username,
+                exposureCount: count
+            )
+        }
+        .sorted { lhs, rhs in
+            if lhs.exposureCount != rhs.exposureCount {
+                return lhs.exposureCount > rhs.exposureCount
+            }
+            return lhs.cipherName.localizedStandardCompare(rhs.cipherName) == .orderedAscending
+        }
+
+        return VaultBreachReport(
+            scannedLoginCount: scannedLoginCount,
+            checkedUniquePasswords: workItems.count,
+            findings: findings,
+            skippedCount: skippedCount,
+            generatedAt: now()
+        )
+    }
+
+    /// Runs an opt-in single-item HIBP k-anonymity check for `cipherID`'s login password inside Core.
+    public func checkCipherPasswordBreach(
+        accountID: String,
+        cipherID: String,
+        repromptPassword: String? = nil
+    ) async throws -> PasswordBreachCheckResult {
+        try await requireUnlocked(accountID: accountID)
+        let row = try await loadResolvedCipherRow(accountID: accountID, cipherID: cipherID)
+        guard row.type == CipherType.login.rawValue else {
+            throw VaultCoreError.invalidInput("Breach check only applies to login items.")
+        }
+        guard row.viewPassword else {
+            throw VaultCoreError.invalidInput("Password cannot be checked due to organization permissions.")
+        }
+        try await requireRepromptVerificationIfNeeded(
+            accountID: accountID,
+            reprompt: row.reprompt,
+            repromptPassword: repromptPassword
+        )
+
+        let plaintext = try await decryptSingleRow(accountID: accountID, row: row)
+        guard let password = plaintext.login?.password, !password.isEmpty else {
+            throw VaultCoreError.invalidInput("This login item has no password to check.")
+        }
+        var passwordBytes = Data(password.utf8)
+        defer { passwordBytes.withUnsafeMutableBytes(SecureBytes.erase) }
+
+        let result: HIBPBreachResult
+        do {
+            result = try await hibpChecker.check(passwordBytes: passwordBytes)
+        } catch {
+            throw VaultCoreError.network(statusCode: nil, message: error.localizedDescription)
+        }
+        try await requireUnlocked(accountID: accountID)
+
+        return PasswordBreachCheckResult(
+            isBreached: result.isBreached,
+            exposureCount: result.exposureCount,
+            checkedAt: now()
+        )
+    }
+
     // MARK: - Generator History
 
     public func generatorHistory(accountID: String) async throws -> [GeneratorHistoryItem] {

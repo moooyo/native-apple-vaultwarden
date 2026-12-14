@@ -194,10 +194,13 @@ extension ItemDetailScreen {
 
     private func passkeyRow(_ passkey: PasskeyPublicView) -> some View {
         let fallbackLabel = passkey.userName ?? passkey.rpName ?? passkey.rpID ?? ""
+        let canDelete = (viewModel.cipher?.edit ?? false)
+            && viewModel.cipher?.deletedDate == nil
+            && !(passkey.credentialID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
 
         return Group {
             #if os(macOS)
-            HStack(alignment: .firstTextBaseline, spacing: VaultTokens.Spacing.md) {
+            HStack(alignment: .center, spacing: VaultTokens.Spacing.md) {
                 Text("Passkey", bundle: .module)
                     .font(VaultTokens.Typography.subheadline)
                     .foregroundStyle(.secondary)
@@ -217,11 +220,24 @@ extension ItemDetailScreen {
                 }
 
                 Spacer()
+
+                if canDelete {
+                    Button(role: .destructive) {
+                        passkeyPendingDeletion = passkey
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(viewModel.isDeletingPasskey)
+                    .help(Text("Remove Passkey", bundle: .module))
+                    .accessibilityLabel(Text("Remove Passkey", bundle: .module))
+                }
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
             .frame(minHeight: 38)
-            .accessibilityElement(children: .combine)
             #else
             HStack(spacing: VaultTokens.Spacing.sm) {
                 VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
@@ -251,10 +267,24 @@ extension ItemDetailScreen {
 
                 Spacer()
 
-                Image(systemName: "person.badge.key.fill")
-                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-                    .foregroundStyle(Color.accentColor)
-                    .accessibilityHidden(true)
+                if canDelete {
+                    Button(role: .destructive) {
+                        passkeyPendingDeletion = passkey
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.subheadline)
+                            .foregroundStyle(VaultTokens.Colors.weak)
+                            .frame(minWidth: 36, minHeight: 36)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(viewModel.isDeletingPasskey)
+                    .accessibilityLabel(Text("Remove Passkey", bundle: .module))
+                } else {
+                    Image(systemName: "person.badge.key.fill")
+                        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                        .foregroundStyle(Color.accentColor)
+                        .accessibilityHidden(true)
+                }
             }
             .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
             .accessibilityElement(children: .combine)

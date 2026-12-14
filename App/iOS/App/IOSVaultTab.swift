@@ -527,6 +527,21 @@ struct IOSVaultTab: View {
             },
             onDeletePermanently: {
                 pendingPermanentDeleteCipherID = cipherID
+            },
+            onCloned: { cloned in
+                vaultListModel.selectedCipherID = cloned.id
+                hasExplicitSelection = true
+                if !usesPadSplitLayout {
+                    navigationPath = [.item(cloned.id)]
+                }
+                Task {
+                    await reloadVaultAndCounts()
+                }
+            },
+            onPasskeyDeleted: {
+                Task {
+                    await reloadVaultAndCounts()
+                }
             }
         )
     }
@@ -558,6 +573,11 @@ struct IOSVaultTab: View {
             }
         }
         .navigationTitle(resolvedNavigationTitle)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if vaultListModel.isMultiSelectMode {
+                iosBulkActionBar
+            }
+        }
         .refreshable {
             onActivity()
             _ = try? await syncModel.sync(accountID: account.id)
@@ -565,70 +585,103 @@ struct IOSVaultTab: View {
         }
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
-                Menu {
-                    Picker("Sort By", selection: $vaultListModel.sortOrder) {
-                        Text("Name").tag(VaultSortOrder.name)
-                        Text("Modified Date").tag(VaultSortOrder.modifiedDate)
-                        Text("Type").tag(VaultSortOrder.type)
-                    }
-
-                    Divider()
-
+                if vaultListModel.isMultiSelectMode {
                     Button {
-                        newFolderName = ""
-                        isCreatingFolder = true
-                    } label: {
-                        Label("New Folder", systemImage: "folder.badge.plus")
-                    }
-
-                    Button {
-                        Task {
-                            _ = try? await syncModel.sync(accountID: account.id)
-                            await reloadVaultAndCounts()
+                        if vaultListModel.selectedCipherIDs.count == vaultListModel.summaries.count {
+                            vaultListModel.selectedCipherIDs.removeAll()
+                        } else {
+                            vaultListModel.selectAllDisplayed()
                         }
                     } label: {
-                        Label("Sync Vault", systemImage: "arrow.triangle.2.circlepath")
+                        Text(
+                            vaultListModel.selectedCipherIDs.count == vaultListModel.summaries.count && !vaultListModel.summaries.isEmpty
+                                ? "Deselect All"
+                                : "Select All"
+                        )
                     }
-                } label: {
-                    Image(systemName: "ellipsis")
+                    .disabled(vaultListModel.isPerformingBulkAction)
+                } else {
+                    Menu {
+                        Picker("Sort By", selection: $vaultListModel.sortOrder) {
+                            Text("Name").tag(VaultSortOrder.name)
+                            Text("Modified Date").tag(VaultSortOrder.modifiedDate)
+                            Text("Type").tag(VaultSortOrder.type)
+                        }
+
+                        Divider()
+
+                        if !vaultListModel.summaries.isEmpty {
+                            Button {
+                                vaultListModel.selectedCipherIDs.removeAll()
+                                vaultListModel.isMultiSelectMode = true
+                            } label: {
+                                Label("Select Items", systemImage: "checkmark.circle")
+                            }
+                        }
+
+                        Button {
+                            newFolderName = ""
+                            isCreatingFolder = true
+                        } label: {
+                            Label("New Folder", systemImage: "folder.badge.plus")
+                        }
+
+                        Button {
+                            Task {
+                                _ = try? await syncModel.sync(accountID: account.id)
+                                await reloadVaultAndCounts()
+                            }
+                        } label: {
+                            Label("Sync Vault", systemImage: "arrow.triangle.2.circlepath")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                    }
+                    .accessibilityLabel("Vault Options")
                 }
-                .accessibilityLabel("Vault Options")
             }
 
             ToolbarItemGroup(placement: .topBarTrailing) {
-                Menu {
-                    Button {
-                        editPresentation = makeCreatePresentation(type: .login)
-                    } label: {
-                        Label("Login", systemImage: "key.fill")
+                if vaultListModel.isMultiSelectMode {
+                    Button("Done") {
+                        vaultListModel.exitMultiSelectMode()
                     }
-                    Button {
-                        editPresentation = makeCreatePresentation(type: .card)
+                    .disabled(vaultListModel.isPerformingBulkAction)
+                } else {
+                    Menu {
+                        Button {
+                            editPresentation = makeCreatePresentation(type: .login)
+                        } label: {
+                            Label("Login", systemImage: "key.fill")
+                        }
+                        Button {
+                            editPresentation = makeCreatePresentation(type: .card)
+                        } label: {
+                            Label("Card", systemImage: "creditcard.fill")
+                        }
+                        Button {
+                            editPresentation = makeCreatePresentation(type: .identity)
+                        } label: {
+                            Label("Identity", systemImage: "person.text.rectangle.fill")
+                        }
+                        Button {
+                            editPresentation = makeCreatePresentation(type: .secureNote)
+                        } label: {
+                            Label("Secure Note", systemImage: "note.text")
+                        }
+                        Button {
+                            editPresentation = makeCreatePresentation(type: .sshKey)
+                        } label: {
+                            Label("SSH Key", systemImage: "terminal.fill")
+                        }
                     } label: {
-                        Label("Card", systemImage: "creditcard.fill")
+                        Image(systemName: "plus")
                     }
-                    Button {
-                        editPresentation = makeCreatePresentation(type: .identity)
-                    } label: {
-                        Label("Identity", systemImage: "person.text.rectangle.fill")
-                    }
-                    Button {
-                        editPresentation = makeCreatePresentation(type: .secureNote)
-                    } label: {
-                        Label("Secure Note", systemImage: "note.text")
-                    }
-                    Button {
-                        editPresentation = makeCreatePresentation(type: .sshKey)
-                    } label: {
-                        Label("SSH Key", systemImage: "terminal.fill")
-                    }
-                } label: {
-                    Image(systemName: "plus")
-                }
-                .accessibilityLabel("New Item")
-                .accessibilityIdentifier("new-item-menu-button")
+                    .accessibilityLabel("New Item")
+                    .accessibilityIdentifier("new-item-menu-button")
 
-                IOSSettingsGearButton(action: onOpenSettings)
+                    IOSSettingsGearButton(action: onOpenSettings)
+                }
             }
         }
     }
@@ -999,8 +1052,121 @@ struct IOSVaultTab: View {
     }
 
     @ViewBuilder
+    private var iosBulkActionBar: some View {
+        let selected = vaultListModel.selectedCipherIDs
+        let disabled = selected.isEmpty || vaultListModel.isPerformingBulkAction
+
+        HStack(spacing: VaultTokens.Spacing.md) {
+            Text("\(selected.count) selected")
+                .font(VaultTokens.Typography.footnote.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+
+            Spacer()
+
+            Menu {
+                Button("Unfiled") {
+                    Task {
+                        let result = await vaultListModel.bulkMoveToFolder(
+                            accountID: account.id,
+                            cipherIDs: selected,
+                            folderID: nil
+                        )
+                        await refreshHiddenCounts()
+                        showResultToast(IOSLocalized.text("Moved \(result.succeededCount) items", locale: locale))
+                    }
+                }
+                if !vaultListModel.folders.isEmpty {
+                    Divider()
+                    ForEach(vaultListModel.folders) { folder in
+                        Button(folder.name) {
+                            Task {
+                                let result = await vaultListModel.bulkMoveToFolder(
+                                    accountID: account.id,
+                                    cipherIDs: selected,
+                                    folderID: folder.id
+                                )
+                                await refreshHiddenCounts()
+                                showResultToast(IOSLocalized.text("Moved \(result.succeededCount) items", locale: locale))
+                            }
+                        }
+                    }
+                }
+            } label: {
+                Label("Folder", systemImage: "folder")
+                    .labelStyle(.iconOnly)
+                    .frame(minWidth: 36, minHeight: 36)
+            }
+            .disabled(disabled)
+            .accessibilityLabel("Move to Folder")
+
+            Button {
+                trashHapticTrigger &+= 1
+                Task {
+                    let result = await vaultListModel.bulkArchive(
+                        accountID: account.id,
+                        cipherIDs: selected
+                    )
+                    await refreshHiddenCounts()
+                    showResultToast(IOSLocalized.text("Archived \(result.succeededCount) items", locale: locale))
+                }
+            } label: {
+                Image(systemName: "archivebox")
+                    .frame(minWidth: 36, minHeight: 36)
+            }
+            .disabled(disabled)
+            .accessibilityLabel("Archive Selected")
+
+            Button(role: .destructive) {
+                trashHapticTrigger &+= 1
+                Task {
+                    let result = await vaultListModel.bulkTrash(
+                        accountID: account.id,
+                        cipherIDs: selected
+                    )
+                    await refreshHiddenCounts()
+                    showResultToast(IOSLocalized.text("Moved \(result.succeededCount) items to Trash", locale: locale))
+                }
+            } label: {
+                Image(systemName: "trash")
+                    .frame(minWidth: 36, minHeight: 36)
+            }
+            .disabled(disabled)
+            .accessibilityLabel("Trash Selected")
+        }
+        .padding(.horizontal, VaultTokens.Spacing.lg)
+        .padding(.vertical, VaultTokens.Spacing.sm)
+        .background(.bar)
+        .overlay(alignment: .top) {
+            Divider()
+        }
+    }
+
+    @ViewBuilder
     private func vaultItemRowLink(summary: CipherSummary, isSplitView: Bool) -> some View {
-        if isSplitView {
+        if vaultListModel.isMultiSelectMode {
+            let isChecked = vaultListModel.selectedCipherIDs.contains(summary.id)
+            Button {
+                chipHapticTrigger &+= 1
+                if isChecked {
+                    vaultListModel.selectedCipherIDs.remove(summary.id)
+                } else {
+                    vaultListModel.selectedCipherIDs.insert(summary.id)
+                }
+            } label: {
+                HStack(spacing: VaultTokens.Spacing.sm) {
+                    Image(systemName: isChecked ? "checkmark.circle.fill" : "circle")
+                        .font(.title3)
+                        .foregroundStyle(isChecked ? Color.accentColor : .secondary)
+                    VaultItemRow(
+                        summary: summary,
+                        showUsername: settingsModel.showUsernamesInList,
+                        showWebsiteIcons: settingsModel.showWebsiteIcons
+                    )
+                }
+            }
+            .tint(.primary)
+        } else if isSplitView {
             NavigationLink(value: summary.id) {
                 VaultItemRow(
                     summary: summary,

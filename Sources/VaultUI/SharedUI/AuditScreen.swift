@@ -48,6 +48,8 @@ public struct AuditScreen: View {
                         keyUpgradeCard(report: report)
                     }
 
+                    breachCheckCard()
+
                     if !report.weakFindings.isEmpty {
                         weakPasswordsSection(findings: report.weakFindings)
                     }
@@ -249,6 +251,108 @@ public struct AuditScreen: View {
                     )
                     .font(VaultTokens.Typography.caption)
                     .foregroundStyle(VaultTokens.Colors.strong)
+                }
+            }
+        }
+    }
+
+    // MARK: - Opt-In HIBP Breach Check Card
+
+    private func breachCheckCard() -> some View {
+        ConcentricRectangleCard {
+            VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
+                HStack(spacing: VaultTokens.Spacing.sm) {
+                    Image(systemName: "shield.lefthalf.filled.badge.checkmark")
+                        .foregroundStyle(
+                            (viewModel.breachReport?.findings.isEmpty ?? true)
+                                ? Color.accentColor
+                                : VaultTokens.Colors.weak
+                        )
+                        .accessibilityHidden(true)
+                    Text("Data Breach Check (HIBP)", bundle: .module)
+                        .font(VaultTokens.Typography.headline)
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    if let breach = viewModel.breachReport {
+                        StatusPillBadge(
+                            text: breach.findings.isEmpty
+                                ? Text("Safe", bundle: .module)
+                                : Text("\(breach.findings.count) Exposed", bundle: .module),
+                            tint: breach.findings.isEmpty ? VaultTokens.Colors.strong : VaultTokens.Colors.weak
+                        )
+                    }
+                }
+
+                Text(
+                    "Checks your login passwords against Have I Been Pwned using k-anonymity. Only the first 5 characters of each SHA-1 hash are sent — your passwords never leave this device.",
+                    bundle: .module
+                )
+                .font(VaultTokens.Typography.footnote)
+                .foregroundStyle(.secondary)
+
+                if let breachError = viewModel.breachErrorMessage {
+                    ErrorBannerView(message: breachError) {
+                        Task { await viewModel.runBreachCheck(accountID: accountID) }
+                    }
+                }
+
+                ProminentActionButton(
+                    viewModel.breachReport == nil ? "Check for Exposed Passwords" : "Re-check Exposed Passwords",
+                    bundle: .module,
+                    systemImage: "magnifyingglass.circle.fill",
+                    isLoading: viewModel.isCheckingBreaches
+                ) {
+                    auditHapticTrigger &+= 1
+                    Task { await viewModel.runBreachCheck(accountID: accountID) }
+                }
+
+                if let breach = viewModel.breachReport {
+                    if breach.findings.isEmpty {
+                        HStack(spacing: VaultTokens.Spacing.sm) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(VaultTokens.Colors.strong)
+                            Text(
+                                "Checked \(breach.checkedUniquePasswords) unique passwords across \(breach.scannedLoginCount) logins. None appeared in known data breaches.",
+                                bundle: .module
+                            )
+                            .font(VaultTokens.Typography.caption)
+                            .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Divider()
+                        ForEach(Array(breach.findings.enumerated()), id: \.element.id) { index, finding in
+                            if index > 0 {
+                                Divider()
+                            }
+                            Button {
+                                onSelectCipher?(finding.cipherID)
+                            } label: {
+                                HStack(spacing: VaultTokens.Spacing.sm) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(finding.cipherName)
+                                            .font(VaultTokens.Typography.body.weight(.medium))
+                                            .foregroundStyle(.primary)
+                                        if let username = finding.username, !username.isEmpty {
+                                            Text(username)
+                                                .font(VaultTokens.Typography.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    Spacer()
+                                    StatusPillBadge(
+                                        text: Text(verbatim: "\(finding.exposureCount.formatted())×"),
+                                        tint: VaultTokens.Colors.weak
+                                    )
+                                    if onSelectCipher != nil {
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
                 }
             }
         }

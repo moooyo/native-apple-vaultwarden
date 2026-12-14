@@ -156,6 +156,21 @@ public protocol CoreUIService: Sendable {
         collectionIDs: [String],
         repromptPassword: String?
     ) async throws -> CipherSummary
+
+    @RPCMethod(rateLimit: .secretReveal)
+    func cloneCipher(
+        accountID: String,
+        cipherID: String,
+        repromptPassword: String?
+    ) async throws -> CipherSummary
+
+    @RPCMethod(rateLimit: .secretReveal)
+    func deletePasskey(
+        accountID: String,
+        cipherID: String,
+        credentialID: String,
+        repromptPassword: String?
+    ) async throws -> CipherDetailView
     func trashCipher(accountID: String, cipherID: String) async throws
     func restoreCipher(accountID: String, cipherID: String) async throws
     func archiveCipher(accountID: String, cipherID: String) async throws
@@ -251,6 +266,31 @@ public protocol CoreUIService: Sendable {
 
     @RPCMethod(idempotent: true)
     func healthReport(accountID: String) async throws -> VaultHealthReport
+
+    @RPCMethod(rateLimit: .secretReveal)
+    func checkVaultBreaches(accountID: String) async throws -> VaultBreachReport
+
+    @RPCMethod(rateLimit: .secretReveal)
+    func checkCipherPasswordBreach(
+        accountID: String,
+        cipherID: String,
+        repromptPassword: String?
+    ) async throws -> PasswordBreachCheckResult
+
+    @RPCMethod(rateLimit: .secretReveal)
+    func changeMasterPassword(
+        accountID: String,
+        currentPassword: String,
+        newPassword: String,
+        hint: String?
+    ) async throws -> AccountCredentialChangeResult
+
+    @RPCMethod(rateLimit: .secretReveal)
+    func changeKDF(
+        accountID: String,
+        masterPassword: String,
+        newParameters: KdfParameters
+    ) async throws -> AccountCredentialChangeResult
 
     func upgradeLegacyCipherKeys(accountID: String) async throws -> CipherKeyUpgradeSummary
 
@@ -555,6 +595,32 @@ public struct VaultCoreUIServiceAdapter: CoreUIService, Sendable {
         )
     }
 
+    public func cloneCipher(
+        accountID: String,
+        cipherID: String,
+        repromptPassword: String?
+    ) async throws -> CipherSummary {
+        try await service.cloneCipher(
+            accountID: accountID,
+            cipherID: cipherID,
+            repromptPassword: repromptPassword
+        )
+    }
+
+    public func deletePasskey(
+        accountID: String,
+        cipherID: String,
+        credentialID: String,
+        repromptPassword: String?
+    ) async throws -> CipherDetailView {
+        try await service.deletePasskey(
+            accountID: accountID,
+            cipherID: cipherID,
+            credentialID: credentialID,
+            repromptPassword: repromptPassword
+        )
+    }
+
     public func trashCipher(accountID: String, cipherID: String) async throws {
         try await service.trashCipher(accountID: accountID, cipherID: cipherID)
     }
@@ -793,6 +859,48 @@ public struct VaultCoreUIServiceAdapter: CoreUIService, Sendable {
 
     public func healthReport(accountID: String) async throws -> VaultHealthReport {
         try await service.healthReport(accountID: accountID)
+    }
+
+    public func checkVaultBreaches(accountID: String) async throws -> VaultBreachReport {
+        try await service.checkVaultBreaches(accountID: accountID)
+    }
+
+    public func checkCipherPasswordBreach(
+        accountID: String,
+        cipherID: String,
+        repromptPassword: String?
+    ) async throws -> PasswordBreachCheckResult {
+        try await service.checkCipherPasswordBreach(
+            accountID: accountID,
+            cipherID: cipherID,
+            repromptPassword: repromptPassword
+        )
+    }
+
+    public func changeMasterPassword(
+        accountID: String,
+        currentPassword: String,
+        newPassword: String,
+        hint: String?
+    ) async throws -> AccountCredentialChangeResult {
+        try await service.changeMasterPassword(
+            accountID: accountID,
+            currentPassword: currentPassword,
+            newPassword: newPassword,
+            hint: hint
+        )
+    }
+
+    public func changeKDF(
+        accountID: String,
+        masterPassword: String,
+        newParameters: KdfParameters
+    ) async throws -> AccountCredentialChangeResult {
+        try await service.changeKDF(
+            accountID: accountID,
+            masterPassword: masterPassword,
+            newParameters: newParameters
+        )
     }
 
     public func upgradeLegacyCipherKeys(accountID: String) async throws -> CipherKeyUpgradeSummary {

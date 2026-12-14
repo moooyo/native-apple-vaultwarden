@@ -550,6 +550,99 @@ struct ItemEditViewModelTests {
         #expect(listVM.collectionFilter == nil)
     }
 
+    @Test("VaultListViewModel bulk multi-select actions, AuditViewModel HIBP check, ItemDetailViewModel breach/passkey/clone, and SettingsViewModel credential changes")
+    func personalPowerFeaturesViewModels() async throws {
+        let mock = MockVaultCoreService()
+        let s1 = CipherSummary(
+            id: "b-1", accountID: "acct-1", type: .login, name: "Alpha",
+            subtitle: "a@example.com", folderID: nil, favorite: false, hasTOTP: false, revisionDate: Date()
+        )
+        let s2 = CipherSummary(
+            id: "b-2", accountID: "acct-1", type: .login, name: "Beta",
+            subtitle: "b@example.com", folderID: nil, favorite: false, hasTOTP: false, revisionDate: Date()
+        )
+        await mock.setSnapshot(
+            VaultSnapshot(
+                accountID: "acct-1",
+                summaries: [s1, s2],
+                folders: [FolderSummary(id: "f-work", accountID: "acct-1", name: "Work", itemCount: 0)],
+                organizations: [],
+                collections: [],
+                pendingOutboxCount: 0,
+                outboxIssuesCount: 0
+            )
+        )
+
+        // Bulk actions on VaultListViewModel
+        let listVM = VaultListViewModel(core: mock)
+        await listVM.load(accountID: "acct-1")
+        listVM.isMultiSelectMode = true
+        listVM.selectAllDisplayed()
+        #expect(listVM.selectedCipherIDs == ["b-1", "b-2"])
+
+        let moveRes = await listVM.bulkMoveToFolder(accountID: "acct-1", cipherIDs: ["b-1", "b-2"], folderID: "f-work")
+        #expect(moveRes == VaultListViewModel.BulkOperationResult(succeededCount: 2, failedCount: 0))
+        #expect(!listVM.isMultiSelectMode)
+        #expect(listVM.selectedCipherIDs.isEmpty)
+
+        let archiveRes = await listVM.bulkArchive(accountID: "acct-1", cipherIDs: ["b-1", "b-2"])
+        #expect(archiveRes.succeededCount == 2)
+        let trashRes = await listVM.bulkTrash(accountID: "acct-1", cipherIDs: ["b-1", "b-2"])
+        #expect(trashRes.succeededCount == 2)
+
+        let cloned = try await listVM.cloneCipher(accountID: "acct-1", cipherID: "b-1")
+        #expect(cloned.id == "b-1-clone")
+
+        // AuditViewModel opt-in HIBP breach check
+        let auditVM = AuditViewModel(core: mock)
+        let breach = await auditVM.runBreachCheck(accountID: "acct-1")
+        #expect(breach?.findings.count == 1)
+        #expect(!auditVM.isCheckingBreaches)
+        auditVM.clear()
+        #expect(auditVM.breachReport == nil)
+
+        // ItemDetailViewModel single-item breach check, passkey delete, and clone
+        let detailVM = ItemDetailViewModel(core: mock)
+        await mock.setCipher(PlaintextCipher(
+            id: "b-1",
+            type: .login,
+            name: "Alpha",
+            login: PlaintextLogin(
+                username: "a@example.com",
+                password: "Secret",
+                passkeys: [PlaintextPasskey(credentialID: "pk-99", rpID: "alpha.test")]
+            )
+        ))
+        _ = await detailVM.load(accountID: "acct-1", cipherID: "b-1")
+        let singleBreach = try await detailVM.checkPasswordBreach()
+        #expect(singleBreach.isBreached)
+        #expect(detailVM.breachCheckResult?.exposureCount == 512)
+        detailVM.hideAllSecrets()
+        #expect(detailVM.breachCheckResult == nil)
+
+        let afterPKDelete = try await detailVM.deletePasskey(credentialID: "pk-99")
+        #expect(afterPKDelete.login?.passkeys.isEmpty == true)
+
+        // SettingsViewModel master password & KDF change
+        let suiteName = "dev.moooyo.openvault.tests.cred.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        let settingsVM = SettingsViewModel(core: mock, defaults: defaults)
+        _ = try await settingsVM.changeMasterPassword(
+            accountID: "acct-1",
+            currentPassword: "OldPassword!1",
+            newPassword: "NewPassword!2",
+            hint: "hint"
+        )
+        _ = try await settingsVM.changeKDF(
+            accountID: "acct-1",
+            masterPassword: "NewPassword!2",
+            newParameters: .argon2id(iterations: 3, memoryMiB: 64, parallelism: 4)
+        )
+        #expect(!settingsVM.isUpdatingAccountCredentials)
+        let recordedKDFs = await mock.changedKDFs
+        #expect(recordedKDFs.count == 1)
+    }
+
     @Test("applyScannedTOTP populates loginTOTP, auto-fills empty name/username, preserves existing values, and enforces policy")
     func applyScannedTOTPBehavior() throws {
         let mock = MockVaultCoreService()

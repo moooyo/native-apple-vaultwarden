@@ -452,6 +452,109 @@ actor MockVaultCoreService: VaultCoreServicing {
         }
     }
 
+    var storedVaultBreachReport = VaultBreachReport(
+        scannedLoginCount: 2,
+        checkedUniquePasswords: 2,
+        findings: [
+            BreachFinding(cipherID: "c1", cipherName: "GitHub", username: "alice", exposureCount: 512),
+        ],
+        skippedCount: 0,
+        generatedAt: Date()
+    )
+    var storedSingleBreachResult = PasswordBreachCheckResult(
+        isBreached: true,
+        exposureCount: 512,
+        checkedAt: Date()
+    )
+    var clonedCipherIDs: [String] = []
+    var deletedPasskeys: [(cipherID: String, credentialID: String)] = []
+    var changedMasterPasswords: [(accountID: String, hint: String?)] = []
+    var changedKDFs: [(accountID: String, parameters: KdfParameters)] = []
+
+    func setCipher(_ cipher: PlaintextCipher) {
+        if let id = cipher.id {
+            ciphersByID[id] = cipher
+        }
+    }
+
+    func checkVaultBreaches(accountID: String) async throws -> VaultBreachReport {
+        _ = accountID
+        return storedVaultBreachReport
+    }
+
+    func checkCipherPasswordBreach(
+        accountID: String,
+        cipherID: String,
+        repromptPassword: String?
+    ) async throws -> PasswordBreachCheckResult {
+        _ = (accountID, cipherID, repromptPassword)
+        return storedSingleBreachResult
+    }
+
+    func cloneCipher(
+        accountID: String,
+        cipherID: String,
+        repromptPassword: String?
+    ) async throws -> CipherSummary {
+        _ = repromptPassword
+        clonedCipherIDs.append(cipherID)
+        let base = ciphersByID[cipherID] ?? PlaintextCipher(id: cipherID, name: "Item")
+        let cloneID = "\(cipherID)-clone"
+        var cloned = base
+        cloned.id = cloneID
+        cloned.name = "\(base.name) - Clone"
+        ciphersByID[cloneID] = cloned
+        return MockFixtures.summary(
+            id: cloneID,
+            accountID: accountID,
+            type: cloned.type,
+            name: cloned.name,
+            folderID: cloned.folderID,
+            favorite: false,
+            hasTOTP: cloned.login?.totp != nil
+        )
+    }
+
+    func deletePasskey(
+        accountID: String,
+        cipherID: String,
+        credentialID: String,
+        repromptPassword: String?
+    ) async throws -> CipherDetailView {
+        _ = repromptPassword
+        deletedPasskeys.append((cipherID: cipherID, credentialID: credentialID))
+        var existing = ciphersByID[cipherID] ?? PlaintextCipher(id: cipherID, name: "Item")
+        if var login = existing.login {
+            login.passkeys.removeAll { $0.credentialID == credentialID }
+            existing.login = login
+        }
+        ciphersByID[cipherID] = existing
+        return try await cipherDetail(accountID: accountID, cipherID: cipherID)
+    }
+
+    func changeMasterPassword(
+        accountID: String,
+        currentPassword: String,
+        newPassword: String,
+        hint: String?
+    ) async throws -> AccountCredentialChangeResult {
+        _ = (currentPassword, newPassword)
+        changedMasterPasswords.append((accountID: accountID, hint: hint))
+        let acct = storedAccounts.first(where: { $0.id == accountID }) ?? MockFixtures.account(id: accountID)
+        return AccountCredentialChangeResult(account: acct, sessionRequiresReauth: false)
+    }
+
+    func changeKDF(
+        accountID: String,
+        masterPassword: String,
+        newParameters: KdfParameters
+    ) async throws -> AccountCredentialChangeResult {
+        _ = masterPassword
+        changedKDFs.append((accountID: accountID, parameters: newParameters))
+        let acct = storedAccounts.first(where: { $0.id == accountID }) ?? MockFixtures.account(id: accountID)
+        return AccountCredentialChangeResult(account: acct, sessionRequiresReauth: false)
+    }
+
     func twoFactorRecoveryCode(
         accountID: String,
         masterPassword: String

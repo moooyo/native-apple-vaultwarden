@@ -1622,7 +1622,8 @@ struct VaultCoreTestHarness {
     let container: VaultContainer
 
     init(
-        server: MockBitwardenServer = MockBitwardenServer()
+        server: MockBitwardenServer = MockBitwardenServer(),
+        hibpChecker: HIBPBreachChecker = HIBPBreachChecker()
     ) throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("openvault-core-test-\(UUID().uuidString.lowercased())")
@@ -1706,7 +1707,8 @@ struct VaultCoreTestHarness {
             eventInbox: eventInbox,
             writeOnlyBox: writeOnlyBox,
             configuration: config,
-            apiClientFactory: apiFactory
+            apiClientFactory: apiFactory,
+            hibpChecker: hibpChecker
         )
 
         self.tempDirectory = tempDir

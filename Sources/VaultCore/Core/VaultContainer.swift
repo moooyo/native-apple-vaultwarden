@@ -116,6 +116,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     let configuration: VaultContainerConfiguration
     let apiClientFactory: VaultAPIClientFactory
     let websiteIconFetcherFactory: WebsiteIconFetcherFactory
+    let hibpChecker: HIBPBreachChecker
     let projectionCoordinator: ProjectionCoordinator
     let now: @Sendable () -> Date
 
@@ -201,6 +202,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         configuration: VaultContainerConfiguration = VaultContainerConfiguration(),
         apiClientFactory: VaultAPIClientFactory? = nil,
         websiteIconFetcherFactory: WebsiteIconFetcherFactory? = nil,
+        hibpChecker: HIBPBreachChecker = HIBPBreachChecker(),
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.database = database
@@ -231,6 +233,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         self.websiteIconFetcherFactory = websiteIconFetcherFactory ?? { environment in
             WebsiteIconFetcher(environment: environment, enabled: true)
         }
+        self.hibpChecker = hibpChecker
         self.projectionCoordinator = ProjectionCoordinator(database: database, now: now)
         self.now = now
     }

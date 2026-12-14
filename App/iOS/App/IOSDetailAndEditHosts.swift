@@ -36,6 +36,8 @@ struct IOSItemDetailHost: View {
     let onToggleFavorite: (() -> Void)?
     let onRestore: (() -> Void)?
     let onDeletePermanently: (() -> Void)?
+    let onCloned: ((CipherSummary) -> Void)?
+    let onPasskeyDeleted: (() -> Void)?
 
     @Environment(\.scenePhase) private var scenePhase
 
@@ -52,7 +54,9 @@ struct IOSItemDetailHost: View {
         onArchive: @escaping () -> Void,
         onToggleFavorite: (() -> Void)?,
         onRestore: (() -> Void)? = nil,
-        onDeletePermanently: (() -> Void)? = nil
+        onDeletePermanently: (() -> Void)? = nil,
+        onCloned: ((CipherSummary) -> Void)? = nil,
+        onPasskeyDeleted: (() -> Void)? = nil
     ) {
         _viewModel = State(initialValue: ItemDetailViewModel(core: core))
         self.accountID = accountID
@@ -67,6 +71,8 @@ struct IOSItemDetailHost: View {
         self.onToggleFavorite = onToggleFavorite
         self.onRestore = onRestore
         self.onDeletePermanently = onDeletePermanently
+        self.onCloned = onCloned
+        self.onPasskeyDeleted = onPasskeyDeleted
     }
 
     var body: some View {
@@ -85,7 +91,9 @@ struct IOSItemDetailHost: View {
             onArchive: onArchive,
             onToggleFavorite: onToggleFavorite,
             onRestore: onRestore,
-            onDeletePermanently: onDeletePermanently
+            onDeletePermanently: onDeletePermanently,
+            onCloned: onCloned,
+            onPasskeyDeleted: onPasskeyDeleted
         )
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase != .active {

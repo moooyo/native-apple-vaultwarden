@@ -412,6 +412,44 @@ extension SettingsScreen {
                     }
                 }
                 .buttonStyle(.plain)
+
+                Button {
+                    showChangeMasterPasswordSheet = true
+                } label: {
+                    HStack {
+                        Text("Change Master Password", bundle: .module)
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    showKDFSettingsSheet = true
+                } label: {
+                    HStack {
+                        Text("Encryption KDF", bundle: .module)
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        if account.kdfType == .pbkdf2 || account.isKdfBelowRecommendation {
+                            StatusPillBadge(
+                                text: Text("Upgrade to Argon2id", bundle: .module),
+                                tint: VaultTokens.Colors.fair
+                            )
+                        } else {
+                            Text(KDFSettingsSheet.summaryLabel(for: account))
+                                .font(VaultTokens.Typography.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .buttonStyle(.plain)
             }
         } header: {
             Text("Security", bundle: .module)

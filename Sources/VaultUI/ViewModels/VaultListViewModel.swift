@@ -166,6 +166,9 @@ public final class VaultListViewModel {
     }
     public var searchQuery: String = ""
     public var selectedCipherID: String?
+    public var selectedCipherIDs: Set<String> = []
+    public var isMultiSelectMode: Bool = false
+    public private(set) var isPerformingBulkAction: Bool = false
     public private(set) var isLoading: Bool = false
     public private(set) var isLoadingNextPage: Bool = false
     public private(set) var totalMatchedCount: Int = 0
@@ -488,6 +491,10 @@ public final class VaultListViewModel {
         loadedAccountID = nil
         loadedScope = nil
         loadedFilterSnapshot = nil
+        selectedCipherID = nil
+        selectedCipherIDs = []
+        isMultiSelectMode = false
+        isPerformingBulkAction = false
         summaries = []
         folders = []
         organizations = []
@@ -725,6 +732,164 @@ public final class VaultListViewModel {
             errorMessage = error.localizedDescription
             throw error
         }
+    }
+
+    /// Summary of a sequential bulk mutation across multiple selected vault items.
+    public struct BulkOperationResult: Sendable, Equatable {
+        public let succeededCount: Int
+        public let failedCount: Int
+
+        public init(succeededCount: Int, failedCount: Int) {
+            self.succeededCount = succeededCount
+            self.failedCount = failedCount
+        }
+    }
+
+    /// Creates a personal duplicate of `cipherID` and reloads the vault list.
+    @discardableResult
+    public func cloneCipher(
+        accountID: String,
+        cipherID: String,
+        repromptPassword: String? = nil
+    ) async throws -> CipherSummary {
+        errorMessage = nil
+        do {
+            let cloned = try await core.cloneCipher(
+                accountID: accountID,
+                cipherID: cipherID,
+                repromptPassword: repromptPassword
+            )
+            await load(accountID: accountID)
+            selectedCipherID = cloned.id
+            selectedCipherIDs = [cloned.id]
+            return cloned
+        } catch {
+            errorMessage = error.localizedDescription
+            throw error
+        }
+    }
+
+    /// Exits multi-select mode and clears bulk selections.
+    public func exitMultiSelectMode() {
+        isMultiSelectMode = false
+        selectedCipherIDs.removeAll()
+    }
+
+    /// Selects all currently displayed summaries in multi-select mode.
+    public func selectAllDisplayed() {
+        selectedCipherIDs = Set(summaries.map(\.id))
+    }
+
+    /// Moves all `cipherIDs` to `folderID` (`nil` = Unfiled). Items that fail validation,
+    /// read-only checks, or reprompt enforcement are counted in `failedCount`.
+    @discardableResult
+    public func bulkMoveToFolder(
+        accountID: String,
+        cipherIDs: Set<String>,
+        folderID: String?
+    ) async -> BulkOperationResult {
+        await runBulkOperation(accountID: accountID, cipherIDs: cipherIDs) { id in
+            let folderPatch: SecretPatch<String> = if let folderID { .replace(folderID) } else { .clear }
+            let patch = CipherPatch(
+                cipherID: id,
+                folderID: folderPatch
+            )
+            _ = try await core.patchCipher(accountID: accountID, patch: patch)
+        }
+    }
+
+    /// Archives all `cipherIDs`.
+    @discardableResult
+    public func bulkArchive(
+        accountID: String,
+        cipherIDs: Set<String>
+    ) async -> BulkOperationResult {
+        await runBulkOperation(accountID: accountID, cipherIDs: cipherIDs) { id in
+            try await core.archiveCipher(accountID: accountID, cipherID: id)
+        }
+    }
+
+    /// Unarchives all `cipherIDs`.
+    @discardableResult
+    public func bulkUnarchive(
+        accountID: String,
+        cipherIDs: Set<String>
+    ) async -> BulkOperationResult {
+        await runBulkOperation(accountID: accountID, cipherIDs: cipherIDs) { id in
+            try await core.unarchiveCipher(accountID: accountID, cipherID: id)
+        }
+    }
+
+    /// Moves all `cipherIDs` to Trash.
+    @discardableResult
+    public func bulkTrash(
+        accountID: String,
+        cipherIDs: Set<String>
+    ) async -> BulkOperationResult {
+        await runBulkOperation(accountID: accountID, cipherIDs: cipherIDs) { id in
+            try await core.trashCipher(accountID: accountID, cipherID: id)
+        }
+    }
+
+    /// Restores all `cipherIDs` from Trash.
+    @discardableResult
+    public func bulkRestore(
+        accountID: String,
+        cipherIDs: Set<String>
+    ) async -> BulkOperationResult {
+        await runBulkOperation(accountID: accountID, cipherIDs: cipherIDs) { id in
+            try await core.restoreCipher(accountID: accountID, cipherID: id)
+        }
+    }
+
+    /// Permanently destroys all `cipherIDs`.
+    @discardableResult
+    public func bulkPermanentlyDelete(
+        accountID: String,
+        cipherIDs: Set<String>
+    ) async -> BulkOperationResult {
+        await runBulkOperation(accountID: accountID, cipherIDs: cipherIDs) { id in
+            try await core.permanentlyDeleteCipher(accountID: accountID, cipherID: id)
+        }
+    }
+
+    private func runBulkOperation(
+        accountID: String,
+        cipherIDs: Set<String>,
+        operation: (String) async throws -> Void
+    ) async -> BulkOperationResult {
+        guard !cipherIDs.isEmpty else {
+            return BulkOperationResult(succeededCount: 0, failedCount: 0)
+        }
+        isPerformingBulkAction = true
+        errorMessage = nil
+        undoBanner = nil
+        defer { isPerformingBulkAction = false }
+
+        var succeeded = 0
+        var failed = 0
+        var firstError: String?
+        for id in cipherIDs.sorted() {
+            do {
+                try await operation(id)
+                succeeded += 1
+            } catch {
+                failed += 1
+                if firstError == nil {
+                    firstError = error.localizedDescription
+                }
+            }
+        }
+        if let selected = selectedCipherID, cipherIDs.contains(selected) {
+            selectedCipherID = nil
+        }
+        selectedCipherIDs.subtract(cipherIDs)
+        isMultiSelectMode = false
+        await load(accountID: accountID)
+        if let firstError, failed > 0 {
+            errorMessage = firstError
+        }
+        return BulkOperationResult(succeededCount: succeeded, failedCount: failed)
     }
 
     public func dismissUndoBanner() {

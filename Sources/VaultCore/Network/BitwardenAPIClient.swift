@@ -666,6 +666,40 @@ public actor BitwardenAPIClient {
         )
     }
 
+    /// Changes the account master password and re-encrypted user key (`POST /api/accounts/password`).
+    public func changeMasterPassword(
+        _ requestBody: ChangeMasterPasswordRequest,
+        accountID: String,
+        lease: AccountSessionLease
+    ) async throws {
+        let url = try environment.apiURL(pathComponents: ["accounts", "password"])
+        let body = try encodeJSON(requestBody)
+        try await performAuthenticatedVoid(
+            url: url,
+            method: "POST",
+            body: body,
+            accountID: accountID,
+            lease: lease
+        )
+    }
+
+    /// Changes the account KDF algorithm/parameters and re-encrypted user key (`POST /api/accounts/kdf`).
+    public func changeKDF(
+        _ requestBody: ChangeKDFRequest,
+        accountID: String,
+        lease: AccountSessionLease
+    ) async throws {
+        let url = try environment.apiURL(pathComponents: ["accounts", "kdf"])
+        let body = try encodeJSON(requestBody)
+        try await performAuthenticatedVoid(
+            url: url,
+            method: "POST",
+            body: body,
+            accountID: accountID,
+            lease: lease
+        )
+    }
+
     // MARK: - Ciphers
 
     /// Fetches a single cipher by ID (`GET /api/ciphers/{id}`) for incremental sync.
