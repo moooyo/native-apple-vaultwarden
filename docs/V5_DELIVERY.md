@@ -6,7 +6,7 @@
 
 **Review baseline:** `a981cbc`. Timings and observations below describe that baseline, not the proposed implementation.
 
-**Follow-up:** The [convergence plan](V5_CONVERGENCE.md) adds R8–R10 at `f008c62`, [consistency hardening](V5_CONSISTENCY.md) defines R11–R15 and the [second-edition business semantics and recovery plan](V5_BUSINESS_SEMANTICS.md) covers R16–R22 at `0fe8668` and R23–R24 at `476d5fc`. These extend rather than replace the original scenarios and gates.
+**Follow-up:** The [convergence plan](V5_CONVERGENCE.md) adds R8–R10 at `f008c62`, [consistency hardening](V5_CONSISTENCY.md) defines R11–R15 and the [simplification plan](V5_SIMPLIFICATION.md) supersedes the cancelled schema 12 / R–Y expansion for personal-vault scope.
 
 ## 1. Start with reproducible evidence
 
@@ -56,7 +56,7 @@ Every phase is a reviewable set of commits with stable default behavior, not an 
 
 ## 3. Cutover, interruption, and rollback
 
-For host schema 12, apply the [admission matrix](V5_SCHEMA_12.md#2-admission-before-mutation) and [staged cutover rules](V5_SCHEMA_12.md#8-lifecycle-cutover-and-rollback) in addition to these minimum requirements. No installed conversion is authorized by either document.
+Host schema 11 remains active under the [simplification plan](V5_SIMPLIFICATION.md); the proposed schema 12 cutover state machine has been cancelled.
 
 This is a pre-release design. It does not require a long-lived v4 compatibility layer, dual writes, or speculative legacy readers. A pre-release label is not permission to erase installed development data.
 
