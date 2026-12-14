@@ -143,6 +143,25 @@ extension SettingsScreen {
                 .padding(.vertical, VaultTokens.Spacing.xxs)
                 .accessibilityElement(children: .combine)
             }
+
+            if sessionModel.canRelocateServer,
+               case .unlocked(let unlockedAccount) = sessionModel.phase,
+               unlockedAccount.id == account.id {
+                Button {
+                    showServerRelocationSheet = true
+                } label: {
+                    HStack {
+                        Text("Relocate Server…", bundle: .module)
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("settings-relocate-server-button")
+            }
         } header: {
             Text("Account", bundle: .module)
         }

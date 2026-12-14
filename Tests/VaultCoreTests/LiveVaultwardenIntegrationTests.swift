@@ -272,6 +272,28 @@ struct LiveVaultwardenIntegrationTests {
             field: .password
         )
         #expect(secret == "Argon2id-Secret-Password!")
+
+        // Only the disposable runner opts into using a second loopback name.
+        if ProcessInfo.processInfo.environment["OPENVAULT_TEST_RELOCATION"] == "1" {
+            try #require(baseURL.scheme == "http" && baseURL.host == "127.0.0.1")
+            let port = try #require(baseURL.port)
+            let destination = "http://localhost:\(port)"
+            let preview = try await harness.container.previewServerRelocation(
+                accountID: account.id, serverURL: destination, identityURL: nil, apiURL: nil
+            )
+            try #require(preview.canRelocate)
+            let result = try await harness.container.confirmServerRelocation(
+                preview, request: LoginRequest(serverURL: destination, email: email, password: masterPassword)
+            )
+            guard case .authenticated(let moved) = result else {
+                Issue.record("Expected a verified move to the loopback alias")
+                return
+            }
+            #expect(moved.id == account.id && moved.serverURL == destination)
+            _ = try await harness.container.sync(accountID: account.id, forceFullSync: true)
+            let detail = try await harness.container.cipherDetail(accountID: account.id, cipherID: created.id)
+            #expect(detail.name == created.name)
+        }
     }
 
     @Test("SignalR MessagePack real-time push: remote cipher create auto-syncs another signed-in client")

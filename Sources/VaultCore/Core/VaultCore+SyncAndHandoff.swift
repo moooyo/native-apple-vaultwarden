@@ -9,8 +9,17 @@ extension VaultContainer {
         accountID: String,
         forceFullSync: Bool
     ) async throws -> SyncOutcome {
-        try await accountEngine(for: accountID).run { _ in
-            let lease = try await self.activeLease(for: accountID)
+        let lease = try await activeLease(for: accountID)
+        return try await sync(lease: lease, forceFullSync: forceFullSync)
+    }
+
+    /// Scheduled work must retain the session that requested it. Never acquire
+    /// a new lease on behalf of a wake-up from the previous server.
+    nonisolated func sync(lease: AccountSessionLease, forceFullSync: Bool) async throws -> SyncOutcome {
+        let accountID = lease.accountID
+        guard let runtime = existingAccountEngine(for: accountID) else { throw VaultCoreError.locked }
+        return try await runtime.run { runtime in
+            guard runtime.currentSessionLease()?.matches(lease) == true else { throw VaultCoreError.locked }
             let engine = try await self.syncEngine(for: accountID)
 
             let outcome: SyncOutcome

@@ -13074,6 +13074,550 @@
           }
         }
       }
+    },
+    "Relocate Server…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Relocate Server…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "迁移服务器地址…"
+          }
+        }
+      }
+    },
+    "Relocate Server": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Relocate Server"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "迁移服务器地址"
+          }
+        }
+      }
+    },
+    "Review a new local preview before confirming and signing in again.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review a new local preview before confirming and signing in again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请先查看新的本地预览，再重新确认并登录。"
+          }
+        }
+      }
+    },
+    "Links this account to a moved server at its new address. This does not copy or migrate data to a different server.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Links this account to a moved server at its new address. This does not copy or migrate data to a different server."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将此账户关联到已迁移服务器的新地址。不会向另一台服务器复制或迁移密码库数据。"
+          }
+        }
+      }
+    },
+    "Source Server": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Source Server"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原服务器"
+          }
+        }
+      }
+    },
+    "Current Account": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Current Account"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前账户"
+          }
+        }
+      }
+    },
+    "Only this account is affected. Other accounts on this device remain unchanged.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only this account is affected. Other accounts on this device remain unchanged."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅影响当前账户。此设备上的其他账户不受影响。"
+          }
+        }
+      }
+    },
+    "https://new-vault.example.com": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "https://new-vault.example.com"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "https://new-vault.example.com"
+          }
+        }
+      }
+    },
+    "Destination URL": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Destination URL"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目标服务器地址"
+          }
+        }
+      }
+    },
+    "Destination Server": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Destination Server"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目标服务器"
+          }
+        }
+      }
+    },
+    "Preview runs locally and does not contact either server. Previous server credentials, custom headers, certificates, and default endpoints are not carried over.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preview runs locally and does not contact either server. Previous server credentials, custom headers, certificates, and default endpoints are not carried over."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "预览仅在本地运行，不会联系任何服务器。旧服务器的凭据、自定义请求头、证书和默认端点不会被带入。"
+          }
+        }
+      }
+    },
+    "Preview Relocation": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preview Relocation"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "预览迁移"
+          }
+        }
+      }
+    },
+    "Destination Base": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Destination Base"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目标基础地址"
+          }
+        }
+      }
+    },
+    "Identity Endpoint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Identity Endpoint"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Identity 端点"
+          }
+        }
+      }
+    },
+    "API Endpoint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "API Endpoint"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "API 端点"
+          }
+        }
+      }
+    },
+    "Edit Destination": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Edit Destination"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "修改目标地址"
+          }
+        }
+      }
+    },
+    "Reviewed Destination": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reviewed Destination"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已核对的目标地址"
+          }
+        }
+      }
+    },
+    "This local preview is valid for 5 minutes. No request is sent until you explicitly confirm and sign in.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This local preview is valid for 5 minutes. No request is sent until you explicitly confirm and sign in."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此本地预览有效期为 5 分钟。在您明确确认并登录之前，不会发送任何网络请求。"
+          }
+        }
+      }
+    },
+    "Account Affected": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Account Affected"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "受影响的账户"
+          }
+        }
+      }
+    },
+    "Other Accounts on Source (Unaffected)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Other Accounts on Source (Unaffected)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原服务器上的其他账户（不受影响）"
+          }
+        }
+      }
+    },
+    "Queued Personal Creates": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Queued Personal Creates"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待同步的个人新建项"
+          }
+        }
+      }
+    },
+    "Blocked Changes": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Blocked Changes"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "受阻变更"
+          }
+        }
+      }
+    },
+    "Staged AutoFill Events": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Staged AutoFill Events"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待处理的自动填充事件"
+          }
+        }
+      }
+    },
+    "Pending File Uploads": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pending File Uploads"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待完成的文件上传"
+          }
+        }
+      }
+    },
+    "Resolve all blocked changes, staged AutoFill events, unfinished imports, and pending file uploads before relocating this account.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Resolve all blocked changes, staged AutoFill events, unfinished imports, and pending file uploads before relocating this account."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在迁移此账户之前，请先处理所有受阻变更、待处理的自动填充事件、未完成的导入和待完成的文件上传。"
+          }
+        }
+      }
+    },
+    "Scope & Local Status": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Scope & Local Status"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "影响范围与本地状态"
+          }
+        }
+      }
+    },
+    "Only this account is affected; other accounts remain unaffected. Any queued personal creates will follow this account. This links a moved server and does not copy data to a different server. After relocating, biometric unlock and Independent Biometric AutoFill must be set up again.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only this account is affected; other accounts remain unaffected. Any queued personal creates will follow this account. This links a moved server and does not copy data to a different server. After relocating, biometric unlock and Independent Biometric AutoFill must be set up again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅影响此账户，其他账户不受影响。待同步的个人新建项将随此账户一起迁往新服务器。此操作仅关联已迁移的服务器，不会向另一台服务器复制数据。迁移完成后，需要重新设置生物识别解锁和独立生物识别自动填充。"
+          }
+        }
+      }
+    },
+    "I reviewed these endpoints and confirm this is the moved server for this account.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "I reviewed these endpoints and confirm this is the moved server for this account."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "我已核对上述端点，确认这是此账户已迁移的服务器。"
+          }
+        }
+      }
+    },
+    "Confirm & Sign In": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confirm & Sign In"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "确认并登录"
+          }
+        }
+      }
+    },
+    "Confirm & Fresh Sign-In": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confirm & Fresh Sign-In"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "确认并重新登录"
+          }
+        }
+      }
+    },
+    "A fresh sign-in is sent to the reviewed destination only after you confirm. Independent Biometric AutoFill must be set up again after relocating.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A fresh sign-in is sent to the reviewed destination only after you confirm. Independent Biometric AutoFill must be set up again after relocating."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只有在您明确确认后，才会向已核对的目标地址发起重新登录。迁移完成后，必须重新设置独立生物识别自动填充。"
+          }
+        }
+      }
+    },
+    "Verify & Relocate": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verify & Relocate"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "验证并完成迁移"
+          }
+        }
+      }
+    },
+    "Connect or tap your FIDO2 security key or passkey to continue.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connect or tap your FIDO2 security key or passkey to continue."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "连接或轻触您的 FIDO2 安全密钥或通行密钥以继续。"
+          }
+        }
+      }
+    },
+    "Verify with Security Key": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verify with Security Key"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用安全密钥验证"
+          }
+        }
+      }
     }
   },
   "version": "1.0"
