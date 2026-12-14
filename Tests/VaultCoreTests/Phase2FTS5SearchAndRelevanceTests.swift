@@ -617,7 +617,7 @@ struct Phase2FTS5SearchAndRelevanceTests {
         // Signing out MUST close, delete the per-account search index file, and drop AccountRuntime completely.
         try await harness.container.signOut(accountID: info.id)
         #expect(await harness.container.hasOpenSearchIndexDatabase(accountID: info.id) == false)
-        #expect(await harness.container.hasAccountRuntime(accountID: info.id) == false)
+        #expect(harness.container.hasAccountRuntime(accountID: info.id) == false)
         #expect(FileManager.default.fileExists(atPath: indexURL.path) == false)
     }
 

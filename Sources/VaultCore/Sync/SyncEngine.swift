@@ -209,7 +209,7 @@ public actor SyncEngine {
     let keyring: VaultKeyring
     let mutationCoordinator: VaultMutationCoordinator
     let identityPublisher: any CredentialIdentityPublishing
-    private let nowProvider: @Sendable () -> Date
+    let nowProvider: @Sendable () -> Date
 
     /// Serializes calls to `identityPublisher` and cache updates without blocking
     /// unrelated database mutations or network I/O.
@@ -358,11 +358,12 @@ public actor SyncEngine {
 
         try Task.checkCancellation()
 
-        // Fetch full vault snapshot outside any database or coordinator lock.
+        // Fetch full vault snapshot (including equivalent domains for AutoFill v3)
+        // outside any database or coordinator lock.
         let syncResponse = try await api.sync(
             accountID: accountID,
             lease: lease,
-            excludeDomains: true
+            excludeDomains: false
         )
 
         guard syncResponse.profile.id == accountID else {
@@ -708,6 +709,9 @@ public actor SyncEngine {
                 EquivalentDomainMatcher(domainsResponse: domains).groups.map { Array($0).sorted() }
             }
 
+            let hasPendingSendOutbox = liveOutbox.contains { $0.entityType == .send }
+            let effectiveSendsToCache: [SendResponse]? = hasPendingSendOutbox ? nil : sendsToCache
+
             let batch = SyncBatch(
                 accountID: accountID,
                 account: accountRow,
@@ -720,7 +724,7 @@ public actor SyncEngine {
                 deleteCipherIDs: deleteCipherIDs,
                 attachmentsByCipherID: batchAttachments,
                 blindIndexesByCipherID: batchBlindIndexes,
-                sends: sendsToCache,
+                sends: effectiveSendsToCache,
                 equivalentDomains: equivalentDomains,
                 syncState: syncStateRow
             )

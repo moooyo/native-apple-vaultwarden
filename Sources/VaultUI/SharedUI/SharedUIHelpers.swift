@@ -339,6 +339,18 @@ extension OutboxOpType {
             return "Update"
         case .delete:
             return "Delete"
+        case .trash:
+            return "Move to Trash"
+        case .restore:
+            return "Restore"
+        case .archive:
+            return "Archive"
+        case .unarchive:
+            return "Unarchive"
+        case .updateCollections:
+            return "Update Collections"
+        case .removePassword:
+            return "Remove Password"
         }
     }
 
@@ -354,6 +366,8 @@ extension OutboxEntityType {
             return "Item"
         case .folder:
             return "Folder"
+        case .send:
+            return "Send"
         }
     }
 

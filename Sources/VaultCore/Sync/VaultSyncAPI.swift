@@ -63,6 +63,38 @@ public protocol VaultSyncAPI: Sendable {
         lease: AccountSessionLease
     ) async throws -> CipherResponse
 
+    func updateCipherCollections(
+        id: String,
+        collectionIDs: [String],
+        accountID: String,
+        lease: AccountSessionLease
+    ) async throws
+
+    func createTextSend(
+        _ requestBody: SendRequest,
+        accountID: String,
+        lease: AccountSessionLease
+    ) async throws -> SendResponse
+
+    func updateSend(
+        id: String,
+        request requestBody: SendRequest,
+        accountID: String,
+        lease: AccountSessionLease
+    ) async throws -> SendResponse
+
+    func removeSendPassword(
+        id: String,
+        accountID: String,
+        lease: AccountSessionLease
+    ) async throws -> SendResponse
+
+    func deleteSend(
+        id: String,
+        accountID: String,
+        lease: AccountSessionLease
+    ) async throws
+
     func createFolder(
         _ requestBody: FolderRequest,
         accountID: String,
@@ -84,12 +116,55 @@ public protocol VaultSyncAPI: Sendable {
 }
 
 extension VaultSyncAPI {
-    /// Convenience overload defaulting `excludeDomains` to `true`.
+    /// Convenience overload defaulting `excludeDomains` to `false` so Bitwarden equivalent domains
+    /// are synchronized into local storage and `.ovsnap v3` AutoFill snapshots.
     public func sync(
         accountID: String,
         lease: AccountSessionLease
     ) async throws -> SyncResponse {
-        try await sync(accountID: accountID, lease: lease, excludeDomains: true)
+        try await sync(accountID: accountID, lease: lease, excludeDomains: false)
+    }
+
+    public func updateCipherCollections(
+        id: String,
+        collectionIDs: [String],
+        accountID: String,
+        lease: AccountSessionLease
+    ) async throws {
+        throw NetworkingError.httpStatus(501, message: "updateCipherCollections not implemented", retryAfter: nil)
+    }
+
+    public func createTextSend(
+        _ requestBody: SendRequest,
+        accountID: String,
+        lease: AccountSessionLease
+    ) async throws -> SendResponse {
+        throw NetworkingError.httpStatus(501, message: "createTextSend not implemented", retryAfter: nil)
+    }
+
+    public func updateSend(
+        id: String,
+        request requestBody: SendRequest,
+        accountID: String,
+        lease: AccountSessionLease
+    ) async throws -> SendResponse {
+        throw NetworkingError.httpStatus(501, message: "updateSend not implemented", retryAfter: nil)
+    }
+
+    public func removeSendPassword(
+        id: String,
+        accountID: String,
+        lease: AccountSessionLease
+    ) async throws -> SendResponse {
+        throw NetworkingError.httpStatus(501, message: "removeSendPassword not implemented", retryAfter: nil)
+    }
+
+    public func deleteSend(
+        id: String,
+        accountID: String,
+        lease: AccountSessionLease
+    ) async throws {
+        throw NetworkingError.httpStatus(501, message: "deleteSend not implemented", retryAfter: nil)
     }
 }
 

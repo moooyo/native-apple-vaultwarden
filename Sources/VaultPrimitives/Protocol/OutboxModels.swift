@@ -5,12 +5,56 @@ public enum OutboxOpType: String, Codable, Sendable, Equatable, Hashable, CaseIt
     case create
     case update
     case delete
+    case trash
+    case restore
+    case archive
+    case unarchive
+    case updateCollections
+    case removePassword
 }
 
 /// Entity kind targeted by an outbox mutation.
 public enum OutboxEntityType: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
     case cipher
     case folder
+    case send
+}
+
+/// Non-secret payload stored in `outbox.payload_json` for `.updateCollections` commands.
+public struct OutboxCollectionsPayload: Codable, Sendable, Equatable {
+    public let collectionIDs: [String]
+
+    public init(collectionIDs: [String]) {
+        self.collectionIDs = collectionIDs
+    }
+
+    public func encodedJSON() throws -> String {
+        let data = try BitwardenJSON.encoder().encode(self)
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    public static func decode(from json: String) throws -> OutboxCollectionsPayload {
+        try BitwardenJSON.decoder().decode(OutboxCollectionsPayload.self, from: Data(json.utf8))
+    }
+}
+
+/// Encrypted payload stored in `outbox.payload_json` for offline text Send `.create`/`.update` commands.
+/// Carries strictly ciphertext `SendRequest` fields (never plaintext).
+public struct OutboxSendPayload: Codable, Sendable, Equatable {
+    public let request: SendRequest
+
+    public init(request: SendRequest) {
+        self.request = request
+    }
+
+    public func encodedJSON() throws -> String {
+        let data = try BitwardenJSON.encoder().encode(self)
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    public static func decode(from json: String) throws -> OutboxSendPayload {
+        try BitwardenJSON.decoder().decode(OutboxSendPayload.self, from: Data(json.utf8))
+    }
 }
 
 /// Diagnostic issue state attached to a paused or conflicted outbox mutation.

@@ -32,12 +32,13 @@ extension SyncEngine {
         let rows = try await database.outbox(accountID: accountID)
         guard !rows.isEmpty else { return 0 }
 
-        // Topological ordering: flush `.folder` `.create` operations strictly before `.cipher`
-        // operations so a coalesced `cipher.create` referencing a later-created offline folder
-        // never reaches the server with an unmapped local folder UUID.
+        // Topological ordering:
+        // 0: `.folder` `.create` (so cipher creates referencing offline folders have real server folder IDs)
+        // 1: `.cipher` `.create` / `.send` `.create` (so trailing lifecycle/collection/send commands resolve real IDs)
+        // 2: all remaining mutations/commands in FIFO `row.id` order.
         let orderedRows = rows.sorted { lhs, rhs in
-            let lhsPriority = (lhs.entityType == .folder && lhs.opType == .create) ? 0 : 1
-            let rhsPriority = (rhs.entityType == .folder && rhs.opType == .create) ? 0 : 1
+            let lhsPriority = Self.outboxFlushPriority(lhs)
+            let rhsPriority = Self.outboxFlushPriority(rhs)
             if lhsPriority != rhsPriority {
                 return lhsPriority < rhsPriority
             }
@@ -46,6 +47,7 @@ extension SyncEngine {
 
         var flushedCount = 0
         var changedCipherIDs = Set<String>()
+        var remappedEntityIDs: [String: String] = [:]
         // Track both previously blocked and newly failed offline folder creates so dependent
         // cipher creates/updates referencing those unmapped local folder UUIDs are skipped
         // instead of failing server validation with spurious `.validationRejected`.
@@ -54,21 +56,63 @@ extension SyncEngine {
                 .filter { $0.entityType == .folder && $0.opType == .create && $0.issue != nil }
                 .map(\.entityID)
         )
+        var failedEntityCreateIDs = Set<String>(
+            orderedRows
+                .filter { ($0.entityType == .cipher || $0.entityType == .send) && $0.opType == .create && $0.issue != nil }
+                .map(\.entityID)
+        )
 
-        for row in orderedRows {
+        for rawRow in orderedRows {
             try Task.checkCancellation()
-            guard row.issue == nil else { continue }
+            guard rawRow.issue == nil else { continue }
+            if rawRow.opType != .create && failedEntityCreateIDs.contains(rawRow.entityID) {
+                continue
+            }
+            let row: OutboxRow
+            if let mapped = remappedEntityIDs[rawRow.entityID], rawRow.opType != .create {
+                row = OutboxRow(
+                    id: rawRow.id,
+                    accountID: rawRow.accountID,
+                    opType: rawRow.opType,
+                    entityType: rawRow.entityType,
+                    entityID: mapped,
+                    payloadJSON: rawRow.payloadJSON,
+                    lastKnownRevisionDate: rawRow.lastKnownRevisionDate,
+                    basePayloadJSON: rawRow.basePayloadJSON,
+                    issue: rawRow.issue,
+                    createdAt: rawRow.createdAt
+                )
+            } else {
+                row = rawRow
+            }
 
             switch (row.entityType, row.opType) {
             case (.cipher, .create):
-                if let affectedIDs = try await flushCipherCreate(
-                    row: row,
-                    accountID: accountID,
-                    lease: lease,
-                    failedFolderCreateIDs: failedFolderCreateIDs
-                ) {
-                    flushedCount += 1
-                    changedCipherIDs.formUnion(affectedIDs)
+                do {
+                    if let affectedIDs = try await flushCipherCreate(
+                        row: row,
+                        accountID: accountID,
+                        lease: lease,
+                        failedFolderCreateIDs: failedFolderCreateIDs
+                    ) {
+                        flushedCount += 1
+                        changedCipherIDs.formUnion(affectedIDs)
+                        if let resolved = try? await database.resolveCipherID(row.entityID, accountID: accountID),
+                           resolved != row.entityID {
+                            remappedEntityIDs[row.entityID] = resolved
+                            try? await database.remapOutboxEntityID(
+                                accountID: accountID,
+                                entityType: .cipher,
+                                from: row.entityID,
+                                to: resolved
+                            )
+                        }
+                    } else {
+                        failedEntityCreateIDs.insert(row.entityID)
+                    }
+                } catch {
+                    failedEntityCreateIDs.insert(row.entityID)
+                    throw error
                 }
 
             case (.cipher, .update):
@@ -92,6 +136,26 @@ extension SyncEngine {
                     changedCipherIDs.formUnion(affectedIDs)
                 }
 
+            case (.cipher, .trash), (.cipher, .restore), (.cipher, .archive), (.cipher, .unarchive):
+                if let affectedID = try await flushCipherLifecycleCommand(
+                    row: row,
+                    accountID: accountID,
+                    lease: lease
+                ) {
+                    flushedCount += 1
+                    changedCipherIDs.insert(affectedID)
+                }
+
+            case (.cipher, .updateCollections):
+                if let affectedID = try await flushCipherUpdateCollections(
+                    row: row,
+                    accountID: accountID,
+                    lease: lease
+                ) {
+                    flushedCount += 1
+                    changedCipherIDs.insert(affectedID)
+                }
+
             case (.folder, .create):
                 do {
                     if try await flushFolderCreate(row: row, accountID: accountID, lease: lease) {
@@ -112,6 +176,46 @@ extension SyncEngine {
             case (.folder, .delete):
                 if try await flushFolderDelete(row: row, accountID: accountID, lease: lease) {
                     flushedCount += 1
+                }
+
+            case (.send, .create):
+                do {
+                    if let serverSendID = try await flushSendCreate(
+                        row: row,
+                        accountID: accountID,
+                        lease: lease
+                    ) {
+                        flushedCount += 1
+                        if serverSendID != row.entityID {
+                            remappedEntityIDs[row.entityID] = serverSendID
+                            try? await database.remapOutboxEntityID(
+                                accountID: accountID,
+                                entityType: .send,
+                                from: row.entityID,
+                                to: serverSendID
+                            )
+                        }
+                    } else {
+                        failedEntityCreateIDs.insert(row.entityID)
+                    }
+                } catch {
+                    failedEntityCreateIDs.insert(row.entityID)
+                    throw error
+                }
+
+            case (.send, .update), (.send, .removePassword), (.send, .delete):
+                if try await flushSendCommand(
+                    row: row,
+                    accountID: accountID,
+                    lease: lease
+                ) {
+                    flushedCount += 1
+                }
+
+            default:
+                // Unsupported (entityType, opType) combination: park cleanly as validationRejected.
+                _ = try await mutationCoordinator.run { [database] in
+                    try await database.setOutboxIssue(expected: row, issue: .validationRejected)
                 }
             }
         }
@@ -592,5 +696,302 @@ extension SyncEngine {
             }
         }
         return true
+    }
+
+    // MARK: - Unified Command Outbox Flush Handlers (Lifecycle, Collections & Sends)
+
+    private static func outboxFlushPriority(_ row: OutboxRow) -> Int {
+        if row.entityType == .folder && row.opType == .create {
+            return 0
+        }
+        if (row.entityType == .cipher || row.entityType == .send) && row.opType == .create {
+            return 1
+        }
+        return 2
+    }
+
+    private func flushCipherLifecycleCommand(
+        row: OutboxRow,
+        accountID: String,
+        lease: AccountSessionLease
+    ) async throws -> String? {
+        let targetID = (try? await database.resolveCipherID(row.entityID, accountID: accountID)) ?? row.entityID
+
+        do {
+            switch row.opType {
+            case .trash:
+                try await api.softDeleteCipher(id: targetID, accountID: accountID, lease: lease)
+                let deletedISO = BitwardenJSON.formatISO8601Date(nowProvider())
+                try await mutationCoordinator.run { [database] in
+                    try await database.inTransaction { db in
+                        if let current = try db.cipher(id: targetID, accountID: accountID) {
+                            try db.setCipherVisibility(
+                                id: targetID,
+                                accountID: accountID,
+                                deletedDate: current.deletedDate ?? deletedISO,
+                                archivedDate: current.archivedDate
+                            )
+                        }
+                        try? db.clearOutbox(id: row.id, accountID: accountID)
+                    }
+                }
+                return targetID
+
+            case .restore:
+                let response = try await api.restoreCipher(id: targetID, accountID: accountID, lease: lease)
+                let serverRow = try Self.makeCipherRow(
+                    from: response,
+                    payload: CipherPayload(from: response),
+                    accountID: accountID
+                )
+                try await mutationCoordinator.run { [database] in
+                    try await database.inTransaction { db in
+                        try db.upsertCiphers([serverRow])
+                        try? db.clearOutbox(id: row.id, accountID: accountID)
+                    }
+                }
+                return serverRow.id
+
+            case .archive:
+                let response = try await api.archiveCipher(id: targetID, accountID: accountID, lease: lease)
+                let serverRow = try Self.makeCipherRow(
+                    from: response,
+                    payload: CipherPayload(from: response),
+                    accountID: accountID
+                )
+                try await mutationCoordinator.run { [database] in
+                    try await database.inTransaction { db in
+                        try db.upsertCiphers([serverRow])
+                        try? db.clearOutbox(id: row.id, accountID: accountID)
+                    }
+                }
+                return serverRow.id
+
+            case .unarchive:
+                let response = try await api.unarchiveCipher(id: targetID, accountID: accountID, lease: lease)
+                let serverRow = try Self.makeCipherRow(
+                    from: response,
+                    payload: CipherPayload(from: response),
+                    accountID: accountID
+                )
+                try await mutationCoordinator.run { [database] in
+                    try await database.inTransaction { db in
+                        try db.upsertCiphers([serverRow])
+                        try? db.clearOutbox(id: row.id, accountID: accountID)
+                    }
+                }
+                return serverRow.id
+
+            default:
+                return nil
+            }
+        } catch let error as NetworkingError {
+            if case .httpStatus(let code, _, _) = error {
+                switch code {
+                case 404, 409:
+                    let issue: OutboxIssue = row.opType == .trash ? .deleteConflict : .updateConflict
+                    _ = try await mutationCoordinator.run { [database] in
+                        try await database.setOutboxIssue(expected: row, issue: issue)
+                    }
+                    return nil
+                case 400, 403, 422:
+                    _ = try await mutationCoordinator.run { [database] in
+                        try await database.setOutboxIssue(expected: row, issue: .validationRejected)
+                    }
+                    return nil
+                default:
+                    throw error
+                }
+            }
+            throw error
+        }
+    }
+
+    private func flushCipherUpdateCollections(
+        row: OutboxRow,
+        accountID: String,
+        lease: AccountSessionLease
+    ) async throws -> String? {
+        let payload: OutboxCollectionsPayload
+        do {
+            payload = try OutboxCollectionsPayload.decode(from: row.payloadJSON)
+        } catch {
+            _ = try await mutationCoordinator.run { [database] in
+                try await database.setOutboxIssue(expected: row, issue: .validationRejected)
+            }
+            return nil
+        }
+
+        let targetID = (try? await database.resolveCipherID(row.entityID, accountID: accountID)) ?? row.entityID
+        do {
+            try await api.updateCipherCollections(
+                id: targetID,
+                collectionIDs: payload.collectionIDs,
+                accountID: accountID,
+                lease: lease
+            )
+        } catch let error as NetworkingError {
+            if case .httpStatus(let code, _, _) = error {
+                switch code {
+                case 404, 409:
+                    _ = try await mutationCoordinator.run { [database] in
+                        try await database.setOutboxIssue(expected: row, issue: .updateConflict)
+                    }
+                    return nil
+                case 400, 403, 422:
+                    _ = try await mutationCoordinator.run { [database] in
+                        try await database.setOutboxIssue(expected: row, issue: .validationRejected)
+                    }
+                    return nil
+                default:
+                    throw error
+                }
+            }
+            throw error
+        }
+
+        try await mutationCoordinator.run { [database] in
+            try await database.inTransaction { db in
+                try? db.clearOutbox(id: row.id, accountID: accountID)
+            }
+        }
+        return targetID
+    }
+
+    private func flushSendCreate(
+        row: OutboxRow,
+        accountID: String,
+        lease: AccountSessionLease
+    ) async throws -> String? {
+        let payload: OutboxSendPayload
+        do {
+            payload = try OutboxSendPayload.decode(from: row.payloadJSON)
+        } catch {
+            _ = try await mutationCoordinator.run { [database] in
+                try await database.setOutboxIssue(expected: row, issue: .validationRejected)
+            }
+            return nil
+        }
+
+        let response: SendResponse
+        do {
+            response = try await api.createTextSend(
+                payload.request,
+                accountID: accountID,
+                lease: lease
+            )
+        } catch let error as NetworkingError {
+            if case .httpStatus(let code, _, _) = error {
+                switch code {
+                case 400, 403, 422:
+                    _ = try await mutationCoordinator.run { [database] in
+                        try await database.setOutboxIssue(expected: row, issue: .validationRejected)
+                    }
+                    return nil
+                default:
+                    throw error
+                }
+            }
+            throw error
+        }
+
+        try await mutationCoordinator.run { [database] in
+            try await database.inTransaction { db in
+                if response.id != row.entityID {
+                    try? db.evictSend(id: row.entityID, accountID: accountID)
+                }
+                _ = try? db.cacheSends([response], accountID: accountID, update: .mutation)
+                try? db.clearOutbox(id: row.id, accountID: accountID)
+            }
+        }
+        return response.id
+    }
+
+    private func flushSendCommand(
+        row: OutboxRow,
+        accountID: String,
+        lease: AccountSessionLease
+    ) async throws -> Bool {
+        do {
+            switch row.opType {
+            case .update:
+                let payload: OutboxSendPayload
+                do {
+                    payload = try OutboxSendPayload.decode(from: row.payloadJSON)
+                } catch {
+                    _ = try await mutationCoordinator.run { [database] in
+                        try await database.setOutboxIssue(expected: row, issue: .validationRejected)
+                    }
+                    return false
+                }
+                let updated = try await api.updateSend(
+                    id: row.entityID,
+                    request: payload.request,
+                    accountID: accountID,
+                    lease: lease
+                )
+                try await mutationCoordinator.run { [database] in
+                    try await database.inTransaction { db in
+                        _ = try? db.cacheSends([updated], accountID: accountID, update: .mutation)
+                        try? db.clearOutbox(id: row.id, accountID: accountID)
+                    }
+                }
+                return true
+
+            case .removePassword:
+                let updated = try await api.removeSendPassword(
+                    id: row.entityID,
+                    accountID: accountID,
+                    lease: lease
+                )
+                try await mutationCoordinator.run { [database] in
+                    try await database.inTransaction { db in
+                        _ = try? db.cacheSends([updated], accountID: accountID, update: .mutation)
+                        try? db.clearOutbox(id: row.id, accountID: accountID)
+                    }
+                }
+                return true
+
+            case .delete:
+                do {
+                    try await api.deleteSend(id: row.entityID, accountID: accountID, lease: lease)
+                } catch let error as NetworkingError {
+                    if case .httpStatus(404, _, _) = error {
+                        // Already deleted remotely — idempotent success.
+                    } else {
+                        throw error
+                    }
+                }
+                try await mutationCoordinator.run { [database] in
+                    try await database.inTransaction { db in
+                        try? db.evictSend(id: row.entityID, accountID: accountID)
+                        try? db.clearOutbox(id: row.id, accountID: accountID)
+                    }
+                }
+                return true
+
+            default:
+                return false
+            }
+        } catch let error as NetworkingError {
+            if case .httpStatus(let code, _, _) = error {
+                switch code {
+                case 404, 409:
+                    let issue: OutboxIssue = row.opType == .delete ? .deleteConflict : .updateConflict
+                    _ = try await mutationCoordinator.run { [database] in
+                        try await database.setOutboxIssue(expected: row, issue: issue)
+                    }
+                    return false
+                case 400, 403, 422:
+                    _ = try await mutationCoordinator.run { [database] in
+                        try await database.setOutboxIssue(expected: row, issue: .validationRejected)
+                    }
+                    return false
+                default:
+                    throw error
+                }
+            }
+            throw error
+        }
     }
 }

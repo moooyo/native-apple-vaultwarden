@@ -5,53 +5,55 @@ import VaultAutoFillEngine
 extension VaultContainer {
     // MARK: - Sync, Outbox & Passkey Handoff
 
-    public func sync(
+    public nonisolated func sync(
         accountID: String,
         forceFullSync: Bool
     ) async throws -> SyncOutcome {
-        let lease = try await activeLease(for: accountID)
-        let engine = try await syncEngine(for: accountID)
+        try await accountEngine(for: accountID).run { _ in
+            let lease = try await self.activeLease(for: accountID)
+            let engine = try await self.syncEngine(for: accountID)
 
-        let outcome: SyncOutcome
-        do {
-            outcome = try await engine.syncIfNeeded(
-                accountID: accountID,
-                lease: lease,
-                forceFullSync: forceFullSync
-            )
-        } catch {
-            throw VaultCoreError.map(error)
-        }
-
-        if outcome.accountKeyChanged {
-            invalidateSummaryCache(accountID: accountID)
-            await keychain.disableBiometricUnlock(accountID: accountID)
-            _ = await lock(accountID: accountID)
-            emit(.syncCompleted(accountID: accountID, outcome: outcome))
-            throw VaultCoreError.keyChanged
-        }
-
-        if !outcome.skippedUnchanged {
-            invalidateSummaryCache(accountID: accountID)
-            // SyncEngine already published OS credential identities; reconcile remaining projections
-            // (`.ovsnap`, `recents.ovrec`, SSH `identities.bin`) driven by `vault_revision`.
-            if let rev = try? await database.vaultRevisionState(accountID: accountID).osCredentialStoreRevision,
-               rev > 0 {
-                try? await database.advanceProjectionCursor(
+            let outcome: SyncOutcome
+            do {
+                outcome = try await engine.syncIfNeeded(
                     accountID: accountID,
-                    target: .osCredentialStore,
-                    appliedRevision: rev,
-                    at: now()
+                    lease: lease,
+                    forceFullSync: forceFullSync
                 )
+            } catch {
+                throw VaultCoreError.map(error)
             }
-            await reconcileProjections(
-                accountID: accountID,
-                targets: [.autofillSnapshot, .autofillRecents, .sshIdentities]
-            )
-            emit(.vaultChanged(accountID: accountID))
+
+            if outcome.accountKeyChanged {
+                await self.invalidateSummaryCache(accountID: accountID)
+                await self.keychain.disableBiometricUnlock(accountID: accountID)
+                _ = await self.lock(accountID: accountID)
+                self.emit(.syncCompleted(accountID: accountID, outcome: outcome))
+                throw VaultCoreError.keyChanged
+            }
+
+            if !outcome.skippedUnchanged {
+                await self.invalidateSummaryCache(accountID: accountID)
+                // SyncEngine already published OS credential identities; reconcile remaining projections
+                // (`.ovsnap`, `recents.ovrec`, SSH `identities.bin`) driven by `vault_revision`.
+                if let rev = try? await self.database.vaultRevisionState(accountID: accountID).osCredentialStoreRevision,
+                   rev > 0 {
+                    try? await self.database.advanceProjectionCursor(
+                        accountID: accountID,
+                        target: .osCredentialStore,
+                        appliedRevision: rev,
+                        at: self.now()
+                    )
+                }
+                await self.reconcileProjections(
+                    accountID: accountID,
+                    targets: [.autofillSnapshot, .autofillRecents, .sshIdentities]
+                )
+                self.emit(.vaultChanged(accountID: accountID))
+            }
+            self.emit(.syncCompleted(accountID: accountID, outcome: outcome))
+            return outcome
         }
-        emit(.syncCompleted(accountID: accountID, outcome: outcome))
-        return outcome
     }
 
     public func pendingOutbox(accountID: String) async throws -> [OutboxRow] {
@@ -84,7 +86,7 @@ extension VaultContainer {
         switch target.entityType {
         case .folder:
             do {
-                try await mutationCoordinator.run { [database] in
+                try await mutationCoordinator(for: accountID).run { [database] in
                     switch action {
                     case .useServer:
                         try await database.clearOutbox(id: target.id, accountID: accountID)
@@ -110,7 +112,34 @@ extension VaultContainer {
             } catch {
                 throw VaultCoreError.map(error)
             }
-            invalidateSummaryCache(accountID: accountID)
+            await invalidateSummaryCache(accountID: accountID)
+            emit(.vaultChanged(accountID: accountID))
+
+        case .send:
+            do {
+                try await mutationCoordinator(for: accountID).run { [database] in
+                    switch action {
+                    case .useServer:
+                        try await database.clearOutbox(id: target.id, accountID: accountID)
+                        if target.opType == .create {
+                            try? await database.evictSend(id: target.entityID, accountID: accountID)
+                        } else if let existingSync = try await database.syncState(accountID: accountID) {
+                            try await database.setSyncState(
+                                SyncStateRow(
+                                    accountID: accountID,
+                                    lastRevisionDate: nil,
+                                    lastSecurityStamp: existingSync.lastSecurityStamp,
+                                    lastFullSyncAt: existingSync.lastFullSyncAt
+                                )
+                            )
+                        }
+                    case .keepLocalCopy:
+                        _ = try await database.setOutboxIssue(expected: target, issue: nil)
+                    }
+                }
+            } catch {
+                throw VaultCoreError.map(error)
+            }
             emit(.vaultChanged(accountID: accountID))
 
         case .cipher:
@@ -231,7 +260,7 @@ extension VaultContainer {
             }
 
             do {
-                try await mutationCoordinator.run { [database, copyRow, copyOperation, serverRow, serverBlindIndexes, copyBlindIndexes] in
+                try await mutationCoordinator(for: accountID).run { [database, copyRow, copyOperation, serverRow, serverBlindIndexes, copyBlindIndexes] in
                     try await database.resolveCipherOutbox(
                         expected: target,
                         serverCipher: serverRow,
@@ -474,7 +503,7 @@ extension VaultContainer {
 
                 let committed: Bool
                 do {
-                    committed = try await mutationCoordinator.run { [database] in
+                    committed = try await mutationCoordinator(for: accountID).run { [database] in
                         let didCommit = try await database.enqueueOutboxForPasskeyImport(
                             receiptID: registration.id,
                             accountID: accountID,
@@ -1231,7 +1260,7 @@ extension VaultContainer {
                     lease: lease
                 )
                 let serverRow = try Self.makeCipherRow(from: response, accountID: accountID)
-                try await mutationCoordinator.run { [database] in
+                try await mutationCoordinator(for: accountID).run { [database] in
                     try await database.upsertCiphers([serverRow])
                     try await database.replaceBlindIndexes(
                         accountID: accountID,

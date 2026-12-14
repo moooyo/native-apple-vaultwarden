@@ -33,10 +33,10 @@ extension VaultContainer {
                     encName: response.name.stringValue,
                     revisionDate: BitwardenJSON.formatISO8601Date(response.revisionDate)
                 )
-                try await mutationCoordinator.run { [database] in
+                try await mutationCoordinator(for: accountID).run { [database] in
                     try await database.upsertFolders([row])
                 }
-                invalidateMetadataCache(accountID: accountID)
+                await invalidateMetadataCache(accountID: accountID)
                 emit(.vaultChanged(accountID: accountID))
                 return FolderSummary(
                     id: response.id,
@@ -72,14 +72,14 @@ extension VaultContainer {
             payloadJSON: payloadJSON
         )
         do {
-            try await mutationCoordinator.run { [database] in
+            try await mutationCoordinator(for: accountID).run { [database] in
                 try await database.upsertFolders([row])
                 try await database.enqueueAndCoalesceOutbox(op)
             }
         } catch {
             throw VaultCoreError.map(error)
         }
-        invalidateMetadataCache(accountID: accountID)
+        await invalidateMetadataCache(accountID: accountID)
         emit(.vaultChanged(accountID: accountID))
         return FolderSummary(
             id: localID,
@@ -130,10 +130,10 @@ extension VaultContainer {
                     encName: response.name.stringValue,
                     revisionDate: BitwardenJSON.formatISO8601Date(response.revisionDate)
                 )
-                try await mutationCoordinator.run { [database] in
+                try await mutationCoordinator(for: accountID).run { [database] in
                     try await database.upsertFolders([row])
                 }
-                invalidateMetadataCache(accountID: accountID)
+                await invalidateMetadataCache(accountID: accountID)
                 emit(.vaultChanged(accountID: accountID))
                 return FolderSummary(
                     id: response.id,
@@ -167,14 +167,14 @@ extension VaultContainer {
             payloadJSON: payloadJSON
         )
         do {
-            try await mutationCoordinator.run { [database] in
+            try await mutationCoordinator(for: accountID).run { [database] in
                 try await database.upsertFolders([row])
                 try await database.enqueueAndCoalesceOutbox(op)
             }
         } catch {
             throw VaultCoreError.map(error)
         }
-        invalidateMetadataCache(accountID: accountID)
+        await invalidateMetadataCache(accountID: accountID)
         emit(.vaultChanged(accountID: accountID))
         return FolderSummary(
             id: folderID,
@@ -199,7 +199,7 @@ extension VaultContainer {
            let client = try? await apiClient(for: accountID) {
             do {
                 try await client.deleteFolder(id: folderID, accountID: accountID, lease: lease)
-                try await mutationCoordinator.run { [database] in
+                try await mutationCoordinator(for: accountID).run { [database] in
                     do {
                         try await database.deleteFolder(id: folderID, accountID: accountID)
                     } catch VaultStorageError.notFound {}
@@ -208,7 +208,7 @@ extension VaultContainer {
                 return
             } catch let error as NetworkingError {
                 if case .httpStatus(404, _, _) = error {
-                    try? await mutationCoordinator.run { [database] in
+                    try? await mutationCoordinator(for: accountID).run { [database] in
                         try? await database.deleteFolder(id: folderID, accountID: accountID)
                     }
                     await postFolderDeleteRefresh(accountID: accountID, deletedFolderID: folderID)
@@ -230,7 +230,7 @@ extension VaultContainer {
             payloadJSON: "{}"
         )
         do {
-            try await mutationCoordinator.run { [database] in
+            try await mutationCoordinator(for: accountID).run { [database] in
                 do {
                     try await database.deleteFolder(id: folderID, accountID: accountID)
                 } catch VaultStorageError.notFound {}
@@ -249,7 +249,7 @@ extension VaultContainer {
         deletedFolderID: String
     ) async {
         _ = deletedFolderID
-        invalidateMetadataCache(accountID: accountID)
+        await invalidateMetadataCache(accountID: accountID)
         emit(.vaultChanged(accountID: accountID))
     }
 

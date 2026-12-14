@@ -174,65 +174,37 @@ struct DeterministicSimulationTests {
                 }
 
             case 48..<58:
-                // Trash or restore a cipher (online-only lifecycle operations; reject unsynced offline creates cleanly).
+                // Trash or restore a cipher (supported both online and offline via Unified Command Outbox).
                 let activeRows = try await harness.database.ciphers(accountID: account.id, scope: .active)
                 let trashedRows = try await harness.database.ciphers(accountID: account.id, scope: .trashed)
-                let pendingCreateIDs = Set(
+                let blockedIDs = Set(
                     (try await harness.container.pendingOutbox(accountID: account.id))
-                        .filter { $0.entityType == .cipher && $0.opType == .create }
+                        .filter { $0.entityType == .cipher && $0.issue != nil }
                         .map(\.entityID)
                 )
-                if rng.nextBool(probabilityPercent: 60), let target = rng.pick(activeRows), activeRows.count > 1 {
-                    if pendingCreateIDs.contains(target.id) {
-                        await #expect(throws: VaultCoreError.self) {
-                            try await harness.container.trashCipher(accountID: account.id, cipherID: target.id)
-                        }
-                    } else if isOffline {
-                        await #expect(throws: VaultCoreError.offline) {
-                            try await harness.container.trashCipher(accountID: account.id, cipherID: target.id)
-                        }
-                    } else {
-                        try await harness.container.trashCipher(accountID: account.id, cipherID: target.id)
-                    }
-                } else if let target = rng.pick(trashedRows) {
-                    if isOffline {
-                        await #expect(throws: VaultCoreError.offline) {
-                            try await harness.container.restoreCipher(accountID: account.id, cipherID: target.id)
-                        }
-                    } else {
-                        try await harness.container.restoreCipher(accountID: account.id, cipherID: target.id)
-                    }
+                if rng.nextBool(probabilityPercent: 60),
+                   let target = rng.pick(activeRows.filter { !blockedIDs.contains($0.id) }),
+                   activeRows.count > 1 {
+                    try await harness.container.trashCipher(accountID: account.id, cipherID: target.id)
+                } else if let target = rng.pick(trashedRows.filter { !blockedIDs.contains($0.id) }) {
+                    try await harness.container.restoreCipher(accountID: account.id, cipherID: target.id)
                 }
 
             case 58..<66:
-                // Archive or unarchive a cipher (online-only lifecycle operations; reject unsynced offline creates cleanly).
+                // Archive or unarchive a cipher (supported both online and offline via Unified Command Outbox).
                 let activeRows = try await harness.database.ciphers(accountID: account.id, scope: .active)
                 let archivedRows = try await harness.database.ciphers(accountID: account.id, scope: .archived)
-                let pendingCreateIDs = Set(
+                let blockedIDs = Set(
                     (try await harness.container.pendingOutbox(accountID: account.id))
-                        .filter { $0.entityType == .cipher && $0.opType == .create }
+                        .filter { $0.entityType == .cipher && $0.issue != nil }
                         .map(\.entityID)
                 )
-                if rng.nextBool(probabilityPercent: 55), let target = rng.pick(activeRows), activeRows.count > 1 {
-                    if pendingCreateIDs.contains(target.id) {
-                        await #expect(throws: VaultCoreError.self) {
-                            try await harness.container.archiveCipher(accountID: account.id, cipherID: target.id)
-                        }
-                    } else if isOffline {
-                        await #expect(throws: VaultCoreError.offline) {
-                            try await harness.container.archiveCipher(accountID: account.id, cipherID: target.id)
-                        }
-                    } else {
-                        try await harness.container.archiveCipher(accountID: account.id, cipherID: target.id)
-                    }
-                } else if let target = rng.pick(archivedRows) {
-                    if isOffline {
-                        await #expect(throws: VaultCoreError.offline) {
-                            try await harness.container.unarchiveCipher(accountID: account.id, cipherID: target.id)
-                        }
-                    } else {
-                        try await harness.container.unarchiveCipher(accountID: account.id, cipherID: target.id)
-                    }
+                if rng.nextBool(probabilityPercent: 55),
+                   let target = rng.pick(activeRows.filter { !blockedIDs.contains($0.id) }),
+                   activeRows.count > 1 {
+                    try await harness.container.archiveCipher(accountID: account.id, cipherID: target.id)
+                } else if let target = rng.pick(archivedRows.filter { !blockedIDs.contains($0.id) }) {
+                    try await harness.container.unarchiveCipher(accountID: account.id, cipherID: target.id)
                 }
 
             case 66..<72:
