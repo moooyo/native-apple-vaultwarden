@@ -535,7 +535,12 @@ public actor KeychainBridge {
         let account = biometricWrappedKeyAccount(accountID: accountID)
 
         let ciphertext: Data = try autoreleasepool {
-            var rawKey = userKey.withCombinedBytes { Data($0) }
+            var rawKey: Data
+            do {
+                rawKey = try userKey.withLiveCombinedBytes { Data($0) }
+            } catch {
+                throw SecurityBridgeError.invalidUserKey
+            }
             defer { rawKey.withUnsafeMutableBytes(SecureBytes.erase) }
 
             guard rawKey.count == 64, !rawKey.allSatisfy({ $0 == 0 }) else {

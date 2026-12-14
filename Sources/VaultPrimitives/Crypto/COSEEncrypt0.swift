@@ -9,17 +9,28 @@ public enum COSEEncryptAlgorithm: Int, Sendable, Equatable, Hashable, CaseIterab
     case a256GCM = 3
     /// IETF ChaCha20-Poly1305 (32-byte key, 12-byte nonce, 16-byte authentication tag).
     case chacha20Poly1305 = 24
+    /// XChaCha20-Poly1305 (`draft-irtf-cfrg-xchacha-03`, 32-byte key, 24-byte nonce, 16-byte tag;
+    /// Bitwarden v2/v3 COSE private-use identifier `-65536`).
+    case xchacha20Poly1305 = -65536
 
     public var keyByteCount: Int {
         switch self {
         case .a128GCM:
             return 16
-        case .a256GCM, .chacha20Poly1305:
+        case .a256GCM, .chacha20Poly1305, .xchacha20Poly1305:
             return 32
         }
     }
 
-    public var nonceByteCount: Int { 12 }
+    public var nonceByteCount: Int {
+        switch self {
+        case .a128GCM, .a256GCM, .chacha20Poly1305:
+            return 12
+        case .xchacha20Poly1305:
+            return 24
+        }
+    }
+
     public var tagByteCount: Int { 16 }
 }
 
@@ -61,7 +72,8 @@ public enum COSEEncrypt0 {
     // MARK: - Encryption
 
     /// Encrypts `plaintext` into a Bitwarden type-7 `EncString` (`7.<base64>`) using `key`'s
-    /// encryption key material (first 32 bytes for A256GCM / ChaCha20-Poly1305, first 16 bytes for A128GCM).
+    /// 32-byte encryption key material (for `.a256GCM`, `.chacha20Poly1305`, and `.xchacha20Poly1305`).
+    /// For `.a128GCM`, callers MUST supply an explicit 16-byte key via `encrypt(_:usingRawKey:algorithm:)`.
     public static func encrypt(
         _ plaintext: Data,
         using key: SymmetricCryptoKey,
@@ -95,7 +107,7 @@ public enum COSEEncrypt0 {
         }
     }
 
-    /// Encrypts a UTF-8 string into a Bitwarden type-7 `EncString`.
+    /// Encrypts a UTF-8 string into a Bitwarden type-7 `EncString`, zeroing the temporary UTF-8 buffer.
     public static func encrypt(
         _ plaintext: String,
         using key: SymmetricCryptoKey,
@@ -104,8 +116,10 @@ public enum COSEEncrypt0 {
         protectedHeaders: [CBOR: CBOR] = [:],
         externalAAD: Data = Data()
     ) throws -> EncString {
-        try encrypt(
-            Data(plaintext.utf8),
+        var utf8 = Data(plaintext.utf8)
+        defer { utf8.withUnsafeMutableBytes(SecureBytes.erase) }
+        return try encrypt(
+            utf8,
             using: key,
             algorithm: algorithm,
             keyID: keyID,
@@ -194,6 +208,25 @@ public enum COSEEncrypt0 {
         return try keyCopy.span.withUnsafeBytes { raw in
             try decrypt(encString, usingRawKey: raw, externalAAD: externalAAD)
         }
+    }
+
+    /// Parses a CBOR `COSE_Key` map for a symmetric key (`kty = 4`, `k` label `-1`) as used
+    /// in Bitwarden v2/v3 COSE key wrapping, returning the raw symmetric key bytes.
+    /// Callers MUST erase the returned `Data` buffer with `SecureBytes.erase`.
+    public static func unwrapSymmetricCOSEKey(_ cborBytes: Data) throws -> Data {
+        let decoded: CBOR
+        do {
+            decoded = try CBOR.decode(cborBytes)
+        } catch {
+            throw CryptoError.invalidKeyLength
+        }
+        guard case .map(let map) = decoded,
+              case .int(4) = map[.int(1)],
+              case .bytes(let keyBytes) = map[.int(-1)],
+              keyBytes.count == 16 || keyBytes.count == 32 || keyBytes.count == 64 else {
+            throw CryptoError.invalidKeyLength
+        }
+        return keyBytes
     }
 
     /// Decrypts a Bitwarden type-7 `EncString` and decodes the plaintext as UTF-8.
@@ -362,12 +395,85 @@ public enum COSEEncrypt0 {
             guard keyBytes.count == 16 else {
                 throw CryptoError.invalidKeyLength
             }
-        case .a256GCM, .chacha20Poly1305:
+        case .a256GCM, .chacha20Poly1305, .xchacha20Poly1305:
             guard keyBytes.count == 32 || keyBytes.count == 64 else {
                 throw CryptoError.invalidKeyLength
             }
         }
         return SymmetricKey(data: UnsafeRawBufferPointer(rebasing: keyBytes[..<required]))
+    }
+
+    /// Derives a 32-byte `HChaCha20` subkey per `draft-irtf-cfrg-xchacha-03` Section 2.2
+    /// from a 32-byte key and 16-byte nonce prefix.
+    package static func hchacha20(key: SymmetricKey, noncePrefix16: Data) throws -> SymmetricKey {
+        guard noncePrefix16.count == 16 else {
+            throw CryptoError.invalidEncString
+        }
+
+        @inline(__always)
+        func loadLE32(_ ptr: UnsafeRawBufferPointer, offset: Int) -> UInt32 {
+            UInt32(ptr[offset])
+                | (UInt32(ptr[offset + 1]) << 8)
+                | (UInt32(ptr[offset + 2]) << 16)
+                | (UInt32(ptr[offset + 3]) << 24)
+        }
+
+        @inline(__always)
+        func rotl32(_ x: UInt32, _ n: UInt32) -> UInt32 {
+            (x << n) | (x >> (32 - n))
+        }
+
+        @inline(__always)
+        func quarterRound(_ state: inout [UInt32], _ a: Int, _ b: Int, _ c: Int, _ d: Int) {
+            state[a] &+= state[b]; state[d] ^= state[a]; state[d] = rotl32(state[d], 16)
+            state[c] &+= state[d]; state[b] ^= state[c]; state[b] = rotl32(state[b], 12)
+            state[a] &+= state[b]; state[d] ^= state[a]; state[d] = rotl32(state[d], 8)
+            state[c] &+= state[d]; state[b] ^= state[c]; state[b] = rotl32(state[b], 7)
+        }
+
+        var state = [UInt32](repeating: 0, count: 16)
+        defer { state.withUnsafeMutableBytes(SecureBytes.erase) }
+
+        state[0] = 0x6170_7865 // "expa"
+        state[1] = 0x3320_646E // "nd 3"
+        state[2] = 0x7962_2D32 // "2-by"
+        state[3] = 0x6B20_6574 // "te k"
+
+        try key.withUnsafeBytes { keyBuf in
+            guard keyBuf.count == 32 else { throw CryptoError.invalidKeyLength }
+            for i in 0..<8 {
+                state[4 + i] = loadLE32(keyBuf, offset: i * 4)
+            }
+        }
+        noncePrefix16.withUnsafeBytes { nonceBuf in
+            for i in 0..<4 {
+                state[12 + i] = loadLE32(nonceBuf, offset: i * 4)
+            }
+        }
+
+        for _ in 0..<10 {
+            quarterRound(&state, 0, 4, 8, 12)
+            quarterRound(&state, 1, 5, 9, 13)
+            quarterRound(&state, 2, 6, 10, 14)
+            quarterRound(&state, 3, 7, 11, 15)
+
+            quarterRound(&state, 0, 5, 10, 15)
+            quarterRound(&state, 1, 6, 11, 12)
+            quarterRound(&state, 2, 7, 8, 13)
+            quarterRound(&state, 3, 4, 9, 14)
+        }
+
+        var out = [UInt8](repeating: 0, count: 32)
+        defer { out.withUnsafeMutableBytes(SecureBytes.erase) }
+        let outputWords = [state[0], state[1], state[2], state[3], state[12], state[13], state[14], state[15]]
+        for (idx, word) in outputWords.enumerated() {
+            let base = idx * 4
+            out[base] = UInt8(truncatingIfNeeded: word)
+            out[base + 1] = UInt8(truncatingIfNeeded: word >> 8)
+            out[base + 2] = UInt8(truncatingIfNeeded: word >> 16)
+            out[base + 3] = UInt8(truncatingIfNeeded: word >> 24)
+        }
+        return SymmetricKey(data: out)
     }
 
     private static func sealAEAD(
@@ -394,6 +500,22 @@ public enum COSEEncrypt0 {
             do {
                 let chachaNonce = try ChaChaPoly.Nonce(data: nonce)
                 let box = try ChaChaPoly.seal(plaintext, using: key, nonce: chachaNonce, authenticating: aad)
+                var combined = Data(capacity: box.ciphertext.count + box.tag.count)
+                combined.append(box.ciphertext)
+                combined.append(box.tag)
+                return combined
+            } catch {
+                throw CryptoError.encryptionFailed
+            }
+
+        case .xchacha20Poly1305:
+            do {
+                guard nonce.count == 24 else { throw CryptoError.invalidEncString }
+                let subkey = try hchacha20(key: key, noncePrefix16: Data(nonce.prefix(16)))
+                var ietfNonce = Data([0, 0, 0, 0])
+                ietfNonce.append(contentsOf: nonce.suffix(8))
+                let chachaNonce = try ChaChaPoly.Nonce(data: ietfNonce)
+                let box = try ChaChaPoly.seal(plaintext, using: subkey, nonce: chachaNonce, authenticating: aad)
                 var combined = Data(capacity: box.ciphertext.count + box.tag.count)
                 combined.append(box.ciphertext)
                 combined.append(box.tag)
@@ -434,6 +556,19 @@ public enum COSEEncrypt0 {
                 let chachaNonce = try ChaChaPoly.Nonce(data: nonce)
                 let box = try ChaChaPoly.SealedBox(nonce: chachaNonce, ciphertext: ciphertext, tag: tag)
                 return try ChaChaPoly.open(box, using: key, authenticating: aad)
+            } catch {
+                throw CryptoError.decryptionFailed
+            }
+
+        case .xchacha20Poly1305:
+            do {
+                guard nonce.count == 24 else { throw CryptoError.invalidEncString }
+                let subkey = try hchacha20(key: key, noncePrefix16: Data(nonce.prefix(16)))
+                var ietfNonce = Data([0, 0, 0, 0])
+                ietfNonce.append(contentsOf: nonce.suffix(8))
+                let chachaNonce = try ChaChaPoly.Nonce(data: ietfNonce)
+                let box = try ChaChaPoly.SealedBox(nonce: chachaNonce, ciphertext: ciphertext, tag: tag)
+                return try ChaChaPoly.open(box, using: subkey, authenticating: aad)
             } catch {
                 throw CryptoError.decryptionFailed
             }

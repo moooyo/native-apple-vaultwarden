@@ -11,26 +11,40 @@ public struct CredentialKey: Sendable {
         case rs256(RSAPrivateKeyBox)
     }
 
-    /// Thread-safe wrapper around an in-memory RSA `SecKey` pair that zeroes its PKCS#8 buffer on `deinit`.
+    /// Thread-safe wrapper around an in-memory RSA `SecKey` pair that zeroes its PKCS#8 and
+    /// canonical PKCS#1 buffers on `deinit`.
     private final class RSAPrivateKeyBox: @unchecked Sendable {
         let privateKey: SecKey
         let publicKey: SecKey
         private var pkcs8Bytes: [UInt8]
+        private var pkcs1Bytes: [UInt8]
         let coseKey: COSEKey
 
         var pkcs8Representation: Data {
             Data(pkcs8Bytes)
         }
 
-        init(privateKey: SecKey, publicKey: SecKey, pkcs8Representation: Data, coseKey: COSEKey) {
+        var pkcs1Representation: Data {
+            Data(pkcs1Bytes)
+        }
+
+        init(
+            privateKey: SecKey,
+            publicKey: SecKey,
+            pkcs8Representation: Data,
+            pkcs1Representation: Data,
+            coseKey: COSEKey
+        ) {
             self.privateKey = privateKey
             self.publicKey = publicKey
             self.pkcs8Bytes = Array(pkcs8Representation)
+            self.pkcs1Bytes = Array(pkcs1Representation)
             self.coseKey = coseKey
         }
 
         deinit {
             pkcs8Bytes.withUnsafeMutableBytes(SecureBytes.erase)
+            pkcs1Bytes.withUnsafeMutableBytes(SecureBytes.erase)
         }
     }
 
@@ -62,6 +76,27 @@ public struct CredentialKey: Sendable {
             return ASN1DER.encodeEd25519PKCS8(seed: seed)
         case .rs256(let box):
             return box.pkcs8Representation
+        }
+    }
+
+    /// Canonical private key material invariant to PKCS#8 v1/v2 wrapper differences:
+    /// - ES256: 32-byte raw P-256 scalar
+    /// - EdDSA: 32-byte raw Ed25519 seed
+    /// - RS256: canonical PKCS#1 `RSAPrivateKey` DER
+    ///
+    /// Callers MUST zero the returned mutable buffer with `SecureBytes.erase` after use.
+    var canonicalPRFKeyMaterial: Data {
+        switch storage {
+        case .es256(let key):
+            var copy = Data()
+            copy.append(key.rawRepresentation)
+            return copy
+        case .edDSA(let key):
+            var copy = Data()
+            copy.append(key.rawRepresentation)
+            return copy
+        case .rs256(let box):
+            return box.pkcs1Representation
         }
     }
 
@@ -121,17 +156,38 @@ public struct CredentialKey: Sendable {
 
         switch info.algorithmOID {
         case ASN1DER.oidECPublicKey:
-            guard info.version == 0,
+            guard info.version == 0 || info.version == 1,
                   let paramOID = info.parameterOID,
                   paramOID == ASN1DER.oidPrime256v1
             else {
                 throw Fido2Error.invalidKey
             }
             let key: P256.Signing.PrivateKey
-            do {
-                key = try P256.Signing.PrivateKey(derRepresentation: der)
-            } catch {
-                throw Fido2Error.invalidKey
+            if info.version == 0 {
+                do {
+                    key = try P256.Signing.PrivateKey(derRepresentation: der)
+                } catch {
+                    throw Fido2Error.invalidKey
+                }
+            } else {
+                // RFC 5958 v2 EC PrivateKeyInfo: re-wrap the inner SEC1 ECPrivateKey as canonical v1
+                // and verify optional [1] publicKey when present.
+                var v1DER = ASN1DER.encodeECP256PKCS8V1(ecPrivateKeyDER: info.privateKeyOctets)
+                defer { v1DER.withUnsafeMutableBytes(SecureBytes.erase) }
+                do {
+                    key = try P256.Signing.PrivateKey(derRepresentation: v1DER)
+                } catch {
+                    throw Fido2Error.invalidKey
+                }
+                if let optionalPubKey = info.optionalPublicKey {
+                    let expectedX963 = key.publicKey.x963Representation
+                    guard optionalPubKey.count == expectedX963.count + 1,
+                          optionalPubKey.first == 0x00,
+                          optionalPubKey.dropFirst().elementsEqual(expectedX963)
+                    else {
+                        throw Fido2Error.invalidKey
+                    }
+                }
             }
             self.storage = .es256(key)
 
@@ -159,7 +215,10 @@ public struct CredentialKey: Sendable {
             self.storage = .edDSA(key)
 
         case ASN1DER.oidRSAEncryption:
-            guard info.version == 0, info.parameterOID == nil else {
+            // RFC 3447 / RFC 5958: rsaEncryption AlgorithmIdentifier requires ASN.1 NULL parameter.
+            guard (info.version == 0 || info.version == 1),
+                  info.parameterOID == nil,
+                  info.hasNullParameter else {
                 throw Fido2Error.invalidKey
             }
             let attributes: [CFString: Any] = [
@@ -254,6 +313,7 @@ public struct CredentialKey: Sendable {
                 privateKey: privateKey,
                 publicKey: publicKey,
                 pkcs8Representation: pkcs8,
+                pkcs1Representation: pkcs1Private,
                 coseKey: coseKey
             )
         }
@@ -406,6 +466,23 @@ enum ASN1DER {
         var curvePrivateKey = encodeTLV(tag: tagOctetString, content: seed)
         defer { curvePrivateKey.withUnsafeMutableBytes(SecureBytes.erase) }
         var privateKeyField = encodeTLV(tag: tagOctetString, content: curvePrivateKey)
+        defer { privateKeyField.withUnsafeMutableBytes(SecureBytes.erase) }
+        var body = Data()
+        defer { body.withUnsafeMutableBytes(SecureBytes.erase) }
+        body.append(version)
+        body.append(algID)
+        body.append(privateKeyField)
+        return encodeTLV(tag: tagSequence, content: body)
+    }
+
+    /// Wraps an inner SEC1 `ECPrivateKey` DER blob in canonical RFC 5208 v1 PKCS#8 `PrivateKeyInfo` DER for P-256.
+    static func encodeECP256PKCS8V1(ecPrivateKeyDER: Data) -> Data {
+        let version = encodeTLV(tag: tagInteger, content: [0x00])
+        var algBody = Data()
+        algBody.append(encodeTLV(tag: tagObjectIdentifier, content: oidECPublicKey))
+        algBody.append(encodeTLV(tag: tagObjectIdentifier, content: oidPrime256v1))
+        let algID = encodeTLV(tag: tagSequence, content: algBody)
+        var privateKeyField = encodeTLV(tag: tagOctetString, content: ecPrivateKeyDER)
         defer { privateKeyField.withUnsafeMutableBytes(SecureBytes.erase) }
         var body = Data()
         defer { body.withUnsafeMutableBytes(SecureBytes.erase) }

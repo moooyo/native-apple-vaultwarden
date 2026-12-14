@@ -32,7 +32,8 @@ final class VaultReadConnectionPool: Sendable {
         var available: [PooledConnection] = []
         var inFlightCount: Int = 0
         var waiters: [CheckedContinuation<PooledConnection, any Error>] = []
-        var closeWaiters: [DispatchSemaphore] = []
+        var asyncCloseWaiters: [CheckedContinuation<Void, Never>] = []
+        var syncCloseWaiters: [DispatchSemaphore] = []
     }
 
     let poolSize: Int
@@ -60,7 +61,7 @@ final class VaultReadConnectionPool: Sendable {
     }
 
     deinit {
-        suspendAndClose()
+        closeSynchronouslyForDeinit()
     }
 
     /// Executes `body` with exclusive access to a pooled read-only SQLCipher connection and its
@@ -80,9 +81,47 @@ final class VaultReadConnectionPool: Sendable {
         }
     }
 
-    /// Drains any in-flight reads, finalizes every pooled statement cache, and closes all pooled
-    /// SQLCipher read handles cleanly. Safe to call repeatedly.
-    func suspendAndClose() {
+    /// Asynchronously drains any in-flight reads without blocking Swift's cooperative thread pool,
+    /// finalizes every pooled statement cache, and closes all pooled SQLCipher read handles cleanly.
+    func suspendAndClose() async {
+        let (toClose, pendingWaiters, hasInFlight): (
+            [PooledConnection],
+            [CheckedContinuation<PooledConnection, any Error>],
+            Bool
+        ) = state.withLock { s in
+            s.isClosed = true
+            let idle = s.available
+            s.available.removeAll(keepingCapacity: false)
+            let queued = s.waiters
+            s.waiters.removeAll(keepingCapacity: false)
+            return (idle, queued, s.inFlightCount > 0)
+        }
+
+        for waiter in pendingWaiters {
+            waiter.resume(throwing: VaultStorageError.suspended)
+        }
+        for connection in toClose {
+            connection.close()
+        }
+
+        if hasInFlight {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                let shouldResumeImmediately: Bool = state.withLock { s in
+                    if s.inFlightCount == 0 {
+                        return true
+                    }
+                    s.asyncCloseWaiters.append(continuation)
+                    return false
+                }
+                if shouldResumeImmediately {
+                    continuation.resume()
+                }
+            }
+        }
+    }
+
+    /// Synchronous teardown strictly for `deinit` (never invoked from async actors).
+    func closeSynchronouslyForDeinit() {
         let (toClose, pendingWaiters, drainSemaphore): (
             [PooledConnection],
             [CheckedContinuation<PooledConnection, any Error>],
@@ -97,7 +136,7 @@ final class VaultReadConnectionPool: Sendable {
             let sem: DispatchSemaphore?
             if s.inFlightCount > 0 {
                 let created = DispatchSemaphore(value: 0)
-                s.closeWaiters.append(created)
+                s.syncCloseWaiters.append(created)
                 sem = created
             } else {
                 sem = nil
@@ -115,8 +154,8 @@ final class VaultReadConnectionPool: Sendable {
     }
 
     /// Reopens all pooled read-only SQLCipher handles after a prior `suspendAndClose()`.
-    func reopen(openPath: String, passphrase: Data) throws {
-        suspendAndClose()
+    func reopen(openPath: String, passphrase: Data) async throws {
+        await suspendAndClose()
         let opened = try Self.openConnections(
             openPath: openPath,
             passphrase: passphrase,
@@ -152,7 +191,7 @@ final class VaultReadConnectionPool: Sendable {
     private func release(_ connection: PooledConnection) {
         enum Action {
             case handoff(CheckedContinuation<PooledConnection, any Error>)
-            case close([DispatchSemaphore])
+            case close([CheckedContinuation<Void, Never>], [DispatchSemaphore])
             case returned
         }
 
@@ -160,11 +199,13 @@ final class VaultReadConnectionPool: Sendable {
             if s.isClosed {
                 s.inFlightCount = max(0, s.inFlightCount - 1)
                 if s.inFlightCount == 0 {
-                    let sems = s.closeWaiters
-                    s.closeWaiters.removeAll(keepingCapacity: false)
-                    return .close(sems)
+                    let asyncWaiters = s.asyncCloseWaiters
+                    s.asyncCloseWaiters.removeAll(keepingCapacity: false)
+                    let syncWaiters = s.syncCloseWaiters
+                    s.syncCloseWaiters.removeAll(keepingCapacity: false)
+                    return .close(asyncWaiters, syncWaiters)
                 }
-                return .close([])
+                return .close([], [])
             }
             if !s.waiters.isEmpty {
                 let next = s.waiters.removeFirst()
@@ -178,9 +219,12 @@ final class VaultReadConnectionPool: Sendable {
         switch action {
         case .handoff(let waiter):
             waiter.resume(returning: connection)
-        case .close(let semaphores):
+        case .close(let asyncWaiters, let syncWaiters):
             connection.close()
-            for sem in semaphores {
+            for waiter in asyncWaiters {
+                waiter.resume()
+            }
+            for sem in syncWaiters {
                 sem.signal()
             }
         case .returned:

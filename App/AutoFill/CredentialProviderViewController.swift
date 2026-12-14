@@ -290,6 +290,8 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                     )
                 )
 
+                var pkcs8Bytes = regResult.credentialKey.pkcs8Representation
+                defer { pkcs8Bytes.withUnsafeMutableBytes(SecureBytes.erase) }
                 let staged = StagedPasskeyRegistration(
                     id: UUID().uuidString.lowercased(),
                     accountID: activeLease.accountID,
@@ -301,7 +303,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                     userDisplayName: identity.userName,
                     credentialID: regResult.credentialId,
                     algorithm: selectedAlgorithm.rawValue,
-                    pkcs8PrivateKeyBase64URL: Base64URL.encode(regResult.credentialKey.pkcs8Representation),
+                    pkcs8PrivateKeyBase64URL: Base64URL.encode(pkcs8Bytes),
                     creationDate: Date()
                 )
 

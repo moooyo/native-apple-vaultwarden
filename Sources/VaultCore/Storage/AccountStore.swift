@@ -70,8 +70,14 @@ extension VaultDatabase {
             api_url = COALESCE(excluded.api_url, account.api_url),
             kdf_type = COALESCE(excluded.kdf_type, account.kdf_type),
             kdf_iterations = COALESCE(excluded.kdf_iterations, account.kdf_iterations),
-            kdf_memory = COALESCE(excluded.kdf_memory, account.kdf_memory),
-            kdf_parallelism = COALESCE(excluded.kdf_parallelism, account.kdf_parallelism),
+            kdf_memory = CASE
+                WHEN excluded.kdf_type = 0 THEN NULL
+                ELSE COALESCE(excluded.kdf_memory, account.kdf_memory)
+            END,
+            kdf_parallelism = CASE
+                WHEN excluded.kdf_type = 0 THEN NULL
+                ELSE COALESCE(excluded.kdf_parallelism, account.kdf_parallelism)
+            END,
             revision_date = COALESCE(excluded.revision_date, account.revision_date),
             security_stamp = COALESCE(excluded.security_stamp, account.security_stamp),
             enc_user_key = COALESCE(excluded.enc_user_key, account.enc_user_key),

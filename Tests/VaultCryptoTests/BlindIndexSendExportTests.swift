@@ -483,5 +483,15 @@ struct BlindIndexSendExportTests {
         #expect(throws: PasswordProtectedExportError.unsupportedIterations) {
             _ = try PasswordProtectedExport.decrypt(badMemoryData, password: password)
         }
+
+        // Excessive combined Argon2id work (iterations * memory > 4096 MiB-passes) maps to
+        // PasswordProtectedExportError.unsupportedIterations rather than leaking raw CryptoError.
+        var excessiveWork = json!
+        excessiveWork["kdfIterations"] = 100
+        excessiveWork["kdfMemory"] = 100
+        let excessiveWorkData = try JSONSerialization.data(withJSONObject: excessiveWork)
+        #expect(throws: PasswordProtectedExportError.unsupportedIterations) {
+            _ = try PasswordProtectedExport.decrypt(excessiveWorkData, password: password)
+        }
     }
 }
