@@ -1,73 +1,31 @@
 # OpenVault Architecture
 
-OpenVault is a native Swift 6.2 client for self-hosted Vaultwarden and Bitwarden-compatible servers across **macOS 26.0**, **iOS 26.0**, and **iPadOS 26.0**.
+OpenVault is a native Swift 6.2 password manager client for self-hosted Vaultwarden and Bitwarden-compatible servers across **macOS 26.0**, **iOS 26.0**, and **iPadOS 26.0**. It implements the Bitwarden client protocol directly without embedding the Bitwarden SDK, targets personal-vault scale (≤ 5,000 items), and enforces strict Swift 6 concurrency with zero compiler macro plugins and zero `swift-syntax` dependencies.
 
-This is an implementation overview, not a release certificate. See the [v4 design record](ARCHITECTURE_V4_REDESIGN.md), [v5 contract](ARCHITECTURE_V5.md), [delivery gates](V5_DELIVERY.md) and [observed results and open work](V5_EVIDENCE.md).
+This document describes the **current implemented architecture**. Historical design proposals and qualification logs live under [Historical Design Records](#historical-design-records).
 
-**Convergence.** See the [original findings](V5_EVIDENCE.md#convergence-review--2026-12-14), [convergence plan](V5_CONVERGENCE.md) and [version-specific interoperability matrix](V5_INTEROP.md). R8–R10 now have permanent regression tests. The [post-convergence review](V5_EVIDENCE.md#post-convergence-review--2026-12-15) found exceptions involving in-flight successors, search coverage, status reads and scope isolation. The [K–Q decision record](V5_CONSISTENCY.md) defines R11–R15. See [qualification evidence](V5_EVIDENCE.md#consistency-hardening--2026-12-15) for the tested scope and remaining gates.
+---
 
-**Simplification plan (Option C + Follow-Up Slimming — completed).** The cancelled host schema 12 proposal and its isolated storage prototypes were superseded by the [v5 simplification record](V5_SIMPLIFICATION.md). The host stays on schema 11. The secondary SQLCipher FTS5 search database has been replaced with `InMemoryVaultIndex` (built lazily on unlock, refreshed via `contentHash` diffs, wiped on lock/sign-out). Sends and all Folder operations (including bulk import folder creation) are online-only direct server calls, making the outbox and `entity_binding` pipeline strictly Cipher-only. General outbox suffix folding (`OutboxSuffix`), field-level encrypted 3-way merge (`CipherThreeWayMerger`), AutoFill `.ovdel` delta overlays and `projection_change` journals, the multi-lane fair-scheduling worker pool, 6-source `SyncStatusObservation` sampling, and 20k-scale paged streaming export have all been removed in favor of simpler personal-vault designs (≤ 5,000 items). Cipher pre-head lifecycle ancestors (R17), sync status execution ordering and incremental push isolation (R20/R24), bounded 8-round uncertain-create verification backoff and parking (R21), and open-time `user_version` / no-create-on-reopen guards remain implemented and verified.
+## 1. Module & Trust-Boundary Architecture
 
-**Revision identity.** The host retains the original [wire timestamp](../Sources/VaultPrimitives/Protocol/RevisionTimestamp.swift) through cache rewrites, command preparation, acknowledgements and conflict checks. Dates used for presentation are not concurrency tokens. The host orders mixed precision and offsets with a separate chronological key. This [fix and storage review](V5_EVIDENCE.md#revision-fidelity-and-storage-review--2026-12-15) requires no database migration and does not certify account-marker freshness.
-
-## Ownership and recovery
-
-**Accounts.** The host allocates a local account for a profile and server subject. Profiles are currently matched on normalized base, identity and API URLs. Changing that tuple selects a different profile; there is no implicit move of pending work. The host stages private network settings in the inactive Keychain slot, reads them back, then switches a versioned SQLCipher preference. Missing or mismatched required secrets stop configuration loading. Signing out revokes access but retains encrypted data. Removing a settled account rechecks its session, revision, inbox, unfinished imports and uploads, then records cleanup work before deleting the binding.
-
-**Explicit relocation.** A five-minute local preview binds one active, unlocked account to a normalized destination, the source session and revision, and a snapshot of pending work. Only personal item creates without unresolved attempts may follow. Other mutations, uploads, incomplete imports and staged or quarantined extension events block the switch. Ordinary sign-in never enters this path. After explicit approval, a provisional password login (with 2FA if needed) uses only new network settings. The destination must match the original subject, email, protected user key and unwrapped user key. A read-only sync checks coverage and revision dates without applying remote deletions. The user must trust the reviewed endpoints before sending login data; continuity checks are not proof of server ownership.
-
-The writer rechecks the preview before fencing the old lease. One SQLCipher transaction switches the binding, account, session and network version, clears the sync watermark and resets independent AutoFill. A shared profile splits only the selected binding. No transaction spans remote I/O. A durable cleanup marker lets the next sign-in or unlock reopen the retained inbox and erase the inactive Keychain slot using the committed configuration pointer. An interrupted cutover can leave the account locked and require reauthentication, not an automatic retry of the move.
-
-**Writes.** The host has one SQLCipher writer. Personal item writes, their blind indexes, queued cipher commands, applicable import receipts and `vault_revision` updates share a transaction. Nested savepoints restore revision bookkeeping on rollback. Schema 11 keeps local Cipher IDs as permanent working keys; Folders and Sends are online-only and always use server-assigned IDs. A cipher create acknowledgement inserts an immutable `entity_binding` scoped by account, updates the confirmed base and consumes the command in one transaction. A later edit retains its body and target. A pending deletion binds the target without restoring the item. Local cipher references in commands, attachments, recent use, blind indexes, AutoFill snapshots and import receipts do not need an ID swap. A short delivery window allows fast acknowledgements to share the refresh. A stalled request does not hold the writer. Acknowledgements are checked against the dispatch attempt and signed-in session. Unknown creates are not automatically posted again. Recovery conservatively parks interrupted updates and deletes for review.
-
-**Command ownership.** A claim freezes the cipher operation, encrypted body, target, parent folder reference and pre-head ancestor. [OutboxStore](../Sources/VaultCore/Storage/OutboxStore.swift) performs only minimal lossless Cipher-only tail coalescing on unattempted rows. A known non-effect can be retired in favor of a new command with a fresh identity and the same retry floor; an ambiguous request cannot. A successful receipt must consume the matching attempt in the same writer transaction. A conflicting head and its successor can require separate review. A collection change waits for verified membership and permissions, and never updates working access before confirmation.
-
-**Protocol IDs.** Remotely discovered ciphers, folders, and Sends use their original server IDs directly. Only locally created offline ciphers have no confirmed remote target until their POST response or a unique, clean reconciliation binds `local_id -> server_id`. Translate cipher mutation targets at dispatch, and translate incoming cipher rows before comparing pending work or inferring deletions. A remote cipher ID colliding with an unrelated reserved local cipher key is a conflict, not permission to merge. Uncertain echoes remain deferred when matching is ambiguous. Profiles and accounts have separate namespaces. A binding can outlive the working row so queued deletions still have a destination. A previously remapped development store needs a separately approved conversion; schema 11 rejects that case without replacing the store.
-
-**File transfers.** The upload journal introduced in schema 10 stages the protocol ciphertext in SQLCipher chunks of at most 512 KiB. The host records a job as ready only after checking its byte count and chunk sequence. The journal excludes source paths, signed upload URLs, plaintext passwords and unwrapped keys. An opaque proof encrypted under the account key checks that an unlocked account still owns the job. Reopening removes only unaccepted staging rows. Signing out retains accepted jobs; an unsettled job blocks removal.
-
-The host records reservation and binary dispatch separately before network I/O. A definite pre-connect failure permits manual continuation from the last safe step. A prior direct reservation must still match the remote owner and encrypted file metadata before upload. A protected attachment requires a new reprompt on resume. A response lost during attachment upload requires a unique matching attachment and a byte-for-byte comparison with downloaded ciphertext. A file Send listing alone never proves binary upload. Unknown Send outcomes remain blocked, including after explicit local discard; the user can still revoke the remote Send separately. Azure URLs are used in memory only. There is no partial-byte transport resume, automatic retry of ambiguous POSTs, or automatic remote deletion after upload failure.
-
-**Publishing.** Each account has a single-flight, revision-driven [ProjectionCoordinator](../Sources/VaultCore/Core/ProjectionCoordinator.swift) reconciling four external targets (`autofillSnapshot`, `autofillRecents`, `sshIdentities`, `osCredentialStore`) whenever `requiredRevision > appliedRevision`. Only a successful full atomic publication advances `projection_cursor`. System suggestion updates are serialized across accounts. [AutoFillSnapshotStore](../Sources/VaultAutoFillEngine/SecurityBridge/AutoFillSnapshotStore.swift) atomically writes single-file AES-256-GCM `.ovsnap v3` snapshots with two-generation lock-free GC and a hot `recents.ovrec` usage sidecar (no `.ovdel` delta overlays or `projection_change` journal). Extension events are staged separately from remote delivery. Foreground recovery is required when iOS does not grant background execution.
-
-**Search and overview.** [InMemoryVaultIndex](../Sources/VaultCore/Storage/InMemoryVaultIndex.swift) provides per-account unlocked browsing, filtering, sorting, pagination, `VaultOverview` aggregation, and relevance-ranked substring/CJK/short-token search directly in memory without a secondary SQLCipher search database. It enforces `SearchIndexDocumentBuilder`'s strict secret-exclusion allowlist (passwords, TOTP seeds, CVV, full card numbers, SSN/passport/license numbers, SSH private keys, hidden custom fields, and `reprompt != 0` notes/fields are never indexed). The index builds lazily on first unlocked query, refreshes incrementally against `VaultDatabase.committedSearchRevision(accountID:)` via `contentHash` diffs (decrypting only changed ciphers), and is wiped immediately on lock, sign-out, account removal, or session lease change.
-
-**Bulk work.** Import planning checks record sizes and destination ownership. Folder creation during bulk import executes online directly against Vaultwarden and records a durable `import_folder_receipt` mapping to the server folder ID for safe resumption; cipher batches commit locally in bounded transactions (up to 250 items) guarded by `import_row_receipt` and durable checkpoints. Personal vault export verifies the master password and session lease, reads active personal folders and non-trashed personal ciphers in a single SQLCipher turn, decrypts and encodes via the formatters (`BitwardenJSONTransfer` / `CSVTransfer`), and atomically writes a `0600` backup-excluded temporary file tracked by `TransferExportStagingRegistry` (released on completion, cancellation, lock, sign-out, or startup sweep).
-
-## Sync decisions and recovery
-
-**Pull authority.** The [pull reconciler](../Sources/VaultCore/Sync/SyncEngine+Pull.swift) distinguishes missing, null, malformed, paged and complete inventories. The [writer](../Sources/VaultCore/Storage/SyncCommitStore.swift) checks scope evidence before allowing replacements or omission deletes. A rejected or incomplete pull leaves no global revision shortcut; the next sync must fetch data even at an unchanged server revision. Concurrent remote edits, revoked edit permissions, lifecycle transitions (compared against the head command's pre-head ancestor for R17), or remote deletions fail closed by parking `.updateConflict` for explicit **Use Server** / **Keep Local Copy** resolution. Top-level item and login fields outside the modeled set and known server metadata make the item read-only.
-
-**Dispatch evidence.** A complete pull and a safe operation are different facts. The [claim policy](../Sources/VaultCore/Sync/DeliveryEvidence.swift) checks the initiating permit and current input in the writer. A partial inventory may authorize an independently verified personal cipher operation but never supplies an absent target, an inferred organization right or a global watermark. A fast local save cannot clear the durable rescan obligation. Incomplete evidence defers work without allocating an attempt. Unknown creates require separate reconciliation, not a retry of the POST, and automatic verification backs off exponentially across 8 rounds before parking (R21).
-
-**Session and route.** The host binds sync work to the originating lease, profile, subject and versioned network configuration. Full and incremental writes, key-change parking, attempt transitions, conflict review and upload receipts check their context in the writer. Background resume renews the generation for still-unlocked accounts. A replacement writer recovers interrupted claims without relying on an app restart. A changed wrapped key is a reason to pause, not proof of a different unwrapped key.
-
-**Scheduling.** The [account supervisor](../Sources/VaultCore/Sync/AccountSyncSupervisor.swift) combines compatible requests still waiting to start. A hint arriving during an active pull requires a later pass. A separate network gate leaves local commits available during remote I/O. The host admits up to four delivery lanes, at most two for binary work and one of each kind per account. Commands within an account remain serial. A timer only wakes the scheduler: the writer checks the deadline, command snapshot and same-entity predecessor in the claim transaction. One unresolved entity need not stop other entities. A committed pull can report interrupted delivery, and neither result acknowledges OS publication. CPU- and I/O-intensive synchronous work (KDF, file encryption, transfer parsing) runs on the lightweight lock-bounded [NonCooperativeWorkerPool](../Sources/VaultCore/Core/NonCooperativeWorkerPool.swift) off Swift's cooperative thread pool.
-
-**Derived coverage.** `InMemoryVaultIndex` tracks a durable `searchRequiredRevision` distinct from external target cursors (`autofillSnapshot`, `autofillRecents`, `sshIdentities`, `osCredentialStore`). Folder, pending-issue, and organization changes invalidate the in-memory index at commit; recent-use-only transactions do not force search refreshes. The host publishes only committed revision numbers to readers; rollback and close never expose uncommitted coverage.
-
-**Status.** The [status reducer](../Sources/VaultCoreAPI/SyncStatusReport.swift) reduces concrete pull outcome, pending/conflicted outbox rows, pending file uploads, rescan obligation, and AutoFill handoff inbox state into a truthful `SyncStatusReport`. [SyncStatusViewModel](../Sources/VaultUI/ViewModels/SyncStatusViewModel.swift) enforces monotonic `syncExecutionSequence` fencing, clears `lastOutcome` synchronously before full/manual sync suspension, and isolates `SyncOutcome.isIncremental` push updates so narrow pushes cannot overwrite full-sync status or timestamps (R20/R24). Settings, the status view and handoff feedback never infer complete synchronization from a clean pull alone.
-
-## 5-Library Module Dependency Graph
-
-OpenVault organizes all domain and UI logic into **5 SwiftPM libraries** plus **1 internal C target**, targeting **iOS 26.0 / macOS 26.0** with zero compiler macro plugins and zero `swift-syntax` dependency:
+OpenVault splits all domain, cryptographic, AutoFill, and UI code into **5 SwiftPM libraries** and **1 vendored C target**:
 
 ```text
                          ┌───────────────────────┐
-                         │        CArgon2        │  Vendored upstream phc-winner-argon2
+                         │        CArgon2        │  Vendored phc-winner-argon2
                          └───────────┬───────────┘  (20190702, pthreads + NEON)
                                      ▼
                          ┌───────────────────────┐
-                         │    VaultPrimitives    │  Pure Crypto, Fido2, Generators, Protocol
-                         │ (zero I/O, no SQLite) │  CipherEnvelope (incl. COSE Type 7), PSL,
-                         └─────┬───────────┬─────┘  Linear-Time Regex, EquivalentDomainMatcher
+                         │    VaultPrimitives    │  Pure Crypto, FIDO2, Generators,
+                         │ (zero I/O, no SQLite) │  CipherEnvelope (0–7), PSL, Regex,
+                         └─────┬───────────┬─────┘  Canonical Wire & Boundary DTOs
                                │           │
               ┌────────────────┘           └────────────────┐
               ▼                                             ▼
 ┌───────────────────────────┐                 ┌───────────────────────────┐
 │       VaultCoreAPI        │                 │    VaultAutoFillEngine    │
 │  Redacted Service Contract│                 │  Zero-SQLCipher Keyring,  │
-│  Models, Errors, Patches  │                 │  Atomic .ovsnap v3,       │
+│  Models, SyncStatusReport │                 │  Atomic .ovsnap v3,       │
 └─────┬───────────────┬─────┘                 │  Multi-Account Lease,     │
       │               │                       │  ECIES Inbox, VaultReader │
       ▼               │                       └─────────────┬─────────────┘
@@ -76,35 +34,141 @@ OpenVault organizes all domain and UI logic into **5 SwiftPM libraries** plus **
 │ DesignSystem, │                        ▼
 │ VMs, SharedUI │          ┌───────────────────────────┐
 └───────────────┘          │         VaultCore         │  Privileged Domain Engine:
-                           │  VaultHub, AccountEngine, │  SQLCipher WAL, In-Memory Allowlist
-                           │  Cipher Outbox, SignalR,  │  Search, Homelab TLS/mTLS/Headers,
-                           │  Transfer, Audit, SSHAgent│  ASCredentialIdentityPublisher
+                           │  VaultContainer (Hub),    │  SQLCipher 4.17.0 WAL,
+                           │  AccountEngine, SyncEngine│  InMemoryVaultIndex,
+                           │  Cipher Outbox, SignalR,  │  Homelab TLS/mTLS/Headers,
+                           │  Transfer, Audit, SSHAgent│  CredentialIdentityPublisher
                            └───────────────────────────┘
 ```
 
-### Module Responsibilities
+### Library Responsibilities
 
-| Module | Dependencies | Security Role & Key Contents |
+| Library | Dependencies | Role & Key Components |
 | :--- | :--- | :--- |
-| **`CArgon2`** | None | Unmodified upstream `phc-winner-argon2` (`20190702`) compiled with `pthreads` lane parallelism and Apple Silicon NEON vectorization. |
-| **`VaultPrimitives`** | `CArgon2` | Pure value-type foundation with zero filesystem/network/SQLCipher dependencies: `SecretBox` (`~Copyable` zeroing buffers), `SymmetricCrypto`, `RSACrypto`, `CipherEnvelope` (Types `0`–`6` + Type `7` `COSE_Encrypt0` XChaCha20-Poly1305 / `COSE_Key`), `PublicSuffixList` (UTS #46 IDNA compiled trie), `EquivalentDomainMatcher`, linear-time Thompson NFA/DFA regex matcher, `Fido2` WebAuthn L3 (ES256/EdDSA/RS256, CTAP2 SHA-256 `prf`), `PasswordGenerator` / `PassphraseGenerator` / `UsernameGenerator` / `TOTP`, and canonical wire + redacted boundary DTOs. |
-| **`VaultCoreAPI`** | `VaultPrimitives` | Redacted `VaultCoreServicing` protocol family (`VaultAuthServicing`, `VaultCipherServicing`, `VaultFolderServicing`, `VaultSyncServicing`, `VaultToolsServicing`, `VaultSSHServicing`), `SyncStatusReport`, `HomelabNetworkConfig` / `HomelabNetworkConfigPatch`, `CipherSummary` / `CipherDetailView` / `CipherEditDraft` / `CipherPatch`, and `VaultCoreError`. |
-| **`VaultAutoFillEngine`** | `VaultPrimitives` | Least-privilege security substrate with **zero SQLCipher** and **zero network**: multi-account `VaultKeyring`, Data Protection `KeychainBridge`, Core-private `SessionTokenStoring` (`KeychainSessionTokenStore` with `HomelabSecretBundle`), multi-account `LockFreeAutoFillLease` & 4-slot `ConditionalPasskeyUpgradeTicketStore`, atomic `.ovsnap v3` `AutoFillSnapshotStore`, `recents.ovrec`, unique-UUID P-256 ECIES `AutoFillEventInbox`, and streaming `VaultReader`. |
-| **`VaultCore`** | `VaultPrimitives`, `VaultCoreAPI`, `VaultAutoFillEngine`, `SQLCipher` | Privileged domain engine: `VaultHub` (`VaultContainer`) + per-account `AccountEngine` actors, `AccountSessionActor` FSM, SQLCipher 4.17.0 single-writer `VaultDatabase`, unlocked allowlist `InMemoryVaultIndex` (case/diacritic-folded + CJK zero-secret search), `BitwardenAPIClient` + `AuthMiddleware` + per-account Homelab TLS/mTLS/CA/SPKI/custom headers, `SignalRClient` + `RealtimePushCoordinator`, `SyncEngine` (incremental sync, Cipher-only outbox, fail-closed conflict parking, DB-hydrated `MultiAccountIdentityCoordinator`), `VaultTransfer` (resumable imports + single-pass personal export), `VaultAudit`, and in-process `SSHAgentServer`. |
-| **`VaultUI`** | `VaultPrimitives`, `VaultCoreAPI` | Zero-privilege presentation layer unifying design tokens (`VaultTokens`, `GlassResolution`, `OTPRingMath`, `PasswordStrengthStyle`, `VaultMotion`), `@MainActor @Observable` view models (with opt-in `showWebsiteIcons = false` default), canonical cross-platform SwiftUI screens (`LoginScreen`, `SettingsScreen`, `HomelabNetworkSheet`, `ItemEditSheet`, `ItemDetailScreen`, `SyncStatusScreen`, `TransferScreen`, `AuditScreen`, `CodesScreen`, `GeneratorScreen`, `SendWorkspaceScreen`), and the merged `OpenVault_VaultUI` localization catalog (`en` & `zh-Hans`). |
+| **`CArgon2`** | None | Unmodified upstream `phc-winner-argon2` (`20190702`) built with `pthreads` lane parallelism and Apple Silicon NEON vectorization. |
+| **`VaultPrimitives`** | `CArgon2` | Pure value-type foundation with zero filesystem, network, or SQLCipher I/O: `SecretBox` (`~Copyable` zeroing buffers), `SymmetricCrypto`, `RSACrypto`, `CipherEnvelope` (Types `0`–`6` + Type `7` `COSE_Encrypt0` XChaCha20-Poly1305 / `COSE_Key`), `PublicSuffixList` (UTS #46 IDNA compiled trie), `EquivalentDomainMatcher`, linear-time Thompson NFA/DFA regex matcher, WebAuthn L3 `Fido2` (ES256/EdDSA/RS256, CTAP2 SHA-256 `prf`), password/passphrase/username/TOTP generators, `RevisionTimestamp`, and wire/boundary models. |
+| **`VaultCoreAPI`** | `VaultPrimitives` | Thin redacted boundary between host core and UI: `VaultCoreServicing` protocol family (`VaultAuthServicing`, `VaultCipherServicing`, `VaultFolderServicing`, `VaultSyncServicing`, `VaultToolsServicing`, `VaultSSHServicing`, `TransferExportServicing`), concrete `SyncStatusReport`, `FeatureCapabilities`, `HomelabNetworkConfig`, `CipherSummary` / `CipherDetailView` / `CipherPatch`, and `VaultCoreError`. Never exposes `PlaintextCipher` or raw key bytes. |
+| **`VaultAutoFillEngine`** | `VaultPrimitives` | Least-privilege security substrate linked by both the host app and AutoFill extensions with **zero SQLCipher** and **zero network**: `VaultKeyring`, Data Protection `KeychainBridge`, `SessionTokenStoring`, multi-account `LockFreeAutoFillLease`, 4-slot `ConditionalPasskeyUpgradeTicketStore`, atomic `.ovsnap v3` `AutoFillSnapshotStore` + `recents.ovrec`, P-256 ECIES `AutoFillEventInbox`, and streaming `VaultReader`. |
+| **`VaultCore`** | `VaultPrimitives`, `VaultCoreAPI`, `VaultAutoFillEngine`, `SQLCipher` | Privileged in-process domain engine: `VaultContainer` + per-account `AccountEngine` actors, `AccountSessionActor` FSM, single-writer SQLCipher `VaultDatabase`, unlocked allowlist `InMemoryVaultIndex`, `BitwardenAPIClient` + `AuthMiddleware` + per-account Homelab TLS/mTLS/CA/SPKI/headers, `SignalRClient` + `RealtimePushCoordinator`, `SyncEngine` (incremental pull, Cipher-only outbox, fail-closed conflict parking), `FileUploadRecovery`, `ProjectionCoordinator`, `Transfer` (import/export), `VaultAudit`, and macOS `SSHAgentServer`. |
+| **`VaultUI`** | `VaultPrimitives`, `VaultCoreAPI` | Zero-privilege presentation layer: `VaultTokens` design system, `@MainActor @Observable` ViewModels, cross-platform SwiftUI screens (`LoginScreen`, `UnlockScreen`, `ItemDetailScreen`, `ItemEditSheet`, `SyncStatusScreen`, `SendWorkspaceScreen`, `TransferScreen`, `AuditScreen`, `CodesScreen`, `GeneratorScreen`, `SettingsScreen`, `HomelabNetworkSheet`), and `Localizable.xcstrings` (`en` & `zh-Hans`). |
 
-## Platform Targets & Trust Boundaries (`Config/project.yml`)
+### Platform Targets (`Config/project.yml`)
 
-| Target | Bundle / Type | Linked Products | Entitlements & Trust Boundary |
+| Target | Product | Linked Libraries | Security Boundary |
 | :--- | :--- | :--- | :--- |
-| **`OpenVault`** (macOS) | `OpenVault.app` (`application`) | `VaultUI`, `VaultCore`, `VaultCoreAPI`, `VaultAutoFillEngine`, `VaultPrimitives` | App Sandbox, network client, user-selected files + app-scope bookmarks, App Group, Data Protection Keychain (process-private + shared). **Zero** `temporary-exception.*` entitlements. Runs `VaultHub` and sandbox-native `SSHAgentServer` in-process; embeds `OpenVaultAutoFill.appex`. |
-| **`OpenVault-iOS`** (iOS / iPadOS) | `OpenVault.app` (`application`) | `VaultUI`, `VaultCore`, `VaultCoreAPI`, `VaultAutoFillEngine`, `VaultPrimitives` | In-process `VaultHub` with iOS background SQLCipher suspension, backup-excluded private DB, `BGProcessingTask` inbox drain, App Group, Data Protection Keychain (process-private + shared), and embedded `OpenVaultAutoFill.appex`. |
-| **`OpenVaultAutoFill-macOS` / `-iOS`** | `OpenVaultAutoFill.appex` (`app-extension`) | `VaultAutoFillEngine`, `VaultUI`, `VaultPrimitives` | App Group + shared Data Protection Keychain only. **Zero** network entitlements, **zero** `VaultCore`, **zero** `SQLCipher`, **zero** access to Core's process-private Keychain access group. |
+| **`OpenVault`** (macOS) | `OpenVault.app` | `VaultUI`, `VaultCore`, `VaultCoreAPI`, `VaultAutoFillEngine`, `VaultPrimitives` | App Sandbox, Hardened Runtime, network client, user-selected files + bookmarks, App Group, process-private + shared Data Protection Keychain. **Zero** `temporary-exception.*` entitlements. Runs `VaultContainer` and sandbox-native `SSHAgentServer` in-process; embeds `OpenVaultAutoFill.appex`. |
+| **`OpenVault-iOS`** (iOS / iPadOS) | `OpenVault.app` | `VaultUI`, `VaultCore`, `VaultCoreAPI`, `VaultAutoFillEngine`, `VaultPrimitives` | In-process `VaultContainer` with background SQLCipher suspension, backup-excluded private DB, `BGProcessingTask` AutoFill inbox drain, App Group, process-private + shared Data Protection Keychain; embeds `OpenVaultAutoFill.appex`. |
+| **`OpenVaultAutoFill-macOS` / `-iOS`** | `OpenVaultAutoFill.appex` | `VaultAutoFillEngine`, `VaultUI`, `VaultPrimitives` | App Group + shared Data Protection Keychain only. **Zero** network entitlements, **zero** `VaultCore`, **zero** `SQLCipher`, and **zero** access to the host's process-private Keychain group. |
 
-## Automated Boundary & Release Verification
+---
 
-- **Static & Live Bundle Guard (`Scripts/verify-security-boundaries.sh`)**: Verifies zero `temporary-exception.*` entitlements across all targets, strict macOS host entitlement allowlisting, zero-network / zero-SQLCipher AutoFill extensions, process-private Keychain Info.plist keys, redacted `VaultCoreServicing` (zero `PlaintextCipher`), absence of obsolete v3 XPC/LaunchAgent/macro artifacts and `swift-syntax`, SQLCipher V1/V6 schema hygiene, thin UI shell `import VaultCore` isolation, and (with `--app`) live `codesign` entitlement verification.
-- **Distribution Pipelines**:
-  - `Scripts/export-macos.sh` supports fast local signed builds (`--install`) and Developer ID distribution (`--developer-id`, `--notarize-profile`) via `xcodebuild archive` + `-exportArchive` + `notarytool` + `stapler`.
-  - `Scripts/build-ios.sh` supports Simulator builds, connected-device installs via `xcrun devicectl`, and distributable `.ipa` exports (`--ipa --export-method app-store-connect|development|ad-hoc`).
-- **Release gates:** [G1–G6](V5_DELIVERY.md#7-release-evidence-and-commands) separately cover build boundaries, durable recovery, independent interoperability, scale, product workflows and signed distribution. A repository check or unsigned build does not verify signed entitlements or qualify a release.
+## 2. Key Management & Secret Isolation
+
+- **Master key & user key lifecycle.** Master keys are derived off the Swift cooperative executor via PBKDF2-HMAC-SHA256 or Argon2id (`CArgon2`). Unwrapped per-account symmetric user keys, RSA private keys, and organization keys live only inside `VaultKeyring` in erasable memory buffers (`ErasableBuffer` / `SecretBox`) and are zeroized immediately on lock, sign-out, account removal, or session lease invalidation.
+- **Keychain separation.** Host-only secrets (refresh/access tokens, database passphrase, Homelab custom header secrets, mTLS client credentials) are stored in the host's **process-private** Data Protection Keychain access group. Only AutoFill-required artifacts (snapshot generation watermarks, `LockFreeAutoFillLease`, `ConditionalPasskeyUpgradeTicketStore`, and AutoFill inbox keys) reside in the shared Keychain group.
+- **Redacted UI boundary.** List browsing operates strictly on non-secret `CipherSummary` values. Sensitive fields (passwords, TOTP secrets, CVVs, SSNs, SSH private keys, hidden custom fields, reprompt-protected notes) are decrypted just-in-time on explicit detail/reveal actions through `VaultCoreAPI`.
+
+---
+
+## 3. Runtime Concurrency & Account Isolation
+
+- **`VaultContainer` & per-account `AccountEngine`.** `VaultContainer` owns shared infrastructure (`VaultDatabase`, `VaultKeyring`, `AutoFillSnapshotStore`, `NonCooperativeWorkerPool`, `KeychainBridge`) and routes every account operation through an isolated per-account `AccountEngine` holding its own `AccountSessionActor`, `SyncEngine`, `BitwardenAPIClient`, `ProjectionCoordinator`, `InMemoryVaultIndex`, and `AccountSyncSupervisor`.
+- **Session lease fencing.** Unlocking or signing into an account mints a monotonic `AccountSessionLease` (`accountID`, `sessionEpoch`, `writerToken`) recorded in `VaultDatabase`. Every host write, sync commit, outbox claim, and projection cursor advance checks `database.accepts(lease)` / `SyncWritePermit`, preventing stale in-flight tasks from writing after lock, sign-out, background resume, or server relocation.
+- **Background worker pool.** Synchronous CPU- and I/O-heavy operations (Argon2id/PBKDF2, file chunk encryption/decryption, bulk transfer parsing) execute on `NonCooperativeWorkerPool` — a lightweight ~150-line lock-bounded concurrent GCD queue supporting priority ordering (`lifecycle > interactive > delivery > maintenance`), immediate queued cancellation, and chunked `ExecutionContext` cancellation without blocking Swift's cooperative executor.
+- **iOS background suspension.** On iOS background transition, the host closes SQLCipher cleanly (`suspendAndClose`) and locks or renews leases on resume (`reopen`). Reopen never creates a missing database file, and iOS resume strictly uses `loadExisting()` for the database passphrase rather than generating a new key.
+
+---
+
+## 4. Storage Model (Host Schema 11)
+
+OpenVault uses a **single encrypted SQLCipher 4.17.0 WAL database** (`VaultDatabase` actor, schema version `11`) with one writer serialized inside the actor and no secondary search database on disk.
+
+- **Open-time schema guard.** Before enabling WAL or running migrations, `VaultDatabase.openHandle` inspects `PRAGMA user_version` on both `.readWrite` and `.readOnly` opens: future schema versions (`> 11`) fail closed immediately, `.readOnly` requires exact schema `11`, and `reopen` disables `SQLITE_OPEN_CREATE`.
+- **Identity & binding model.**
+  - **Ciphers** retain permanent local working IDs from offline creation. When the server confirms a `POST`, `entity_binding` records an immutable `(account_id, local_id, server_id, 'cipher')` edge in the same transaction so local references in `cipher`, `outbox`, `attachment`, `cipher_blind_index`, `recent_use`, `.ovsnap`, and `import_row_receipt` never require an ID rewrite.
+  - **Folders and Sends** are online-only and always use server-assigned IDs directly.
+- **Exact wire revision identity.** `RevisionTimestamp` preserves the raw server ISO-8601 string alongside a chronological ordering key (`epochNanoseconds`) so mixed fractional precision and timezone offsets never cause false concurrency mismatches or ordering drift.
+- **Core tables (Schema 11):**
+  - Account & routing: `server_profile`, `account_binding`, `account`, `account_session`, `app_preference`, `removal_cleanup`.
+  - Vault inventory: `cipher`, `cipher_blind_index`, `folder`, `organization`, `collection`, `attachment`, `send`, `send_cache_state`, `account_equivalent_domains`, `recent_use`, `generator_history`, `ssh_agent_public_identity`.
+  - Sync & offline delivery: `sync_state`, `outbox`, `command_attempt`, `entity_binding`, `file_upload`, `upload_chunk`, `unverified_send_file`.
+  - Projections & transfer receipts: `vault_revision`, `projection_cursor`, `published_credential_identities`, `passkey_import_receipt`, `import_folder_receipt`.
+
+---
+
+## 5. Sync, Offline Queue & Conflict Handling
+
+### Online-Only vs Offline-Queued Operations
+
+| Domain | Mode | Local Persistence |
+| :--- | :--- | :--- |
+| **Ciphers** (create, edit, trash, restore, archive, unarchive, delete, collection update) | **Offline-first** | Committed atomically to `cipher` + `cipher_blind_index` + `outbox` before network delivery. |
+| **Folders** (create, rename, delete, bulk import folder creation) | **Online-only** | Direct `BitwardenAPIClient` call; local `folder` cache updated on confirmation (import folders also record `import_folder_receipt` for idempotent resume). Fails closed with `.offline` when disconnected. |
+| **Text Sends** (create, update, remove password, delete) | **Online-only** | Direct `BitwardenAPIClient` call; local read-only `send` cache updated on confirmation. Fails closed with `.offline` when disconnected. |
+| **Attachments & File Sends** | **Staged binary recovery** | Ciphertext chunks (≤ 512 KiB) staged in `file_upload` / `upload_chunk`; reservation and binary upload tracked separately by `FileUploadRecovery`. Ambiguous file Send outcomes remain `.publishUncertain` until confirmed. |
+
+### Pull Authority & Delivery Safety
+
+- **Scope-verified pull (`SyncEngine+Pull`).** Every `/api/sync` response is validated for completeness (missing, null, malformed, or continuation-paged scopes suppress omission-based deletions and clear the global revision shortcut so the next sync fetches full state). Top-level unknown item/login fields mark the local cipher read-only rather than risking lossy rewrites.
+- **Cipher-only FIFO outbox (`OutboxStore` + `CommandAttemptStore` + `SyncEngine+Outbox`).** Commands for a given cipher execute strictly in FIFO order; unattempted consecutive updates perform minimal lossless tail coalescing while preserving the original pre-head ancestor (`last_known_revision_date` and `base_payload_json`).
+- **Claim-before-POST & bounded uncertain-create verification (R21).** Before dispatching `POST /api/ciphers`, the writer atomically marks `.unconfirmedCreate`. Definite pre-connect transport errors revert to pending; ambiguous failures never blindly re-POST and instead reconcile on a clean full pull via exact ciphertext matching. Consecutive inconclusive verification pulls back off exponentially (`2, 4, 8, 16, 32, 64, 128s`) and park after 8 rounds on `command_attempt`.
+- **Fail-closed conflict detection & R17 lifecycle ancestors.** Before flushing queued cipher updates or deletes, `SyncEngine` compares the fresh server snapshot against the head command's `lastKnownRevisionDate` and pre-head lifecycle ancestor (`deletedDate` / `archivedDate` stored in `basePayloadJSON`, preventing false conflicts on offline `edit → trash` or `edit → archive`). Any remote revision advance, revoked edit permission, lifecycle divergence, or remote deletion parks `.updateConflict` / `.deleteConflict` for explicit **Use Server** or **Keep Local Copy** resolution — there is no silent last-write-wins overwrite and no automatic 3-way merge.
+- **Real-time push (`SignalRClient` + `RealtimePushCoordinator`).** Single-cipher push notifications trigger `syncSingleCipher` with `SyncOutcome.isIncremental = true`, keeping push updates isolated from full-sync status and timestamps (R24).
+
+---
+
+## 6. In-Memory Search & Overview (`InMemoryVaultIndex`)
+
+- **Zero disk footprint.** `InMemoryVaultIndex` replaces the former secondary SQLCipher FTS5 database with an unlocked per-account `[String: CipherSearchIndexEntry]` index stored inside `AccountEngine`.
+- **Strict allowlist.** Documents are extracted exclusively through `SearchIndexDocumentBuilder`, indexing only non-secret fields (title, folder/org names, usernames, URIs, card brand/last-4, non-sensitive identity fields, SSH key fingerprint/comment, visible custom fields, and ordinary notes when `reprompt == 0`). Passwords, TOTP seeds, CVVs, full card numbers, SSN/passport/license numbers, SSH private keys, hidden fields, and reprompt-protected notes are never indexed.
+- **Lazy build & incremental refresh.** The index builds lazily on the first unlocked query and synchronizes against `VaultDatabase.committedSearchRevision(accountID:)` using per-cipher `contentHash` diffs so only changed ciphers are decrypted.
+- **Query capabilities.** Supports all `VaultScope` cases (`.active`, `.archived`, `.trashed`, `.all`), type/folder/organization/collection/favorite/TOTP/passkey filters, deterministic sorting, case- and diacritic-folded substring/CJK/1–2-character relevance ranking, revision-bound pagination, and `VaultOverview` counts.
+- **Lifecycle wipe.** Wiped immediately on lock, sign-out, account removal, relocation, or session lease change.
+
+---
+
+## 7. AutoFill Extension, External Projections & SSH Agent
+
+- **Revision-driven `ProjectionCoordinator`.** Each SQLCipher write transaction atomically advances per-target required revisions in `vault_revision` (`autofillSnapshot`, `autofillRecents`, `sshIdentities`, `osCredentialStore`). `ProjectionCoordinator` coalesces concurrent reconcile requests per account into a single-flight execution plus at most one trailing pass and advances `projection_cursor` only after a target confirms durable publication.
+- **Atomic `.ovsnap v3` AutoFill snapshots (`AutoFillSnapshotStore`).** The host writes a single immutable AES-256-GCM encrypted `base-<gen>.ovsnap` file per publication (sorted blind-index array, 64 KiB encrypted data pages, per-file HKDF subkey, Keychain monotonic anti-rollback watermark) with two-generation lock-free GC so in-flight extension readers never need POSIX file locks. Recent-use order updates write only the tiny `< 8 KiB` `recents.ovrec` sidecar bound to the active snapshot generation.
+- **Zero-SQLCipher extension reading & handoff.** `OpenVaultAutoFill.appex` verifies an active `LockFreeAutoFillLease` (multi-account aware, supporting active-session and biometric modes), opens `.ovsnap` read-only via `VaultReader`, and resolves Passkey/password matches without SQLCipher or networking. New password or Passkey saves staged by the extension are sealed into unique-UUID P-256 ECIES envelopes in `AutoFillEventInbox` and drained idempotently by the host (`passkey_import_receipt`) on foreground launch or iOS `BGProcessingTask`.
+- **System QuickType identity store.** `MultiAccountIdentityCoordinator` + `CredentialIdentityPublisher` serialize `ASCredentialIdentityStore` updates across accounts using persisted `published_credential_identities` so updating one unlocked account preserves locked sibling accounts' system AutoFill suggestions.
+- **macOS SSH Agent (`SSHAgentServer`).** Optional sandbox-native Unix socket agent inside the macOS host serving SSH key identities from `VaultKeyring` with serialized approval prompts, `session-bind@openssh.com` verification, SHA-2 RSA enforcement, read-only surface, and automatic `SSHApprovalCache` wipe on vault lock.
+
+---
+
+## 8. Sync Status & UI Architecture
+
+- **Concrete status reduction (`SyncStatusReport`).** `SyncStatusReport.reduce(_:)` deterministically maps concrete inputs (`lastOutcome`, `lastSyncAttemptFailed`, `pendingCommands`, `fileUploads`, `rescanRequired`, `autoFillInbox`, `statusReadFailed`) into a `SyncStatusHeadline` (`.accountKeyChanged`, `.syncFailed`, `.deliveryInterrupted`, `.needsReview`, `.partialSync`, `.refreshRequired`, `.waitingToSync`, `.checkingStatus`, `.upToDate`) and per-row `PendingDeliveryReason` classifications.
+- **Execution fencing & push isolation (`SyncStatusViewModel`).** Monotonic `syncExecutionSequence` and `inFlightSyncCount` prevent stale/overlapping sync completions from clobbering newer state. Starting a full or manual sync synchronously clears `lastOutcome` before awaiting network I/O so stale green badges cannot flash during a retry (R20). Incremental push outcomes (`isIncremental == true`) never overwrite `lastOutcome`, `lastSuccessfulPullAt`, or `lastSyncAttemptFailed` (R24).
+- **Presentation & UI.** `SyncStatusPresentation` maps `SyncStatusReport` to badges, summary copy, Settings badges, and VoiceOver announcements. `SyncStatusScreen` presents Sync Now / Full Sync controls alongside cards for conflicts (Use Server / Keep Local Copy), pending file uploads (Retry with reprompt / Discard local copy), pending outbox items, and AutoFill handoff imports.
+
+---
+
+## 9. Transfer, Homelab Networking & Server Relocation
+
+- **Resumable vault import.** Supports Bitwarden JSON, password-protected encrypted JSON, Bitwarden/browser/Apple Passwords CSV, 1Password 1PUX, and Credential Exchange JSON (CXF). `TransferImportRunner` validates record limits and destination ownership, creates new folders online via `createImportedFolder` (`import_folder_receipt` replay protection), and commits personal ciphers in bounded local transactions (≤ 250 items) guarded by `import_row_receipt` and durable file checkpoints.
+- **Single-pass personal export.** `TransferExportService` re-verifies the master password and session lease, loads active personal folders and non-trashed personal ciphers in one SQLCipher read, decrypts and encodes via `TransferEngine.exportVault` (`bitwardenJSON`, `bitwardenEncryptedJSON`, `bitwardenCSV`), scrubs intermediate plaintext buffers, and writes atomically (`O_EXCL | O_NOFOLLOW`, `0600`, backup-excluded, iOS `FileProtectionType.complete`) through `TransferExportStagingRegistry`. Staged files are single-owner and automatically unlinked on release, cancellation, lock, sign-out, account removal, or startup sweep.
+- **Self-hosted Homelab networking.** Each account profile supports custom base/identity/API/notifications/icons URLs, custom root CAs, SPKI pins, mTLS client certificates, and custom headers. Secret values are staged in an inactive host-private Keychain slot and activated atomically via a versioned SQLCipher preference. Website icons are strictly opt-in (`showWebsiteIcons = false` by default).
+- **Explicit server relocation.** Moves a single unlocked, settled account (or one with only unattempted personal cipher creates) to a new server URL after a 5-minute preview, provisional login, cryptographic subject/key match verification, and read-only inventory/revision coverage check, cutting over the account binding and network profile in one SQLCipher transaction with zero network I/O inside the transaction.
+
+---
+
+## 10. Verification & Build Pipelines
+
+- **Unit & integration suite:** `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test --disable-automatic-resolution` (17 test products covering crypto, FIDO2, protocol, generators, keyring, security bridge, reader, storage, sync, core, transfer, audit, SSH agent, ViewModels, design system, and UI).
+- **Static & live security boundary checks:** `./Scripts/verify-security-boundaries.sh` (and `--app /path/to/OpenVault.app` for live signed `codesign` entitlement inspection). Enforces zero `temporary-exception.*` entitlements, zero-SQLCipher / zero-network AutoFill extensions, redacted `VaultCoreServicing`, thin UI shell isolation, and process-private Keychain configuration.
+- **Live Vaultwarden interop:** `./Scripts/test-integration.sh` against a disposable Vaultwarden container (default `1.37.5`, synthetic accounts only).
+- **Signed distribution builds:** `./Scripts/export-macos.sh` (local install or Developer ID archive/notarize/staple) and `./Scripts/build-ios.sh` (Simulator, connected device, or distributable `.ipa`).
+- **UI regression:** `./Scripts/test-ui-regression.sh` (macOS offscreen Light/Dark captures + iPhone/iPad XCUITests).
+
+---
+
+## Historical Design Records
+
+These documents are preserved as historical decision and verification logs; where earlier proposals differ from this file, this file and [V5_SIMPLIFICATION.md](V5_SIMPLIFICATION.md) reflect the active codebase:
+
+- [v5 Simplification Record (Option C + Follow-Up Slimming)](V5_SIMPLIFICATION.md) — Completed simplification decisions and commit map.
+- [Implementation Evidence Log](V5_EVIDENCE.md) — Chronological test runs, review findings, and verification records.
+- [Vaultwarden Interoperability Matrix](V5_INTEROP.md) — Tested server versions and operation coverage.
+- [v5 Contract](ARCHITECTURE_V5.md), [Convergence Plan](V5_CONVERGENCE.md), [Consistency Hardening](V5_CONSISTENCY.md), [Delivery Gates](V5_DELIVERY.md), and [v4 Redesign Spec](ARCHITECTURE_V4_REDESIGN.md) — Archived earlier design proposals.
