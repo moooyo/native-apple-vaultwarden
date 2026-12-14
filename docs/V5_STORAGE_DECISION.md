@@ -94,6 +94,12 @@ The folder-copy fixture is not the complete result type. Store immutable typed o
 - **Removal:** protect unresolved effects and unique input through the existing authorization and inventory checks. Repair debt alone must not block a settled removal. Cascade account-owned facts only on authorized removal and fence callbacks before deletion.
 - **Search:** keep the [journal and prefix checks](../Sources/VaultCore/Storage/SearchCoveragePlan.swift) and [schema 5 index](../Sources/VaultCore/Storage/SearchIndexStore.swift). Every source batch still journals changes. Coalesce worker wakeups, not commits. After interruption replan from the durable prefix or rebuild. The X work limits still need measurement. No changes to upload, extension inbox or snapshot ownership.
 
+## Commit witness decision
+
+**Advance the post-commit barrier to isolated integration, not to default use.** The [continuity experiments](V5_EVIDENCE.md#continuity-and-commit-witnesses--2026-12-15) distinguish SQL durability, publication and freshness. Prefer one external publication per authoritative outer commit **before all observable consequences**, including dispatch. A live-session marker is insufficient after an unclean exit. A prepare plus a commit marker adds a second sync and still requires review if the database shows the predecessor. Neither stores the missing data. A matching historical restore of database and witness is undetectable without an independent non-rollback authority.
+
+The [H1 gate](V5_SCHEMA_12.md#commit-continuity-gate) remains open. Qualify the failure model, durable backing, writer/reader fencing, unknown-result recovery and write-cost budget before adopting this protocol. No external service, witness file or Keychain change is authorized here.
+
 ## Activation and rollback
 
 **Next implementation gate: fresh isolated stores only.** The candidate proves feasibility, not permission to open an installed file with new semantics. Follow the [cutover rules](V5_DELIVERY.md#3-cutover-interruption-and-rollback). The [WAL experiments](V5_EVIDENCE.md#admission-and-wal-recovery) separate non-mutating inspection of an unadmitted source from authorized sidecar recovery. A valid store identity and a passing integrity check do not prove that the latest committed input is present. Keep admission blocked on unexplained loss of continuity.
