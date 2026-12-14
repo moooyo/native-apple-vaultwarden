@@ -2,6 +2,8 @@
 
 **2026-12-15 · Accepted design, not activated.** Reserve **host schema 12** for the [second-edition storage gate](V5_BUSINESS_SEMANTICS.md#mandatory-storage-gate). Keep **search schema 5**. The application continues to open host 11 and search 5. No installed-store conversion, reset, downgrade, dual writer or fallback reader is authorized. The [experiments](V5_EVIDENCE.md#storage-decision--2026-12-15) use synthetic SQLCipher files only.
 
+**Implementation:** the [host schema 12 plan](V5_SCHEMA_12.md) defines the proposed physical contract, writer transitions, consolidated ordering index and H0–H7 gates. The decision selects a direction, not a change to the default open path.
+
 ## Review of the decision at `888a0ee`
 
 **Keep the version decision; reject the prototype as production DDL.** Four independent lifetimes justify a new host contract, not necessarily four new tables. Make dispatch preparation a separate set of outbox fields, not a fifth copy of accepted intent. Keep one writer and one activation boundary. Search 5 remains a disposable projection. The [review results](V5_EVIDENCE.md#revision-fidelity-and-storage-review--2026-12-15) distinguish the changes already running on host 11 from the tests that deliberately expose limitations of the proposed host 12.
