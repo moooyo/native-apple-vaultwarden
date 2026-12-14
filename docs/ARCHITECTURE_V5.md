@@ -4,7 +4,7 @@
 
 **Baseline:** `a981cbc` (v4, main database schema 8).
 
-**Companions:** [Original delivery plan and release gates](V5_DELIVERY.md), [convergence](V5_CONVERGENCE.md), [consistency hardening](V5_CONSISTENCY.md) and [business semantics and recovery closure](V5_BUSINESS_SEMANTICS.md).
+**Companions:** [Original delivery plan and release gates](V5_DELIVERY.md), [convergence](V5_CONVERGENCE.md), [consistency hardening](V5_CONSISTENCY.md) and [business semantics and recovery closure, second edition](V5_BUSINESS_SEMANTICS.md).
 
 **Current implementation:** [Architecture overview](ARCHITECTURE.md) and [v4 design record](ARCHITECTURE_V4_REDESIGN.md).
 
@@ -39,6 +39,13 @@ A local save protects against ordinary application interruption on the same devi
 | I8 | External effects such as sharing, revocation, and permission changes are not reported as effective before confirmation. |
 | I9 | A rebuildable artifact can be discarded without losing user input. Neither logs nor UI caches become a recovery store. |
 | I10 | Support claims are scoped to a tested implementation, platform, operation, and version. |
+| I11 | Folding or replacing decisions preserves field intent, causal prerequisites, observable protection, dependencies and recovery semantics, not just final display values. |
+| I12 | No success or freshness claim exceeds the subject, scope, version, context or validity period established by its evidence. |
+| I13 | Each offered recovery decision has a defined commit and outcome. Under stable evidence it ends the reviewed conflict or reports a distinct, actionable reason without losing unreviewed work. |
+| I14 | Automatic work without relevant progress has a bounded budget that restart, unrelated changes and new observers cannot silently reset. |
+| I15 | Derived maintenance is bounded by actual changes and necessary coverage work. Splitting the same input into batches cannot multiply full-inventory traversals without bound. |
+
+I11–I15 extend the original contract in the [second-edition R–Y plan](V5_BUSINESS_SEMANTICS.md). They are implementation requirements, not claims about the reviewed baseline.
 
 ## 2. Decisions and boundaries
 

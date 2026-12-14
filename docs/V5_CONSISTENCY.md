@@ -2,7 +2,7 @@
 
 **Decision record, 2026-12-15 · Review baseline `b1d7f3d` · Host schema 11, search schema 5.** K–Q continue [A–J](V5_CONVERGENCE.md). This document preserves the acceptance plan. See [implementation results](V5_EVIDENCE.md#consistency-hardening--2026-12-15) for executed tests, deviations and release blockers. The [v5 invariants](ARCHITECTURE_V5.md#1-product-contract), [R1–R7 and release gates](V5_DELIVERY.md) and R8–R10 remain in force. [Review evidence](V5_EVIDENCE.md#post-convergence-review--2026-12-15) separates temporary observations from permanent tests.
 
-**Follow-up:** The [post-hardening observations](V5_EVIDENCE.md#business-semantics-review--2026-12-15) motivate the [R–Y plan](V5_BUSINESS_SEMANTICS.md). R16–R22 test combinations and recovery outcomes beyond the original K–Q traces.
+**Follow-up:** The [post-hardening observations](V5_EVIDENCE.md#business-semantics-review--2026-12-15) and [second review](V5_EVIDENCE.md#second-edition-review--2026-12-15) motivate the [second-edition R–Y plan](V5_BUSINESS_SEMANTICS.md). R16–R24 extend K–Q with composed decisions, recovery, freshness and bounded work.
 
 ## 1. Decisions and acceptance criteria
 

@@ -282,3 +282,14 @@ The encrypted index files at 100 / 1k / 10k / 20k / 100k were 339,968 / 2,093,05
 | R22 | Import the same 1,000 synthetic items offline at batch sizes 64, 65 and 250. | All accepted. Full search passes / deltas: 0/16, 15/1 and 4/0. Full coordination may reuse existing hashes; these counts are not full decryptions or elapsed-time measurements. |
 
 [Business semantics and recovery closure](V5_BUSINESS_SEMANTICS.md) defines the proposed fixes, permanent controls and qualification requirements. R16 blocks affected publication. Previous results remain scoped to their tested revisions; G1–G6 are not closed by this review.
+
+## Second-edition review — 2026-12-15
+
+**Observations at `476d5fc`, not passing implementation tests.** In a disposable source copy, two targeted Swift test methods ran twice with identical observations, using synthetic data, the local SQLCipher dependency, the existing stub service and a status double. The probes recorded results rather than asserting the desired behavior and were removed. No repository runtime changes, full-suite rerun, live server, signed device or new performance measurements were part of this review.
+
+| Proposed ID | Experiment | Observation and limit |
+| --- | --- | --- |
+| R23 | After a clean pull, the stub removed a Send independently without changing the account revision. Its list was empty and the host had zero queued commands. Compare ordinary and forced refresh. | Ordinary refresh skipped, retained the cached object and reported no rescan. Forced refresh removed it. This establishes a client dependency, **not** the behavior of any real server version. |
+| R24 | Start a scene without a verified pull, provide healthy local observations and emit the same outcome shape as a successful single-item push. | The scene changed from unverified to fully synchronized and advanced the successful-pull time. This exercised the view model, not an end-to-end SignalR connection. |
+
+The [second edition](V5_BUSINESS_SEMANTICS.md) assigns R23 to T and R24 to V. A passing transport request, a matching account revision and a healthy local sample answer different questions. No additional server capability is certified by these observations.
