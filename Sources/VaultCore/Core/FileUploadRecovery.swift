@@ -17,7 +17,7 @@ extension VaultContainer: FileUploadRecoveryServicing {
                 kind = .attachment
                 let row = try await database.resolvedCipher(owner, accountID: accountID)
                 needsReprompt = protected || (row?.reprompt ?? 0) != 0
-                usable = usable && row?.edit == true && row?.deletedDate == nil && row?.encCipherKey == key && row?.organizationID == org
+                usable = usable && row?.id == owner && row?.edit == true && row?.deletedDate == nil && row?.encCipherKey == key && row?.organizationID == org
             case .fileSend(let request):
                 kind = .fileSend
                 usable = usable && request.deletionDate > now()
@@ -164,13 +164,86 @@ extension VaultContainer: FileUploadRecoveryServicing {
         try await computePool.run(budget: .fileIO, accountID: job.accountID) { try file.synchronize() }
     }
 
-    private func attachmentOwner(_ job: FileUploadJob) async throws -> CipherRow? {
-        guard case .attachment(let owner, let key, let org, _, _) = job.document.request else { return nil }
-        guard let row = try await database.resolvedCipher(owner, accountID: job.accountID),
-              row.edit, row.deletedDate == nil, row.encCipherKey == key, row.organizationID == org else {
-            throw VaultCoreError.conflict("The attachment owner changed. Review this upload before continuing.")
+    private struct AttachmentDispatchTarget: Sendable {
+        let owner: CipherRow
+        let wireCipherID: String
+    }
+
+    private func attachmentDispatchTarget(
+        _ job: FileUploadJob,
+        lease: AccountSessionLease,
+        verifiedReprompt: Bool
+    ) async throws -> AttachmentDispatchTarget? {
+        guard case .attachment(let ownerID, let key, let org, _, _) = job.document.request else { return nil }
+        do {
+            return try await database.inTransaction { db in
+                guard try db.accepts(lease) else { throw VaultCoreError.locked }
+                guard let row = try db.resolvedCipher(ownerID, accountID: job.accountID),
+                      row.id == ownerID,
+                      row.edit,
+                      row.deletedDate == nil,
+                      row.encCipherKey == key,
+                      row.organizationID == org else {
+                    throw VaultCoreError.conflict("The attachment owner changed. Review this upload before continuing.")
+                }
+                guard row.reprompt == 0 || verifiedReprompt else { throw VaultCoreError.locked }
+                let pending = try db.outboxRowsForEntity(
+                    accountID: job.accountID,
+                    entityType: .cipher,
+                    entityID: row.id
+                )
+                guard !pending.contains(where: { $0.opType == .create || $0.opType == .delete }) else {
+                    throw VaultCoreError.conflict("Sync the item before continuing its attachment upload.")
+                }
+                let wireID = try db.resolveCipherID(row.id, accountID: job.accountID)
+                return AttachmentDispatchTarget(owner: row, wireCipherID: wireID)
+            }
+        } catch let error as VaultCoreError {
+            throw error
+        } catch {
+            throw VaultCoreError.map(error)
         }
-        return row
+    }
+
+    private func validateRemoteAttachmentCipher(
+        _ remote: CipherResponse,
+        target: AttachmentDispatchTarget,
+        itemKey: String?,
+        organizationID: String?,
+        verifiedReprompt: Bool,
+        lease: AccountSessionLease
+    ) async throws -> CipherResponse {
+        do {
+            return try await database.inTransaction { db in
+                guard try db.accepts(lease) else { throw VaultCoreError.locked }
+                let pending = try db.outboxRowsForEntity(
+                    accountID: lease.accountID,
+                    entityType: .cipher,
+                    entityID: target.owner.id
+                )
+                guard !pending.contains(where: { $0.opType == .create || $0.opType == .delete }) else {
+                    throw VaultCoreError.conflict("Sync the item before continuing its attachment upload.")
+                }
+                let currentWireID = try db.resolveCipherID(target.owner.id, accountID: lease.accountID)
+                guard remote.id == target.wireCipherID, remote.id == currentWireID else {
+                    throw VaultCoreError.conflict("The attachment owner changed. Sync before continuing.")
+                }
+                let local = try db.localCipherResponse(remote, accountID: lease.accountID)
+                guard local.id == target.owner.id,
+                      local.key?.stringValue == itemKey,
+                      local.organizationId == organizationID,
+                      local.deletedDate == nil,
+                      local.edit != false,
+                      local.reprompt == 0 || verifiedReprompt else {
+                    throw VaultCoreError.conflict("The attachment owner changed. Sync before continuing.")
+                }
+                return local
+            }
+        } catch let error as VaultCoreError {
+            throw error
+        } catch {
+            throw VaultCoreError.map(error)
+        }
     }
 
     /// Recheck a stale direct reservation on the owning server. Server absence
@@ -180,15 +253,24 @@ extension VaultContainer: FileUploadRecoveryServicing {
         guard try await database.accepts(lease) else { throw VaultCoreError.locked }
         switch job.document.request {
         case .attachment(_, let itemKey, let org, _, let request):
-            guard let owner = try await attachmentOwner(job) else { throw VaultStorageError.notFound }
-            let remote = try await client.fetchCipher(id: owner.id, accountID: lease.accountID, lease: lease)
-            guard remote.id == owner.id, remote.key?.stringValue == itemKey, remote.organizationId == org,
-                  remote.deletedDate == nil, remote.edit != false, remote.reprompt == 0 || verifiedReprompt else {
-                throw VaultCoreError.conflict("The attachment owner changed. Sync before continuing.")
+            guard let target = try await attachmentDispatchTarget(job, lease: lease, verifiedReprompt: verifiedReprompt) else {
+                throw VaultStorageError.notFound
             }
+            let remote = try await client.fetchCipher(id: target.wireCipherID, accountID: lease.accountID, lease: lease)
+            let localRemote = try await validateRemoteAttachmentCipher(
+                remote,
+                target: target,
+                itemKey: itemKey,
+                organizationID: org,
+                verifiedReprompt: verifiedReprompt,
+                lease: lease
+            )
             if job.phase == .reserved {
-                let matches = (remote.attachments ?? []).filter {
-                    $0.id == job.document.fileID && $0.key == request.key && $0.fileName == request.fileName
+                guard let fileID = job.document.fileID, !fileID.isEmpty else {
+                    throw FileUploadPendingError(jobID: job.id)
+                }
+                let matches = (localRemote.attachments ?? []).filter {
+                    $0.id == fileID && $0.key == request.key && $0.fileName == request.fileName
                 }
                 guard matches.count == 1 else { throw FileUploadPendingError(jobID: job.id) }
             }
@@ -199,10 +281,10 @@ extension VaultContainer: FileUploadRecoveryServicing {
             let matches = sends.filter { $0.id == reserved.id && $0.type == .file && $0.key == request.key }
             guard matches.count == 1, let current = matches.first, current.file?.id == reserved.file?.id,
                   current.file?.fileName == request.file?.fileName, current.accessId == reserved.accessId,
-                  current.deletionDate > now(),
-                  try await !database.hasPendingOutbox(accountID: lease.accountID, entityType: .send, entityID: current.id) else {
+                  current.deletionDate > now() else {
                 throw FileUploadPendingError(jobID: job.id)
             }
+            try await database.validateFileSendIdentity(current, accountID: lease.accountID)
             var validated = job
             validated.document.send = current
             return validated
@@ -212,7 +294,10 @@ extension VaultContainer: FileUploadRecoveryServicing {
     private func deliverFile(_ initial: FileUploadJob, encryptedURL: URL, lease: AccountSessionLease,
                              verifiedReprompt: Bool, resuming: Bool = false) async throws -> SendResponse? {
         let accountID = lease.accountID
-        guard try await database.accepts(lease), initial.accountID == accountID,
+        guard try await database.accepts(lease) else {
+            throw VaultCoreError.locked
+        }
+        guard initial.accountID == accountID,
               try await keyring.decryptString(initial.document.ownerProof, accountID: accountID) == initial.id.uuidString else {
             throw VaultCoreError.keyChanged
         }
@@ -221,15 +306,8 @@ extension VaultContainer: FileUploadRecoveryServicing {
         }
         let client = try await apiClient(for: accountID)
         var job = initial
-        let owner = try await attachmentOwner(job)
-        if let owner {
-            guard owner.reprompt == 0 || verifiedReprompt else { throw VaultCoreError.locked }
-            let rows = try await database.outboxRowsForEntity(accountID: accountID, entityType: .cipher, entityID: owner.id)
-            guard !rows.contains(where: { $0.opType == .create || $0.opType == .delete }) else {
-                throw VaultCoreError.conflict("Sync the item before continuing its attachment upload.")
-            }
-        }
-        if resuming && (job.phase == .reserved || (job.phase == .ready && owner != nil)) {
+        let target = try await attachmentDispatchTarget(job, lease: lease, verifiedReprompt: verifiedReprompt)
+        if resuming && (job.phase == .reserved || (job.phase == .ready && target != nil)) {
             job = try await validatedReservation(job, client: client, lease: lease, verifiedReprompt: verifiedReprompt)
         }
         var uploadURL: URL?
@@ -239,8 +317,17 @@ extension VaultContainer: FileUploadRecoveryServicing {
             do {
                 switch job.document.request {
                 case .attachment(_, _, _, _, let request):
-                    guard let owner else { throw VaultStorageError.notFound }
-                    let response = try await client.createAttachment(cipherID: owner.id, request: request, accountID: accountID, lease: lease)
+                    guard let target else { throw VaultStorageError.notFound }
+                    let response = try await client.createAttachment(
+                        cipherID: target.wireCipherID,
+                        request: request,
+                        accountID: accountID,
+                        lease: lease
+                    )
+                    guard !response.attachmentId.isEmpty,
+                          FileUploadType(rawValue: response.fileUploadType) != nil else {
+                        throw VaultCoreError.conflict("Unexpected attachment reservation.")
+                    }
                     job.document.fileID = response.attachmentId
                     job.document.uploadType = response.fileUploadType
                     uploadURL = response.url
@@ -249,6 +336,7 @@ extension VaultContainer: FileUploadRecoveryServicing {
                     let send = response.sendResponse
                     guard send.type == .file, send.key == request.key, !send.id.isEmpty,
                           send.file?.fileName == request.file?.fileName else { throw VaultCoreError.conflict("Unexpected file reservation.") }
+                    try await database.validateFileSendIdentity(send, accountID: accountID)
                     job.document.fileID = send.file?.id ?? send.id
                     job.document.uploadType = response.fileUploadType
                     job.document.send = send
@@ -270,16 +358,26 @@ extension VaultContainer: FileUploadRecoveryServicing {
                   let type = job.document.uploadType.flatMap(FileUploadType.init(rawValue:)),
                   type == .direct || uploadURL != nil else { throw FileUploadPendingError(jobID: job.id) }
             try Task.checkCancellation()
-            if let latest = try await attachmentOwner(job) {
-                guard latest.id == owner?.id, latest.reprompt == 0 || verifiedReprompt else { throw VaultCoreError.locked }
+            if let latestTarget = try await attachmentDispatchTarget(job, lease: lease, verifiedReprompt: verifiedReprompt) {
+                guard latestTarget.owner.id == target?.owner.id,
+                      latestTarget.wireCipherID == target?.wireCipherID else {
+                    throw VaultCoreError.conflict("The attachment owner changed. Review this upload before continuing.")
+                }
             }
             job = try await database.moveUpload(job, to: .uploading, lease: lease)
             do {
                 switch job.document.request {
                 case .attachment:
-                    guard let owner else { throw VaultStorageError.notFound }
-                    try await client.uploadAttachment(cipherID: owner.id, attachmentID: fileID, fileURL: encryptedURL,
-                                                      uploadURL: uploadURL, uploadType: type, accountID: accountID, lease: lease)
+                    guard let target else { throw VaultStorageError.notFound }
+                    try await client.uploadAttachment(
+                        cipherID: target.wireCipherID,
+                        attachmentID: fileID,
+                        fileURL: encryptedURL,
+                        uploadURL: uploadURL,
+                        uploadType: type,
+                        accountID: accountID,
+                        lease: lease
+                    )
                 case .fileSend:
                     guard let send = job.document.send else { throw VaultStorageError.notFound }
                     try await client.uploadSendFile(sendID: send.id, fileID: fileID, fileURL: encryptedURL,
@@ -296,11 +394,18 @@ extension VaultContainer: FileUploadRecoveryServicing {
         }
 
         switch job.document.request {
-        case .attachment(_, _, _, _, let request):
-            guard let owner else { throw VaultStorageError.notFound }
-            let id = owner.id
-            let latest = try await client.fetchCipher(id: id, accountID: accountID, lease: lease)
-            let matches = (latest.attachments ?? []).filter { $0.key == request.key && $0.fileName == request.fileName }
+        case .attachment(_, let itemKey, let org, _, let request):
+            guard let target else { throw VaultStorageError.notFound }
+            let latest = try await client.fetchCipher(id: target.wireCipherID, accountID: accountID, lease: lease)
+            let localLatest = try await validateRemoteAttachmentCipher(
+                latest,
+                target: target,
+                itemKey: itemKey,
+                organizationID: org,
+                verifiedReprompt: verifiedReprompt,
+                lease: lease
+            )
+            let matches = (localLatest.attachments ?? []).filter { $0.key == request.key && $0.fileName == request.fileName }
             guard matches.count == 1, let fileID = matches.first?.id, !fileID.isEmpty,
                   job.document.fileID == nil || job.document.fileID == fileID else {
                 throw FileUploadPendingError(jobID: job.id)
@@ -308,8 +413,17 @@ extension VaultContainer: FileUploadRecoveryServicing {
             if job.phase != .uploaded {
                 // A reservation may already appear in the cipher listing even if
                 // the upload failed. Only an exact ciphertext download proves it.
-                let info = try await client.attachmentDownloadInfo(cipherID: id, attachmentID: fileID, accountID: accountID, lease: lease)
-                guard info.id == fileID else { throw FileUploadPendingError(jobID: job.id) }
+                let info = try await client.attachmentDownloadInfo(
+                    cipherID: target.wireCipherID,
+                    attachmentID: fileID,
+                    accountID: accountID,
+                    lease: lease
+                )
+                guard info.id == fileID,
+                      info.key == nil || info.key == request.key,
+                      info.fileName == nil || info.fileName == request.fileName else {
+                    throw FileUploadPendingError(jobID: job.id)
+                }
                 let check = try Self.createPrivateAttachmentTempFile(prefix: "openvault-verify")
                 defer { try? FileManager.default.removeItem(at: check) }
                 try await client.downloadAttachment(from: info.url, to: check, maximumBytes: job.byteCount)
@@ -317,8 +431,8 @@ extension VaultContainer: FileUploadRecoveryServicing {
                     FileManager.default.contentsEqual(atPath: encryptedURL.path, andPath: check.path)
                 }) else { throw FileUploadPendingError(jobID: job.id) }
             }
-            try await persistAuthoritativeAttachmentCipher(latest, expected: owner, lease: lease, job: job)
-            await postVaultMutationRefresh(accountID: accountID, changedCipherIDs: [id])
+            try await persistAuthoritativeAttachmentCipher(latest, expected: target.owner, lease: lease, job: job)
+            await postVaultMutationRefresh(accountID: accountID, changedCipherIDs: [target.owner.id])
             return nil
         case .fileSend:
             return try await finalizeFileSend(job, lease: lease)
@@ -332,9 +446,7 @@ extension VaultContainer: FileUploadRecoveryServicing {
               let send = job.document.send, send.key == request.key,
               send.deletionDate > now(), !send.accessId.isEmpty else { throw FileUploadPendingError(jobID: job.id) }
         try await database.inTransaction { db in
-            guard try !db.hasPendingOutbox(accountID: lease.accountID, entityType: .send, entityID: send.id) else {
-                throw VaultCoreError.conflict("The Send changed before confirmation.")
-            }
+            try db.validateFileSendIdentity(send, accountID: lease.accountID)
             try db.removeUpload(job, lease: lease, confirmed: true)
             _ = try db.commitConfirmedSendUpdate(accountID: lease.accountID, serverSend: send, clearOpTypes: [])
         }

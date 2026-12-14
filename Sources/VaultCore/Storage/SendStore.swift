@@ -41,6 +41,31 @@ extension VaultDatabase {
             return nil
         }
 
+        let merged = try mergeRemoteSendsPreservingPendingInCurrentTransaction(
+            sends,
+            accountID: accountID,
+            includeOmittedPending: update == .completeListing
+        )
+        return try persistLocalSendsInCurrentTransaction(
+            merged.sends,
+            accountID: accountID,
+            update: update,
+            ifUnchangedSince: previous
+        )
+    }
+
+    @discardableResult
+    private func persistLocalSendsInCurrentTransaction(
+        _ sends: [SendResponse],
+        accountID: String,
+        update: SendCacheUpdate,
+        ifUnchangedSince generation: Int64? = nil
+    ) throws -> Int64? {
+        let previous = try sendCacheGeneration(accountID: accountID)
+        if let generation, generation != previous {
+            return nil
+        }
+
         if update == .completeListing {
             try removeCachedSendsInCurrentTransaction(accountID: accountID)
         }
@@ -321,7 +346,7 @@ extension VaultDatabase {
                 folderID: nil,
                 createdAt: createdAt
             )
-            guard let generation = try cacheSendsInCurrentTransaction(
+            guard let generation = try persistLocalSendsInCurrentTransaction(
                 [optimisticSend],
                 accountID: accountID,
                 update: .mutation
@@ -435,7 +460,7 @@ extension VaultDatabase {
                 let generation: Int64
                 if let optimisticSend, draft.opType != .delete {
                     let sanitized = Self.withEmptyAccessID(optimisticSend)
-                    guard let nextGen = try cacheSendsInCurrentTransaction(
+                    guard let nextGen = try persistLocalSendsInCurrentTransaction(
                         [sanitized],
                         accountID: accountID,
                         update: .mutation
@@ -500,7 +525,7 @@ extension VaultDatabase {
                 // displays pending revocation until server confirmation.
                 let generation: Int64
                 if let optimisticSend {
-                    guard let nextGen = try cacheSendsInCurrentTransaction(
+                    guard let nextGen = try persistLocalSendsInCurrentTransaction(
                         [optimisticSend],
                         accountID: accountID,
                         update: .mutation
@@ -528,7 +553,7 @@ extension VaultDatabase {
             }
             let hasCreate = afterRows.contains { $0.opType == .create }
             let toPersist = hasCreate ? Self.withEmptyAccessID(optimisticSend) : optimisticSend
-            guard let generation = try cacheSendsInCurrentTransaction(
+            guard let generation = try persistLocalSendsInCurrentTransaction(
                 [toPersist],
                 accountID: accountID,
                 update: .mutation
@@ -549,16 +574,23 @@ extension VaultDatabase {
 
     /// Atomically persists an online server-confirmed Send update or password removal, clearing
     /// superseded unblocked outbox commands of `clearOpTypes` while preserving orthogonal commands.
+    /// `serverSend` is a raw wire `SendResponse` whose ID is resolved to its permanent local ID.
     public func commitConfirmedSendUpdate(
         accountID: String,
         serverSend: SendResponse,
         clearOpTypes: Set<OutboxOpType>
     ) throws -> SendLocalCommitReceipt {
         try transaction {
+            let localID = try resolveIncomingSendIDInCurrentTransaction(
+                wireID: serverSend.id,
+                accountID: accountID
+            )
+            let localizedServerSend = Self.withID(localID, send: serverSend)
+
             let existingRows = try outboxRowsForEntity(
                 accountID: accountID,
                 entityType: .send,
-                entityID: serverSend.id
+                entityID: localID
             )
             for row in existingRows where row.issue == nil && clearOpTypes.contains(row.opType) {
                 try deleteOutboxInCurrentTransaction(id: row.id, accountID: accountID)
@@ -567,17 +599,17 @@ extension VaultDatabase {
             let remainingRows = try outboxRowsForEntity(
                 accountID: accountID,
                 entityType: .send,
-                entityID: serverSend.id
+                entityID: localID
             )
             let rowToCache = try mergeServerSendWithRemainingOutboxInCurrentTransaction(
-                serverSend: serverSend,
-                localID: serverSend.id,
+                serverSend: localizedServerSend,
+                localID: localID,
                 accountID: accountID,
                 remainingRows: remainingRows,
                 clearedOpTypes: clearOpTypes
             )
 
-            guard let generation = try cacheSendsInCurrentTransaction(
+            guard let generation = try persistLocalSendsInCurrentTransaction(
                 [rowToCache],
                 accountID: accountID,
                 update: .mutation
@@ -587,7 +619,7 @@ extension VaultDatabase {
             let derived = Self.deriveSendPublicationState(send: rowToCache, outboxRows: remainingRows)
             return SendLocalCommitReceipt(
                 accountID: accountID,
-                sendID: serverSend.id,
+                sendID: localID,
                 cacheGeneration: generation,
                 outboxRowID: remainingRows.first?.id,
                 publicationState: derived.state,
@@ -597,9 +629,9 @@ extension VaultDatabase {
     }
 
     /// Atomically finalizes a confirmed `.send` `.create` outbox row (whether from live POST or
-    /// unique reconciliation): swaps placeholder ID -> `serverSend.id`, preserves any concurrent
-    /// local edits queued behind the create, remaps all trailing outbox rows to `serverSend.id`,
-    /// and clears the `.create` row.
+    /// unique reconciliation): binds permanent `localID -> serverSend.id`, retains `localID` as
+    /// `send.id`, cached `SendResponse.id`, and all trailing outbox `entity_id`s, preserves any
+    /// concurrent local edits queued behind the create, and clears the `.create` row.
     @discardableResult
     public func finalizeSendOutboxCreate(
         expected: OutboxRow,
@@ -615,6 +647,7 @@ extension VaultDatabase {
 
     /// Atomically finalizes a confirmed `.send` `.update` or `.removePassword` outbox row without
     /// clobbering concurrent local edits that arrived while the request was in flight.
+    /// `serverSend` is a raw wire `SendResponse` whose ID must map to `expected.entityID`.
     @discardableResult
     public func finalizeSendOutboxMutation(
         expected: OutboxRow,
@@ -627,10 +660,20 @@ extension VaultDatabase {
 
         return try transaction {
             let accountID = expected.accountID
+            let localID = expected.entityID
+            let resolvedLocalID = try resolveIncomingSendIDInCurrentTransaction(
+                wireID: serverSend.id,
+                accountID: accountID
+            )
+            guard resolvedLocalID == localID else {
+                throw VaultStorageError.constraintViolation("Confirmed Send mutation ID mismatch")
+            }
+            let localizedServerSend = Self.withID(localID, send: serverSend)
+
             let rows = try outboxRowsForEntity(
                 accountID: accountID,
                 entityType: .send,
-                entityID: expected.entityID
+                entityID: localID
             )
             guard let stored = rows.first(where: { $0.id == expected.id }) else {
                 return nil
@@ -652,7 +695,7 @@ extension VaultDatabase {
                 let generation = try sendCacheGeneration(accountID: accountID)
                 return SendLocalCommitReceipt(
                     accountID: accountID,
-                    sendID: expected.entityID,
+                    sendID: localID,
                     cacheGeneration: generation,
                     outboxRowID: expected.id,
                     publicationState: .updatePending,
@@ -663,14 +706,14 @@ extension VaultDatabase {
             try deleteOutboxInCurrentTransaction(id: expected.id, accountID: accountID)
             let remainingRows = rows.filter { $0.id != expected.id }
             let rowToCache = try mergeServerSendWithRemainingOutboxInCurrentTransaction(
-                serverSend: serverSend,
-                localID: expected.entityID,
+                serverSend: localizedServerSend,
+                localID: localID,
                 accountID: accountID,
                 remainingRows: remainingRows,
                 clearedOpTypes: [expected.opType]
             )
 
-            guard let generation = try cacheSendsInCurrentTransaction(
+            guard let generation = try persistLocalSendsInCurrentTransaction(
                 [rowToCache],
                 accountID: accountID,
                 update: .mutation
@@ -680,7 +723,7 @@ extension VaultDatabase {
             let derived = Self.deriveSendPublicationState(send: rowToCache, outboxRows: remainingRows)
             return SendLocalCommitReceipt(
                 accountID: accountID,
-                sendID: rowToCache.id,
+                sendID: localID,
                 cacheGeneration: generation,
                 outboxRowID: remainingRows.first?.id,
                 publicationState: derived.state,
@@ -763,46 +806,130 @@ extension VaultDatabase {
                 accountID: accountID
             )
 
-            let outboxBySendID = try sendOutboxRowsBySendIDInCurrentTransaction(accountID: accountID)
-            let localCached = try allCachedSendsInCurrentTransaction(accountID: accountID)
-            let localByID = Dictionary(uniqueKeysWithValues: localCached.map { ($0.id, $0) })
-
-            var mergedByID: [String: SendResponse] = [:]
-            mergedByID.reserveCapacity(remoteSends.count + localCached.count)
-
-            for remote in remoteSends {
-                if let pendingRows = outboxBySendID[remote.id],
-                   pendingRows.contains(where: { $0.opType == .update || $0.opType == .removePassword }),
-                   let local = localByID[remote.id] {
-                    mergedByID[remote.id] = Self.preserveOptimisticFields(
-                        local: local,
-                        server: remote,
-                        clearPassword: pendingRows.contains { $0.opType == .removePassword }
-                    )
-                } else {
-                    mergedByID[remote.id] = remote
-                }
-            }
-
-            for (localID, local) in localByID where outboxBySendID[localID] != nil {
-                if mergedByID[localID] == nil {
-                    mergedByID[localID] = local
-                }
-            }
-
-            let merged = mergedByID.values.sorted { $0.id < $1.id }
-            guard let nextGeneration = try cacheSendsInCurrentTransaction(
-                merged,
+            let merged = try mergeRemoteSendsPreservingPendingInCurrentTransaction(
+                remoteSends,
+                accountID: accountID,
+                includeOmittedPending: true
+            )
+            guard let nextGeneration = try persistLocalSendsInCurrentTransaction(
+                merged.sends,
                 accountID: accountID,
                 update: .completeListing
             ) else {
                 throw VaultStorageError.stepFailed("Failed to persist reconciled Send listing")
             }
-            return (merged, outboxBySendID, nextGeneration, reconciledReceipts.count)
+            return (merged.sends, merged.outboxBySendID, nextGeneration, reconciledReceipts.count)
         }
     }
 
     // MARK: - Private Transactional Helpers
+
+    private func mergeRemoteSendsPreservingPendingInCurrentTransaction(
+        _ remoteSends: [SendResponse],
+        accountID: String,
+        includeOmittedPending: Bool
+    ) throws -> (sends: [SendResponse], outboxBySendID: [String: [OutboxRow]]) {
+        let localizedRemoteSends = try localizeRemoteSendsInCurrentTransaction(
+            remoteSends,
+            accountID: accountID
+        )
+        let outboxBySendID = try sendOutboxRowsBySendIDInCurrentTransaction(accountID: accountID)
+        let unconfirmedPayloads = Self.unconfirmedSendCreatePayloads(from: outboxBySendID)
+        let localCached = outboxBySendID.isEmpty ? [] : try allCachedSendsInCurrentTransaction(accountID: accountID)
+        let localByID = Dictionary(uniqueKeysWithValues: localCached.map { ($0.id, $0) })
+
+        var mergedByID: [String: SendResponse] = [:]
+        mergedByID.reserveCapacity(localizedRemoteSends.count + localCached.count)
+
+        for remote in localizedRemoteSends {
+            // Do not pre-cache an unbound remote Send that matches a still-ambiguous
+            // `.unconfirmedCreate` as a remote-origin row, or `bindEntity` would reject
+            // a subsequent unique match once the ambiguity clears.
+            if !unconfirmedPayloads.isEmpty,
+               localByID[remote.id] == nil,
+               try resolveSendID(remote.id, accountID: accountID) == remote.id,
+               unconfirmedPayloads.contains(where: { $0.matchesForCreateReconciliation(remote) }) {
+                continue
+            }
+            if let pendingRows = outboxBySendID[remote.id],
+               pendingRows.contains(where: { $0.opType == .update || $0.opType == .removePassword }),
+               let local = localByID[remote.id] {
+                mergedByID[remote.id] = Self.preserveOptimisticFields(
+                    local: local,
+                    server: remote,
+                    clearPassword: pendingRows.contains { $0.opType == .removePassword }
+                )
+            } else {
+                mergedByID[remote.id] = remote
+            }
+        }
+
+        if includeOmittedPending {
+            for (localID, local) in localByID where outboxBySendID[localID] != nil {
+                if mergedByID[localID] == nil {
+                    mergedByID[localID] = local
+                }
+            }
+        }
+
+        let merged = mergedByID.values.sorted { $0.id < $1.id }
+        return (merged, outboxBySendID)
+    }
+
+    private func resolveIncomingSendIDInCurrentTransaction(
+        wireID: String,
+        accountID: String
+    ) throws -> String {
+        guard !wireID.isEmpty else {
+            throw VaultStorageError.constraintViolation("Empty remote Send identity")
+        }
+        let localID = try localSendID(wireID, accountID: accountID)
+        if localID == wireID,
+           try hasPendingCreate(accountID: accountID, kind: .send, localID: wireID) {
+            throw VaultStorageError.constraintViolation("Ambiguous remote Send identity")
+        }
+        return localID
+    }
+
+    private static func unconfirmedSendCreatePayloads(
+        from outboxBySendID: [String: [OutboxRow]]
+    ) -> [OutboxSendPayload] {
+        var payloads: [OutboxSendPayload] = []
+        for rows in outboxBySendID.values {
+            for row in rows where row.entityType == .send && row.opType == .create && row.issue == .unconfirmedCreate {
+                if let payload = try? OutboxSendPayload.decode(from: row.payloadJSON) {
+                    payloads.append(payload)
+                }
+            }
+        }
+        return payloads
+    }
+
+    private func localizeRemoteSendsInCurrentTransaction(
+        _ sends: [SendResponse],
+        accountID: String
+    ) throws -> [SendResponse] {
+        var localized: [SendResponse] = []
+        localized.reserveCapacity(sends.count)
+        var seenWireIDs = Set<String>()
+        seenWireIDs.reserveCapacity(sends.count)
+        var seenLocalIDs = Set<String>()
+        seenLocalIDs.reserveCapacity(sends.count)
+        for send in sends {
+            guard seenWireIDs.insert(send.id).inserted else {
+                throw VaultStorageError.constraintViolation("Duplicate remote Send identity")
+            }
+            let localID = try resolveIncomingSendIDInCurrentTransaction(
+                wireID: send.id,
+                accountID: accountID
+            )
+            guard seenLocalIDs.insert(localID).inserted else {
+                throw VaultStorageError.constraintViolation("Ambiguous remote Send identity")
+            }
+            localized.append(Self.withID(localID, send: send))
+        }
+        return localized
+    }
 
     private func reconcileUnconfirmedSendCreatesInCurrentTransaction(
         remoteSends: [SendResponse],
@@ -812,9 +939,38 @@ extension VaultDatabase {
             .values
             .flatMap { $0 }
             .sorted { $0.id < $1.id }
+        let hasUnconfirmedCreates = allSendOutbox.contains {
+            $0.entityType == .send && $0.opType == .create && $0.issue == .unconfirmedCreate
+        }
+        guard hasUnconfirmedCreates else { return [] }
+
+        let pendingSendIDs = Set(allSendOutbox.map(\.entityID))
+        var seenWireIDs = Set<String>()
+        seenWireIDs.reserveCapacity(remoteSends.count)
+        var candidateRemoteSends: [SendResponse] = []
+        candidateRemoteSends.reserveCapacity(remoteSends.count)
+        for remote in remoteSends {
+            guard !remote.id.isEmpty else {
+                throw VaultStorageError.constraintViolation("Empty remote Send identity")
+            }
+            guard seenWireIDs.insert(remote.id).inserted else {
+                throw VaultStorageError.constraintViolation("Duplicate remote Send identity")
+            }
+            let mappedLocalID = try localSendID(remote.id, accountID: accountID)
+            // Exclude Sends already bound to another local ID, carrying pending outbox rows,
+            // or already established as local cached remote-origin rows.
+            if mappedLocalID != remote.id || pendingSendIDs.contains(mappedLocalID) {
+                continue
+            }
+            if try cachedSendInCurrentTransaction(id: remote.id, accountID: accountID) != nil {
+                continue
+            }
+            candidateRemoteSends.append(remote)
+        }
+
         let matches = Self.computeUniqueUnconfirmedSendCreateReconciliations(
             outbox: allSendOutbox,
-            remoteSends: remoteSends
+            remoteSends: candidateRemoteSends
         )
         var receipts: [SendLocalCommitReceipt] = []
         receipts.reserveCapacity(matches.count)
@@ -855,12 +1011,17 @@ extension VaultDatabase {
             return nil
         }
 
-        if serverID != localID {
-            guard try !hasPendingOutbox(accountID: accountID, entityType: .send, entityID: serverID) else {
-                throw VaultStorageError.stepFailed("Send create finalization would clobber unrelated pending work")
-            }
-        }
+        // Bind permanent localID <-> serverID before persisting the confirmed Send.
+        // `bindEntity` enforces strict 1:1 mappings and rejects cross-namespace collisions
+        // (including an already-cached or outbox-referenced remote ID).
+        try bindEntity(
+            accountID: accountID,
+            kind: .send,
+            localID: localID,
+            remoteID: serverID
+        )
 
+        let localizedServerSend = Self.withID(localID, send: serverSend)
         let supersededInPlace = storedCreate.payloadJSON != expected.payloadJSON
         let trailingRows = existingRows.filter { $0.id != expected.id }
         let hasTrailingEdit = trailingRows.contains { $0.opType == .update || $0.opType == .removePassword }
@@ -870,22 +1031,14 @@ extension VaultDatabase {
            let local = try cachedSendInCurrentTransaction(id: localID, accountID: accountID) {
             rowToPersist = Self.preserveOptimisticFields(
                 local: local,
-                server: serverSend,
+                server: localizedServerSend,
                 clearPassword: trailingRows.contains { $0.opType == .removePassword }
             )
         } else {
-            rowToPersist = serverSend
+            rowToPersist = localizedServerSend
         }
 
-        if serverID != localID {
-            let bind = try prepareWrite("INSERT INTO send_alias(account_id, local_id, server_id) VALUES (?, ?, ?);")
-            try bind.bind(accountID, at: 1)
-            try bind.bind(localID, at: 2)
-            try bind.bind(serverID, at: 3)
-            try bind.stepDone()
-            try deleteCachedSendInCurrentTransaction(id: localID, accountID: accountID)
-        }
-        guard let generation = try cacheSendsInCurrentTransaction(
+        guard let generation = try persistLocalSendsInCurrentTransaction(
             [rowToPersist],
             accountID: accountID,
             update: .mutation
@@ -893,28 +1046,14 @@ extension VaultDatabase {
             throw VaultStorageError.stepFailed("Failed to cache confirmed Send")
         }
 
-        if serverID != localID, !trailingRows.isEmpty {
-            let remapStmt = try prepareWrite("""
-            UPDATE outbox
-            SET entity_id = ?1
-            WHERE account_id = ?2 AND entity_type = 'send' AND entity_id = ?3 AND id <> ?4;
-            """)
-            try remapStmt.bind(serverID, at: 1)
-            try remapStmt.bind(accountID, at: 2)
-            try remapStmt.bind(localID, at: 3)
-            try remapStmt.bind(expected.id, at: 4)
-            try remapStmt.stepDone()
-        }
-
         if supersededInPlace {
             let convertStmt = try prepareWrite("""
             UPDATE outbox
-            SET op_type = 'update', entity_id = ?1, issue = NULL
-            WHERE id = ?2 AND account_id = ?3;
+            SET op_type = 'update', issue = NULL
+            WHERE id = ?1 AND account_id = ?2;
             """)
-            try convertStmt.bind(serverID, at: 1)
-            try convertStmt.bind(expected.id, at: 2)
-            try convertStmt.bind(accountID, at: 3)
+            try convertStmt.bind(expected.id, at: 1)
+            try convertStmt.bind(accountID, at: 2)
             try convertStmt.stepDone()
         } else {
             try deleteOutboxInCurrentTransaction(id: expected.id, accountID: accountID)
@@ -923,12 +1062,12 @@ extension VaultDatabase {
         let remainingRows = try outboxRowsForEntity(
             accountID: accountID,
             entityType: .send,
-            entityID: serverID
+            entityID: localID
         )
         let derived = Self.deriveSendPublicationState(send: rowToPersist, outboxRows: remainingRows)
         return SendLocalCommitReceipt(
             accountID: accountID,
-            sendID: serverID,
+            sendID: localID,
             cacheGeneration: generation,
             outboxRowID: remainingRows.first?.id,
             publicationState: derived.state,
@@ -1060,6 +1199,30 @@ extension VaultDatabase {
         return grouped
     }
 
+    private static func withID(_ id: String, send: SendResponse) -> SendResponse {
+        guard send.id != id else { return send }
+        return SendResponse(
+            id: id,
+            accessId: send.accessId,
+            type: send.type,
+            key: send.key,
+            name: send.name,
+            notes: send.notes,
+            text: send.text,
+            file: send.file,
+            password: send.password,
+            authType: send.authType,
+            emails: send.emails,
+            maxAccessCount: send.maxAccessCount,
+            accessCount: send.accessCount,
+            disabled: send.disabled,
+            hideEmail: send.hideEmail,
+            revisionDate: send.revisionDate,
+            expirationDate: send.expirationDate,
+            deletionDate: send.deletionDate
+        )
+    }
+
     private static func withEmptyAccessID(_ send: SendResponse) -> SendResponse {
         guard !send.accessId.isEmpty else { return send }
         return SendResponse(
@@ -1090,7 +1253,7 @@ extension VaultDatabase {
         clearPassword: Bool
     ) -> SendResponse {
         SendResponse(
-            id: server.id,
+            id: local.id,
             accessId: server.accessId,
             type: local.type,
             key: local.key,

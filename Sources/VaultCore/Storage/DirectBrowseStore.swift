@@ -91,7 +91,7 @@ extension VaultDatabase {
             return "?\(values.count)"
         }
         if let type = request.typeFilter { predicates.append("type = \(type.rawValue)") }
-        if let folder = try resolveFolderID(request.folderID, accountID: id) {
+        if let folder = request.folderID {
             predicates.append("folder_id = \(bind(folder))")
         } else if request.unfiledOnly { predicates.append("(folder_id IS NULL OR folder_id = '')") }
         if request.favoritesOnly { predicates.append("favorite != 0") }

@@ -169,7 +169,7 @@ struct DeterministicSimulationTests {
                         )
                     } catch VaultCoreError.conflict {
                         // Expected when an online patch races a concurrent remote edit on the server.
-                        harness.server.setConflict(cipherID: target.id, enabled: false)
+                        harness.server.setConflict(cipherID: try await harness.database.resolveCipherID(target.id, accountID: account.id), enabled: false)
                     }
                 }
 
@@ -244,7 +244,7 @@ struct DeterministicSimulationTests {
                     )
                     let pending = try await harness.container.pendingOutbox(accountID: account.id)
                     for item in pending where item.issue != nil {
-                        harness.server.setConflict(cipherID: item.entityID, enabled: false)
+                        harness.server.setConflict(cipherID: try await harness.database.resolveCipherID(item.entityID, accountID: account.id), enabled: false)
                         let choice: OutboxResolutionAction = rng.nextBool() ? .useServer : .keepLocalCopy
                         try? await harness.container.resolveOutboxIssue(
                             accountID: account.id,
@@ -338,7 +338,12 @@ struct DeterministicSimulationTests {
         let localTrashed = try await harness.database.ciphers(accountID: account.id, scope: .trashed)
         let localArchived = try await harness.database.ciphers(accountID: account.id, scope: .archived)
         let localIDs = Set((localActive + localTrashed + localArchived).map(\.id))
-        #expect(localIDs == serverIDs, "Seed \(seed): local SQLCipher IDs diverged from server after convergence")
+        var wireIDs = Set<String>()
+        for localID in localIDs {
+            wireIDs.insert(try await harness.database.resolveCipherID(localID, accountID: account.id))
+        }
+        #expect(wireIDs.count == localIDs.count)
+        #expect(wireIDs == serverIDs, "Seed \(seed): bound inventory diverged from server after convergence")
     }
 
     private func assertLocalStorageAndSearchIndexParity(
@@ -388,10 +393,7 @@ struct DeterministicSimulationTests {
 
             let uniqueIDs = Set(collectedIDs)
             #expect(uniqueIDs.count == collectedIDs.count, "\(context): duplicate items in paginated \(scope)")
-            let bindings = try await harness.database.allCipherIDAliases(accountID: accountID)
-            let storageIDs = Set(uniqueIDs.map { bindings[$0] ?? $0 })
-            #expect(storageIDs.count == uniqueIDs.count)
-            #expect(storageIDs == Set(expectedRows.map(\.id)), "\(context): paginated \(scope) IDs mismatch SQLCipher")
+            #expect(uniqueIDs == Set(expectedRows.map(\.id)), "\(context): paginated \(scope) IDs mismatch SQLCipher")
         }
     }
 

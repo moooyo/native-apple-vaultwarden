@@ -462,6 +462,34 @@ public actor SyncEngine {
         )
         droppedMessages.append(contentsOf: orgKeyDrops)
 
+        // Convert the incoming inventory once, before comparing it with local
+        // pending work or computing omission-based deletes. A uniquely matched
+        // folder may already be referenced by an item in this same pull.
+        let bindings = try await database.incomingEntities(accountID: accountID)
+        var incoming = bindings
+        let (folderMatches, deferredFolders) = try await database.folderCreateMatches(
+            accountID: accountID, remote: validFolders, clean: cleanFolderListing, bindings: bindings
+        )
+        if !deferredFolders.isEmpty {
+            // A dependent item cannot be committed with an unresolved wire folder key.
+            validFolders.removeAll { deferredFolders.contains($0.id) }
+            validCiphers.removeAll { $0.folderId.map(deferredFolders.contains) == true }
+            droppedMessages.append("Deferred ambiguous folder creation echoes and their dependent items.")
+        }
+        for (command, folder) in folderMatches {
+            guard incoming.folders[folder.id] == nil else { throw VaultStorageError.constraintViolation("Folder already bound") }
+            incoming.folders[folder.id] = command.entityID
+        }
+        validFolders = try validFolders.map {
+            FolderResponse(id: try incoming.folder($0.id), name: $0.name, revisionDate: $0.revisionDate)
+        }
+        validCiphers = try validCiphers.map(incoming.cipher)
+        guard Set(validFolders.map(\.id)).count == validFolders.count,
+              Set(validCiphers.map(\.id)).count == validCiphers.count else {
+            throw VaultStorageError.constraintViolation("Duplicate entity in sync inventory")
+        }
+        let previouslyBound = Set(bindings.ciphers.values)
+
         // Prepare storage rows, attachments, and blind indexes in memory outside DB locks.
         var isUnlocked = await keyring.isUnlocked(accountID: accountID)
         let existingCiphersByID: [String: CipherRow]
@@ -523,7 +551,7 @@ public actor SyncEngine {
 
         // Compute listing cleanliness AFTER encoding all ciphers so any payload encoding failure
         // suppresses omission-based deletions and `.unconfirmedCreate` reconciliation.
-        let cleanCipherListing = syncResponse.droppedCipherErrors.isEmpty
+        let cleanCipherListing = deferredFolders.isEmpty && syncResponse.droppedCipherErrors.isEmpty
             && !hadNonType2Cipher
             && !hadCipherEncodeFailure
         let suppressOmissionDeletes = !cleanCipherListing || !cleanFolderListing
@@ -611,7 +639,6 @@ public actor SyncEngine {
             sendsToCache,
             syncStateRow,
             cleanCipherListing,
-            cleanFolderListing,
             suppressOmissionDeletes,
             isUnlocked,
             existingSyncState,
@@ -655,16 +682,19 @@ public actor SyncEngine {
             var reconciliations: [SyncUnconfirmedCreateReconciliation] = []
             var reconciledLocalIDs = Set<String>()
 
+            // Never install a second working row for a possible echo. A later
+            // complete pull may disambiguate it; previously known records are
+            // never candidates for an unrelated local create.
+            var candidateIDs: Set<String> = []
+            let matches = Self.computeUniqueUnconfirmedCreateReconciliations(
+                outbox: liveOutbox,
+                pendingCipherIDs: pendingCipherIDs.union(previouslyBound).union(existingCipherIDs),
+                candidateIDs: &candidateIDs,
+                preparedCiphersByID: preparedCiphersByID
+            )
             if cleanCipherListing {
-                let matches = Self.computeUniqueUnconfirmedCreateReconciliations(
-                    outbox: liveOutbox,
-                    pendingCipherIDs: pendingCipherIDs,
-                    preparedCiphersByID: preparedCiphersByID
-                )
                 reconciliations = matches
-                for match in matches {
-                    reconciledLocalIDs.insert(match.localEntityID)
-                }
+                reconciledLocalIDs = Set(matches.map(\.localEntityID))
             }
 
             var upsertCiphers: [CipherRow] = []
@@ -680,11 +710,15 @@ public actor SyncEngine {
                     // The create can confirm after local deletion. Do not recreate its
                     // indexes or attachments when only a tombstone remains.
                     guard !tombstones.contains(source) else { continue }
-                    batchAttachments[cipherID] = attachmentsByCipherID[cipherID]
-                    if !successors.contains(source) { batchBlindIndexes[cipherID] = blindIndexesByCipherID[cipherID] }
+                    batchAttachments[source] = attachmentsByCipherID[cipherID]?.map { attachment in
+                        AttachmentRow(id: attachment.id, accountID: accountID, cipherID: source,
+                                      encKey: attachment.encKey, encFileName: attachment.encFileName,
+                                      fileSize: attachment.fileSize, url: attachment.url)
+                    }
+                    if !successors.contains(source) { batchBlindIndexes[source] = blindIndexesByCipherID[cipherID] }
                     continue
                 }
-                if pendingCipherIDs.contains(cipherID) {
+                if pendingCipherIDs.contains(cipherID) || candidateIDs.contains(cipherID) {
                     // Preserve local pending/conflicted mutation until resolved.
                     continue
                 }
@@ -746,10 +780,17 @@ public actor SyncEngine {
 
             try await database.inTransaction { db in
                 if expectedSessionID != nil, try !db.accepts(lease) { throw VaultCoreError.locked }
-                try db.applySyncBatch(batch, expectedSessionID: expectedSessionID)
-                if cleanFolderListing {
-                    try db.reconcileFolderCreates(accountID: accountID, remote: Array(folderRowsByID.values))
+                // A different runtime can commit a binding while this pull is
+                // preparing encrypted rows. Never apply a stale translation.
+                guard try db.incomingEntities(accountID: accountID) == bindings else {
+                    throw VaultCoreError.conflict("Local identities changed during sync. Sync again.")
                 }
+                for (command, folder) in folderMatches {
+                    guard try db.outboxRowsForEntity(accountID: accountID, entityType: .folder, entityID: command.entityID)
+                        .contains(command) else { throw VaultCoreError.conflict("Folder changed during reconciliation.") }
+                    try db.finalizeFolderOutboxWrite(expected: command, serverFolder: folder)
+                }
+                try db.applySyncBatch(batch, expectedSessionID: expectedSessionID)
             }
 
             // Detect concurrent remote edits, revoked edit permissions, lifecycle transitions
@@ -945,12 +986,17 @@ public actor SyncEngine {
             return false
         }
 
-        let cipher = try await fetcher.fetchCipher(
+        let remote = try await fetcher.fetchCipher(
             id: cipherID,
             accountID: accountID,
             lease: lease
         )
         try Task.checkCancellation()
+        guard remote.id == cipherID else { return false }
+        // Only a complete pull can prove uniqueness for an uncertain create.
+        // Do not materialize its push echo as a second local object.
+        if try await database.hasUnconfirmedCreates(accountID: accountID) { return false }
+        let cipher = try await database.localCipherResponse(remote, accountID: accountID)
 
         if Self.firstNonType2EncryptionType(in: cipher) != nil {
             return false

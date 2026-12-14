@@ -160,6 +160,13 @@ struct LiveVaultwardenIntegrationTests {
         )
         #expect(textSend.hasPassword)
         _ = try await harness.container.sync(accountID: account.id, forceFullSync: true)
+        let wireLogin = try await harness.database.resolveCipherID(createdLogin.id, accountID: account.id)
+        let wireFolder = try await harness.database.resolveFolderID(renamedFolder.id, accountID: account.id)
+        #expect(wireLogin != createdLogin.id && wireFolder != renamedFolder.id)
+        #expect(try await harness.database.cipher(id: createdLogin.id, accountID: account.id)?.folderID == renamedFolder.id)
+        #expect(try await harness.database.cipher(id: wireLogin, accountID: account.id) == nil)
+        #expect(try await harness.database.resolveSendID(textSend.id, accountID: account.id) != textSend.id)
+        #expect(try await harness.database.cachedSend(id: textSend.id, accountID: account.id)?.id == textSend.id)
         let published = try #require(try await harness.container.listSends(accountID: account.id).first { $0.id == textSend.id })
         #expect(published.hasConfirmedShareLink)
         let clearedPasswordSend = try await harness.container.removeSendPassword(
@@ -446,9 +453,9 @@ struct LiveVaultwardenIntegrationTests {
 
         // 3. Client A edits OFFLINE (queued into outbox with stale v1 lastKnownRevisionDate)
         //    then syncs -> Vaultwarden rejects stale update and SyncEngine parks `.updateConflict`.
-        let staleRowA = try #require(try await clientA.database.cipher(id: remoteID, accountID: accountA.id))
+        let staleRowA = try #require(try await clientA.database.cipher(id: created.id, accountID: accountA.id))
         let localEditA = PlaintextCipher(
-            id: remoteID,
+            id: created.id,
             type: .secureNote,
             name: "Client A Offline Edit",
             notes: "Edited offline on Client A",
@@ -474,7 +481,7 @@ struct LiveVaultwardenIntegrationTests {
             accountID: accountA.id,
             opType: .update,
             entityType: .cipher,
-            entityID: remoteID,
+            entityID: created.id,
             payloadJSON: try outboxPayloadA.encodedJSON(),
             lastKnownRevisionDate: staleRowA.revisionDate
         ))
@@ -507,9 +514,9 @@ struct LiveVaultwardenIntegrationTests {
             patch: CipherPatch(cipherID: remoteID, name: "Server Winner v3")
         )
 
-        let staleRowA2 = try #require(try await clientA.database.cipher(id: remoteID, accountID: accountA.id))
+        let staleRowA2 = try #require(try await clientA.database.cipher(id: created.id, accountID: accountA.id))
         let localEditA2 = PlaintextCipher(
-            id: remoteID,
+            id: created.id,
             type: .secureNote,
             name: "Client A Discarded Edit",
             notes: "Initial body",
@@ -535,7 +542,7 @@ struct LiveVaultwardenIntegrationTests {
             accountID: accountA.id,
             opType: .update,
             entityType: .cipher,
-            entityID: remoteID,
+            entityID: created.id,
             payloadJSON: try outboxPayloadA2.encodedJSON(),
             lastKnownRevisionDate: staleRowA2.revisionDate
         ))
@@ -618,7 +625,7 @@ struct LiveVaultwardenIntegrationTests {
 
         _ = try await harness.container.sync(accountID: account.id, forceFullSync: true)
         let remoteID = try await harness.database.resolveCipherID(created.id, accountID: account.id)
-        let cipherRow = try #require(try await harness.database.cipher(id: remoteID, accountID: account.id))
+        let cipherRow = try #require(try await harness.database.cipher(id: created.id, accountID: account.id))
         let itemKey: SymmetricCryptoKey?
         if let rawEncKey = cipherRow.encCipherKey, let parsedEncKey = try? EncString(parsing: rawEncKey) {
             itemKey = try await harness.keyring.unwrapCipherKey(parsedEncKey, accountID: account.id)

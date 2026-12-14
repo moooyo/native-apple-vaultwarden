@@ -349,4 +349,358 @@ struct AttachmentEndToEndTests {
             _ = try homelabEnv.validateDownloadURL(URL(string: "http://storage.blob.core.windows.net/att/1")!)
         }
     }
+
+    @Test("Offline-created parent retains stable local ID and folder association across attachment operations and rejects wire keys")
+    func stableLocalIdentityAcrossOfflineParentAttachmentOperations() async throws {
+        let harness = try VaultCoreTestHarness()
+        defer { harness.cleanup() }
+
+        let fixture = try harness.server.addAccount(
+            email: "stable-attach@example.com",
+            password: "StableAttachPassword!2026",
+            kdfParameters: .pbkdf2(iterations: 5_000)
+        )
+        guard case .authenticated(let account) = try await harness.container.signIn(
+            LoginRequest(
+                serverURL: harness.server.baseURLString,
+                email: fixture.email,
+                password: fixture.password
+            )
+        ) else {
+            Issue.record("Sign-in failed")
+            return
+        }
+
+        // Create both folder and cipher offline so their local IDs differ from server wire IDs after sync.
+        harness.server.setOffline(true)
+        let folder = try await harness.container.createFolder(accountID: account.id, name: "Offline Folder")
+        let created = try await harness.container.createCipher(
+            accountID: account.id,
+            draft: CipherCreateInput(
+                type: .secureNote,
+                name: "Offline Parent",
+                folderID: folder.id,
+                secureNote: PlaintextSecureNote(type: .generic)
+            )
+        )
+
+        let plaintext = Data("STABLE-LOCAL-ATTACHMENT-PAYLOAD-2026".utf8)
+        let sourceURL = harness.tempDirectory.appendingPathComponent("stable.txt")
+        try plaintext.write(to: sourceURL)
+
+        // Even while online, unsynced offline parents MUST NOT dispatch placeholder IDs to the server.
+        harness.server.setOffline(false)
+        await #expect(throws: VaultCoreError.self) {
+            _ = try await harness.container.downloadAttachment(
+                accountID: account.id,
+                cipherID: created.id,
+                attachmentID: "att-nonexistent",
+                repromptPassword: nil
+            )
+        }
+        await #expect(throws: VaultCoreError.self) {
+            _ = try await harness.container.deleteAttachment(
+                accountID: account.id,
+                cipherID: created.id,
+                attachmentID: "att-nonexistent",
+                repromptPassword: nil
+            )
+        }
+        #expect(harness.server.deletedAttachmentIDs.isEmpty)
+        await #expect(throws: FileUploadPendingError.self) {
+            _ = try await harness.container.uploadAttachment(
+                accountID: account.id,
+                cipherID: created.id,
+                fileURL: sourceURL,
+                fileName: nil,
+                repromptPassword: nil
+            )
+        }
+        #expect(harness.server.reservationPosts == 0 && harness.server.binaryPosts == 0)
+        let stagedJob = try #require(try await harness.database.fileUploads(accountID: account.id).first)
+        if case .attachment(let stagedOwner, _, _, _, _) = stagedJob.document.request {
+            #expect(stagedOwner == created.id)
+        } else {
+            Issue.record("Expected staged attachment job")
+        }
+        try await harness.container.discardFileUpload(accountID: account.id, jobID: stagedJob.id)
+
+        // Sync offline folder + cipher; wire IDs must diverge while local IDs remain canonical forever.
+        _ = try await harness.container.sync(accountID: account.id, forceFullSync: true)
+        let wireCipherID = try await harness.database.resolveCipherID(created.id, accountID: account.id)
+        let wireFolderID = try #require(try await harness.database.resolveFolderID(folder.id, accountID: account.id))
+        #expect(wireCipherID != created.id)
+        #expect(wireFolderID != folder.id)
+        #expect(try await harness.database.resolvedCipher(created.id, accountID: account.id)?.folderID == folder.id)
+        #expect(try await harness.database.resolvedCipher(wireCipherID, accountID: account.id) == nil)
+
+        // Wire keys MUST NOT be accepted as local cipher IDs for upload, download, or delete.
+        await #expect(throws: VaultCoreError.self) {
+            _ = try await harness.container.uploadAttachment(
+                accountID: account.id,
+                cipherID: wireCipherID,
+                fileURL: sourceURL,
+                fileName: nil,
+                repromptPassword: nil
+            )
+        }
+        #expect(harness.server.reservationPosts == 0 && harness.server.binaryPosts == 0)
+        #expect(try await harness.database.uploadCount(accountID: account.id) == 0)
+
+        // Upload using the stable local ID; server stores bytes under wireCipherID, local DB stays on created.id + folder.id.
+        let afterUpload = try await harness.container.uploadAttachment(
+            accountID: account.id,
+            cipherID: created.id,
+            fileURL: sourceURL,
+            fileName: nil,
+            repromptPassword: nil
+        )
+        #expect(afterUpload.id == created.id)
+        #expect(afterUpload.folderID == folder.id)
+        let attachment = try #require(afterUpload.attachments.first)
+        #expect(harness.server.uploadedAttachmentBytes(cipherID: wireCipherID, attachmentID: attachment.id) != nil)
+        #expect(harness.server.uploadedAttachmentBytes(cipherID: created.id, attachmentID: attachment.id) == nil)
+        let localRowAfterUpload = try #require(try await harness.database.resolvedCipher(created.id, accountID: account.id))
+        #expect(localRowAfterUpload.id == created.id)
+        #expect(localRowAfterUpload.folderID == folder.id)
+        #expect(try await harness.database.resolvedCipher(wireCipherID, accountID: account.id) == nil)
+        let localAttachments = try await harness.database.attachments(accountID: account.id, cipherID: created.id)
+        #expect(localAttachments.map(\.id) == [attachment.id])
+        #expect(localAttachments.allSatisfy { $0.cipherID == created.id })
+        #expect(try await harness.database.attachments(accountID: account.id, cipherID: wireCipherID).isEmpty)
+
+        // Download rejects wire key and succeeds with local ID.
+        await #expect(throws: VaultCoreError.self) {
+            _ = try await harness.container.downloadAttachment(
+                accountID: account.id,
+                cipherID: wireCipherID,
+                attachmentID: attachment.id,
+                repromptPassword: nil
+            )
+        }
+        let downloaded = try await harness.container.downloadAttachment(
+            accountID: account.id,
+            cipherID: created.id,
+            attachmentID: attachment.id,
+            repromptPassword: nil
+        )
+        #expect(downloaded.id == attachment.id)
+        #expect(downloaded.fileName == "stable.txt")
+        #expect(downloaded.data == plaintext)
+
+        // Delete rejects wire key (without touching server) and succeeds with local ID.
+        await #expect(throws: VaultCoreError.self) {
+            _ = try await harness.container.deleteAttachment(
+                accountID: account.id,
+                cipherID: wireCipherID,
+                attachmentID: attachment.id,
+                repromptPassword: nil
+            )
+        }
+        #expect(harness.server.deletedAttachmentIDs.isEmpty)
+
+        let afterDelete = try await harness.container.deleteAttachment(
+            accountID: account.id,
+            cipherID: created.id,
+            attachmentID: attachment.id,
+            repromptPassword: nil
+        )
+        #expect(afterDelete.id == created.id)
+        #expect(afterDelete.folderID == folder.id)
+        #expect(afterDelete.attachments.isEmpty)
+        #expect(try await harness.database.resolvedCipher(created.id, accountID: account.id)?.folderID == folder.id)
+        #expect(try await harness.database.resolvedCipher(wireCipherID, accountID: account.id) == nil)
+        #expect(try await harness.database.attachments(accountID: account.id, cipherID: created.id).isEmpty)
+
+        // Full resync preserves the same local cipher ID and local folder association.
+        _ = try await harness.container.sync(accountID: account.id, forceFullSync: true)
+        let afterSync = try await harness.container.cipherDetail(accountID: account.id, cipherID: created.id)
+        #expect(afterSync.id == created.id)
+        #expect(afterSync.folderID == folder.id)
+        #expect(afterSync.attachments.isEmpty)
+        #expect(try await harness.database.resolvedCipher(wireCipherID, accountID: account.id) == nil)
+    }
+
+    @Test("Authoritative attachment persistence validates wire/local identity, folder collisions, pending edits, and current lease")
+    func attachmentPersistenceMetadataValidationAndLeaseGuards() async throws {
+        let harness = try VaultCoreTestHarness()
+        defer { harness.cleanup() }
+
+        let fixture = try harness.server.addAccount(
+            email: "att-meta@example.com",
+            password: "AttachmentMetaPassword!2026",
+            kdfParameters: .pbkdf2(iterations: 5_000)
+        )
+        guard case .authenticated(let account) = try await harness.container.signIn(
+            LoginRequest(
+                serverURL: harness.server.baseURLString,
+                email: fixture.email,
+                password: fixture.password
+            )
+        ) else {
+            Issue.record("Sign-in failed")
+            return
+        }
+
+        harness.server.setOffline(true)
+        let folder = try await harness.container.createFolder(accountID: account.id, name: "Primary Folder")
+        let created = try await harness.container.createCipher(
+            accountID: account.id,
+            draft: CipherCreateInput(
+                type: .secureNote,
+                name: "Primary Note",
+                folderID: folder.id,
+                secureNote: PlaintextSecureNote(type: .generic)
+            )
+        )
+        harness.server.setOffline(false)
+        _ = try await harness.container.sync(accountID: account.id, forceFullSync: true)
+
+        let wireCipherID = try await harness.database.resolveCipherID(created.id, accountID: account.id)
+        let wireFolderID = try #require(try await harness.database.resolveFolderID(folder.id, accountID: account.id))
+        #expect(wireCipherID != created.id)
+        #expect(wireFolderID != folder.id)
+
+        // Create an unrelated offline folder so its local ID is reserved and must reject wire collisions.
+        harness.server.setOffline(true)
+        let reservedFolder = try await harness.container.createFolder(accountID: account.id, name: "Reserved Offline Folder")
+        let expectedRow = try #require(try await harness.database.resolvedCipher(created.id, accountID: account.id))
+        let lease = try await harness.container.activeLease(for: account.id)
+        let encName = try EncString(parsing: try #require(expectedRow.encName))
+        let encKey = try expectedRow.encCipherKey.map(EncString.init(parsing:))
+
+        // 1. Server response carrying local placeholder ID instead of wire ID must be rejected.
+        let wrongIDResponse = CipherResponse(
+            id: created.id,
+            organizationId: expectedRow.organizationID,
+            folderId: wireFolderID,
+            type: .secureNote,
+            name: encName,
+            notes: nil,
+            favorite: false,
+            reprompt: 0,
+            edit: true,
+            viewPassword: true,
+            login: nil,
+            card: nil,
+            identity: nil,
+            secureNote: SecureNoteModel(type: .generic),
+            sshKey: nil,
+            fields: nil,
+            attachments: nil,
+            collectionIds: nil,
+            passwordHistory: nil,
+            key: encKey,
+            revisionDate: Date(),
+            creationDate: Date(),
+            deletedDate: nil,
+            archivedDate: nil
+        )
+        await #expect(throws: VaultCoreError.self) {
+            try await harness.container.persistAuthoritativeAttachmentCipher(
+                wrongIDResponse,
+                expected: expectedRow,
+                lease: lease
+            )
+        }
+
+        // 2. Server response whose folderId collides with an unrelated reserved local folder ID must be rejected.
+        let collidingFolderResponse = CipherResponse(
+            id: wireCipherID,
+            organizationId: expectedRow.organizationID,
+            folderId: reservedFolder.id,
+            type: .secureNote,
+            name: encName,
+            notes: nil,
+            favorite: false,
+            reprompt: 0,
+            edit: true,
+            viewPassword: true,
+            login: nil,
+            card: nil,
+            identity: nil,
+            secureNote: SecureNoteModel(type: .generic),
+            sshKey: nil,
+            fields: nil,
+            attachments: nil,
+            collectionIds: nil,
+            passwordHistory: nil,
+            key: encKey,
+            revisionDate: Date(),
+            creationDate: Date(),
+            deletedDate: nil,
+            archivedDate: nil
+        )
+        await #expect(throws: VaultCoreError.self) {
+            try await harness.container.persistAuthoritativeAttachmentCipher(
+                collidingFolderResponse,
+                expected: expectedRow,
+                lease: lease
+            )
+        }
+
+        // 3. Pending local edits preserve local ID, folderID, and edited fields while applying server attachments.
+        let editedSummary = try await harness.container.patchCipher(
+            accountID: account.id,
+            patch: CipherPatch(cipherID: created.id, name: "Locally Edited Name")
+        )
+        #expect(editedSummary.name == "Locally Edited Name")
+        let validResponse = CipherResponse(
+            id: wireCipherID,
+            organizationId: expectedRow.organizationID,
+            folderId: wireFolderID,
+            type: .secureNote,
+            name: encName,
+            notes: nil,
+            favorite: false,
+            reprompt: 0,
+            edit: true,
+            viewPassword: true,
+            login: nil,
+            card: nil,
+            identity: nil,
+            secureNote: SecureNoteModel(type: .generic),
+            sshKey: nil,
+            fields: nil,
+            attachments: [
+                AttachmentModel(
+                    id: "att-concurrent",
+                    url: nil,
+                    fileName: encName,
+                    key: nil,
+                    size: "12",
+                    sizeName: "12 B"
+                )
+            ],
+            collectionIds: nil,
+            passwordHistory: nil,
+            key: encKey,
+            revisionDate: Date(),
+            creationDate: Date(),
+            deletedDate: nil,
+            archivedDate: nil
+        )
+        try await harness.container.persistAuthoritativeAttachmentCipher(
+            validResponse,
+            expected: expectedRow,
+            lease: lease
+        )
+        let afterConcurrentPersist = try await harness.container.cipherDetail(accountID: account.id, cipherID: created.id)
+        #expect(afterConcurrentPersist.id == created.id)
+        #expect(afterConcurrentPersist.folderID == folder.id)
+        #expect(afterConcurrentPersist.name == "Locally Edited Name")
+        #expect(afterConcurrentPersist.attachments.map(\.id) == ["att-concurrent"])
+        #expect(try await harness.database.resolvedCipher(wireCipherID, accountID: account.id) == nil)
+        #expect(try await harness.database.attachments(accountID: account.id, cipherID: created.id).map(\.id) == ["att-concurrent"])
+
+        // 4. Stale lease must be rejected with locked error.
+        await harness.container.lock(accountID: account.id)
+        await #expect(throws: VaultCoreError.locked) {
+            try await harness.container.persistAuthoritativeAttachmentCipher(
+                validResponse,
+                expected: expectedRow,
+                lease: lease
+            )
+        }
+    }
 }

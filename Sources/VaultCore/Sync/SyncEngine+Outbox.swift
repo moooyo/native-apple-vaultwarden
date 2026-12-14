@@ -58,7 +58,12 @@ extension SyncEngine {
 
         var flushedCount = 0
         var changedCipherIDs = Set<String>()
-        var remappedEntityIDs: [String: String] = [:]
+        struct Entity: Hashable {
+            let kind: OutboxEntityType
+            let id: String
+            init(_ row: OutboxRow) { kind = row.entityType; id = row.entityID }
+        }
+        var acknowledged = Set<Entity>()
         // Track both previously blocked and newly failed offline folder creates so dependent
         // cipher creates/updates referencing those unmapped local folder UUIDs are skipped
         // instead of failing server validation with spurious `.validationRejected`.
@@ -67,24 +72,20 @@ extension SyncEngine {
                 .filter { $0.entityType == .folder && $0.opType == .create && $0.issue != nil }
                 .map(\.entityID)
         )
-        var failedEntityCreateIDs = Set<String>(
-            orderedRows
-                .filter { ($0.entityType == .cipher || $0.entityType == .send) && $0.opType == .create && $0.issue != nil }
-                .map(\.entityID)
-        )
+        var failedCreates = Set(orderedRows.filter { $0.opType == .create && $0.issue != nil }.map(Entity.init))
 
         for rawRow in orderedRows {
             try Task.checkCancellation()
             guard rawRow.issue == nil else { continue }
-            if rawRow.opType != .create && failedEntityCreateIDs.contains(rawRow.entityID) {
+            if rawRow.opType != .create && failedCreates.contains(Entity(rawRow)) {
                 continue
             }
             let row: OutboxRow
-            if let mapped = remappedEntityIDs[rawRow.entityID], rawRow.opType != .create {
+            if acknowledged.contains(Entity(rawRow)), rawRow.opType != .create {
                 // A create receipt also rebases trailing updates. Load their new
                 // revision and payload, not the pre-POST copy from orderedRows.
                 guard let successor = try await database.outboxRowsForEntity(
-                    accountID: accountID, entityType: rawRow.entityType, entityID: mapped
+                    accountID: accountID, entityType: rawRow.entityType, entityID: rawRow.entityID
                 ).first(where: { $0.id == rawRow.id && $0.issue == nil }) else { continue }
                 row = successor
             } else {
@@ -95,7 +96,7 @@ extension SyncEngine {
                 row, sessionID: managedProjections ? lease.sessionID : nil, runtime: managedProjections ? lease : nil
             ) else {
                 if row.entityType == .folder && row.opType == .create { failedFolderCreateIDs.insert(row.entityID) }
-                if row.opType == .create { failedEntityCreateIDs.insert(row.entityID) }
+                if row.opType == .create { failedCreates.insert(Entity(row)) }
                 continue
             }
             do {
@@ -110,13 +111,12 @@ extension SyncEngine {
                         ) {
                             flushedCount += 1
                             changedCipherIDs.formUnion(affectedIDs)
-                            let resolved = try await database.resolveCipherID(row.entityID, accountID: accountID)
-                            if resolved != row.entityID { remappedEntityIDs[row.entityID] = resolved }
+                            acknowledged.insert(Entity(row))
                         } else {
-                            failedEntityCreateIDs.insert(row.entityID)
+                            failedCreates.insert(Entity(row))
                         }
                     } catch {
-                        failedEntityCreateIDs.insert(row.entityID)
+                        failedCreates.insert(Entity(row))
                         throw error
                     }
 
@@ -165,6 +165,7 @@ extension SyncEngine {
                     do {
                         if try await flushFolderCreate(attempt: attempt, row: row, accountID: accountID, lease: lease) {
                             flushedCount += 1
+                            acknowledged.insert(Entity(row))
                         } else {
                             failedFolderCreateIDs.insert(row.entityID)
                         }
@@ -185,20 +186,18 @@ extension SyncEngine {
 
                 case (.send, .create):
                     do {
-                        if let serverSendID = try await flushSendCreate(
+                        if try await flushSendCreate(
                             attempt: attempt, row: row,
                             accountID: accountID,
                             lease: lease
-                        ) {
+                        ) != nil {
                             flushedCount += 1
-                            if serverSendID != row.entityID {
-                                remappedEntityIDs[row.entityID] = serverSendID
-                            }
+                            acknowledged.insert(Entity(row))
                         } else {
-                            failedEntityCreateIDs.insert(row.entityID)
+                            failedCreates.insert(Entity(row))
                         }
                     } catch {
-                        failedEntityCreateIDs.insert(row.entityID)
+                        failedCreates.insert(Entity(row))
                         throw error
                     }
 
@@ -259,8 +258,9 @@ extension SyncEngine {
             return nil
         }
 
-        if let folderID = authoritativeFolderID, failedFolderCreateIDs.contains(folderID) {
-            return nil
+        if let folderID = authoritativeFolderID {
+            if failedFolderCreateIDs.contains(folderID) { return nil }
+            if try await database.hasPendingCreate(accountID: accountID, kind: .folder, localID: folderID) { return nil }
         }
 
         let decodedPayload: OutboxCipherPayload
@@ -278,7 +278,7 @@ extension SyncEngine {
         }
 
         var effectivePayload = decodedPayload
-        effectivePayload.folderId = authoritativeFolderID
+        effectivePayload.folderId = try await database.resolveFolderID(authoritativeFolderID, accountID: accountID)
 
         let request = effectivePayload.toCipherRequest(
             lastKnownRevisionDate: nil,
@@ -361,11 +361,9 @@ extension SyncEngine {
         }
 
         let serverPayload = CipherPayload(from: response)
-        let serverRow = try Self.makeCipherRow(
-            from: response,
-            payload: serverPayload,
-            accountID: accountID
-        )
+        var translated = response
+        translated.folderId = try await database.incomingFolderID(response.folderId, accountID: accountID)
+        let serverRow = try Self.makeCipherRow(from: translated, payload: serverPayload, accountID: accountID)
         let blindIndexes = await computeBlindIndexesIfUnlocked(
             accountID: accountID,
             payload: serverPayload,
@@ -384,10 +382,7 @@ extension SyncEngine {
             )
         }
 
-        if serverRow.id != row.entityID {
-            return [row.entityID, serverRow.id]
-        }
-        return [serverRow.id]
+        return [row.entityID]
     }
 
     private func flushCipherUpdate(
@@ -406,8 +401,9 @@ extension SyncEngine {
             return nil
         }
 
-        if let folderID = authoritativeFolderID, failedFolderCreateIDs.contains(folderID) {
-            return nil
+        if let folderID = authoritativeFolderID {
+            if failedFolderCreateIDs.contains(folderID) { return nil }
+            if try await database.hasPendingCreate(accountID: accountID, kind: .folder, localID: folderID) { return nil }
         }
 
         let decodedPayload: OutboxCipherPayload
@@ -425,7 +421,7 @@ extension SyncEngine {
         }
 
         var effectivePayload = decodedPayload
-        effectivePayload.folderId = authoritativeFolderID
+        effectivePayload.folderId = try await database.resolveFolderID(authoritativeFolderID, accountID: accountID)
 
         let lastKnownRevisionDate = row.lastKnownRevisionDate.flatMap(BitwardenJSON.parseISO8601Date)
         let request = effectivePayload.toCipherRequest(
@@ -481,11 +477,9 @@ extension SyncEngine {
         }
 
         let serverPayload = CipherPayload(from: response)
-        let serverRow = try Self.makeCipherRow(
-            from: response,
-            payload: serverPayload,
-            accountID: accountID
-        )
+        var translated = response
+        translated.folderId = try await database.incomingFolderID(response.folderId, accountID: accountID)
+        let serverRow = try Self.makeCipherRow(from: translated, payload: serverPayload, accountID: accountID)
         let blindIndexes = await computeBlindIndexesIfUnlocked(
             accountID: accountID,
             payload: serverPayload,
@@ -504,7 +498,7 @@ extension SyncEngine {
             )
         }
 
-        return serverRow.id
+        return row.entityID
     }
 
     private func flushCipherDelete(
@@ -537,24 +531,16 @@ extension SyncEngine {
 
         try await commitDelivery(attempt) { db in
             do {
-                try db.deleteCipher(id: resolvedID, accountID: accountID)
+                try db.deleteCipher(id: row.entityID, accountID: accountID)
             } catch VaultStorageError.notFound {
                 // Already removed locally.
-            }
-            if resolvedID != row.entityID {
-                do {
-                    try db.deleteCipher(id: row.entityID, accountID: accountID)
-                } catch VaultStorageError.notFound {}
             }
             do {
                 try db.clearOutbox(id: row.id, accountID: accountID)
             } catch VaultStorageError.notFound {}
         }
 
-        if resolvedID != row.entityID {
-            return [row.entityID, resolvedID]
-        }
-        return [resolvedID]
+        return [row.entityID]
     }
 
     private func flushFolderCreate(
@@ -625,7 +611,7 @@ extension SyncEngine {
         let response: FolderResponse
         do {
             response = try await api.updateFolder(
-                id: row.entityID,
+                id: try await database.resolveFolderID(row.entityID, accountID: accountID) ?? row.entityID,
                 request: payload.toFolderRequest(),
                 accountID: accountID,
                 lease: lease
@@ -678,7 +664,7 @@ extension SyncEngine {
         lease: AccountSessionLease
     ) async throws -> Bool {
         do {
-            try await api.deleteFolder(id: row.entityID, accountID: accountID, lease: lease)
+            try await api.deleteFolder(id: try await database.resolveFolderID(row.entityID, accountID: accountID) ?? row.entityID, accountID: accountID, lease: lease)
         } catch let error as NetworkingError {
             if case .httpStatus(let code, _, _) = error {
                 switch code {
@@ -746,7 +732,7 @@ extension SyncEngine {
                 guard try db.setOutboxIssue(expected: row, issue: nil) else { return }
                 try db.clearOutbox(id: row.id, accountID: accountID)
             }
-            return targetID
+            return row.entityID
         } catch let error as NetworkingError {
             if case .httpStatus(let code, _, _) = error {
                 switch code {
@@ -784,7 +770,7 @@ extension SyncEngine {
             return nil
         }
 
-        let targetID = (try? await database.resolveCipherID(row.entityID, accountID: accountID)) ?? row.entityID
+        let targetID = try await database.resolveCipherID(row.entityID, accountID: accountID)
         do {
             try await api.updateCipherCollections(
                 id: targetID,
@@ -816,7 +802,7 @@ extension SyncEngine {
             guard try db.setOutboxIssue(expected: row, issue: nil) else { return }
             try db.clearOutbox(id: row.id, accountID: accountID)
         }
-        return targetID
+        return row.entityID
     }
 
     /// Reconciles parked `.send` `.unconfirmedCreate` outbox rows against a clean, complete
@@ -922,7 +908,7 @@ extension SyncEngine {
                 serverSend: response
             )
         }
-        return receipt?.sendID ?? response.id
+        return receipt?.sendID
     }
 
     private func flushSendCommand(
@@ -930,6 +916,7 @@ extension SyncEngine {
         accountID: String,
         lease: AccountSessionLease
     ) async throws -> Bool {
+        let wireID = try await database.resolveSendID(row.entityID, accountID: accountID)
         do {
             switch row.opType {
             case .update:
@@ -943,7 +930,7 @@ extension SyncEngine {
                     return false
                 }
                 let updated = try await api.updateSend(
-                    id: row.entityID,
+                    id: wireID,
                     request: payload.request,
                     accountID: accountID,
                     lease: lease
@@ -958,7 +945,7 @@ extension SyncEngine {
 
             case .removePassword:
                 let updated = try await api.removeSendPassword(
-                    id: row.entityID,
+                    id: wireID,
                     accountID: accountID,
                     lease: lease
                 )
@@ -972,7 +959,7 @@ extension SyncEngine {
 
             case .delete:
                 do {
-                    try await api.deleteSend(id: row.entityID, accountID: accountID, lease: lease)
+                    try await api.deleteSend(id: wireID, accountID: accountID, lease: lease)
                 } catch let error as NetworkingError {
                     if case .httpStatus(404, _, _) = error {
                         // Already deleted remotely — idempotent confirmation.

@@ -5,7 +5,7 @@ import VaultPrimitives
 /// Deterministic `PRAGMA user_version`-driven schema migration engine for `VaultDatabase`.
 public enum SchemaMigrations {
     /// Current schema version expected by `VaultStorage`.
-    public static let currentVersion: Int = 10
+    public static let currentVersion: Int = 11
 
     /// Reads the database's `PRAGMA user_version`.
     static func userVersion(of db: OpaquePointer) throws -> Int {
@@ -64,6 +64,8 @@ public enum SchemaMigrations {
                 try applyV9Schema(db)
             case 10:
                 try applyV10Schema(db)
+            case 11:
+                try applyV11Schema(db)
             default:
                 throw VaultStorageError.migrationFailed(version, "Unknown migration version \(version)")
             }
@@ -591,5 +593,37 @@ public enum SchemaMigrations {
             PRIMARY KEY(account_id, encrypted_key)
         ) WITHOUT ROWID;
         """)
+    }
+
+    private static func applyV11Schema(_ db: OpaquePointer) throws {
+        // A wire-keyed development store with prior remaps is not an empty
+        // binding graph. Never reinterpret, erase or partially convert it.
+        let previous = try SQLiteStatement(db: db, sql: """
+            SELECT 1 FROM entity_id_alias UNION ALL SELECT 1 FROM folder_alias
+            UNION ALL SELECT 1 FROM send_alias LIMIT 1;
+            """)
+        guard try previous.step() == .done else {
+            throw VaultStorageError.migrationFailed(11, "This development store contains remapped entity IDs. Open it with its matching build; a separate data conversion is required.")
+        }
+        try VaultDatabase.exec(db, """
+            DROP TABLE entity_id_alias;
+            DROP TABLE folder_alias;
+            DROP TABLE send_alias;
+            CREATE TABLE entity_binding (
+                account_id TEXT NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+                entity_type TEXT NOT NULL CHECK(entity_type IN ('cipher','folder','send')),
+                local_id TEXT NOT NULL CHECK(length(local_id) > 0),
+                server_id TEXT NOT NULL CHECK(length(server_id) > 0),
+                PRIMARY KEY(account_id, entity_type, local_id),
+                UNIQUE(account_id, entity_type, server_id)
+            ) WITHOUT ROWID;
+            CREATE TRIGGER immutable_entity_binding BEFORE UPDATE ON entity_binding BEGIN
+                SELECT RAISE(ABORT, 'Entity bindings cannot be reassigned');
+            END;
+            CREATE TRIGGER immutable_command_target BEFORE UPDATE OF entity_id, entity_type, account_id ON outbox
+            WHEN NEW.entity_id <> OLD.entity_id OR NEW.entity_type <> OLD.entity_type OR NEW.account_id <> OLD.account_id BEGIN
+                SELECT RAISE(ABORT, 'Command targets cannot be reassigned');
+            END;
+            """)
     }
 }

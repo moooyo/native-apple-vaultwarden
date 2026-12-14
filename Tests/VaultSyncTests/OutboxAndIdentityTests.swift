@@ -119,6 +119,7 @@ struct OutboxAndIdentityTests {
             forceFullSync: true
         )
         #expect(ambiguousOutcome.reconciledCreates == 0)
+        #expect(try await db.ciphers(accountID: acctID).map(\.id) == [localID])
         #expect(try await harness.database.outbox(accountID: harness.accountID).count == 1)
 
         // Now perform a clean full sync with a UNIQUE single match!
@@ -138,12 +139,12 @@ struct OutboxAndIdentityTests {
         #expect(reconciledOutcome.reconciledCreates == 1)
         #expect(try await harness.database.outbox(accountID: harness.accountID).isEmpty)
 
-        // Verify atomic ID swap & `entity_id_alias`.
-        #expect(try await harness.database.cipher(id: localID, accountID: harness.accountID) == nil)
-        #expect(try await harness.database.cipher(id: serverID, accountID: harness.accountID) != nil)
+        // Acknowledge without swapping the local primary key.
+        #expect(try await harness.database.cipher(id: localID, accountID: harness.accountID) != nil)
+        #expect(try await harness.database.cipher(id: serverID, accountID: harness.accountID) == nil)
         #expect(try await harness.database.resolveCipherID(localID, accountID: harness.accountID) == serverID)
 
-        // Verify blind index was populated for the reconciled server cipher ID.
+        // Verify blind index was populated for the retained local cipher ID.
         let tokens = try await harness.keyring.blindTokens(
             accountID: harness.accountID,
             scope: .domain,
@@ -154,7 +155,45 @@ struct OutboxAndIdentityTests {
             scope: .domain,
             tokenHashes: tokens
         )
-        #expect(matches == [serverID])
+        #expect(matches == [localID])
+    }
+
+    @Test("A unique folder echo localizes dependent rows in the same pull, even after an ambiguous listing")
+    func uncertainFolderAndChild() async throws {
+        let h = try await SyncTestHarness()
+        defer { Task { await h.cleanup() } }
+        let id = h.accountID
+        try await h.database.upsertAccount(AccountRow(id: id))
+        let name = try SymmetricCrypto.encrypt("Work", using: h.userKey)
+        let now = Date()
+        let local = FolderRow(id: "local-folder", accountID: id, encName: name.stringValue,
+                              revisionDate: BitwardenJSON.formatISO8601Date(now))
+        try await h.database.upsertFolders([local])
+        try await h.database.enqueueOutbox(OutboxDraft(
+            accountID: id, opType: .create, entityType: .folder, entityID: local.id,
+            payloadJSON: try OutboxFolderPayload(name: name).encodedJSON(), issue: .unconfirmedCreate
+        ))
+        let one = FolderResponse(id: "wire-folder", name: name, revisionDate: now)
+        let two = FolderResponse(id: "other-folder", name: name, revisionDate: now)
+        let child = CipherResponse(id: "child", folderId: one.id, type: .login, name: name, revisionDate: now)
+        let profile = ProfileResponse(id: id, email: "fixture@example.test", key: h.protectedUserKey)
+        await h.api.setSyncHandler { _, _, _ in
+            SyncResponse(profile: profile, ciphers: [child], folders: [one, two])
+        }
+        _ = try await h.engine.syncIfNeeded(accountID: id, lease: h.lease, forceFullSync: true)
+        #expect(try await h.database.folders(accountID: id) == [local])
+        #expect(try await h.database.ciphers(accountID: id).isEmpty)
+        #expect(try await h.database.outbox(accountID: id).count == 1)
+        await h.api.setSyncHandler { _, _, _ in
+            SyncResponse(profile: profile, ciphers: [child], folders: [one])
+        }
+        for _ in 0..<2 {
+            _ = try await h.engine.syncIfNeeded(accountID: id, lease: h.lease, forceFullSync: true)
+            #expect(try await h.database.folders(accountID: id).map(\.id) == [local.id])
+            #expect(try await h.database.cipher(id: child.id, accountID: id)?.folderID == local.id)
+            #expect(try await h.database.resolveFolderID(local.id, accountID: id) == one.id)
+            #expect(try await h.database.outbox(accountID: id).isEmpty)
+        }
     }
 
     @Test("Pre-connect error reverts .unconfirmedCreate to nil; org collection create uses /api/ciphers/create")
@@ -717,11 +756,12 @@ struct OutboxAndIdentityTests {
         #expect(remainingAfterFirst.count == 1)
         #expect(remainingAfterFirst[0].entityID == localCipherID)
         #expect(remainingAfterFirst[0].issue == nil)
-        let remappedFolder = try await harness.database.outboxFolderID(
+        let storedFolder = try await harness.database.outboxFolderID(
             id: remainingAfterFirst[0].id,
             accountID: harness.accountID
         )
-        #expect(remappedFolder == serverFolderID)
+        #expect(storedFolder == localFolderID)
+        #expect(try await harness.database.resolveFolderID(localFolderID, accountID: harness.accountID) == serverFolderID)
 
         // Second flush succeeds with mapped server folder UUID.
         let flushedSecond = try await harness.engine.flushOutbox(accountID: harness.accountID, lease: harness.lease)

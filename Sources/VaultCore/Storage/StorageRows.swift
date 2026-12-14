@@ -73,7 +73,7 @@ public struct AccountSessionRow: Sendable, Equatable {
 
 /// Persisted encrypted cipher row stored in `cipher`.
 public struct CipherRow: Sendable, Equatable {
-    public let id: String
+    public internal(set) var id: String
     public let accountID: String
     public let type: Int
     public let folderID: String?

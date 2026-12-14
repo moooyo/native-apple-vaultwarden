@@ -21,7 +21,7 @@ extension VaultDatabase {
     ///
     /// Returns `false` if the receipt was already completed (including when a concurrent
     /// `finalizeOutboxWrite` finished and marked it completed), ensuring replay never creates
-    /// duplicate outbox mutations or resurrects a replaced placeholder.
+    /// duplicate outbox mutations or changes a confirmed local item.
     @discardableResult
     public func enqueueOutboxForPasskeyImport(
         receiptID: String,
@@ -164,41 +164,10 @@ extension VaultDatabase {
                     && linkedStmt.text(at: 2) == operation.entityType.rawValue
                     && linkedStmt.text(at: 3) == operation.entityID
 
-                if !tupleMatches {
-                    guard coalesceExistingEntity else {
-                        throw VaultStorageError.stepFailed("Passkey import outbox link mismatch")
-                    }
-                    let destinationRows = try outboxRowsForEntity(
-                        accountID: accountID,
-                        entityType: operation.entityType,
-                        entityID: operation.entityID
-                    )
-                    guard destinationRows.allSatisfy({ $0.issue == nil }) else {
-                        throw VaultStorageError.stepFailed(
-                            "Resolve the pending outbox issue before importing a passkey"
-                        )
-                    }
-                    let rewrite = try prepareWrite("""
-                    UPDATE outbox
-                    SET op_type = ?1,
-                        entity_type = ?2,
-                        entity_id = ?3,
-                        folder_id = ?4,
-                        payload_json = ?5,
-                        last_known_revision_date = ?6,
-                        base_payload_json = ?7
-                    WHERE id = ?8 AND account_id = ?9;
-                    """)
-                    try rewrite.bind(operation.opType.rawValue, at: 1)
-                    try rewrite.bind(operation.entityType.rawValue, at: 2)
-                    try rewrite.bind(operation.entityID, at: 3)
-                    try rewrite.bind(folderID, at: 4)
-                    try rewrite.bind(operation.payloadJSON, at: 5)
-                    try rewrite.bind(operation.lastKnownRevisionDate, at: 6)
-                    try rewrite.bind(operation.basePayloadJSON, at: 7)
-                    try rewrite.bind(existingOutboxID, at: 8)
-                    try rewrite.bind(accountID, at: 9)
-                    try rewrite.stepDone()
+                // A receipt is tied to its original local command. Replaying it
+                // against a different target must not move the pending write.
+                guard tupleMatches else {
+                    throw VaultStorageError.stepFailed("Passkey import outbox link mismatch")
                 }
                 return true
             }

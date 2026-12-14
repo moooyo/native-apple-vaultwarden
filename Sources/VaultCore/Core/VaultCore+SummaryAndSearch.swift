@@ -597,13 +597,13 @@ extension VaultContainer {
             archivedCount: stats.archivedCount,
             trashedCount: stats.trashedCount,
             typeCounts: stats.typeCounts,
-            folders: try await self.database.localFolders(folders),
+            folders: folders,
             organizations: metadata.organizations,
             collections: metadata.collections,
             pendingOutboxCount: counts.pending,
             outboxIssuesCount: counts.issues,
-            pinnedSummaries: try await self.database.localSummaries(stats.pinnedSummaries),
-            recentActiveSummaries: try await self.database.localSummaries(stats.recentActiveSummaries)
+            pinnedSummaries: stats.pinnedSummaries,
+            recentActiveSummaries: stats.recentActiveSummaries
         )
     }
 
@@ -625,25 +625,20 @@ extension VaultContainer {
 
     nonisolated func indexedSummaries(accountID: String, request: SummaryQueryRequest,
                                       indexDB: VaultSearchIndexDatabase) async throws -> SummaryPageResponse {
-        let engine = accountEngine(for: accountID)
         do {
             var continuation: BoundSummaryPageCursor?
             if case let .bound(owner, fingerprint, revision, position) = request.cursor {
                 guard owner == accountID else { throw VaultCoreError.invalidInput("Account changed during pagination.") }
                 continuation = BoundSummaryPageCursor(queryFingerprint: fingerprint, indexRevision: revision, cursor: position)
             }
-            var indexedRequest = request
-            if let folder = request.folderID {
-                indexedRequest.folderID = try await self.database.resolveFolderID(folder, accountID: accountID)
-            }
             let response = try await indexDB.queryBoundSummaries(
-                accountID: accountID, request: indexedRequest, boundCursor: continuation
+                accountID: accountID, request: request, boundCursor: continuation
             )
             let next: SummaryPageCursor? = response.nextBoundCursor.map {
                 .bound(accountID: accountID, fingerprint: $0.queryFingerprint, revision: $0.indexRevision, position: $0.cursor)
             }
             return SummaryPageResponse(
-                items: try await engine.presentPage(response.page.items, database: self.database),
+                items: response.page.items,
                 nextCursor: next, totalMatchedCount: response.page.totalMatchedCount,
                 isSearchResult: response.page.isSearchResult, didRestartPagination: response.didRestartPagination
             )
@@ -855,20 +850,12 @@ extension VaultContainer {
                 let patchGeneration = began.patchGeneration
                 let indexDB = began.indexDB
                 let revision = try await self.database.vaultRevisionState(accountID: accountID).revision
-                var resolvedIDs = Set<String>()
                 var updatedRows: [CipherRow] = []
                 updatedRows.reserveCapacity(uniqueIDs.count)
-
-                for rawID in uniqueIDs {
-                    let resolvedID = try await self.database.resolveCipherID(rawID, accountID: accountID)
-                    resolvedIDs.insert(rawID)
-                    resolvedIDs.insert(resolvedID)
-                    if let row = try await self.database.cipher(id: resolvedID, accountID: accountID) {
-                        updatedRows.append(row)
-                    }
+                for id in uniqueIDs {
+                    if let row = try await self.database.cipher(id: id, accountID: accountID) { updatedRows.append(row) }
                 }
-
-                let flags = try await self.database.directPendingFlags(accountID: accountID, ids: Array(resolvedIDs))
+                let flags = try await self.database.directPendingFlags(accountID: accountID, ids: Array(uniqueIDs))
                 var folderNameByID: [String: String] = [:]
                 if updatedRows.contains(where: { $0.folderID != nil }) {
                     if let cachedMeta = began.cachedMeta {
@@ -907,7 +894,7 @@ extension VaultContainer {
                 }
 
                 let updatedRowIDs = Set(updatedRows.map(\.id))
-                let removedIDs = Array(resolvedIDs.subtracting(updatedRowIDs))
+                let removedIDs = Array(uniqueIDs.subtracting(updatedRowIDs))
 
                 if !searchEntries.isEmpty || !removedIDs.isEmpty {
                     try await indexDB.upsertEntries(

@@ -341,14 +341,6 @@ extension VaultDatabase {
     }
 
     /// Fetches a single folder row scoped to `accountID`.
-    func resolveFolderID(_ id: String?, accountID: String) throws -> String? {
-        guard let id else { return nil }
-        let stmt = try prepare("SELECT server_id FROM folder_alias WHERE account_id = ? AND local_id = ?;")
-        try stmt.bind(accountID, at: 1)
-        try stmt.bind(id, at: 2)
-        return try stmt.step() == .row ? stmt.text(at: 0) : id
-    }
-
     public func folder(id: String, accountID: String) throws -> FolderRow? {
         let sql = """
         SELECT id, account_id, enc_name, revision_date
@@ -624,57 +616,5 @@ extension VaultDatabase {
             ))
         }
         return rows
-    }
-
-    // MARK: - Entity ID Alias Resolution
-
-    /// Resolves an offline-created placeholder cipher ID to its server-assigned ID,
-    /// following chained aliases with cycle protection.
-    public func resolveCipherID(_ id: String, accountID: String) throws -> String {
-        var current = id
-        var visited = Set<String>()
-        let stmt = try prepare("""
-        SELECT server_id
-        FROM entity_id_alias
-        WHERE account_id = ?1 AND local_id = ?2
-        LIMIT 1;
-        """)
-        for _ in 0..<8 {
-            guard visited.insert(current).inserted else {
-                throw VaultStorageError.stepFailed("Cipher ID alias cycle detected")
-            }
-            try stmt.bind(accountID, at: 1)
-            try stmt.bind(current, at: 2)
-            let result = try stmt.step()
-            if result == .done {
-                return current
-            }
-            guard let next = stmt.text(at: 0), !next.isEmpty else {
-                throw VaultStorageError.stepFailed("Invalid empty alias target in entity_id_alias")
-            }
-            try stmt.reset()
-            current = next
-        }
-        throw VaultStorageError.stepFailed("Cipher ID alias chain exceeded maximum depth")
-    }
-
-    /// Returns all `(localID -> serverID)` alias mappings for `accountID`.
-    public func allCipherIDAliases(accountID: String) throws -> [String: String] {
-        let stmt = try prepare("""
-        SELECT local_id, server_id
-        FROM entity_id_alias
-        WHERE account_id = ?1;
-        """)
-        try stmt.bind(accountID, at: 1)
-        var aliases: [String: String] = [:]
-        while try stmt.step() == .row {
-            if let localID = stmt.text(at: 0),
-               let serverID = stmt.text(at: 1),
-               !localID.isEmpty,
-               !serverID.isEmpty {
-                aliases[localID] = serverID
-            }
-        }
-        return aliases
     }
 }

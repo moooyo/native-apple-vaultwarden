@@ -309,6 +309,7 @@ extension SyncEngine {
     static func computeUniqueUnconfirmedCreateReconciliations(
         outbox: [OutboxRow],
         pendingCipherIDs: Set<String>,
+        candidateIDs: inout Set<String>,
         preparedCiphersByID: [String: (response: CipherResponse, row: CipherRow, payload: CipherPayload)]
     ) -> [SyncUnconfirmedCreateReconciliation] {
         let unconfirmedCreates = outbox.filter {
@@ -361,6 +362,7 @@ extension SyncEngine {
                     && candidate.normalizedPayload == localDraft.payload
             }
 
+            candidateIDs.formUnion(matchingServerRows.map(\.id))
             // Reconcile strictly when there is a UNIQUE single server match.
             guard matchingServerRows.count == 1, let uniqueMatch = matchingServerRows.first else {
                 continue

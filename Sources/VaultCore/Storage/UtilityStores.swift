@@ -4,7 +4,7 @@ import VaultPrimitives
 extension VaultDatabase {
     // MARK: - Recent Use
 
-    /// Records usage of a live cipher (resolving placeholder aliases first) and trims the
+    /// Records usage of a live local cipher and trims the
     /// account's recent-use log to the 100 most recent entries.
     public func recordUse(
         of cipherID: String,
@@ -13,7 +13,6 @@ extension VaultDatabase {
         at usedAt: Date = Date()
     ) throws {
         try transaction {
-            let resolvedID = try resolveCipherID(cipherID, accountID: accountID)
             let insert = try prepareWrite("""
             INSERT INTO recent_use (account_id, cipher_id, context, used_at)
             SELECT account_id, id, ?3, ?4
@@ -24,7 +23,7 @@ extension VaultDatabase {
                 used_at = excluded.used_at;
             """)
             try insert.bind(accountID, at: 1)
-            try insert.bind(resolvedID, at: 2)
+            try insert.bind(cipherID, at: 2)
             try insert.bind(context, at: 3)
             try insert.bind(usedAt, at: 4)
             try insert.stepDone()

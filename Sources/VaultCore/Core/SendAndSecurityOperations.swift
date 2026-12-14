@@ -200,7 +200,9 @@ extension VaultContainer {
                                                            byteCount: encryptedByteCount, lease: lease) else {
                 throw VaultCoreError.storage("Missing file Send confirmation.")
             }
-            return try await decryptSendWithState(accountID: accountID, send: send, outboxRows: [],
+            let localID = try await database.localSendID(send.id, accountID: accountID)
+            let localized = try await database.cachedSend(id: localID, accountID: accountID) ?? send
+            return try await decryptSendWithState(accountID: accountID, send: localized, outboxRows: [],
                                                   vaultBaseURL: vaultBaseURL, receipt: nil)
         }
     }
@@ -220,7 +222,6 @@ extension VaultContainer {
         let lease = try await activeLease(for: accountID)
         let client = try await apiClient(for: accountID)
 
-        let sendID = try await database.resolveSendID(sendID, accountID: accountID)
         let existingOutbox = try await database.outboxRowsForEntity(accountID: accountID, entityType: .send, entityID: sendID)
         if existingOutbox.contains(where: { $0.opType == .delete }) {
             throw VaultCoreError.invalidInput("Cannot edit a Send while revocation is pending.")
@@ -324,7 +325,6 @@ extension VaultContainer {
         let lease = try await activeLease(for: accountID)
         let client = try await apiClient(for: accountID)
 
-        let sendID = try await database.resolveSendID(sendID, accountID: accountID)
         let existingOutbox = try await database.outboxRowsForEntity(accountID: accountID, entityType: .send, entityID: sendID)
         if existingOutbox.contains(where: { $0.opType == .delete }) {
             throw VaultCoreError.invalidInput("Cannot modify a Send while revocation is pending.")
@@ -401,19 +401,17 @@ extension VaultContainer {
 
     public func deleteSend(accountID: String, sendID: String) async throws {
         let lease = try await activeLease(for: accountID)
-        let target = try await mutationCoordinator(for: accountID).run { [database] in
+        try await mutationCoordinator(for: accountID).run { [database] in
             try await database.inTransaction { db in
                 guard try db.accepts(lease) else {
                     throw VaultCoreError.notAuthenticated
                 }
-                let id = try db.resolveSendID(sendID, accountID: accountID)
                 let command = OutboxDraft(accountID: accountID, opType: .delete, entityType: .send,
-                                          entityID: id, payloadJSON: "{}")
+                                          entityID: sendID, payloadJSON: "{}")
                 _ = try db.enqueueSendMutation(accountID: accountID, draft: command, optimisticSend: nil)
-                return id
             }
         }
-        await startDelivery(lease: lease, kind: .send, entityID: target)
+        await startDelivery(lease: lease, kind: .send, entityID: sendID)
         emit(.vaultChanged(accountID: accountID))
     }
 
@@ -459,7 +457,7 @@ extension VaultContainer {
         }
 
         return PlaintextSend(
-            id: try await database.localSendID(base.id, accountID: accountID),
+            id: base.id,
             accessID: base.accessID,
             type: base.type,
             name: base.name,
@@ -501,13 +499,26 @@ extension VaultContainer {
         } catch {
             throw VaultCoreError.map(error)
         }
-        _ = try? await mutationCoordinator(for: accountID).run { [database] in
-            try await database.reconcileRemoteSendsPreservingPending(
-                remoteSends: remote,
-                accountID: accountID
-            )
+        let found: SendResponse?
+        do {
+            found = try await mutationCoordinator(for: accountID).run { [database] in
+                try await database.inTransaction { db in
+                    guard try db.accepts(lease) else {
+                        throw VaultCoreError.notAuthenticated
+                    }
+                    _ = try db.reconcileRemoteSendsPreservingPending(
+                        remoteSends: remote,
+                        accountID: accountID
+                    )
+                    return try db.cachedSend(id: sendID, accountID: accountID)
+                }
+            }
+        } catch let error as VaultCoreError {
+            throw error
+        } catch {
+            throw VaultCoreError.map(error)
         }
-        guard let found = remote.first(where: { $0.id == sendID }) else {
+        guard let found else {
             throw VaultCoreError.invalidInput("Send \(sendID) was not found.")
         }
         return found
@@ -996,7 +1007,7 @@ extension VaultContainer {
             suffixesByPrefix[prefix, default: []].insert(suffix)
             candidates.append(
                 CandidateItem(
-                    cipherID: try await database.localCipherID(row.id, accountID: accountID),
+                    cipherID: row.id,
                     cipherName: cipherName,
                     username: username,
                     fullSHA1: fullSHA1
