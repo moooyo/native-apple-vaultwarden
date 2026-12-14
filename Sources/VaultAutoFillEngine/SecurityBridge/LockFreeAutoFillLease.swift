@@ -69,12 +69,22 @@ public enum SystemBootSession {
     }
 }
 
-/// Lock-free cross-process AutoFill session lease backed exclusively by shared Keychain.
+/// Multi-account Keychain envelope persisted atomically by `LockFreeAutoFillLease`.
+private struct AutoFillLeaseEnvelope: Sendable, Codable, Equatable {
+    static let currentVersion = 2
+
+    let version: Int
+    var activeAccountID: String?
+    var leasesByAccountID: [String: AutoFillLeaseRecord]
+}
+
+/// Lock-free cross-process multi-account AutoFill session lease backed exclusively by shared Keychain.
 ///
 /// Replaces `flock`-based App Group gates (which risk iOS `0xdead10cc` termination on suspend)
-/// with atomic Keychain JSON records validated against `kern.bootsessionuuid` and monotonic
-/// system uptime (`ProcessInfo.processInfo.systemUptime`), making expiry immune to wall-clock
-/// rollback and background `Task.sleep` freezing.
+/// with an atomic Keychain JSON map keyed by `accountID` (plus an `activeAccountID` pointer)
+/// validated against `kern.bootsessionuuid` and monotonic system uptime, making expiry immune to
+/// wall-clock rollback and background `Task.sleep` freezing while allowing multiple signed-in
+/// accounts to serve AutoFill QuickType suggestions simultaneously without overwriting each other.
 public actor LockFreeAutoFillLease {
     public enum ValidationResult: Sendable, Equatable {
         case valid(AutoFillLeaseRecord)
@@ -103,7 +113,8 @@ public actor LockFreeAutoFillLease {
         self.bootSessionID = bootSessionID
     }
 
-    /// Publishes or updates the active AutoFill lease in shared Keychain.
+    /// Publishes or updates the AutoFill lease for `accountID` in shared Keychain while
+    /// preserving other accounts' leases.
     ///
     /// - Parameters:
     ///   - accountID: Account authorized for AutoFill access.
@@ -112,12 +123,14 @@ public actor LockFreeAutoFillLease {
     ///   - lifetime: Optional monotonic validity duration in seconds. Typically `nil` for
     ///     `.independentBiometric` (valid until explicit lock/signout) and positive for
     ///     `.activeAppSession` (matching the user's auto-lock timeout).
+    ///   - setAsActive: When `true` (default), updates `activeAccountID` to `accountID`.
     @discardableResult
     public func publish(
         accountID: String,
         sessionID: UUID = UUID(),
         mode: AutoFillAccessMode,
-        lifetime: TimeInterval? = nil
+        lifetime: TimeInterval? = nil,
+        setAsActive: Bool = true
     ) async throws -> AutoFillLeaseRecord {
         guard !accountID.isEmpty else {
             throw SecurityBridgeError.invalidHandoffEnvelope
@@ -140,41 +153,131 @@ public actor LockFreeAutoFillLease {
             mode: mode
         )
 
-        let data: Data
-        do {
-            data = try JSONEncoder().encode(record)
-        } catch {
-            throw SecurityBridgeError.invalidHandoffEnvelope
+        var envelope = (try? await loadEnvelope()) ?? AutoFillLeaseEnvelope(
+            version: AutoFillLeaseEnvelope.currentVersion,
+            activeAccountID: nil,
+            leasesByAccountID: [:]
+        )
+        envelope.leasesByAccountID[accountID] = record
+        if setAsActive || envelope.activeAccountID == nil {
+            envelope.activeAccountID = accountID
         }
 
-        try await keychain.setSecret(data, account: keychainAccount, biometryGated: false)
+        try await saveEnvelope(envelope)
         return record
     }
 
-    /// Immediately revokes any stored AutoFill lease (called on lock or sign-out).
+    /// Updates the default active account pointer (may point to a locked/unleased account so
+    /// untargeted `activeLease()` returns `nil` while preserving other accounts' targeted leases).
+    public func setActiveAccount(_ accountID: String?) async throws {
+        guard var envelope = try await loadEnvelope() else {
+            return
+        }
+        envelope.activeAccountID = accountID
+        try await saveEnvelope(envelope)
+    }
+
+    /// Immediately revokes ALL stored AutoFill leases across every account.
     public func revoke() async throws {
         try await keychain.removeSecret(account: keychainAccount)
     }
 
-    /// Revokes the stored lease only if it still belongs to `accountID` (and optional `sessionID`),
-    /// preventing stale lock teardown from erasing a newer account's active lease.
+    /// Revokes ONLY `accountID`'s stored lease (if present and matching optional `sessionID`),
+    /// preserving leases belonging to other signed-in accounts.
     public func revokeIfMatching(accountID: String, sessionID: UUID? = nil) async throws {
-        guard let existing = try await currentRecord() else { return }
-        guard existing.accountID == accountID else { return }
-        if let sessionID, existing.sessionID != sessionID { return }
-        try await keychain.removeSecret(account: keychainAccount)
+        guard var envelope = try await loadEnvelope(),
+              let existing = envelope.leasesByAccountID[accountID] else {
+            return
+        }
+        if let sessionID, existing.sessionID != sessionID {
+            return
+        }
+        envelope.leasesByAccountID.removeValue(forKey: accountID)
+        if envelope.leasesByAccountID.isEmpty {
+            try await keychain.removeSecret(account: keychainAccount)
+            return
+        }
+        if envelope.activeAccountID == accountID {
+            envelope.activeAccountID = envelope.leasesByAccountID.keys.sorted().first
+        }
+        try await saveEnvelope(envelope)
     }
 
-    /// Returns the raw stored lease record without evaluating expiry or boot-session status.
-    public func currentRecord() async throws -> AutoFillLeaseRecord? {
-        guard let data = try await keychain.getSecret(account: keychainAccount) else {
+    /// Returns the raw stored lease record for `accountID` (or the active account when `nil`)
+    /// without evaluating expiry or boot-session status.
+    public func currentRecord(accountID: String? = nil) async throws -> AutoFillLeaseRecord? {
+        guard let envelope = try await loadEnvelope() else {
             return nil
         }
-        return try? JSONDecoder().decode(AutoFillLeaseRecord.self, from: data)
+        if let accountID {
+            return envelope.leasesByAccountID[accountID]
+        }
+        if let activeID = envelope.activeAccountID, let record = envelope.leasesByAccountID[activeID] {
+            return record
+        }
+        return envelope.leasesByAccountID.keys.sorted().first.flatMap { envelope.leasesByAccountID[$0] }
     }
 
-    /// Evaluates the stored lease against expected account/session identity, kernel boot session,
-    /// and monotonic uptime.
+    /// Returns all raw stored lease records ordered with `activeAccountID` first, then sorted by `accountID`.
+    public func allCurrentRecords() async throws -> [AutoFillLeaseRecord] {
+        guard let envelope = try await loadEnvelope() else {
+            return []
+        }
+        var result: [AutoFillLeaseRecord] = []
+        result.reserveCapacity(envelope.leasesByAccountID.count)
+        if let activeID = envelope.activeAccountID, let active = envelope.leasesByAccountID[activeID] {
+            result.append(active)
+        }
+        for key in envelope.leasesByAccountID.keys.sorted() where key != envelope.activeAccountID {
+            if let rec = envelope.leasesByAccountID[key] {
+                result.append(rec)
+            }
+        }
+        return result
+    }
+
+    /// Returns all currently valid (unexpired, boot-session-valid) leases across all accounts,
+    /// ordered with the active account first.
+    public func allActiveLeases() async throws -> [AutoFillLeaseRecord] {
+        let records = try await allCurrentRecords()
+        let currentBoot = bootSessionID()
+        let now = monotonicUptime()
+        return records.filter { record in
+            evaluateRecord(
+                record,
+                expectedAccountID: record.accountID,
+                expectedSessionID: nil,
+                currentBoot: currentBoot,
+                now: now
+            ) == .valid(record)
+        }
+    }
+
+    /// Cryptographically identifies which valid leased account owns a v4 `CredentialRecordIdentifier`
+    /// without exposing plaintext account IDs in `ASCredentialIdentityStore`.
+    public func resolveTargetLease(
+        recordIdentifier: String,
+        kind: CredentialRecordIdentifier.Kind,
+        serviceIdentifier: String,
+        user: String
+    ) async -> AutoFillLeaseRecord? {
+        guard let leases = try? await allActiveLeases() else { return nil }
+        for candidate in leases {
+            if CredentialRecordIdentifier.decode(
+                recordIdentifier,
+                expectedAccountID: candidate.accountID,
+                expectedKind: kind,
+                expectedServiceIdentifier: serviceIdentifier,
+                expectedUser: user
+            ) != nil {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    /// Evaluates the stored lease for `expectedAccountID` (or the default active account when `nil`)
+    /// against expected account/session identity, kernel boot session, and monotonic uptime.
     public func validate(
         expectedAccountID: String? = nil,
         expectedSessionID: UUID? = nil
@@ -182,37 +285,43 @@ public actor LockFreeAutoFillLease {
         guard let data = try await keychain.getSecret(account: keychainAccount) else {
             return .missing
         }
-        guard let record = try? JSONDecoder().decode(AutoFillLeaseRecord.self, from: data),
-              !record.accountID.isEmpty,
-              !record.bootSessionID.isEmpty else {
+        guard let envelope = try? JSONDecoder().decode(AutoFillLeaseEnvelope.self, from: data),
+              envelope.version == AutoFillLeaseEnvelope.currentVersion else {
+            return .invalid
+        }
+        guard !envelope.leasesByAccountID.isEmpty else {
+            return .missing
+        }
+
+        let record: AutoFillLeaseRecord
+        if let expectedAccountID {
+            guard let target = envelope.leasesByAccountID[expectedAccountID] else {
+                return .accountMismatch
+            }
+            record = target
+        } else if let activeID = envelope.activeAccountID {
+            guard let active = envelope.leasesByAccountID[activeID] else {
+                return .missing
+            }
+            record = active
+        } else if let firstKey = envelope.leasesByAccountID.keys.sorted().first,
+                  let first = envelope.leasesByAccountID[firstKey] {
+            record = first
+        } else {
+            return .missing
+        }
+
+        guard !record.accountID.isEmpty, !record.bootSessionID.isEmpty else {
             return .invalid
         }
 
-        let fence = MonotonicSessionFence(
-            accountID: record.accountID,
-            sessionID: record.sessionID,
-            bootSessionID: record.bootSessionID,
-            issuedAtMonotonicUptime: record.issuedAtMonotonicUptime,
-            expiresAtMonotonicUptime: record.expiresAtMonotonicUptime
-        )
-        switch fence.evaluate(
+        return evaluateRecord(
+            record,
             expectedAccountID: expectedAccountID,
             expectedSessionID: expectedSessionID,
-            currentBootSessionID: bootSessionID(),
-            nowMonotonicUptime: monotonicUptime(),
-            enforceBootAndUptime: record.mode == .activeAppSession
-        ) {
-        case .valid:
-            return .valid(record)
-        case .accountMismatch:
-            return .accountMismatch
-        case .sessionMismatch:
-            return .sessionMismatch
-        case .bootSessionChanged:
-            return .bootSessionChanged
-        case .expired:
-            return .expired
-        }
+            currentBoot: bootSessionID(),
+            now: monotonicUptime()
+        )
     }
 
     /// Returns the active lease record when valid, or `nil` when missing, revoked, expired,
@@ -233,5 +342,62 @@ public actor LockFreeAutoFillLease {
     /// Convenience predicate returning `true` when AutoFill access is currently authorized.
     public func isPermitted(accountID: String, sessionID: UUID? = nil) async -> Bool {
         (try? await activeLease(expectedAccountID: accountID, expectedSessionID: sessionID)) != nil
+    }
+
+    // MARK: - Private Helpers
+
+    private func loadEnvelope() async throws -> AutoFillLeaseEnvelope? {
+        guard let data = try await keychain.getSecret(account: keychainAccount) else {
+            return nil
+        }
+        guard let decoded = try? JSONDecoder().decode(AutoFillLeaseEnvelope.self, from: data),
+              decoded.version == AutoFillLeaseEnvelope.currentVersion else {
+            return nil
+        }
+        return decoded
+    }
+
+    private func saveEnvelope(_ envelope: AutoFillLeaseEnvelope) async throws {
+        let data: Data
+        do {
+            data = try JSONEncoder().encode(envelope)
+        } catch {
+            throw SecurityBridgeError.invalidHandoffEnvelope
+        }
+        try await keychain.setSecret(data, account: keychainAccount, biometryGated: false)
+    }
+
+    private func evaluateRecord(
+        _ record: AutoFillLeaseRecord,
+        expectedAccountID: String?,
+        expectedSessionID: UUID?,
+        currentBoot: String,
+        now: TimeInterval
+    ) -> ValidationResult {
+        let fence = MonotonicSessionFence(
+            accountID: record.accountID,
+            sessionID: record.sessionID,
+            bootSessionID: record.bootSessionID,
+            issuedAtMonotonicUptime: record.issuedAtMonotonicUptime,
+            expiresAtMonotonicUptime: record.expiresAtMonotonicUptime
+        )
+        switch fence.evaluate(
+            expectedAccountID: expectedAccountID,
+            expectedSessionID: expectedSessionID,
+            currentBootSessionID: currentBoot,
+            nowMonotonicUptime: now,
+            enforceBootAndUptime: record.mode == .activeAppSession
+        ) {
+        case .valid:
+            return .valid(record)
+        case .accountMismatch:
+            return .accountMismatch
+        case .sessionMismatch:
+            return .sessionMismatch
+        case .bootSessionChanged:
+            return .bootSessionChanged
+        case .expired:
+            return .expired
+        }
     }
 }

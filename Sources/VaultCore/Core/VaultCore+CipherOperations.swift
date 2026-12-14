@@ -1271,12 +1271,14 @@ extension VaultContainer {
         await patchSummaryCache(accountID: accountID, changedCipherIDs: changedCipherIDs)
         var skipOSStoreInReconcile = false
         if let engine = try? await syncEngine(for: accountID) {
-            await engine.publishIncrementalDiff(
+            let published = await engine.publishIncrementalDiff(
                 accountID: accountID,
                 changedCipherIDs: changedCipherIDs
             )
-            // Incremental OS identity diff already ran; mark cursor caught up if revision advanced.
-            if let rev = try? await database.vaultRevisionState(accountID: accountID).osCredentialStoreRevision,
+            // Only advance the `.osCredentialStore` cursor when the OS store accepted the write;
+            // on failure leave the cursor behind so `ProjectionCoordinator` self-heals on retry.
+            if published,
+               let rev = try? await database.vaultRevisionState(accountID: accountID).osCredentialStoreRevision,
                rev > 0 {
                 try? await database.advanceProjectionCursor(
                     accountID: accountID,
@@ -1287,10 +1289,36 @@ extension VaultContainer {
                 skipOSStoreInReconcile = true
             }
         }
-        let targets: Set<ProjectionTarget> = skipOSStoreInReconcile
-            ? [.autofillSnapshot, .autofillRecents, .sshIdentities]
-            : Set(ProjectionTarget.allCases)
-        await reconcileProjections(accountID: accountID, targets: targets)
+        var skipSnapshotInReconcile = false
+        let uniqueChangedIDs = Array(Set(changedCipherIDs))
+        if !uniqueChangedIDs.isEmpty, uniqueChangedIDs.count <= 64 {
+            let deltaAppended = await performAutoFillSnapshotDeltaPublish(
+                accountID: accountID,
+                changedCipherIDs: uniqueChangedIDs
+            )
+            if deltaAppended,
+               let rev = try? await database.vaultRevisionState(accountID: accountID).autofillSnapshotRevision,
+               rev > 0 {
+                try? await database.advanceProjectionCursor(
+                    accountID: accountID,
+                    target: .autofillSnapshot,
+                    appliedRevision: rev,
+                    at: now()
+                )
+                skipSnapshotInReconcile = true
+            }
+        }
+
+        var targets: Set<ProjectionTarget> = Set(ProjectionTarget.allCases)
+        if skipOSStoreInReconcile {
+            targets.remove(.osCredentialStore)
+        }
+        if skipSnapshotInReconcile {
+            targets.remove(.autofillSnapshot)
+        }
+        if !targets.isEmpty {
+            await reconcileProjections(accountID: accountID, targets: targets)
+        }
         emit(.vaultChanged(accountID: accountID))
     }
 
@@ -1361,8 +1389,79 @@ extension VaultContainer {
     private func performOSCredentialStoreProjectionPublish(accountID: String) async -> Bool {
         guard await keyring.isUnlocked(accountID: accountID) else { return false }
         guard let engine = try? await syncEngine(for: accountID) else { return false }
-        await engine.publishIncrementalDiff(accountID: accountID, changedCipherIDs: [])
-        return true
+        return await engine.publishAllIdentities(accountID: accountID)
+    }
+
+    /// O(|changed|) incremental `.ovdel v3` delta append for single-item or small batch mutations.
+    /// Returns `true` when the delta was durably appended and `false` when a full compacted base
+    /// rewrite is required (no base exists yet or compaction threshold crossed).
+    private func performAutoFillSnapshotDeltaPublish(
+        accountID: String,
+        changedCipherIDs: [String]
+    ) async -> Bool {
+        guard let snapshotStore else { return true }
+        guard !changedCipherIDs.isEmpty else { return true }
+        guard await keyring.isUnlocked(accountID: accountID),
+              let snapshotKey = try? await keyring.deriveAutoFillSnapshotKey(accountID: accountID) else {
+            return false
+        }
+        defer { snapshotKey.erase() }
+
+        var upserts: [AutoFillSnapshotCipher] = []
+        var tombstones: [String] = []
+        var blindsByCipherID: [String: [AutoFillSnapshotBlindEntry]] = [:]
+
+        for rawID in changedCipherIDs {
+            let resolvedID = (try? await database.resolveCipherID(rawID, accountID: accountID)) ?? rawID
+            guard let row = try? await database.cipher(id: resolvedID, accountID: accountID) else {
+                tombstones.append(resolvedID)
+                if rawID != resolvedID {
+                    tombstones.append(rawID)
+                }
+                continue
+            }
+            if row.deletedDate != nil || row.archivedDate != nil || row.type == CipherType.sshKey.rawValue {
+                tombstones.append(row.id)
+                continue
+            }
+            upserts.append(AutoFillSnapshotCipher(
+                id: row.id,
+                accountID: row.accountID,
+                type: row.type,
+                organizationID: row.organizationID,
+                reprompt: row.reprompt,
+                edit: row.edit,
+                viewPassword: row.viewPassword,
+                revisionDate: row.revisionDate,
+                encName: row.encName,
+                encNotes: row.encNotes,
+                encBlob: row.encBlob,
+                encCipherKey: row.encCipherKey
+            ))
+            let rows = (try? await database.blindIndexes(accountID: accountID, cipherID: row.id)) ?? []
+            blindsByCipherID[row.id] = rows.map {
+                AutoFillSnapshotBlindEntry(cipherID: $0.cipherID, scope: $0.scope, tokenHash: $0.tokenHash)
+            }
+        }
+
+        let aliases = (try? await database.allCipherIDAliases(accountID: accountID)) ?? [:]
+        let deltaInput = AutoFillSnapshotDeltaInput(
+            accountID: accountID,
+            upserts: upserts,
+            tombstones: tombstones,
+            blindEntriesByCipherID: blindsByCipherID,
+            idAliasesUpdate: aliases,
+            publishedAt: now()
+        )
+        do {
+            let result = try await snapshotStore.publishDelta(deltaInput, snapshotKey: snapshotKey)
+            if case .appended = result {
+                return true
+            }
+            return false
+        } catch {
+            return false
+        }
     }
 
     private func performAutoFillSnapshotPublish(accountID: String) async -> Bool {
@@ -1384,6 +1483,7 @@ extension VaultContainer {
 
         let recentIDs = (try? await database.recentItemIDs(accountID: accountID, limit: 100)) ?? []
         let aliases = (try? await database.allCipherIDAliases(accountID: accountID)) ?? [:]
+        let equivalentDomains = (try? await database.equivalentDomains(accountID: accountID)) ?? []
 
         let orgs = orgRows.compactMap { row -> AutoFillSnapshotOrganization? in
             guard row.enabled, let encKey = row.encOrgKey, !encKey.isEmpty else { return nil }
@@ -1416,6 +1516,7 @@ extension VaultContainer {
             accountID: accountID,
             encPrivateKey: accountRow.encPrivateKey,
             organizations: orgs,
+            equivalentDomains: equivalentDomains,
             recentCipherIDs: recentIDs,
             idAliases: aliases,
             ciphers: snapshotCiphers,

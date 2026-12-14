@@ -206,7 +206,22 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         self.conditionalTicketStore = conditionalTicketStore
             ?? ConditionalPasskeyUpgradeTicketStore(keychain: keychain)
         self.identityPublisher = identityPublisher
-        self.identityCoordinator = MultiAccountIdentityCoordinator(underlying: identityPublisher)
+        self.identityCoordinator = MultiAccountIdentityCoordinator(
+            underlying: identityPublisher,
+            coldLaunchSeedProvider: { [database] in
+                (try? await database.loadAllPublishedCredentialIdentities()) ?? [:]
+            },
+            onAccountIdentitiesCommitted: { [database, now] accountID, identities in
+                try? await database.savePublishedCredentialIdentities(
+                    accountID: accountID,
+                    identities: identities,
+                    at: now()
+                )
+            },
+            onAccountIdentitiesCleared: { [database] accountID in
+                try? await database.clearPublishedCredentialIdentities(accountID: accountID)
+            }
+        )
         self.sshApprovalPrompter = sshApprovalPrompter
         self.authMiddleware = authMiddleware
         self.mutationCoordinator = mutationCoordinator

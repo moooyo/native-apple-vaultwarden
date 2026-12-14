@@ -69,16 +69,28 @@ extension VaultContainer {
         let isUnlocked = await keyring.isUnlocked(accountID: accountID)
         let accountMode = await autoFillAccessMode(for: accountID)
         if isUnlocked {
-            try? await publishAutoFillLeaseIfAvailable(accountID: accountID, sessionID: session.sessionID)
+            try? await publishAutoFillLeaseIfAvailable(
+                accountID: accountID,
+                sessionID: session.sessionID,
+                setAsActive: true
+            )
             if sshAgentEnabled {
                 await refreshSSHPublicIdentitiesBestEffort(accountID: accountID)
             }
         } else {
             if accountMode == .independentBiometric,
                await hasSharedKeychainBiometricUnlock(accountID: accountID) {
-                try? await publishAutoFillLeaseIfAvailable(accountID: accountID, sessionID: session.sessionID)
+                try? await publishAutoFillLeaseIfAvailable(
+                    accountID: accountID,
+                    sessionID: session.sessionID,
+                    setAsActive: true
+                )
             } else {
-                try? await autoFillLease.revoke()
+                // Revoke only the locked target account's lease and point `activeAccountID`
+                // to it so untargeted picker calls fail closed without erasing other accounts'
+                // valid QuickType leases.
+                try? await autoFillLease.revokeIfMatching(accountID: accountID)
+                try? await autoFillLease.setActiveAccount(accountID)
             }
         }
 
@@ -937,14 +949,22 @@ extension VaultContainer {
         await authMiddleware.revokeAll()
         await conditionalTicketStore.clear()
 
-        var keepIndependentLease = false
-        if let current = try? await autoFillLease.currentRecord(),
-           current.mode == .independentBiometric,
-           await autoFillAccessMode(for: current.accountID) == .independentBiometric {
-            keepIndependentLease = await hasSharedKeychainBiometricUnlock(accountID: current.accountID)
-        }
-        if !keepIndependentLease {
+        let storedLeases = (try? await autoFillLease.allCurrentRecords()) ?? []
+        if storedLeases.isEmpty {
             try? await autoFillLease.revoke()
+        } else {
+            for record in storedLeases {
+                let keepIndependent: Bool
+                if record.mode == .independentBiometric,
+                   await autoFillAccessMode(for: record.accountID) == .independentBiometric {
+                    keepIndependent = await hasSharedKeychainBiometricUnlock(accountID: record.accountID)
+                } else {
+                    keepIndependent = false
+                }
+                if !keepIndependent {
+                    try? await autoFillLease.revokeIfMatching(accountID: record.accountID)
+                }
+            }
         }
 
         for actor in sessionActors {
@@ -1258,18 +1278,17 @@ extension VaultContainer {
             throw VaultCoreError.locked
         }
 
-        if session.isActive {
-            try? await publishAutoFillLeaseIfAvailable(
+        try? await publishAutoFillLeaseIfAvailable(
+            accountID: accountRow.id,
+            sessionID: session.sessionID,
+            setAsActive: session.isActive
+        )
+        guard await sessionActor.isCurrent(epoch: epoch) else {
+            try? await autoFillLease.revokeIfMatching(
                 accountID: accountRow.id,
                 sessionID: session.sessionID
             )
-            guard await sessionActor.isCurrent(epoch: epoch) else {
-                try? await autoFillLease.revokeIfMatching(
-                    accountID: accountRow.id,
-                    sessionID: session.sessionID
-                )
-                throw VaultCoreError.locked
-            }
+            throw VaultCoreError.locked
         }
 
         guard await sessionActor.isCurrent(epoch: epoch) else {
@@ -1389,7 +1408,8 @@ extension VaultContainer {
 
     private func publishAutoFillLeaseIfAvailable(
         accountID: String,
-        sessionID: UUID
+        sessionID: UUID,
+        setAsActive: Bool = true
     ) async throws {
         let effectiveMode: AutoFillAccessMode
         let effectiveLifetime: TimeInterval?
@@ -1406,7 +1426,8 @@ extension VaultContainer {
             accountID: accountID,
             sessionID: sessionID,
             mode: effectiveMode,
-            lifetime: effectiveLifetime
+            lifetime: effectiveLifetime,
+            setAsActive: setAsActive
         )
     }
 

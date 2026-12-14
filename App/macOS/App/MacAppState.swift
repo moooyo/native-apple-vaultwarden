@@ -175,6 +175,7 @@ final class MacAppState {
     let websiteIconCache: WebsiteIconCache
     let timeoutMonitor: MacSessionTimeoutMonitor
     let globalHotKeyManager = MacGlobalHotKeyManager()
+    let inboxWatcher: MacInboxDirectoryWatcher
     let toastCoordinator = VaultToastCoordinator()
     var pendingRepromptAction: MacPendingRepromptAction?
 
@@ -230,6 +231,7 @@ final class MacAppState {
         self.clipboard = clipboard
         self.platformBridge = bridge
         self.sshApprovalPresenter = sshPresenter
+        self.inboxWatcher = MacInboxDirectoryWatcher(inboxDirectoryURL: compositionRoot.inboxDirectoryURL)
 
         self.sessionModel = sessionModel
         self.loginModel = LoginViewModel(core: core)
@@ -412,6 +414,7 @@ final class MacAppState {
         websiteIconCache.clear()
         sshApprovalPresenter.cancelAll()
         globalHotKeyManager.unregister()
+        inboxWatcher.stop()
 
         cachedUnlockModel = nil
         autoSyncTask?.cancel()
@@ -468,9 +471,13 @@ final class MacAppState {
             await refreshRecentActiveSummaries(accountID: account.id)
             await syncModel.loadOutbox(accountID: account.id)
             _ = try? await core.drainPasskeyHandoffs(accountID: account.id)
+            inboxWatcher.watch(accountID: account.id) { [weak self] _ in
+                await self?.drainAutoFillHandoffsOnForeground()
+            }
             scheduleAutoSyncIfNeeded(for: account)
 
         case .locked(let account):
+            inboxWatcher.stop()
             websiteIconCache.configure(accountID: nil, enabled: settingsModel.showWebsiteIcons)
             if lastActiveAccountID != nil && lastActiveAccountID != account.id {
                 sidebarSelection = .allItems
@@ -484,6 +491,7 @@ final class MacAppState {
             await settingsModel.loadStatus(for: account)
 
         case .signedOut, .loading:
+            inboxWatcher.stop()
             websiteIconCache.configure(accountID: nil, enabled: settingsModel.showWebsiteIcons)
             if case .signedOut = sessionModel.phase {
                 lastActiveAccountID = nil

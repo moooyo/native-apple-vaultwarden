@@ -132,8 +132,8 @@ struct AutoFillEventInboxTests {
         let accountDir = dir.appendingPathComponent(AutoFillEventInbox.accountTag(for: "acct-1"))
         let files = try FileManager.default.contentsOfDirectory(at: accountDir, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == AutoFillEventInbox.fileExtension }
-        // The two passkeySignCount events for the same (cipher-1, cred-1) coalesce into a single sc-*.ovevt file.
-        #expect(files.count == 6)
+        // Every event — including both passkeySignCount events — is stored under its own unique UUID filename.
+        #expect(files.count == 7)
         for file in files {
             let raw = try Data(contentsOf: file)
             #expect(raw.range(of: Data("pkcs8-secret-bytes".utf8)) == nil)
@@ -141,13 +141,15 @@ struct AutoFillEventInboxTests {
             #expect(raw.range(of: Data("DraftPassword!1".utf8)) == nil)
         }
 
-        // Unlock keyring and read unified snapshot.
+        // Unlock keyring and read unified snapshot (which coalesces signCount to max=7 and compacts the lower file).
         _ = try await keyring.unlock(accountID: "acct-1", userKey: userKey)
         let snap = try await inbox.pendingSnapshot(accountID: "acct-1", keyring: keyring)
         #expect(snap.passkeyRegistrations == [passkey])
-        #expect(snap.passkeySignCounts[AutoFillInboxSnapshot.signCountKey(cipherID: "cipher-1", credentialID: Data("cred-1".utf8))] == 7)
+        let scKey = AutoFillInboxSnapshot.signCountKey(cipherID: "cipher-1", credentialID: Data("cred-1".utf8))
+        #expect(snap.passkeySignCounts[scKey] == 7)
         #expect(snap.passkeySignCountUpdates.count == 1)
         #expect(snap.passkeySignCountUpdates[0].signCount == 7)
+        #expect(snap.signCountEventIDsByKey[scKey]?.count == 1)
         #expect(snap.confirmedPasswordSaves == [confirmedSave])
         #expect(snap.draftPasswordSaves == [standaloneDraft])
         #expect(snap.supersededDraftEventIDs == [draftSave.id])

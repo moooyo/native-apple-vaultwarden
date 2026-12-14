@@ -17,15 +17,18 @@ final class MacCompositionRoot: Sendable {
 
     let container: VaultContainer
     let databaseURL: URL
+    let inboxDirectoryURL: URL
     let sshSocketPath: String
 
     private init(
         container: VaultContainer,
         databaseURL: URL,
+        inboxDirectoryURL: URL,
         sshSocketPath: String
     ) {
         self.container = container
         self.databaseURL = databaseURL
+        self.inboxDirectoryURL = inboxDirectoryURL
         self.sshSocketPath = sshSocketPath
     }
 
@@ -116,6 +119,7 @@ final class MacCompositionRoot: Sendable {
         return MacCompositionRoot(
             container: container,
             databaseURL: dbURL,
+            inboxDirectoryURL: inboxDirectory,
             sshSocketPath: sshSocketURL.path
         )
     }

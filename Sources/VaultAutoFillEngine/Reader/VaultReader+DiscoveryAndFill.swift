@@ -64,8 +64,13 @@ extension VaultReader {
 
         var ranked: [RankedCandidate] = []
 
-        // 1. O(1) blind-indexed password and one-time code discovery (including `.regex` URI rules).
+        // 1. O(1) blind-indexed password and one-time code discovery (including equivalent domains
+        //    and `.regex` URI rules).
+        let equivalentMatcher = equivalentDomainMatcher()
         if (wantPassword || wantOTP), let normalized = BlindIndex.normalizeDomain(domain) {
+            let equivalentRegDomains = Array(
+                equivalentMatcher.equivalentDomains(for: normalized.registrableDomain)
+            )
             let domainTokens = try await computeBlindTokens(
                 accountID: accountID,
                 scope: .domain,
@@ -74,7 +79,7 @@ extension VaultReader {
             let etldTokens = try await computeBlindTokens(
                 accountID: accountID,
                 scope: .etldPlusOne,
-                values: [normalized.registrableDomain]
+                values: equivalentRegDomains.isEmpty ? [normalized.registrableDomain] : equivalentRegDomains
             )
             let regexTokens = try await computeBlindTokens(
                 accountID: accountID,
@@ -131,7 +136,8 @@ extension VaultReader {
                 guard let uriMatch = Self.bestMatchingURI(
                     in: metadata.uris,
                     queryRaw: domain,
-                    queryNormalized: normalized
+                    queryNormalized: normalized,
+                    equivalentDomains: equivalentMatcher
                 ) else {
                     continue
                 }
@@ -212,7 +218,8 @@ extension VaultReader {
                 for staged in pendingPasswords.reversed() {
                     guard let stagedNorm = BlindIndex.normalizeDomain(staged.serviceIdentifier),
                           stagedNorm.host == normalized.host
-                            || stagedNorm.registrableDomain == normalized.registrableDomain else {
+                            || stagedNorm.registrableDomain == normalized.registrableDomain
+                            || equivalentMatcher.areEquivalent(stagedNorm.registrableDomain, normalized.registrableDomain) else {
                         continue
                     }
                     let backingID = staged.targetCipherID ?? staged.id
@@ -646,7 +653,8 @@ extension VaultReader {
             detail: detail,
             login: login,
             serviceIdentifier: serviceIdentifier,
-            user: user
+            user: user,
+            equivalentDomains: equivalentDomainMatcher()
         ) else {
             throw VaultReaderError.invalidRecordIdentifier
         }
@@ -759,7 +767,8 @@ extension VaultReader {
             detail: detail,
             login: login,
             serviceIdentifier: serviceIdentifier,
-            user: user
+            user: user,
+            equivalentDomains: equivalentDomainMatcher()
         ) else {
             throw VaultReaderError.invalidRecordIdentifier
         }

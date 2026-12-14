@@ -28,7 +28,7 @@ struct Phase2SQLCipherFTS5Tests {
         let key = TestDBFactory.makePassphrase(0x7A)
 
         let db = try VaultDatabase(databaseURL: dbURL, passphrase: key, mode: .readWrite)
-        #expect(try await db.schemaVersion() == 7)
+        #expect(try await db.schemaVersion() == SchemaMigrations.currentVersion)
 
         // V6 main database must store ZERO plaintext search index tables (`cipher_fts` / `cipher_search_meta`).
         let legacyTableCount = try await db.inTransaction { isolatedDB -> Int in
