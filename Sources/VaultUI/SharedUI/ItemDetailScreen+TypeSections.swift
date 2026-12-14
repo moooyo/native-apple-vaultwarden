@@ -264,6 +264,7 @@ extension ItemDetailScreen {
                             .foregroundStyle(.secondary)
                     }
                 }
+                .accessibilityElement(children: .combine)
 
                 Spacer()
 
@@ -274,7 +275,11 @@ extension ItemDetailScreen {
                         Image(systemName: "trash")
                             .font(.subheadline)
                             .foregroundStyle(VaultTokens.Colors.weak)
-                            .frame(minWidth: 36, minHeight: 36)
+                            .frame(
+                                minWidth: VaultTokens.Spacing.minTouchTarget,
+                                minHeight: VaultTokens.Spacing.minTouchTarget
+                            )
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .disabled(viewModel.isDeletingPasskey)
@@ -287,7 +292,6 @@ extension ItemDetailScreen {
                 }
             }
             .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
-            .accessibilityElement(children: .combine)
             #endif
         }
     }

@@ -579,6 +579,16 @@ struct ItemEditViewModelTests {
         listVM.isMultiSelectMode = true
         listVM.selectAllDisplayed()
         #expect(listVM.selectedCipherIDs == ["b-1", "b-2"])
+        #expect(listVM.areAllDisplayedSelected)
+
+        // Regression test: switching filters/scope MUST immediately exit multi-select and clear selectedCipherIDs.
+        listVM.applyFilters(scope: .trashed, typeFilter: nil, folderFilter: nil)
+        #expect(!listVM.isMultiSelectMode)
+        #expect(listVM.selectedCipherIDs.isEmpty)
+        listVM.applyFilters(scope: .active, typeFilter: nil, folderFilter: nil)
+        await listVM.load(accountID: "acct-1")
+        listVM.isMultiSelectMode = true
+        listVM.selectAllDisplayed()
 
         let moveRes = await listVM.bulkMoveToFolder(accountID: "acct-1", cipherIDs: ["b-1", "b-2"], folderID: "f-work")
         #expect(moveRes == VaultListViewModel.BulkOperationResult(succeededCount: 2, failedCount: 0))

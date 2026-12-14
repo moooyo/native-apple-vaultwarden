@@ -81,10 +81,17 @@ public final class VaultListViewModel {
         typeCounts[type] ?? 0
     }
 
-    public var scope: VaultScope = .active
+    public var scope: VaultScope = .active {
+        didSet {
+            if !isBatchUpdatingFilters && oldValue != scope {
+                exitMultiSelectMode()
+            }
+        }
+    }
     public var typeFilter: CipherType? {
         didSet {
             if !isBatchUpdatingFilters && oldValue != typeFilter {
+                exitMultiSelectMode()
                 recomputeDisplayedSummaries()
                 scheduleReloadQueryIfPaginated()
             }
@@ -96,6 +103,7 @@ public final class VaultListViewModel {
                 if folderFilter != nil {
                     unfiledOnly = false
                 }
+                exitMultiSelectMode()
                 recomputeDisplayedSummaries()
                 scheduleReloadQueryIfPaginated()
             }
@@ -107,6 +115,7 @@ public final class VaultListViewModel {
                 if unfiledOnly {
                     folderFilter = nil
                 }
+                exitMultiSelectMode()
                 recomputeDisplayedSummaries()
                 scheduleReloadQueryIfPaginated()
             }
@@ -115,6 +124,7 @@ public final class VaultListViewModel {
     public var favoritesOnly: Bool = false {
         didSet {
             if !isBatchUpdatingFilters && oldValue != favoritesOnly {
+                exitMultiSelectMode()
                 recomputeDisplayedSummaries()
                 scheduleReloadQueryIfPaginated()
             }
@@ -123,6 +133,7 @@ public final class VaultListViewModel {
     public var codesOnly: Bool = false {
         didSet {
             if !isBatchUpdatingFilters && oldValue != codesOnly {
+                exitMultiSelectMode()
                 recomputeDisplayedSummaries()
                 scheduleReloadQueryIfPaginated()
             }
@@ -131,6 +142,7 @@ public final class VaultListViewModel {
     public var organizationFilter: String? {
         didSet {
             if !isBatchUpdatingFilters && oldValue != organizationFilter {
+                exitMultiSelectMode()
                 recomputeDisplayedSummaries()
                 scheduleReloadQueryIfPaginated()
             }
@@ -139,6 +151,7 @@ public final class VaultListViewModel {
     public var collectionFilter: String? {
         didSet {
             if !isBatchUpdatingFilters && oldValue != collectionFilter {
+                exitMultiSelectMode()
                 recomputeDisplayedSummaries()
                 scheduleReloadQueryIfPaginated()
             }
@@ -215,6 +228,7 @@ public final class VaultListViewModel {
     private var searchAppliedFolderFilter: String?
     private var isBatchUpdatingFilters: Bool = false
     private var requestID: UInt64 = 0
+    private var sessionGeneration: UInt64 = 0
     private var activeFilterReloadTask: Task<Void, Never>?
 
     public init(core: any VaultCoreServicing) {
@@ -262,6 +276,7 @@ public final class VaultListViewModel {
         organizationFilter: String? = nil,
         collectionFilter: String? = nil
     ) {
+        let previousSnapshot = currentFilterSnapshot
         isBatchUpdatingFilters = true
         if let scope {
             self.scope = scope
@@ -274,6 +289,9 @@ public final class VaultListViewModel {
         self.organizationFilter = organizationFilter
         self.collectionFilter = collectionFilter
         isBatchUpdatingFilters = false
+        if currentFilterSnapshot != previousSnapshot {
+            exitMultiSelectMode()
+        }
         recomputeDisplayedSummaries()
         scheduleReloadQueryIfPaginated()
     }
@@ -484,6 +502,7 @@ public final class VaultListViewModel {
         activeFilterReloadTask?.cancel()
         activeFilterReloadTask = nil
         requestID &+= 1
+        sessionGeneration &+= 1
         rawSummaries = []
         nextCursor = nil
         hasMorePages = false
@@ -605,6 +624,7 @@ public final class VaultListViewModel {
         errorMessage = nil
         do {
             try await core.archiveCipher(accountID: accountID, cipherID: cipherID)
+            selectedCipherIDs.remove(cipherID)
             if selectedCipherID == cipherID && scope == .active {
                 selectedCipherID = nil
             }
@@ -624,6 +644,7 @@ public final class VaultListViewModel {
         errorMessage = nil
         do {
             try await core.unarchiveCipher(accountID: accountID, cipherID: cipherID)
+            selectedCipherIDs.remove(cipherID)
             if selectedCipherID == cipherID && scope == .archived {
                 selectedCipherID = nil
             }
@@ -643,6 +664,7 @@ public final class VaultListViewModel {
         errorMessage = nil
         do {
             try await core.trashCipher(accountID: accountID, cipherID: cipherID)
+            selectedCipherIDs.remove(cipherID)
             if selectedCipherID == cipherID && scope != .trashed {
                 selectedCipherID = nil
             }
@@ -662,6 +684,7 @@ public final class VaultListViewModel {
         errorMessage = nil
         do {
             try await core.restoreCipher(accountID: accountID, cipherID: cipherID)
+            selectedCipherIDs.remove(cipherID)
             if selectedCipherID == cipherID && scope == .trashed {
                 selectedCipherID = nil
             }
@@ -680,6 +703,7 @@ public final class VaultListViewModel {
         errorMessage = nil
         do {
             try await core.permanentlyDeleteCipher(accountID: accountID, cipherID: cipherID)
+            selectedCipherIDs.remove(cipherID)
             if selectedCipherID == cipherID {
                 selectedCipherID = nil
             }
@@ -700,6 +724,7 @@ public final class VaultListViewModel {
             let deletedCount = try await core.emptyTrash(accountID: accountID)
             if scope == .trashed {
                 selectedCipherID = nil
+                exitMultiSelectMode()
             }
             undoBanner = nil
             await load(accountID: accountID)
@@ -746,12 +771,14 @@ public final class VaultListViewModel {
     }
 
     /// Creates a personal duplicate of `cipherID` and reloads the vault list.
+    /// Fenced by `sessionGeneration` so account switches/locks cannot overwrite the new session.
     @discardableResult
     public func cloneCipher(
         accountID: String,
         cipherID: String,
         repromptPassword: String? = nil
     ) async throws -> CipherSummary {
+        let capturedSession = sessionGeneration
         errorMessage = nil
         do {
             let cloned = try await core.cloneCipher(
@@ -759,14 +786,39 @@ public final class VaultListViewModel {
                 cipherID: cipherID,
                 repromptPassword: repromptPassword
             )
+            guard sessionGeneration == capturedSession else {
+                throw VaultCoreError.locked
+            }
+            // If cloning from a scope/filter that cannot contain the new personal unpinned active item
+            // (e.g. Archive, Pinned, Organization, or Collection), switch to Active All Items so the
+            // newly created clone is visible in `summaries` and all toolbar/menu commands stay enabled.
+            if scope != .active || favoritesOnly || organizationFilter != nil || collectionFilter != nil {
+                applyFilters(
+                    scope: .active,
+                    typeFilter: nil,
+                    folderFilter: cloned.folderID
+                )
+            }
             await load(accountID: accountID)
-            selectedCipherID = cloned.id
-            selectedCipherIDs = [cloned.id]
+            guard sessionGeneration == capturedSession else {
+                throw VaultCoreError.locked
+            }
+            if summaries.contains(where: { $0.id == cloned.id }) {
+                selectedCipherID = cloned.id
+                selectedCipherIDs = [cloned.id]
+            }
             return cloned
         } catch {
-            errorMessage = error.localizedDescription
+            if sessionGeneration == capturedSession {
+                errorMessage = error.localizedDescription
+            }
             throw error
         }
+    }
+
+    /// Returns `true` when every currently displayed summary is included in `selectedCipherIDs`.
+    public var areAllDisplayedSelected: Bool {
+        !summaries.isEmpty && summaries.allSatisfy { selectedCipherIDs.contains($0.id) }
     }
 
     /// Exits multi-select mode and clears bulk selections.
@@ -858,18 +910,26 @@ public final class VaultListViewModel {
         cipherIDs: Set<String>,
         operation: (String) async throws -> Void
     ) async -> BulkOperationResult {
-        guard !cipherIDs.isEmpty else {
+        guard !cipherIDs.isEmpty, !isPerformingBulkAction else {
             return BulkOperationResult(succeededCount: 0, failedCount: 0)
         }
+        let capturedSession = sessionGeneration
         isPerformingBulkAction = true
         errorMessage = nil
         undoBanner = nil
-        defer { isPerformingBulkAction = false }
+        defer {
+            if sessionGeneration == capturedSession {
+                isPerformingBulkAction = false
+            }
+        }
 
         var succeeded = 0
         var failed = 0
         var firstError: String?
         for id in cipherIDs.sorted() {
+            guard sessionGeneration == capturedSession else {
+                return BulkOperationResult(succeededCount: succeeded, failedCount: failed)
+            }
             do {
                 try await operation(id)
                 succeeded += 1
@@ -880,12 +940,18 @@ public final class VaultListViewModel {
                 }
             }
         }
+        guard sessionGeneration == capturedSession else {
+            return BulkOperationResult(succeededCount: succeeded, failedCount: failed)
+        }
         if let selected = selectedCipherID, cipherIDs.contains(selected) {
             selectedCipherID = nil
         }
         selectedCipherIDs.subtract(cipherIDs)
         isMultiSelectMode = false
         await load(accountID: accountID)
+        guard sessionGeneration == capturedSession else {
+            return BulkOperationResult(succeededCount: succeeded, failedCount: failed)
+        }
         if let firstError, failed > 0 {
             errorMessage = firstError
         }
@@ -1018,6 +1084,15 @@ public final class VaultListViewModel {
 
         if summaries != filtered {
             summaries = filtered
+        }
+        // Always prune `selectedCipherIDs` to displayed IDs so invisible, trashed, or deleted
+        // items from another scope/filter can never be mutated by bulk actions.
+        if !selectedCipherIDs.isEmpty {
+            let visibleIDs = Set(filtered.map(\.id))
+            let pruned = selectedCipherIDs.intersection(visibleIDs)
+            if pruned != selectedCipherIDs {
+                selectedCipherIDs = pruned
+            }
         }
     }
 }

@@ -506,6 +506,21 @@ extension VaultContainer {
         repromptPassword: String? = nil
     ) async throws -> CipherSummary {
         try await requireUnlocked(accountID: accountID)
+        let initial = try await loadResolvedCipherRow(accountID: accountID, cipherID: cipherID)
+        guard initial.deletedDate == nil else {
+            throw VaultCoreError.invalidInput("Restore this item from Trash before cloning it.")
+        }
+        guard initial.viewPassword else {
+            throw VaultCoreError.invalidInput("This item cannot be cloned due to organization permissions.")
+        }
+        try await requireRepromptVerificationIfNeeded(
+            accountID: accountID,
+            reprompt: initial.reprompt,
+            repromptPassword: repromptPassword
+        )
+
+        // Reload and re-validate permissions after slow KDF await to close TOCTOU window.
+        try await requireUnlocked(accountID: accountID)
         let existing = try await loadResolvedCipherRow(accountID: accountID, cipherID: cipherID)
         guard existing.deletedDate == nil else {
             throw VaultCoreError.invalidInput("Restore this item from Trash before cloning it.")
@@ -513,11 +528,6 @@ extension VaultContainer {
         guard existing.viewPassword else {
             throw VaultCoreError.invalidInput("This item cannot be cloned due to organization permissions.")
         }
-        try await requireRepromptVerificationIfNeeded(
-            accountID: accountID,
-            reprompt: existing.reprompt,
-            repromptPassword: repromptPassword
-        )
 
         let source = try await decryptSingleRow(accountID: accountID, row: existing)
         let clonedLogin: PlaintextLogin? = source.login.map { login in
@@ -564,9 +574,34 @@ extension VaultContainer {
             throw VaultCoreError.invalidInput("Passkey credential ID is required.")
         }
 
+        let initial = try await loadResolvedCipherRow(accountID: accountID, cipherID: cipherID)
+        guard initial.edit else {
+            throw VaultCoreError.invalidInput("This item cannot be edited.")
+        }
+        guard initial.viewPassword else {
+            throw VaultCoreError.invalidInput("Passkeys cannot be modified due to organization permissions.")
+        }
+        guard initial.deletedDate == nil else {
+            throw VaultCoreError.invalidInput("Restore this item from Trash before editing passkeys.")
+        }
+        guard initial.type == CipherType.login.rawValue else {
+            throw VaultCoreError.invalidInput("Passkeys only apply to login items.")
+        }
+        try await requireRepromptVerificationIfNeeded(
+            accountID: accountID,
+            reprompt: initial.reprompt,
+            repromptPassword: repromptPassword
+        )
+
+        // Re-load latest CipherRow after slow KDF await so optimistic concurrency (`lastKnownRevisionDate`)
+        // and permissions cannot be defeated by a concurrent sync/push update.
+        try await requireUnlocked(accountID: accountID)
         let existing = try await loadResolvedCipherRow(accountID: accountID, cipherID: cipherID)
         guard existing.edit else {
             throw VaultCoreError.invalidInput("This item cannot be edited.")
+        }
+        guard existing.viewPassword else {
+            throw VaultCoreError.invalidInput("Passkeys cannot be modified due to organization permissions.")
         }
         guard existing.deletedDate == nil else {
             throw VaultCoreError.invalidInput("Restore this item from Trash before editing passkeys.")
@@ -574,22 +609,36 @@ extension VaultContainer {
         guard existing.type == CipherType.login.rawValue else {
             throw VaultCoreError.invalidInput("Passkeys only apply to login items.")
         }
-        try await requireRepromptVerificationIfNeeded(
-            accountID: accountID,
-            reprompt: existing.reprompt,
-            repromptPassword: repromptPassword
-        )
 
         var updated = try await decryptSingleRow(accountID: accountID, row: existing)
         guard var login = updated.login else {
             throw VaultCoreError.invalidInput("Passkey not found on this item.")
         }
+        let targetCanonical = VaultKeyring.canonicalCredentialID(trimmedCredID)
         let beforeCount = login.passkeys.count
-        login.passkeys.removeAll { ($0.credentialID ?? "").trimmingCharacters(in: .whitespacesAndNewlines) == trimmedCredID }
+        login.passkeys.removeAll { candidate in
+            let rawCandidate = (candidate.credentialID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if rawCandidate == trimmedCredID {
+                return true
+            }
+            if let targetCanonical,
+               let candidateCanonical = VaultKeyring.canonicalCredentialID(rawCandidate),
+               candidateCanonical == targetCanonical {
+                return true
+            }
+            return false
+        }
         guard login.passkeys.count < beforeCount else {
             throw VaultCoreError.invalidInput("Passkey not found on this item.")
         }
         updated.login = login
+
+        // On a cold-started Core process before the first full sync, seed the pre-mutation
+        // identity set so `postVaultMutationRefresh` emits an exact incremental `remove` for the
+        // deleted passkey in `ASCredentialIdentityStore`.
+        if let engine = try? await syncEngine(for: accountID) {
+            await engine.seedPublishedIdentitiesIfAbsent(accountID: accountID, preMutationRow: existing)
+        }
 
         _ = try await updatePlaintextCipher(accountID: accountID, cipher: updated)
         return try await cipherDetail(accountID: accountID, cipherID: existing.id)

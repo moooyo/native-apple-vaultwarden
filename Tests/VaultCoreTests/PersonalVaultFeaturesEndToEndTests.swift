@@ -91,13 +91,15 @@ struct PersonalVaultFeaturesEndToEndTests {
             )
         )
 
-        // Vault-wide check must scan 3 logins, deduplicate to 2 unique passwords, and find both exposed items.
+        // Vault-wide check must scan only non-reprompt logins (2 logins, 2 unique prefixes),
+        // skip the reprompt == 1 item (`skippedCount == 1`), and find exposed1.
         let report = try await harness.container.checkVaultBreaches(accountID: account.id)
-        #expect(report.scannedLoginCount == 3)
+        #expect(report.scannedLoginCount == 2)
+        #expect(report.skippedCount == 1)
         #expect(report.checkedUniquePasswords == 2)
-        #expect(report.findings.count == 2)
-        #expect(Set(report.findings.map(\.cipherID)) == [exposed1.id, exposed2.id])
-        #expect(report.findings.allSatisfy { $0.exposureCount == 4217 })
+        #expect(report.findings.count == 1)
+        #expect(report.findings.map(\.cipherID) == [exposed1.id])
+        #expect(report.findings[0].exposureCount == 4217)
         #expect(await mockTransport.prefixesRequested.count == 2)
 
         // Single-item check on safe login returns not breached.
@@ -124,6 +126,36 @@ struct PersonalVaultFeaturesEndToEndTests {
         )
         #expect(verifiedResult.isBreached)
         #expect(verifiedResult.exposureCount == 4217)
+
+        // Regression test: Argon2id combined work factor (iterations * memoryMiB > 4096) fails fast with invalidInput.
+        await #expect(throws: VaultCoreError.self) {
+            _ = try await harness.container.changeKDF(
+                accountID: account.id,
+                masterPassword: fixture.password,
+                newParameters: .argon2id(iterations: 8, memoryMiB: 1024, parallelism: 4)
+            )
+        }
+
+        // Regression test: updateAccountCredentials clears nullable kdf_memory & kdf_parallelism on Argon2id -> PBKDF2 switch.
+        let switchedToArgon = try await harness.database.updateAccountCredentials(
+            id: account.id,
+            kdfType: KdfType.argon2id.rawValue,
+            kdfIterations: 3,
+            kdfMemory: 64,
+            kdfParallelism: 4,
+            encUserKey: "2.stub|ct|mac"
+        )
+        #expect(switchedToArgon?.kdfMemory == 64)
+        let switchedToPBKDF2 = try await harness.database.updateAccountCredentials(
+            id: account.id,
+            kdfType: KdfType.pbkdf2.rawValue,
+            kdfIterations: 600_000,
+            kdfMemory: nil,
+            kdfParallelism: nil,
+            encUserKey: "2.stub2|ct|mac"
+        )
+        #expect(switchedToPBKDF2?.kdfMemory == nil)
+        #expect(switchedToPBKDF2?.kdfParallelism == nil)
     }
 
     @Test("cloneCipher creates clean personal copy stripping passkeys and passwordHistory, and deletePasskey removes passkey")

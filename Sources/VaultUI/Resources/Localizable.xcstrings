@@ -1833,6 +1833,23 @@
         }
       }
     },
+    "Close": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Close"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关闭"
+          }
+        }
+      }
+    },
     "Codes": {
       "localizations": {
         "en": {
@@ -4926,6 +4943,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "迭代次数"
+          }
+        }
+      }
+    },
+    "Iterations × Memory must not exceed %lld MiB-passes.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Iterations × Memory must not exceed %lld MiB-passes."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "迭代次数 × 内存不能超过 %lld MiB-passes。"
           }
         }
       }

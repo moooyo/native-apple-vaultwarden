@@ -4,10 +4,12 @@ import VaultPrimitives
 
 /// Modal sheet for changing the account master password (`POST /api/accounts/password`).
 ///
-/// Clears all plaintext password inputs on dismissal or backgrounding so master passwords
-/// never linger in view state.
+/// Protected against macOS screen capture, prevents interactive dismissal while a credential
+/// rotation is in flight, and clears all plaintext password and hint inputs on submission,
+/// dismissal, or backgrounding.
 public struct ChangeMasterPasswordSheet: View {
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.locale) private var locale
 
     let settingsModel: SettingsViewModel
     let sessionModel: AppSessionViewModel
@@ -18,8 +20,15 @@ public struct ChangeMasterPasswordSheet: View {
     @State private var newPassword: String = ""
     @State private var confirmPassword: String = ""
     @State private var hint: String = ""
+    @State private var isSubmitting: Bool = false
+    @State private var sheetGeneration: UInt64 = 0
+    @State private var localErrorMessage: String?
     @State private var completionBanner: String?
     @State private var requiresReauthNotice: Bool = false
+
+    private var isBusy: Bool {
+        isSubmitting || settingsModel.isUpdatingAccountCredentials
+    }
 
     private var passwordsMatch: Bool {
         !newPassword.isEmpty && newPassword == confirmPassword
@@ -30,13 +39,13 @@ public struct ChangeMasterPasswordSheet: View {
             && newPassword.count >= 8
             && passwordsMatch
             && newPassword != currentPassword
-            && !settingsModel.isUpdatingAccountCredentials
+            && !isBusy
     }
 
     public var body: some View {
         NavigationStack {
             Form {
-                if let error = settingsModel.credentialChangeErrorMessage {
+                if let error = localErrorMessage {
                     Section {
                         ErrorBannerView(message: error)
                     }
@@ -50,32 +59,36 @@ public struct ChangeMasterPasswordSheet: View {
                         } icon: {
                             Image(systemName: requiresReauthNotice ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
                                 .foregroundStyle(requiresReauthNotice ? VaultTokens.Colors.fair : VaultTokens.Colors.strong)
+                                .accessibilityHidden(true)
                         }
                     }
                 }
 
                 Section {
                     SecureField(
-                        String(localized: "Current Master Password", bundle: .module),
+                        VaultSharedStrings.localized("Current Master Password", locale: locale),
                         text: $currentPassword
                     )
                     .textContentType(.password)
+                    .privacySensitive()
                 } header: {
                     Text("Verify Current Password", bundle: .module)
                 }
 
                 Section {
                     SecureField(
-                        String(localized: "New Master Password (8+ characters)", bundle: .module),
+                        VaultSharedStrings.localized("New Master Password (8+ characters)", locale: locale),
                         text: $newPassword
                     )
                     .textContentType(.newPassword)
+                    .privacySensitive()
 
                     SecureField(
-                        String(localized: "Confirm New Master Password", bundle: .module),
+                        VaultSharedStrings.localized("Confirm New Master Password", locale: locale),
                         text: $confirmPassword
                     )
                     .textContentType(.newPassword)
+                    .privacySensitive()
 
                     if !confirmPassword.isEmpty && !passwordsMatch {
                         Text("Passwords do not match.", bundle: .module)
@@ -88,9 +101,10 @@ public struct ChangeMasterPasswordSheet: View {
                     }
 
                     TextField(
-                        String(localized: "Password Hint (Optional)", bundle: .module),
+                        VaultSharedStrings.localized("Password Hint (Optional)", locale: locale),
                         text: $hint
                     )
+                    .privacySensitive()
                 } header: {
                     Text("New Master Password", bundle: .module)
                 } footer: {
@@ -105,7 +119,7 @@ public struct ChangeMasterPasswordSheet: View {
                         "Update Master Password",
                         bundle: .module,
                         systemImage: "key.fill",
-                        isLoading: settingsModel.isUpdatingAccountCredentials
+                        isLoading: isBusy
                     ) {
                         submitPasswordChange()
                     }
@@ -122,9 +136,10 @@ public struct ChangeMasterPasswordSheet: View {
                     } label: {
                         Text("Close", bundle: .module)
                     }
-                    .disabled(settingsModel.isUpdatingAccountCredentials)
+                    .disabled(isBusy)
                 }
             }
+            .interactiveDismissDisabled(isBusy)
             .onDisappear {
                 clearSensitiveFields()
             }
@@ -135,15 +150,32 @@ public struct ChangeMasterPasswordSheet: View {
             }
         }
         #if os(macOS)
+        .macScreenCaptureProtected()
         .frame(minWidth: 440, idealWidth: 480, minHeight: 420)
         #endif
     }
 
     private func submitPasswordChange() {
+        guard !isBusy else { return }
         let current = currentPassword
         let next = newPassword
         let hintValue = hint
+        let capturedGeneration = sheetGeneration
+        // Immediately wipe sensitive inputs from SwiftUI state before awaiting KDF + network I/O.
+        currentPassword = ""
+        newPassword = ""
+        confirmPassword = ""
+        hint = ""
+        localErrorMessage = nil
+        completionBanner = nil
+        isSubmitting = true
+
         Task {
+            defer {
+                if sheetGeneration == capturedGeneration {
+                    isSubmitting = false
+                }
+            }
             do {
                 let result = try await settingsModel.changeMasterPassword(
                     accountID: account.id,
@@ -152,31 +184,34 @@ public struct ChangeMasterPasswordSheet: View {
                     hint: hintValue
                 )
                 await sessionModel.refreshAccounts()
-                currentPassword = ""
-                newPassword = ""
-                confirmPassword = ""
+                guard sheetGeneration == capturedGeneration else { return }
                 requiresReauthNotice = result.sessionRequiresReauth
                 if result.sessionRequiresReauth {
-                    completionBanner = String(
-                        localized: "Master password updated. Sign in again on your next sync to refresh two-factor session tokens.",
-                        bundle: .module
+                    completionBanner = VaultSharedStrings.localized(
+                        "Master password updated. Sign in again on your next sync to refresh two-factor session tokens.",
+                        locale: locale
                     )
                 } else {
-                    completionBanner = String(
-                        localized: "Master password updated successfully.",
-                        bundle: .module
+                    completionBanner = VaultSharedStrings.localized(
+                        "Master password updated successfully.",
+                        locale: locale
                     )
                 }
             } catch {
-                // Error surfaced inline via `settingsModel.credentialChangeErrorMessage`.
+                guard sheetGeneration == capturedGeneration else { return }
+                localErrorMessage = error.localizedDescription
             }
         }
     }
 
     private func clearSensitiveFields() {
+        sheetGeneration &+= 1
         currentPassword = ""
         newPassword = ""
         confirmPassword = ""
+        hint = ""
+        isSubmitting = false
+        localErrorMessage = nil
         settingsModel.credentialChangeErrorMessage = nil
     }
 }
@@ -185,20 +220,29 @@ public struct ChangeMasterPasswordSheet: View {
 /// including upgrading PBKDF2-SHA256 accounts to Argon2id.
 public struct KDFSettingsSheet: View {
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.locale) private var locale
 
     let settingsModel: SettingsViewModel
     let sessionModel: AppSessionViewModel
-    let account: AccountInfo
     let onDismiss: () -> Void
 
+    @State private var displayedAccount: AccountInfo
     @State private var selectedKdfType: KdfType
     @State private var pbkdf2Iterations: Int
     @State private var argon2Iterations: Int
     @State private var argon2MemoryMiB: Int
     @State private var argon2Parallelism: Int
     @State private var masterPassword: String = ""
+    @State private var isSubmitting: Bool = false
+    @State private var sheetGeneration: UInt64 = 0
+    @State private var localErrorMessage: String?
     @State private var completionBanner: String?
     @State private var requiresReauthNotice: Bool = false
+
+    private static let pbkdf2Range = 600_000...2_000_000
+    private static let argon2MemoryRange = 16...512
+    private static let argon2IterationsRange = 1...10
+    private static let argon2ParallelismRange = 1...16
 
     public init(
         settingsModel: SettingsViewModel,
@@ -208,14 +252,31 @@ public struct KDFSettingsSheet: View {
     ) {
         self.settingsModel = settingsModel
         self.sessionModel = sessionModel
-        self.account = account
         self.onDismiss = onDismiss
+        _displayedAccount = State(initialValue: account)
         // Default picker to Argon2id when currently on PBKDF2 so upgrading is one tap away.
         _selectedKdfType = State(initialValue: .argon2id)
-        _pbkdf2Iterations = State(initialValue: max(account.kdfIterations, KDF.recommendedPBKDF2Iterations))
-        _argon2Iterations = State(initialValue: account.kdfType == .argon2id ? max(1, min(10, account.kdfIterations)) : 3)
-        _argon2MemoryMiB = State(initialValue: account.kdfMemory.map { max(15, min(1024, $0)) } ?? 64)
-        _argon2Parallelism = State(initialValue: account.kdfParallelism.map { max(1, min(16, $0)) } ?? 4)
+        let clampedPBKDF2 = min(max(account.kdfIterations, Self.pbkdf2Range.lowerBound), Self.pbkdf2Range.upperBound)
+        _pbkdf2Iterations = State(initialValue: clampedPBKDF2)
+        let initialArgon2Iter = account.kdfType == .argon2id
+            ? min(max(account.kdfIterations, Self.argon2IterationsRange.lowerBound), Self.argon2IterationsRange.upperBound)
+            : 3
+        _argon2Iterations = State(initialValue: initialArgon2Iter)
+        let rawMem = account.kdfMemory ?? 64
+        let clampedMem = min(max(rawMem, Self.argon2MemoryRange.lowerBound), Self.argon2MemoryRange.upperBound)
+        _argon2MemoryMiB = State(initialValue: clampedMem)
+        let rawPar = account.kdfParallelism ?? 4
+        let clampedPar = min(max(rawPar, Self.argon2ParallelismRange.lowerBound), Self.argon2ParallelismRange.upperBound)
+        _argon2Parallelism = State(initialValue: clampedPar)
+    }
+
+    private var isBusy: Bool {
+        isSubmitting || settingsModel.isUpdatingAccountCredentials
+    }
+
+    private var exceedsArgon2WorkFactor: Bool {
+        selectedKdfType == .argon2id
+            && (argon2Iterations * argon2MemoryMiB > KDF.maximumArgon2WorkMiBPasses)
     }
 
     private var targetParameters: KdfParameters {
@@ -232,28 +293,29 @@ public struct KDFSettingsSheet: View {
     }
 
     private var currentParameters: KdfParameters {
-        switch account.kdfType {
+        switch displayedAccount.kdfType {
         case .pbkdf2:
-            return .pbkdf2(iterations: account.kdfIterations)
+            return .pbkdf2(iterations: displayedAccount.kdfIterations)
         case .argon2id:
             return .argon2id(
-                iterations: account.kdfIterations,
-                memoryMiB: account.kdfMemory ?? 64,
-                parallelism: account.kdfParallelism ?? 4
+                iterations: displayedAccount.kdfIterations,
+                memoryMiB: displayedAccount.kdfMemory ?? 64,
+                parallelism: displayedAccount.kdfParallelism ?? 4
             )
         }
     }
 
     private var canSubmit: Bool {
         !masterPassword.isEmpty
+            && !exceedsArgon2WorkFactor
             && targetParameters != currentParameters
-            && !settingsModel.isUpdatingAccountCredentials
+            && !isBusy
     }
 
     public var body: some View {
         NavigationStack {
             Form {
-                if let error = settingsModel.credentialChangeErrorMessage {
+                if let error = localErrorMessage {
                     Section {
                         ErrorBannerView(message: error)
                     }
@@ -267,6 +329,7 @@ public struct KDFSettingsSheet: View {
                         } icon: {
                             Image(systemName: requiresReauthNotice ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
                                 .foregroundStyle(requiresReauthNotice ? VaultTokens.Colors.fair : VaultTokens.Colors.strong)
+                                .accessibilityHidden(true)
                         }
                     }
                 }
@@ -275,7 +338,7 @@ public struct KDFSettingsSheet: View {
                     HStack {
                         Text("Current Algorithm", bundle: .module)
                         Spacer()
-                        Text(Self.summaryLabel(for: account))
+                        Text(Self.summaryLabel(for: displayedAccount))
                             .foregroundStyle(.secondary)
                     }
                 } header: {
@@ -284,7 +347,7 @@ public struct KDFSettingsSheet: View {
 
                 Section {
                     Picker(
-                        String(localized: "Target Algorithm", bundle: .module),
+                        VaultSharedStrings.localized("Target Algorithm", locale: locale),
                         selection: $selectedKdfType
                     ) {
                         Text("Argon2id (Recommended)", bundle: .module).tag(KdfType.argon2id)
@@ -295,7 +358,7 @@ public struct KDFSettingsSheet: View {
                     case .argon2id:
                         Stepper(
                             value: $argon2MemoryMiB,
-                            in: 16...512,
+                            in: Self.argon2MemoryRange,
                             step: 16
                         ) {
                             HStack {
@@ -309,7 +372,7 @@ public struct KDFSettingsSheet: View {
 
                         Stepper(
                             value: $argon2Iterations,
-                            in: 1...10
+                            in: Self.argon2IterationsRange
                         ) {
                             HStack {
                                 Text("Iterations", bundle: .module)
@@ -322,7 +385,7 @@ public struct KDFSettingsSheet: View {
 
                         Stepper(
                             value: $argon2Parallelism,
-                            in: 1...16
+                            in: Self.argon2ParallelismRange
                         ) {
                             HStack {
                                 Text("Parallelism", bundle: .module)
@@ -333,10 +396,19 @@ public struct KDFSettingsSheet: View {
                             }
                         }
 
+                        if exceedsArgon2WorkFactor {
+                            Text(
+                                "Iterations × Memory must not exceed \(KDF.maximumArgon2WorkMiBPasses) MiB-passes.",
+                                bundle: .module
+                            )
+                            .font(VaultTokens.Typography.caption)
+                            .foregroundStyle(VaultTokens.Colors.weak)
+                        }
+
                     case .pbkdf2:
                         Stepper(
                             value: $pbkdf2Iterations,
-                            in: 600_000...2_000_000,
+                            in: Self.pbkdf2Range,
                             step: 100_000
                         ) {
                             HStack {
@@ -359,10 +431,11 @@ public struct KDFSettingsSheet: View {
 
                 Section {
                     SecureField(
-                        String(localized: "Master Password", bundle: .module),
+                        VaultSharedStrings.localized("Master Password", locale: locale),
                         text: $masterPassword
                     )
                     .textContentType(.password)
+                    .privacySensitive()
                 } header: {
                     Text("Confirm with Master Password", bundle: .module)
                 }
@@ -372,7 +445,7 @@ public struct KDFSettingsSheet: View {
                         "Update Encryption KDF",
                         bundle: .module,
                         systemImage: "lock.shield.fill",
-                        isLoading: settingsModel.isUpdatingAccountCredentials
+                        isLoading: isBusy
                     ) {
                         submitKDFChange()
                     }
@@ -389,9 +462,10 @@ public struct KDFSettingsSheet: View {
                     } label: {
                         Text("Close", bundle: .module)
                     }
-                    .disabled(settingsModel.isUpdatingAccountCredentials)
+                    .disabled(isBusy)
                 }
             }
+            .interactiveDismissDisabled(isBusy)
             .onDisappear {
                 clearSensitiveFields()
             }
@@ -402,6 +476,7 @@ public struct KDFSettingsSheet: View {
             }
         }
         #if os(macOS)
+        .macScreenCaptureProtected()
         .frame(minWidth: 460, idealWidth: 500, minHeight: 480)
         #endif
     }
@@ -418,37 +493,57 @@ public struct KDFSettingsSheet: View {
     }
 
     private func submitKDFChange() {
+        guard !isBusy else { return }
         let password = masterPassword
         let params = targetParameters
+        let accountID = displayedAccount.id
+        let capturedGeneration = sheetGeneration
+        masterPassword = ""
+        localErrorMessage = nil
+        completionBanner = nil
+        isSubmitting = true
+
         Task {
+            defer {
+                if sheetGeneration == capturedGeneration {
+                    isSubmitting = false
+                }
+            }
             do {
                 let result = try await settingsModel.changeKDF(
-                    accountID: account.id,
+                    accountID: accountID,
                     masterPassword: password,
                     newParameters: params
                 )
+                if sheetGeneration == capturedGeneration {
+                    displayedAccount = result.account
+                }
                 await sessionModel.refreshAccounts()
-                masterPassword = ""
+                guard sheetGeneration == capturedGeneration else { return }
                 requiresReauthNotice = result.sessionRequiresReauth
                 if result.sessionRequiresReauth {
-                    completionBanner = String(
-                        localized: "Encryption KDF updated. Sign in again on your next sync to refresh two-factor session tokens.",
-                        bundle: .module
+                    completionBanner = VaultSharedStrings.localized(
+                        "Encryption KDF updated. Sign in again on your next sync to refresh two-factor session tokens.",
+                        locale: locale
                     )
                 } else {
-                    completionBanner = String(
-                        localized: "Encryption KDF updated successfully.",
-                        bundle: .module
+                    completionBanner = VaultSharedStrings.localized(
+                        "Encryption KDF updated successfully.",
+                        locale: locale
                     )
                 }
             } catch {
-                // Error surfaced inline via `settingsModel.credentialChangeErrorMessage`.
+                guard sheetGeneration == capturedGeneration else { return }
+                localErrorMessage = error.localizedDescription
             }
         }
     }
 
     private func clearSensitiveFields() {
+        sheetGeneration &+= 1
         masterPassword = ""
+        isSubmitting = false
+        localErrorMessage = nil
         settingsModel.credentialChangeErrorMessage = nil
     }
 }

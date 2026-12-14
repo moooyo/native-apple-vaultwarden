@@ -199,14 +199,17 @@ struct MacVaultListColumnView: View {
     @ViewBuilder
     private func bulkContextMenu(ids: Set<String>) -> some View {
         let count = ids.count
+        let busy = appState.vaultListModel.isPerformingBulkAction
         if appState.sidebarSelection == .trash {
             Button("Restore \(count) Items") {
                 Task {
                     let result = await appState.vaultListModel.bulkRestore(accountID: account.id, cipherIDs: ids)
+                    clearDetailIfAffected(ids)
                     await appState.refreshRecentActiveSummaries(accountID: account.id)
-                    appState.showResultToast(appState.localized("Restored \(result.succeededCount) items"))
+                    appState.showResultToast(macBulkToast(appState: appState, action: .restored, result: result))
                 }
             }
+            .disabled(busy)
         } else {
             Menu("Move \(count) Items to Folder") {
                 Button("Unfiled") {
@@ -217,9 +220,10 @@ struct MacVaultListColumnView: View {
                             folderID: nil
                         )
                         await appState.refreshRecentActiveSummaries(accountID: account.id)
-                        appState.showResultToast(appState.localized("Moved \(result.succeededCount) items"))
+                        appState.showResultToast(macBulkToast(appState: appState, action: .moved, result: result))
                     }
                 }
+                .disabled(busy)
                 if !appState.vaultListModel.folders.isEmpty {
                     Divider()
                     ForEach(appState.vaultListModel.folders) { folder in
@@ -231,29 +235,35 @@ struct MacVaultListColumnView: View {
                                     folderID: folder.id
                                 )
                                 await appState.refreshRecentActiveSummaries(accountID: account.id)
-                                appState.showResultToast(appState.localized("Moved \(result.succeededCount) items"))
+                                appState.showResultToast(macBulkToast(appState: appState, action: .moved, result: result))
                             }
                         }
+                        .disabled(busy)
                     }
                 }
             }
+            .disabled(busy)
 
             if appState.sidebarSelection == .archive {
                 Button("Unarchive \(count) Items") {
                     Task {
                         let result = await appState.vaultListModel.bulkUnarchive(accountID: account.id, cipherIDs: ids)
+                        clearDetailIfAffected(ids)
                         await appState.refreshRecentActiveSummaries(accountID: account.id)
-                        appState.showResultToast(appState.localized("Unarchived \(result.succeededCount) items"))
+                        appState.showResultToast(macBulkToast(appState: appState, action: .unarchived, result: result))
                     }
                 }
+                .disabled(busy)
             } else {
                 Button("Archive \(count) Items") {
                     Task {
                         let result = await appState.vaultListModel.bulkArchive(accountID: account.id, cipherIDs: ids)
+                        clearDetailIfAffected(ids)
                         await appState.refreshRecentActiveSummaries(accountID: account.id)
-                        appState.showResultToast(appState.localized("Archived \(result.succeededCount) items"))
+                        appState.showResultToast(macBulkToast(appState: appState, action: .archived, result: result))
                     }
                 }
+                .disabled(busy)
             }
 
             Divider()
@@ -261,10 +271,18 @@ struct MacVaultListColumnView: View {
             Button("Move \(count) Items to Trash", role: .destructive) {
                 Task {
                     let result = await appState.vaultListModel.bulkTrash(accountID: account.id, cipherIDs: ids)
+                    clearDetailIfAffected(ids)
                     await appState.refreshRecentActiveSummaries(accountID: account.id)
-                    appState.showResultToast(appState.localized("Moved \(result.succeededCount) items to Trash"))
+                    appState.showResultToast(macBulkToast(appState: appState, action: .trashed, result: result))
                 }
             }
+            .disabled(busy)
+        }
+    }
+
+    private func clearDetailIfAffected(_ ids: Set<String>) {
+        if let activeID = appState.itemDetailModel.cipherID, ids.contains(activeID) {
+            appState.itemDetailModel.clear()
         }
     }
 
@@ -369,20 +387,11 @@ struct MacVaultListColumnView: View {
                 }
             }
 
-            if summary.reprompt == 0 {
+            let cannotViewPassword = appState.itemDetailModel.cipher?.id == summary.id
+                && appState.itemDetailModel.cipher?.viewPassword == false
+            if !cannotViewPassword {
                 Button("Clone Item") {
-                    Task {
-                        do {
-                            let cloned = try await appState.vaultListModel.cloneCipher(
-                                accountID: account.id,
-                                cipherID: summary.id
-                            )
-                            await appState.refreshRecentActiveSummaries(accountID: account.id)
-                            appState.showResultToast(appState.localized("Cloned \"\(cloned.name)\""))
-                        } catch {
-                            appState.showResultToast(error.localizedDescription)
-                        }
-                    }
+                    appState.beginCloningCipher(accountID: account.id, summary: summary)
                 }
             }
 
@@ -595,6 +604,13 @@ struct MacVaultDetailColumnView: View {
                         pendingPermanentDeleteID = selectedID
                     },
                     onCloned: { cloned in
+                        if appState.sidebarSelection == .archive || appState.sidebarSelection == .favorites {
+                            appState.sidebarSelection = .allItems
+                        } else if case .organization = appState.sidebarSelection {
+                            appState.sidebarSelection = .allItems
+                        } else if case .collection = appState.sidebarSelection {
+                            appState.sidebarSelection = .allItems
+                        }
                         appState.vaultListModel.selectedCipherID = cloned.id
                         appState.vaultListModel.selectedCipherIDs = [cloned.id]
                         Task {
@@ -660,8 +676,9 @@ private struct MacBulkSelectionDetailView: View {
                                     accountID: account.id,
                                     cipherIDs: selectedIDs
                                 )
+                                clearDetailIfAffected(selectedIDs)
                                 await appState.refreshRecentActiveSummaries(accountID: account.id)
-                                appState.showResultToast(appState.localized("Restored \(result.succeededCount) items"))
+                                appState.showResultToast(macBulkToast(appState: appState, action: .restored, result: result))
                             }
                         } label: {
                             Label("Restore Selected Items", systemImage: "arrow.uturn.backward")
@@ -703,13 +720,15 @@ private struct MacBulkSelectionDetailView: View {
                                         accountID: account.id,
                                         cipherIDs: selectedIDs
                                     )
-                                    appState.showResultToast(appState.localized("Unarchived \(result.succeededCount) items"))
+                                    clearDetailIfAffected(selectedIDs)
+                                    appState.showResultToast(macBulkToast(appState: appState, action: .unarchived, result: result))
                                 } else {
                                     result = await appState.vaultListModel.bulkArchive(
                                         accountID: account.id,
                                         cipherIDs: selectedIDs
                                     )
-                                    appState.showResultToast(appState.localized("Archived \(result.succeededCount) items"))
+                                    clearDetailIfAffected(selectedIDs)
+                                    appState.showResultToast(macBulkToast(appState: appState, action: .archived, result: result))
                                 }
                                 await appState.refreshRecentActiveSummaries(accountID: account.id)
                             }
@@ -728,8 +747,9 @@ private struct MacBulkSelectionDetailView: View {
                                     accountID: account.id,
                                     cipherIDs: selectedIDs
                                 )
+                                clearDetailIfAffected(selectedIDs)
                                 await appState.refreshRecentActiveSummaries(accountID: account.id)
-                                appState.showResultToast(appState.localized("Moved \(result.succeededCount) items to Trash"))
+                                appState.showResultToast(macBulkToast(appState: appState, action: .trashed, result: result))
                             }
                         } label: {
                             Label("Move to Trash", systemImage: "trash")
@@ -757,13 +777,20 @@ private struct MacBulkSelectionDetailView: View {
                         accountID: account.id,
                         cipherIDs: ids
                     )
+                    clearDetailIfAffected(ids)
                     await appState.refreshRecentActiveSummaries(accountID: account.id)
-                    appState.showResultToast(appState.localized("Deleted \(result.succeededCount) items permanently"))
+                    appState.showResultToast(macBulkToast(appState: appState, action: .deletedPermanently, result: result))
                 }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("These items will be permanently destroyed and cannot be recovered.")
+        }
+    }
+
+    private func clearDetailIfAffected(_ ids: Set<String>) {
+        if let activeID = appState.itemDetailModel.cipherID, ids.contains(activeID) {
+            appState.itemDetailModel.clear()
         }
     }
 
@@ -776,12 +803,53 @@ private struct MacBulkSelectionDetailView: View {
                 folderID: folderID
             )
             await appState.refreshRecentActiveSummaries(accountID: account.id)
-            if result.failedCount > 0 {
-                appState.showResultToast(appState.localized("Moved \(result.succeededCount) items (\(result.failedCount) skipped)"))
-            } else {
-                appState.showResultToast(appState.localized("Moved \(result.succeededCount) items"))
-            }
+            appState.showResultToast(macBulkToast(appState: appState, action: .moved, result: result))
         }
+    }
+}
+
+private enum MacBulkToastAction {
+    case moved
+    case archived
+    case unarchived
+    case trashed
+    case restored
+    case deletedPermanently
+}
+
+@MainActor
+private func macBulkToast(
+    appState: MacAppState,
+    action: MacBulkToastAction,
+    result: VaultListViewModel.BulkOperationResult
+) -> String {
+    let ok = result.succeededCount
+    let skipped = result.failedCount
+    switch action {
+    case .moved:
+        return skipped > 0
+            ? appState.localized("Moved \(ok) items (\(skipped) skipped)")
+            : appState.localized("Moved \(ok) items")
+    case .archived:
+        return skipped > 0
+            ? appState.localized("Archived \(ok) items (\(skipped) skipped)")
+            : appState.localized("Archived \(ok) items")
+    case .unarchived:
+        return skipped > 0
+            ? appState.localized("Unarchived \(ok) items (\(skipped) skipped)")
+            : appState.localized("Unarchived \(ok) items")
+    case .trashed:
+        return skipped > 0
+            ? appState.localized("Moved \(ok) items to Trash (\(skipped) skipped)")
+            : appState.localized("Moved \(ok) items to Trash")
+    case .restored:
+        return skipped > 0
+            ? appState.localized("Restored \(ok) items (\(skipped) skipped)")
+            : appState.localized("Restored \(ok) items")
+    case .deletedPermanently:
+        return skipped > 0
+            ? appState.localized("Deleted \(ok) items permanently (\(skipped) skipped)")
+            : appState.localized("Deleted \(ok) items permanently")
     }
 }
 

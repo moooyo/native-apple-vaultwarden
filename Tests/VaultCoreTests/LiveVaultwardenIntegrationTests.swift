@@ -971,7 +971,7 @@ struct LiveVaultwardenIntegrationTests {
             kdf: initialKdf
         )
 
-        let harness = try makeLiveContainer(baseURL: baseURL, enableRealtimePush: false)
+        let harness = try makeLiveContainer(baseURL: baseURL, enableRealtimePush: true)
         defer { harness.cleanup() }
 
         guard case .authenticated(let account) = try await harness.container.signIn(LoginRequest(

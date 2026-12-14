@@ -466,11 +466,15 @@ public final class ItemDetailViewModel {
             }
         }
 
-        return try await core.cloneCipher(
+        let cloned = try await core.cloneCipher(
             accountID: accountID,
             cipherID: cipherID,
             repromptPassword: repromptPassword
         )
+        guard currentRequestID == loadRequestID else {
+            throw VaultCoreError.locked
+        }
+        return cloned
     }
 
     /// Purges the loaded cipher, TOTP snapshot, and all revealed secrets.
@@ -486,6 +490,9 @@ public final class ItemDetailViewModel {
         isLoading = false
         isUploadingAttachment = false
         activeAttachmentID = nil
+        isCheckingBreach = false
+        isDeletingPasskey = false
+        isCloning = false
         errorMessage = nil
     }
 }

@@ -178,6 +178,7 @@ struct MacMainWorkspaceView: View {
                 onSaved: { savedSummary in
                     appState.dismissEditSheet()
                     appState.vaultListModel.selectedCipherID = savedSummary.id
+                    appState.vaultListModel.selectedCipherIDs = [savedSummary.id]
                     if appState.sidebarSelection?.isWorkspaceOnly == true {
                         appState.sidebarSelection = .allItems
                     }

@@ -1087,10 +1087,19 @@ public struct ItemDetailScreen: View {
             pendingRepromptAction = .checkBreach
             return
         }
+        let targetAccountID = accountID
+        let targetCipherID = cipherID
         Task {
             do {
                 _ = try await viewModel.checkPasswordBreach()
+            } catch is CancellationError {
+                return
+            } catch VaultCoreError.locked {
+                // Suppress spurious "Vault is locked" toast when item switch or backgrounding
+                // invalidated the in-flight breach check.
+                return
             } catch {
+                guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
                 showToast(error.localizedDescription)
             }
         }
@@ -1110,7 +1119,10 @@ public struct ItemDetailScreen: View {
                 guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
                 showToast(VaultSharedStrings.localized("Item cloned", locale: locale))
                 onCloned?(cloned)
+            } catch is CancellationError {
+                return
             } catch {
+                guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
                 showToast(error.localizedDescription)
             }
         }
@@ -1132,7 +1144,10 @@ public struct ItemDetailScreen: View {
                 guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
                 showToast(VaultSharedStrings.localized("Passkey removed", locale: locale))
                 onPasskeyDeleted?()
+            } catch is CancellationError {
+                return
             } catch {
+                guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
                 showToast(error.localizedDescription)
             }
         }
