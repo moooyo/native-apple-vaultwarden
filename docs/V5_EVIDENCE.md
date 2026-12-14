@@ -128,3 +128,15 @@ swift test --disable-automatic-resolution --filter 'StableEntityBindingTests|V5C
 OPENVAULT_SCALE=1 swift test -c release --disable-automatic-resolution --test-product VaultCoreTests --filter 'v5AccountInterference|localEntityIdentity'
 env -u OPENVAULT_INTEGRATION_URL OPENVAULT_TEST_RELOCATION=1 ./Scripts/test-integration.sh --ssh-host test-env --port 18357
 ```
+
+## Convergence review — 2026-12-14
+
+At `f008c62` the standard local suite passed (17 targets, 703 cases, 10 skips), as did the repository boundary checks. Three additional observations in a disposable copy exposed gaps in that coverage. The probes used [SyncTestHarness](../Tests/VaultSyncTests/SyncTestFixtures.swift), an activated writer, host-managed projections and `syncIfNeeded` with a fake transport. No live server or installed vault was involved.
+
+| Proposed regression | Input and measured result | Assessment |
+| --- | --- | --- |
+| R8 | After seeding one confirmed item, decode a full-sync body with valid profile and empty sibling lists. Missing, null and empty `ciphers` each produced 1 → 0 local items, one deletion and zero decode drops. A malformed member produced 1 → 1, no deletion and one drop. | Missing and null failed the retention requirement. No remote deletion was observed. |
+| R9 | Fence the writer in the sync handler before returning changed protected key material. The lease was no longer accepted, but a queued update changed from no issue to `accountKeyChanged`. | The stale response modified pending work. |
+| R10 | Defer one of two independent deletes, then sync at the same fixed time. One command was due, two were flushed and none remained. | The later retry ran early. |
+
+The probes recorded observations, not correctness assertions. Their successful exit is not a pass for these behaviors. The temporary copy was removed. All three findings remain open at this baseline; [work packages A–C](V5_CONVERGENCE.md#3-execution-order) specify permanent checks and ownership.
