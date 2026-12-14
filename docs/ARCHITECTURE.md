@@ -2,8 +2,9 @@
 
 OpenVault is a native Swift 6.2 client for self-hosted Vaultwarden and Bitwarden-compatible servers across **macOS 26.0**, **iOS 26.0**, and **iPadOS 26.0**.
 
-> **Architecture v4 Specification**:
-> - [docs/ARCHITECTURE_V4_REDESIGN.md](ARCHITECTURE_V4_REDESIGN.md) — Approved Architecture v4 (Plan B) specification covering Phases 1–5 (fully implemented and verified).
+> **Scope:** This overview describes the v4 implementation and its design goals, not a release verification report. See the [v4 design record](ARCHITECTURE_V4_REDESIGN.md) for the original decisions.
+>
+> **Proposed next architecture:** [v5 design and invariants](ARCHITECTURE_V5.md) · [Delivery plan, baseline observations and acceptance gates](V5_DELIVERY.md). The proposal does not change runtime behavior.
 
 ## Core Security & Architectural Principles
 

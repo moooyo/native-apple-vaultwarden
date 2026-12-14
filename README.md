@@ -14,7 +14,7 @@ OpenVault is a native Swift 6.2 client for self-hosted [Vaultwarden](https://git
 - **Unified Command Outbox & Incremental SignalR Sync**: `/negotiate` + MessagePack/JSON WebSocket push with 300 ms entity coalescing, `GET /api/ciphers/{id}` incremental pulls, topological offline outbox covering create/update/delete/trash/restore/archive/unarchive/collections/sends with opposite-axis cancellation, and fail-closed field-level 3-way conflict resolution.
 - **Full Bitwarden Protocol Parity**: `CipherEnvelope` supporting legacy and modern encryption types (`0`/`1`/`2`/`3`/`4`/`5`/`6` + Type 7 `COSE_Encrypt0` XChaCha20-Poly1305 / `COSE_Key`), organizations & collections (RSA-2048 OAEP), per-item cipher keys, file attachments, Bitwarden Send, WebAuthn Level 3 Passkeys (`BE`/`BS`/`ED`, ES256/EdDSA/RS256, spec-compliant SHA-256 `prf` with CTAP2 HMAC-Secret salt framing), UTS #46 IDNA Public Suffix List + linear-time Thompson NFA/DFA regex URI matching, equivalent domains, and rich vault transfer (Bitwarden JSON/Encrypted JSON/CSV, Apple/FIDO2 CXF, KeePass `.kdbx`, 1Password `.1pux` with passkeys, and browser CSV).
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full module dependency graph, runtime topology, and security invariants.
+See the [v4 architecture overview](docs/ARCHITECTURE.md) for the module graph and runtime topology. The [proposed v5 architecture](docs/ARCHITECTURE_V5.md) and [delivery plan](docs/V5_DELIVERY.md) document known limitations, design decisions, and acceptance criteria; they are not shipped features.
 
 ## Build & Test
 
