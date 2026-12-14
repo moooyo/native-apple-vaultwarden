@@ -23,13 +23,7 @@ struct RevisionOrderingTests {
         try await db.reopen(passphrase: key)
         try await db.activateWriter(lease)
         #expect(try await db.ciphers(accountID: account.id).map(\.revisionDate) == versions)
-        var cursor: SummaryPageCursor?
-        for row in rows {
-            let page = try await db.directBrowse(lease: lease, request: SummaryQueryRequest(cursor: cursor, limit: 1))
-            #expect(page.rows.map(\.id) == [row.id])
-            cursor = page.cursor
-        }
-        #expect(cursor == nil)
+        #expect(try await db.ciphers(accountID: account.id).map(\.id) == rows.map(\.id))
         try await db.suspendAndClose()
     }
 }

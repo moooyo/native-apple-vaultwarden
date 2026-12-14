@@ -78,6 +78,7 @@ public struct VaultRevisionState: Sendable, Equatable {
 
 extension VaultDatabase {
     static let searchSourceRevisionCursorKey = "search_source_required"
+    static let boundedJournalMaxDistinctIDs = 64
 
     /// Advances the durable source and search revision for `accountID` inside the current
     /// transaction without dirtying external AutoFill, SSH, or OS credential projections.
@@ -226,12 +227,6 @@ extension VaultDatabase {
             try searchStamp.stepDone()
             try searchStamp.reset()
             transactionSearchRevisions[accountID] = nextRev
-            try recordChanges(
-                accountID: accountID,
-                targetRawValue: Self.searchChangeJournalTarget,
-                revision: nextRev,
-                ids: changedIDs
-            )
         } else {
             // Pin the search watermark at the prior revision when an update only touches
             // non-search targets (such as recent-use ordering or equivalent domains).

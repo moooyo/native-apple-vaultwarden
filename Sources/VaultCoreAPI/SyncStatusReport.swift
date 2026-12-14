@@ -15,8 +15,6 @@ public enum SyncStatusSource: String, CaseIterable, Sendable, Equatable, Hashabl
     case autoFillSnapshot
     /// System credential suggestions publication status.
     case systemSuggestions
-    /// Local disposable search index status.
-    case searchIndex
     /// AutoFill handoff inbox counts (staged and quarantined saves).
     case autoFillInbox
 
@@ -425,12 +423,11 @@ public struct SyncDeliveryReport: Sendable, Equatable {
     }
 }
 
-/// Independent status of local derived targets on this device (AutoFill snapshot,
-/// system credential suggestions, and disposable local search index).
+/// Independent status of local derived targets on this device (AutoFill snapshot
+/// and system credential suggestions).
 public struct SyncPublicationReport: Sendable, Equatable {
     public let autoFillSnapshotObservation: SyncStatusObservation<Bool>
     public let systemSuggestionsObservation: SyncStatusObservation<Bool>
-    public let searchIndexObservation: SyncStatusObservation<SearchIndexStatus>
 
     public var autoFillSnapshotPending: Bool {
         autoFillSnapshotObservation.displayValue ?? false
@@ -440,61 +437,39 @@ public struct SyncPublicationReport: Sendable, Equatable {
         systemSuggestionsObservation.displayValue ?? false
     }
 
-    public var searchIndexStatus: SearchIndexStatus? {
-        searchIndexObservation.displayValue
-    }
-
     public init(
         autoFillSnapshotPending: Bool = false,
-        systemSuggestionsPending: Bool = false,
-        searchIndexStatus: SearchIndexStatus? = nil
+        systemSuggestionsPending: Bool = false
     ) {
         self.autoFillSnapshotObservation = .known(autoFillSnapshotPending)
         self.systemSuggestionsObservation = .known(systemSuggestionsPending)
-        self.searchIndexObservation = searchIndexStatus.map { .known($0) } ?? .unsupported
     }
 
     public init(
         autoFillSnapshotObservation: SyncStatusObservation<Bool>,
-        systemSuggestionsObservation: SyncStatusObservation<Bool>,
-        searchIndexObservation: SyncStatusObservation<SearchIndexStatus>
+        systemSuggestionsObservation: SyncStatusObservation<Bool>
     ) {
         self.autoFillSnapshotObservation = autoFillSnapshotObservation
         self.systemSuggestionsObservation = systemSuggestionsObservation
-        self.searchIndexObservation = searchIndexObservation
-    }
-
-    public var isSearchBehind: Bool {
-        guard let searchIndexStatus else { return false }
-        return searchIndexStatus != .ready
     }
 
     public var hasAnyLag: Bool {
-        autoFillSnapshotPending || systemSuggestionsPending || isSearchBehind
-    }
-
-    /// `true` strictly when the search index service positively reported `.unavailable`
-    /// (requiring local index repair), never when the status read itself failed.
-    public var canRetrySearchOnly: Bool {
-        searchIndexObservation == .known(.unavailable)
+        autoFillSnapshotPending || systemSuggestionsPending
     }
 
     public var isVerified: Bool {
         autoFillSnapshotObservation.isVerified
             && systemSuggestionsObservation.isVerified
-            && searchIndexObservation.isVerified
     }
 
     public var hasUnavailableSources: Bool {
         autoFillSnapshotObservation.isUnavailable
             || systemSuggestionsObservation.isUnavailable
-            || searchIndexObservation.isUnavailable
     }
 
     public var isLoading: Bool {
         autoFillSnapshotObservation.isLoading
             || systemSuggestionsObservation.isLoading
-            || searchIndexObservation.isLoading
     }
 }
 
@@ -525,7 +500,6 @@ public struct SyncStatusReportInput: Sendable, Equatable {
     public let rescanRequired: SyncStatusObservation<Bool>
     public let autoFillSnapshotPending: SyncStatusObservation<Bool>
     public let systemSuggestionsPending: SyncStatusObservation<Bool>
-    public let searchIndex: SyncStatusObservation<SearchIndexStatus>
     public let autoFillInbox: SyncStatusObservation<PendingAutoFillHandoffStatus>
 
     public init(
@@ -536,7 +510,6 @@ public struct SyncStatusReportInput: Sendable, Equatable {
         rescanRequired: SyncStatusObservation<Bool> = .notRequested,
         autoFillSnapshotPending: SyncStatusObservation<Bool> = .notRequested,
         systemSuggestionsPending: SyncStatusObservation<Bool> = .notRequested,
-        searchIndex: SyncStatusObservation<SearchIndexStatus> = .notRequested,
         autoFillInbox: SyncStatusObservation<PendingAutoFillHandoffStatus> = .notRequested
     ) {
         self.lastOutcome = lastOutcome
@@ -546,7 +519,6 @@ public struct SyncStatusReportInput: Sendable, Equatable {
         self.rescanRequired = rescanRequired
         self.autoFillSnapshotPending = autoFillSnapshotPending
         self.systemSuggestionsPending = systemSuggestionsPending
-        self.searchIndex = searchIndex
         self.autoFillInbox = autoFillInbox
     }
 }
@@ -694,8 +666,7 @@ public struct SyncStatusReport: Sendable, Equatable {
 
         let publication = SyncPublicationReport(
             autoFillSnapshotObservation: input.autoFillSnapshotPending,
-            systemSuggestionsObservation: input.systemSuggestionsPending,
-            searchIndexObservation: input.searchIndex
+            systemSuggestionsObservation: input.systemSuggestionsPending
         )
 
         let displayInbox = input.autoFillInbox.displayValue
@@ -721,7 +692,6 @@ public struct SyncStatusReport: Sendable, Equatable {
         if rescanObservation.isUnavailable { result.append(.rescanState) }
         if publication.autoFillSnapshotObservation.isUnavailable { result.append(.autoFillSnapshot) }
         if publication.systemSuggestionsObservation.isUnavailable { result.append(.systemSuggestions) }
-        if publication.searchIndexObservation.isUnavailable { result.append(.searchIndex) }
         if autoFillInboxObservation.isUnavailable { result.append(.autoFillInbox) }
         return result
     }
@@ -734,7 +704,6 @@ public struct SyncStatusReport: Sendable, Equatable {
         if rescanObservation.isLoading { result.append(.rescanState) }
         if publication.autoFillSnapshotObservation.isLoading { result.append(.autoFillSnapshot) }
         if publication.systemSuggestionsObservation.isLoading { result.append(.systemSuggestions) }
-        if publication.searchIndexObservation.isLoading { result.append(.searchIndex) }
         if autoFillInboxObservation.isLoading { result.append(.autoFillInbox) }
         return result
     }
@@ -747,7 +716,6 @@ public struct SyncStatusReport: Sendable, Equatable {
         if rescanObservation.isNotRequested { result.append(.rescanState) }
         if publication.autoFillSnapshotObservation.isNotRequested { result.append(.autoFillSnapshot) }
         if publication.systemSuggestionsObservation.isNotRequested { result.append(.systemSuggestions) }
-        if publication.searchIndexObservation.isNotRequested { result.append(.searchIndex) }
         if autoFillInboxObservation.isNotRequested { result.append(.autoFillInbox) }
         return result
     }
@@ -765,8 +733,6 @@ public struct SyncStatusReport: Sendable, Equatable {
             return publication.autoFillSnapshotObservation.unavailableReason
         case .systemSuggestions:
             return publication.systemSuggestionsObservation.unavailableReason
-        case .searchIndex:
-            return publication.searchIndexObservation.unavailableReason
         case .autoFillInbox:
             return autoFillInboxObservation.unavailableReason
         }
@@ -816,7 +782,6 @@ public struct SyncStatusReport: Sendable, Equatable {
         pull.needsAttention
             || delivery.interrupted
             || delivery.needsUserAttentionCount > 0
-            || publication.searchIndexObservation == .known(.unavailable)
             || hasAutoFillHandoffIssues
             || hasUnavailableSources
     }
@@ -858,9 +823,6 @@ public struct SyncStatusReport: Sendable, Equatable {
         }
         if delivery.hasPendingWork || hasStagedAutoFillHandoffs {
             return .waitingToSync
-        }
-        if publication.searchIndexObservation == .known(.unavailable) {
-            return .localRepairNeeded
         }
         if publication.hasAnyLag {
             return .updatingDevice

@@ -153,24 +153,6 @@ struct IOSSearchTab: View {
                 }
             }
 
-            if searchModel.searchIndexStatus != .ready && !searchModel.isSearchDeferred {
-                Section {
-                    SearchRecoveryStatusBanner(
-                        status: searchModel.searchIndexStatus,
-                        isRetrying: searchModel.isRetryingSearchIndex,
-                        showTemporaryOrderNote: hasActiveChipFilter,
-                        onRetry: {
-                            onActivity()
-                            Task {
-                                await searchModel.retrySearchIndex(accountID: account.id)
-                            }
-                        }
-                    )
-                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-                    .listRowBackground(Color.clear)
-                }
-            }
-
             if trimmedQuery.isEmpty && !hasActiveChipFilter {
                 ContentUnavailableView(
                     "Search Vault",
@@ -181,27 +163,6 @@ struct IOSSearchTab: View {
             } else if searchModel.isLoading && searchModel.summaries.isEmpty {
                 ProgressView()
                     .frame(maxWidth: .infinity, alignment: .center)
-            } else if searchModel.isSearchDeferred {
-                DeferredSearchStateView(
-                    status: searchModel.searchIndexStatus,
-                    query: trimmedQuery,
-                    isRetrying: searchModel.isRetryingSearchIndex,
-                    onClearSearch: {
-                        onActivity()
-                        searchModel.searchQuery = ""
-                        if !hasActiveChipFilter {
-                            isSearchPresented = false
-                            onBrowseVault?()
-                        }
-                    },
-                    onRetry: {
-                        onActivity()
-                        Task {
-                            await searchModel.retrySearchIndex(accountID: account.id)
-                        }
-                    }
-                )
-                .listRowBackground(Color.clear)
             } else if let error = searchModel.errorMessage, searchModel.summaries.isEmpty {
                 ErrorBannerView(message: error) {
                     onActivity()

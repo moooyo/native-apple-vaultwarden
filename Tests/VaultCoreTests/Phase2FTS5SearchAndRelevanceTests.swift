@@ -583,24 +583,13 @@ struct Phase2FTS5SearchAndRelevanceTests {
             folderID: nil
         )
         #expect(searchHits.count == 1)
-        #expect(await harness.container.hasOpenSearchIndexDatabase(accountID: info.id) == true)
+        #expect(await harness.container.hasLoadedInMemoryIndex(accountID: info.id) == true)
 
-        // Verify the derived search index DB file exists on disk under `search-indexes/`
-        // and CANNOT be opened with the main database's device Keychain passphrase.
-        let indexDir = try #require(harness.database.searchIndexDirectoryURL)
-        let indexURL = VaultSearchIndexDatabase.databaseURL(for: info.id, in: indexDir)
-        #expect(FileManager.default.fileExists(atPath: indexURL.path))
-
-        let wrong32ByteKey = Data(harness.databasePassphrase.prefix(32))
-        #expect(throws: VaultStorageError.self) {
-            _ = try VaultSearchIndexDatabase(databaseURL: indexURL, key: wrong32ByteKey)
-        }
-
-        // Locking MUST immediately close the UserKey-encrypted search index DB handle.
+        // Locking MUST immediately wipe the in-memory summary/search index.
         _ = await harness.container.lock(accountID: info.id)
-        #expect(await harness.container.hasOpenSearchIndexDatabase(accountID: info.id) == false)
+        #expect(await harness.container.hasLoadedInMemoryIndex(accountID: info.id) == false)
 
-        // Unlocking again reopens the existing persisted index DB seamlessly.
+        // Unlocking again rebuilds the in-memory index seamlessly on first query.
         _ = try await harness.container.unlockWithMasterPassword(
             accountID: info.id,
             password: fixture.password
@@ -614,11 +603,10 @@ struct Phase2FTS5SearchAndRelevanceTests {
         )
         #expect(postUnlockHits.count == 1)
 
-        // Signing out MUST close, delete the per-account search index file, and drop AccountRuntime completely.
+        // Signing out MUST wipe in-memory index state and drop AccountRuntime completely.
         try await harness.container.signOut(accountID: info.id)
-        #expect(await harness.container.hasOpenSearchIndexDatabase(accountID: info.id) == false)
+        #expect(await harness.container.hasLoadedInMemoryIndex(accountID: info.id) == false)
         #expect(harness.container.hasAccountRuntime(accountID: info.id) == false)
-        #expect(FileManager.default.fileExists(atPath: indexURL.path) == false)
     }
 
     @Test("ProjectionCoordinator self-heals pending revisions after simulated crash, keeps recordUse hot-only, and retries deferred targets")
@@ -865,14 +853,7 @@ struct Phase2FTS5SearchAndRelevanceTests {
 
     @Test("Short 1-2 char CJK queries search full allowlisted fields (notes, folder, fields, URI path) while excluding reprompt/hidden secrets")
     func cjkTwoCharFullFieldSearchAndSecretExclusion() async throws {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("openvault-cjk-search-\(UUID().uuidString.lowercased())", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: dir) }
-
-        let indexURL = VaultSearchIndexDatabase.databaseURL(for: "acct-cjk", in: dir)
-        let key = Data(repeating: 0x5A, count: 32)
-        let indexDB = try VaultSearchIndexDatabase(databaseURL: indexURL, key: key)
+        var index = InMemoryVaultIndex()
 
         let entries: [CipherSearchIndexEntry] = [
             CipherSearchIndexEntry(
@@ -911,36 +892,34 @@ struct Phase2FTS5SearchAndRelevanceTests {
                 folder: "个人"
             ),
         ]
-        try await indexDB.upsertEntries(entries)
+        index.apply(upserts: entries)
 
         // 2-char CJK query hitting notes.
-        let notePage = try await indexDB.querySummaries(
+        let notePage = try index.querySummaries(
             accountID: "acct-cjk",
             request: SummaryQueryRequest(scope: .active, searchQuery: "社保", limit: 20)
         )
         #expect(notePage.items.map(\.id) == ["c-note"])
 
         // 2-char CJK query hitting both title and folder: title match must rank ahead of folder match.
-        let bankPage = try await indexDB.querySummaries(
+        let bankPage = try index.querySummaries(
             accountID: "acct-cjk",
             request: SummaryQueryRequest(scope: .active, searchQuery: "银行", limit: 20)
         )
         #expect(bankPage.items.map(\.id) == ["c-title-match", "c-folder"])
 
         // 2-char CJK query hitting custom field.
-        let fieldPage = try await indexDB.querySummaries(
+        let fieldPage = try index.querySummaries(
             accountID: "acct-cjk",
             request: SummaryQueryRequest(scope: .active, searchQuery: "研发", limit: 20)
         )
         #expect(fieldPage.items.map(\.id) == ["c-field"])
 
         // 2-char CJK query hitting URI path.
-        let uriPage = try await indexDB.querySummaries(
+        let uriPage = try index.querySummaries(
             accountID: "acct-cjk",
             request: SummaryQueryRequest(scope: .active, searchQuery: "微信", limit: 20)
         )
         #expect(uriPage.items.map(\.id) == ["c-uri"])
-
-        try await indexDB.suspendAndClose()
     }
 }

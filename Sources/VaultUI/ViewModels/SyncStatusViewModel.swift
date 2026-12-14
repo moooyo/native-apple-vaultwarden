@@ -48,14 +48,12 @@ public final class SyncStatusViewModel {
     public private(set) var rescanObservation: SyncStatusObservation<Bool>
     public private(set) var autoFillSnapshotObservation: SyncStatusObservation<Bool>
     public private(set) var systemSuggestionsObservation: SyncStatusObservation<Bool>
-    public private(set) var searchIndexObservation: SyncStatusObservation<SearchIndexStatus>
     public private(set) var autoFillInboxObservation: SyncStatusObservation<PendingAutoFillHandoffStatus>
 
     public private(set) var activeAccountID: String?
     public private(set) var lastSampleContext: SyncStatusSampleContext?
     public private(set) var lastSampleSequence: UInt64 = 0
     public private(set) var isRetryingStatusReads: Bool = false
-    public private(set) var isRetryingSearchIndex: Bool = false
     public private(set) var activeFileUploadID: UUID?
     public private(set) var isResolvingOutbox: Bool = false
     public private(set) var isDrainingPasskeys: Bool = false
@@ -88,10 +86,6 @@ public final class SyncStatusViewModel {
         )
     }
 
-    public var searchIndexStatus: SearchIndexStatus? {
-        searchIndexObservation.displayValue
-    }
-
     public var pendingAutoFillStatus: PendingAutoFillHandoffStatus {
         autoFillInboxObservation.displayValue ?? PendingAutoFillHandoffStatus()
     }
@@ -112,10 +106,6 @@ public final class SyncStatusViewModel {
         rescanObservation.isStaleDisplayValue
             || autoFillSnapshotObservation.isStaleDisplayValue
             || systemSuggestionsObservation.isStaleDisplayValue
-    }
-
-    public var isSearchIndexStatusStale: Bool {
-        searchIndexObservation.isStaleDisplayValue
     }
 
     public var isAutoFillStatusStale: Bool {
@@ -183,7 +173,6 @@ public final class SyncStatusViewModel {
                 rescanRequired: rescanObservation,
                 autoFillSnapshotPending: autoFillSnapshotObservation,
                 systemSuggestionsPending: systemSuggestionsObservation,
-                searchIndex: searchIndexObservation,
                 autoFillInbox: autoFillInboxObservation
             ),
             earliestCommandIDs: earliestPendingIDByEntity
@@ -213,7 +202,6 @@ public final class SyncStatusViewModel {
     private let statusSampler: (any SyncStatusSamplingServicing)?
     private let projectionHealthService: (any ProjectionHealthServicing)?
     private let fileUploadRecoveryService: (any FileUploadRecoveryServicing)?
-    private let searchRecoveryService: (any SearchRecoveryServicing)?
     private let unsupportedSources: Set<SyncStatusSource>
     private let now: @Sendable () -> Date
 
@@ -225,7 +213,6 @@ public final class SyncStatusViewModel {
     private var rescanSequence: UInt64 = 0
     private var snapshotSequence: UInt64 = 0
     private var suggestionsSequence: UInt64 = 0
-    private var searchSequence: UInt64 = 0
     private var inboxSequence: UInt64 = 0
     private var queuedFollowUpSyncAccountID: String?
     private var pendingImportedCountForSync: Int = 0
@@ -239,7 +226,6 @@ public final class SyncStatusViewModel {
         self.statusSampler = capabilities.statusSampler
         self.projectionHealthService = capabilities.projectionHealth
         self.fileUploadRecoveryService = capabilities.fileUploadRecovery
-        self.searchRecoveryService = capabilities.searchRecovery
         self.unsupportedSources = capabilities.unsupportedSources
         self.now = now
 
@@ -249,7 +235,6 @@ public final class SyncStatusViewModel {
         self.rescanObservation = unsupported.contains(.rescanState) ? .unsupported : .notRequested
         self.autoFillSnapshotObservation = unsupported.contains(.autoFillSnapshot) ? .unsupported : .notRequested
         self.systemSuggestionsObservation = unsupported.contains(.systemSuggestions) ? .unsupported : .notRequested
-        self.searchIndexObservation = unsupported.contains(.searchIndex) ? .unsupported : .notRequested
         self.autoFillInboxObservation = unsupported.contains(.autoFillInbox) ? .unsupported : .notRequested
     }
 
@@ -259,7 +244,6 @@ public final class SyncStatusViewModel {
         statusSampler: (any SyncStatusSamplingServicing)? = nil,
         projectionHealth: (any ProjectionHealthServicing)? = nil,
         fileUploadRecovery: (any FileUploadRecoveryServicing)? = nil,
-        searchRecovery: (any SearchRecoveryServicing)? = nil,
         unsupportedSources: Set<SyncStatusSource> = []
     ) {
         self.init(
@@ -269,7 +253,6 @@ public final class SyncStatusViewModel {
                 statusSampler: statusSampler,
                 projectionHealth: projectionHealth,
                 fileUploadRecovery: fileUploadRecovery,
-                searchRecovery: searchRecovery,
                 unsupportedSources: unsupportedSources
             )
         )
@@ -303,7 +286,6 @@ public final class SyncStatusViewModel {
         rescanObservation = rescanObservation.transitioningToLoading()
         autoFillSnapshotObservation = autoFillSnapshotObservation.transitioningToLoading()
         systemSuggestionsObservation = systemSuggestionsObservation.transitioningToLoading()
-        searchIndexObservation = searchIndexObservation.transitioningToLoading()
         autoFillInboxObservation = autoFillInboxObservation.transitioningToLoading()
     }
 
@@ -511,8 +493,6 @@ public final class SyncStatusViewModel {
             await loadPendingFileUploads(accountID: accountID, preserveExistingError: preserveExistingError)
         case .rescanState, .autoFillSnapshot, .systemSuggestions:
             await readProjectionHealthOnly(accountID: accountID, preserveExistingError: preserveExistingError)
-        case .searchIndex:
-            await readSearchIndexOnly(accountID: accountID, preserveExistingError: preserveExistingError)
         case .autoFillInbox:
             _ = await refreshPendingAutoFillHandoffs(accountID: accountID, isAccountLocked: false)
         }
@@ -549,8 +529,6 @@ public final class SyncStatusViewModel {
         let snapSeq = snapshotSequence
         suggestionsSequence &+= 1
         let suggSeq = suggestionsSequence
-        searchSequence &+= 1
-        let searchSeq = searchSequence
         var inboxSeq: UInt64?
         if includeInbox {
             inboxSequence &+= 1
@@ -567,7 +545,6 @@ public final class SyncStatusViewModel {
         let priorRescan = rescanObservation.displayValue
         let priorSnapshot = autoFillSnapshotObservation.displayValue
         let priorSuggestions = systemSuggestionsObservation.displayValue
-        let priorSearch = searchIndexObservation.displayValue
         let priorInbox = autoFillInboxObservation.displayValue
 
         pendingCommandsObservation = pendingCommandsObservation.transitioningToLoading()
@@ -575,14 +552,12 @@ public final class SyncStatusViewModel {
         rescanObservation = rescanObservation.transitioningToLoading()
         autoFillSnapshotObservation = autoFillSnapshotObservation.transitioningToLoading()
         systemSuggestionsObservation = systemSuggestionsObservation.transitioningToLoading()
-        searchIndexObservation = searchIndexObservation.transitioningToLoading()
         if includeInbox {
             autoFillInboxObservation = autoFillInboxObservation.transitioningToLoading()
         }
 
         let maxAttempts = statusSampler != nil ? Self.maxFreshnessSampleAttempts : 1
         var finalHost: SampledHostValues?
-        var finalSearch: SyncStatusObservation<SearchIndexStatus> = searchIndexObservation
         var finalInbox: SyncStatusObservation<PendingAutoFillHandoffStatus> = autoFillInboxObservation
 
         for attempt in 1...maxAttempts {
@@ -596,9 +571,6 @@ public final class SyncStatusViewModel {
                 priorSnapshot: priorSnapshot,
                 priorSuggestions: priorSuggestions
             )
-            guard generation == opGeneration, sampleSequence == seq else { return }
-
-            let searchResult = await readSearchObservation(accountID: accountID, prior: priorSearch)
             guard generation == opGeneration, sampleSequence == seq else { return }
 
             let inboxResult: SyncStatusObservation<PendingAutoFillHandoffStatus>
@@ -660,7 +632,6 @@ public final class SyncStatusViewModel {
             }
 
             finalHost = hostValues
-            finalSearch = searchResult
             finalInbox = inboxResult
             break
         }
@@ -681,9 +652,6 @@ public final class SyncStatusViewModel {
         }
         if suggestionsSequence == suggSeq {
             systemSuggestionsObservation = host.suggestions
-        }
-        if searchSequence == searchSeq {
-            searchIndexObservation = finalSearch
         }
         if let inboxSeq, inboxSequence == inboxSeq {
             autoFillInboxObservation = finalInbox
@@ -837,24 +805,6 @@ public final class SyncStatusViewModel {
         }
     }
 
-    private func readSearchObservation(
-        accountID: String,
-        prior: SearchIndexStatus?
-    ) async -> SyncStatusObservation<SearchIndexStatus> {
-        if unsupportedSources.contains(.searchIndex) {
-            return .unsupported
-        }
-        guard let service = searchRecoveryService else {
-            return .unavailable(reason: .serviceUnavailable, lastKnown: prior)
-        }
-        do {
-            let status = try await service.searchIndexStatus(accountID: accountID)
-            return .known(status)
-        } catch {
-            return .unavailable(reason: Self.mapUnavailableReason(error), lastKnown: prior)
-        }
-    }
-
     private func readInboxObservation(
         accountID: String,
         prior: PendingAutoFillHandoffStatus?
@@ -964,62 +914,6 @@ public final class SyncStatusViewModel {
                 errorMessage = error.localizedDescription
             }
             reconcilePostSyncHandoffState()
-        }
-    }
-
-    private func readSearchIndexOnly(accountID: String, preserveExistingError: Bool) async {
-        ensureAccountScope(accountID)
-        guard !unsupportedSources.contains(.searchIndex) else { return }
-        let opGeneration = generation
-        searchSequence &+= 1
-        let seq = searchSequence
-        let prior = searchIndexObservation.displayValue
-        searchIndexObservation = searchIndexObservation.transitioningToLoading()
-        if !preserveExistingError {
-            errorMessage = nil
-        }
-        let observed = await readSearchObservation(accountID: accountID, prior: prior)
-        guard generation == opGeneration, searchSequence == seq else { return }
-        searchIndexObservation = observed
-        reconcilePostSyncHandoffState()
-        updateLastFullyVerifiedIfAppropriate()
-    }
-
-    // MARK: - Search Recovery
-
-    /// Retries rebuilding only the local disposable search index for `accountID`
-    /// without triggering a network sync or modifying server delivery state.
-    public func retrySearchIndex(accountID: String) async {
-        ensureAccountScope(accountID)
-        guard let service = searchRecoveryService, !isRetryingSearchIndex else { return }
-        let opGeneration = generation
-        searchSequence &+= 1
-        let seq = searchSequence
-        let prior = searchIndexObservation.displayValue
-        isRetryingSearchIndex = true
-        errorMessage = nil
-        defer {
-            if generation == opGeneration {
-                isRetryingSearchIndex = false
-            }
-        }
-        do {
-            try await service.retrySearchIndex(accountID: accountID)
-            guard generation == opGeneration else { return }
-            let status = try await service.searchIndexStatus(accountID: accountID)
-            if generation == opGeneration, searchSequence == seq {
-                searchIndexObservation = .known(status)
-                reconcilePostSyncHandoffState()
-                updateLastFullyVerifiedIfAppropriate()
-            }
-        } catch {
-            if generation == opGeneration {
-                if searchSequence == seq {
-                    searchIndexObservation = .unavailable(reason: Self.mapUnavailableReason(error), lastKnown: prior)
-                }
-                errorMessage = error.localizedDescription
-                reconcilePostSyncHandoffState()
-            }
         }
     }
 
@@ -1401,7 +1295,6 @@ public final class SyncStatusViewModel {
         rescanSequence &+= 1
         snapshotSequence &+= 1
         suggestionsSequence &+= 1
-        searchSequence &+= 1
         inboxSequence &+= 1
 
         scopedAccountID = nil
@@ -1419,11 +1312,9 @@ public final class SyncStatusViewModel {
         rescanObservation = initialObservation(for: .rescanState)
         autoFillSnapshotObservation = initialObservation(for: .autoFillSnapshot)
         systemSuggestionsObservation = initialObservation(for: .systemSuggestions)
-        searchIndexObservation = initialObservation(for: .searchIndex)
         autoFillInboxObservation = initialObservation(for: .autoFillInbox)
         activeFileUploadID = nil
         isRetryingStatusReads = false
-        isRetryingSearchIndex = false
         isResolvingOutbox = false
         isDrainingPasskeys = false
         lastDrainedPasskeyCount = 0

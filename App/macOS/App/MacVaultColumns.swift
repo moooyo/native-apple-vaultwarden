@@ -61,42 +61,9 @@ struct MacVaultListColumnView: View {
             }
         }
         .listStyle(.inset)
-        .safeAreaInset(edge: .top, spacing: 0) {
-            if vaultListModel.searchIndexStatus != .ready && !vaultListModel.isSearchDeferred {
-                SearchRecoveryStatusBanner(
-                    status: vaultListModel.searchIndexStatus,
-                    isRetrying: vaultListModel.isRetryingSearchIndex,
-                    onRetry: {
-                        Task {
-                            await vaultListModel.retrySearchIndex(accountID: account.id)
-                        }
-                    }
-                )
-                .padding(.horizontal, VaultTokens.Spacing.sm)
-                .padding(.vertical, VaultTokens.Spacing.xs)
-                .background(.bar)
-                .overlay(alignment: .bottom) {
-                    Divider()
-                }
-            }
-        }
         .overlay {
             if vaultListModel.isLoading && vaultListModel.summaries.isEmpty {
                 ProgressView("Loading items…")
-            } else if vaultListModel.isSearchDeferred {
-                DeferredSearchStateView(
-                    status: vaultListModel.searchIndexStatus,
-                    query: vaultListModel.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines),
-                    isRetrying: vaultListModel.isRetryingSearchIndex,
-                    onClearSearch: {
-                        vaultListModel.searchQuery = ""
-                    },
-                    onRetry: {
-                        Task {
-                            await vaultListModel.retrySearchIndex(accountID: account.id)
-                        }
-                    }
-                )
             } else if appState.syncModel.isSyncing && vaultListModel.summaries.isEmpty {
                 ProgressView("Syncing vault…")
             } else if let error = vaultListModel.errorMessage, vaultListModel.summaries.isEmpty {
@@ -121,12 +88,10 @@ struct MacVaultListColumnView: View {
         .toolbar {
             if appState.sidebarSelection == .trash {
                 ToolbarItemGroup(placement: .primaryAction) {
-                    if !vaultListModel.isSearchDeferred {
-                        Text("\(max(vaultListModel.totalMatchedCount, vaultListModel.summaries.count)) items")
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 4)
-                    }
+                    Text("\(max(vaultListModel.totalMatchedCount, vaultListModel.summaries.count)) items")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 4)
 
                     Button(role: .destructive) {
                         isConfirmingEmptyTrash = true

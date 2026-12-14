@@ -15,18 +15,14 @@ import VaultCoreAPI
 /// shared, so interference must be measured under concurrent workloads.
 public actor AccountEngine {
     public struct DetachedLockResources: Sendable {
-        let searchWorker: Task<Void, Error>?
         public let pushTask: Task<Void, Never>?
         public let signalRClient: SignalRClient?
-        public let searchIndexDatabase: VaultSearchIndexDatabase?
         public let iconFetcher: WebsiteIconFetcher?
     }
 
     public struct DetachedSignOutResources: Sendable {
-        let searchWorker: Task<Void, Error>?
         public let pushTask: Task<Void, Never>?
         public let signalRClient: SignalRClient?
-        public let searchIndexDatabase: VaultSearchIndexDatabase?
         public let iconFetcher: WebsiteIconFetcher?
         public let syncEngine: SyncEngine?
     }
@@ -47,24 +43,11 @@ public actor AccountEngine {
     var metadataCache: VaultContainer.SnapshotMetadataCache?
     var indexGeneration: UInt64 = 0
     var coveredVaultRevision: UInt64?
-    var coveredMaterializationID: UInt32?
-    var syncedIndexGeneration: UInt64?
     var fullIndexSyncCount: Int = 0
-    var deltaPatchCount: Int = 0
     var masterPasswordUnlockGeneration: UInt64 = 0
 
-    package enum SearchWorkerBarrierPoint: Sendable {
-        case beforeDerivedCommit
-        case beforeHostCursorAdvance
-    }
-
-    var searchWorkerBarrier: (@Sendable (SearchWorkerBarrierPoint) async throws -> Void)?
-
     nonisolated let indexWriteGate = VaultMutationCoordinator()
-    var searchPass: (id: UUID, task: Task<Void, Error>)?
-    var searchProgress: SearchIndexStatus?
-    var searchSuspended = false
-    var searchIndexDatabase: VaultSearchIndexDatabase?
+    var memoryIndex: InMemoryVaultIndex?
     var pushTask: Task<Void, Never>?
     var retryTask: Task<Void, Never>?
     var retryGeneration: UInt64 = 0
@@ -112,9 +95,15 @@ public actor AccountEngine {
     }
 
     func invalidateSearchIndex() {
-        syncedIndexGeneration = nil
         coveredVaultRevision = nil
-        coveredMaterializationID = nil
+        metadataCache = nil
+        indexGeneration &+= 1
+    }
+
+    func clearInMemoryIndex() {
+        memoryIndex?.clear()
+        memoryIndex = nil
+        coveredVaultRevision = nil
         metadataCache = nil
         indexGeneration &+= 1
     }
@@ -131,26 +120,12 @@ public actor AccountEngine {
         fullIndexSyncCount
     }
 
-    func currentDeltaPatchCount() -> Int {
-        deltaPatchCount
-    }
-
-    package func setSearchWorkerBarrier(
-        _ barrier: (@Sendable (SearchWorkerBarrierPoint) async throws -> Void)?
-    ) {
-        searchWorkerBarrier = barrier
-    }
-
-    func currentSearchWorkerBarrier() -> (@Sendable (SearchWorkerBarrierPoint) async throws -> Void)? {
-        searchWorkerBarrier
-    }
-
     func hasActivePushTask() -> Bool {
         pushTask != nil
     }
 
-    func hasOpenSearchIndexDatabase() -> Bool {
-        searchIndexDatabase != nil
+    func hasLoadedInMemoryIndex() -> Bool {
+        memoryIndex != nil
     }
 
     func currentSessionLease() -> AccountSessionLease? {
@@ -160,7 +135,7 @@ public actor AccountEngine {
     func setSessionLease(_ lease: AccountSessionLease?) {
         if sessionLease != lease {
             cancelDelivery()
-            cancelSearchPass()
+            clearInMemoryIndex()
         }
         sessionLease = lease
     }
@@ -177,8 +152,17 @@ public actor AccountEngine {
         metadataCache
     }
 
-    func currentIndexState() -> (generation: UInt64, syncedGeneration: UInt64?, indexDB: VaultSearchIndexDatabase?) {
-        (indexGeneration, syncedIndexGeneration, searchIndexDatabase)
+    func freshMetadataCache(for searchRevision: UInt64) -> VaultContainer.SnapshotMetadataCache? {
+        guard coveredVaultRevision == searchRevision else { return nil }
+        return metadataCache
+    }
+
+    func currentMemoryIndexState() -> (
+        generation: UInt64,
+        coveredRevision: UInt64?,
+        index: InMemoryVaultIndex?
+    ) {
+        (indexGeneration, coveredVaultRevision, memoryIndex)
     }
 
     func storeMetadataCacheIfGenerationMatches(
@@ -189,22 +173,19 @@ public actor AccountEngine {
         metadataCache = metadata
     }
 
-    func markSearchIndexSyncedIfGenerationMatches(
-        expectedGeneration: UInt64,
+    func installMemoryIndex(
+        _ index: InMemoryVaultIndex,
         sourceRevision: UInt64,
-        materializationID: UInt32,
-        didFullRebuild: Bool,
-        didDeltaPatch: Bool
-    ) {
-        guard indexGeneration == expectedGeneration, materializationID != 0 else { return }
-        syncedIndexGeneration = expectedGeneration
+        metadata: VaultContainer.SnapshotMetadataCache,
+        lease: AccountSessionLease,
+        didFullBuild: Bool
+    ) throws {
+        guard sessionLease?.matches(lease) == true else { throw VaultCoreError.locked }
+        memoryIndex = index
         coveredVaultRevision = sourceRevision
-        coveredMaterializationID = materializationID
-        if didFullRebuild {
+        metadataCache = metadata
+        if didFullBuild {
             fullIndexSyncCount += 1
-        }
-        if didDeltaPatch {
-            deltaPatchCount += 1
         }
     }
 
@@ -259,30 +240,6 @@ public actor AccountEngine {
         return old
     }
 
-    func currentSearchIndexDatabase() -> VaultSearchIndexDatabase? {
-        searchIndexDatabase
-    }
-
-    func installSearchIndexDatabase(_ db: VaultSearchIndexDatabase, lease: AccountSessionLease) throws -> VaultSearchIndexDatabase? {
-        try Task.checkCancellation()
-        guard sessionLease?.matches(lease) == true else { throw VaultCoreError.locked }
-        let old = searchIndexDatabase
-        searchIndexDatabase = db
-        return old
-    }
-
-    func resumeSearch() { searchSuspended = false }
-
-    func suspendSearch() async -> VaultSearchIndexDatabase? {
-        searchSuspended = true
-        let worker = searchPass?.task
-        cancelSearchPass()
-        let db = searchIndexDatabase
-        searchIndexDatabase = nil
-        _ = await worker?.result
-        return db
-    }
-
     func setPushTask(_ task: Task<Void, Never>?) {
         pushTask = task
     }
@@ -315,26 +272,17 @@ public actor AccountEngine {
 
     func detachResourcesForLock() -> DetachedLockResources {
         cancelDelivery()
-        let worker = searchPass?.task
-        cancelSearchPass()
         let detached = DetachedLockResources(
-            searchWorker: worker,
             pushTask: pushTask,
             signalRClient: signalRClient,
-            searchIndexDatabase: searchIndexDatabase,
             iconFetcher: iconFetcher?.fetcher
         )
         pushTask = nil
         signalRClient = nil
-        searchIndexDatabase = nil
         iconFetcher = nil
         sessionLease = nil
         pendingAuthenticatorUVT = nil
-        metadataCache = nil
-        coveredVaultRevision = nil
-        coveredMaterializationID = nil
-        syncedIndexGeneration = nil
-        indexGeneration &+= 1
+        clearInMemoryIndex()
         return detached
     }
 
@@ -345,10 +293,8 @@ public actor AccountEngine {
         apiClient = nil
         autoFillAccessMode = nil
         return DetachedSignOutResources(
-            searchWorker: lockResources.searchWorker,
             pushTask: lockResources.pushTask,
             signalRClient: lockResources.signalRClient,
-            searchIndexDatabase: lockResources.searchIndexDatabase,
             iconFetcher: lockResources.iconFetcher,
             syncEngine: detachedEngine
         )

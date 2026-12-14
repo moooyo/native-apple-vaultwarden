@@ -578,8 +578,7 @@ public struct SyncStatusScreen: View {
     private var localPublicationCard: some View {
         let publication = viewModel.statusReport.publication
         let report = viewModel.statusReport
-        let isRepairOrUnavailable = publication.searchIndexObservation == .known(.unavailable)
-            || publication.hasUnavailableSources
+        let isRepairOrUnavailable = publication.hasUnavailableSources
 
         return ConcentricRectangleCard {
             VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
@@ -596,23 +595,19 @@ public struct SyncStatusScreen: View {
                         .accessibilityAddTraits(.isHeader)
                     Spacer()
                     StatusPillBadge(
-                        text: publication.searchIndexObservation == .known(.unavailable)
-                            ? Text("Local Repair Needed", bundle: .module)
-                            : publication.hasUnavailableSources
-                                ? Text("Status Unavailable", bundle: .module)
-                                : Text("Updating Locally", bundle: .module),
-                        systemImage: publication.searchIndexObservation == .known(.unavailable)
-                            ? "wrench.and.screwdriver.fill"
-                            : publication.hasUnavailableSources
-                                ? "questionmark.circle.fill"
-                                : "arrow.triangle.2.circlepath",
+                        text: publication.hasUnavailableSources
+                            ? Text("Status Unavailable", bundle: .module)
+                            : Text("Updating Locally", bundle: .module),
+                        systemImage: publication.hasUnavailableSources
+                            ? "questionmark.circle.fill"
+                            : "arrow.triangle.2.circlepath",
                         tint: isRepairOrUnavailable
                             ? VaultTokens.Colors.weak
                             : VaultTokens.Colors.fair
                     )
                 }
 
-                if viewModel.isProjectionHealthStale || viewModel.isSearchIndexStatusStale {
+                if viewModel.isProjectionHealthStale {
                     Text("Last known · may be out of date", bundle: .module)
                         .font(VaultTokens.Typography.caption)
                         .foregroundStyle(.secondary)
@@ -650,74 +645,6 @@ public struct SyncStatusScreen: View {
                         .font(VaultTokens.Typography.footnote)
                         .foregroundStyle(VaultTokens.Colors.fair)
                         .fixedSize(horizontal: false, vertical: true)
-                }
-
-                if publication.searchIndexObservation.isUnavailable {
-                    VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
-                        Text("Unable to read local search index status.", bundle: .module)
-                            .font(VaultTokens.Typography.footnote)
-                            .foregroundStyle(VaultTokens.Colors.weak)
-                            .fixedSize(horizontal: false, vertical: true)
-
-                        Button {
-                            Task {
-                                await viewModel.retryStatusRead(for: .searchIndex, accountID: accountID)
-                            }
-                        } label: {
-                            HStack(spacing: VaultTokens.Spacing.xs) {
-                                Image(systemName: "arrow.clockwise")
-                                Text("Retry Status Check", bundle: .module)
-                            }
-                            .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(viewModel.isRetryingStatusReads)
-                    }
-                } else if case .known(let searchStatus) = publication.searchIndexObservation,
-                          searchStatus != .ready {
-                    VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
-                        switch searchStatus {
-                        case .rebuilding(let completed, let total):
-                            if total > 0 {
-                                Text(
-                                    "Local search index is rebuilding (\(min(max(completed, 0), total))/\(total)).",
-                                    bundle: .module
-                                )
-                                .font(VaultTokens.Typography.footnote)
-                                .foregroundStyle(VaultTokens.Colors.fair)
-                            } else {
-                                Text("Local search index is rebuilding on this device.", bundle: .module)
-                                    .font(VaultTokens.Typography.footnote)
-                                    .foregroundStyle(VaultTokens.Colors.fair)
-                            }
-                        case .unavailable:
-                            Text("Local search index is unavailable and needs repair.", bundle: .module)
-                                .font(VaultTokens.Typography.footnote)
-                                .foregroundStyle(VaultTokens.Colors.weak)
-                                .fixedSize(horizontal: false, vertical: true)
-
-                            Button {
-                                Task {
-                                    await viewModel.retrySearchIndex(accountID: accountID)
-                                }
-                            } label: {
-                                HStack(spacing: VaultTokens.Spacing.xs) {
-                                    if viewModel.isRetryingSearchIndex {
-                                        ProgressView()
-                                            .controlSize(.small)
-                                    } else {
-                                        Image(systemName: "magnifyingglass")
-                                    }
-                                    Text("Retry Search Index", bundle: .module)
-                                }
-                                .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(.bordered)
-                            .disabled(viewModel.isRetryingSearchIndex)
-                        case .ready:
-                            EmptyView()
-                        }
-                    }
                 }
             }
         }

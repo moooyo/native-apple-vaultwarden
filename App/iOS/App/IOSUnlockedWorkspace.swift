@@ -766,12 +766,7 @@ struct IOSUnlockedWorkspace: View {
             sidebarTrashedCount = vaultListModel.trashedCount
             return
         }
-        let overview: VaultOverview?
-        if let recovery = core as? any SearchRecoveryServicing {
-            overview = try? await recovery.interactiveVaultOverview(accountID: account.id)
-        } else {
-            overview = try? await core.vaultOverview(accountID: account.id)
-        }
+        let overview = try? await core.vaultOverview(accountID: account.id)
         if let overview {
             sidebarArchivedCount = overview.archivedCount
             sidebarTrashedCount = overview.trashedCount

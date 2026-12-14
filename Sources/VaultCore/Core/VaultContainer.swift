@@ -410,53 +410,14 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         return await engine.hasActivePushTask()
     }
 
-    /// Inspection helper verifying whether `accountID`'s `UserKey`-encrypted search index DB is open.
-    package nonisolated func hasOpenSearchIndexDatabase(accountID: String) async -> Bool {
+    /// Inspection helper verifying whether `accountID` currently holds a loaded in-memory index.
+    package nonisolated func hasLoadedInMemoryIndex(accountID: String) async -> Bool {
         guard let engine = existingAccountEngine(for: accountID) else { return false }
-        return await engine.hasOpenSearchIndexDatabase()
-    }
-
-    /// Returns (opening lazily if needed) the per-account `HKDF(UserKey)`-encrypted SQLCipher
-    /// search index database for an unlocked account, executing strictly on `accountID`'s `AccountEngine`.
-    nonisolated func searchIndexDatabase(engine: AccountEngine, lease: AccountSessionLease) async throws -> VaultSearchIndexDatabase {
-        let accountID = lease.accountID
-        _ = try await engine.indexStatus(for: lease)
-        if let existing = await engine.currentSearchIndexDatabase(), await existing.isOpen {
-            return existing
-        }
-
-        let indexKey: ErasableBuffer
-        do {
-            indexKey = try await keyring.deriveSearchIndexDatabaseKey(accountID: accountID)
-        } catch {
-            throw VaultCoreError.map(error)
-        }
-        defer { indexKey.erase() }
-
-        let indexURL: URL
-        if let dir = database.searchIndexDirectoryURL {
-            indexURL = VaultSearchIndexDatabase.databaseURL(for: accountID, in: dir)
-        } else {
-            indexURL = URL(fileURLWithPath: ":memory:")
-        }
-
-        // Only the per-account writer opens derived handles. A cancelled pass
-        // must not create or install a database for the next unlock generation.
-        try Task.checkCancellation()
-        guard await engine.currentSessionLease()?.matches(lease) == true else { throw VaultCoreError.locked }
-        let opened = try VaultSearchIndexDatabase.openOrRecreate(databaseURL: indexURL, key: indexKey)
-        do {
-            let previous = try await engine.installSearchIndexDatabase(opened, lease: lease)
-            try? await previous?.suspendAndClose()
-            return opened
-        } catch {
-            try? await opened.suspendAndClose()
-            throw error
-        }
+        return await engine.hasLoadedInMemoryIndex()
     }
 
     /// Atomically tears down all unlocked runtime resources for `accountID` (SignalR push,
-    /// `UserKey` search index DB, metadata cache, session lease, and generation fences).
+    /// in-memory summary/search index, metadata cache, session lease, and generation fences).
     nonisolated func teardownRuntimeForLock(accountID: String) async {
         _ = TransferExportStagingRegistry.shared.releaseAll(accountID: accountID)
         guard let engine = existingAccountEngine(for: accountID) else { return }
@@ -470,10 +431,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
                 await fetcher.setEnabled(false)
                 await fetcher.clearCache()
             }
-        }
-        _ = await detached.searchWorker?.result
-        if let indexDB = detached.searchIndexDatabase {
-            try? await indexDB.suspendAndClose()
         }
     }
 
@@ -502,15 +459,11 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
                     await fetcher.clearCache()
                 }
             }
-            _ = await detached.searchWorker?.result
-            if let indexDB = detached.searchIndexDatabase {
-                try? await indexDB.suspendAndClose()
-            }
         }
     }
 
-    /// Atomically tears down and removes the entire `AccountEngine` on sign-out, deleting the
-    /// derived per-account search index files from disk and returning any detached `SyncEngine`.
+    /// Atomically tears down and removes the entire `AccountEngine` on sign-out, wiping
+    /// in-memory search state and returning any detached `SyncEngine`.
     nonisolated func teardownAndRemoveRuntimeForSignOut(accountID: String) async -> SyncEngine? {
         _ = TransferExportStagingRegistry.shared.releaseAll(accountID: accountID)
         let engine = removeAccountEngine(for: accountID)
@@ -525,28 +478,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
                 await fetcher.clearCache()
             }
         }
-        _ = await detached?.searchWorker?.result
-        if let indexDB = detached?.searchIndexDatabase {
-            try? await indexDB.suspendAndClose()
-        }
-        if let dir = database.searchIndexDirectoryURL {
-            VaultSearchIndexDatabase.removeFiles(for: accountID, in: dir)
-        }
         return detached?.syncEngine
-    }
-
-    /// Closes all open `UserKey`-encrypted search index database handles without revoking leases
-    /// (used for iOS background suspension to prevent `0xdead10cc` file-lock terminations).
-    nonisolated func closeAllSearchIndexDatabases() async {
-        var openDBs: [VaultSearchIndexDatabase] = []
-        for engine in allAccountEngines() {
-            if let db = await engine.suspendSearch() {
-                openDBs.append(db)
-            }
-        }
-        for indexDB in openDBs {
-            try? await indexDB.suspendAndClose()
-        }
     }
 
     // MARK: - Per-Account Session FSM & AutoFill Access Mode
@@ -617,7 +549,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
             await runtime.cancelDelivery()
         }
         await stopAllRealtimePush()
-        await closeAllSearchIndexDatabases()
         do {
             try await database.suspendAndClose()
         } catch {
@@ -634,7 +565,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
 
         // Restart SignalR real-time push for any accounts that remained unlocked across backgrounding.
         for engine in allAccountEngines() {
-            await engine.resumeSearch()
+            await engine.invalidateSearchIndex()
             let id = engine.accountID
             try await engine.sessionActor.runSerializedTransition(cancellable: false) { [self] _ in
                 guard let old = await engine.currentSessionLease(),

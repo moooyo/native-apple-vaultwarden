@@ -305,7 +305,7 @@ struct V5ConvergenceDerivedStorageTests {
                 return stmt.int(at: 0) ?? -1
             }
             #expect(externalJournalCount == 0)
-            #expect(try await db.searchJournalHasRebuildMarker(accountID: "acct-1"))
+            #expect(try await db.searchRequiredRevision(accountID: "acct-1") > 0)
         }
 
         try await verifyPostSavepointState()
