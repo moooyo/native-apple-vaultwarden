@@ -350,6 +350,56 @@ struct Schema12AdmissionTests {
         }
     }
 
+    // The witness is only a process-exit model. It is not a durable power-loss
+    // protocol, a second store of commands or an instruction to log every write.
+    @Test(arguments: ["before", "prepared", "committed", "recorded"])
+    func witnessOrdering(_ stage: String) async throws {
+        let f = try allocate()
+        defer { TestDBFactory.removeTempDirectory(f.root) }
+        try f.seed()
+        let witness = f.root.appendingPathComponent("witness")
+        try Data("clean:1".utf8).write(to: witness, options: .atomic)
+        _ = try await #require(processExitsWith: .exitCode(94)) { [root = f.root as URL, stage = stage as String] in
+            let child = Schema12AdmissionFixture(root: root)
+            let file = root.appendingPathComponent("witness")
+            try child.exclusive {
+                if stage == "before" { Darwin._exit(94) }
+                try Data("prepared:2".utf8).write(to: file, options: .atomic)
+                if stage == "prepared" { Darwin._exit(94) }
+                try Schema12AdmissionFixture.connection(child.source, flags: SQLITE_OPEN_READWRITE) { db in
+                    try VaultDatabase.exec(db, """
+                        PRAGMA wal_autocheckpoint=0; PRAGMA synchronous=FULL;
+                        BEGIN IMMEDIATE;
+                        UPDATE store_format SET sequence=2;
+                        INSERT INTO pending VALUES(2,'2026-01-01T00:00:00.0050002Z',zeroblob(64));
+                        COMMIT;
+                        """)
+                    if stage == "committed" { Darwin._exit(94) }
+                    try Data("clean:2".utf8).write(to: file, options: .atomic)
+                    Darwin._exit(94)
+                }
+            }
+        }
+        let marker = try String(contentsOf: witness, encoding: .utf8)
+        let observed = try f.inspect()
+        switch stage {
+        case "before":
+            #expect(marker == "clean:1" && observed == Self.original)
+        case "prepared":
+            #expect(marker == "prepared:2" && observed == Self.original)
+            #expect(throws: Refusal.stale) { _ = try f.recoverSelected(.init(minimumCommit: 2)) }
+        default:
+            #expect(marker == (stage == "committed" ? "prepared:2" : "clean:2"))
+            #expect(observed == Self.latest)
+            try FileManager.default.removeItem(at: f.member("-shm"))
+            try FileManager.default.removeItem(at: f.member("-wal"))
+            // In the committed case this now looks identical to the prepared
+            // case. Automatically cancelling the prepared record would be unsafe.
+            #expect(try f.inspect() == Self.original)
+            #expect(throws: Refusal.stale) { _ = try f.recoverSelected(.init(minimumCommit: 2)) }
+        }
+    }
+
     @Test func missingCommittedWALNeedsIndependentEvidence() async throws {
         let f = try allocate()
         defer { TestDBFactory.removeTempDirectory(f.root) }
