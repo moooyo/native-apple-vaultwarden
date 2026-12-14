@@ -92,46 +92,15 @@ extension SyncEngine {
         try validateLease(lease, for: accountID)
         let permit = writerPermit(lease)
 
-        var rows: [OutboxRow]
+        let rows: [OutboxRow]
         if let captured { rows = captured } else { rows = try await database.outbox(accountID: accountID) }
         guard !rows.isEmpty else { return .empty }
 
         var firstError: (any Error)?
 
-        if captured == nil, evidence.canReconcileSends,
-           rows.contains(where: { $0.entityType == .send && $0.opType == .create && $0.issue == .unconfirmedCreate }) {
-            do {
-                let reconciled = try await reconcileUnconfirmedSendCreates(
-                    accountID: accountID,
-                    lease: lease,
-                    permit: permit
-                )
-                if reconciled > 0 {
-                    rows = try await database.outbox(accountID: accountID)
-                    guard !rows.isEmpty else { return .empty }
-                }
-            } catch {
-                switch Self.classifyDeliveryError(error) {
-                case .abortImmediately:
-                    throw error
-                case .stopRound:
-                    return OutboxDeliveryReport(
-                        flushedCount: 0,
-                        interrupted: true,
-                        deferredCount: 0,
-                        blockedCount: 0,
-                        earliestRetryAt: nil,
-                        firstError: error
-                    )
-                case .isolateEntity:
-                    firstError = error
-                }
-            }
-        }
-
         // Topological ordering:
-        // 0: `.folder` `.create` (so cipher creates referencing offline folders have real server folder IDs)
-        // 1: `.cipher` `.create` / `.send` `.create` (so trailing lifecycle/collection/send commands resolve real IDs)
+        // 0: `.folder` `.create` (so cipher creates referencing imported offline folders have real server folder IDs)
+        // 1: `.cipher` `.create` (so trailing lifecycle/collection commands resolve real IDs)
         // 2: all remaining mutations/commands in FIFO `row.id` order.
         let orderedRows = rows.sorted { lhs, rhs in
             let lhsPriority = Self.outboxFlushPriority(lhs)
@@ -404,10 +373,6 @@ extension SyncEngine {
             return try await flushFolderUpdate(attempt: attempt, row: row, accountID: id, lease: lease)
         case (.folder, .delete):
             return try await flushFolderDelete(attempt: attempt, row: row, accountID: id, lease: lease)
-        case (.send, .create):
-            return try await flushSendCreate(attempt: attempt, row: row, accountID: id, lease: lease)
-        case (.send, .update), (.send, .removePassword), (.send, .delete):
-            return try await flushSendCommand(attempt: attempt, row: row, accountID: id, lease: lease)
         default:
             _ = try await commitDelivery(attempt) { try $0.setOutboxIssue(expected: row, issue: .validationRejected) }
             return .retained
@@ -963,222 +928,5 @@ extension SyncEngine {
             try db.settleCipherTransition(row, revision: nil)
         }
         return .refreshRequired
-    }
-
-    /// Reconciles parked `.send` `.unconfirmedCreate` outbox rows against a clean, complete
-    /// remote Send listing before flushing queued Send commands, preventing blind duplicate POSTs.
-    @discardableResult
-    private func reconcileUnconfirmedSendCreates(
-        accountID: String,
-        lease: AccountSessionLease,
-        permit: SyncWritePermit
-    ) async throws -> Int {
-        let remoteSends: [SendResponse]
-        if let client = api as? BitwardenAPIClient {
-            remoteSends = try await client.sends(accountID: accountID, lease: lease)
-        } else {
-            let syncResponse = try await api.sync(
-                accountID: accountID,
-                lease: lease,
-                excludeDomains: true
-            )
-            // Never reconcile uncertain creates from a missing, null, or degraded Send listing.
-            guard syncResponse.hasCompleteSends, syncResponse.profile.id == (try await protocolSubject(for: accountID)) else {
-                return 0
-            }
-            remoteSends = syncResponse.sends
-        }
-
-        let receipts = try await mutationCoordinator.run { [database] in
-            try await database.withSyncPermit(permit) { db in
-                try db.reconcileUnconfirmedSendCreates(
-                    remoteSends: remoteSends,
-                    accountID: accountID
-                )
-            }
-        }
-        return receipts.count
-    }
-
-    private func flushSendCreate(
-        attempt: CommandAttempt, row: OutboxRow,
-        accountID: String,
-        lease: AccountSessionLease
-    ) async throws -> ClaimOutcome {
-        let payload: OutboxSendPayload
-        do {
-            payload = try OutboxSendPayload.decode(from: row.payloadJSON)
-        } catch {
-            _ = try await commitDelivery(attempt) { db in
-                try db.setOutboxIssue(expected: row, issue: .validationRejected)
-            }
-            return .retained
-        }
-
-        // Claim-before-POST: persist `.unconfirmedCreate` atomically before any network I/O
-        // so crashes, timeouts, or post-connect drops never trigger blind duplicate creations.
-        let claimed = try await commitDelivery(attempt) { db in
-            try db.setOutboxIssue(expected: row, issue: .unconfirmedCreate)
-        }
-        guard claimed else {
-            return .retained
-        }
-
-        let claimedRow = OutboxRow(
-            id: row.id,
-            accountID: row.accountID,
-            opType: row.opType,
-            entityType: row.entityType,
-            entityID: row.entityID,
-            payloadJSON: row.payloadJSON,
-            lastKnownRevisionDate: row.lastKnownRevisionDate,
-            basePayloadJSON: row.basePayloadJSON,
-            issue: .unconfirmedCreate,
-            createdAt: row.createdAt
-        )
-
-        let response: SendResponse
-        do {
-            response = try await api.createTextSend(
-                payload.request,
-                accountID: accountID,
-                lease: lease
-            )
-        } catch let error as NetworkingError {
-            if Self.isPreConnectError(error) || Self.isRateLimitError(error) {
-                // Request definitely never reached the handler: safely revert `.unconfirmedCreate` -> `nil`.
-                _ = try await commitDelivery(attempt) { db in
-                    try db.setOutboxIssue(expected: claimedRow, issue: nil)
-                }
-                throw error
-            }
-            if case .httpStatus(let code, _, _) = error,
-               [400, 403, 404, 422].contains(code) {
-                // Server explicitly rejected creation; no remote Send was created.
-                _ = try await commitDelivery(attempt) { db in
-                    try db.setOutboxIssue(expected: claimedRow, issue: .validationRejected)
-                }
-                return .retained
-            }
-            // Post-connect transport drop, timeout, 5xx, decoding failure, or cancellation:
-            // leave `.unconfirmedCreate` parked for reconciliation against a clean Send listing.
-            throw error
-        }
-
-        try await commitReceipt(attempt) { db in
-            _ = try db.finalizeSendOutboxCreate(
-                expected: claimedRow,
-                serverSend: response
-            )
-        }
-        return .confirmed
-    }
-
-    private func flushSendCommand(
-        attempt: CommandAttempt, row: OutboxRow,
-        accountID: String,
-        lease: AccountSessionLease
-    ) async throws -> ClaimOutcome {
-        let wireID = try await database.dispatchID(for: SendKind.self, row: row, attempt: attempt)
-        do {
-            switch row.opType {
-            case .update:
-                let payload: OutboxSendPayload
-                do {
-                    payload = try OutboxSendPayload.decode(from: row.payloadJSON)
-                } catch {
-                    _ = try await commitDelivery(attempt) { db in
-                        try db.setOutboxIssue(expected: row, issue: .validationRejected)
-                    }
-                    return .retained
-                }
-                let updated = try await api.updateSend(
-                    id: wireID,
-                    request: payload.request,
-                    accountID: accountID,
-                    lease: lease
-                )
-                try await commitReceipt(attempt) { db in
-                    _ = try db.finalizeSendOutboxMutation(
-                        expected: row,
-                        serverSend: updated
-                    )
-                }
-                return .confirmed
-
-            case .removePassword:
-                let updated = try await api.removeSendPassword(
-                    id: wireID,
-                    accountID: accountID,
-                    lease: lease
-                )
-                try await commitReceipt(attempt) { db in
-                    _ = try db.finalizeSendOutboxMutation(
-                        expected: row,
-                        serverSend: updated
-                    )
-                }
-                return .confirmed
-
-            case .delete:
-                do {
-                    try await api.deleteSend(id: wireID, accountID: accountID, lease: lease)
-                } catch let error as NetworkingError {
-                    if case .httpStatus(404, _, _) = error {
-                        // Already deleted remotely — idempotent confirmation.
-                    } else {
-                        throw error
-                    }
-                }
-                try await commitReceipt(attempt) { db in
-                    _ = try db.finalizeSendOutboxDelete(expected: row)
-                }
-                return .confirmed
-
-            default:
-                return .retained
-            }
-        } catch let error as NetworkingError {
-            if case .httpStatus(let code, let message, _) = error {
-                if row.opType == .delete {
-                    switch code {
-                    case 403, 409:
-                        _ = try await commitDelivery(attempt) { db in
-                            try db.setOutboxIssue(expected: row, issue: .deleteConflict)
-                        }
-                        return .retained
-                    case 400, 422:
-                        _ = try await commitDelivery(attempt) { db in
-                            try db.setOutboxIssue(expected: row, issue: .validationRejected)
-                        }
-                        return .retained
-                    default:
-                        throw error
-                    }
-                } else {
-                    switch code {
-                    case 404, 409:
-                        _ = try await commitDelivery(attempt) { db in
-                            try db.setOutboxIssue(expected: row, issue: .updateConflict)
-                        }
-                        return .retained
-                    case 400:
-                        let issue = Self.classifyUpdateHTTP400(message: message)
-                        _ = try await commitDelivery(attempt) { db in
-                            try db.setOutboxIssue(expected: row, issue: issue)
-                        }
-                        return .retained
-                    case 403, 422:
-                        _ = try await commitDelivery(attempt) { db in
-                            try db.setOutboxIssue(expected: row, issue: .validationRejected)
-                        }
-                        return .retained
-                    default:
-                        throw error
-                    }
-                }
-            }
-            throw error
-        }
     }
 }

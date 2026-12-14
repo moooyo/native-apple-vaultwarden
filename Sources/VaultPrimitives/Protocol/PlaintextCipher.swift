@@ -389,7 +389,6 @@ public struct PlaintextSend: Identifiable, Codable, Sendable, Equatable, Hashabl
         }
     }
     public var pendingIssue: OutboxIssue?
-    public var localCommitReceipt: SendLocalCommitReceipt?
 
     /// Returns `true` strictly when this Send has a server-confirmed `accessID`, a non-empty
     /// `shareURL`, and a publication state that allows sharing.
@@ -424,8 +423,7 @@ public struct PlaintextSend: Identifiable, Codable, Sendable, Equatable, Hashabl
         deletionDate: Date,
         shareURL: String? = nil,
         publicationState: SendPublicationState = .published,
-        pendingIssue: OutboxIssue? = nil,
-        localCommitReceipt: SendLocalCommitReceipt? = nil
+        pendingIssue: OutboxIssue? = nil
     ) {
         self.id = id
         self.accessID = accessID
@@ -448,7 +446,6 @@ public struct PlaintextSend: Identifiable, Codable, Sendable, Equatable, Hashabl
         self.deletionDate = deletionDate
         self.publicationState = publicationState
         self.pendingIssue = pendingIssue
-        self.localCommitReceipt = localCommitReceipt
         let trimmedAccessID = accessID.trimmingCharacters(in: .whitespacesAndNewlines)
         if publicationState.allowsSharing, !trimmedAccessID.isEmpty {
             self.shareURL = shareURL
@@ -480,7 +477,6 @@ public struct PlaintextSend: Identifiable, Codable, Sendable, Equatable, Hashabl
         case shareURL
         case publicationState
         case pendingIssue
-        case localCommitReceipt
     }
 
     public init(from decoder: any Decoder) throws {
@@ -508,7 +504,6 @@ public struct PlaintextSend: Identifiable, Codable, Sendable, Equatable, Hashabl
         let publicationState = try container.decodeIfPresent(SendPublicationState.self, forKey: .publicationState)
             ?? .published
         let pendingIssue = try container.decodeIfPresent(OutboxIssue.self, forKey: .pendingIssue)
-        let localCommitReceipt = try container.decodeIfPresent(SendLocalCommitReceipt.self, forKey: .localCommitReceipt)
 
         self.init(
             id: id,
@@ -532,8 +527,7 @@ public struct PlaintextSend: Identifiable, Codable, Sendable, Equatable, Hashabl
             deletionDate: deletionDate,
             shareURL: rawShareURL,
             publicationState: publicationState,
-            pendingIssue: pendingIssue,
-            localCommitReceipt: localCommitReceipt
+            pendingIssue: pendingIssue
         )
     }
 }

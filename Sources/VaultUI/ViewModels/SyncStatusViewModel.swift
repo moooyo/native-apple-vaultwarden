@@ -423,7 +423,7 @@ public final class SyncStatusViewModel {
     // MARK: - Coherent Status Sampling & Targeted Read Retries
 
     /// Loads a fresh coherent status sample across pending commands, file uploads,
-    /// projection health / rescan state, search index, and AutoFill inbox for `accountID`.
+    /// projection health / rescan state, and AutoFill inbox for `accountID`.
     public func loadOutbox(accountID: String) async {
         await refreshStatusSample(
             accountID: accountID,
@@ -434,7 +434,7 @@ public final class SyncStatusViewModel {
     }
 
     /// Targeted read-only retry for every source currently marked `.unavailable`.
-    /// Never replays mutations, never triggers server sync, and never rebuilds the search index.
+    /// Never replays mutations and never triggers server sync.
     public func retryUnavailableStatusReads(accountID: String) async {
         ensureAccountScope(accountID)
         let targets = Set(statusReport.unavailableSources)

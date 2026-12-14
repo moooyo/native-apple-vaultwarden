@@ -237,18 +237,6 @@ extension VaultDatabase {
         try cipher(id: id, accountID: accountID)
     }
 
-    func committedSendState(id: String, accountID: String) throws -> (SendResponse, [OutboxRow], SendLocalCommitReceipt) {
-        guard let send = try cachedSend(id: id, accountID: accountID) else { throw VaultStorageError.notFound }
-        let rows = try outboxRowsForEntity(accountID: accountID, entityType: .send, entityID: id)
-        let derived = Self.deriveSendPublicationState(send: send, outboxRows: rows)
-        let receipt = SendLocalCommitReceipt(
-            accountID: accountID, sendID: id,
-            cacheGeneration: try sendCacheGeneration(accountID: accountID), outboxRowID: rows.first?.id,
-            publicationState: derived.state, pendingIssue: derived.issue
-        )
-        return (send, rows, receipt)
-    }
-
     func committedCipherState(id: String, accountID: String) throws -> (CipherRow, OutboxRow?)? {
         guard let row = try resolvedCipher(id, accountID: accountID) else { return nil }
         let pending = try outboxRowsForEntity(accountID: accountID, entityType: .cipher, entityID: row.id)

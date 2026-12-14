@@ -53,6 +53,52 @@ struct OptionCSimplificationTests {
         #expect(try await h.database.outbox(accountID: account.id).isEmpty)
     }
 
+    @Test("Online-only updateSend preserves wire revision precision and password protection without outbox rows")
+    func onlineUpdateSendPreservesPasswordAndPrecision() async throws {
+        let h = try VaultCoreTestHarness()
+        defer { h.cleanup() }
+        h.server.setTextSendCreationRevision(try #require(BitwardenJSON.parseISO8601Date("2026-12-15T01:01:01.005500Z")))
+
+        let user = try h.server.addAccount(email: "send-online-prec@example.test", password: "test-password-1")
+        guard case .authenticated(let account) = try await h.container.signIn(LoginRequest(
+            serverURL: h.server.baseURLString,
+            email: user.email,
+            password: user.password
+        )) else {
+            throw VaultCoreError.notAuthenticated
+        }
+
+        let created = try await h.container.createSend(
+            accountID: account.id,
+            draft: SendDraftInput(
+                type: .text,
+                name: "Protected v0",
+                text: "body 0",
+                deletionDate: Date().addingTimeInterval(3600),
+                password: "StartPass!1"
+            ),
+            fileURL: nil
+        )
+        #expect(created.publicationState == .published)
+        #expect(created.hasPassword == true)
+
+        let updated = try await h.container.updateSend(
+            accountID: account.id,
+            sendID: created.id,
+            draft: SendDraftInput(
+                type: .text,
+                name: "Protected v1",
+                text: "body 1",
+                deletionDate: Date().addingTimeInterval(3600)
+            )
+        )
+        #expect(updated.name == "Protected v1")
+        #expect(updated.text == "body 1")
+        #expect(updated.hasPassword == true)
+        #expect(updated.publicationState == .published)
+        #expect(try await h.database.outbox(accountID: account.id).isEmpty)
+    }
+
     @Test("R17: offline edit followed by trash or archive delivers cleanly without false conflict, while remote trash still conflicts")
     func r17PreHeadLifecycleAncestor() async throws {
         let h = try VaultCoreTestHarness()

@@ -359,7 +359,7 @@ extension VaultDatabase {
                 try bumpSourceRevisionInCurrentTransaction(accountID: attempt.accountID, changedIDs: [localID])
             }
             if newState == "retryScheduled", rawIssue == nil,
-               (entity == .send || [.create, .trash, .restore, .archive, .unarchive].contains(attempt.command.opType)) {
+               [.create, .trash, .restore, .archive, .unarchive].contains(attempt.command.opType) {
                 // An edit can arrive before the transport proves non-delivery.
                 try normalizeOutboxEntityInCurrentTransaction(accountID: attempt.accountID, entityType: entity, entityID: localID)
             }

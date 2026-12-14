@@ -312,23 +312,8 @@ public final class SendWorkspaceViewModel {
         switch send.publicationState {
         case .published:
             return nil
-        case .draftPendingPublish:
-            return "Saved on this device. Waiting for server confirmation before a share link is available."
         case .publishUncertain:
             return "Waiting for server confirmation. Sync to verify publication status before sharing."
-        case .publishFailed:
-            return "Publication failed and no share link was created. Review pending changes."
-        case .updatePending:
-            if send.disabled {
-                return "Saved on this device. Waiting for server confirmation; the existing link may still work."
-            }
-            return "Saved on this device. Waiting for server confirmation; recipients may still see the previous version."
-        case .updateFailed:
-            return "Changes could not be confirmed by the server. Review pending changes."
-        case .revocationPending:
-            return "Revocation pending; the link may still work."
-        case .revocationFailed:
-            return "Revocation could not be confirmed; the link may still work."
         }
     }
 

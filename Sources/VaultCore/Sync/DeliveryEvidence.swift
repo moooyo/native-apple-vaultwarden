@@ -8,12 +8,6 @@ enum DeliveryEvidence: Sendable {
     case direct
     case complete(SyncWritePermit, key: String?, commands: [Int64: OutboxRow])
     case partial(PartialInventory)
-
-    var canReconcileSends: Bool {
-        if case .unverified = self { return false }
-        if case .partial(let inventory) = self { return inventory.sends != nil && inventory.protectedKey != nil }
-        return true
-    }
 }
 
 struct PartialInventory: Sendable {

@@ -24,8 +24,7 @@ struct SendDetailContent: View {
     var body: some View {
         let isExpired = send.expirationDate.map { $0 <= Date() } ?? false
         let isUnavailable = isExpired || send.disabled || !send.publicationState.allowsSharing
-        let isRevoking = send.publicationState == .revocationPending || send.publicationState == .revocationFailed
-        let canEdit = !isSubmitting && !isRevoking
+        let canEdit = !isSubmitting
         let hasLeadingContentCard = (shareURL != nil && !isUnavailable)
             || (send.type == .text && (send.text?.isEmpty == false))
             || (send.type == .file && send.fileName != nil)
@@ -288,7 +287,7 @@ struct SendDetailContent: View {
                     }
                 }
 
-                if send.hasPassword && !isRevoking {
+                if send.hasPassword {
                     Button {
                         onRemovePassword()
                     } label: {
@@ -309,28 +308,26 @@ struct SendDetailContent: View {
                     .disabled(isSubmitting)
                 }
 
-                if send.publicationState != .revocationPending {
-                    Button(role: .destructive) {
-                        onDelete()
-                    } label: {
-                        Label {
-                            Text("Delete Send", bundle: .module)
-                        } icon: {
-                            Image(systemName: "trash")
-                        }
-                        .foregroundStyle(VaultTokens.Colors.weak)
-                        .frame(maxWidth: .infinity)
-                        #if !os(macOS)
-                        .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 12)
-                        #endif
+                Button(role: .destructive) {
+                    onDelete()
+                } label: {
+                    Label {
+                        Text("Delete Send", bundle: .module)
+                    } icon: {
+                        Image(systemName: "trash")
                     }
-                    .buttonStyle(.bordered)
+                    .foregroundStyle(VaultTokens.Colors.weak)
+                    .frame(maxWidth: .infinity)
                     #if !os(macOS)
-                    .controlSize(.large)
+                    .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 12)
                     #endif
-                    .tint(VaultTokens.Colors.weak)
-                    .disabled(isSubmitting)
                 }
+                .buttonStyle(.bordered)
+                #if !os(macOS)
+                .controlSize(.large)
+                #endif
+                .tint(VaultTokens.Colors.weak)
+                .disabled(isSubmitting)
             }
             .frame(maxWidth: 540, alignment: .leading)
             .frame(maxWidth: .infinity)
@@ -371,62 +368,12 @@ struct SendDetailContent: View {
         switch send.publicationState {
         case .published:
             return ("Synced to server", "Ready to share.", "checkmark.icloud", .green)
-        case .draftPendingPublish:
-            return (
-                "Saved on this device",
-                "Waiting for server confirmation. A share link will be available after this Send is published.",
-                "icloud.and.arrow.up",
-                .blue
-            )
         case .publishUncertain:
             return (
                 "Waiting for server confirmation",
                 "Creation could not be confirmed with the server. Sync to verify status before sharing.",
                 "exclamationmark.icloud",
                 VaultTokens.Colors.fair
-            )
-        case .publishFailed:
-            return (
-                "Needs attention",
-                "Publication failed and no share link was created. Review pending changes to resolve.",
-                "exclamationmark.triangle",
-                VaultTokens.Colors.weak
-            )
-        case .updatePending:
-            if send.disabled {
-                return (
-                    "Saved on this device",
-                    "Update pending — waiting for server confirmation. The existing link may still work until synced.",
-                    "clock.arrow.circlepath",
-                    VaultTokens.Colors.fair
-                )
-            }
-            return (
-                "Saved on this device",
-                "Update pending — waiting for server confirmation. Recipients may still see the previously confirmed version.",
-                "clock.arrow.circlepath",
-                VaultTokens.Colors.fair
-            )
-        case .updateFailed:
-            return (
-                "Needs attention",
-                "Changes could not be confirmed by the server. Recipients may still see the previously confirmed version.",
-                "exclamationmark.triangle",
-                VaultTokens.Colors.weak
-            )
-        case .revocationPending:
-            return (
-                "Revocation Pending",
-                "Revocation pending; the link may still work.",
-                "clock.badge.exclamationmark",
-                VaultTokens.Colors.fair
-            )
-        case .revocationFailed:
-            return (
-                "Needs attention",
-                "Revocation could not be confirmed; the link may still work.",
-                "exclamationmark.triangle",
-                VaultTokens.Colors.weak
             )
         }
     }

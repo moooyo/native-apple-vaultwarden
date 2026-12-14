@@ -458,7 +458,7 @@ extension VaultContainer: FileUploadRecoveryServicing {
         try await database.withSyncPermit(.host(lease, route)) { db in
             try db.validateFileSendIdentity(send, accountID: lease.accountID)
             try db.removeUpload(job, lease: lease, confirmed: true)
-            _ = try db.commitConfirmedSendUpdate(accountID: lease.accountID, serverSend: send, clearOpTypes: [])
+            _ = try db.cacheSendsInCurrentTransaction([send], accountID: lease.accountID, update: .mutation)
         }
         return send
     }
