@@ -61,13 +61,14 @@ enum StorageGate {
         CREATE TABLE verification_obligation (
             account_id TEXT NOT NULL REFERENCES account(id) ON DELETE CASCADE,
             command_id INTEGER, scope TEXT,
-            owner_version TEXT NOT NULL,
+            owner_version TEXT NOT NULL CHECK(length(owner_version) > 0),
             generation TEXT NOT NULL CHECK(length(generation) > 0),
             rounds INTEGER NOT NULL DEFAULT 0 CHECK(typeof(rounds) = 'integer' AND rounds >= 0),
             due INTEGER NOT NULL CHECK(typeof(due) = 'integer' AND due >= 0),
             server_floor INTEGER NOT NULL DEFAULT 0 CHECK(typeof(server_floor) = 'integer' AND server_floor >= 0),
             eligible INTEGER GENERATED ALWAYS AS (max(due, server_floor)) STORED,
-            reservation TEXT, review_reason TEXT,
+            reservation TEXT CHECK(reservation IS NULL OR length(reservation) > 0),
+            review_reason TEXT CHECK(review_reason IS NULL OR review_reason = 'exhausted'),
             CHECK((command_id IS NULL) <> (scope IS NULL)),
             CHECK(reservation IS NULL OR (rounds > 0 AND review_reason IS NULL)),
             CHECK(scope IS NULL OR review_reason IS NULL),
@@ -78,6 +79,8 @@ enum StorageGate {
             FOREIGN KEY(account_id, scope, owner_version)
                 REFERENCES scope_coverage(account_id, scope, epoch) ON DELETE CASCADE
         );
+        CREATE UNIQUE INDEX live_reservation ON verification_obligation(account_id, reservation)
+            WHERE reservation IS NOT NULL;
         CREATE INDEX verification_due ON verification_obligation(account_id, eligible)
             WHERE reservation IS NULL AND review_reason IS NULL;
 
@@ -86,12 +89,15 @@ enum StorageGate {
             SELECT RAISE(ABORT, 'Verification owner cannot be reassigned');
         END;
         CREATE TRIGGER intent_delete_guard BEFORE DELETE ON command_intent
-        WHEN EXISTS (SELECT 1 FROM outbox WHERE id=OLD.command_id AND
-            (issue IS NOT NULL OR EXISTS (SELECT 1 FROM command_attempt WHERE command_id=OLD.command_id)
-             OR EXISTS (SELECT 1 FROM passkey_import_receipt WHERE outbox_id=OLD.command_id)
-             OR EXISTS (SELECT 1 FROM verification_obligation WHERE command_id=OLD.command_id)))
+        WHEN EXISTS (SELECT 1 FROM outbox WHERE account_id=OLD.account_id AND id=OLD.command_id)
         BEGIN
-            SELECT RAISE(ABORT, 'Cannot detach protected intent from a live command');
+            SELECT RAISE(ABORT, 'Cannot detach intent from a live command');
+        END;
+        -- REPLACE deletes the old parent and silently cascades the outstanding work.
+        CREATE TRIGGER preserve_scope_debt BEFORE INSERT ON scope_coverage
+        WHEN EXISTS (SELECT 1 FROM verification_obligation WHERE account_id=NEW.account_id AND scope=NEW.scope)
+        BEGIN
+            SELECT RAISE(ABORT, 'Update existing coverage without replacing its owner');
         END;
 
         -- The receipt must survive deletion of BOTH the reviewed and the new command.
@@ -105,6 +111,9 @@ enum StorageGate {
             PRIMARY KEY(account_id, decision_id), UNIQUE(account_id, reviewed_version)
         ) WITHOUT ROWID;
         CREATE INDEX resolution_expiry ON resolution_receipt(account_id, expires_at);
+        CREATE TRIGGER resolution_is_immutable BEFORE UPDATE ON resolution_receipt BEGIN
+            SELECT RAISE(ABORT, 'Cannot change an accepted decision');
+        END;
         """
 
     enum Fault: Error { case rollback, stale }
@@ -153,13 +162,17 @@ enum StorageGate {
 
     // Resolve a synthetic reviewed folder head using a single writer turn.
     // The original version, not the result's continued existence, prevents replay.
-    static func copy(_ db: isolated VaultDatabase, decision: String) throws -> String {
+    static func copy(_ db: isolated VaultDatabase, decision: String, now: Int = 0) throws -> String {
         let prior = try db.prepare("""
-            SELECT result_id FROM resolution_receipt
+            SELECT result_id, expires_at FROM resolution_receipt
             WHERE account_id='a' AND decision_id=? AND reviewed_version='original' AND action='copy';
             """)
         try prior.bind(decision, at: 1)
-        if try prior.step() == .row, let result = prior.text(at: 0) { return result }
+        if try prior.step() == .row {
+            guard let result = prior.text(at: 0), let expiry = prior.int(at: 1), now < expiry else { throw Fault.stale }
+            return result
+        }
+        guard now < 1000 else { throw Fault.stale }
         guard let head = try db.outboxRowsForEntity(accountID: "a", entityType: .folder, entityID: "source").first,
               head.issue == .updateConflict, try !db.hasActiveAttempt(commandID: head.id),
               try db.gateInt("SELECT count(*) FROM command_intent WHERE command_id=\(head.id) AND account_id='a' AND version='original';") == 1,

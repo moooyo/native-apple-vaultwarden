@@ -208,6 +208,13 @@ struct V5StorageGateTests {
             try await db.gateSQL("DELETE FROM command_intent WHERE account_id='a' AND version='original';")
         }
         let copy = try await db.inTransaction { try StorageGate.copy($0, decision: "choice") }
+        await #expect(throws: VaultStorageError.self) {
+            try await db.gateSQL("UPDATE resolution_receipt SET result_id='other' WHERE account_id='a';")
+        }
+        #expect(try await db.inTransaction { try StorageGate.copy($0, decision: "choice", now: 999) } == copy)
+        await #expect(throws: StorageGate.Fault.stale) {
+            _ = try await db.inTransaction { try StorageGate.copy($0, decision: "choice", now: 1000) }
+        }
         await #expect(throws: StorageGate.Fault.stale) {
             _ = try await db.inTransaction { try StorageGate.copy($0, decision: "other") }
         }
@@ -547,6 +554,59 @@ struct V5StorageGateTests {
         }
     }
 
+    // The existing writer must not be combined with the candidate's frozen inputs.
+    // Replace this rejection with a positive rebase test when implementing host 12.
+    @Test func frozenSuccessorBlocksLegacyRebaseAtomically() async throws {
+        try await fixture { db in
+            try await db.inTransaction { writer in
+                try writer.upsertFolders([FolderRow(id: "f", accountID: "a", revisionDate: "local")])
+                for version in ["head", "tail"] {
+                    let id = try writer.enqueueOutbox(OutboxDraft(accountID: "a", opType: .update,
+                        entityType: .folder, entityID: "f", payloadJSON: "{}", lastKnownRevisionDate: "old"))
+                    try writer.gateIntent(account: "a", command: id, version: version, envelope: .folder)
+                }
+            }
+            let before = try await db.outbox(accountID: "a")
+            try #require(before.count == 2)
+            do {
+                try await db.finalizeFolderOutboxWrite(expected: before[0], serverFolder: FolderRow(
+                    id: "f", accountID: "a", revisionDate: "confirmed"))
+                Issue.record("A frozen successor was modified in place")
+            } catch VaultStorageError.constraintViolation { }
+            try await db.reopen(passphrase: TestDBFactory.makePassphrase())
+            #expect(try await db.outbox(accountID: "a") == before)
+            #expect(try await db.folder(id: "f", accountID: "a")?.revisionDate == "local")
+            #expect(try await db.gateInt("SELECT count(*) FROM command_intent;") == 2)
+        }
+    }
+
+    @Test func repeatedInvalidationPreservesReservedScopeWork() async throws {
+        try await fixture { db in
+            try await db.inTransaction { writer in
+                try writer.gateSQL(Self.debt)
+                try writer.gateSQL("UPDATE verification_obligation SET rounds=3, server_floor=150, reservation='busy';")
+            }
+            for sql in [
+                "UPDATE scope_coverage SET epoch='new' WHERE account_id='a' AND scope='sends';",
+                """
+                INSERT OR REPLACE INTO scope_coverage(account_id,scope,epoch,context,basis,result,reason)
+                VALUES('a','sends','new','route1','enumerate','incomplete','hint');
+                """
+            ] {
+                do {
+                    try await db.gateSQL(sql)
+                    Issue.record("Reinvalidation changed the owner of outstanding work")
+                } catch VaultStorageError.constraintViolation { }
+            }
+            try await db.gateSQL("UPDATE scope_coverage SET reason='hint' WHERE account_id='a' AND scope='sends';")
+            try await db.reopen(passphrase: TestDBFactory.makePassphrase())
+            #expect(try await db.gateInt("""
+                SELECT count(*) FROM verification_obligation WHERE account_id='a' AND scope='sends'
+                AND owner_version='s1' AND generation='g1' AND rounds=3 AND eligible=150 AND reservation='busy';
+                """) == 1)
+        }
+    }
+
     @Test func invalidOwnersAndFalseCoverageAreRejected() async throws {
         try await fixture { db in
             try await db.inTransaction { try $0.gateSQL(Self.debt) }
@@ -559,6 +619,8 @@ struct V5StorageGateTests {
                 "INSERT INTO verification_obligation(account_id,command_id,owner_version,generation,due) VALUES ('b',\(id),'s1','check',1);",
                 "INSERT INTO verification_obligation(account_id,command_id,owner_version,generation,due) VALUES ('a',\(id),'stale','check',1);",
                 "UPDATE verification_obligation SET account_id='b';",
+                "DELETE FROM command_intent WHERE account_id='a' AND command_id=\(id);",
+                "UPDATE verification_obligation SET rounds=1, reservation='';",
                 "UPDATE outbox SET folder_id='other' WHERE id=\(id);",
                 "UPDATE outbox SET payload_json='changed' WHERE id=\(id);",
                 "UPDATE outbox SET last_known_revision_date='r2' WHERE id=\(id);",
