@@ -10,13 +10,12 @@ import VaultPrimitives
 private actor NarrowSyncStatusDouble:
     VaultSyncServicing,
     VaultEventServicing,
-    ProjectionHealthServicing,
     FileUploadRecoveryServicing
 {
     private var eventContinuations: [UUID: AsyncStream<VaultSessionEvent>.Continuation] = [:]
 
     var pendingRowsByAccount: [String: [PendingChangeSummary]] = [:]
-    var projectionHealthByAccount: [String: ProjectionHealth] = [:]
+    var requiresFullRefreshByAccount: [String: Bool] = [:]
     var handoffStatusByAccount: [String: PendingAutoFillHandoffStatus] = [:]
     var syncHandler: (@Sendable (String, Bool) async throws -> SyncOutcome)?
     var drainHandler: (@Sendable (String) async throws -> Int)?
@@ -27,8 +26,8 @@ private actor NarrowSyncStatusDouble:
         pendingRowsByAccount[accountID] = rows
     }
 
-    func setProjectionHealth(_ health: ProjectionHealth, for accountID: String) {
-        projectionHealthByAccount[accountID] = health
+    func setRequiresFullRefresh(_ required: Bool, for accountID: String) {
+        requiresFullRefreshByAccount[accountID] = required
     }
 
     func setSyncHandler(_ handler: (@Sendable (String, Bool) async throws -> SyncOutcome)?) {
@@ -89,10 +88,8 @@ private actor NarrowSyncStatusDouble:
         handoffStatusByAccount[accountID] ?? PendingAutoFillHandoffStatus()
     }
 
-    // ProjectionHealthServicing
-    func projectionHealth(accountID: String) async throws -> ProjectionHealth {
-        projectionHealthByAccount[accountID]
-            ?? ProjectionHealth(snapshotPending: false, suggestionsPending: false, requiresFullRefresh: false)
+    func requiresFullRefresh(accountID: String) async throws -> Bool {
+        requiresFullRefreshByAccount[accountID] ?? false
     }
 
     // FileUploadRecoveryServicing
@@ -248,10 +245,7 @@ struct V5ConvergenceSyncAndCapabilityTests {
     @Test("Partial pull is never reported as fully synchronized, and missing watermark survives relaunch")
     func partialPullAndRelaunchRefreshRequired() async throws {
         let double = NarrowSyncStatusDouble()
-        await double.setProjectionHealth(
-            ProjectionHealth(snapshotPending: false, suggestionsPending: false, requiresFullRefresh: true),
-            for: "acct-1"
-        )
+        await double.setRequiresFullRefresh(true, for: "acct-1")
 
         // 1. Fresh relaunch: lastOutcome is nil, durable requiresFullRefresh is true.
         let relaunchedVM = SyncStatusViewModel(core: double)
@@ -283,10 +277,7 @@ struct V5ConvergenceSyncAndCapabilityTests {
 
         // 3. Subsequent clean full sync clears requiresFullRefresh and reports fully synchronized.
         await double.setSyncHandler { accountID, _ in
-            await double.setProjectionHealth(
-                ProjectionHealth(snapshotPending: false, suggestionsPending: false, requiresFullRefresh: false),
-                for: accountID
-            )
+            await double.setRequiresFullRefresh(false, for: accountID)
             return SyncOutcome(
                 skippedUnchanged: false,
                 syncedCiphers: 8,
@@ -410,30 +401,6 @@ struct V5ConvergenceSyncAndCapabilityTests {
         #expect(delivery.totalPendingOutboxCount == 10)
     }
 
-    @Test("Delivery confirmed with local publication behind separates local repair and retries only search index")
-    func publicationLagSeparatedAndTargetedSearchRetry() async throws {
-        let double = NarrowSyncStatusDouble()
-        await double.setProjectionHealth(
-            ProjectionHealth(snapshotPending: true, suggestionsPending: true, requiresFullRefresh: false),
-            for: "acct-1"
-        )
-        await double.setSyncHandler { _, _ in
-            SyncOutcome(skippedUnchanged: false, syncedCiphers: 3, syncedFolders: 1, flushedOutboxOperations: 2)
-        }
-
-        let vm = SyncStatusViewModel(core: double)
-        _ = try await vm.sync(accountID: "acct-1")
-
-        let report = vm.statusReport
-        #expect(report.pull == .completed(syncedCiphers: 3, syncedFolders: 1, deletedCiphers: 0))
-        #expect(report.delivery.isConfirmed == true)
-        #expect(report.delivery.flushedCount == 2)
-        #expect(report.publication.autoFillSnapshotPending == true)
-        #expect(report.publication.systemSuggestionsPending == true)
-        #expect(report.publication.hasAnyLag == true)
-        #expect(report.isFullySynchronized == false)
-    }
-
     @Test("Second window updates on syncCompleted and account switch fences stale sync outcomes")
     func multiWindowObservationAndAccountSwitchFencing() async throws {
         let double = NarrowSyncStatusDouble()
@@ -543,15 +510,11 @@ struct V5ConvergenceSyncAndCapabilityTests {
         let keys = [
             "Partial Sync",
             "Refresh Required",
-            "Updating Device",
             "Up to Date",
             "Some server data could not be confirmed in a previous sync. Permitted local data was kept. Run Full Sync to refresh.",
             "Server data is up to date.",
             "Permitted local data was retained. Retry sync to refresh missing records.",
             "Delivery interrupted before all local changes could be confirmed.",
-            "On-Device Data",
-            "Updating Locally",
-            "Server changes are confirmed, but derived data on this device is still catching up.",
             "Checking server for earlier creation",
             "Saved on this device · Ready to send",
             "Waiting on an earlier change",

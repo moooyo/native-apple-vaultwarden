@@ -181,14 +181,8 @@ private actor Phase7SyncMockCore: VaultCoreServicing {
 @MainActor
 @Suite("Phase 7 — SyncStatusViewModel AutoFill Handoff & Queued Sync")
 struct Phase7HandoffSyncStatusViewModelTests {
-    private static let phase7UnsupportedSources: Set<SyncStatusSource> =
-        SyncStatusSource.projectionHealth.union([.fileUploads])
-
     private static func makeViewModel(core: Phase7SyncMockCore) -> SyncStatusViewModel {
-        SyncStatusViewModel(
-            core: core,
-            unsupportedSources: phase7UnsupportedSources
-        )
+        SyncStatusViewModel(core: core)
     }
 
     @Test("Locked account pending-save prompt surfaces non-sensitive counts and treats unreadable inbox as indeterminate")

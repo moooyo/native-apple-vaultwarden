@@ -7,7 +7,6 @@ import VaultPrimitives
 private actor R20R24Double:
     VaultSyncServicing,
     VaultEventServicing,
-    ProjectionHealthServicing,
     FileUploadRecoveryServicing
 {
     private var continuations: [UUID: AsyncStream<VaultSessionEvent>.Continuation] = [:]
@@ -44,7 +43,6 @@ private actor R20R24Double:
     func resolveOutboxIssue(accountID: String, outboxID: Int64, action: OutboxResolutionAction) async throws {}
     func drainPasskeyHandoffs(accountID: String) async throws -> Int { 0 }
     func pendingAutoFillHandoffStatus(accountID: String) async throws -> PendingAutoFillHandoffStatus { PendingAutoFillHandoffStatus() }
-    func projectionHealth(accountID: String) async throws -> ProjectionHealth { ProjectionHealth(snapshotPending: false, suggestionsPending: false) }
     func pendingFileUploads(accountID: String) async throws -> [PendingFileUpload] { [] }
     func resumeFileUpload(accountID: String, jobID: UUID, repromptPassword: String?) async throws {}
     func discardFileUpload(accountID: String, jobID: UUID) async throws {}
