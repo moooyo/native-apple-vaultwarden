@@ -295,6 +295,7 @@ extension VaultContainer {
 
         var drainedCount = 0
         var changedCipherIDs: [String] = []
+        var temporaryPasskeyIdentitiesToRemove: [PublishedCredentialIdentity] = []
 
         for registration in snapshot.passkeyRegistrations {
             let alreadyCompleted: Bool
@@ -503,11 +504,35 @@ extension VaultContainer {
                 if committed {
                     drainedCount += 1
                     changedCipherIDs.append(entityID)
+                    let tempCipherID = registration.cipherID ?? registration.id
+                    if tempCipherID != entityID {
+                        let tempRecordID = CredentialRecordIdentifier.encode(
+                            accountID: accountID,
+                            cipherID: tempCipherID,
+                            kind: .passkey,
+                            serviceIdentifier: registration.rpId,
+                            user: registration.userName
+                        )
+                        temporaryPasskeyIdentitiesToRemove.append(
+                            PublishedCredentialIdentity(
+                                recordIdentifier: tempRecordID,
+                                kind: .passkey,
+                                serviceIdentifier: registration.rpId,
+                                user: registration.userName,
+                                credentialID: registration.credentialID,
+                                userHandle: registration.userHandle,
+                                rank: 10
+                            )
+                        )
+                    }
                 }
             }
 
         if !changedCipherIDs.isEmpty {
             await postVaultMutationRefresh(accountID: accountID, changedCipherIDs: changedCipherIDs)
+        }
+        if !temporaryPasskeyIdentitiesToRemove.isEmpty {
+            await identityPublisher.applyIncremental(add: [], remove: temporaryPasskeyIdentitiesToRemove)
         }
 
         // Also drain any monotonic WebAuthn `signCount` updates staged by the read-only AutoFill extension.

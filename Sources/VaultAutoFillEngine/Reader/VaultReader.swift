@@ -29,6 +29,9 @@ public actor VaultReader {
 
     private var unlockedLease: AutoFillLeaseRecord?
     private var activeSnapshot: AutoFillSnapshotReader?
+    private var activeEquivalentDomains: EquivalentDomainMatcher = EquivalentDomainMatcher(equivalentDomains: [])
+    private var cachedInboxSnapshot: AutoFillInboxSnapshot?
+    private var cachedInboxAccountID: String?
 
     /// Creates a `VaultReader` backed by an immutable `.ovsnap` `AutoFillSnapshotStore`.
     public init(
@@ -60,13 +63,25 @@ public actor VaultReader {
 
     // MARK: - Unlock & Lock-Free Lease Validation
 
-    /// Validates the active cross-process AutoFill lease, unwraps the account's `UserKey` via
-    /// biometrics, re-validates the lease to close cross-process account-switch/lock races,
-    /// unlocks `VaultKeyring`, opens the immutable `.ovsnap` snapshot using the `UserKey`-derived
-    /// snapshot key, and installs any enabled organization keys from snapshot metadata.
+    /// Returns all currently leased account identifiers ordered with the active account first.
+    public func availableLeasedAccountIDs() async -> [String] {
+        (try? await lease.allActiveLeases().map(\.accountID)) ?? []
+    }
+
+    /// Validates the cross-process AutoFill lease for `targetAccountID` (or the default active
+    /// account when `nil`), unwraps the account's `UserKey` via biometrics, re-validates the
+    /// lease to close cross-process account-switch/lock races, unlocks `VaultKeyring`, opens
+    /// the immutable `.ovsnap` snapshot using the `UserKey`-derived snapshot key, and installs
+    /// any enabled organization keys from snapshot metadata.
     @discardableResult
-    public func unlockWithBiometrics(reason: String) async throws -> String {
-        let initialLease = try await validateLeaseOrFail(expectedAccountID: nil, expectedSessionID: nil)
+    public func unlockWithBiometrics(
+        reason: String,
+        targetAccountID: String? = nil
+    ) async throws -> String {
+        let initialLease = try await validateLeaseOrFail(
+            expectedAccountID: targetAccountID,
+            expectedSessionID: nil
+        )
 
         let userKey: SymmetricCryptoKey
         do {
@@ -82,14 +97,22 @@ public actor VaultReader {
         defer { userKey.erase() }
 
         // Re-validate lease after the interactive biometric prompt to fence against
-        // cross-process lock, sign-out, expiry, or account switch during user interaction.
+        // cross-process lock, sign-out, expiry, or (for untargeted active-account unlock)
+        // an active-account switch during user interaction.
         let confirmedLease = try await validateLeaseOrFail(
-            expectedAccountID: initialLease.accountID,
+            expectedAccountID: targetAccountID,
             expectedSessionID: initialLease.sessionID
         )
+        guard confirmedLease.accountID == initialLease.accountID else {
+            await lock()
+            throw VaultReaderError.leaseRevoked
+        }
 
         activeSnapshot?.close()
         activeSnapshot = nil
+        activeEquivalentDomains = EquivalentDomainMatcher(equivalentDomains: [])
+        cachedInboxSnapshot = nil
+        cachedInboxAccountID = nil
         await keyring.lockAll()
         unlockedLease = nil
 
@@ -123,6 +146,9 @@ public actor VaultReader {
         )
 
         activeSnapshot = snapshot
+        activeEquivalentDomains = EquivalentDomainMatcher(
+            equivalentDomains: snapshot.metadata.equivalentDomains
+        )
         unlockedLease = confirmedLease
         return confirmedLease.accountID
     }
@@ -132,8 +158,48 @@ public actor VaultReader {
     public func lock() async {
         activeSnapshot?.close()
         activeSnapshot = nil
+        activeEquivalentDomains = EquivalentDomainMatcher(equivalentDomains: [])
+        cachedInboxSnapshot = nil
+        cachedInboxAccountID = nil
         unlockedLease = nil
         await keyring.lockAll()
+    }
+
+    func equivalentDomainMatcher() -> EquivalentDomainMatcher {
+        activeEquivalentDomains
+    }
+
+    /// Returns the decrypted `AutoFillEventInbox` snapshot for `accountID`, reusing the
+    /// per-session cache across repeated picker queries/searches until invalidated by a write
+    /// or lock/unlock transition.
+    func cachedPendingInboxSnapshot(
+        accountID: String,
+        forceRefresh: Bool = false
+    ) async throws -> AutoFillInboxSnapshot {
+        if !forceRefresh,
+           let cached = cachedInboxSnapshot,
+           cachedInboxAccountID == accountID {
+            return cached
+        }
+        let fresh: AutoFillInboxSnapshot
+        do {
+            fresh = try await eventInbox.pendingSnapshot(
+                accountID: accountID,
+                keyring: keyring
+            )
+        } catch VaultKeyringError.locked {
+            throw VaultReaderError.locked
+        } catch {
+            throw VaultReaderError.storageError(LogRedaction.redact(String(describing: error)))
+        }
+        cachedInboxSnapshot = fresh
+        cachedInboxAccountID = accountID
+        return fresh
+    }
+
+    func invalidateInboxCache() {
+        cachedInboxSnapshot = nil
+        cachedInboxAccountID = nil
     }
 
     // MARK: - Internal Session & Lease Helpers

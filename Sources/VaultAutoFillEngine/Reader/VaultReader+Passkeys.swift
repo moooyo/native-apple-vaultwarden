@@ -127,12 +127,12 @@ extension VaultReader {
                 defer { keyDER.withUnsafeMutableBytes(SecureBytes.erase) }
 
                 let dbSignCount = Self.parseSignCount(passkey.counter)
-                let stagedSignCount = await eventInbox.pendingSignCount(
-                    accountID: accountID,
+                let signCountKey = AutoFillInboxSnapshot.signCountKey(
                     cipherID: row.id,
-                    credentialID: passkeyCredID,
-                    keyring: keyring
-                ) ?? 0
+                    credentialID: passkeyCredID
+                )
+                let stagedSignCount = (try? await cachedPendingInboxSnapshot(accountID: accountID))?
+                    .passkeySignCounts[signCountKey] ?? 0
                 let effectiveSignCount = max(dbSignCount, stagedSignCount)
                 let assertion = try Self.signPasskeyAssertion(
                     rpID: normalizedRPID,
@@ -154,23 +154,14 @@ extension VaultReader {
                         .passkeySignCount(signCountEvent),
                         keyring: keyring
                     )
+                    invalidateInboxCache()
                 }
                 return assertion
             }
         }
 
         // 2. Fallback to un-drained staged passkey registrations.
-        let pendingSnapshot: AutoFillInboxSnapshot
-        do {
-            pendingSnapshot = try await eventInbox.pendingSnapshot(
-                accountID: accountID,
-                keyring: keyring
-            )
-        } catch VaultKeyringError.locked {
-            throw VaultReaderError.locked
-        } catch {
-            throw VaultReaderError.storageError(LogRedaction.redact(String(describing: error)))
-        }
+        let pendingSnapshot = try await cachedPendingInboxSnapshot(accountID: accountID)
 
         for staged in pendingSnapshot.passkeyRegistrations.reversed() {
             guard let stagedRPID = BlindIndex.normalizeRPID(staged.rpId),
@@ -241,6 +232,7 @@ extension VaultReader {
                     .passkeySignCount(signCountEvent),
                     keyring: keyring
                 )
+                invalidateInboxCache()
             }
             return assertion
         }
@@ -342,6 +334,7 @@ extension VaultReader {
                 lease: lease,
                 expectedSessionID: session.sessionID
             )
+            invalidateInboxCache()
         } catch SecurityBridgeError.authenticationFailed {
             await lock()
             throw VaultReaderError.leaseRevoked
@@ -352,10 +345,19 @@ extension VaultReader {
             throw VaultReaderError.storageError(LogRedaction.redact(String(describing: error)))
         }
 
+        let recordIdentifier = CredentialRecordIdentifier.encode(
+            accountID: accountID,
+            cipherID: stagedID,
+            kind: .passkey,
+            serviceIdentifier: normalizedRPID,
+            user: userName
+        )
+
         return RegisteredPasskeyOutput(
             credentialID: regResult.credentialId,
             attestationObject: regResult.attestationObject,
-            stagedEntryID: stagedUUID
+            stagedEntryID: stagedUUID,
+            recordIdentifier: recordIdentifier
         )
     }
 
@@ -583,17 +585,8 @@ extension VaultReader {
     }
 
     func loadPendingPasskeys(accountID: String) async throws -> [StagedPasskeyRegistration] {
-        do {
-            let snapshot = try await eventInbox.pendingSnapshot(
-                accountID: accountID,
-                keyring: keyring
-            )
-            return snapshot.passkeyRegistrations
-        } catch VaultKeyringError.locked {
-            throw VaultReaderError.locked
-        } catch {
-            throw VaultReaderError.storageError(LogRedaction.redact(String(describing: error)))
-        }
+        let snapshot = try await cachedPendingInboxSnapshot(accountID: accountID)
+        return snapshot.passkeyRegistrations
     }
 
     func makePendingPasskeyCandidate(

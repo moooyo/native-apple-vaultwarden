@@ -704,6 +704,10 @@ public actor SyncEngine {
                 }.sorted()
             }
 
+            let equivalentDomains: [[String]]? = syncResponse.domains.map { domains in
+                EquivalentDomainMatcher(domainsResponse: domains).groups.map { Array($0).sorted() }
+            }
+
             let batch = SyncBatch(
                 accountID: accountID,
                 account: accountRow,
@@ -717,6 +721,7 @@ public actor SyncEngine {
                 attachmentsByCipherID: batchAttachments,
                 blindIndexesByCipherID: batchBlindIndexes,
                 sends: sendsToCache,
+                equivalentDomains: equivalentDomains,
                 syncState: syncStateRow
             )
 

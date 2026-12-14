@@ -10,13 +10,14 @@ extension SyncEngine {
     ///
     /// Uses monotonic generation counters (`accountIdentityEpochs`, `cipherIdentityGenerations`,
     /// `identityWriteGenerations`) for ABA fencing so stale async reads never overwrite newer writes.
+    @discardableResult
     public func publishIncrementalDiff(
         accountID: String,
         changedCipherIDs: [String]
-    ) async {
+    ) async -> Bool {
         let uniqueIDs = Array(Set(changedCipherIDs))
-        guard !uniqueIDs.isEmpty else { return }
-        guard await keyring.isUnlocked(accountID: accountID) else { return }
+        guard !uniqueIDs.isEmpty else { return true }
+        guard await keyring.isUnlocked(accountID: accountID) else { return false }
 
         let capturedEpoch = accountIdentityEpochs[accountID] ?? 0
         _ = bumpIdentityWriteGeneration(for: accountID)
@@ -45,14 +46,14 @@ extension SyncEngine {
             )
         }
 
-        try? await identityPublishCoordinator.run { [self, computedByCipher, capturedEpoch, capturedCipherGens] in
+        return (try? await identityPublishCoordinator.run { [self, computedByCipher, capturedEpoch, capturedCipherGens] in
             await self.commitIncrementalIdentities(
                 accountID: accountID,
                 capturedEpoch: capturedEpoch,
                 capturedCipherGens: capturedCipherGens,
                 computedByCipher: computedByCipher
             )
-        }
+        }) ?? false
     }
 
     /// Seeds `publishedIdentitiesByCipher[accountID][row.id]` from the pre-mutation `row` when
@@ -98,8 +99,9 @@ extension SyncEngine {
 
     /// Recomputes AutoFill credential identities for all active login ciphers of `accountID`,
     /// calling `replaceAll` on first initialization and `applyIncremental` on subsequent syncs.
-    public func publishAllIdentities(accountID: String) async {
-        guard await keyring.isUnlocked(accountID: accountID) else { return }
+    @discardableResult
+    public func publishAllIdentities(accountID: String) async -> Bool {
+        guard await keyring.isUnlocked(accountID: accountID) else { return false }
 
         let capturedEpoch = bumpAccountIdentityEpoch(for: accountID)
         _ = bumpIdentityWriteGeneration(for: accountID)
@@ -115,13 +117,13 @@ extension SyncEngine {
             }
         }
 
-        try? await identityPublishCoordinator.run { [self, newByCipher, capturedEpoch] in
+        return (try? await identityPublishCoordinator.run { [self, newByCipher, capturedEpoch] in
             await self.commitFullIdentities(
                 accountID: accountID,
                 capturedEpoch: capturedEpoch,
                 newByCipher: newByCipher
             )
-        }
+        }) ?? false
     }
 
     /// Removes all published AutoFill credential identities for `accountID` (e.g., on lock or logout)
@@ -157,9 +159,9 @@ extension SyncEngine {
         capturedEpoch: UInt64,
         capturedCipherGens: [String: UInt64],
         computedByCipher: [String: Set<PublishedCredentialIdentity>]
-    ) async {
+    ) async -> Bool {
         guard (accountIdentityEpochs[accountID] ?? 0) == capturedEpoch else {
-            return
+            return false
         }
 
         var currentMap = publishedIdentitiesByCipher[accountID] ?? [:]
@@ -186,49 +188,63 @@ extension SyncEngine {
         let finalAdded = addedSet.subtracting(removedSet)
         let finalRemoved = removedSet.subtracting(addedSet)
 
-        publishedIdentitiesByCipher[accountID] = currentMap
+        if finalAdded.isEmpty && finalRemoved.isEmpty {
+            publishedIdentitiesByCipher[accountID] = currentMap
+            return true
+        }
 
-        guard !finalAdded.isEmpty || !finalRemoved.isEmpty else { return }
-
-        await identityPublisher.applyIncremental(
+        let succeeded = await identityPublisher.applyIncrementalReturningSuccess(
             add: Self.sortedIdentities(finalAdded),
             remove: Self.sortedIdentities(finalRemoved)
         )
+        guard succeeded else { return false }
+        publishedIdentitiesByCipher[accountID] = currentMap
+        return true
     }
 
     private func commitFullIdentities(
         accountID: String,
         capturedEpoch: UInt64,
         newByCipher: [String: Set<PublishedCredentialIdentity>]
-    ) async {
+    ) async -> Bool {
         guard (accountIdentityEpochs[accountID] ?? 0) == capturedEpoch else {
-            return
+            return false
         }
 
         let isFirstInit = !initializedIdentityAccounts.contains(accountID)
         let hadOtherAccounts = publishedIdentitiesByCipher.keys.contains { $0 != accountID }
         let oldByCipher = publishedIdentitiesByCipher[accountID] ?? [:]
 
-        publishedIdentitiesByCipher[accountID] = newByCipher
-        initializedIdentityAccounts.insert(accountID)
-
         let newSet = Set(newByCipher.values.flatMap { $0 })
 
         if isFirstInit && !hadOtherAccounts {
-            await identityPublisher.replaceAll(Self.sortedIdentities(newSet))
-            return
+            let succeeded = await identityPublisher.replaceAllReturningSuccess(
+                Self.sortedIdentities(newSet)
+            )
+            guard succeeded else { return false }
+            publishedIdentitiesByCipher[accountID] = newByCipher
+            initializedIdentityAccounts.insert(accountID)
+            return true
         }
 
         let oldSet = Set(oldByCipher.values.flatMap { $0 })
         let added = newSet.subtracting(oldSet)
         let removed = oldSet.subtracting(newSet)
 
-        guard !added.isEmpty || !removed.isEmpty else { return }
+        if added.isEmpty && removed.isEmpty {
+            publishedIdentitiesByCipher[accountID] = newByCipher
+            initializedIdentityAccounts.insert(accountID)
+            return true
+        }
 
-        await identityPublisher.applyIncremental(
+        let succeeded = await identityPublisher.applyIncrementalReturningSuccess(
             add: Self.sortedIdentities(added),
             remove: Self.sortedIdentities(removed)
         )
+        guard succeeded else { return false }
+        publishedIdentitiesByCipher[accountID] = newByCipher
+        initializedIdentityAccounts.insert(accountID)
+        return true
     }
 
     private func commitClearIdentities(

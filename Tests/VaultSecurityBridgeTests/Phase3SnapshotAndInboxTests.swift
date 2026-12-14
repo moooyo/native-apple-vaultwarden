@@ -93,31 +93,39 @@ struct Phase3SnapshotAndInboxTests {
         #expect(gen2 == 2)
         #expect(try await watermarkStore.minimumGeneration(for: accountID) == 2)
 
-        // Verify snap-1.ovsnap is still retained (current + 1 previous), then rewrite `current` back to gen 1.
+        // Verify base-1.ovsnap is still retained (current + 1 previous), then rewrite `manifest.json` back to gen 1.
         let acctDir = try accountDirectory(in: dir)
-        let pointerURL = acctDir.appendingPathComponent("current")
-        let snap1URL = acctDir.appendingPathComponent("snap-1.ovsnap")
+        let manifestURL = acctDir.appendingPathComponent("manifest.json")
+        let snap1URL = acctDir.appendingPathComponent("base-1.ovsnap")
         #expect(FileManager.default.fileExists(atPath: snap1URL.path))
 
-        let rolledBackPointer = Data("{\"version\":1,\"generation\":1,\"filename\":\"snap-1.ovsnap\"}".utf8)
-        try rolledBackPointer.write(to: pointerURL, options: .atomic)
+        let rolledBackManifest = Data(
+            """
+            {"version":3,"baseGeneration":1,"generation":1,"baseFilename":"base-1.ovsnap","baseByteLength":1024,"deltas":[],"retainedDeltaFilenames":[]}
+            """.utf8
+        )
+        try rolledBackManifest.write(to: manifestURL, options: .atomic)
 
         // openSnapshot MUST reject rolled-back generation 1 when watermark is 2.
         await #expect(throws: SecurityBridgeError.invalidHandoffEnvelope) {
             _ = try await store.openSnapshot(accountID: accountID, snapshotKey: snapKey)
         }
 
-        // Even if the attacker lies in `current` claiming generation 2 while pointing to snap-1.ovsnap,
-        // authenticated header generation (1) != pointer generation (2) MUST be rejected.
-        let spoofedPointer = Data("{\"version\":1,\"generation\":2,\"filename\":\"snap-1.ovsnap\"}".utf8)
-        try spoofedPointer.write(to: pointerURL, options: .atomic)
+        // Even if the attacker lies in `manifest.json` claiming generation 2 while pointing to base-1.ovsnap,
+        // authenticated header generation (1) != manifest baseGeneration (2) MUST be rejected.
+        let spoofedManifest = Data(
+            """
+            {"version":3,"baseGeneration":2,"generation":2,"baseFilename":"base-1.ovsnap","baseByteLength":1024,"deltas":[],"retainedDeltaFilenames":[]}
+            """.utf8
+        )
+        try spoofedManifest.write(to: manifestURL, options: .atomic)
 
         await #expect(throws: SecurityBridgeError.invalidHandoffEnvelope) {
             _ = try await store.openSnapshot(accountID: accountID, snapshotKey: snapKey)
         }
 
-        // Deleting `current` must NEVER reset generation back to 1; next publish MUST advance to 3.
-        try FileManager.default.removeItem(at: pointerURL)
+        // Deleting `manifest.json` must NEVER reset generation back to 1; next publish MUST advance to 3.
+        try FileManager.default.removeItem(at: manifestURL)
         #expect(await store.hasSnapshot(accountID: accountID) == false)
 
         let gen3 = try await store.publish(
@@ -223,8 +231,8 @@ struct Phase3SnapshotAndInboxTests {
         #expect(gen2 == 2)
 
         let acctDir = try accountDirectory(in: dir)
-        let snap1Data = try Data(contentsOf: acctDir.appendingPathComponent("snap-1.ovsnap"))
-        let snap2URL = acctDir.appendingPathComponent("snap-2.ovsnap")
+        let snap1Data = try Data(contentsOf: acctDir.appendingPathComponent("base-1.ovsnap"))
+        let snap2URL = acctDir.appendingPathComponent("base-2.ovsnap")
         let snap2Data = try Data(contentsOf: snap2URL)
 
         #expect(snap1Data.count >= 96)
@@ -414,21 +422,12 @@ struct Phase3SnapshotAndInboxTests {
                     credentialID: credentialID,
                     signCount: count,
                     updatedAt: baseTime.addingTimeInterval(TimeInterval(count))
-                ))
+                )),
+                keyring: keyring
             )
         }
 
-        // Verify strictly 1 deterministic `sc-*.ovevt` file exists on disk.
-        let accountDir = dir.appendingPathComponent(AutoFillEventInbox.accountTag(for: accountID), isDirectory: true)
-        let eventFiles = try FileManager.default.contentsOfDirectory(
-            at: accountDir,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        ).filter { $0.pathExtension == AutoFillEventInbox.fileExtension }
-        #expect(eventFiles.count == 1)
-        #expect(eventFiles[0].lastPathComponent.hasPrefix("sc-"))
-
-        // An out-of-order lower write when unlocked must not regress the stored max counter.
+        // An out-of-order lower write must not regress the coalesced max counter.
         try await inbox.append(
             .passkeySignCount(StagedPasskeySignCount(
                 accountID: accountID,
@@ -448,12 +447,42 @@ struct Phase3SnapshotAndInboxTests {
         #expect(snap.quarantinedCount == 0)
         #expect(snap.unreadableCount == 0)
 
-        // Acknowledging via `signCountEventIDsByKey` removes the coalesced file cleanly.
+        // Opportunistic compaction leaves strictly 1 surviving unique-UUID file (the max=600 winner).
+        let accountDir = dir.appendingPathComponent(AutoFillEventInbox.accountTag(for: accountID), isDirectory: true)
+        let eventFiles = try FileManager.default.contentsOfDirectory(
+            at: accountDir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ).filter { $0.pathExtension == AutoFillEventInbox.fileExtension }
+        #expect(eventFiles.count == 1)
+        #expect(!eventFiles[0].lastPathComponent.hasPrefix("sc-"))
+
+        // Concurrent append of signCount=601 while host app holds snapshot(600) and then
+        // acknowledges snapshot(600)'s event IDs MUST NOT delete signCount=601.
+        try await inbox.append(
+            .passkeySignCount(StagedPasskeySignCount(
+                accountID: accountID,
+                cipherID: "cipher-passkey-1",
+                credentialID: credentialID,
+                signCount: 601,
+                updatedAt: baseTime.addingTimeInterval(601)
+            )),
+            keyring: keyring
+        )
+
+        // Acknowledging snapshot(600)'s event IDs removes only 600, preserving 601.
         let ackIDs = try #require(snap.signCountEventIDsByKey[key])
         await inbox.acknowledge(ids: ackIDs, accountID: accountID)
         let afterAck = try await inbox.pendingSnapshot(accountID: accountID, keyring: keyring)
-        #expect(afterAck.passkeySignCountUpdates.isEmpty)
-        #expect(afterAck.passkeySignCounts.isEmpty)
+        #expect(afterAck.passkeySignCounts[key] == 601)
+        #expect(afterAck.passkeySignCountUpdates.count == 1)
+
+        // Acknowledging 601's event ID leaves the inbox completely empty.
+        let ackIDs601 = try #require(afterAck.signCountEventIDsByKey[key])
+        await inbox.acknowledge(ids: ackIDs601, accountID: accountID)
+        let afterFinalAck = try await inbox.pendingSnapshot(accountID: accountID, keyring: keyring)
+        #expect(afterFinalAck.passkeySignCountUpdates.isEmpty)
+        #expect(afterFinalAck.passkeySignCounts.isEmpty)
     }
 
     @Test("Multi-generation AutoFillWriteOnlyBox retains prior private keys across rotations and rejects transient overwrite")

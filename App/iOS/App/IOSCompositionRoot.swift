@@ -1,3 +1,4 @@
+import BackgroundTasks
 import Foundation
 import Observation
 import os
@@ -58,9 +59,11 @@ final class IOSCompositionRoot {
     private var foregroundTimeoutTask: Task<Void, Never>?
     private var lastAutoSyncedGeneration: UUID?
     private var notificationObservers: [any NSObjectProtocol] = []
+    private var hasRegisteredBackgroundInboxTask: Bool = false
 
     init() {
         Self.cleanupTemporaryStagingDirectories()
+        registerBackgroundInboxDrainTaskIfNeeded()
         notificationObservers = [
             NotificationCenter.default.addObserver(
                 forName: UIApplication.protectedDataWillBecomeUnavailableNotification,
@@ -267,6 +270,106 @@ final class IOSCompositionRoot {
                 "Failed to suspend SQLCipher on background entry: \(LogRedaction.redact(error.localizedDescription), privacy: .public)"
             )
         }
+
+        if let sessionModel, sessionModel.activeAccount != nil {
+            scheduleBackgroundInboxDrainTask()
+        }
+    }
+
+    // MARK: - iOS Background Inbox Drain (`BGProcessingTask`)
+
+    private func registerBackgroundInboxDrainTaskIfNeeded() {
+        guard !hasRegisteredBackgroundInboxTask else { return }
+        hasRegisteredBackgroundInboxTask = true
+        let identifier = OpenVaultConstants.BackgroundTask.inboxSyncIdentifier
+        BGTaskScheduler.shared.register(forTaskWithIdentifier: identifier, using: nil) { [weak self] task in
+            guard let processingTask = task as? BGProcessingTask else {
+                task.setTaskCompleted(success: false)
+                return
+            }
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    processingTask.setTaskCompleted(success: false)
+                    return
+                }
+                await self.handleBackgroundInboxDrainTask(processingTask)
+            }
+        }
+    }
+
+    private func scheduleBackgroundInboxDrainTask() {
+        let request = BGProcessingTaskRequest(
+            identifier: OpenVaultConstants.BackgroundTask.inboxSyncIdentifier
+        )
+        request.requiresNetworkConnectivity = false
+        request.requiresExternalPower = false
+        request.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
+        try? BGTaskScheduler.shared.submit(request)
+    }
+
+    private func handleBackgroundInboxDrainTask(_ task: BGProcessingTask) async {
+        // Schedule the next periodic drain check before doing bounded work.
+        scheduleBackgroundInboxDrainTask()
+
+        guard let container,
+              let sessionModel,
+              case .unlocked(let account) = sessionModel.phase,
+              let databaseKeyProvider,
+              let databaseURL else {
+            // Never bypass lock state when `VaultKeyring` is locked in background.
+            task.setTaskCompleted(success: true)
+            return
+        }
+
+        let drainTask = Task<Bool, Never> { @MainActor [weak self] in
+            guard let self else { return false }
+            let wasSuspended = self.isDatabaseSuspended
+            if wasSuspended {
+                do {
+                    var passphrase = try await self.loadDatabasePassphraseForResume(
+                        provider: databaseKeyProvider,
+                        databaseURL: databaseURL
+                    )
+                    defer { passphrase.withUnsafeMutableBytes(SecureBytes.erase) }
+                    try await container.resumeFromBackground(passphrase: passphrase)
+                    self.isDatabaseSuspended = false
+                } catch {
+                    return false
+                }
+            }
+
+            defer {
+                if !self.hasForegroundScene && !self.isDatabaseSuspended {
+                    Task { @MainActor [weak self] in
+                        guard let self, !self.hasForegroundScene, !self.isDatabaseSuspended else { return }
+                        if (try? await container.suspendForBackground()) != nil {
+                            self.isDatabaseSuspended = true
+                        }
+                    }
+                }
+            }
+
+            guard !Task.isCancelled else { return false }
+            _ = try? await container.drainPasskeyHandoffs(accountID: account.id)
+            if !self.hasForegroundScene && !self.isDatabaseSuspended {
+                if (try? await container.suspendForBackground()) != nil {
+                    self.isDatabaseSuspended = true
+                }
+            }
+            return !Task.isCancelled
+        }
+
+        task.expirationHandler = {
+            drainTask.cancel()
+        }
+
+        let succeeded = await drainTask.value
+        if !hasForegroundScene && !isDatabaseSuspended {
+            if (try? await container.suspendForBackground()) != nil {
+                isDatabaseSuspended = true
+            }
+        }
+        task.setTaskCompleted(success: succeeded)
     }
 
     /// Reopens SQLCipher if suspended, evaluates monotonic elapsed background time against

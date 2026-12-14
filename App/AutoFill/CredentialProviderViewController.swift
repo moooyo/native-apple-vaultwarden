@@ -80,9 +80,11 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         activeTask = Task { [weak self] in
             guard let self else { return }
             do {
+                let targetAccountID = await resolveTargetAccountID(for: credentialRequest)
                 let reader = try await environment.makeReader()
                 _ = try await reader.unlockWithBiometrics(
-                    reason: String(localized: "Authenticate to fill your saved credential.")
+                    reason: String(localized: "Authenticate to fill your saved credential."),
+                    targetAccountID: targetAccountID
                 )
 
                 switch credentialRequest {
@@ -197,6 +199,13 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                     supportedAlgorithms: algorithms.isEmpty ? [.es256] : algorithms,
                     excludedCredentialIDs: excluded
                 )
+                await Self.publishSavedPasskeyIdentityBestEffort(
+                    relyingParty: identity.relyingPartyIdentifier,
+                    userName: identity.userName,
+                    userHandle: identity.userHandle,
+                    credentialID: output.credentialID,
+                    recordIdentifier: output.recordIdentifier
+                )
                 let credential = ASPasskeyRegistrationCredential(
                     relyingParty: identity.relyingPartyIdentifier,
                     clientDataHash: request.clientDataHash,
@@ -240,23 +249,27 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 }
 
                 let lease = await environment.makeLease()
-                guard let activeLease = try await lease.activeLease() else {
+                let activeLeases = try await lease.allActiveLeases()
+                guard !activeLeases.isEmpty else {
                     cancelSilently(code: .failed)
                     return
                 }
 
                 let excluded = (registrationRequest.excludedCredentials ?? []).map(\.credentialID)
                 let ticketStore = await environment.makeConditionalTicketStore()
-                let consumption = await ticketStore.consumeMatching(
-                    accountID: activeLease.accountID,
-                    sessionID: activeLease.sessionID,
+                guard let matched = await ticketStore.validateMatchingAcrossLeases(
+                    leases: activeLeases,
                     rpID: normalizedRPID,
                     userName: identity.userName,
                     excludedCredentialIDs: excluded
-                )
+                ) else {
+                    cancelSilently(code: .failed)
+                    return
+                }
 
+                let activeLease = matched.lease
                 let ticket: ConditionalPasskeyUpgradeTicket
-                switch consumption {
+                switch matched.consumption {
                 case .matched(let matchedTicket):
                     ticket = matchedTicket
                 case .matchedExcludedCredential:
@@ -307,12 +320,29 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                     creationDate: Date()
                 )
 
-                // Durably stage via write-only ECIES public key BEFORE returning attestationObject.
+                // Durably stage via write-only ECIES public key BEFORE consuming the ticket or
+                // returning attestationObject so transient staging errors never burn the ticket.
                 let inbox = try await environment.makeEventInbox()
                 try await inbox.append(
                     .passkeyRegistered(staged),
                     lease: lease,
                     expectedSessionID: activeLease.sessionID
+                )
+                await ticketStore.consume(ticketID: ticket.id)
+
+                let passkeyRecordID = CredentialRecordIdentifier.encode(
+                    accountID: activeLease.accountID,
+                    cipherID: ticket.cipherID,
+                    kind: .passkey,
+                    serviceIdentifier: normalizedRPID,
+                    user: identity.userName
+                )
+                await Self.publishSavedPasskeyIdentityBestEffort(
+                    relyingParty: normalizedRPID,
+                    userName: identity.userName,
+                    userHandle: identity.userHandle,
+                    credentialID: regResult.credentialId,
+                    recordIdentifier: passkeyRecordID
                 )
 
                 let credential = ASPasskeyRegistrationCredential(
@@ -400,12 +430,15 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
 
             let writeTask = Task.detached(priority: .userInitiated) {
                 let lease = await env.makeLease()
-                guard let activeLease = try? await lease.activeLease(),
+                guard let activeLeases = try? await lease.allActiveLeases(),
+                      !activeLeases.isEmpty,
                       let inbox = try? await env.makeEventInbox() else {
                     return
                 }
-                let staged = StagedCredentialUpdate(accountID: activeLease.accountID, event: event)
-                try? await inbox.append(.credentialUpdated(staged))
+                for activeLease in activeLeases {
+                    let staged = StagedCredentialUpdate(accountID: activeLease.accountID, event: event)
+                    try? await inbox.append(.credentialUpdated(staged))
+                }
             }
 
             let timeoutTask = Task.detached(priority: .utility) {
@@ -835,6 +868,75 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
             return false
         }
         return normalizedCandidate == normalizedRequested
+    }
+
+    private func resolveTargetAccountID(
+        for credentialRequest: any ASCredentialRequest
+    ) async -> String? {
+        let lease = await environment.makeLease()
+        switch credentialRequest {
+        case let passwordRequest as ASPasswordCredentialRequest:
+            guard let identity = passwordRequest.credentialIdentity as? ASPasswordCredentialIdentity,
+                  let recordID = identity.recordIdentifier else {
+                return nil
+            }
+            return await lease.resolveTargetLease(
+                recordIdentifier: recordID,
+                kind: .password,
+                serviceIdentifier: identity.serviceIdentifier.identifier,
+                user: identity.user
+            )?.accountID
+
+        case let passkeyRequest as ASPasskeyCredentialRequest:
+            guard let identity = passkeyRequest.credentialIdentity as? ASPasskeyCredentialIdentity,
+                  let recordID = identity.recordIdentifier else {
+                return nil
+            }
+            return await lease.resolveTargetLease(
+                recordIdentifier: recordID,
+                kind: .passkey,
+                serviceIdentifier: identity.relyingPartyIdentifier,
+                user: identity.userName
+            )?.accountID
+
+        case let otpRequest as ASOneTimeCodeCredentialRequest:
+            guard let identity = otpRequest.credentialIdentity as? ASOneTimeCodeCredentialIdentity,
+                  let recordID = identity.recordIdentifier else {
+                return nil
+            }
+            return await lease.resolveTargetLease(
+                recordIdentifier: recordID,
+                kind: .oneTimeCode,
+                serviceIdentifier: identity.serviceIdentifier.identifier,
+                user: identity.label
+            )?.accountID
+
+        default:
+            return nil
+        }
+    }
+
+    private static func publishSavedPasskeyIdentityBestEffort(
+        relyingParty: String,
+        userName: String,
+        userHandle: Data,
+        credentialID: Data,
+        recordIdentifier: String
+    ) async {
+        guard !recordIdentifier.isEmpty else { return }
+        let store = ASCredentialIdentityStore.shared
+        let state = await store.state()
+        guard state.isEnabled, state.supportsIncrementalUpdates else { return }
+
+        let identity = ASPasskeyCredentialIdentity(
+            relyingPartyIdentifier: relyingParty,
+            userName: userName,
+            credentialID: credentialID,
+            userHandle: userHandle,
+            recordIdentifier: recordIdentifier
+        )
+        identity.rank = 10
+        try? await store.saveCredentialIdentities([identity])
     }
 
     private static func shouldCopyTOTPOnFill() -> Bool {

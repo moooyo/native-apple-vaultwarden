@@ -4,7 +4,7 @@ import os
 import VaultPrimitives
 
 /// Value-type representation of a credential identity published to the system AutoFill store.
-public struct PublishedCredentialIdentity: Sendable, Equatable, Hashable {
+public struct PublishedCredentialIdentity: Sendable, Equatable, Hashable, Codable {
     /// Opaque v4 account-bound record identifier produced by `CredentialRecordIdentifier.encode`.
     public let recordIdentifier: String
     /// Credential kind (`.password`, `.oneTimeCode`, or `.passkey`).
@@ -103,11 +103,34 @@ public struct NoopCredentialIdentityPublisher: CredentialIdentityPublishing {
 /// identities during cold-launch incremental edits before the first full sync completes.
 public actor MultiAccountIdentityCoordinator {
     private let underlying: any CredentialIdentityPublishing
+    private let coldLaunchSeedProvider: (@Sendable () async -> [String: Set<PublishedCredentialIdentity>])?
+    private let onAccountIdentitiesCommitted: (@Sendable (String, Set<PublishedCredentialIdentity>) async -> Void)?
+    private let onAccountIdentitiesCleared: (@Sendable (String) async -> Void)?
     private var identitiesByAccount: [String: Set<PublishedCredentialIdentity>] = [:]
     private var hasInitializedStore: Bool = false
+    private var hasHydratedColdLaunchSeed: Bool = false
 
-    public init(underlying: any CredentialIdentityPublishing) {
+    public init(
+        underlying: any CredentialIdentityPublishing,
+        coldLaunchSeedProvider: (@Sendable () async -> [String: Set<PublishedCredentialIdentity>])? = nil,
+        onAccountIdentitiesCommitted: (@Sendable (String, Set<PublishedCredentialIdentity>) async -> Void)? = nil,
+        onAccountIdentitiesCleared: (@Sendable (String) async -> Void)? = nil
+    ) {
         self.underlying = underlying
+        self.coldLaunchSeedProvider = coldLaunchSeedProvider
+        self.onAccountIdentitiesCommitted = onAccountIdentitiesCommitted
+        self.onAccountIdentitiesCleared = onAccountIdentitiesCleared
+    }
+
+    private func hydrateColdLaunchSeedIfNeeded() async {
+        guard !hasHydratedColdLaunchSeed, let provider = coldLaunchSeedProvider else {
+            return
+        }
+        hasHydratedColdLaunchSeed = true
+        let persisted = await provider()
+        for (accountID, items) in persisted where identitiesByAccount[accountID] == nil {
+            identitiesByAccount[accountID] = items
+        }
     }
 
     var isStoreInitializedForTesting: Bool {
@@ -125,6 +148,7 @@ public actor MultiAccountIdentityCoordinator {
 
     @discardableResult
     func replaceAccount(_ accountID: String, with identities: [PublishedCredentialIdentity]) async -> Bool {
+        await hydrateColdLaunchSeedIfNeeded()
         let newSet = Set(identities)
         let oldSet = identitiesByAccount[accountID] ?? []
 
@@ -136,6 +160,7 @@ public actor MultiAccountIdentityCoordinator {
             guard succeeded else { return false }
             identitiesByAccount[accountID] = newSet
             hasInitializedStore = true
+            await onAccountIdentitiesCommitted?(accountID, newSet)
             return true
         }
 
@@ -144,6 +169,7 @@ public actor MultiAccountIdentityCoordinator {
         let removed = oldSet.subtracting(newSet).subtracting(otherUnion)
         if added.isEmpty && removed.isEmpty {
             identitiesByAccount[accountID] = newSet
+            await onAccountIdentitiesCommitted?(accountID, newSet)
             return true
         }
         let succeeded = await underlying.applyIncrementalReturningSuccess(
@@ -152,6 +178,7 @@ public actor MultiAccountIdentityCoordinator {
         )
         guard succeeded else { return false }
         identitiesByAccount[accountID] = newSet
+        await onAccountIdentitiesCommitted?(accountID, newSet)
         return true
     }
 
@@ -162,6 +189,7 @@ public actor MultiAccountIdentityCoordinator {
         remove: [PublishedCredentialIdentity]
     ) async -> Bool {
         guard !add.isEmpty || !remove.isEmpty else { return true }
+        await hydrateColdLaunchSeedIfNeeded()
 
         // On cold launch before the first full sync (`!hasInitializedStore`), NEVER call
         // `replaceAll` with just a single mutated cipher — apply the incremental diff directly
@@ -180,6 +208,7 @@ public actor MultiAccountIdentityCoordinator {
             updated.subtract(remove)
             updated.formUnion(add)
             identitiesByAccount[accountID] = updated
+            await onAccountIdentitiesCommitted?(accountID, updated)
             return true
         }
 
@@ -193,6 +222,7 @@ public actor MultiAccountIdentityCoordinator {
         let effectiveRemoved = oldSet.subtracting(nextSet).subtracting(otherUnion)
         if effectiveAdded.isEmpty && effectiveRemoved.isEmpty {
             identitiesByAccount[accountID] = nextSet
+            await onAccountIdentitiesCommitted?(accountID, nextSet)
             return true
         }
         let succeeded = await underlying.applyIncrementalReturningSuccess(
@@ -204,6 +234,7 @@ public actor MultiAccountIdentityCoordinator {
         updated.subtract(remove)
         updated.formUnion(add)
         identitiesByAccount[accountID] = updated
+        await onAccountIdentitiesCommitted?(accountID, updated)
         return true
     }
 
@@ -215,6 +246,7 @@ public actor MultiAccountIdentityCoordinator {
 
     @discardableResult
     func clearAccountReturningSuccess(_ accountID: String) async -> Bool {
+        await hydrateColdLaunchSeedIfNeeded()
         let removedForAccount = identitiesByAccount[accountID] ?? []
         let hasOtherAccounts = identitiesByAccount.keys.contains { $0 != accountID }
 
@@ -223,6 +255,7 @@ public actor MultiAccountIdentityCoordinator {
             guard succeeded else { return false }
             identitiesByAccount.removeValue(forKey: accountID)
             hasInitializedStore = false
+            await onAccountIdentitiesCleared?(accountID)
             return true
         }
 
@@ -230,6 +263,7 @@ public actor MultiAccountIdentityCoordinator {
         let effectiveRemoved = removedForAccount.subtracting(remainingUnion)
         if effectiveRemoved.isEmpty {
             identitiesByAccount.removeValue(forKey: accountID)
+            await onAccountIdentitiesCleared?(accountID)
             return true
         }
         let succeeded = await underlying.applyIncrementalReturningSuccess(
@@ -238,6 +272,7 @@ public actor MultiAccountIdentityCoordinator {
         )
         guard succeeded else { return false }
         identitiesByAccount.removeValue(forKey: accountID)
+        await onAccountIdentitiesCleared?(accountID)
         return true
     }
 

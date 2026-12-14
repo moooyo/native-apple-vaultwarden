@@ -5,7 +5,7 @@ import VaultPrimitives
 /// Deterministic `PRAGMA user_version`-driven schema migration engine for `VaultDatabase`.
 public enum SchemaMigrations {
     /// Current schema version expected by `VaultStorage`.
-    public static let currentVersion: Int = 7
+    public static let currentVersion: Int = 8
 
     /// Reads the database's `PRAGMA user_version`.
     static func userVersion(of db: OpaquePointer) throws -> Int {
@@ -58,6 +58,8 @@ public enum SchemaMigrations {
                 try applyV6Schema(db)
             case 7:
                 try applyV7Schema(db)
+            case 8:
+                try applyV8Schema(db)
             default:
                 throw VaultStorageError.migrationFailed(version, "Unknown migration version \(version)")
             }
@@ -465,5 +467,28 @@ public enum SchemaMigrations {
         );
         """
         try VaultDatabase.exec(db, projectionControlDDL)
+    }
+
+    /// V8 schema upgrade:
+    /// - Persists per-account published OS AutoFill credential identities inside the app-private
+    ///   SQLCipher database so cold-launch `replaceAll` for one unlocked account preserves
+    ///   already-published QuickType identities belonging to other signed-in (even locked) accounts.
+    /// - Persists per-account Bitwarden equivalent-domain groups from `/api/sync` so `.ovsnap v3`
+    ///   snapshots propagate them into `VaultReader`'s `EquivalentDomainMatcher`.
+    private static func applyV8Schema(_ db: OpaquePointer) throws {
+        let ddl = """
+        CREATE TABLE IF NOT EXISTS published_credential_identities (
+            account_id TEXT PRIMARY KEY NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+            payload_json BLOB NOT NULL,
+            updated_at REAL NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS account_equivalent_domains (
+            account_id TEXT PRIMARY KEY NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+            domains_json BLOB NOT NULL,
+            updated_at REAL NOT NULL DEFAULT 0
+        );
+        """
+        try VaultDatabase.exec(db, ddl)
     }
 }

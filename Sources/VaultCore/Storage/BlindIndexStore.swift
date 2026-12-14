@@ -176,6 +176,33 @@ extension VaultDatabase {
         return results
     }
 
+    /// Returns all blind-index entries belonging to a single `(accountID, cipherID)` for O(1)
+    /// incremental `.ovdel v3` snapshot delta publishing.
+    public func blindIndexes(
+        accountID: String,
+        cipherID: String
+    ) throws -> [(cipherID: String, scope: BlindIndexScope, tokenHash: Data)] {
+        let sql = """
+        SELECT scope, token_hash
+        FROM cipher_blind_index
+        WHERE account_id = ?1 AND cipher_id = ?2;
+        """
+        let stmt = try prepare(sql)
+        try stmt.bind(accountID, at: 1)
+        try stmt.bind(cipherID, at: 2)
+        var results: [(cipherID: String, scope: BlindIndexScope, tokenHash: Data)] = []
+        while try stmt.step() == .row {
+            guard let rawScope = stmt.text(at: 0),
+                  let scope = BlindIndexScope(rawValue: rawScope),
+                  let tokenHash = stmt.data(at: 1),
+                  tokenHash.count == 16 else {
+                continue
+            }
+            results.append((cipherID: cipherID, scope: scope, tokenHash: tokenHash))
+        }
+        return results
+    }
+
     private func deduplicatedTokens(_ tokens: [Data]) -> [Data] {
         var seen = Set<Data>()
         var result: [Data] = []

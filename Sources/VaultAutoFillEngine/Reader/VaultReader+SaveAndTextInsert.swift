@@ -125,6 +125,7 @@ extension VaultReader {
             guard row.edit, row.reprompt == 0 else {
                 throw row.reprompt != 0 ? VaultReaderError.repromptRequired : VaultReaderError.invalidCredentialMaterial
             }
+            let equivalentMatcher = equivalentDomainMatcher()
             let uris = detail.login?.uris ?? []
             let matchesDomain = uris.contains { uri in
                 guard uri.match != .never,
@@ -134,6 +135,7 @@ extension VaultReader {
                 if let normalizedTarget {
                     return candidate.host == normalizedTarget.host
                         || candidate.registrableDomain == normalizedTarget.registrableDomain
+                        || equivalentMatcher.areEquivalent(candidate.registrableDomain, normalizedTarget.registrableDomain)
                 }
                 return candidate.host == normalizedHost
             }
@@ -160,6 +162,7 @@ extension VaultReader {
                 lease: lease,
                 expectedSessionID: session.sessionID
             )
+            invalidateInboxCache()
         } catch SecurityBridgeError.authenticationFailed {
             await lock()
             throw VaultReaderError.leaseRevoked
@@ -378,10 +381,7 @@ extension VaultReader {
     }
 
     func loadConfirmedPasswordSaves(accountID: String) async -> [StagedPasswordSave] {
-        guard let snapshot = try? await eventInbox.pendingSnapshot(
-            accountID: accountID,
-            keyring: keyring
-        ) else {
+        guard let snapshot = try? await cachedPendingInboxSnapshot(accountID: accountID) else {
             return []
         }
         return snapshot.confirmedPasswordSaves
@@ -957,7 +957,8 @@ extension VaultReader {
         detail: PlaintextCipher,
         login: PlaintextLogin,
         serviceIdentifier: String,
-        user: String
+        user: String,
+        equivalentDomains: EquivalentDomainMatcher? = nil
     ) -> Bool {
         let liveUsername = login.username ?? ""
         let trimmedUsername = liveUsername.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -980,7 +981,8 @@ extension VaultReader {
         return bestMatchingURI(
             in: uriMetadata,
             queryRaw: serviceIdentifier,
-            queryNormalized: serviceNormalized
+            queryNormalized: serviceNormalized,
+            equivalentDomains: equivalentDomains
         ) != nil
     }
 

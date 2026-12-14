@@ -148,15 +148,18 @@ public struct RegisteredPasskeyOutput: Sendable, Equatable {
     public let credentialID: Data
     public let attestationObject: Data
     public let stagedEntryID: UUID
+    public let recordIdentifier: String
 
     public init(
         credentialID: Data,
         attestationObject: Data,
-        stagedEntryID: UUID
+        stagedEntryID: UUID,
+        recordIdentifier: String = ""
     ) {
         self.credentialID = credentialID
         self.attestationObject = attestationObject
         self.stagedEntryID = stagedEntryID
+        self.recordIdentifier = recordIdentifier
     }
 }
 

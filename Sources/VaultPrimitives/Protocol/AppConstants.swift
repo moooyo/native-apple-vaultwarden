@@ -60,6 +60,14 @@ public enum OpenVaultConstants {
         return "dev.moooyo.openvault"
     }
 
+    /// Background task identifiers registered by the iOS app shell.
+    public enum BackgroundTask {
+        public static var inboxSyncIdentifier: String {
+            let bundleID = Bundle.main.bundleIdentifier ?? "dev.moooyo.openvault"
+            return "\(bundleID).inbox-sync"
+        }
+    }
+
     /// Default server URL; empty requires the user to configure their self-hosted server.
     public static let defaultServerURL = ""
 

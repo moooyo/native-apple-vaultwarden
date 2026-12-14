@@ -61,6 +61,8 @@ public struct SyncBatch: Sendable, Equatable {
     public let blindIndexesByCipherID: [String: [BlindIndexEntry]]
     /// When non-nil, replaces the account's complete Send listing cache.
     public let sends: [SendResponse]?
+    /// When non-nil, replaces the account's persisted Bitwarden equivalent-domain groups.
+    public let equivalentDomains: [[String]]?
     public let syncState: SyncStateRow?
 
     public init(
@@ -78,6 +80,7 @@ public struct SyncBatch: Sendable, Equatable {
         attachmentsByCipherID: [String: [AttachmentRow]] = [:],
         blindIndexesByCipherID: [String: [BlindIndexEntry]] = [:],
         sends: [SendResponse]? = nil,
+        equivalentDomains: [[String]]? = nil,
         syncState: SyncStateRow? = nil
     ) {
         self.accountID = accountID
@@ -94,6 +97,7 @@ public struct SyncBatch: Sendable, Equatable {
         self.attachmentsByCipherID = attachmentsByCipherID
         self.blindIndexesByCipherID = blindIndexesByCipherID
         self.sends = sends
+        self.equivalentDomains = equivalentDomains
         self.syncState = syncState
     }
 }
@@ -212,6 +216,13 @@ extension VaultDatabase {
                 )
             }
 
+            if let equivalentDomains = batch.equivalentDomains {
+                try setEquivalentDomainsInCurrentTransaction(
+                    accountID: batch.accountID,
+                    equivalentDomains: equivalentDomains
+                )
+            }
+
             if let syncState = batch.syncState {
                 try setSyncStateInCurrentTransaction(syncState)
             }
@@ -223,6 +234,7 @@ extension VaultDatabase {
                 || !batch.classificationUpdates.isEmpty
                 || !batch.blindIndexesByCipherID.isEmpty
                 || batch.organizations != nil
+                || batch.equivalentDomains != nil
             if touchedProjectionData {
                 try bumpVaultRevisionInCurrentTransaction(
                     accountID: batch.accountID,

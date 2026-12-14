@@ -153,6 +153,7 @@ actor SnapshotFixtureBuilder {
     private let snapshotKey: ErasableBuffer
     private var encPrivateKey: String?
     private var organizations: [String: AutoFillSnapshotOrganization] = [:]
+    private var equivalentDomains: [[String]] = []
     private var ciphers: [String: AutoFillSnapshotCipher] = [:]
     private var blindEntriesByCipher: [String: [AutoFillSnapshotBlindEntry]] = [:]
     private var recentCipherIDs: [String] = []
@@ -180,6 +181,11 @@ actor SnapshotFixtureBuilder {
 
     func setEncPrivateKey(_ value: String?) async throws {
         encPrivateKey = value
+        try await republish()
+    }
+
+    func setEquivalentDomains(_ groups: [[String]]) async throws {
+        equivalentDomains = groups
         try await republish()
     }
 
@@ -226,6 +232,7 @@ actor SnapshotFixtureBuilder {
             accountID: accountID,
             encPrivateKey: encPrivateKey,
             organizations: Array(organizations.values),
+            equivalentDomains: equivalentDomains,
             recentCipherIDs: recentCipherIDs,
             idAliases: idAliases,
             ciphers: Array(ciphers.values),
