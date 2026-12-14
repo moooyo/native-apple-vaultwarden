@@ -49,6 +49,9 @@ struct ServerRelocationTests {
                 ServerEnvironment(baseURL: URL(string: target.baseURLString)!))).profileID
             h.server.setOffline(true)
             let local = try await h.container.createCipher(accountID: id, draft: CipherCreateInput(type: .secureNote, name: "Offline"))
+            // Review a known offline draft, not an outstanding dispatch.
+            let engine = try await h.container.syncEngine(for: id)
+            try await engine.runExclusiveWithSync(accountID: id) {}
             let ticket = try await preview(h, id: id, target: target)
             #expect(ticket.queuedChanges == 1 && ticket.canRelocate)
             #expect(target.requestCount == 0)
@@ -279,6 +282,9 @@ struct ServerRelocationTests {
         try await fixture { h, id, target in
             h.server.setOffline(true)
             _ = try await h.container.createFolder(accountID: id, name: "Offline")
+            // Review a known offline draft, not an outstanding dispatch.
+            let engine = try await h.container.syncEngine(for: id)
+            try await engine.runExclusiveWithSync(accountID: id) {}
             let review = try await preview(h, id: id, target: target)
             try #require(review.canRelocate && review.queuedChanges == 1)
             let row = try #require(try await h.database.outbox(accountID: id).first)

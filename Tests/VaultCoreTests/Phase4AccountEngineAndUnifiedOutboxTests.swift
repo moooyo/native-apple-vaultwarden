@@ -171,6 +171,10 @@ struct Phase4AccountEngineAndUnifiedOutboxTests {
             )
         )
 
+        // A local create may return while its network operation is still in flight.
+        // Establish a confirmed base before exercising the unsent inverse rules.
+        _ = try await harness.container.sync(accountID: account.id, forceFullSync: true)
+        #expect(try await harness.container.pendingOutbox(accountID: account.id).isEmpty)
         let remote2 = try await harness.database.resolveCipherID(login2.id, accountID: account.id)
         // Go offline.
         harness.server.setOffline(true)
@@ -180,6 +184,8 @@ struct Phase4AccountEngineAndUnifiedOutboxTests {
         #expect(try await harness.database.resolvedCipher(login1.id, accountID: account.id)?.deletedDate != nil)
         try await harness.container.restoreCipher(accountID: account.id, cipherID: login1.id)
         #expect(try await harness.database.resolvedCipher(login1.id, accountID: account.id)?.deletedDate == nil)
+        let engine = try await harness.container.syncEngine(for: account.id)
+        try await engine.runExclusiveWithSync(accountID: account.id) {}
         let outboxAfterCancel = try await harness.container.pendingOutbox(accountID: account.id)
         #expect(outboxAfterCancel.filter { $0.entityID == login1.id }.isEmpty)
 
@@ -187,6 +193,7 @@ struct Phase4AccountEngineAndUnifiedOutboxTests {
         try await harness.container.archiveCipher(accountID: account.id, cipherID: login1.id)
         #expect(try await harness.database.resolvedCipher(login1.id, accountID: account.id)?.archivedDate != nil)
         try await harness.container.unarchiveCipher(accountID: account.id, cipherID: login1.id)
+        try await engine.runExclusiveWithSync(accountID: account.id) {}
         #expect(try await harness.database.resolvedCipher(login1.id, accountID: account.id)?.archivedDate == nil)
         #expect((try await harness.container.pendingOutbox(accountID: account.id)).isEmpty)
 
@@ -234,7 +241,8 @@ struct Phase4AccountEngineAndUnifiedOutboxTests {
             password: "OutboxSendPassword!2026"
         )
 
-        // Go offline and create + update + delete a temporary text Send -> cancels out completely!
+        // Cancellation is safe only after the transport proves non-delivery.
+        let engine = try await harness.container.syncEngine(for: account.id)
         harness.server.setOffline(true)
         let tempSend = try await harness.container.createSend(
             accountID: account.id,
@@ -250,6 +258,7 @@ struct Phase4AccountEngineAndUnifiedOutboxTests {
         #expect(listedOffline.map(\.id).contains(tempSend.id))
 
         try await harness.container.deleteSend(accountID: account.id, sendID: tempSend.id)
+        try await engine.runExclusiveWithSync(accountID: account.id) {}
         #expect((try await harness.container.pendingOutbox(accountID: account.id)).isEmpty)
 
         // Create a real offline text Send with password, update it offline, then reconnect and sync!
@@ -275,7 +284,9 @@ struct Phase4AccountEngineAndUnifiedOutboxTests {
                 password: "SendPass!1"
             )
         )
-        // Update folded into create -> strictly 1 `.send` `.create` outbox row!
+        // A bounded save can return with the POST still claimed. Wait for
+        // definite non-delivery before checking the single unposted draft.
+        try await engine.runExclusiveWithSync(accountID: account.id) {}
         let sendOutbox = try await harness.container.pendingOutbox(accountID: account.id)
         #expect(sendOutbox.count == 1)
         #expect(sendOutbox[0].entityType == .send)

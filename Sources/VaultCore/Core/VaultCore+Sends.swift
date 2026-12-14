@@ -277,6 +277,9 @@ extension VaultContainer {
         defer { encrypted.contentKey.erase() }
 
         let hasPendingCreate = existingOutbox.contains { $0.opType == .create }
+        let confirmedRevisionDate: String? = (!hasPendingCreate && !existing.accessId.isEmpty)
+            ? BitwardenJSON.formatISO8601Date(existing.revisionDate)
+            : nil
         let makeOptimisticSend: () -> SendResponse = {
             SendResponse(
                 id: existing.id,
@@ -292,7 +295,7 @@ extension VaultContainer {
                 accessCount: existing.accessCount,
                 disabled: encrypted.request.disabled,
                 hideEmail: encrypted.request.hideEmail,
-                revisionDate: self.now(),
+                revisionDate: existing.revisionDate,
                 expirationDate: encrypted.request.expirationDate,
                 deletionDate: encrypted.request.deletionDate
             )
@@ -303,7 +306,8 @@ extension VaultContainer {
             opType: .update,
             entityType: .send,
             entityID: sendID,
-            payloadJSON: payloadJSON
+            payloadJSON: payloadJSON,
+            lastKnownRevisionDate: confirmedRevisionDate
         )
 
         return try await saveTextSend(updateOutboxDraft, optimistic: makeOptimisticSend(), expected: existing,
@@ -330,12 +334,20 @@ extension VaultContainer {
         }
 
         let hasPendingCreate = existingOutbox.contains { $0.opType == .create }
+        let existing = try await resolveExistingSend(accountID: accountID, sendID: sendID, lease: lease)
+        if existing.type == .file, try await database.isUnverifiedFileSend(accountID: accountID, key: existing.key) {
+            throw VaultCoreError.conflict("Check this file upload in Sync Status before editing the Send.")
+        }
+        let confirmedRevisionDate: String? = (!hasPendingCreate && !existing.accessId.isEmpty)
+            ? BitwardenJSON.formatISO8601Date(existing.revisionDate)
+            : nil
         let removePasswordDraft = OutboxDraft(
             accountID: accountID,
             opType: .removePassword,
             entityType: .send,
             entityID: sendID,
-            payloadJSON: "{}"
+            payloadJSON: "{}",
+            lastKnownRevisionDate: confirmedRevisionDate
         )
 
         let makeOptimisticWithoutPassword: (SendResponse) -> SendResponse = { existing in
@@ -353,15 +365,10 @@ extension VaultContainer {
                 accessCount: existing.accessCount,
                 disabled: existing.disabled,
                 hideEmail: existing.hideEmail,
-                revisionDate: self.now(),
+                revisionDate: existing.revisionDate,
                 expirationDate: existing.expirationDate,
                 deletionDate: existing.deletionDate
             )
-        }
-
-        let existing = try await resolveExistingSend(accountID: accountID, sendID: sendID, lease: lease)
-        if existing.type == .file, try await database.isUnverifiedFileSend(accountID: accountID, key: existing.key) {
-            throw VaultCoreError.conflict("Check this file upload in Sync Status before editing the Send.")
         }
         return try await saveTextSend(removePasswordDraft, optimistic: makeOptimisticWithoutPassword(existing),
                                       expected: existing, lease: lease, vaultBaseURL: vaultBaseURL)
@@ -370,25 +377,44 @@ extension VaultContainer {
     private func saveTextSend(_ command: OutboxDraft, optimistic: SendResponse, expected: SendResponse?,
                               lease: AccountSessionLease, vaultBaseURL: URL?) async throws -> PlaintextSend {
         let id = lease.accountID
-        let local = try await mutationCoordinator(for: id).run { [database] in
+        let local: (SendResponse, [OutboxRow], SendLocalCommitReceipt) = try await mutationCoordinator(for: id).run { [database] in
             try await database.inTransaction { db in
                 guard try db.accepts(lease) else { throw VaultCoreError.notAuthenticated }
+                let acceptanceReceipt: SendLocalCommitReceipt
                 if let expected {
+                    let pending = try db.outboxRowsForEntity(accountID: id, entityType: .send, entityID: command.entityID)
+                    if pending.contains(where: { $0.opType == .delete }) {
+                        throw VaultCoreError.invalidInput("Cannot modify a Send while revocation is pending.")
+                    }
+                    if pending.contains(where: {
+                        $0.issue != nil && !($0.opType == .create && $0.issue == .unconfirmedCreate)
+                    }) {
+                        throw VaultCoreError.conflict("Resolve the pending Send issue before editing.")
+                    }
                     guard try db.cachedSend(id: command.entityID, accountID: id) == expected else {
                         throw VaultCoreError.conflict("Send changed while editing.")
                     }
-                    _ = try db.enqueueSendMutation(accountID: id, draft: command, optimisticSend: optimistic)
+                    acceptanceReceipt = try db.enqueueSendMutation(accountID: id, draft: command, optimisticSend: optimistic)
                 } else {
-                    _ = try db.stageSendCreate(accountID: id, draft: command, optimisticSend: optimistic)
+                    acceptanceReceipt = try db.stageSendCreate(accountID: id, draft: command, optimisticSend: optimistic).receipt
                 }
-                return try db.committedSendState(id: command.entityID, accountID: id)
+                let committed = try db.committedSendState(id: command.entityID, accountID: id)
+                return (committed.0, committed.1, acceptanceReceipt)
             }
         }
         emit(.vaultChanged(accountID: id))
         let finished = await startDelivery(lease: lease, kind: .send, entityID: command.entityID)
         // A pre-POST safety marker is not evidence that a live request has failed.
-        // If the bounded wait ended, return the original acceptance receipt.
-        let result = finished ? (try? await database.committedSendState(id: command.entityID, accountID: id)) ?? local : local
+        // If the bounded wait ended or delivery skipped a multi-command batch, keep the
+        // original acceptance receipt so callers observe the accepted successor row ID.
+        let result: (SendResponse, [OutboxRow], SendLocalCommitReceipt)
+        if finished,
+           let latest = try? await database.committedSendState(id: command.entityID, accountID: id),
+           latest.0 != local.0 || latest.1 != local.1 {
+            result = latest
+        } else {
+            result = local
+        }
         return try await decryptSendWithState(accountID: id, send: result.0, outboxRows: result.1,
                                               vaultBaseURL: vaultBaseURL, receipt: result.2)
     }
@@ -400,8 +426,28 @@ extension VaultContainer {
                 guard try db.accepts(lease) else {
                     throw VaultCoreError.notAuthenticated
                 }
-                let command = OutboxDraft(accountID: accountID, opType: .delete, entityType: .send,
-                                          entityID: sendID, payloadJSON: "{}")
+                let pending = try db.outboxRowsForEntity(accountID: accountID, entityType: .send, entityID: sendID)
+                if pending.contains(where: {
+                    $0.issue != nil && !($0.opType == .create && $0.issue == .unconfirmedCreate)
+                }) {
+                    throw VaultCoreError.conflict("Resolve the pending Send issue before deleting.")
+                }
+                let confirmedRevisionDate: String?
+                if !pending.contains(where: { $0.opType == .create }),
+                   let cached = try db.cachedSend(id: sendID, accountID: accountID),
+                   !cached.accessId.isEmpty {
+                    confirmedRevisionDate = BitwardenJSON.formatISO8601Date(cached.revisionDate)
+                } else {
+                    confirmedRevisionDate = nil
+                }
+                let command = OutboxDraft(
+                    accountID: accountID,
+                    opType: .delete,
+                    entityType: .send,
+                    entityID: sendID,
+                    payloadJSON: "{}",
+                    lastKnownRevisionDate: confirmedRevisionDate
+                )
                 _ = try db.enqueueSendMutation(accountID: accountID, draft: command, optimisticSend: nil)
             }
         }

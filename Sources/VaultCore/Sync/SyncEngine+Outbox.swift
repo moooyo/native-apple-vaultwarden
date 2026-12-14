@@ -10,6 +10,7 @@ struct OutboxDeliveryReport: Sendable {
     let blockedCount: Int
     let earliestRetryAt: Date?
     let firstError: (any Error)?
+    var deferredForCoverage = 0
 
     static let empty = OutboxDeliveryReport(
         flushedCount: 0,
@@ -85,7 +86,8 @@ extension SyncEngine {
         accountID: String,
         lease: AccountSessionLease,
         publishIdentities: Bool,
-        captured: [OutboxRow]? = nil
+        captured: [OutboxRow]? = nil,
+        evidence: DeliveryEvidence
     ) async throws -> OutboxDeliveryReport {
         try validateLease(lease, for: accountID)
         let permit = writerPermit(lease)
@@ -96,7 +98,7 @@ extension SyncEngine {
 
         var firstError: (any Error)?
 
-        if captured == nil,
+        if captured == nil, evidence.canReconcileSends,
            rows.contains(where: { $0.entityType == .send && $0.opType == .create && $0.issue == .unconfirmedCreate }) {
             do {
                 let reconciled = try await reconcileUnconfirmedSendCreates(
@@ -140,6 +142,7 @@ extension SyncEngine {
             return lhs.id < rhs.id
         }
 
+        var deferredForCoverage = 0
         var flushedCount = 0
         var deferredCount = 0
         var blockedCount = 0
@@ -153,18 +156,7 @@ extension SyncEngine {
         }
 
         var acknowledged = Set<Entity>()
-        // Track both previously blocked and newly failed/deferred offline folder creates so
-        // dependent cipher writes are skipped without creating or incrementing attempt records.
-        var blockedFolderCreateIDs = Set<String>(
-            orderedRows
-                .filter { $0.entityType == .folder && $0.opType == .create && $0.issue != nil }
-                .map(\.entityID)
-        )
-        var blockedEntities = Set<Entity>(
-            orderedRows
-                .filter { $0.issue != nil }
-                .map(Entity.init)
-        )
+        var blockedEntities = Set<Entity>()
 
         func recordRetryDeadline(_ deadline: Date?) {
             guard let deadline else { return }
@@ -177,9 +169,6 @@ extension SyncEngine {
 
         func markEntityBlocked(_ row: OutboxRow) {
             blockedEntities.insert(Entity(row))
-            if row.entityType == .folder && row.opType == .create {
-                blockedFolderCreateIDs.insert(row.entityID)
-            }
         }
 
         for rawRow in orderedRows {
@@ -209,7 +198,7 @@ extension SyncEngine {
             // prerequisites, absence of competing attempt, and R10 retry deadline.
             let claimResult = try await database.claimAttempt(
                 row,
-                permit: permit,
+                permit: permit, evidence: evidence,
                 now: nowProvider()
             )
             let attempt: CommandAttempt
@@ -218,6 +207,9 @@ extension SyncEngine {
                 attempt = claimed
             case .skipped(let reason):
                 switch reason {
+                case .insufficientCoverage:
+                    deferredForCoverage += 1
+                    markEntityBlocked(row)
                 case .retryNotDue(let deadline):
                     deferredCount += 1
                     recordRetryDeadline(deadline)
@@ -233,156 +225,34 @@ extension SyncEngine {
                 continue
             }
 
-            var didComplete = false
             var dispatched = false
             do {
                 try Task.checkCancellation()
                 dispatched = true
-                switch (row.entityType, row.opType) {
-                case (.cipher, .create):
-                    if let affectedIDs = try await flushCipherCreate(
-                        attempt: attempt, row: row,
-                        accountID: accountID,
-                        lease: lease,
-                        blockedFolderCreateIDs: blockedFolderCreateIDs
-                    ) {
-                        didComplete = true
-                        flushedCount += 1
-                        changedCipherIDs.formUnion(affectedIDs)
-                        acknowledged.insert(Entity(row))
-                    } else {
-                        markEntityBlocked(row)
-                    }
-
-                case (.cipher, .update):
-                    if let affectedID = try await flushCipherUpdate(
-                        attempt: attempt, row: row,
-                        accountID: accountID,
-                        lease: lease,
-                        blockedFolderCreateIDs: blockedFolderCreateIDs
-                    ) {
-                        didComplete = true
-                        flushedCount += 1
-                        changedCipherIDs.insert(affectedID)
-                        acknowledged.insert(Entity(row))
-                    } else {
-                        markEntityBlocked(row)
-                    }
-
-                case (.cipher, .delete):
-                    if let affectedIDs = try await flushCipherDelete(
-                        attempt: attempt, row: row,
-                        accountID: accountID,
-                        lease: lease
-                    ) {
-                        didComplete = true
-                        flushedCount += 1
-                        changedCipherIDs.formUnion(affectedIDs)
-                    } else {
-                        markEntityBlocked(row)
-                    }
-
-                case (.cipher, .trash), (.cipher, .restore), (.cipher, .archive), (.cipher, .unarchive):
-                    if let affectedID = try await flushCipherLifecycleCommand(
-                        attempt: attempt, row: row,
-                        accountID: accountID,
-                        lease: lease
-                    ) {
-                        didComplete = true
-                        flushedCount += 1
-                        changedCipherIDs.insert(affectedID)
-                    } else {
-                        markEntityBlocked(row)
-                    }
-
-                case (.cipher, .updateCollections):
-                    if let affectedID = try await flushCipherUpdateCollections(
-                        attempt: attempt, row: row,
-                        accountID: accountID,
-                        lease: lease
-                    ) {
-                        didComplete = true
-                        flushedCount += 1
-                        changedCipherIDs.insert(affectedID)
-                    } else {
-                        markEntityBlocked(row)
-                    }
-
-                case (.folder, .create):
-                    if try await flushFolderCreate(attempt: attempt, row: row, accountID: accountID, lease: lease) {
-                        didComplete = true
-                        flushedCount += 1
-                        acknowledged.insert(Entity(row))
-                    } else {
-                        markEntityBlocked(row)
-                    }
-
-                case (.folder, .update):
-                    if try await flushFolderUpdate(attempt: attempt, row: row, accountID: accountID, lease: lease) {
-                        didComplete = true
-                        flushedCount += 1
-                        acknowledged.insert(Entity(row))
-                    } else {
-                        markEntityBlocked(row)
-                    }
-
-                case (.folder, .delete):
-                    if try await flushFolderDelete(attempt: attempt, row: row, accountID: accountID, lease: lease) {
-                        didComplete = true
-                        flushedCount += 1
-                    } else {
-                        markEntityBlocked(row)
-                    }
-
-                case (.send, .create):
-                    if try await flushSendCreate(
-                        attempt: attempt, row: row,
-                        accountID: accountID,
-                        lease: lease
-                    ) != nil {
-                        didComplete = true
-                        flushedCount += 1
-                        acknowledged.insert(Entity(row))
-                    } else {
-                        markEntityBlocked(row)
-                    }
-
-                case (.send, .update), (.send, .removePassword), (.send, .delete):
-                    if try await flushSendCommand(
-                        attempt: attempt, row: row,
-                        accountID: accountID,
-                        lease: lease
-                    ) {
-                        didComplete = true
-                        flushedCount += 1
-                        acknowledged.insert(Entity(row))
-                    } else {
-                        markEntityBlocked(row)
-                    }
-
-                default:
-                    // Unsupported (entityType, opType) combination: park cleanly as validationRejected.
-                    _ = try await commitDelivery(attempt) { db in
-                        try db.setOutboxIssue(expected: row, issue: .validationRejected)
-                    }
+                let outcome = try await dispatchClaim(attempt, row: row, lease: lease)
+                switch outcome {
+                case .retained:
                     markEntityBlocked(row)
+                    let deadline = try await database.deferAttempt(
+                        attempt, now: nowProvider(), ambiguous: false,
+                        jitterFraction: DeliveryBackoffPolicy.currentJitterFraction()
+                    )
+                    recordRetryDeadline(deadline)
+                case .confirmed, .refreshRequired:
+                    flushedCount += 1
+                    if row.entityType == .cipher { changedCipherIDs.insert(row.entityID) }
+                    if outcome == .refreshRequired { markEntityBlocked(row) }
+                    else { acknowledged.insert(Entity(row)) }
                 }
             } catch {
                 switch Self.classifyDeliveryError(error) {
                 case .abortImmediately:
-                    if error is CancellationError
-                        || (error as? NetworkingError) == .cancelled
-                        || error is VaultStorageError {
-                        // Release the claimed in-flight attempt if the DB and initiating
-                        // permit are still valid; pre-dispatch cancellations remain safe to
-                        // retry while post-dispatch aborts are classified as uncertain.
-                        _ = try? await database.deferAttempt(
-                            attempt,
-                            now: nowProvider(),
-                            ambiguous: dispatched,
-                            jitterFraction: DeliveryBackoffPolicy.currentJitterFraction()
-                        )
-                    }
+                    // If authority was retired this CAS fails and its successor
+                    // runtime recovers the attempt instead.
+                    _ = try? await database.deferAttempt(
+                        attempt, now: nowProvider(), ambiguous: dispatched,
+                        jitterFraction: DeliveryBackoffPolicy.currentJitterFraction()
+                    )
                     throw error
 
                 case .stopRound(let ambiguous, let minimumDelay):
@@ -414,16 +284,6 @@ extension SyncEngine {
                 }
                 break
             }
-
-            if !didComplete {
-                let deadline = try await database.deferAttempt(
-                    attempt,
-                    now: nowProvider(),
-                    ambiguous: false,
-                    jitterFraction: DeliveryBackoffPolicy.currentJitterFraction()
-                )
-                recordRetryDeadline(deadline)
-            }
         }
 
         if publishIdentities, !changedCipherIDs.isEmpty {
@@ -439,7 +299,7 @@ extension SyncEngine {
             deferredCount: deferredCount,
             blockedCount: blockedCount,
             earliestRetryAt: earliestRetryAt,
-            firstError: firstError
+            firstError: firstError, deferredForCoverage: deferredForCoverage
         )
     }
 
@@ -510,17 +370,56 @@ extension SyncEngine {
         }
     }
 
+    private enum ClaimOutcome { case confirmed, refreshRequired, retained }
+
+    /// Reject a claimed success that failed to consume the matching head. A
+    /// rollback leaves it available for the ordinary uncertain-effect path.
+    private func commitReceipt(_ attempt: CommandAttempt,
+                               _ body: @escaping @Sendable (isolated VaultDatabase) throws -> Void) async throws {
+        try await commitDelivery(attempt) { db in
+            try body(db)
+            guard try !db.hasAttempt(commandID: attempt.commandID) else {
+                throw VaultStorageError.constraintViolation("Receipt did not settle its command")
+            }
+        }
+    }
+
+    private func dispatchClaim(_ attempt: CommandAttempt, row: OutboxRow,
+                               lease: AccountSessionLease) async throws -> ClaimOutcome {
+        let id = row.accountID
+        switch (row.entityType, row.opType) {
+        case (.cipher, .create):
+            return try await flushCipherCreate(attempt: attempt, row: row, accountID: id, lease: lease)
+        case (.cipher, .update):
+            return try await flushCipherUpdate(attempt: attempt, row: row, accountID: id, lease: lease)
+        case (.cipher, .delete):
+            return try await flushCipherDelete(attempt: attempt, row: row, accountID: id, lease: lease)
+        case (.cipher, .trash), (.cipher, .restore), (.cipher, .archive), (.cipher, .unarchive):
+            return try await flushCipherLifecycleCommand(attempt: attempt, row: row, accountID: id, lease: lease)
+        case (.cipher, .updateCollections):
+            return try await flushCipherUpdateCollections(attempt: attempt, row: row, accountID: id, lease: lease)
+        case (.folder, .create):
+            return try await flushFolderCreate(attempt: attempt, row: row, accountID: id, lease: lease)
+        case (.folder, .update):
+            return try await flushFolderUpdate(attempt: attempt, row: row, accountID: id, lease: lease)
+        case (.folder, .delete):
+            return try await flushFolderDelete(attempt: attempt, row: row, accountID: id, lease: lease)
+        case (.send, .create):
+            return try await flushSendCreate(attempt: attempt, row: row, accountID: id, lease: lease)
+        case (.send, .update), (.send, .removePassword), (.send, .delete):
+            return try await flushSendCommand(attempt: attempt, row: row, accountID: id, lease: lease)
+        default:
+            _ = try await commitDelivery(attempt) { try $0.setOutboxIssue(expected: row, issue: .validationRejected) }
+            return .retained
+        }
+    }
+
     private func flushCipherCreate(
         attempt: CommandAttempt, row: OutboxRow,
         accountID: String,
-        lease: AccountSessionLease,
-        blockedFolderCreateIDs: Set<String>
-    ) async throws -> [String]? {
+        lease: AccountSessionLease
+    ) async throws -> ClaimOutcome {
         let authoritativeFolderID = attempt.folderID
-
-        if let folderID = authoritativeFolderID, blockedFolderCreateIDs.contains(folderID) {
-            return nil
-        }
 
         let decodedPayload: OutboxCipherPayload
         do {
@@ -533,7 +432,7 @@ extension SyncEngine {
                     issue: .validationRejected
                 )
             }
-            return nil
+            return .retained
         }
 
         var effectivePayload = decodedPayload
@@ -554,7 +453,7 @@ extension SyncEngine {
             )
         }
         guard claimed else {
-            return nil
+            return .retained
         }
 
         let claimedRow = OutboxRow(
@@ -612,7 +511,7 @@ extension SyncEngine {
                         issue: .validationRejected
                     )
                 }
-                return nil
+                return .retained
             }
             // `.cipherCreateUnconfirmed`, 5xx, transport drop, or decoding error:
             // leave `.unconfirmedCreate` parked for reconciliation on the next clean sync.
@@ -630,7 +529,7 @@ extension SyncEngine {
             organizationID: response.organizationId
         )
 
-        try await commitDelivery(attempt) { db in
+        try await commitReceipt(attempt) { db in
             try db.finalizeOutboxWrite(
                 id: row.id,
                 accountID: accountID,
@@ -641,20 +540,15 @@ extension SyncEngine {
             )
         }
 
-        return [row.entityID]
+        return .confirmed
     }
 
     private func flushCipherUpdate(
         attempt: CommandAttempt, row: OutboxRow,
         accountID: String,
-        lease: AccountSessionLease,
-        blockedFolderCreateIDs: Set<String>
-    ) async throws -> String? {
+        lease: AccountSessionLease
+    ) async throws -> ClaimOutcome {
         let authoritativeFolderID = attempt.folderID
-
-        if let folderID = authoritativeFolderID, blockedFolderCreateIDs.contains(folderID) {
-            return nil
-        }
 
         let decodedPayload: OutboxCipherPayload
         do {
@@ -667,7 +561,7 @@ extension SyncEngine {
                     issue: .validationRejected
                 )
             }
-            return nil
+            return .retained
         }
 
         var effectivePayload = decodedPayload
@@ -699,7 +593,7 @@ extension SyncEngine {
                             issue: .updateConflict
                         )
                     }
-                    return nil
+                    return .retained
                 case 400:
                     let issue = Self.classifyUpdateHTTP400(message: message)
                     _ = try await commitDelivery(attempt) { db in
@@ -709,7 +603,7 @@ extension SyncEngine {
                             issue: issue
                         )
                     }
-                    return nil
+                    return .retained
                 case 403, 422:
                     _ = try await commitDelivery(attempt) { db in
                         try db.setOutboxIssue(
@@ -718,7 +612,7 @@ extension SyncEngine {
                             issue: .validationRejected
                         )
                     }
-                    return nil
+                    return .retained
                 default:
                     throw error
                 }
@@ -737,7 +631,7 @@ extension SyncEngine {
             organizationID: response.organizationId
         )
 
-        try await commitDelivery(attempt) { db in
+        try await commitReceipt(attempt) { db in
             try db.finalizeOutboxWrite(
                 id: row.id,
                 accountID: accountID,
@@ -748,14 +642,14 @@ extension SyncEngine {
             )
         }
 
-        return row.entityID
+        return .confirmed
     }
 
     private func flushCipherDelete(
         attempt: CommandAttempt, row: OutboxRow,
         accountID: String,
         lease: AccountSessionLease
-    ) async throws -> [String]? {
+    ) async throws -> ClaimOutcome {
         let resolvedID = try await database.dispatchID(for: ItemKind.self, row: row, attempt: attempt)
 
         do {
@@ -770,7 +664,7 @@ extension SyncEngine {
                     _ = try await commitDelivery(attempt) { db in
                         try db.setOutboxIssue(expected: row, issue: .deleteConflict)
                     }
-                    return nil
+                    return .retained
                 default:
                     throw error
                 }
@@ -779,7 +673,7 @@ extension SyncEngine {
             }
         }
 
-        try await commitDelivery(attempt) { db in
+        try await commitReceipt(attempt) { db in
             do {
                 try db.deleteCipher(id: row.entityID, accountID: accountID)
             } catch VaultStorageError.notFound {
@@ -790,14 +684,14 @@ extension SyncEngine {
             } catch VaultStorageError.notFound {}
         }
 
-        return [row.entityID]
+        return .confirmed
     }
 
     private func flushFolderCreate(
         attempt: CommandAttempt, row: OutboxRow,
         accountID: String,
         lease: AccountSessionLease
-    ) async throws -> Bool {
+    ) async throws -> ClaimOutcome {
         let payload: OutboxFolderPayload
         do {
             payload = try OutboxFolderPayload.decode(from: row.payloadJSON)
@@ -805,10 +699,10 @@ extension SyncEngine {
             _ = try await commitDelivery(attempt) { db in
                 try db.setOutboxIssue(expected: row, issue: .validationRejected)
             }
-            return false
+            return .retained
         }
 
-        guard try await commitDelivery(attempt, { try $0.setOutboxIssue(expected: row, issue: .unconfirmedCreate) }) else { return false }
+        guard try await commitDelivery(attempt, { try $0.setOutboxIssue(expected: row, issue: .unconfirmedCreate) }) else { return .retained }
         let claimed = OutboxRow(
             id: row.id, accountID: row.accountID, opType: row.opType, entityType: row.entityType,
             entityID: row.entityID, payloadJSON: row.payloadJSON, lastKnownRevisionDate: row.lastKnownRevisionDate,
@@ -822,7 +716,7 @@ extension SyncEngine {
                 _ = try await commitDelivery(attempt) { try $0.setOutboxIssue(expected: claimed, issue: nil) }
             } else if case .httpStatus(let code, _, _) = error, [400, 403, 422].contains(code) {
                 _ = try await commitDelivery(attempt) { try $0.setOutboxIssue(expected: claimed, issue: .validationRejected) }
-                return false
+                return .retained
             }
             throw error
         }
@@ -834,20 +728,20 @@ extension SyncEngine {
             revisionDate: BitwardenJSON.formatISO8601Date(response.revisionDate)
         )
 
-        try await commitDelivery(attempt) { db in
+        try await commitReceipt(attempt) { db in
             try db.finalizeFolderOutboxWrite(
                 expected: row,
                 serverFolder: folderRow
             )
         }
-        return true
+        return .confirmed
     }
 
     private func flushFolderUpdate(
         attempt: CommandAttempt, row: OutboxRow,
         accountID: String,
         lease: AccountSessionLease
-    ) async throws -> Bool {
+    ) async throws -> ClaimOutcome {
         let payload: OutboxFolderPayload
         do {
             payload = try OutboxFolderPayload.decode(from: row.payloadJSON)
@@ -855,7 +749,7 @@ extension SyncEngine {
             _ = try await commitDelivery(attempt) { db in
                 try db.setOutboxIssue(expected: row, issue: .validationRejected)
             }
-            return false
+            return .retained
         }
 
         let response: FolderResponse
@@ -873,18 +767,18 @@ extension SyncEngine {
                     _ = try await commitDelivery(attempt) { db in
                         try db.setOutboxIssue(expected: row, issue: .updateConflict)
                     }
-                    return false
+                    return .retained
                 case 400:
                     let issue = Self.classifyUpdateHTTP400(message: message)
                     _ = try await commitDelivery(attempt) { db in
                         try db.setOutboxIssue(expected: row, issue: issue)
                     }
-                    return false
+                    return .retained
                 case 403, 422:
                     _ = try await commitDelivery(attempt) { db in
                         try db.setOutboxIssue(expected: row, issue: .validationRejected)
                     }
-                    return false
+                    return .retained
                 default:
                     throw error
                 }
@@ -899,20 +793,20 @@ extension SyncEngine {
             revisionDate: BitwardenJSON.formatISO8601Date(response.revisionDate)
         )
 
-        try await commitDelivery(attempt) { db in
+        try await commitReceipt(attempt) { db in
             try db.finalizeFolderOutboxWrite(
                 expected: row,
                 serverFolder: folderRow
             )
         }
-        return true
+        return .confirmed
     }
 
     private func flushFolderDelete(
         attempt: CommandAttempt, row: OutboxRow,
         accountID: String,
         lease: AccountSessionLease
-    ) async throws -> Bool {
+    ) async throws -> ClaimOutcome {
         do {
             try await api.deleteFolder(id: try await database.dispatchID(for: FolderKind.self, row: row, attempt: attempt), accountID: accountID, lease: lease)
         } catch let error as NetworkingError {
@@ -924,7 +818,7 @@ extension SyncEngine {
                     _ = try await commitDelivery(attempt) { db in
                         try db.setOutboxIssue(expected: row, issue: .deleteConflict)
                     }
-                    return false
+                    return .retained
                 default:
                     throw error
                 }
@@ -933,7 +827,7 @@ extension SyncEngine {
             }
         }
 
-        try await commitDelivery(attempt) { db in
+        try await commitReceipt(attempt) { db in
             do {
                 try db.deleteFolder(id: row.entityID, accountID: accountID)
             } catch VaultStorageError.notFound {}
@@ -941,7 +835,7 @@ extension SyncEngine {
                 try db.clearOutbox(id: row.id, accountID: accountID)
             } catch VaultStorageError.notFound {}
         }
-        return true
+        return .confirmed
     }
 
     // MARK: - Unified Command Outbox Flush Handlers (Lifecycle, Collections & Sends)
@@ -967,30 +861,32 @@ extension SyncEngine {
         attempt: CommandAttempt, row: OutboxRow,
         accountID: String,
         lease: AccountSessionLease
-    ) async throws -> String? {
+    ) async throws -> ClaimOutcome {
         let targetID = try await database.dispatchID(for: ItemKind.self, row: row, attempt: attempt)
 
         do {
+            let reply: CipherResponse?
             switch row.opType {
             case .trash:
                 try await api.softDeleteCipher(id: targetID, accountID: accountID, lease: lease)
+                reply = nil
             case .restore:
-                _ = try await api.restoreCipher(id: targetID, accountID: accountID, lease: lease)
+                reply = try await api.restoreCipher(id: targetID, accountID: accountID, lease: lease)
             case .archive:
-                _ = try await api.archiveCipher(id: targetID, accountID: accountID, lease: lease)
+                reply = try await api.archiveCipher(id: targetID, accountID: accountID, lease: lease)
             case .unarchive:
-                _ = try await api.unarchiveCipher(id: targetID, accountID: accountID, lease: lease)
+                reply = try await api.unarchiveCipher(id: targetID, accountID: accountID, lease: lease)
             default:
-                return nil
+                return .retained
             }
-            // The desired state was committed first. Never replace a later edit with
-            // the whole server response to an earlier visibility-only command.
-            let cleared = try await commitDelivery(attempt) { db in
-                guard try db.setOutboxIssue(expected: row, issue: nil) else { return false }
-                try db.clearOutbox(id: row.id, accountID: accountID)
-                return true
+            guard reply == nil || reply?.id == targetID else {
+                throw VaultStorageError.constraintViolation("Unexpected lifecycle response identity")
             }
-            return cleared ? row.entityID : nil
+            let revision = reply.map { BitwardenJSON.formatISO8601Date($0.revisionDate) }
+            try await commitReceipt(attempt) { db in
+                try db.settleCipherTransition(row, revision: revision)
+            }
+            return .refreshRequired
         } catch let error as NetworkingError {
             if case .httpStatus(let code, _, _) = error {
                 switch code {
@@ -999,12 +895,12 @@ extension SyncEngine {
                     _ = try await commitDelivery(attempt) { db in
                         try db.setOutboxIssue(expected: row, issue: issue)
                     }
-                    return nil
+                    return .retained
                 case 400, 403, 422:
                     _ = try await commitDelivery(attempt) { db in
                         try db.setOutboxIssue(expected: row, issue: .validationRejected)
                     }
-                    return nil
+                    return .retained
                 default:
                     throw error
                 }
@@ -1017,7 +913,7 @@ extension SyncEngine {
         attempt: CommandAttempt, row: OutboxRow,
         accountID: String,
         lease: AccountSessionLease
-    ) async throws -> String? {
+    ) async throws -> ClaimOutcome {
         let payload: OutboxCollectionsPayload
         do {
             payload = try OutboxCollectionsPayload.decode(from: row.payloadJSON)
@@ -1025,7 +921,7 @@ extension SyncEngine {
             _ = try await commitDelivery(attempt) { db in
                 try db.setOutboxIssue(expected: row, issue: .validationRejected)
             }
-            return nil
+            return .retained
         }
 
         let targetID = try await database.dispatchID(for: ItemKind.self, row: row, attempt: attempt)
@@ -1043,12 +939,12 @@ extension SyncEngine {
                     _ = try await commitDelivery(attempt) { db in
                         try db.setOutboxIssue(expected: row, issue: .updateConflict)
                     }
-                    return nil
+                    return .retained
                 case 400, 403, 422:
                     _ = try await commitDelivery(attempt) { db in
                         try db.setOutboxIssue(expected: row, issue: .validationRejected)
                     }
-                    return nil
+                    return .retained
                 default:
                     throw error
                 }
@@ -1056,12 +952,16 @@ extension SyncEngine {
             throw error
         }
 
-        let cleared = try await commitDelivery(attempt) { db in
-            guard try db.setOutboxIssue(expected: row, issue: nil) else { return false }
-            try db.clearOutbox(id: row.id, accountID: accountID)
-            return true
+        try await commitReceipt(attempt) { db in
+            if let current = try db.cipher(id: row.entityID, accountID: accountID), let blob = current.encBlob {
+                var content = try CipherPayload.decode(from: blob)
+                content.collectionIds = payload.collectionIDs
+                try db.upsertCiphers([VaultContainer.copyingCipherRow(current, encBlob: try content.encodedJSON(),
+                                                                    revisionDate: current.revisionDate)])
+            }
+            try db.settleCipherTransition(row, revision: nil)
         }
-        return cleared ? row.entityID : nil
+        return .refreshRequired
     }
 
     /// Reconciles parked `.send` `.unconfirmedCreate` outbox rows against a clean, complete
@@ -1103,7 +1003,7 @@ extension SyncEngine {
         attempt: CommandAttempt, row: OutboxRow,
         accountID: String,
         lease: AccountSessionLease
-    ) async throws -> String? {
+    ) async throws -> ClaimOutcome {
         let payload: OutboxSendPayload
         do {
             payload = try OutboxSendPayload.decode(from: row.payloadJSON)
@@ -1111,7 +1011,7 @@ extension SyncEngine {
             _ = try await commitDelivery(attempt) { db in
                 try db.setOutboxIssue(expected: row, issue: .validationRejected)
             }
-            return nil
+            return .retained
         }
 
         // Claim-before-POST: persist `.unconfirmedCreate` atomically before any network I/O
@@ -1120,7 +1020,7 @@ extension SyncEngine {
             try db.setOutboxIssue(expected: row, issue: .unconfirmedCreate)
         }
         guard claimed else {
-            return nil
+            return .retained
         }
 
         let claimedRow = OutboxRow(
@@ -1157,27 +1057,27 @@ extension SyncEngine {
                 _ = try await commitDelivery(attempt) { db in
                     try db.setOutboxIssue(expected: claimedRow, issue: .validationRejected)
                 }
-                return nil
+                return .retained
             }
             // Post-connect transport drop, timeout, 5xx, decoding failure, or cancellation:
             // leave `.unconfirmedCreate` parked for reconciliation against a clean Send listing.
             throw error
         }
 
-        let receipt = try await commitDelivery(attempt) { db in
-            try db.finalizeSendOutboxCreate(
+        try await commitReceipt(attempt) { db in
+            _ = try db.finalizeSendOutboxCreate(
                 expected: claimedRow,
                 serverSend: response
             )
         }
-        return receipt?.sendID
+        return .confirmed
     }
 
     private func flushSendCommand(
         attempt: CommandAttempt, row: OutboxRow,
         accountID: String,
         lease: AccountSessionLease
-    ) async throws -> Bool {
+    ) async throws -> ClaimOutcome {
         let wireID = try await database.dispatchID(for: SendKind.self, row: row, attempt: attempt)
         do {
             switch row.opType {
@@ -1189,7 +1089,7 @@ extension SyncEngine {
                     _ = try await commitDelivery(attempt) { db in
                         try db.setOutboxIssue(expected: row, issue: .validationRejected)
                     }
-                    return false
+                    return .retained
                 }
                 let updated = try await api.updateSend(
                     id: wireID,
@@ -1197,13 +1097,13 @@ extension SyncEngine {
                     accountID: accountID,
                     lease: lease
                 )
-                let receipt = try await commitDelivery(attempt) { db in
-                    try db.finalizeSendOutboxMutation(
+                try await commitReceipt(attempt) { db in
+                    _ = try db.finalizeSendOutboxMutation(
                         expected: row,
                         serverSend: updated
                     )
                 }
-                return receipt != nil
+                return .confirmed
 
             case .removePassword:
                 let updated = try await api.removeSendPassword(
@@ -1211,13 +1111,13 @@ extension SyncEngine {
                     accountID: accountID,
                     lease: lease
                 )
-                let receipt = try await commitDelivery(attempt) { db in
-                    try db.finalizeSendOutboxMutation(
+                try await commitReceipt(attempt) { db in
+                    _ = try db.finalizeSendOutboxMutation(
                         expected: row,
                         serverSend: updated
                     )
                 }
-                return receipt != nil
+                return .confirmed
 
             case .delete:
                 do {
@@ -1229,13 +1129,13 @@ extension SyncEngine {
                         throw error
                     }
                 }
-                let receipt = try await commitDelivery(attempt) { db in
-                    try db.finalizeSendOutboxDelete(expected: row)
+                try await commitReceipt(attempt) { db in
+                    _ = try db.finalizeSendOutboxDelete(expected: row)
                 }
-                return receipt != nil
+                return .confirmed
 
             default:
-                return false
+                return .retained
             }
         } catch let error as NetworkingError {
             if case .httpStatus(let code, let message, _) = error {
@@ -1245,12 +1145,12 @@ extension SyncEngine {
                         _ = try await commitDelivery(attempt) { db in
                             try db.setOutboxIssue(expected: row, issue: .deleteConflict)
                         }
-                        return false
+                        return .retained
                     case 400, 422:
                         _ = try await commitDelivery(attempt) { db in
                             try db.setOutboxIssue(expected: row, issue: .validationRejected)
                         }
-                        return false
+                        return .retained
                     default:
                         throw error
                     }
@@ -1260,18 +1160,18 @@ extension SyncEngine {
                         _ = try await commitDelivery(attempt) { db in
                             try db.setOutboxIssue(expected: row, issue: .updateConflict)
                         }
-                        return false
+                        return .retained
                     case 400:
                         let issue = Self.classifyUpdateHTTP400(message: message)
                         _ = try await commitDelivery(attempt) { db in
                             try db.setOutboxIssue(expected: row, issue: issue)
                         }
-                        return false
+                        return .retained
                     case 403, 422:
                         _ = try await commitDelivery(attempt) { db in
                             try db.setOutboxIssue(expected: row, issue: .validationRejected)
                         }
-                        return false
+                        return .retained
                     default:
                         throw error
                     }

@@ -20,6 +20,7 @@ actor FakeVaultSyncAPI: VaultSyncAPI {
         case createFolder(accountID: String)
         case updateFolder(id: String, accountID: String)
         case deleteFolder(id: String, accountID: String)
+        case deleteSend(id: String, accountID: String)
     }
 
     private(set) var calls: [RecordedCall] = []
@@ -191,12 +192,21 @@ actor FakeVaultSyncAPI: VaultSyncAPI {
         try await deleteCipherHandler(id, accountID, lease)
     }
 
+    typealias VisibilityHandler = @Sendable (OutboxOpType, String) async throws -> CipherResponse
+    private var visibilityHandler: VisibilityHandler?
+
+    func setVisibilityHandler(_ handler: @escaping VisibilityHandler) { visibilityHandler = handler }
+    func setUpdateFolderHandler(_ handler: @escaping @Sendable (String, FolderRequest, String, AccountSessionLease) async throws -> FolderResponse) {
+        updateFolderHandler = handler
+    }
+
     func softDeleteCipher(
         id: String,
         accountID: String,
         lease: AccountSessionLease
     ) async throws {
         calls.append(.softDeleteCipher(id: id, accountID: accountID))
+        if let visibilityHandler { _ = try await visibilityHandler(.trash, id) }
     }
 
     func restoreCipher(
@@ -205,6 +215,7 @@ actor FakeVaultSyncAPI: VaultSyncAPI {
         lease: AccountSessionLease
     ) async throws -> CipherResponse {
         calls.append(.restoreCipher(id: id, accountID: accountID))
+        if let visibilityHandler { return try await visibilityHandler(.restore, id) }
         throw NetworkingError.httpStatus(501, message: "Unconfigured restoreCipher", retryAfter: nil)
     }
 
@@ -214,6 +225,7 @@ actor FakeVaultSyncAPI: VaultSyncAPI {
         lease: AccountSessionLease
     ) async throws -> CipherResponse {
         calls.append(.archiveCipher(id: id, accountID: accountID))
+        if let visibilityHandler { return try await visibilityHandler(.archive, id) }
         throw NetworkingError.httpStatus(501, message: "Unconfigured archiveCipher", retryAfter: nil)
     }
 
@@ -223,7 +235,12 @@ actor FakeVaultSyncAPI: VaultSyncAPI {
         lease: AccountSessionLease
     ) async throws -> CipherResponse {
         calls.append(.unarchiveCipher(id: id, accountID: accountID))
+        if let visibilityHandler { return try await visibilityHandler(.unarchive, id) }
         throw NetworkingError.httpStatus(501, message: "Unconfigured unarchiveCipher", retryAfter: nil)
+    }
+
+    func deleteSend(id: String, accountID: String, lease: AccountSessionLease) async throws {
+        calls.append(.deleteSend(id: id, accountID: accountID))
     }
 
     func createFolder(

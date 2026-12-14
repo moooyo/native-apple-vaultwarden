@@ -191,7 +191,7 @@ extension VaultDatabase {
                 try deleteFolderInCurrentTransaction(
                     id: folderID,
                     accountID: batch.accountID,
-                    requireExisting: false
+                    requireExisting: false, remoteOmission: true
                 )
             }
 

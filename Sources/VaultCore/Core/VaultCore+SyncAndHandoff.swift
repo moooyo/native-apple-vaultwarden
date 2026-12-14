@@ -101,16 +101,18 @@ extension VaultContainer {
         case .folder, .send:
             try await mutationCoordinator(for: accountID).run { [database] in
                 try await database.withSyncPermit(.host(lease, route)) { db in
-                    guard try db.accepts(lease),
-                          try db.outboxRowsForEntity(accountID: accountID, entityType: target.entityType,
-                                                     entityID: target.entityID) == [target],
+                    let chain = try db.outboxRowsForEntity(accountID: accountID, entityType: target.entityType,
+                                                           entityID: target.entityID)
+                    guard try db.accepts(lease), chain.first == target,
                           try !db.hasActiveAttempt(commandID: target.id) else {
                         throw VaultCoreError.conflict("Delivery state changed. Sync before resolving this change.")
                     }
                     switch action {
                     case .useServer:
                         try db.clearOutbox(id: target.id, accountID: accountID)
-                        if target.entityType == .send {
+                        if let next = chain.dropFirst().first {
+                            try db.requireSuccessorReview(next)
+                        } else if target.entityType == .send {
                             try db.evictSend(id: target.entityID, accountID: accountID)
                         } else if target.opType == .create {
                             try db.deleteFolderInCurrentTransaction(id: target.entityID, accountID: accountID, requireExisting: false)
@@ -260,7 +262,8 @@ extension VaultContainer {
                             copyOperation: copyOperation,
                             copyFolderID: copyRow?.folderID
                         )
-                        if let serverRow, let serverBlindIndexes {
+                        if let serverRow, let serverBlindIndexes,
+                           try db.cipher(id: target.entityID, accountID: accountID)?.encBlob == serverRow.encBlob {
                             try db.replaceBlindIndexesInCurrentTransaction(
                                 accountID: accountID,
                                 cipherID: serverRow.id,

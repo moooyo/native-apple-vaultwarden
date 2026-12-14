@@ -213,6 +213,7 @@ struct V5ConvergenceDerivedCoverageTests {
             #expect(try await h.database.pendingProjectionTargets(accountID: id).isEmpty)
 
             let syncCountBefore = await core.searchIndexFullSyncCount(accountID: id)
+            let deltaCountBefore = await core.searchIndexDeltaPatchCount(accountID: id)
             try await h.database.recordUse(of: "seed-0", accountID: id, context: "autofill")
 
             let pendingAfterUse = try await h.database.pendingProjectionTargets(accountID: id)
@@ -223,6 +224,7 @@ struct V5ConvergenceDerivedCoverageTests {
             #expect(page.status == .ready && page.page.totalMatchedCount == 3)
             _ = try await core.interactiveVaultOverview(accountID: id)
             #expect(await core.searchIndexFullSyncCount(accountID: id) == syncCountBefore)
+            #expect(await core.searchIndexDeltaPatchCount(accountID: id) == deltaCountBefore)
 
             // Reconcile recents, then delete the recently-used item directly without notifications.
             await core.reconcileProjections(accountID: id)
@@ -235,9 +237,13 @@ struct V5ConvergenceDerivedCoverageTests {
             #expect(pendingAfterDelete[.osCredentialStore] != nil)
 
             #expect(try await settled(core, id) == .ready)
-            #expect(await core.searchIndexFullSyncCount(accountID: id) == syncCountBefore + 1)
+            // Single-item deletion across a recent-use global revision gap heals via the certified
+            // bounded delta fast path rather than a full O(N) rebuild.
+            #expect(await core.searchIndexFullSyncCount(accountID: id) == syncCountBefore)
+            #expect(await core.searchIndexDeltaPatchCount(accountID: id) == deltaCountBefore + 1)
             let afterDelete = try await core.interactiveSummaries(accountID: id, request: .init(searchQuery: "Seed Item"))
-            #expect(afterDelete.page.totalMatchedCount == 2 && !afterDelete.page.items.contains { $0.id == "seed-0" })
+            #expect(afterDelete.page.totalMatchedCount == 2)
+            #expect(afterDelete.page.items.map(\.id) == ["seed-1", "seed-2"])
         }
     }
 

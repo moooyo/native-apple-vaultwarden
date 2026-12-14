@@ -352,13 +352,27 @@ struct Phase6SearchR7Tests {
         _ = try await #require(processExitsWith: .exitCode(76)) { [url = url as URL] in
             let index = try VaultSearchIndexDatabase(databaseURL: url, key: TestDBFactory.makePassphrase(0xA2))
             try await index.upsertEntries([CipherSearchIndexEntry(cipherID: "first", contentHash: Data([1]), name: "Alpha")])
-            try await index.finishBackfill(sourceRevision: 1, expectedRows: 1)
+            try await index.finishBackfill(
+                sourceRevision: 1,
+                materializationID: 101,
+                expectedCount: 1,
+                expectedMembershipDigest: SearchMembershipDigest.digest(for: ["first"])
+            )
             try await index.upsertEntries([CipherSearchIndexEntry(cipherID: "second", contentHash: Data([2]), name: "Beta")])
+            let digestTwo = SearchMembershipDigest.digest(for: ["first", "second"])
             try await index.inTransaction { db -> Void in
-                try db.finishBackfill(sourceRevision: 2, expectedRows: 2)
+                try db.finishBackfill(
+                    sourceRevision: 2,
+                    materializationID: 102,
+                    expectedCount: 2,
+                    expectedMembershipDigest: digestTwo
+                )
                 Darwin._exit(76)
             }
         }
+        let digestBoth = SearchMembershipDigest.digest(for: ["first", "second"])
+        let digestWrongSameCount = SearchMembershipDigest.digest(for: ["first", "other"])
+        let digestThree = SearchMembershipDigest.digest(for: ["first", "second", "third"])
         let reopened = try VaultSearchIndexDatabase(databaseURL: url, key: TestDBFactory.makePassphrase(0xA2))
         let unstamped = try await reopened.inTransaction { db in
             let stmt = try db.prepare("SELECT source_revision FROM search_index_meta WHERE id = 1;")
@@ -367,8 +381,31 @@ struct Phase6SearchR7Tests {
         }
         #expect(unstamped)
         #expect(try await reopened.contentHashes().count == 2)
-        await #expect(throws: VaultStorageError.self) { try await reopened.finishBackfill(sourceRevision: 3, expectedRows: 3) }
-        try await reopened.finishBackfill(sourceRevision: 2, expectedRows: 2)
+        // Wrong count must be rejected.
+        await #expect(throws: VaultStorageError.self) {
+            try await reopened.finishBackfill(
+                sourceRevision: 3,
+                materializationID: 103,
+                expectedCount: 3,
+                expectedMembershipDigest: digestThree
+            )
+        }
+        // Equal count with wrong membership must also be rejected.
+        await #expect(throws: VaultStorageError.self) {
+            try await reopened.finishBackfill(
+                sourceRevision: 2,
+                materializationID: 104,
+                expectedCount: 2,
+                expectedMembershipDigest: digestWrongSameCount
+            )
+        }
+        let stamp = try await reopened.finishBackfill(
+            sourceRevision: 2,
+            materializationID: 105,
+            expectedCount: 2,
+            expectedMembershipDigest: digestBoth
+        )
+        #expect(stamp.materializationID == 105 && stamp.sourceRevision == 2)
         try await reopened.suspendAndClose()
     }
     #endif

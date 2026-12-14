@@ -23,6 +23,8 @@ public struct SyncOutcome: Codable, Sendable, Equatable {
     public package(set) var flushedOutboxOperations: Int
     /// The pull committed, but the delivery round could not finish.
     public package(set) var deliveryInterrupted: Bool
+    /// Commands withheld because this pull could not verify their prerequisites.
+    public package(set) var deferredForCoverage: Int
     public var partialPull: Bool { !droppedMessages.isEmpty }
     /// Redacted diagnostic messages for soft-failed / dropped wire records.
     public let droppedMessages: [String]
@@ -43,6 +45,7 @@ public struct SyncOutcome: Codable, Sendable, Equatable {
         mergedConflicts: Int = 0,
         flushedOutboxOperations: Int = 0,
         deliveryInterrupted: Bool = false,
+        deferredForCoverage: Int = 0,
         droppedMessages: [String] = [],
         accountKeyChanged: Bool = false,
         revisionDate: String? = nil
@@ -57,6 +60,7 @@ public struct SyncOutcome: Codable, Sendable, Equatable {
         self.mergedConflicts = mergedConflicts
         self.flushedOutboxOperations = flushedOutboxOperations
         self.deliveryInterrupted = deliveryInterrupted
+        self.deferredForCoverage = deferredForCoverage
         self.droppedMessages = droppedMessages
         self.accountKeyChanged = accountKeyChanged
         self.revisionDate = revisionDate

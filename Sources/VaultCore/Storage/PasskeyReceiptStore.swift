@@ -198,36 +198,26 @@ extension VaultDatabase {
             ) {
                 _ = try insertOutboxInCurrentTransaction(operation, folderID: folderID)
                 try normalizeOutboxEntityInCurrentTransaction(
-                    accountID: accountID,
-                    entityType: operation.entityType,
-                    entityID: operation.entityID
+                    accountID: accountID, entityType: operation.entityType,
+                    entityID: operation.entityID, linkingReceipt: true
                 )
-                if let existingOutboxID = try outboxRowsForEntity(
-                    accountID: accountID,
-                    entityType: operation.entityType,
-                    entityID: operation.entityID
-                ).first?.id {
-                    // Detach any already-completed prior receipt pointing at this coalesced row
-                    // so `UNIQUE(outbox_id)` allows linking the newly coalesced receipt cleanly.
-                    let detachCompleted = try prepareWrite("""
-                    UPDATE passkey_import_receipt
-                    SET outbox_id = NULL
-                    WHERE account_id = ?1 AND outbox_id = ?2 AND completed = 1;
-                    """)
-                    try detachCompleted.bind(accountID, at: 1)
-                    try detachCompleted.bind(existingOutboxID, at: 2)
-                    try detachCompleted.stepDone()
-
-                    let linkStmt = try prepareWrite("""
-                    UPDATE passkey_import_receipt
-                    SET outbox_id = ?1
-                    WHERE id = ?2 AND account_id = ?3;
-                    """)
-                    try linkStmt.bind(existingOutboxID, at: 1)
-                    try linkStmt.bind(receiptID, at: 2)
-                    try linkStmt.bind(accountID, at: 3)
-                    try linkStmt.stepDone()
+                let chain = try outboxRowsForEntity(accountID: accountID, entityType: operation.entityType,
+                                                    entityID: operation.entityID)
+                guard let next = chain.last(where: { $0.opType == operation.opType || $0.opType == .create }),
+                      next.payloadJSON == operation.payloadJSON, try !hasAttempt(commandID: next.id) else {
+                    throw VaultStorageError.constraintViolation("Import lost its command")
                 }
+                // A completed receipt is still a protected reference. A new
+                // import cannot detach or replace any existing receipt.
+                let link = try prepareWrite("""
+                    UPDATE passkey_import_receipt SET outbox_id = ?1
+                    WHERE id = ?2 AND account_id = ?3 AND outbox_id IS NULL;
+                    """)
+                try link.bind(next.id, at: 1)
+                try link.bind(receiptID, at: 2)
+                try link.bind(accountID, at: 3)
+                try link.stepDone()
+                guard try changes() == 1 else { throw VaultStorageError.notFound }
                 return true
             }
         }

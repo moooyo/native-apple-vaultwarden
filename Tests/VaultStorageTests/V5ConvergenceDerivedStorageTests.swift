@@ -296,12 +296,16 @@ struct V5ConvergenceDerivedStorageTests {
             #expect(try await db.folder(id: "f-outer", accountID: "acct-1") != nil)
             #expect(try await db.cipher(id: "c-inner", accountID: "acct-1") == nil)
             #expect(try await db.projectionDelta(accountID: "acct-1", target: .autofillSnapshot, through: 2) == nil)
-            let journalCount = try await db.inTransaction { store in
-                let stmt = try store.prepare("SELECT count(*) FROM projection_change WHERE account_id = 'acct-1';")
+            let externalJournalCount = try await db.inTransaction { store in
+                let stmt = try store.prepare("""
+                SELECT count(*) FROM projection_change
+                WHERE account_id = 'acct-1' AND target != 'search_index';
+                """)
                 guard try stmt.step() == .row else { throw VaultStorageError.notFound }
                 return stmt.int(at: 0) ?? -1
             }
-            #expect(journalCount == 0)
+            #expect(externalJournalCount == 0)
+            #expect(try await db.searchJournalHasRebuildMarker(accountID: "acct-1"))
         }
 
         try await verifyPostSavepointState()

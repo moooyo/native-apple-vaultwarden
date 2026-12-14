@@ -67,9 +67,11 @@ extension VaultContainer {
                     throw VaultCoreError.notAuthenticated
                 }
                 let id = folderID
+                let revision = try db.folder(id: id, accountID: accountID)?.revisionDate
                 try db.deleteFolderInCurrentTransaction(id: id, accountID: accountID, requireExisting: false)
                 try db.enqueueAndCoalesceOutbox(OutboxDraft(
-                    accountID: accountID, opType: .delete, entityType: .folder, entityID: id, payloadJSON: "{}"
+                    accountID: accountID, opType: .delete, entityType: .folder, entityID: id, payloadJSON: "{}",
+                    lastKnownRevisionDate: revision
                 ))
                 return id
             }

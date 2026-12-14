@@ -70,7 +70,7 @@ struct AccountAndCipherStoreTests {
         #expect(try await db.ciphers(accountID: "acct-b").count == 1)
     }
 
-    @Test("deleteFolder nullifies cipher.folder_id and outbox.folder_id cleanly without touching JSON")
+    @Test("deleteFolder detaches editable references only after protected inputs settle")
     func deleteFolderNullifiesRelationalColumns() async throws {
         let dir = try TestDBFactory.makeTempDirectory()
         defer { TestDBFactory.removeTempDirectory(dir) }
@@ -122,6 +122,12 @@ struct AccountAndCipherStoreTests {
             folderID: "f-keep"
         )
 
+        await #expect(throws: VaultCoreError.self) {
+            try await db.deleteFolder(id: "f-del", accountID: "acct-1")
+        }
+        #expect(try await db.outboxFolderID(id: blockedID, accountID: "acct-1") == "f-del")
+        #expect(try await db.outboxFolderID(id: unblockedID, accountID: "acct-1") == "f-del")
+        try await db.clearOutbox(id: blockedID, accountID: "acct-1")
         try await db.deleteFolder(id: "f-del", accountID: "acct-1")
 
         #expect(try await db.folder(id: "f-del", accountID: "acct-1") == nil)
@@ -129,9 +135,8 @@ struct AccountAndCipherStoreTests {
         #expect(try await db.cipher(id: "c-in-del", accountID: "acct-1")?.folderID == nil)
         #expect(try await db.cipher(id: "c-in-keep", accountID: "acct-1")?.folderID == "f-keep")
 
-        // Relational outbox.folder_id is nullified for all rows (including parked conflict rows), payload JSON untouched.
+        // The draft is detached without rewriting its encrypted payload.
         #expect(try await db.outboxFolderID(id: unblockedID, accountID: "acct-1") == nil)
-        #expect(try await db.outboxFolderID(id: blockedID, accountID: "acct-1") == nil)
         #expect(try await db.outboxFolderID(id: keepFolderOutboxID, accountID: "acct-1") == "f-keep")
         let outboxRows = try await db.outbox(accountID: "acct-1")
         #expect(outboxRows.first(where: { $0.id == unblockedID })?.payloadJSON == "{\"opaque\":\"not-touched\"}")

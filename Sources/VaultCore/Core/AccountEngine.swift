@@ -47,9 +47,18 @@ public actor AccountEngine {
     var metadataCache: VaultContainer.SnapshotMetadataCache?
     var indexGeneration: UInt64 = 0
     var coveredVaultRevision: UInt64?
+    var coveredMaterializationID: UInt32?
     var syncedIndexGeneration: UInt64?
     var fullIndexSyncCount: Int = 0
+    var deltaPatchCount: Int = 0
     var masterPasswordUnlockGeneration: UInt64 = 0
+
+    package enum SearchWorkerBarrierPoint: Sendable {
+        case beforeDerivedCommit
+        case beforeHostCursorAdvance
+    }
+
+    var searchWorkerBarrier: (@Sendable (SearchWorkerBarrierPoint) async throws -> Void)?
 
     nonisolated let indexWriteGate = VaultMutationCoordinator()
     var searchPass: (id: UUID, task: Task<Void, Error>)?
@@ -104,6 +113,8 @@ public actor AccountEngine {
 
     func invalidateSearchIndex() {
         syncedIndexGeneration = nil
+        coveredVaultRevision = nil
+        coveredMaterializationID = nil
         metadataCache = nil
         indexGeneration &+= 1
     }
@@ -118,6 +129,20 @@ public actor AccountEngine {
 
     func currentFullIndexSyncCount() -> Int {
         fullIndexSyncCount
+    }
+
+    func currentDeltaPatchCount() -> Int {
+        deltaPatchCount
+    }
+
+    package func setSearchWorkerBarrier(
+        _ barrier: (@Sendable (SearchWorkerBarrierPoint) async throws -> Void)?
+    ) {
+        searchWorkerBarrier = barrier
+    }
+
+    func currentSearchWorkerBarrier() -> (@Sendable (SearchWorkerBarrierPoint) async throws -> Void)? {
+        searchWorkerBarrier
     }
 
     func hasActivePushTask() -> Bool {
@@ -166,34 +191,20 @@ public actor AccountEngine {
 
     func markSearchIndexSyncedIfGenerationMatches(
         expectedGeneration: UInt64,
-        sourceRevision: UInt64
+        sourceRevision: UInt64,
+        materializationID: UInt32,
+        didFullRebuild: Bool,
+        didDeltaPatch: Bool
     ) {
-        guard indexGeneration == expectedGeneration else { return }
+        guard indexGeneration == expectedGeneration, materializationID != 0 else { return }
         syncedIndexGeneration = expectedGeneration
         coveredVaultRevision = sourceRevision
-        fullIndexSyncCount += 1
-    }
-
-    func beginSummaryCachePatch() -> (patchGeneration: UInt64, indexDB: VaultSearchIndexDatabase, cachedMeta: VaultContainer.SnapshotMetadataCache?)? {
-        guard searchPass == nil, syncedIndexGeneration == indexGeneration,
-              let indexDB = searchIndexDatabase else {
-            syncedIndexGeneration = nil
-            indexGeneration &+= 1
-            return nil
+        coveredMaterializationID = materializationID
+        if didFullRebuild {
+            fullIndexSyncCount += 1
         }
-        let next = indexGeneration &+ 1
-        indexGeneration = next
-        return (next, indexDB, metadataCache)
-    }
-
-    func completeSummaryCachePatch(patchGeneration: UInt64, revision: UInt64) {
-        if indexGeneration == patchGeneration {
-            // Never let a small patch certify an unobserved gap. Reconcile it
-            // from authoritative rows before the next interactive read.
-            if let coveredVaultRevision, revision == coveredVaultRevision &+ 1 {
-                self.coveredVaultRevision = revision
-            }
-            syncedIndexGeneration = patchGeneration
+        if didDeltaPatch {
+            deltaPatchCount += 1
         }
     }
 
@@ -320,6 +331,8 @@ public actor AccountEngine {
         sessionLease = nil
         pendingAuthenticatorUVT = nil
         metadataCache = nil
+        coveredVaultRevision = nil
+        coveredMaterializationID = nil
         syncedIndexGeneration = nil
         indexGeneration &+= 1
         return detached

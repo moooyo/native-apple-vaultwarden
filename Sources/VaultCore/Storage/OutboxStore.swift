@@ -15,7 +15,7 @@ extension VaultDatabase {
         try transaction {
             let resolvedFolder = resolveOutboxFolderID(explicit: folderID, localCipher: nil, operation: op)
             let id = try insertOutboxInCurrentTransaction(op, folderID: resolvedFolder)
-            if op.entityType == .cipher { try bumpSourceRevisionInCurrentTransaction(accountID: op.accountID) }
+            if op.entityType == .cipher { try bumpSourceRevisionInCurrentTransaction(accountID: op.accountID, changedIDs: [op.entityID]) }
             return id
         }
     }
@@ -79,7 +79,7 @@ extension VaultDatabase {
                     accountID: op.accountID, dirtyTargets: wasRecent ? .all : .allCipherProjections, changedIDs: [op.entityID]
                 )
             } else if op.entityType == .cipher {
-                try bumpSourceRevisionInCurrentTransaction(accountID: op.accountID)
+                try bumpSourceRevisionInCurrentTransaction(accountID: op.accountID, changedIDs: [op.entityID])
             }
 
             try normalizeOutboxEntityInCurrentTransaction(
@@ -164,16 +164,12 @@ extension VaultDatabase {
     public func setOutboxIssue(id: Int64, accountID: String, issue: OutboxIssue?) throws {
         try transaction {
             let stmt = try prepareWrite("""
-            UPDATE outbox SET issue = ?3 WHERE id = ?1 AND account_id = ?2;
+            UPDATE outbox SET issue = ?3 WHERE id = ?1 AND account_id = ?2 RETURNING entity_type, entity_id;
             """)
             try stmt.bind(id, at: 1)
             try stmt.bind(accountID, at: 2)
             try stmt.bind(issue?.rawValue, at: 3)
-            try stmt.stepDone()
-            if try changes() == 0 {
-                throw VaultStorageError.notFound
-            }
-            try bumpSourceRevisionInCurrentTransaction(accountID: accountID)
+            try recordCommandInvalidation(stmt, accountID: accountID)
         }
     }
 
@@ -243,7 +239,7 @@ extension VaultDatabase {
             try stmt.stepDone()
             guard try changes() == 1 else { return false }
             if expected.entityType == .cipher, expected.issue != issue {
-                try bumpSourceRevisionInCurrentTransaction(accountID: expected.accountID)
+                try bumpSourceRevisionInCurrentTransaction(accountID: expected.accountID, changedIDs: [expected.entityID])
             }
             return true
         }
@@ -325,6 +321,8 @@ extension VaultDatabase {
         }
 
         return try transaction {
+            guard try !hasAttempt(commandID: expected.id),
+                  try outboxRowsForEntity(accountID: expected.accountID, entityType: .cipher, entityID: expected.entityID).count == 1 else { return false }
             let folderPredicate = checkFolderID ? "\n              AND folder_id IS ?14" : ""
             let updateStmt = try prepareWrite("""
             UPDATE outbox
@@ -396,11 +394,19 @@ extension VaultDatabase {
     /// Deletes a single outbox row by `(id, accountID)`.
     public func clearOutbox(id: Int64, accountID: String) throws {
         try transaction {
-            try deleteOutboxInCurrentTransaction(id: id, accountID: accountID)
-            if try changes() == 0 {
-                throw VaultStorageError.notFound
-            }
-            try bumpSourceRevisionInCurrentTransaction(accountID: accountID)
+            let stmt = try prepareWrite("DELETE FROM outbox WHERE id = ?1 AND account_id = ?2 RETURNING entity_type, entity_id;")
+            try stmt.bind(id, at: 1)
+            try stmt.bind(accountID, at: 2)
+            try recordCommandInvalidation(stmt, accountID: accountID)
+        }
+    }
+
+    private func recordCommandInvalidation(_ stmt: SQLiteStatement, accountID: String) throws {
+        guard try stmt.step() == .row, let entityID = stmt.text(at: 1) else { throw VaultStorageError.notFound }
+        let affectsItem = stmt.text(at: 0) == OutboxEntityType.cipher.rawValue
+        try stmt.stepDone()
+        if affectsItem {
+            try bumpSourceRevisionInCurrentTransaction(accountID: accountID, changedIDs: [entityID])
         }
     }
 
@@ -511,22 +517,55 @@ extension VaultDatabase {
                     base_payload_json = CASE WHEN op_type IN ('update', 'create') THEN ?2 ELSE base_payload_json END,
                     op_type = CASE WHEN op_type = 'create' THEN 'update' ELSE op_type END,
                     issue = CASE WHEN id = ?3 THEN NULL ELSE issue END
-                WHERE account_id = ?4 AND entity_type = 'cipher' AND entity_id = ?5 AND id >= ?6;
+                WHERE account_id = ?4 AND entity_type = 'cipher' AND entity_id = ?5 AND id = ?6
+                  AND NOT EXISTS (SELECT 1 FROM command_attempt WHERE command_id = outbox.id);
                 """)
             try rebase.bind(confirmed.revisionDate, at: 1)
             try rebase.bind(Self.makeBasePayloadJSON(from: confirmed), at: 2)
             try rebase.bind(id, at: 3)
             try rebase.bind(accountID, at: 4)
             try rebase.bind(localEntityID, at: 5)
-            try rebase.bind(supersededInPlace ? id : id + 1, at: 6)
+            try rebase.bind(supersededInPlace ? id : successors.first?.id, at: 6)
             try rebase.stepDone()
         }
-        guard !supersededInPlace else { return }
+        guard !supersededInPlace else {
+            // Only an unclaimed storage CAS may rebase in place. A real
+            // dispatch must consume a distinct frozen head on success.
+            guard try !hasAttempt(commandID: id) else { throw VaultStorageError.constraintViolation("Claimed command changed") }
+            return
+        }
         let complete = try prepareWrite("UPDATE passkey_import_receipt SET completed = 1 WHERE outbox_id = ? AND account_id = ?;")
         try complete.bind(id, at: 1)
         try complete.bind(accountID, at: 2)
         try complete.stepDone()
         try deleteOutboxInCurrentTransaction(id: id, accountID: accountID)
+    }
+
+    /// Visibility and collection receipts never replace the working body. A
+    /// void response is evidence of the effect but not of the next version.
+    func settleCipherTransition(_ expected: OutboxRow, revision: String?) throws {
+        let id = expected.accountID
+        let rows = try outboxRowsForEntity(accountID: id, entityType: .cipher, entityID: expected.entityID)
+        guard rows.first == expected else { throw VaultStorageError.notFound }
+        try clearOutbox(id: expected.id, accountID: id)
+        if let revision {
+            let update = try prepareWrite("UPDATE cipher SET revision_date = ?1 WHERE account_id = ?2 AND id = ?3;")
+            try update.bind(revision, at: 1)
+            try update.bind(id, at: 2)
+            try update.bind(expected.entityID, at: 3)
+            try update.stepDone()
+            if let next = rows.dropFirst().first, next.issue == nil, try !hasAttempt(commandID: next.id) {
+                let advance = try prepareWrite("UPDATE outbox SET last_known_revision_date = ?1 WHERE id = ?2;")
+                try advance.bind(revision, at: 1)
+                try advance.bind(next.id, at: 2)
+                try advance.stepDone()
+            }
+        } else if rows.count > 1 || expected.opType == .updateCollections {
+            let state = try syncState(accountID: id)
+            try setSyncStateInCurrentTransaction(SyncStateRow(accountID: id, lastRevisionDate: nil,
+                                                             lastSecurityStamp: state?.lastSecurityStamp,
+                                                             lastFullSyncAt: state?.lastFullSyncAt))
+        }
     }
 
     /// Identify uncertain creates before translating the folder references of
@@ -578,6 +617,9 @@ extension VaultDatabase {
                 throw VaultStorageError.constraintViolation("Unexpected folder response identity")
             }
             let superseded = current.opType != expected.opType || current.payloadJSON != expected.payloadJSON
+            if superseded, try hasAttempt(commandID: expected.id) {
+                throw VaultStorageError.constraintViolation("Claimed folder command changed")
+            }
             let deleted = commands.contains { $0.opType == .delete }
             if deleted {
                 try deleteFolderInCurrentTransaction(id: localID, accountID: accountID, requireExisting: false)
@@ -595,13 +637,14 @@ extension VaultDatabase {
                     UPDATE outbox SET last_known_revision_date = ?1,
                         op_type = CASE WHEN op_type = 'create' THEN 'update' ELSE op_type END,
                         issue = CASE WHEN id = ?2 THEN NULL ELSE issue END
-                    WHERE account_id = ?3 AND entity_type = 'folder' AND entity_id = ?4 AND id >= ?5;
+                    WHERE account_id = ?3 AND entity_type = 'folder' AND entity_id = ?4 AND id = ?5
+                      AND NOT EXISTS (SELECT 1 FROM command_attempt WHERE command_id = outbox.id);
                     """)
                 try advance.bind(serverFolder.revisionDate, at: 1)
                 try advance.bind(expected.id, at: 2)
                 try advance.bind(accountID, at: 3)
                 try advance.bind(localID, at: 4)
-                try advance.bind(superseded ? expected.id : expected.id + 1, at: 5)
+                try advance.bind(superseded ? expected.id : commands.first { $0.id > expected.id }?.id, at: 5)
                 try advance.stepDone()
             }
             if !superseded { try deleteOutboxInCurrentTransaction(id: expected.id, accountID: accountID) }
@@ -633,13 +676,12 @@ extension VaultDatabase {
                 entityType: .cipher,
                 entityID: expected.entityID
             )
-            guard storedRows.contains(where: { $0.row == expected }) else { throw VaultStorageError.notFound }
-            let others = storedRows.filter { $0.row.id != expected.id }
-            let visibility: Set<OutboxOpType> = [.trash, .restore, .archive, .unarchive]
-            guard others.allSatisfy({ visibility.contains($0.row.opType) }),
-                  others.isEmpty || serverCipher != nil else {
-                throw VaultStorageError.stepFailed("Ambiguous outbox resolution")
+            guard storedRows.first?.row == expected, try !hasActiveAttempt(commandID: expected.id) else {
+                throw VaultStorageError.notFound
             }
+            let others = storedRows.dropFirst()
+            let visibility: Set<OutboxOpType> = [.trash, .restore, .archive, .unarchive]
+            let needsSeparateReview = !others.isEmpty && (serverCipher == nil || !others.allSatisfy { visibility.contains($0.row.opType) })
             let working = try cipher(id: expected.entityID, accountID: accountID)
 
             let newOutboxID: Int64?
@@ -668,7 +710,11 @@ extension VaultDatabase {
                 newOutboxID = nil
             }
 
-            if let serverCipher {
+            if needsSeparateReview, let next = others.first?.row {
+                // A decision on one version does not authorize overwriting a
+                // newer input or automatically replaying it on a changed base.
+                try requireSuccessorReview(next)
+            } else if let serverCipher {
                 try upsertCiphersInCurrentTransaction([serverCipher])
                 if let working, !others.isEmpty {
                     let trash = others.contains { $0.row.opType == .trash || $0.row.opType == .restore }
@@ -701,6 +747,14 @@ extension VaultDatabase {
             try updateReceipt.stepDone()
 
             try deleteOutboxInCurrentTransaction(id: expected.id, accountID: accountID)
+        }
+    }
+
+    func requireSuccessorReview(_ next: OutboxRow) throws {
+        guard next.issue == nil else { return }
+        guard try !hasAttempt(commandID: next.id),
+              try setOutboxIssue(expected: next, issue: next.opType == .delete ? .deleteConflict : .updateConflict) else {
+            throw VaultCoreError.conflict("The next change must be reviewed separately.")
         }
     }
 
@@ -830,10 +884,63 @@ extension VaultDatabase {
         return try collectOutboxRows(from: stmt)
     }
 
+    /// Retire a proven non-effect rather than replay obsolete data just to
+    /// undo it. Only a new, unclaimed row can inherit the retry floor. An
+    /// uncertain effect, active request or receipt is never eligible.
+    private func retireNonEffect(_ head: OutboxStoredRow, replacingWith tail: OutboxStoredRow) throws -> Bool {
+        let first = head.row, last = tail.row
+        guard first.issue == nil, last.issue == nil else { return false }
+        let replacement: OutboxOpType?
+        switch (first.opType, last.opType) {
+        case (.create, .delete), (.trash, .restore), (.restore, .trash),
+             (.archive, .unarchive), (.unarchive, .archive): replacement = nil
+        case (.create, .update): replacement = .create
+        case (.update, .update): replacement = .update
+        case (_, .delete): replacement = .delete
+        default: return false
+        }
+        let attempt = try prepare("""
+            SELECT attempt_count, next_attempt_at FROM command_attempt
+            WHERE command_id = ?1 AND state = 'retryScheduled' AND next_attempt_at IS NOT NULL
+              AND NOT EXISTS (SELECT 1 FROM command_attempt WHERE command_id = ?2)
+              AND NOT EXISTS (SELECT 1 FROM passkey_import_receipt WHERE outbox_id IN (?1, ?2));
+            """)
+        try attempt.bind(first.id, at: 1)
+        try attempt.bind(last.id, at: 2)
+        guard try attempt.step() == .row, let count = attempt.int(at: 0) else { return false }
+        let deadline = attempt.double(at: 1)
+        try attempt.reset()
+        try deleteOutboxInCurrentTransaction(id: first.id, accountID: first.accountID)
+        guard let replacement else {
+            try deleteOutboxInCurrentTransaction(id: last.id, accountID: first.accountID)
+            if first.opType == .create && first.entityType == .send {
+                let remove = try prepareWrite("DELETE FROM send WHERE account_id = ? AND id = ?;")
+                try remove.bind(first.accountID, at: 1)
+                try remove.bind(first.entityID, at: 2)
+                try remove.stepDone()
+            }
+            return true
+        }
+        try updateOutboxRowInCurrentTransaction(id: last.id, accountID: last.accountID, opType: replacement,
+            folderID: tail.folderID, payloadJSON: last.payloadJSON, lastKnownRevisionDate: first.lastKnownRevisionDate,
+            basePayloadJSON: replacement == .update ? first.basePayloadJSON : nil)
+        let inherit = try prepareWrite("""
+            INSERT INTO command_attempt(command_id, attempt_id, attempt_count, state, next_attempt_at)
+            VALUES (?, ?, ?, 'retryScheduled', ?);
+            """)
+        try inherit.bind(last.id, at: 1)
+        try inherit.bind(UUID().uuidString, at: 2)
+        try inherit.bind(count, at: 3)
+        try inherit.bind(deadline, at: 4)
+        try inherit.stepDone()
+        return true
+    }
+
     func normalizeOutboxEntityInCurrentTransaction(
         accountID: String,
         entityType: OutboxEntityType,
-        entityID: String
+        entityID: String,
+        linkingReceipt: Bool = false
     ) throws {
         let rows = try outboxStoredRows(
             accountID: accountID,
@@ -841,195 +948,55 @@ extension VaultDatabase {
             entityID: entityID
         )
         guard let first = rows.first else { return }
-        let firstID = first.row.id
 
-        // A claimed creation has immutable bytes. A quick trash/archive is a
-        // successor just like an edit, even when the response missed the fast
-        // save window. Coalesce only unsent successors, never the claimed POST.
-        if entityType == .cipher || entityType == .folder, first.row.opType == .create,
-           first.row.issue == .unconfirmedCreate, rows.count > 1 {
-            let successors = rows.dropFirst()
-            guard successors.allSatisfy({ $0.row.issue == nil && $0.row.opType != .create }) else {
-                throw VaultStorageError.stepFailed("Resolve the pending outbox issue before editing")
-            }
-            var keep: Set<Int64> = [firstID]
-            if let deletion = successors.last(where: { $0.row.opType == .delete }) {
-                keep.insert(deletion.row.id)
-            } else {
-                if let update = successors.last(where: { $0.row.opType == .update }) { keep.insert(update.row.id) }
-                keep.formUnion(Self.coalescedCommandRowIDs(from: Array(successors)))
-            }
-            try deleteOutboxEntityRowsExceptInCurrentTransaction(
-                accountID: accountID, entityType: entityType, entityID: entityID, keepingIDs: keep
-            )
-            return
-        }
-        guard rows.count == 1 || rows.allSatisfy({ $0.row.issue == nil }) else {
+        guard rows.count > 1 else { return }
+        if !linkingReceipt, rows.count == 2, try retireNonEffect(first, replacingWith: rows[1]) { return }
+        // FIFO protects the entire prefix up to the last receipt or attempt.
+        // A new edit cannot bypass the predecessor's retry deadline.
+        let protected = try prepare("""
+            SELECT max(o.id) FROM outbox o
+            WHERE o.account_id = ?1 AND o.entity_type = ?2 AND o.entity_id = ?3 AND (
+                o.issue IS NOT NULL OR EXISTS (SELECT 1 FROM command_attempt WHERE command_id = o.id)
+                OR EXISTS (SELECT 1 FROM passkey_import_receipt WHERE outbox_id = o.id));
+            """)
+        try protected.bind(accountID, at: 1)
+        try protected.bind(entityType.rawValue, at: 2)
+        try protected.bind(entityID, at: 3)
+        let boundary = try protected.step() == .row ? protected.int64(at: 0) : nil
+        try protected.reset()
+        let prefix = rows.prefix { $0.row.id <= (boundary ?? 0) }
+        let suffix = rows.dropFirst(prefix.count)
+        guard rows.dropLast().allSatisfy({ $0.row.issue == nil || $0.row.issue == .unconfirmedCreate }),
+              prefix.isEmpty || (prefix.last?.row.opType != .delete && suffix.first?.row.opType != .create) else {
             throw VaultStorageError.stepFailed("Resolve the pending outbox issue before editing")
         }
-
-        // 1. Permanent `.delete`: cancels an un-synced `.create` outright, or collapses all
-        //    earlier mutations/commands for an existing server entity into one `.delete`.
-        let createRows = rows.filter { $0.row.opType == .create }
-        if !createRows.isEmpty {
-            guard first.row.opType == .create, createRows.count == 1 else {
-                throw VaultStorageError.stepFailed("Ambiguous create sequence in outbox")
-            }
-            if rows.contains(where: { $0.row.opType == .delete }) {
-                try deleteOutboxEntityRowsInCurrentTransaction(
-                    accountID: accountID,
-                    entityType: entityType,
-                    entityID: entityID,
-                    keepingID: nil
-                )
-                if entityType == .cipher {
-                    let remove = try prepareWrite("""
-                    DELETE FROM cipher WHERE account_id = ?1 AND id = ?2;
-                    """)
-                    try remove.bind(accountID, at: 1)
-                    try remove.bind(entityID, at: 2)
-                    try remove.stepDone()
-                } else if entityType == .send {
-                    let remove = try prepareWrite("""
-                    DELETE FROM send WHERE account_id = ?1 AND id = ?2;
-                    """)
-                    try remove.bind(accountID, at: 1)
-                    try remove.bind(entityID, at: 2)
-                    try remove.stepDone()
-                }
-                return
-            }
-
-            // Fold any `.update` rows into the `.create` row, then coalesce trailing commands
-            // (`.trash`/`.restore`, `.archive`/`.unarchive`, `.updateCollections`, `.removePassword`).
-            let updateRows = rows.filter { $0.row.opType == .update }
-            let createSource = updateRows.last ?? first
+        let plan = try OutboxSuffix.reduce(suffix.map(\.row))
+        let kept = Set(prefix.map(\.row.id) + plan.map(\.original.id))
+        guard kept.count != rows.count else { return }
+        let parents = Dictionary(uniqueKeysWithValues: suffix.map { ($0.row.id, $0.folderID) })
+        for slot in plan where slot.original.id != slot.body.id {
+            let editing = slot.operation == .update
             try updateOutboxRowInCurrentTransaction(
-                id: firstID,
-                accountID: accountID,
-                opType: .create,
-                folderID: createSource.folderID,
-                payloadJSON: createSource.row.payloadJSON,
-                lastKnownRevisionDate: nil,
-                basePayloadJSON: nil
+                id: slot.original.id, accountID: accountID, opType: slot.operation,
+                folderID: parents[slot.body.id] ?? nil, payloadJSON: slot.body.payloadJSON,
+                lastKnownRevisionDate: slot.operation == .create ? nil :
+                    (slot.original.lastKnownRevisionDate ?? slot.body.lastKnownRevisionDate),
+                basePayloadJSON: editing ? slot.original.basePayloadJSON : nil
             )
-            let trailingCommands = rows.dropFirst().filter { $0.row.opType != .update }
-            let keptCommandIDs = Self.coalescedCommandRowIDs(from: Array(trailingCommands))
-            var keepSet = Set<Int64>([firstID])
-            keepSet.formUnion(keptCommandIDs)
-            try deleteOutboxEntityRowsExceptInCurrentTransaction(
-                accountID: accountID,
-                entityType: entityType,
-                entityID: entityID,
-                keepingIDs: keepSet
-            )
-            return
         }
-
-        if let deletion = rows.last(where: { $0.row.opType == .delete }) {
-            try updateOutboxRowInCurrentTransaction(
-                id: firstID,
-                accountID: accountID,
-                opType: .delete,
-                folderID: nil,
-                payloadJSON: deletion.row.payloadJSON,
-                lastKnownRevisionDate: deletion.row.lastKnownRevisionDate,
-                basePayloadJSON: nil
-            )
-            try deleteOutboxEntityRowsInCurrentTransaction(
-                accountID: accountID,
-                entityType: entityType,
-                entityID: entityID,
-                keepingID: firstID
-            )
-            return
-        }
-
-        // 2. Existing server entity (no `.create`, no `.delete`):
-        //    - Coalesce multiple `.update` rows into the first `.update` slot (preserving the
-        //      earliest `lastKnownRevisionDate` and `basePayloadJSON` for 3-way merge).
-        //    - Coalesce orthogonal commands (trash/restore, archive/unarchive, updateCollections,
-        //      removePassword) independently so opposite transitions cancel cleanly.
-        var keepSet = Set<Int64>()
-        let updateRows = rows.filter { $0.row.opType == .update }
-        if let firstUpdate = updateRows.first, let latestUpdate = updateRows.last {
-            if updateRows.count > 1 {
-                try updateOutboxRowInCurrentTransaction(
-                    id: firstUpdate.row.id,
-                    accountID: accountID,
-                    opType: .update,
-                    folderID: latestUpdate.folderID,
-                    payloadJSON: latestUpdate.row.payloadJSON,
-                    lastKnownRevisionDate: firstUpdate.row.lastKnownRevisionDate,
-                    basePayloadJSON: firstUpdate.row.basePayloadJSON
-                )
-            }
-            keepSet.insert(firstUpdate.row.id)
-        }
-
-        let commandRows = rows.filter { $0.row.opType != .update }
-        keepSet.formUnion(Self.coalescedCommandRowIDs(from: commandRows))
-
         try deleteOutboxEntityRowsExceptInCurrentTransaction(
-            accountID: accountID,
-            entityType: entityType,
-            entityID: entityID,
-            keepingIDs: keepSet
+            accountID: accountID, entityType: entityType, entityID: entityID, keepingIDs: kept
         )
-    }
-
-    /// Coalesces lifecycle & auxiliary commands for one entity:
-    /// - `.trash` + `.restore` (or `.restore` + `.trash`) cancel each other out.
-    /// - `.archive` + `.unarchive` (or `.unarchive` + `.archive`) cancel each other out.
-    /// - Duplicate `.trash`/`.restore`/`.archive`/`.unarchive`/`.updateCollections`/`.removePassword`
-    ///   keep only the latest row for that command axis.
-    private static func coalescedCommandRowIDs(from commands: [OutboxStoredRow]) -> Set<Int64> {
-        var trashAxis: OutboxStoredRow?
-        var archiveAxis: OutboxStoredRow?
-        var latestCollections: OutboxStoredRow?
-        var latestRemovePassword: OutboxStoredRow?
-
-        for item in commands {
-            switch item.row.opType {
-            case .trash:
-                if trashAxis?.row.opType == .restore {
-                    trashAxis = nil
-                } else {
-                    trashAxis = item
-                }
-            case .restore:
-                if trashAxis?.row.opType == .trash {
-                    trashAxis = nil
-                } else {
-                    trashAxis = item
-                }
-            case .archive:
-                if archiveAxis?.row.opType == .unarchive {
-                    archiveAxis = nil
-                } else {
-                    archiveAxis = item
-                }
-            case .unarchive:
-                if archiveAxis?.row.opType == .archive {
-                    archiveAxis = nil
-                } else {
-                    archiveAxis = item
-                }
-            case .updateCollections:
-                latestCollections = item
-            case .removePassword:
-                latestRemovePassword = item
-            case .create, .update, .delete:
-                break
-            }
+        // A revocation may have just replaced an entire unattempted tail
+        // (e.g. edit, remove-password, delete). Retire the earlier edit only
+        // if it is now the sole predecessor and known not to have taken effect.
+        if !linkingReceipt, prefix.count == 1, plan.count == 1, plan[0].operation == .delete {
+            let reduced = try outboxStoredRows(accountID: accountID, entityType: entityType, entityID: entityID)
+            if reduced.count == 2 { _ = try retireNonEffect(first, replacingWith: reduced[1]) }
         }
-
-        var kept = Set<Int64>()
-        if let trashAxis { kept.insert(trashAxis.row.id) }
-        if let archiveAxis { kept.insert(archiveAxis.row.id) }
-        if let latestCollections { kept.insert(latestCollections.row.id) }
-        if let latestRemovePassword { kept.insert(latestRemovePassword.row.id) }
-        return kept
+        if kept.isEmpty, first.row.opType == .create, entityType == .send {
+            try evictSend(id: entityID, accountID: accountID)
+        }
     }
 
     private func deleteOutboxEntityRowsExceptInCurrentTransaction(

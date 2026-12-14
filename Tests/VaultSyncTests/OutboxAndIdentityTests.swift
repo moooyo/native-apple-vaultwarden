@@ -621,6 +621,13 @@ struct OutboxAndIdentityTests {
 
         let flushed = try await harness.engine.flushOutbox(accountID: harness.accountID, lease: harness.lease)
         #expect(flushed == 0)
+        // Direct delivery cannot override the dirty listing. Obtain independent
+        // evidence for this item before exercising the server's HTTP 400 path.
+        #expect(await harness.api.calls.allSatisfy { if case .updateCipher = $0 { false } else { true } })
+        let stale = try await harness.makeEncryptedLoginCipher(id: "c-stale-400", name: "server", revisionDate: now)
+        await harness.api.setSyncHandler { _, _, _ in SyncResponse(profile: profile, ciphers: [stale]) }
+        _ = try await harness.engine.syncIfNeeded(accountID: harness.accountID, lease: harness.lease, forceFullSync: true)
+        #expect(await harness.api.calls.filter { if case .updateCipher = $0 { true } else { false } }.count == 1)
         let rows = try await harness.database.outbox(accountID: harness.accountID)
         let byID = Dictionary(uniqueKeysWithValues: rows.map { ($0.entityID, $0.issue) })
         #expect(byID[localID] == .unconfirmedCreate)
