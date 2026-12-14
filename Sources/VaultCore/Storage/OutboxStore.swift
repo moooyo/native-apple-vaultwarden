@@ -568,89 +568,6 @@ extension VaultDatabase {
         }
     }
 
-    /// Identify uncertain creates before translating the folder references of
-    /// incoming items. The planned bindings are committed with the pull, not here.
-    func folderCreateMatches(accountID: String, remote: [FolderResponse], clean: Bool,
-                             bindings: IncomingEntityMap) throws -> (matches: [(OutboxRow, FolderRow)], deferred: Set<String>) {
-        let queued = try outbox(accountID: accountID).filter {
-            $0.entityType == .folder && $0.opType == .create && $0.issue == .unconfirmedCreate
-        }
-        guard !queued.isEmpty else { return ([], []) }
-        let existing = Set(try folders(accountID: accountID).map(\.id))
-        let candidates = Dictionary(grouping: remote.filter {
-            bindings.folders[$0.id] == nil && !existing.contains($0.id)
-        }, by: { $0.name.stringValue })
-        let byName = Dictionary(grouping: queued) { try? OutboxFolderPayload.decode(from: $0.payloadJSON).name.stringValue }
-        var matches: [(OutboxRow, FolderRow)] = []
-        var deferred = Set<String>()
-        for (name, group) in byName {
-            guard let name, let possible = candidates[name] else { continue }
-            guard clean, group.count == 1, let command = group.first,
-                  possible.count == 1, let match = possible.first else {
-                deferred.formUnion(possible.map(\.id))
-                continue
-            }
-            matches.append((command, FolderRow(id: match.id, accountID: accountID, encName: name,
-                                              revisionDate: match.revision.rawValue)))
-        }
-        return (matches, deferred)
-    }
-
-    public func finalizeFolderOutboxWrite(
-        expected: OutboxRow,
-        serverFolder: FolderRow
-    ) throws {
-        guard expected.entityType == .folder,
-              serverFolder.accountID == expected.accountID else {
-            throw VaultStorageError.stepFailed("Folder outbox finalize mismatch")
-        }
-
-        try transaction {
-            let accountID = expected.accountID
-            let localID = expected.entityID
-            let commands = try outboxRowsForEntity(accountID: accountID, entityType: .folder, entityID: localID)
-            // A replayed acknowledgement is not evidence of a local deletion.
-            guard let current = commands.first(where: { $0.id == expected.id }) else { return }
-            if expected.opType == .create {
-                try bindEntity(accountID: accountID, kind: .folder, localID: localID, remoteID: serverFolder.id)
-            } else if try resolveFolderID(localID, accountID: accountID) != serverFolder.id {
-                throw VaultStorageError.constraintViolation("Unexpected folder response identity")
-            }
-            let superseded = current.opType != expected.opType || current.payloadJSON != expected.payloadJSON
-            if superseded, try hasAttempt(commandID: expected.id) {
-                throw VaultStorageError.constraintViolation("Claimed folder command changed")
-            }
-            let deleted = commands.contains { $0.opType == .delete }
-            if deleted {
-                try deleteFolderInCurrentTransaction(id: localID, accountID: accountID, requireExisting: false)
-            } else {
-                let name: String?
-                if superseded || commands.count > 1 {
-                    guard let local = try folder(id: localID, accountID: accountID) else { throw VaultStorageError.notFound }
-                    name = local.encName
-                } else { name = serverFolder.encName }
-                try upsertFoldersInCurrentTransaction([FolderRow(id: localID, accountID: accountID, encName: name,
-                                                                 revisionDate: serverFolder.revisionDate)])
-            }
-            if superseded || commands.count > 1 {
-                let advance = try prepareWrite("""
-                    UPDATE outbox SET last_known_revision_date = ?1,
-                        op_type = CASE WHEN op_type = 'create' THEN 'update' ELSE op_type END,
-                        issue = CASE WHEN id = ?2 THEN NULL ELSE issue END
-                    WHERE account_id = ?3 AND entity_type = 'folder' AND entity_id = ?4 AND id = ?5
-                      AND NOT EXISTS (SELECT 1 FROM command_attempt WHERE command_id = outbox.id);
-                    """)
-                try advance.bind(serverFolder.revisionDate, at: 1)
-                try advance.bind(expected.id, at: 2)
-                try advance.bind(accountID, at: 3)
-                try advance.bind(localID, at: 4)
-                try advance.bind(superseded ? expected.id : commands.first { $0.id > expected.id }?.id, at: 5)
-                try advance.stepDone()
-            }
-            if !superseded { try deleteOutboxInCurrentTransaction(id: expected.id, accountID: accountID) }
-        }
-    }
-
     /// Atomically resolves a conflicted cipher outbox row using either:
     /// - Use Server: `copy == nil && copyOperation == nil` (restores `serverCipher` or deletes local row)
     /// - Keep Local Copy: `copy != nil && copyOperation != nil` (restores `serverCipher`, saves `copy`
@@ -829,7 +746,7 @@ extension VaultDatabase {
         folderID: String?,
         createdAt: Date = Date()
     ) throws -> Int64 {
-        try validateCommandIdentity(op, folderID: folderID)
+        try validateCommandIdentity(op)
         let stmt = try prepareWrite("""
         INSERT INTO outbox (
             account_id, op_type, entity_type, entity_id, folder_id,

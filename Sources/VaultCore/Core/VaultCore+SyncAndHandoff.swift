@@ -99,38 +99,7 @@ extension VaultContainer {
 
         switch target.entityType {
         case .folder, .send:
-            try await mutationCoordinator(for: accountID).run { [database] in
-                try await database.withSyncPermit(.host(lease, route)) { db in
-                    let chain = try db.outboxRowsForEntity(accountID: accountID, entityType: target.entityType,
-                                                           entityID: target.entityID)
-                    guard try db.accepts(lease), chain.first == target,
-                          try !db.hasActiveAttempt(commandID: target.id) else {
-                        throw VaultCoreError.conflict("Delivery state changed. Sync before resolving this change.")
-                    }
-                    switch action {
-                    case .useServer:
-                        try db.clearOutbox(id: target.id, accountID: accountID)
-                        if let next = chain.dropFirst().first {
-                            try db.requireSuccessorReview(next)
-                        } else if target.entityType == .send {
-                            try db.evictSend(id: target.entityID, accountID: accountID)
-                        } else if target.opType == .create {
-                            try db.deleteFolderInCurrentTransaction(id: target.entityID, accountID: accountID, requireExisting: false)
-                        }
-                        if let existing = try db.syncState(accountID: accountID) {
-                            try db.setSyncState(SyncStateRow(accountID: accountID, lastRevisionDate: nil,
-                                                            lastSecurityStamp: existing.lastSecurityStamp,
-                                                            lastFullSyncAt: existing.lastFullSyncAt))
-                        }
-                    case .keepLocalCopy:
-                        guard try db.setOutboxIssue(expected: target, issue: nil) else { throw VaultStorageError.notFound }
-                        try db.releaseReviewedAttempt(commandID: target.id)
-                    }
-                }
-            }
-            await invalidateMetadataCache(accountID: accountID)
-            await scheduleDelivery(lease: lease)
-            emit(.vaultChanged(accountID: accountID))
+            throw VaultCoreError.invalidInput("Only item changes can be resolved through the offline queue.")
 
         case .cipher:
             let resolvedID = try await database.resolveCipherID(target.entityID, accountID: accountID)
@@ -1266,7 +1235,7 @@ extension VaultContainer {
                 type: detail.type,
                 name: encrypted.encName,
                 notes: encrypted.encNotes,
-                folderId: try await database.resolveFolderID(detail.folderID, accountID: accountID),
+                folderId: detail.folderID,
                 organizationId: nil,
                 favorite: detail.favorite,
                 reprompt: detail.reprompt,
@@ -1488,14 +1457,6 @@ extension VaultContainer {
             archivedDate: row.archivedDate
         )
         return try? base.encodedJSON()
-    }
-
-    static func encodeOutboxFolderPayload(_ payload: OutboxFolderPayload) throws -> String {
-        do {
-            return try payload.encodedJSON()
-        } catch {
-            throw VaultCoreError.invalidInput("Failed to encode outbox folder payload.")
-        }
     }
 }
 

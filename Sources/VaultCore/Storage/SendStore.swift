@@ -57,27 +57,8 @@ extension VaultDatabase {
             enc_blob = excluded.enc_blob;
         """)
         for send in sends {
-            let localID = try localSendID(send.id, accountID: accountID)
-            let localized = send.id == localID ? send : SendResponse(
-                id: localID,
-                accessId: send.accessId,
-                type: send.type,
-                key: send.key,
-                name: send.name,
-                notes: send.notes,
-                text: send.text,
-                file: send.file,
-                password: send.password,
-                maxAccessCount: send.maxAccessCount,
-                accessCount: send.accessCount,
-                disabled: send.disabled,
-                hideEmail: send.hideEmail,
-                revision: send.revision,
-                expirationDate: send.expirationDate,
-                deletionDate: send.deletionDate
-            )
-            let blob = String(decoding: try encoder.encode(localized), as: UTF8.self)
-            try insert.bind(localized.id, at: 1)
+            let blob = String(decoding: try encoder.encode(send), as: UTF8.self)
+            try insert.bind(send.id, at: 1)
             try insert.bind(accountID, at: 2)
             try insert.bind(blob, at: 3)
             try insert.stepDone()

@@ -53,6 +53,76 @@ struct OptionCSimplificationTests {
         #expect(try await h.database.outbox(accountID: account.id).isEmpty)
     }
 
+    @Test("Bulk transfer import creates folders online with replay-safe receipts and zero folder outbox rows")
+    func bulkImportFoldersAreOnlineOnly() async throws {
+        let h = try VaultCoreTestHarness()
+        defer { h.cleanup() }
+
+        let user = try h.server.addAccount(email: "import-folder-online@example.test", password: "test-password-1")
+        guard case .authenticated(let account) = try await h.container.signIn(LoginRequest(
+            serverURL: h.server.baseURLString,
+            email: user.email,
+            password: user.password
+        )) else {
+            throw VaultCoreError.notAuthenticated
+        }
+
+        let json = Data("""
+        {
+          "folders": [
+            { "id": "src-f1", "name": "Imported Work" }
+          ],
+          "items": [
+            {
+              "id": "src-c1",
+              "folderId": "src-f1",
+              "type": 1,
+              "name": "Imported Login",
+              "login": { "username": "alice", "password": "secret" }
+            }
+          ]
+        }
+        """.utf8)
+
+        // Offline import with folders fails closed without creating any outbox rows.
+        h.server.setOffline(true)
+        await #expect(throws: VaultCoreError.offline) {
+            _ = try await h.container.importVault(
+                accountID: account.id,
+                data: json,
+                format: .bitwardenJSON,
+                password: nil,
+                destinationFolderID: nil
+            )
+        }
+        #expect(try await h.database.outbox(accountID: account.id).isEmpty)
+        #expect(try await h.database.folders(accountID: account.id).isEmpty)
+
+        // Online import creates the folder directly on the server and maps the cipher straight to the server folder ID.
+        h.server.setOffline(false)
+        let summary = try await h.container.importVault(
+            accountID: account.id,
+            data: json,
+            format: .bitwardenJSON,
+            password: nil,
+            destinationFolderID: nil
+        )
+        #expect(summary.importedFolderCount == 1)
+        #expect(summary.importedCipherCount == 1)
+        let outbox = try await h.database.outbox(accountID: account.id)
+        #expect(outbox.allSatisfy { $0.entityType == .cipher })
+
+        let cachedFolders = try await h.database.folders(accountID: account.id)
+        #expect(cachedFolders.count == 1)
+        let importedCipher = try #require(try await h.database.ciphers(accountID: account.id).first)
+        #expect(importedCipher.folderID == cachedFolders[0].id)
+
+        // Full sync confirms the server owns that exact folder ID without any ID remapping.
+        _ = try await h.container.sync(accountID: account.id, forceFullSync: true)
+        #expect(try await h.database.folders(accountID: account.id).map(\.id) == [cachedFolders[0].id])
+        #expect(try await h.database.outbox(accountID: account.id).isEmpty)
+    }
+
     @Test("Online-only updateSend preserves wire revision precision and password protection without outbox rows")
     func onlineUpdateSendPreservesPasswordAndPrecision() async throws {
         let h = try VaultCoreTestHarness()

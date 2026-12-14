@@ -106,12 +106,11 @@ extension VaultDatabase {
         let organizationIDs = Set(response.profile.organizations.map(\.id))
         let collectionIDs = Set(response.collections.map(\.id))
         let localCiphers = Set(source.changes.filter { $0.entityType == .cipher }.map(\.entityID))
-        let localFolders = Set(source.changes.filter { $0.entityType == .folder }.map(\.entityID))
         guard response.profile.id == source.subject, SyncEngine.collectRawDecodeDrops(from: response).isEmpty,
               cipherIDs.count == response.cipherResults.count, folderIDs.count == response.folderResults.count,
               sendIDs.count == response.sendResults.count, collectionIDs.count == response.collectionResults.count,
               organizationIDs.count == response.profile.organizations.count,
-              localCiphers.isDisjoint(with: cipherIDs), localFolders.isDisjoint(with: folderIDs) else {
+              localCiphers.isDisjoint(with: cipherIDs) else {
             throw VaultCoreError.conflict("The new server returned an incomplete or ambiguous vault.")
         }
         let inventory = try prepare("""
@@ -140,12 +139,12 @@ extension VaultDatabase {
             guard let owner = attachments.text(at: 0), let id = attachments.text(at: 1),
                   remote[owner]?.attachments?.contains(where: { $0.id == id }) == true else { throw missing }
         }
-        let folderDates = Dictionary(uniqueKeysWithValues: try response.folders.map { (try bindings.folder($0.id), $0.revision) })
-        for folder in try folders(accountID: accountID) where !localFolders.contains(folder.id) {
+        let folderDates = Dictionary(uniqueKeysWithValues: response.folders.map { ($0.id, $0.revision) })
+        for folder in try folders(accountID: accountID) {
             guard let date = folderDates[folder.id], let revision = RevisionTimestamp(rawValue: folder.revisionDate),
                   date.compare(to: revision) != .orderedAscending else { throw missing }
         }
-        let sendDates = Dictionary(uniqueKeysWithValues: try response.sends.map { (try localSendID($0.id, accountID: accountID), $0.revision) })
+        let sendDates = Dictionary(uniqueKeysWithValues: response.sends.map { ($0.id, $0.revision) })
         let decoder = BitwardenJSON.decoder()
         for send in try sendRows(accountID: accountID) {
             let cached = try decoder.decode(SendResponse.self, from: Data(send.encBlob.utf8))

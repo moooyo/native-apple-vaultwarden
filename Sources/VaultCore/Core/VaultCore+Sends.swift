@@ -203,11 +203,10 @@ extension VaultContainer {
             ) else {
                 throw VaultCoreError.storage("Missing file Send confirmation.")
             }
-            let localID = try await database.localSendID(send.id, accountID: accountID)
-            let localized = try await database.cachedSend(id: localID, accountID: accountID) ?? send
+            let cached = try await database.cachedSend(id: send.id, accountID: accountID) ?? send
             return try await decryptSendWithState(
                 accountID: accountID,
-                send: localized,
+                send: cached,
                 vaultBaseURL: vaultBaseURL
             )
         }
@@ -279,13 +278,10 @@ extension VaultContainer {
         }
         defer { encrypted.contentKey.erase() }
 
-        let remoteID = (try? await database.wire(
-            EntityKey<SendKind, LocalEntityID>(account: LocalAccountID(rawValue: accountID), id: LocalEntityID(rawValue: sendID))
-        ).id.rawValue) ?? sendID
         let updated: SendResponse
         do {
             updated = try await client.updateSend(
-                id: remoteID,
+                id: sendID,
                 request: encrypted.request,
                 accountID: accountID,
                 lease: lease
@@ -306,11 +302,9 @@ extension VaultContainer {
             }
         }
         emit(.vaultChanged(accountID: accountID))
-        let localID = try await database.localSendID(updated.id, accountID: accountID)
-        let localized = try await database.cachedSend(id: localID, accountID: accountID) ?? updated
         return try await decryptSendWithState(
             accountID: accountID,
-            send: localized,
+            send: updated,
             vaultBaseURL: vaultBaseURL
         )
     }
@@ -332,13 +326,10 @@ extension VaultContainer {
             throw VaultCoreError.conflict("Check this file upload in Sync Status before editing the Send.")
         }
 
-        let remoteID = (try? await database.wire(
-            EntityKey<SendKind, LocalEntityID>(account: LocalAccountID(rawValue: accountID), id: LocalEntityID(rawValue: sendID))
-        ).id.rawValue) ?? sendID
         let updated: SendResponse
         do {
             updated = try await client.removeSendPassword(
-                id: remoteID,
+                id: sendID,
                 accountID: accountID,
                 lease: lease
             )
@@ -358,11 +349,9 @@ extension VaultContainer {
             }
         }
         emit(.vaultChanged(accountID: accountID))
-        let localID = try await database.localSendID(updated.id, accountID: accountID)
-        let localized = try await database.cachedSend(id: localID, accountID: accountID) ?? updated
         return try await decryptSendWithState(
             accountID: accountID,
-            send: localized,
+            send: updated,
             vaultBaseURL: vaultBaseURL
         )
     }
@@ -372,12 +361,9 @@ extension VaultContainer {
         let lease = try await activeLease(for: accountID)
         let permit = SyncWritePermit.host(lease, try await database.syncRoute(accountID: accountID))
         let client = try await apiClient(for: accountID)
-        let remoteID = (try? await database.wire(
-            EntityKey<SendKind, LocalEntityID>(account: LocalAccountID(rawValue: accountID), id: LocalEntityID(rawValue: sendID))
-        ).id.rawValue) ?? sendID
 
         do {
-            try await client.deleteSend(id: remoteID, accountID: accountID, lease: lease)
+            try await client.deleteSend(id: sendID, accountID: accountID, lease: lease)
         } catch let error as NetworkingError {
             throw VaultCoreError.mapNetworkingError(error)
         } catch {
@@ -387,9 +373,6 @@ extension VaultContainer {
         try await mutationCoordinator(for: accountID).run { [database] in
             try await database.withSyncPermit(permit) { db in
                 try db.evictSend(id: sendID, accountID: accountID)
-                if remoteID != sendID {
-                    try db.evictSend(id: remoteID, accountID: accountID)
-                }
             }
         }
         emit(.vaultChanged(accountID: accountID))

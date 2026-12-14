@@ -73,13 +73,9 @@ struct StableEntityBindingTests {
         try await db.finalizeOutboxWrite(id: create.id, accountID: id, localEntityID: create.entityID,
                                          serverCipher: TestDBFactory.makeCipher(id: "remote"))
         try await db.inTransaction { db in
-            try db.bindEntity(accountID: id, kind: .folder, localID: "folder", remoteID: "remote")
-            try db.bindEntity(accountID: id, kind: .send, localID: "send", remoteID: "remote")
             try db.bindEntity(accountID: other, kind: .cipher, localID: "other", remoteID: "remote")
         }
         #expect(try await db.resolveCipherID("other", accountID: other) == "remote")
-        #expect(try await db.resolveFolderID("folder", accountID: id) == "remote")
-        #expect(try await db.resolveSendID("send", accountID: id) == "remote")
         await #expect(throws: VaultStorageError.self) {
             try await db.enqueueAndCoalesceOutbox(OutboxDraft(accountID: id, opType: .create, entityType: .cipher,
                                                               entityID: create.entityID, payloadJSON: "{}"))
@@ -88,10 +84,6 @@ struct StableEntityBindingTests {
         await #expect(throws: VaultStorageError.self) {
             _ = try await db.enqueueOutbox(OutboxDraft(accountID: id, opType: .delete, entityType: .cipher,
                                                        entityID: "remote", payloadJSON: "{}"))
-        }
-        await #expect(throws: VaultStorageError.self) {
-            _ = try await db.enqueueOutbox(OutboxDraft(accountID: id, opType: .update, entityType: .cipher,
-                                                       entityID: "draft", payloadJSON: "{}"), folderID: "remote")
         }
         #expect(try await db.outbox(accountID: id).isEmpty)
         for (local, remote) in [("draft", "new"), ("new", "remote"), ("remote", "new"), ("new", "draft")] {

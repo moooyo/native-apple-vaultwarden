@@ -670,7 +670,7 @@ public enum TransferImportRunner {
     }
 
     /// Builds a stable, non-sensitive `(jobID, sourceFolderID)` receipt identifier suitable for
-    /// folder replay protection in `VaultContainer.saveFolder`.
+    /// folder replay protection in `VaultContainer.createImportedFolder`.
     public static func folderReceiptID(jobID: String, folderID: String) -> String {
         "import-folder:\(jobID):\(folderID)"
     }

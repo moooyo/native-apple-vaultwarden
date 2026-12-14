@@ -160,30 +160,10 @@ extension SyncEngine {
         ) : []
         droppedMessages.append(contentsOf: orgKeyDrops)
 
-        // Convert the incoming inventory once, before comparing it with local
-        // pending work or computing omission-based deletes. A uniquely matched
-        // folder may already be referenced by an item in this same pull.
+        // Convert incoming cipher identities once, before comparing with local pending work
+        // or computing omission-based deletes. Folders and Sends are online-only and use server IDs.
         let bindings = try await database.incomingEntities(accountID: accountID)
-        var incoming = bindings
-        let (folderMatches, deferredFolders) = try await database.folderCreateMatches(
-            accountID: accountID, remote: validFolders, clean: cleanFolderListing, bindings: bindings
-        )
-        if !deferredFolders.isEmpty {
-            // A dependent item cannot be committed with an unresolved wire folder key.
-            validFolders.removeAll { deferredFolders.contains($0.id) }
-            validCiphers.removeAll { $0.folderId.map(deferredFolders.contains) == true }
-            droppedMessages.append("Deferred ambiguous folder creation echoes and their dependent items.")
-        }
-        for (command, folder) in folderMatches {
-            guard incoming.folders[folder.id] == nil else { throw VaultStorageError.constraintViolation("Folder already bound") }
-            incoming.folders[folder.id] = command.entityID
-        }
-        validFolders = try validFolders.map {
-            var folder = $0
-            folder.id = try incoming.folder(folder.id)
-            return folder
-        }
-        validCiphers = try validCiphers.map(incoming.cipher)
+        validCiphers = try validCiphers.map(bindings.cipher)
         guard Set(validFolders.map(\.id)).count == validFolders.count,
               Set(validCiphers.map(\.id)).count == validCiphers.count else {
             throw VaultStorageError.constraintViolation("Duplicate entity in sync inventory")
@@ -253,7 +233,7 @@ extension SyncEngine {
         // suppresses omission-based deletions and `.unconfirmedCreate` reconciliation.
         let cleanCipherListing = cleanFolderListing && cleanCollectionListing && orgKeyDrops.isEmpty
             && !syncResponse.droppedPolicies
-            && deferredFolders.isEmpty && syncResponse.hasCompleteCiphers
+            && syncResponse.hasCompleteCiphers
             && !hadUnsupportedCipher
             && !hadCipherEncodeFailure
         let suppressOmissionDeletes = !cleanCipherListing
@@ -334,7 +314,6 @@ extension SyncEngine {
         let partial = !droppedMessages.isEmpty
         let allowItemEvidence = syncResponse.hasCompleteCiphers && !syncResponse.droppedPolicies
             && !hadCipherEncodeFailure
-        let grantsForSends = cleanSendListing ? Dictionary(uniqueKeysWithValues: syncResponse.sends.map { ($0.id, $0) }) : nil
 
         // Short Read-Execute-CAS commit via VaultMutationCoordinator into ONE atomic transaction.
         let commitMetrics = try await mutationCoordinator.run { [
@@ -377,10 +356,6 @@ extension SyncEngine {
                 let pendingCipherIDs = try db.pendingEntityIDs(
                     accountID: accountID,
                     entityType: .cipher
-                )
-                let pendingFolderIDs = try db.pendingEntityIDs(
-                    accountID: accountID,
-                    entityType: .folder
                 )
                 let existingCipherIDs = try db.inventoryIDs(accountID: accountID, kind: .cipher)
                 let existingFolderIDs = try db.inventoryIDs(accountID: accountID, kind: .folder)
@@ -451,15 +426,13 @@ extension SyncEngine {
                     }.sorted()
                 }
 
-                let upsertFolders = folderRowsByID.values.filter { !pendingFolderIDs.contains($0.id) }
+                let upsertFolders = Array(folderRowsByID.values)
                 let deleteFolderIDs: [String]
                 if suppressOmissionDeletes {
                     deleteFolderIDs = []
                 } else {
                     let serverFolderIDs = Set(folderRowsByID.keys)
-                    deleteFolderIDs = existingFolderIDs.filter { localID in
-                        !serverFolderIDs.contains(localID) && !pendingFolderIDs.contains(localID)
-                    }.sorted()
+                    deleteFolderIDs = existingFolderIDs.filter { !serverFolderIDs.contains($0) }.sorted()
                 }
 
                 let equivalentDomains: [[String]]? = (syncResponse.hasContinuation ? nil : syncResponse.domains).map { domains in
@@ -491,11 +464,6 @@ extension SyncEngine {
                 guard try db.incomingEntities(accountID: accountID) == bindings else {
                     throw VaultCoreError.conflict("Local identities changed during sync. Sync again.")
                 }
-                for (command, folder) in folderMatches {
-                    guard try db.outboxRowsForEntity(accountID: accountID, entityType: .folder, entityID: command.entityID)
-                        .contains(command) else { throw VaultCoreError.conflict("Folder changed during reconciliation.") }
-                    try db.finalizeFolderOutboxWrite(expected: command, serverFolder: folder)
-                }
                 try db.applySyncBatch(batch, permit: permit, coverage: coverage)
 
                 if cleanCipherListing {
@@ -509,10 +477,6 @@ extension SyncEngine {
                             jitterFraction: DeliveryBackoffPolicy.currentJitterFraction()
                         )
                     }
-                }
-
-                if !partial, let grantsForSends, !liveOutbox.isEmpty {
-                    try db.checkMetadataHeads(liveOutbox, folders: folderRowsByID, sends: grantsForSends)
                 }
 
                 // Detect concurrent remote edits, revoked edit permissions, lifecycle transitions
@@ -637,7 +601,6 @@ extension SyncEngine {
                     partial ? .partial(PartialInventory(
                         permit: permit, commands: Dictionary(uniqueKeysWithValues: liveOutbox.map { ($0.id, $0) }),
                         parents: parents, items: allowItemEvidence ? targets : nil, folders: cleanFolderListing ? folderRowsByID : nil,
-                        sends: cacheUnchanged ? grantsForSends : nil,
                         protectedKey: !syncResponse.hasContinuation && !syncResponse.droppedPolicies ? remoteKey : nil
                     )) : .complete(permit, key: remoteKey, commands: Dictionary(uniqueKeysWithValues: liveOutbox.map { ($0.id, $0) }))
                 )

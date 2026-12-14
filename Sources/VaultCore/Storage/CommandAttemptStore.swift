@@ -55,7 +55,6 @@ enum CommandClaimSkipReason: Sendable, Equatable {
     case notFoundOrChanged
     case blocked(OutboxIssue)
     case predecessorPending
-    case missingParentFolder(String)
     case alreadyInFlight
     case uncertain
     case retryNotDue(Date)
@@ -121,18 +120,6 @@ extension VaultDatabase {
                           AND prior.entity_id = ?5
                           AND prior.id < ?2
                    )
-                   AND (
-                       outbox.entity_type <> 'cipher'
-                       OR outbox.op_type NOT IN ('create', 'update')
-                       OR outbox.folder_id IS NULL
-                       OR NOT EXISTS (
-                           SELECT 1 FROM outbox folder_create
-                            WHERE folder_create.account_id = ?3
-                              AND folder_create.entity_type = 'folder'
-                              AND folder_create.entity_id = outbox.folder_id
-                              AND folder_create.op_type = 'create'
-                       )
-                   )
                 ON CONFLICT(command_id) DO UPDATE SET
                     attempt_id = excluded.attempt_id,
                     attempt_count = attempt_count + 1,
@@ -188,7 +175,7 @@ extension VaultDatabase {
     ) throws -> CommandClaimSkipReason {
         let rowStmt = try prepare("""
             SELECT op_type, entity_type, entity_id, payload_json,
-                   last_known_revision_date, base_payload_json, issue, folder_id
+                   last_known_revision_date, base_payload_json, issue
               FROM outbox
              WHERE id = ?1 AND account_id = ?2
              LIMIT 1;
@@ -206,7 +193,6 @@ extension VaultDatabase {
         let lastKnownRevisionDate = rowStmt.text(at: 4)
         let basePayloadJSON = rowStmt.text(at: 5)
         let rawIssue = rowStmt.text(at: 6)
-        let folderID = rowStmt.text(at: 7)
 
         guard opType == command.opType.rawValue,
               entityType == command.entityType.rawValue,
@@ -231,13 +217,6 @@ extension VaultDatabase {
         try priorStmt.bind(command.id, at: 4)
         if try priorStmt.step() == .row {
             return .predecessorPending
-        }
-
-        if command.entityType == .cipher,
-           command.opType == .create || command.opType == .update,
-           let folderID,
-           try hasPendingCreate(accountID: command.accountID, kind: .folder, localID: folderID) {
-            return .missingParentFolder(folderID)
         }
 
         let attemptStmt = try prepare("""
@@ -446,18 +425,6 @@ extension VaultDatabase {
                       AND prior.entity_type = o.entity_type
                       AND prior.entity_id = o.entity_id
                       AND prior.id < o.id
-               )
-               AND (
-                   o.entity_type <> 'cipher'
-                   OR o.op_type NOT IN ('create', 'update')
-                   OR o.folder_id IS NULL
-                   OR NOT EXISTS (
-                       SELECT 1 FROM outbox folder_create
-                        WHERE folder_create.account_id = o.account_id
-                          AND folder_create.entity_type = 'folder'
-                          AND folder_create.entity_id = o.folder_id
-                          AND folder_create.op_type = 'create'
-                   )
                )
              ORDER BY o.id ASC;
             """)

@@ -58,13 +58,10 @@ extension VaultContainer {
 
         let client = try await apiClient(for: accountID)
         let encrypted = try await keyring.encryptString(trimmed, accountID: accountID)
-        let remoteID = (try? await database.wire(
-            EntityKey<FolderKind, LocalEntityID>(account: LocalAccountID(rawValue: accountID), id: LocalEntityID(rawValue: folderID))
-        ).id.rawValue) ?? folderID
         let response: FolderResponse
         do {
             response = try await client.updateFolder(
-                id: remoteID,
+                id: folderID,
                 request: FolderRequest(name: encrypted),
                 accountID: accountID,
                 lease: lease
@@ -102,12 +99,9 @@ extension VaultContainer {
         let lease = try await activeLease(for: accountID)
         let permit = SyncWritePermit.host(lease, try await database.syncRoute(accountID: accountID))
         let client = try await apiClient(for: accountID)
-        let remoteID = (try? await database.wire(
-            EntityKey<FolderKind, LocalEntityID>(account: LocalAccountID(rawValue: accountID), id: LocalEntityID(rawValue: folderID))
-        ).id.rawValue) ?? folderID
 
         do {
-            try await client.deleteFolder(id: remoteID, accountID: accountID, lease: lease)
+            try await client.deleteFolder(id: folderID, accountID: accountID, lease: lease)
         } catch let error as NetworkingError {
             throw VaultCoreError.mapNetworkingError(error)
         } catch {
@@ -123,58 +117,81 @@ extension VaultContainer {
         emit(.vaultChanged(accountID: accountID))
     }
 
-    /// Replay-safe local folder creation used strictly by bulk transfer imports (`VaultCore+Transfers`)
-    /// so offline CSV/JSON imports can still stage folder structure and deliver it on reconnect.
-    func saveFolder(
+    /// Replay-safe online folder creation used by bulk transfer imports (`VaultCore+Transfers`).
+    /// Reuses an existing `import_folder_receipt` on resume; otherwise creates the folder directly
+    /// on Vaultwarden and caches both the server folder row and its durable import receipt.
+    func createImportedFolder(
         accountID: String,
-        folderID: String?,
         name: String,
-        receipt: String? = nil,
+        receipt: String,
         expectedLease: AccountSessionLease? = nil
     ) async throws -> FolderSummary {
         let lease = try await activeLease(for: accountID)
         if let expectedLease, !lease.matches(expectedLease) { throw VaultCoreError.notAuthenticated }
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw VaultCoreError.invalidInput("Folder name cannot be empty.") }
+
+        if let existingID = try await database.existingImportFolderReceipts(
+            accountID: accountID,
+            receiptIDs: [receipt]
+        )[receipt] {
+            let revisionDate = (try? await database.folder(id: existingID, accountID: accountID))
+                .flatMap { BitwardenJSON.parseISO8601Date($0.revisionDate) } ?? now()
+            return FolderSummary(
+                id: existingID,
+                accountID: accountID,
+                name: trimmed,
+                itemCount: 0,
+                revisionDate: revisionDate
+            )
+        }
+
+        let permit = SyncWritePermit.host(lease, try await database.syncRoute(accountID: accountID))
+        let client = try await apiClient(for: accountID)
         let encrypted = try await keyring.encryptString(trimmed, accountID: accountID)
-        let localID = folderID ?? UUID().uuidString.lowercased()
-        let timestamp = now()
-        let payload = try Self.encodeOutboxFolderPayload(OutboxFolderPayload(name: encrypted))
+        let response: FolderResponse
+        do {
+            response = try await client.createFolder(
+                FolderRequest(name: encrypted),
+                accountID: accountID,
+                lease: lease
+            )
+        } catch let error as NetworkingError {
+            throw VaultCoreError.mapNetworkingError(error)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        let row = FolderRow(
+            id: response.id,
+            accountID: accountID,
+            encName: response.name.stringValue,
+            revisionDate: response.revision.rawValue
+        )
         let committedID = try await mutationCoordinator(for: accountID).run { [database] in
-            try await database.inTransaction { db -> String in
-                guard try db.accepts(lease) else {
-                    throw VaultCoreError.notAuthenticated
-                }
-                if let receipt {
-                    let entry = try db.prepareWrite("""
-                        INSERT INTO import_folder_receipt(account_id, receipt_id, local_id) VALUES (?, ?, ?)
-                        ON CONFLICT(account_id, receipt_id) DO UPDATE SET receipt_id = excluded.receipt_id
-                        RETURNING local_id;
-                        """)
-                    try entry.bind(accountID, at: 1)
-                    try entry.bind(receipt, at: 2)
-                    try entry.bind(localID, at: 3)
-                    guard try entry.step() == .row, let saved = entry.text(at: 0) else { throw VaultStorageError.notFound }
-                    try entry.stepDone()
-                    if saved != localID { return saved }
-                }
-                let existing = try db.folder(id: localID, accountID: accountID)
-                guard folderID == nil || existing != nil else { throw VaultStorageError.notFound }
-                try db.upsertFolders([FolderRow(
-                    id: localID, accountID: accountID, encName: encrypted.stringValue,
-                    revisionDate: BitwardenJSON.formatISO8601Date(timestamp)
-                )])
-                try db.enqueueAndCoalesceOutbox(OutboxDraft(
-                    accountID: accountID, opType: folderID == nil ? .create : .update,
-                    entityType: .folder, entityID: localID, payloadJSON: payload,
-                    lastKnownRevisionDate: existing?.revisionDate
-                ))
-                return localID
+            try await database.withSyncPermit(permit) { db -> String in
+                let entry = try db.prepareWrite("""
+                    INSERT INTO import_folder_receipt(account_id, receipt_id, local_id) VALUES (?, ?, ?)
+                    ON CONFLICT(account_id, receipt_id) DO UPDATE SET receipt_id = excluded.receipt_id
+                    RETURNING local_id;
+                    """)
+                try entry.bind(accountID, at: 1)
+                try entry.bind(receipt, at: 2)
+                try entry.bind(response.id, at: 3)
+                guard try entry.step() == .row, let saved = entry.text(at: 0) else { throw VaultStorageError.notFound }
+                try entry.stepDone()
+                try db.upsertFolders([row])
+                return saved
             }
         }
-        await scheduleDelivery(lease: lease)
         await invalidateMetadataCache(accountID: accountID)
         emit(.vaultChanged(accountID: accountID))
-        return FolderSummary(id: committedID, accountID: accountID, name: trimmed, itemCount: 0, revisionDate: timestamp)
+        return FolderSummary(
+            id: committedID,
+            accountID: accountID,
+            name: trimmed,
+            itemCount: 0,
+            revisionDate: response.revision.date
+        )
     }
 }

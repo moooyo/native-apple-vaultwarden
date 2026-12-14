@@ -104,7 +104,6 @@ struct Phase2IncrementalSyncAndOutboxTests {
         try await harness.database.upsertAccount(AccountRow(id: harness.accountID, email: "user@example.com"))
 
         try await harness.database.bindEntity(accountID: harness.accountID, kind: .cipher, localID: "local-inc", remoteID: "c-inc-1")
-        try await harness.database.bindEntity(accountID: harness.accountID, kind: .folder, localID: "local-folder", remoteID: "wire-folder")
         let t1 = Date(timeIntervalSince1970: 1_767_225_700)
         let encFileName = try SymmetricCrypto.encrypt("recovery.txt", using: harness.userKey)
         let baseCipher = try await harness.makeEncryptedLoginCipher(
@@ -157,7 +156,7 @@ struct Phase2IncrementalSyncAndOutboxTests {
         // Cipher row persisted.
         let persisted = try #require(try await harness.database.cipher(id: "local-inc", accountID: harness.accountID))
         #expect(persisted.favorite == true)
-        #expect(persisted.folderID == "local-folder")
+        #expect(persisted.folderID == "wire-folder")
         #expect(try await harness.database.cipher(id: "c-inc-1", accountID: harness.accountID) == nil)
 
         // Attachment row persisted atomically.
@@ -182,162 +181,7 @@ struct Phase2IncrementalSyncAndOutboxTests {
         }
     }
 
-    // MARK: - 2. Failed Offline Folder Create Skips Dependent Cipher Flush
-
-    @Test("Failed offline folder create skips dependent cipher create and update without spurious validationRejected")
-    func failedOfflineFolderCreateSkipsDependentCiphers() async throws {
-        let harness = try await SyncTestHarness()
-        defer { Task { await harness.cleanup() } }
-
-        try await harness.database.upsertAccount(AccountRow(id: harness.accountID, email: "user@example.com"))
-
-        let localFolderID = "local-folder-fail-1"
-        let encFolderName = try SymmetricCrypto.encrypt("Bad Folder", using: harness.userKey)
-        try await harness.database.upsertFolders([
-            FolderRow(id: localFolderID, accountID: harness.accountID, encName: encFolderName.stringValue, revisionDate: "2026-01-01T00:00:00Z"),
-        ])
-        let folderPayloadJSON = try OutboxFolderPayload(name: encFolderName).encodedJSON()
-        try await harness.database.enqueueOutbox(
-            OutboxDraft(
-                accountID: harness.accountID,
-                opType: .create,
-                entityType: .folder,
-                entityID: localFolderID,
-                payloadJSON: folderPayloadJSON
-            )
-        )
-
-        let depCreateEnc = try await harness.keyring.encryptCipher(
-            accountID: harness.accountID,
-            plaintext: PlaintextCipher(id: "local-c-dep", type: .login, name: "Dependent Create", folderID: localFolderID)
-        )
-        let depCreateJSON = try OutboxCipherPayload(
-            type: .login,
-            name: depCreateEnc.encName,
-            folderId: localFolderID,
-            key: depCreateEnc.encCipherKey,
-            payload: depCreateEnc.payload
-        ).encodedJSON()
-        try await harness.database.enqueueAndCoalesceOutbox(
-            OutboxDraft(
-                accountID: harness.accountID,
-                opType: .create,
-                entityType: .cipher,
-                entityID: "local-c-dep",
-                payloadJSON: depCreateJSON
-            ),
-            folderID: localFolderID,
-            localCipher: CipherRow(
-                id: "local-c-dep",
-                accountID: harness.accountID,
-                type: 1,
-                folderID: localFolderID,
-                revisionDate: "2026-01-01T00:00:00Z",
-                creationDate: "2026-01-01T00:00:00Z",
-                encName: depCreateEnc.encName.stringValue,
-                encBlob: try depCreateEnc.payload.encodedJSON(),
-                encCipherKey: depCreateEnc.encCipherKey?.stringValue
-            )
-        )
-
-        let depUpdateEnc = try await harness.keyring.encryptCipher(
-            accountID: harness.accountID,
-            plaintext: PlaintextCipher(id: "srv-c-dep", type: .login, name: "Dependent Update", folderID: localFolderID)
-        )
-        let depUpdateJSON = try OutboxCipherPayload(
-            type: .login,
-            name: depUpdateEnc.encName,
-            folderId: localFolderID,
-            key: depUpdateEnc.encCipherKey,
-            payload: depUpdateEnc.payload
-        ).encodedJSON()
-        try await harness.database.enqueueOutbox(
-            OutboxDraft(
-                accountID: harness.accountID,
-                opType: .update,
-                entityType: .cipher,
-                entityID: "srv-c-dep",
-                payloadJSON: depUpdateJSON,
-                lastKnownRevisionDate: "2026-01-01T00:00:00Z"
-            ),
-            folderID: localFolderID
-        )
-
-        let indepEnc = try await harness.keyring.encryptCipher(
-            accountID: harness.accountID,
-            plaintext: PlaintextCipher(id: "local-c-indep", type: .login, name: "Independent Item")
-        )
-        let indepJSON = try OutboxCipherPayload(
-            type: .login,
-            name: indepEnc.encName,
-            folderId: nil,
-            key: indepEnc.encCipherKey,
-            payload: indepEnc.payload
-        ).encodedJSON()
-        try await harness.database.enqueueAndCoalesceOutbox(
-            OutboxDraft(
-                accountID: harness.accountID,
-                opType: .create,
-                entityType: .cipher,
-                entityID: "local-c-indep",
-                payloadJSON: indepJSON
-            ),
-            folderID: nil,
-            localCipher: CipherRow(
-                id: "local-c-indep",
-                accountID: harness.accountID,
-                type: 1,
-                folderID: nil,
-                revisionDate: "2026-01-01T00:00:00Z",
-                creationDate: "2026-01-01T00:00:00Z",
-                encName: indepEnc.encName.stringValue,
-                encBlob: try indepEnc.payload.encodedJSON(),
-                encCipherKey: indepEnc.encCipherKey?.stringValue
-            )
-        )
-
-        // Server rejects folder create with HTTP 400; only independent cipher should be created.
-        await harness.api.setCreateFolderHandler { _, _, _ in
-            throw NetworkingError.httpStatus(400, message: "Invalid folder name", retryAfter: nil)
-        }
-        let createdNames = OSAllocatedUnfairLock<[String]>(initialState: [])
-        await harness.api.setCreateCipherHandler { req, _, _ in
-            createdNames.withLock { $0.append(req.name.stringValue) }
-            return CipherResponse(
-                id: "srv-c-indep",
-                folderId: req.folderId,
-                type: req.type,
-                name: req.name,
-                notes: req.notes,
-                favorite: req.favorite,
-                reprompt: req.reprompt,
-                login: req.login,
-                key: req.key,
-                revisionDate: Date(timeIntervalSince1970: 1_767_225_800),
-                creationDate: Date(timeIntervalSince1970: 1_767_225_800)
-            )
-        }
-        await harness.api.setUpdateCipherHandler { _, _, _, _ in
-            Issue.record("Dependent cipher update must not be flushed when its folder create failed")
-            throw NetworkingError.httpStatus(400, message: "Unknown folder", retryAfter: nil)
-        }
-
-        let flushed = try await harness.engine.flushOutbox(accountID: harness.accountID, lease: harness.lease)
-        #expect(flushed == 1)
-        #expect(createdNames.withLock { $0 } == [indepEnc.encName.stringValue])
-
-        let remaining = try await harness.database.outbox(accountID: harness.accountID)
-        let folderRow = try #require(remaining.first(where: { $0.entityID == localFolderID }))
-        #expect(folderRow.issue == .validationRejected)
-
-        let depCreateRow = try #require(remaining.first(where: { $0.entityID == "local-c-dep" }))
-        #expect(depCreateRow.issue == nil)
-
-        let depUpdateRow = try #require(remaining.first(where: { $0.entityID == "srv-c-dep" }))
-        #expect(depUpdateRow.issue == nil)
-    }
-
-    // MARK: - 3. Superseded In-Place Update Preserves base_payload_json & folder_id CAS
+    // MARK: - 2. Superseded In-Place Update Preserves base_payload_json & folder_id CAS
 
     @Test("finalizeOutboxWrite preserves base_payload_json from serverCipher on superseded in-place update and CAS detects concurrent folder deletion")
     func supersededUpdatePreservesBasePayloadAndFolderIDCAS() async throws {
