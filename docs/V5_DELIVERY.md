@@ -2,11 +2,11 @@
 
 **Status:** Proposed, 2026-12-14. No phase is marked complete by this document.
 
-**Contract:** [Architecture v5](ARCHITECTURE_V5.md). Invariant IDs I1–I10 refer to that document.
+**Contract:** [Architecture v5](ARCHITECTURE_V5.md). The original scenarios reference I1–I10. The second edition adds I11–I15 without changing those historical requirements.
 
 **Review baseline:** `a981cbc`. Timings and observations below describe that baseline, not the proposed implementation.
 
-**Follow-up:** The [convergence plan](V5_CONVERGENCE.md) adds R8–R10 at `f008c62`, [consistency hardening](V5_CONSISTENCY.md) defines R11–R15 and the [business semantics and recovery plan](V5_BUSINESS_SEMANTICS.md) proposes R16–R22 at `0fe8668`. These extend rather than replace the original scenarios and gates.
+**Follow-up:** The [convergence plan](V5_CONVERGENCE.md) adds R8–R10 at `f008c62`, [consistency hardening](V5_CONSISTENCY.md) defines R11–R15 and the [second-edition business semantics and recovery plan](V5_BUSINESS_SEMANTICS.md) covers R16–R22 at `0fe8668` and R23–R24 at `476d5fc`. These extend rather than replace the original scenarios and gates.
 
 ## 1. Start with reproducible evidence
 

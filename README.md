@@ -14,7 +14,7 @@ OpenVault is a native Swift 6.2 client for self-hosted [Vaultwarden](https://git
 - **Transfer.** Import Bitwarden JSON, encrypted JSON and CSV, Apple Passwords and browser CSV, 1Password 1PUX and credential exchange JSON. Export personal items to Bitwarden JSON, encrypted JSON or CSV. An import can resume from the original source; forgetting progress does not undo committed rows.
 - **Self-hosted networking.** Configure endpoints, custom roots, SPKI pins, client certificates and headers before login or in settings. Header values and client credentials belong to the host-private Keychain. Website icons are opt-in.
 
-See the [implementation overview](docs/ARCHITECTURE.md), [v5 design](docs/ARCHITECTURE_V5.md), [convergence plan](docs/V5_CONVERGENCE.md), [consistency hardening](docs/V5_CONSISTENCY.md), [business semantics and recovery plan](docs/V5_BUSINESS_SEMANTICS.md), [delivery gates](docs/V5_DELIVERY.md) and [implementation evidence](docs/V5_EVIDENCE.md). The design is a target, not a claim of full protocol parity, device qualification or distribution approval.
+See the [implementation overview](docs/ARCHITECTURE.md), [v5 design](docs/ARCHITECTURE_V5.md), [convergence plan](docs/V5_CONVERGENCE.md), [consistency hardening](docs/V5_CONSISTENCY.md), [business semantics and recovery plan, second edition](docs/V5_BUSINESS_SEMANTICS.md), [delivery gates](docs/V5_DELIVERY.md) and [implementation evidence](docs/V5_EVIDENCE.md). The design is a target, not a claim of full protocol parity, device qualification or distribution approval.
 
 ## Build & Test
 

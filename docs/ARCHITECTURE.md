@@ -6,7 +6,7 @@ This is an implementation overview, not a release certificate. See the [v4 desig
 
 **Convergence.** See the [original findings](V5_EVIDENCE.md#convergence-review--2026-12-14), [convergence plan](V5_CONVERGENCE.md) and [version-specific interoperability matrix](V5_INTEROP.md). R8–R10 now have permanent regression tests. The [post-convergence review](V5_EVIDENCE.md#post-convergence-review--2026-12-15) found exceptions involving in-flight successors, search coverage, status reads and scope isolation. The [K–Q decision record](V5_CONSISTENCY.md) defines R11–R15. See [qualification evidence](V5_EVIDENCE.md#consistency-hardening--2026-12-15) for the tested scope and remaining gates.
 
-**Open findings.** The [review of `0fe8668`](V5_EVIDENCE.md#business-semantics-review--2026-12-15) found exceptions in composed edits, Send application, conflict actions, request ordering, retry pacing and import costs. In particular, an offline Send edit can lose the intended protection setting. The [R–Y plan](V5_BUSINESS_SEMANTICS.md) specifies R16–R22; those behaviors are not yet verified fixes.
+**Open findings.** The [review of `0fe8668`](V5_EVIDENCE.md#business-semantics-review--2026-12-15) found exceptions in composed edits, Send application, conflict actions, request ordering, retry pacing and import costs. In particular, an offline Send edit can lose the intended protection setting. The [second review](V5_EVIDENCE.md#second-edition-review--2026-12-15) also distinguishes account revision checks from scope freshness and incremental events from full pulls. The [second-edition R–Y plan](V5_BUSINESS_SEMANTICS.md) specifies R16–R24 and I11–I15; these are not yet verified fixes.
 
 ## Ownership and recovery
 
