@@ -57,7 +57,7 @@ xcodebuild -project OpenVault.xcodeproj -scheme OpenVault-iOS -configuration Deb
 
 ## Remaining implementation boundaries
 
-- Profile selection uses the endpoint tuple. There is no user-confirmed relocation of a retained binding or scoped live connectivity check before activation. The two Keychain slots bound unused staging; they do not provide an operation history.
+- Normal sign-in selects a profile by endpoint tuple. Explicit relocation uses a provisional login and a read-only sync before activation. It requires an unlocked source and the same protected user key, so a signed-out account or even a legitimate rewrap needs separate recovery. There is no generic live probe for every settings edit, historical configuration browser or multi-account bulk move.
 - The UI uses stable local IDs. Wire-keyed tables and outbox rows are still remapped at acknowledgement. The single-command path has a 40 ms join window; local confirmation does not imply a successful network effect. Unresolved effects may require review. The implementation does not provide general server idempotency.
 - Explicit account removal is conservative: resolve pending work before removal. There is no force-discard of unreviewed work. The schema update is additive, not a separately verified cutover of an existing installed vault.
 - Search has a separate rebuildable index generation, not the full external projection journal. The current UI does not provide a complete degraded browsing overlay during rebuild. Some business operations remain on the container rather than dedicated account services.
@@ -78,4 +78,18 @@ Implementation `8121f25` supersedes the online-only limitation of the initial de
 
 ```sh
 swift test --disable-automatic-resolution --filter 'FileUpload|AttachmentEndToEndTests|sendsGeneratorHistorySSHAndBackgroundLifecycle'
+```
+
+## Per-account server relocation — 2026-12-14
+
+Implementation `1d64a75` adds an explicit Settings flow for a server that has already moved. It is not server-to-server data transfer. Normal sign-in at an unrelated address still allocates a separate binding.
+
+- Twelve Core tests cover a retained offline create, no old headers on the candidate, single-use approval, stale session and retry rejection, split endpoint changes and reset, shared profiles and 2FA, unrelated keys, existing destination bindings, stale backups, blocked work, Keychain staging failure, SQL rollback, reopen and retry. Recovery tests reconstruct the interrupted marker, inactive slot and retired inbox on disk; they do not simulate a physical power failure or a hardware Keychain outage.
+- Six ViewModel tests cover fresh settings, confirmation, unsupported services, immutable 2FA routes, expiry, cancellation, late previews and localization. All 34 added catalog keys have English and Simplified Chinese values. A development snapshot passed MacReview (13 boards, 26 images), iPhone Simulator (7 tests, one optional skip) and iPad Simulator (5 tests, one optional skip). These are general regressions, not a dedicated relocation UI or signed-device test. Final form and network-state refinements were checked by tests and both unsigned app/provider builds.
+- One initial full run exceeded the R6 two-generation snapshot budget during concurrent builds. A scheduled retry now retains the original lease and defers when import or sync is busy. A deterministic test holds the sync lane while a retry wakes. The unchanged 200-item R6 budget and three subsequent full SwiftPM runs passed (17 targets, 673 reported tests per run including eight live and two scale skips). Static repository boundaries passed. Scale benchmarks were not rerun.
+- All eight disposable Vaultwarden tests passed separately in 13.035 seconds. With the flag below, the Argon2id account signs in again through a different loopback name for the same instance, syncs and reads the original item under the same local ID. This is not evidence for two independent deployments, proxy/TLS changes, independent clients or full attachment byte availability. Inventory coverage compares IDs, ownership and selected revisions, not every encrypted field or file body. The user must trust the reviewed addresses before login. Release gates remain open.
+
+```sh
+swift test --disable-automatic-resolution --filter 'ServerRelocation|V5TransferR6Tests|V5AccountTests|Phase2AccountSessionFSMTests|Phase5Homelab'
+env -u OPENVAULT_INTEGRATION_URL OPENVAULT_TEST_RELOCATION=1 ./Scripts/test-integration.sh --ssh-host test-env --port 18357
 ```
