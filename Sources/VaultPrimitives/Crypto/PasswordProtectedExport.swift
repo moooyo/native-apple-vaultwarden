@@ -109,7 +109,8 @@ public enum PasswordProtectedExport {
             }
             guard KDF.argon2IterationsBounds.contains(iterations),
                   KDF.argon2MemoryMiBBounds.contains(memory),
-                  KDF.argon2ParallelismBounds.contains(parallelism) else {
+                  KDF.argon2ParallelismBounds.contains(parallelism),
+                  iterations * memory <= KDF.maximumArgon2WorkMiBPasses else {
                 throw PasswordProtectedExportError.unsupportedIterations
             }
             kdf = .argon2id(iterations: iterations, memoryMiB: memory, parallelism: parallelism)

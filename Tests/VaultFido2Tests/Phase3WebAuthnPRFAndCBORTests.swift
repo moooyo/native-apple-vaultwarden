@@ -39,20 +39,25 @@ struct Phase3WebAuthnPRFAndCBORTests {
             #expect(secondOut.count == 32)
             #expect(prfOut.results.first != secondOut)
 
-            // Verify exact cryptographic formula:
-            // prfKey = HKDF-SHA256(ikm: pkcs8, info: "OpenVault.WebAuthn.PRF.v1", len: 32)
-            // output = HMAC-SHA256(key: prfKey, data: "WebAuthn PRF\0" || salt)
+            // Verify exact WebAuthn Level 3 / CTAP2 hmac-secret formula:
+            // prfKey   = HKDF-SHA256(ikm: canonicalPRFKeyMaterial, info: "OpenVault.WebAuthn.PRF.v1", len: 32)
+            // saltHash = SHA-256("WebAuthn PRF\0" || salt)
+            // output   = HMAC-SHA256(key: prfKey, data: saltHash)
+            var canonicalKey = key.canonicalPRFKeyMaterial
+            defer { canonicalKey.withUnsafeMutableBytes(SecureBytes.erase) }
             let expectedKey = HKDF<SHA256>.deriveKey(
-                inputKeyMaterial: SymmetricKey(data: key.pkcs8Representation),
+                inputKeyMaterial: SymmetricKey(data: canonicalKey),
                 info: Data("OpenVault.WebAuthn.PRF.v1".utf8),
                 outputByteCount: 32
             )
+            let expectedSaltHash1 = Data(SHA256.hash(data: Data("WebAuthn PRF\0".utf8) + salt1))
+            let expectedSaltHash2 = Data(SHA256.hash(data: Data("WebAuthn PRF\0".utf8) + salt2))
             let expectedFirst = Data(HMAC<SHA256>.authenticationCode(
-                for: Data("WebAuthn PRF\0".utf8) + salt1,
+                for: expectedSaltHash1,
                 using: expectedKey
             ))
             let expectedSecond = Data(HMAC<SHA256>.authenticationCode(
-                for: Data("WebAuthn PRF\0".utf8) + salt2,
+                for: expectedSaltHash2,
                 using: expectedKey
             ))
             #expect(prfOut.results.first == expectedFirst)

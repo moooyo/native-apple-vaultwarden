@@ -53,6 +53,10 @@ public struct CipherSearchIndexEntry: Sendable, Equatable {
     public let nameFolded: String
     public let subtitleFolded: String
     public let domainsFolded: String
+    public let urisFolded: String
+    public let folderFolded: String
+    public let fieldsFolded: String
+    public let notesFolded: String
 
     public init(
         cipherID: String,
@@ -118,6 +122,10 @@ public struct CipherSearchIndexEntry: Sendable, Equatable {
         self.nameFolded = nameFolded ?? SearchTextFolding.fold(name)
         self.subtitleFolded = subtitleFolded ?? SearchTextFolding.fold(subtitle)
         self.domainsFolded = domainsFolded
+        self.urisFolded = SearchTextFolding.fold(uris)
+        self.folderFolded = SearchTextFolding.fold(folder)
+        self.fieldsFolded = SearchTextFolding.fold(fields)
+        self.notesFolded = SearchTextFolding.fold(notes)
     }
 }
 
@@ -149,7 +157,7 @@ public struct SearchIndexOverviewStats: Sendable, Equatable {
 /// - This database can only be opened after Master Password or biometric unlock unwraps `UserKey`,
 ///   and is closed immediately on lock or background suspension and deleted on sign-out.
 public actor VaultSearchIndexDatabase {
-    public static let schemaVersion = 2
+    public static let schemaVersion = 3
 
     public let databaseURL: URL
 
@@ -305,17 +313,19 @@ public actor VaultSearchIndexDatabase {
     }
 
     deinit {
-        readPool?.suspendAndClose()
+        readPool?.closeSynchronouslyForDeinit()
         statementCache?.finalizeAll()
         if let db {
             sqlite3_close_v2(db)
         }
     }
 
-    /// Closes pooled WAL readers, finalizes statements, checkpoints WAL, and closes the SQLCipher handle.
-    public func suspendAndClose() throws {
+    /// Asynchronously drains pooled WAL readers, finalizes statements, checkpoints WAL, and closes the SQLCipher handle.
+    public func suspendAndClose() async throws {
         guard let handle = db else { return }
-        readPool?.suspendAndClose()
+        if let readPool {
+            await readPool.suspendAndClose()
+        }
 
         if isInTransaction {
             try? VaultDatabase.exec(handle, "ROLLBACK;")
@@ -428,7 +438,8 @@ public actor VaultSearchIndexDatabase {
                 favorite, reprompt, has_totp, has_passkey, has_attachments,
                 domains_json, domains_folded, icon_domain,
                 revision_date, creation_date, deleted_date, archived_date,
-                has_pending_changes, pending_issue
+                has_pending_changes, pending_issue,
+                uris_folded, folder_folded, fields_folded, notes_folded
             ) VALUES (
                 ?1, ?2, ?3, ?4,
                 ?5, ?6, ?7, ?8,
@@ -436,7 +447,8 @@ public actor VaultSearchIndexDatabase {
                 ?12, ?13, ?14, ?15, ?16,
                 ?17, ?18, ?19,
                 ?20, ?21, ?22, ?23,
-                ?24, ?25
+                ?24, ?25,
+                ?26, ?27, ?28, ?29
             )
             ON CONFLICT(cipher_id) DO UPDATE SET
                 content_hash = excluded.content_hash,
@@ -462,7 +474,11 @@ public actor VaultSearchIndexDatabase {
                 deleted_date = excluded.deleted_date,
                 archived_date = excluded.archived_date,
                 has_pending_changes = excluded.has_pending_changes,
-                pending_issue = excluded.pending_issue
+                pending_issue = excluded.pending_issue,
+                uris_folded = excluded.uris_folded,
+                folder_folded = excluded.folder_folded,
+                fields_folded = excluded.fields_folded,
+                notes_folded = excluded.notes_folded
             RETURNING rowid;
             """)
             let insertFTS = try isolatedDB.prepare("""
@@ -516,6 +532,10 @@ public actor VaultSearchIndexDatabase {
                 try upsertSummary.bind(entry.archivedDate?.timeIntervalSince1970, at: 23)
                 try upsertSummary.bind(entry.hasPendingChanges, at: 24)
                 try upsertSummary.bind(entry.pendingIssue?.rawValue, at: 25)
+                try upsertSummary.bind(entry.urisFolded, at: 26)
+                try upsertSummary.bind(entry.folderFolded, at: 27)
+                try upsertSummary.bind(entry.fieldsFolded, at: 28)
+                try upsertSummary.bind(entry.notesFolded, at: 29)
 
                 guard try upsertSummary.step() == .row, let metaRowID = upsertSummary.int64(at: 0) else {
                     try? upsertSummary.reset()
@@ -562,7 +582,7 @@ public actor VaultSearchIndexDatabase {
         previewLimit: Int = 20
     ) async throws -> SearchIndexOverviewStats {
         let boundedPreview = min(max(previewLimit, 1), 100)
-        return try await withReadConnection { _, stmtCache in
+        return try await withReadSnapshot { _, stmtCache in
             var totalActive = 0
             var pinned = 0
             var codes = 0
@@ -696,7 +716,7 @@ public actor VaultSearchIndexDatabase {
                     }
                 let foldedFullQuery = SearchTextFolding.fold(trimmedQuery)
 
-                return try await withReadConnection { _, stmtCache in
+                return try await withReadSnapshot { _, stmtCache in
                     if canUseFTS5Trigram {
                         return try Self.executeFTS5TrigramSummarySearch(
                             statementCache: stmtCache,
@@ -721,7 +741,7 @@ public actor VaultSearchIndexDatabase {
             }
         }
 
-        return try await withReadConnection { _, stmtCache in
+        return try await withReadSnapshot { _, stmtCache in
             try Self.executeKeysetBrowseQuery(
                 statementCache: stmtCache,
                 accountID: accountID,
@@ -795,6 +815,24 @@ public actor VaultSearchIndexDatabase {
             return try await readPool.withReadConnection(body)
         }
         return try await withWriterConnection(body)
+    }
+
+    /// Executes a multi-statement read query inside a single `BEGIN DEFERRED ... COMMIT` WAL
+    /// snapshot so counts, aggregations, and paginated rows are always mutually consistent.
+    nonisolated func withReadSnapshot<T: Sendable>(
+        _ body: @escaping @Sendable (OpaquePointer, SQLiteStatementCache) throws -> T
+    ) async throws -> T {
+        try await withReadConnection { handle, stmtCache in
+            try VaultDatabase.exec(handle, "BEGIN DEFERRED;")
+            do {
+                let result = try body(handle, stmtCache)
+                try VaultDatabase.exec(handle, "COMMIT;")
+                return result
+            } catch {
+                try? VaultDatabase.exec(handle, "ROLLBACK;")
+                throw error
+            }
+        }
     }
 
     private func withWriterConnection<T: Sendable>(
@@ -901,7 +939,11 @@ public actor VaultSearchIndexDatabase {
                 deleted_date REAL,
                 archived_date REAL,
                 has_pending_changes INTEGER NOT NULL DEFAULT 0,
-                pending_issue TEXT
+                pending_issue TEXT,
+                uris_folded TEXT NOT NULL DEFAULT '',
+                folder_folded TEXT NOT NULL DEFAULT '',
+                fields_folded TEXT NOT NULL DEFAULT '',
+                notes_folded TEXT NOT NULL DEFAULT ''
             );
 
             CREATE INDEX IF NOT EXISTS idx_summary_scope_name
@@ -1305,15 +1347,25 @@ public actor VaultSearchIndexDatabase {
         appendFilterPredicates(to: &clauses, bindings: &bindings, request: request)
 
         for token in foldedTokens {
-            clauses.append("(instr(m.name_folded, ?) > 0 OR instr(m.subtitle_folded, ?) > 0 OR instr(m.domains_folded, ?) > 0)")
-            bindings.append(.text(token))
-            bindings.append(.text(token))
-            bindings.append(.text(token))
+            clauses.append("""
+            (instr(m.name_folded, ?) > 0
+             OR instr(m.subtitle_folded, ?) > 0
+             OR instr(m.domains_folded, ?) > 0
+             OR instr(m.uris_folded, ?) > 0
+             OR instr(m.folder_folded, ?) > 0
+             OR instr(m.fields_folded, ?) > 0
+             OR instr(m.notes_folded, ?) > 0)
+            """)
+            for _ in 0..<7 {
+                bindings.append(.text(token))
+            }
         }
 
         let whereClause = clauses.isEmpty ? "1 = 1" : clauses.joined(separator: " AND ")
         let sql = """
-        SELECT \(summarySelectColumns), m.subtitle_folded, m.domains_folded
+        SELECT \(summarySelectColumns),
+               m.subtitle_folded, m.domains_folded,
+               m.uris_folded, m.folder_folded, m.fields_folded, m.notes_folded
         FROM cipher_summary AS m
         WHERE \(whereClause);
         """
@@ -1327,6 +1379,10 @@ public actor VaultSearchIndexDatabase {
             let nameFolded = stmt.text(at: 20) ?? SearchTextFolding.fold(summary.name)
             let subtitleFolded = stmt.text(at: 21) ?? ""
             let domainsFolded = stmt.text(at: 22) ?? ""
+            let urisFolded = stmt.text(at: 23) ?? ""
+            let folderFolded = stmt.text(at: 24) ?? ""
+            let fieldsFolded = stmt.text(at: 25) ?? ""
+            let notesFolded = stmt.text(at: 26) ?? ""
 
             var rank = 0
             if nameFolded == foldedFullQuery {
@@ -1354,6 +1410,28 @@ public actor VaultSearchIndexDatabase {
                 rank += 18
             } else if subtitleFolded.contains(foldedFullQuery) {
                 rank += 12
+            }
+
+            if urisFolded.contains(foldedFullQuery) {
+                rank += 16
+            } else if foldedTokens.allSatisfy({ urisFolded.contains($0) }) {
+                rank += 10
+            }
+
+            if folderFolded == foldedFullQuery {
+                rank += 14
+            } else if folderFolded.contains(foldedFullQuery) {
+                rank += 8
+            }
+
+            if fieldsFolded.contains(foldedFullQuery) {
+                rank += 10
+            } else if foldedTokens.allSatisfy({ fieldsFolded.contains($0) }) {
+                rank += 6
+            }
+
+            if notesFolded.contains(foldedFullQuery) || foldedTokens.allSatisfy({ notesFolded.contains($0) }) {
+                rank += 4
             }
 
             if summary.favorite {

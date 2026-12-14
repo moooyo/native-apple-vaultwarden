@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Testing
 @testable import VaultCore
@@ -358,5 +359,64 @@ struct WebAuthn2FAAndCOSEType7Tests {
                 fallbackServerURL: "https://vault.example.co.uk"
             ) == nil
         )
+    }
+
+    @Test("HChaCha20 matches draft-irtf-cfrg-xchacha-03 Section 2.2.1 vector and COSEEncrypt0 supports XChaCha20-Poly1305 & COSE_Key unwrap")
+    func xchacha20Poly1305RFCVectorAndCOSEKeyUnwrap() throws {
+        func hex(_ string: String) -> Data {
+            var bytes = Data()
+            var idx = string.startIndex
+            while idx < string.endIndex {
+                let next = string.index(idx, offsetBy: 2)
+                bytes.append(UInt8(string[idx..<next], radix: 16)!)
+                idx = next
+            }
+            return bytes
+        }
+
+        // Official draft-irtf-cfrg-xchacha-03 Section 2.2.1 HChaCha20 test vector.
+        let rfcKey = SymmetricKey(data: hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"))
+        let rfcNoncePrefix = hex("000000090000004a0000000031415927")
+        let expectedSubkey = hex("82413b4227b27bfed30e42508a877d73a0f9e4d58a74a853c12ec41326d3ecdc")
+
+        let derivedSubkey = try COSEEncrypt0.hchacha20(key: rfcKey, noncePrefix16: rfcNoncePrefix)
+        let derivedData = derivedSubkey.withUnsafeBytes { Data($0) }
+        #expect(derivedData == expectedSubkey)
+
+        // End-to-end COSE_Encrypt0 with XChaCha20-Poly1305 (24-byte nonce) + tamper rejection.
+        let symKey = try SymmetricCryptoKey.random()
+        defer { symKey.erase() }
+        let secret = "Bitwarden v2/v3 XChaCha20-Poly1305 payload 🔐"
+        let aad = Data("bitwarden.namespace.v2".utf8)
+        let enc = try COSEEncrypt0.encrypt(
+            secret,
+            using: symKey,
+            algorithm: .xchacha20Poly1305,
+            externalAAD: aad
+        )
+        let header = try COSEEncrypt0.inspectHeader(enc)
+        #expect(header.algorithm == .xchacha20Poly1305)
+        #expect(header.iv.count == 24)
+        #expect(try COSEEncrypt0.decryptString(enc, using: symKey, externalAAD: aad) == secret)
+
+        #expect(throws: CryptoError.decryptionFailed) {
+            _ = try COSEEncrypt0.decryptString(enc, using: symKey, externalAAD: Data("wrong-ns".utf8))
+        }
+
+        // CBOR COSE_Key symmetric unwrapping (kty=4, k=-1).
+        let raw32 = Data(repeating: 0xAB, count: 32)
+        let coseKeyCBOR = CBOR.map([
+            .int(1): .int(4),
+            .int(-1): .bytes(raw32),
+        ]).encoded()
+        var unwrapped = try COSEEncrypt0.unwrapSymmetricCOSEKey(coseKeyCBOR)
+        defer { unwrapped.withUnsafeMutableBytes(SecureBytes.erase) }
+        #expect(unwrapped == raw32)
+
+        // Non-symmetric COSE_Key (kty != 4) MUST fail closed.
+        let badCOSEKey = CBOR.map([.int(1): .int(2), .int(-1): .bytes(raw32)]).encoded()
+        #expect(throws: CryptoError.invalidKeyLength) {
+            _ = try COSEEncrypt0.unwrapSymmetricCOSEKey(badCOSEKey)
+        }
     }
 }

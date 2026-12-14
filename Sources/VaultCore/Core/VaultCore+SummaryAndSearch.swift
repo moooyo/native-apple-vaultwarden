@@ -229,6 +229,125 @@ public enum SearchIndexDocumentBuilder {
         )
     }
 
+    /// Builds a `CipherSearchIndexEntry` directly from a zero-secret `SearchDocumentCipher`
+    /// produced by `VaultKeyring.decryptSearchDocument` (passwords, TOTP seeds, full card numbers,
+    /// CVVs, SSNs, hidden fields, and private keys are never decrypted).
+    public static func build(
+        cipherID: String,
+        accountID: String = "",
+        searchDocument doc: SearchDocumentCipher,
+        folderName: String?,
+        contentHash: Data,
+        hasPendingChanges: Bool = false,
+        pendingIssue: OutboxIssue? = nil
+    ) -> CipherSearchIndexEntry {
+        let name = doc.name
+        let subtitle = buildSubtitle(for: doc)
+
+        var domainSet = Set<String>()
+        var domains: [String] = []
+        var uriTokens: [String] = []
+        var uriTokenSet = Set<String>()
+        var summaryDomainSet = Set<String>()
+        var summaryDomains: [String] = []
+
+        for rawURI in doc.loginURIs {
+            let normalized = normalizeURIForSearch(rawURI)
+            if let domain = normalized.domain, !domain.isEmpty, domainSet.insert(domain).inserted {
+                domains.append(domain)
+            }
+            if let domainAndPath = normalized.domainAndPath,
+               !domainAndPath.isEmpty,
+               uriTokenSet.insert(domainAndPath).inserted {
+                uriTokens.append(domainAndPath)
+            }
+            if let host = BlindIndex.normalizeDomain(rawURI)?.host,
+               summaryDomainSet.insert(host).inserted {
+                summaryDomains.append(host)
+            }
+        }
+        for rawRPID in doc.passkeyRPIDs {
+            let trimmed = rawRPID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let normalizedRPID = BlindIndex.normalizeDomain(trimmed)?.host ?? trimmed.lowercased()
+            if domainSet.insert(normalizedRPID).inserted {
+                domains.append(normalizedRPID)
+            }
+            if uriTokenSet.insert(normalizedRPID).inserted {
+                uriTokens.append(normalizedRPID)
+            }
+        }
+
+        var fieldParts: [String] = []
+        appendIfNonEmpty(doc.cardBrand, to: &fieldParts)
+        appendIfNonEmpty(doc.cardholderName, to: &fieldParts)
+        appendIfNonEmpty(doc.cardLastFour, to: &fieldParts)
+        for value in doc.identitySearchValues {
+            appendIfNonEmpty(value, to: &fieldParts)
+        }
+        appendIfNonEmpty(doc.sshFingerprint, to: &fieldParts)
+        appendIfNonEmpty(doc.sshPublicKeyComment, to: &fieldParts)
+
+        let notesText: String
+        if doc.reprompt == 0 {
+            notesText = doc.notes ?? ""
+            for field in doc.customFields {
+                appendIfNonEmpty(field.name, to: &fieldParts)
+                appendIfNonEmpty(field.value, to: &fieldParts)
+            }
+        } else {
+            notesText = ""
+        }
+
+        let urisText = uriTokens.joined(separator: " ")
+        let folderText = folderName ?? ""
+        let fieldsText = fieldParts.joined(separator: " ")
+        let domainsText = domains.joined(separator: " ")
+
+        let resolvedScope: VaultScope
+        if doc.deletedDate != nil {
+            resolvedScope = .trashed
+        } else if doc.archivedDate != nil {
+            resolvedScope = .archived
+        } else {
+            resolvedScope = .active
+        }
+
+        return CipherSearchIndexEntry(
+            cipherID: cipherID,
+            accountID: accountID,
+            contentHash: contentHash,
+            scope: resolvedScope,
+            cipherType: doc.type,
+            folderID: doc.folderID,
+            organizationID: doc.organizationID,
+            favorite: doc.favorite,
+            reprompt: doc.reprompt,
+            hasTOTP: doc.hasTOTP,
+            hasPasskey: doc.hasPasskey,
+            hasAttachments: doc.hasAttachments,
+            collectionIDs: doc.collectionIDs,
+            domains: summaryDomains,
+            iconDomain: summaryDomains.first,
+            revisionDate: doc.revisionDate,
+            creationDate: doc.creationDate,
+            deletedDate: doc.deletedDate,
+            archivedDate: doc.archivedDate,
+            hasPendingChanges: hasPendingChanges,
+            pendingIssue: pendingIssue,
+            name: name,
+            subtitle: subtitle,
+            displaySubtitle: subtitle.isEmpty ? nil : subtitle,
+            uris: urisText,
+            folder: folderText,
+            fields: fieldsText,
+            notes: notesText,
+            nameFolded: SearchTextFolding.fold(name),
+            subtitleFolded: SearchTextFolding.fold(subtitle),
+            domainsFolded: SearchTextFolding.fold(domainsText)
+        )
+    }
+
     /// Fallback summary-only entry when a cipher's organization key is temporarily unavailable.
     public static func buildPlaceholder(
         from summary: CipherSummary,
@@ -279,6 +398,41 @@ public enum SearchIndexDocumentBuilder {
     }
 
     // MARK: - Private Normalization Helpers
+
+    private static func buildSubtitle(for doc: SearchDocumentCipher) -> String {
+        switch doc.type {
+        case .login:
+            return doc.loginUsername ?? ""
+        case .card:
+            let brand = doc.cardBrand?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let last4 = doc.cardLastFour
+            if !brand.isEmpty, let last4 {
+                return "\(brand) •••• \(last4)"
+            }
+            if !brand.isEmpty {
+                return brand
+            }
+            if let last4 {
+                return "•••• \(last4)"
+            }
+            return doc.cardholderName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        case .identity:
+            let nameParts = [doc.identityFirstName, doc.identityMiddleName, doc.identityLastName]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            if !nameParts.isEmpty {
+                return nameParts.joined(separator: " ")
+            }
+            if let email = doc.identityEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty {
+                return email
+            }
+            return doc.identityUsername?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        case .secureNote:
+            return ""
+        case .sshKey:
+            return doc.sshFingerprint ?? ""
+        }
+    }
 
     private static func buildSubtitle(for cipher: PlaintextCipher) -> String {
         switch cipher.type {
@@ -830,11 +984,11 @@ extension VaultContainer {
         ) else {
             return nil
         }
-        if let detail = try? await keyring.decryptDetail(accountID: accountID, record: input) {
+        if let searchDoc = try? await keyring.decryptSearchDocument(accountID: accountID, record: input) {
             return SearchIndexDocumentBuilder.build(
                 cipherID: row.id,
                 accountID: accountID,
-                cipher: detail,
+                searchDocument: searchDoc,
                 folderName: folderName,
                 contentHash: contentHash,
                 hasPendingChanges: hasPendingChanges,

@@ -60,6 +60,7 @@ public actor VaultKeyring {
         let userKey: SymmetricCryptoKey
         let organizationKeys: [String: SymmetricCryptoKey]
         let generation: UInt64
+        let isLegacyUserKey: Bool
     }
 
     private static let concurrentSummaryBatchThreshold = 64
@@ -374,6 +375,12 @@ public actor VaultKeyring {
         organizationID: String? = nil,
         cipherKey: SymmetricCryptoKey? = nil
     ) throws -> EncString {
+        let context = try requireContext(for: accountID)
+        // Never emit Type 2 ciphertexts under an expanded legacy 32-byte UserKey whose
+        // locally-derived MAC key cannot be verified by official Bitwarden clients.
+        if context.isLegacyUserKey && organizationID == nil && cipherKey == nil {
+            throw VaultKeyringError.encryptionFailed
+        }
         let key = try resolveKey(
             accountID: accountID,
             organizationID: organizationID,
@@ -388,6 +395,10 @@ public actor VaultKeyring {
         organizationID: String? = nil,
         cipherKey: SymmetricCryptoKey? = nil
     ) throws -> EncString {
+        let context = try requireContext(for: accountID)
+        if context.isLegacyUserKey && organizationID == nil && cipherKey == nil {
+            throw VaultKeyringError.encryptionFailed
+        }
         let key = try resolveKey(
             accountID: accountID,
             organizationID: organizationID,
@@ -433,12 +444,14 @@ public actor VaultKeyring {
         accountID: String,
         organizationID: String? = nil
     ) throws -> SymmetricCryptoKey {
+        let context = try requireContext(for: accountID)
         let wrappingKey = try resolveKey(
             accountID: accountID,
             organizationID: organizationID,
             cipherKey: nil
         )
-        return try Self.unwrapSymmetricKey(protectedKey, using: wrappingKey)
+        let allowLegacy = context.isLegacyUserKey && organizationID == nil
+        return try Self.unwrapSymmetricKey(protectedKey, using: wrappingKey, allowLegacyEnvelope: allowLegacy)
     }
 
     public func wrapCipherKey(
@@ -446,6 +459,10 @@ public actor VaultKeyring {
         accountID: String,
         organizationID: String? = nil
     ) throws -> EncString {
+        let context = try requireContext(for: accountID)
+        if context.isLegacyUserKey && organizationID == nil {
+            throw VaultKeyringError.encryptionFailed
+        }
         let wrappingKey = try resolveKey(
             accountID: accountID,
             organizationID: organizationID,
@@ -567,9 +584,13 @@ public actor VaultKeyring {
             return []
         }
 
-        let itemKey = try encCipherKey.map { try Self.unwrapSymmetricKey($0, using: baseKey) }
+        let allowLegacyBase = context.isLegacyUserKey && organizationID == nil
+        let itemKey = try encCipherKey.map {
+            try Self.unwrapSymmetricKey($0, using: baseKey, allowLegacyEnvelope: allowLegacyBase)
+        }
         defer { itemKey?.erase() }
         let effectiveKey = itemKey ?? baseKey
+        let allowLegacyEffective = allowLegacyBase && itemKey == nil
 
         var seen = Set<BlindIndexEntryKey>()
         var results: [(scope: BlindIndexScope, tokenHash: Data)] = []
@@ -589,7 +610,7 @@ public actor VaultKeyring {
         if let uris = login.uris {
             for uriEntry in uris {
                 guard uriEntry.match != .never, let encURI = uriEntry.uri else { continue }
-                let rawURI = try Self.decryptText(encURI, using: effectiveKey)
+                let rawURI = try Self.decryptText(encURI, using: effectiveKey, allowLegacyEnvelope: allowLegacyEffective)
                 if uriEntry.match == .regex {
                     if !rawURI.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         try appendToken(scope: .regexURI, normalizedValue: BlindIndex.regexSentinelValue)
@@ -617,13 +638,13 @@ public actor VaultKeyring {
         if let passkeys = login.fido2Credentials {
             for passkey in passkeys {
                 if let encRPID = passkey.rpId {
-                    let rawRPID = try Self.decryptText(encRPID, using: effectiveKey)
+                    let rawRPID = try Self.decryptText(encRPID, using: effectiveKey, allowLegacyEnvelope: allowLegacyEffective)
                     if let normalizedRPID = BlindIndex.normalizeRPID(rawRPID) {
                         try appendToken(scope: .rpID, normalizedValue: normalizedRPID)
                     }
                 }
                 if let encCredID = passkey.credentialId {
-                    let rawCredID = try Self.decryptText(encCredID, using: effectiveKey)
+                    let rawCredID = try Self.decryptText(encCredID, using: effectiveKey, allowLegacyEnvelope: allowLegacyEffective)
                     for candidate in Self.normalizeBlindIndexValues(rawCredID, for: .credentialID) {
                         try appendToken(scope: .credentialID, normalizedValue: candidate)
                     }
@@ -653,7 +674,8 @@ public actor VaultKeyring {
         let snapshot = SummaryKeySnapshot(
             userKey: context.userKey,
             organizationKeys: context.organizationKeys,
-            generation: context.generation
+            generation: context.generation,
+            isLegacyUserKey: context.isLegacyUserKey
         )
 
         if records.count < Self.concurrentSummaryBatchThreshold {
@@ -780,10 +802,15 @@ public actor VaultKeyring {
                 throw VaultKeyringError.locked
             }
 
+            let allowLegacyBase = snapshot.isLegacyUserKey && record.organizationID == nil
             let itemKey: SymmetricCryptoKey?
             if let encCipherKey = record.encCipherKey {
                 do {
-                    itemKey = try Self.unwrapSymmetricKey(encCipherKey, using: baseKey)
+                    itemKey = try Self.unwrapSymmetricKey(
+                        encCipherKey,
+                        using: baseKey,
+                        allowLegacyEnvelope: allowLegacyBase
+                    )
                 } catch VaultKeyringError.locked {
                     throw VaultKeyringError.locked
                 } catch {
@@ -810,10 +837,15 @@ public actor VaultKeyring {
             defer { itemKey?.erase() }
 
             let effectiveKey = itemKey ?? baseKey
+            let allowLegacyEffective = allowLegacyBase && itemKey == nil
 
             let name: String
             do {
-                name = try Self.decryptText(record.encName, using: effectiveKey)
+                name = try Self.decryptText(
+                    record.encName,
+                    using: effectiveKey,
+                    allowLegacyEnvelope: allowLegacyEffective
+                )
             } catch VaultKeyringError.locked {
                 throw VaultKeyringError.locked
             } catch {
@@ -845,7 +877,11 @@ public actor VaultKeyring {
             case .login:
                 if let login = payload?.login {
                     if let encUsername = login.username,
-                       let username = try Self.decryptOptionalSummaryText(encUsername, using: effectiveKey),
+                       let username = try Self.decryptOptionalSummaryText(
+                           encUsername,
+                           using: effectiveKey,
+                           allowLegacyEnvelope: allowLegacyEffective
+                       ),
                        !username.isEmpty {
                         subtitle = username
                     }
@@ -858,7 +894,11 @@ public actor VaultKeyring {
                         domains.reserveCapacity(uris.count)
                         for uriEntry in uris {
                             guard let encURI = uriEntry.uri,
-                                  let rawURI = try Self.decryptOptionalSummaryText(encURI, using: effectiveKey),
+                                  let rawURI = try Self.decryptOptionalSummaryText(
+                                      encURI,
+                                      using: effectiveKey,
+                                      allowLegacyEnvelope: allowLegacyEffective
+                                  ),
                                   let normalized = BlindIndex.normalizeDomain(rawURI) else {
                                 continue
                             }
@@ -872,12 +912,20 @@ public actor VaultKeyring {
 
             case .card:
                 if let card = payload?.card {
-                    subtitle = try Self.cardSummarySubtitle(card: card, using: effectiveKey)
+                    subtitle = try Self.cardSummarySubtitle(
+                        card: card,
+                        using: effectiveKey,
+                        allowLegacyEnvelope: allowLegacyEffective
+                    )
                 }
 
             case .identity:
                 if let identity = payload?.identity {
-                    subtitle = try Self.identitySummarySubtitle(identity: identity, using: effectiveKey)
+                    subtitle = try Self.identitySummarySubtitle(
+                        identity: identity,
+                        using: effectiveKey,
+                        allowLegacyEnvelope: allowLegacyEffective
+                    )
                 }
 
             case .secureNote:
@@ -887,7 +935,11 @@ public actor VaultKeyring {
             case .sshKey:
                 // Decrypt only the public fingerprint; never decrypt SSH private keys.
                 if let encFingerprint = payload?.sshKey?.keyFingerprint,
-                   let fingerprint = try Self.decryptOptionalSummaryText(encFingerprint, using: effectiveKey),
+                   let fingerprint = try Self.decryptOptionalSummaryText(
+                       encFingerprint,
+                       using: effectiveKey,
+                       allowLegacyEnvelope: allowLegacyEffective
+                   ),
                    !fingerprint.isEmpty {
                     subtitle = fingerprint
                 }
@@ -948,24 +1000,37 @@ public actor VaultKeyring {
 
         let context = try requireContext(for: accountID)
         let baseKey = try resolveBaseKey(in: context, organizationID: record.organizationID)
-        let itemKey = try record.encCipherKey.map { try Self.unwrapSymmetricKey($0, using: baseKey) }
+        let allowLegacyBase = context.isLegacyUserKey && record.organizationID == nil
+        let itemKey = try record.encCipherKey.map {
+            try Self.unwrapSymmetricKey($0, using: baseKey, allowLegacyEnvelope: allowLegacyBase)
+        }
         defer { itemKey?.erase() }
         let effectiveKey = itemKey ?? baseKey
+        let allowLegacyEffective = allowLegacyBase && itemKey == nil
 
-        return try Self.decryptText(encTOTP, using: effectiveKey)
+        return try Self.decryptText(encTOTP, using: effectiveKey, allowLegacyEnvelope: allowLegacyEffective)
     }
 
-    /// Performs full just-in-time decryption of a single cipher record, including all secret fields.
-    public func decryptDetail(
+    /// Decrypts ONLY strictly allowlisted non-secret fields of a cipher for encrypted full-field
+    /// search indexing.
+    ///
+    /// Security invariant: passwords, TOTP seeds, full card numbers, CVVs, SSNs, passport/license
+    /// numbers, hidden custom fields, password history, SSH/FIDO2 private keys, and `reprompt != 0`
+    /// notes or custom fields are NEVER decrypted.
+    public func decryptSearchDocument(
         accountID: String,
         record: CipherRecordInput
-    ) throws -> PlaintextCipher {
+    ) throws -> SearchDocumentCipher {
         let context = try requireContext(for: accountID)
         let baseKey = try resolveBaseKey(in: context, organizationID: record.organizationID)
+        let allowLegacyBase = context.isLegacyUserKey && record.organizationID == nil
 
-        let itemKey = try record.encCipherKey.map { try Self.unwrapSymmetricKey($0, using: baseKey) }
+        let itemKey = try record.encCipherKey.map {
+            try Self.unwrapSymmetricKey($0, using: baseKey, allowLegacyEnvelope: allowLegacyBase)
+        }
         defer { itemKey?.erase() }
         let effectiveKey = itemKey ?? baseKey
+        let allowLegacy = allowLegacyBase && itemKey == nil
 
         let payload: CipherPayload
         if let blob = record.encBlob, !blob.isEmpty {
@@ -978,36 +1043,229 @@ public actor VaultKeyring {
             payload = CipherPayload()
         }
 
-        let name = try Self.decryptText(record.encName, using: effectiveKey)
-        let notes = try record.encNotes.map { try Self.decryptText($0, using: effectiveKey) }
+        let name = try Self.decryptText(record.encName, using: effectiveKey, allowLegacyEnvelope: allowLegacy)
+
+        // Never decrypt notes or custom fields when reprompt != 0.
+        let notes: String?
+        if record.reprompt == 0, let encNotes = record.encNotes {
+            notes = try Self.decryptText(encNotes, using: effectiveKey, allowLegacyEnvelope: allowLegacy)
+        } else {
+            notes = nil
+        }
+
+        var loginUsername: String?
+        var loginURIs: [String] = []
+        var passkeyRPIDs: [String] = []
+        var hasTOTP = false
+        var hasPasskey = false
+        if let login = payload.login {
+            // Presence checks only: never decrypt password, totp, or fido2Credentials[].keyValue.
+            hasTOTP = login.totp != nil
+            hasPasskey = !(login.fido2Credentials?.isEmpty ?? true)
+            if let encUsername = login.username {
+                loginUsername = try Self.decryptText(encUsername, using: effectiveKey, allowLegacyEnvelope: allowLegacy)
+            }
+            for entry in login.uris ?? [] {
+                if let encURI = entry.uri {
+                    loginURIs.append(
+                        try Self.decryptText(encURI, using: effectiveKey, allowLegacyEnvelope: allowLegacy)
+                    )
+                }
+            }
+            for cred in login.fido2Credentials ?? [] {
+                if let encRPID = cred.rpId {
+                    passkeyRPIDs.append(
+                        try Self.decryptText(encRPID, using: effectiveKey, allowLegacyEnvelope: allowLegacy)
+                    )
+                }
+            }
+        }
+
+        var cardBrand: String?
+        var cardholderName: String?
+        var cardLastFour: String?
+        if let card = payload.card {
+            // Never decrypt card.code (CVV); decrypt card.number strictly into an erasable Data buffer
+            // and extract only the last 4 ASCII digits.
+            if let encBrand = card.brand {
+                cardBrand = try Self.decryptText(encBrand, using: effectiveKey, allowLegacyEnvelope: allowLegacy)
+            }
+            if let encHolder = card.cardholderName {
+                cardholderName = try Self.decryptText(encHolder, using: effectiveKey, allowLegacyEnvelope: allowLegacy)
+            }
+            if let encNumber = card.number {
+                cardLastFour = try Self.decryptCardLastFourDigits(
+                    encNumber,
+                    using: effectiveKey,
+                    allowLegacyEnvelope: allowLegacy
+                )
+            }
+        }
+
+        var identityEmail: String?
+        var identityFirstName: String?
+        var identityMiddleName: String?
+        var identityLastName: String?
+        var identityUsername: String?
+        var identityCompany: String?
+        var identitySearchValues: [String] = []
+        if let identity = payload.identity {
+            // Strictly allowlisted non-sensitive identity attributes; NEVER ssn, passportNumber, or licenseNumber.
+            func decryptAllowed(_ enc: EncString?) throws -> String? {
+                guard let enc else { return nil }
+                let value = try Self.decryptText(enc, using: effectiveKey, allowLegacyEnvelope: allowLegacy)
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    identitySearchValues.append(trimmed)
+                }
+                return value
+            }
+            _ = try decryptAllowed(identity.title)
+            identityFirstName = try decryptAllowed(identity.firstName)
+            identityMiddleName = try decryptAllowed(identity.middleName)
+            identityLastName = try decryptAllowed(identity.lastName)
+            identityUsername = try decryptAllowed(identity.username)
+            identityCompany = try decryptAllowed(identity.company)
+            identityEmail = try decryptAllowed(identity.email)
+            _ = try decryptAllowed(identity.phone)
+            _ = try decryptAllowed(identity.address1)
+            _ = try decryptAllowed(identity.address2)
+            _ = try decryptAllowed(identity.address3)
+            _ = try decryptAllowed(identity.city)
+            _ = try decryptAllowed(identity.state)
+            _ = try decryptAllowed(identity.postalCode)
+            _ = try decryptAllowed(identity.country)
+        }
+
+        var sshFingerprint: String?
+        var sshPublicKeyComment: String?
+        if let ssh = payload.sshKey {
+            // Never decrypt ssh.privateKey; extract only fingerprint and trailing public-key comment.
+            if let encFP = ssh.keyFingerprint {
+                sshFingerprint = try Self.decryptText(encFP, using: effectiveKey, allowLegacyEnvelope: allowLegacy)
+            }
+            if let encPub = ssh.publicKey {
+                var pubBytes = try Self.decryptData(encPub, using: effectiveKey, allowLegacyEnvelope: allowLegacy)
+                defer { pubBytes.withUnsafeMutableBytes(SecureBytes.erase) }
+                if let pubText = String(data: pubBytes, encoding: .utf8) {
+                    let parts = pubText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        .split(maxSplits: 2, omittingEmptySubsequences: true, whereSeparator: \.isWhitespace)
+                    if parts.count == 3 {
+                        let comment = String(parts[2]).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !comment.isEmpty {
+                            sshPublicKeyComment = comment
+                        }
+                    }
+                }
+            }
+        }
+
+        var customFields: [SearchDocumentCipher.CustomField] = []
+        if record.reprompt == 0 {
+            for field in payload.fields ?? [] where field.type != .hidden {
+                let fieldName = try field.name.map {
+                    try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy)
+                }
+                let fieldValue = try field.value.map {
+                    try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy)
+                }
+                customFields.append(.init(name: fieldName, value: fieldValue))
+            }
+        }
+
+        return SearchDocumentCipher(
+            id: record.id,
+            type: record.type,
+            name: name,
+            notes: notes,
+            folderID: record.folderID,
+            organizationID: record.organizationID,
+            collectionIDs: payload.collectionIds ?? [],
+            favorite: record.favorite,
+            reprompt: record.reprompt,
+            hasTOTP: hasTOTP,
+            hasPasskey: hasPasskey,
+            hasAttachments: !(payload.attachments?.isEmpty ?? true),
+            loginUsername: loginUsername,
+            loginURIs: loginURIs,
+            passkeyRPIDs: passkeyRPIDs,
+            cardBrand: cardBrand,
+            cardholderName: cardholderName,
+            cardLastFour: cardLastFour,
+            identityEmail: identityEmail,
+            identityFirstName: identityFirstName,
+            identityMiddleName: identityMiddleName,
+            identityLastName: identityLastName,
+            identityUsername: identityUsername,
+            identityCompany: identityCompany,
+            identitySearchValues: identitySearchValues,
+            sshFingerprint: sshFingerprint,
+            sshPublicKeyComment: sshPublicKeyComment,
+            customFields: customFields,
+            revisionDate: record.revisionDate,
+            creationDate: record.creationDate,
+            deletedDate: record.deletedDate,
+            archivedDate: record.archivedDate
+        )
+    }
+
+    /// Performs full just-in-time decryption of a single cipher record, including all secret fields.
+    public func decryptDetail(
+        accountID: String,
+        record: CipherRecordInput
+    ) throws -> PlaintextCipher {
+        let context = try requireContext(for: accountID)
+        let baseKey = try resolveBaseKey(in: context, organizationID: record.organizationID)
+        let allowLegacyBase = context.isLegacyUserKey && record.organizationID == nil
+
+        let itemKey = try record.encCipherKey.map {
+            try Self.unwrapSymmetricKey($0, using: baseKey, allowLegacyEnvelope: allowLegacyBase)
+        }
+        defer { itemKey?.erase() }
+        let effectiveKey = itemKey ?? baseKey
+        let allowLegacy = allowLegacyBase && itemKey == nil
+
+        let payload: CipherPayload
+        if let blob = record.encBlob, !blob.isEmpty {
+            do {
+                payload = try CipherPayload.decode(from: blob)
+            } catch {
+                throw VaultKeyringError.decryptionFailed
+            }
+        } else {
+            payload = CipherPayload()
+        }
+
+        let name = try Self.decryptText(record.encName, using: effectiveKey, allowLegacyEnvelope: allowLegacy)
+        let notes = try record.encNotes.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) }
 
         let plaintextLogin: PlaintextLogin? = try payload.login.map { login in
-            let username = try login.username.map { try Self.decryptText($0, using: effectiveKey) }
-            let password = try login.password.map { try Self.decryptText($0, using: effectiveKey) }
-            let totp = try login.totp.map { try Self.decryptText($0, using: effectiveKey) }
+            let username = try login.username.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) }
+            let password = try login.password.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) }
+            let totp = try login.totp.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) }
 
             let uris: [PlaintextUri] = try (login.uris ?? []).compactMap { entry in
                 guard let encURI = entry.uri else { return nil }
                 return PlaintextUri(
-                    uri: try Self.decryptText(encURI, using: effectiveKey),
+                    uri: try Self.decryptText(encURI, using: effectiveKey, allowLegacyEnvelope: allowLegacy),
                     match: entry.match
                 )
             }
 
             let passkeys: [PlaintextPasskey] = try (login.fido2Credentials ?? []).map { cred in
                 PlaintextPasskey(
-                    credentialID: try cred.credentialId.map { try Self.decryptText($0, using: effectiveKey) },
-                    keyType: try cred.keyType.map { try Self.decryptText($0, using: effectiveKey) },
-                    keyAlgorithm: try cred.keyAlgorithm.map { try Self.decryptText($0, using: effectiveKey) },
-                    keyCurve: try cred.keyCurve.map { try Self.decryptText($0, using: effectiveKey) },
-                    keyValue: try cred.keyValue.map { try Self.decryptText($0, using: effectiveKey) },
-                    rpID: try cred.rpId.map { try Self.decryptText($0, using: effectiveKey) },
-                    rpName: try cred.rpName.map { try Self.decryptText($0, using: effectiveKey) },
-                    userHandle: try cred.userHandle.map { try Self.decryptText($0, using: effectiveKey) },
-                    userName: try cred.userName.map { try Self.decryptText($0, using: effectiveKey) },
-                    userDisplayName: try cred.userDisplayName.map { try Self.decryptText($0, using: effectiveKey) },
-                    counter: try cred.counter.map { try Self.decryptText($0, using: effectiveKey) },
-                    discoverable: try cred.discoverable.map { try Self.decryptText($0, using: effectiveKey) },
+                    credentialID: try cred.credentialId.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) },
+                    keyType: try cred.keyType.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) },
+                    keyAlgorithm: try cred.keyAlgorithm.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) },
+                    keyCurve: try cred.keyCurve.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) },
+                    keyValue: try cred.keyValue.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) },
+                    rpID: try cred.rpId.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) },
+                    rpName: try cred.rpName.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) },
+                    userHandle: try cred.userHandle.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) },
+                    userName: try cred.userName.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) },
+                    userDisplayName: try cred.userDisplayName.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) },
+                    counter: try cred.counter.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) },
+                    discoverable: try cred.discoverable.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) },
                     creationDate: cred.creationDate
                 )
             }
@@ -1024,35 +1282,35 @@ public actor VaultKeyring {
 
         let plaintextCard: PlaintextCard? = try payload.card.map { card in
             PlaintextCard(
-                cardholderName: try card.cardholderName.map { try Self.decryptText($0, using: effectiveKey) },
-                brand: try card.brand.map { try Self.decryptText($0, using: effectiveKey) },
-                number: try card.number.map { try Self.decryptText($0, using: effectiveKey) },
-                expMonth: try card.expMonth.map { try Self.decryptText($0, using: effectiveKey) },
-                expYear: try card.expYear.map { try Self.decryptText($0, using: effectiveKey) },
-                code: try card.code.map { try Self.decryptText($0, using: effectiveKey) }
+                cardholderName: try card.cardholderName.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) },
+                brand: try card.brand.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) },
+                number: try card.number.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) },
+                expMonth: try card.expMonth.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) },
+                expYear: try card.expYear.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) },
+                code: try card.code.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) }
             )
         }
 
         let plaintextIdentity: PlaintextIdentity? = try payload.identity.map { identity in
             PlaintextIdentity(
-                title: try identity.title.map { try Self.decryptText($0, using: effectiveKey) },
-                firstName: try identity.firstName.map { try Self.decryptText($0, using: effectiveKey) },
-                middleName: try identity.middleName.map { try Self.decryptText($0, using: effectiveKey) },
-                lastName: try identity.lastName.map { try Self.decryptText($0, using: effectiveKey) },
-                address1: try identity.address1.map { try Self.decryptText($0, using: effectiveKey) },
-                address2: try identity.address2.map { try Self.decryptText($0, using: effectiveKey) },
-                address3: try identity.address3.map { try Self.decryptText($0, using: effectiveKey) },
-                city: try identity.city.map { try Self.decryptText($0, using: effectiveKey) },
-                state: try identity.state.map { try Self.decryptText($0, using: effectiveKey) },
-                postalCode: try identity.postalCode.map { try Self.decryptText($0, using: effectiveKey) },
-                country: try identity.country.map { try Self.decryptText($0, using: effectiveKey) },
-                company: try identity.company.map { try Self.decryptText($0, using: effectiveKey) },
-                email: try identity.email.map { try Self.decryptText($0, using: effectiveKey) },
-                phone: try identity.phone.map { try Self.decryptText($0, using: effectiveKey) },
-                ssn: try identity.ssn.map { try Self.decryptText($0, using: effectiveKey) },
-                username: try identity.username.map { try Self.decryptText($0, using: effectiveKey) },
-                passportNumber: try identity.passportNumber.map { try Self.decryptText($0, using: effectiveKey) },
-                licenseNumber: try identity.licenseNumber.map { try Self.decryptText($0, using: effectiveKey) }
+                title: try identity.title.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) },
+                firstName: try identity.firstName.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) },
+                middleName: try identity.middleName.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) },
+                lastName: try identity.lastName.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) },
+                address1: try identity.address1.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) },
+                address2: try identity.address2.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) },
+                address3: try identity.address3.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) },
+                city: try identity.city.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) },
+                state: try identity.state.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) },
+                postalCode: try identity.postalCode.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) },
+                country: try identity.country.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) },
+                company: try identity.company.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) },
+                email: try identity.email.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) },
+                phone: try identity.phone.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) },
+                ssn: try identity.ssn.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) },
+                username: try identity.username.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) },
+                passportNumber: try identity.passportNumber.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) },
+                licenseNumber: try identity.licenseNumber.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) }
             )
         }
 
@@ -1062,23 +1320,23 @@ public actor VaultKeyring {
 
         let plaintextSshKey: PlaintextSshKey? = try payload.sshKey.map { ssh in
             PlaintextSshKey(
-                privateKey: try ssh.privateKey.map { try Self.decryptText($0, using: effectiveKey) },
-                publicKey: try ssh.publicKey.map { try Self.decryptText($0, using: effectiveKey) },
-                keyFingerprint: try ssh.keyFingerprint.map { try Self.decryptText($0, using: effectiveKey) }
+                privateKey: try ssh.privateKey.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) },
+                publicKey: try ssh.publicKey.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) },
+                keyFingerprint: try ssh.keyFingerprint.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) }
             )
         }
 
         let plaintextFields: [PlaintextField] = try (payload.fields ?? []).map { field in
             PlaintextField(
                 type: field.type,
-                name: try field.name.map { try Self.decryptText($0, using: effectiveKey) },
-                value: try field.value.map { try Self.decryptText($0, using: effectiveKey) },
+                name: try field.name.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) },
+                value: try field.value.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) },
                 linkedID: field.linkedId
             )
         }
 
         let plaintextAttachments: [PlaintextAttachment] = try (payload.attachments ?? []).map { att in
-            let fileName = try att.fileName.map { try Self.decryptText($0, using: effectiveKey) } ?? ""
+            let fileName = try att.fileName.map { try Self.decryptText($0, using: effectiveKey, allowLegacyEnvelope: allowLegacy) } ?? ""
             return PlaintextAttachment(
                 id: att.id ?? "",
                 fileName: fileName,
@@ -1091,7 +1349,7 @@ public actor VaultKeyring {
 
         let plaintextHistory: [PlaintextPasswordHistory] = try (payload.passwordHistory ?? []).map { entry in
             PlaintextPasswordHistory(
-                password: try Self.decryptText(entry.password, using: effectiveKey),
+                password: try Self.decryptText(entry.password, using: effectiveKey, allowLegacyEnvelope: allowLegacy),
                 lastUsedDate: entry.lastUsedDate
             )
         }
@@ -1136,7 +1394,11 @@ public actor VaultKeyring {
         for folder in folders {
             let name: String
             if let encName = folder.encName {
-                name = try Self.decryptText(encName, using: context.userKey)
+                name = try Self.decryptText(
+                    encName,
+                    using: context.userKey,
+                    allowLegacyEnvelope: context.isLegacyUserKey
+                )
             } else {
                 name = ""
             }
@@ -1194,6 +1456,11 @@ public actor VaultKeyring {
         sourceOrganizationID: String?
     ) throws -> EncryptedCipherResult {
         let context = try requireContext(for: accountID)
+        // Refuse to write personal ciphers under an expanded legacy 32-byte UserKey, as no
+        // official Bitwarden/Vaultwarden client can verify the locally-derived MAC half.
+        if context.isLegacyUserKey && plaintext.organizationID == nil {
+            throw VaultKeyringError.encryptionFailed
+        }
         let baseKey = try resolveBaseKey(in: context, organizationID: plaintext.organizationID)
 
         let itemKey: SymmetricCryptoKey?
@@ -2000,10 +2267,11 @@ public actor VaultKeyring {
 
     private static func decryptOptionalSummaryText(
         _ encString: EncString,
-        using key: SymmetricCryptoKey
+        using key: SymmetricCryptoKey,
+        allowLegacyEnvelope: Bool = false
     ) throws -> String? {
         do {
-            return try decryptText(encString, using: key)
+            return try decryptText(encString, using: key, allowLegacyEnvelope: allowLegacyEnvelope)
         } catch VaultKeyringError.locked {
             throw VaultKeyringError.locked
         } catch {
@@ -2011,11 +2279,34 @@ public actor VaultKeyring {
         }
     }
 
+    private static func decryptCardLastFourDigits(
+        _ encNumber: EncString,
+        using key: SymmetricCryptoKey,
+        allowLegacyEnvelope: Bool = false
+    ) throws -> String? {
+        var numberBytes = try decryptData(encNumber, using: key, allowLegacyEnvelope: allowLegacyEnvelope)
+        defer { numberBytes.withUnsafeMutableBytes(SecureBytes.erase) }
+        var lastFourASCII: [UInt8] = []
+        lastFourASCII.reserveCapacity(4)
+        for byte in numberBytes.reversed() where byte >= UInt8(ascii: "0") && byte <= UInt8(ascii: "9") {
+            lastFourASCII.append(byte)
+            if lastFourASCII.count == 4 { break }
+        }
+        guard lastFourASCII.count == 4 else { return nil }
+        lastFourASCII.reverse()
+        return String(decoding: lastFourASCII, as: UTF8.self)
+    }
+
     private static func unwrapSymmetricKey(
         _ protectedKey: EncString,
-        using wrappingKey: SymmetricCryptoKey
+        using wrappingKey: SymmetricCryptoKey,
+        allowLegacyEnvelope: Bool = false
     ) throws -> SymmetricCryptoKey {
-        var raw = try decryptData(protectedKey, using: wrappingKey)
+        var raw = try decryptData(
+            protectedKey,
+            using: wrappingKey,
+            allowLegacyEnvelope: allowLegacyEnvelope
+        )
         defer { raw.withUnsafeMutableBytes(SecureBytes.erase) }
         if raw.count == 64 {
             do {
@@ -2186,27 +2477,36 @@ public actor VaultKeyring {
 
     private static func cardSummarySubtitle(
         card: CardModel,
-        using key: SymmetricCryptoKey
+        using key: SymmetricCryptoKey,
+        allowLegacyEnvelope: Bool = false
     ) throws -> String? {
-        // Never decrypt card.code (CVV) in summary mode.
+        // Never decrypt card.code (CVV) in summary mode, and never materialize full card numbers as String.
         let brand: String?
         if let encBrand = card.brand {
-            brand = try decryptOptionalSummaryText(encBrand, using: key)?
+            brand = try decryptOptionalSummaryText(encBrand, using: key, allowLegacyEnvelope: allowLegacyEnvelope)?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
         } else {
             brand = nil
         }
         let nonEmptyBrand = (brand?.isEmpty == false) ? brand : nil
 
-        if let encNumber = card.number,
-           let number = try decryptOptionalSummaryText(encNumber, using: key) {
-            let digits = number.filter(\.isNumber)
-            if digits.count >= 4 {
-                let masked = "•••• \(digits.suffix(4))"
-                if let nonEmptyBrand {
-                    return "\(nonEmptyBrand) \(masked)"
+        if let encNumber = card.number {
+            do {
+                if let last4 = try decryptCardLastFourDigits(
+                    encNumber,
+                    using: key,
+                    allowLegacyEnvelope: allowLegacyEnvelope
+                ) {
+                    let masked = "•••• \(last4)"
+                    if let nonEmptyBrand {
+                        return "\(nonEmptyBrand) \(masked)"
+                    }
+                    return masked
                 }
-                return masked
+            } catch VaultKeyringError.locked {
+                throw VaultKeyringError.locked
+            } catch {
+                // Ignore corrupt optional subtitle field in summary mode.
             }
         }
 
@@ -2215,7 +2515,7 @@ public actor VaultKeyring {
         }
 
         if let encHolder = card.cardholderName,
-           let holder = try decryptOptionalSummaryText(encHolder, using: key) {
+           let holder = try decryptOptionalSummaryText(encHolder, using: key, allowLegacyEnvelope: allowLegacyEnvelope) {
             let trimmed = holder.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
                 return trimmed
@@ -2227,11 +2527,12 @@ public actor VaultKeyring {
 
     private static func identitySummarySubtitle(
         identity: IdentityModel,
-        using key: SymmetricCryptoKey
+        using key: SymmetricCryptoKey,
+        allowLegacyEnvelope: Bool = false
     ) throws -> String? {
         // Never decrypt SSN, passportNumber, or licenseNumber in summary mode.
         if let encEmail = identity.email,
-           let email = try decryptOptionalSummaryText(encEmail, using: key) {
+           let email = try decryptOptionalSummaryText(encEmail, using: key, allowLegacyEnvelope: allowLegacyEnvelope) {
             let trimmed = email.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
                 return trimmed
@@ -2240,14 +2541,14 @@ public actor VaultKeyring {
 
         let firstName: String?
         if let encFirst = identity.firstName {
-            firstName = try decryptOptionalSummaryText(encFirst, using: key)?
+            firstName = try decryptOptionalSummaryText(encFirst, using: key, allowLegacyEnvelope: allowLegacyEnvelope)?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
         } else {
             firstName = nil
         }
         let lastName: String?
         if let encLast = identity.lastName {
-            lastName = try decryptOptionalSummaryText(encLast, using: key)?
+            lastName = try decryptOptionalSummaryText(encLast, using: key, allowLegacyEnvelope: allowLegacyEnvelope)?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
         } else {
             lastName = nil
@@ -2260,7 +2561,11 @@ public actor VaultKeyring {
         }
 
         if let encUsername = identity.username,
-           let username = try decryptOptionalSummaryText(encUsername, using: key) {
+           let username = try decryptOptionalSummaryText(
+               encUsername,
+               using: key,
+               allowLegacyEnvelope: allowLegacyEnvelope
+           ) {
             let trimmed = username.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
                 return trimmed

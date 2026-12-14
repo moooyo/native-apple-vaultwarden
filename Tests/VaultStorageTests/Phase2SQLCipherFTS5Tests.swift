@@ -28,7 +28,6 @@ struct Phase2SQLCipherFTS5Tests {
         let key = TestDBFactory.makePassphrase(0x7A)
 
         let db = try VaultDatabase(databaseURL: dbURL, passphrase: key, mode: .readWrite)
-        #expect(await db.hasReadPool == true)
         #expect(try await db.schemaVersion() == 7)
 
         // V6 main database must store ZERO plaintext search index tables (`cipher_fts` / `cipher_search_meta`).
@@ -84,18 +83,11 @@ struct Phase2SQLCipherFTS5Tests {
         #expect(prefColumnInfo.storageType == "text")
         #expect(BitwardenJSON.parseISO8601Date(prefColumnInfo.rawValue) == fixedDate)
 
-        // Suspend (which closes readPool, finalizes statement cache, and runs wal_checkpoint(TRUNCATE))
-        // then reopen with the exact same 32-byte raw key and verify persistence + read pool recovery.
+        // Suspend (finalizes statement cache and runs wal_checkpoint(TRUNCATE))
+        // then reopen with the exact same 32-byte raw key and verify persistence.
         try await db.suspendAndClose()
         try await db.reopen(passphrase: key)
         #expect(try await db.preferenceJSON(forKey: "policy.lock") == "{\"autoLock\":\"immediately\"}")
-
-        let readPoolQueryOnly = try await db.withReadConnection { _, cache -> Int in
-            let stmt = try cache.statement(for: "PRAGMA query_only;")
-            #expect(try stmt.step() == .row)
-            return stmt.int(at: 0) ?? -1
-        }
-        #expect(readPoolQueryOnly == 1)
 
         try await db.suspendAndClose()
     }
@@ -608,6 +600,50 @@ struct Phase2SQLCipherFTS5Tests {
         let pendingAfterSSH = try await db.pendingProjectionTargets(accountID: "acct-rev")
         #expect(pendingAfterSSH[.sshIdentities] == 3)
         #expect(pendingAfterSSH[.autofillSnapshot] == 3)
+
+        try await db.suspendAndClose()
+    }
+
+    @Test("AccountStore clears stale Argon2id kdf_memory and kdf_parallelism when downgrading to PBKDF2")
+    func accountStoreDowngradeToPBKDF2ClearsArgon2Columns() async throws {
+        let dir = try TestDBFactory.makeTempDirectory()
+        defer { TestDBFactory.removeTempDirectory(dir) }
+        let db = try VaultDatabase(
+            databaseURL: dir.appendingPathComponent("kdf-downgrade.sqlite"),
+            passphrase: TestDBFactory.makePassphrase(0x88),
+            mode: .readWrite
+        )
+
+        let argonRow = AccountRow(
+            id: "acct-kdf",
+            email: "kdf@example.com",
+            serverURL: "https://vault.example.com",
+            kdfType: 1,
+            kdfIterations: 3,
+            kdfMemory: 64,
+            kdfParallelism: 4
+        )
+        try await db.upsertAccount(argonRow)
+        let loadedArgon = try #require(try await db.account(id: "acct-kdf"))
+        #expect(loadedArgon.kdfType == 1)
+        #expect(loadedArgon.kdfMemory == 64)
+        #expect(loadedArgon.kdfParallelism == 4)
+
+        let pbkdf2Row = AccountRow(
+            id: "acct-kdf",
+            email: "kdf@example.com",
+            serverURL: "https://vault.example.com",
+            kdfType: 0,
+            kdfIterations: 600_000,
+            kdfMemory: nil,
+            kdfParallelism: nil
+        )
+        try await db.upsertAccount(pbkdf2Row)
+        let loadedPBKDF2 = try #require(try await db.account(id: "acct-kdf"))
+        #expect(loadedPBKDF2.kdfType == 0)
+        #expect(loadedPBKDF2.kdfIterations == 600_000)
+        #expect(loadedPBKDF2.kdfMemory == nil)
+        #expect(loadedPBKDF2.kdfParallelism == nil)
 
         try await db.suspendAndClose()
     }

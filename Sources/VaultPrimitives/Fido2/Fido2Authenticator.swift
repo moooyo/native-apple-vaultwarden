@@ -361,12 +361,14 @@ public enum Fido2Authenticator {
     /// Domain prefix prepended to each PRF salt per WebAuthn Level 3 (`"WebAuthn PRF\0" || salt`).
     private static let prfSaltPrefix = Data("WebAuthn PRF\0".utf8)
 
-    /// Evaluates WebAuthn `prf` (`hmac-secret`) outputs for `input` using either a caller-supplied
-    /// `prfSecret` or a 32-byte secret deterministically derived via HKDF-SHA256 from
-    /// `credentialKey`'s raw PKCS#8 private key material with info `"OpenVault.WebAuthn.PRF.v1"`.
+    /// Evaluates WebAuthn Level 3 `prf` (`hmac-secret`) outputs for `input` using either a
+    /// caller-supplied `prfSecret` (`credRandom`) or a 32-byte secret deterministically derived
+    /// via HKDF-SHA256 from `credentialKey`'s canonical private key material (invariant to PKCS#8
+    /// v1/v2 wrapper differences).
     ///
-    /// Computes 32-byte `HMAC-SHA256(key: prfKey, data: "WebAuthn PRF\0" || salt)` for `input.first`
-    /// and (when supplied) `input.second`.
+    /// Strictly follows WebAuthn Level 3 / CTAP2 `hmac-secret`:
+    /// `saltHash = SHA-256("WebAuthn PRF\0" || salt)`
+    /// `output   = HMAC-SHA256(key: prfKey, data: saltHash)`
     public static func evaluatePRF(
         input: PRFAssertionInput,
         credentialKey: CredentialKey,
@@ -379,7 +381,7 @@ public enum Fido2Authenticator {
             }
             prfKey = SymmetricKey(data: prfSecret)
         } else {
-            var rawPrivateKey = credentialKey.pkcs8Representation
+            var rawPrivateKey = credentialKey.canonicalPRFKeyMaterial
             defer {
                 rawPrivateKey.withUnsafeMutableBytes { buf in
                     guard let base = buf.baseAddress, !buf.isEmpty else { return }
@@ -402,10 +404,11 @@ public enum Fido2Authenticator {
     }
 
     private static func computePRFOutput(key: SymmetricKey, salt: Data) -> Data {
-        var hmac = HMAC<SHA256>(key: key)
-        hmac.update(data: Self.prfSaltPrefix)
-        hmac.update(data: salt)
-        return Data(hmac.finalize())
+        var hasher = SHA256()
+        hasher.update(data: Self.prfSaltPrefix)
+        hasher.update(data: salt)
+        let saltHash = Data(hasher.finalize())
+        return Data(HMAC<SHA256>.authenticationCode(for: saltHash, using: key))
     }
 
     /// Computes the next signature counter according to WebAuthn Level 3 semantics:

@@ -749,4 +749,194 @@ struct Phase2FTS5SearchAndRelevanceTests {
         )
         #expect(try await db.pendingProjectionTargets(accountID: info.id)[.sshIdentities] == nil)
     }
+
+    @Test("Zero-secret search indexing never decrypts secret fields (passwords, TOTP, CVV, SSN, private keys, hidden fields)")
+    func zeroSecretSearchIndexingNeverDecryptsSecrets() async throws {
+        let keyring = VaultKeyring()
+        let userKey = try SymmetricCryptoKey.random()
+        defer { userKey.erase() }
+        _ = try await keyring.unlock(accountID: "acct-zero-sec", userKey: userKey)
+
+        // Deliberately bogus/corrupt Type-2 EncString that ALWAYS throws on decrypt.
+        let corruptSecret = EncString(
+            type: .aesCbc256_HmacSha256_B64,
+            iv: Data(repeating: 0x11, count: 16),
+            ciphertext: Data(repeating: 0x22, count: 32),
+            mac: Data(repeating: 0x33, count: 32)
+        )
+
+        let validName = try SymmetricCrypto.encrypt("Corporate Portal", using: userKey)
+        let validNotes = try SymmetricCrypto.encrypt("Internal notes for 银行 portal", using: userKey)
+        let validUser = try SymmetricCrypto.encrypt("alice@corp.example", using: userKey)
+        let validURI = try SymmetricCrypto.encrypt("https://portal.corp.example/finance", using: userKey)
+        let validRPID = try SymmetricCrypto.encrypt("portal.corp.example", using: userKey)
+        let validFieldName = try SymmetricCrypto.encrypt("Department", using: userKey)
+        let validFieldValue = try SymmetricCrypto.encrypt("研发中心", using: userKey)
+        let validCardBrand = try SymmetricCrypto.encrypt("Visa", using: userKey)
+        let validCardNumber = try SymmetricCrypto.encrypt("4111-2222-3333-9876", using: userKey)
+        let validEmail = try SymmetricCrypto.encrypt("id@corp.example", using: userKey)
+        let validSSHFingerprint = try SymmetricCrypto.encrypt("SHA256:abcdef1234", using: userKey)
+
+        let payload = CipherPayload(
+            login: LoginModel(
+                username: validUser,
+                password: corruptSecret,
+                totp: corruptSecret,
+                uris: [LoginUriModel(uri: validURI, match: .domain)],
+                fido2Credentials: [
+                    Fido2CredentialModel(
+                        keyValue: corruptSecret,
+                        rpId: validRPID
+                    ),
+                ]
+            ),
+            card: CardModel(
+                brand: validCardBrand,
+                number: validCardNumber,
+                code: corruptSecret
+            ),
+            identity: IdentityModel(
+                email: validEmail,
+                ssn: corruptSecret,
+                passportNumber: corruptSecret,
+                licenseNumber: corruptSecret
+            ),
+            sshKey: SshKeyModel(
+                privateKey: corruptSecret,
+                keyFingerprint: validSSHFingerprint
+            ),
+            fields: [
+                FieldModel(type: .text, name: validFieldName, value: validFieldValue),
+                FieldModel(type: .hidden, name: corruptSecret, value: corruptSecret),
+            ],
+            passwordHistory: [
+                PasswordHistoryModel(password: corruptSecret, lastUsedDate: Date()),
+            ]
+        )
+
+        let record = CipherRecordInput(
+            id: "c-corrupt-secrets",
+            accountID: "acct-zero-sec",
+            type: .login,
+            reprompt: 0,
+            revisionDate: Date(),
+            encName: validName,
+            encNotes: validNotes,
+            encBlob: try payload.encodedJSON()
+        )
+
+        // 1. decryptSearchDocument MUST succeed without touching any secret ciphertext.
+        let doc = try await keyring.decryptSearchDocument(accountID: "acct-zero-sec", record: record)
+        #expect(doc.name == "Corporate Portal")
+        #expect(doc.loginUsername == "alice@corp.example")
+        #expect(doc.cardLastFour == "9876")
+        #expect(doc.hasTOTP == true)
+        #expect(doc.hasPasskey == true)
+        #expect(doc.customFields.count == 1)
+        #expect(doc.customFields[0].value == "研发中心")
+
+        // 2. Full decryptDetail MUST fail because secret fields are corrupt.
+        await #expect(throws: VaultKeyringError.decryptionFailed) {
+            _ = try await keyring.decryptDetail(accountID: "acct-zero-sec", record: record)
+        }
+
+        // 3. For reprompt != 0, even corrupt notes & non-hidden fields MUST NOT be decrypted.
+        let repromptRecord = CipherRecordInput(
+            id: "c-reprompt-corrupt",
+            accountID: "acct-zero-sec",
+            type: .secureNote,
+            reprompt: 1,
+            revisionDate: Date(),
+            encName: validName,
+            encNotes: corruptSecret,
+            encBlob: try CipherPayload(
+                fields: [FieldModel(type: .text, name: corruptSecret, value: corruptSecret)]
+            ).encodedJSON()
+        )
+        let repromptDoc = try await keyring.decryptSearchDocument(accountID: "acct-zero-sec", record: repromptRecord)
+        #expect(repromptDoc.name == "Corporate Portal")
+        #expect(repromptDoc.notes == nil)
+        #expect(repromptDoc.customFields.isEmpty)
+    }
+
+    @Test("Short 1-2 char CJK queries search full allowlisted fields (notes, folder, fields, URI path) while excluding reprompt/hidden secrets")
+    func cjkTwoCharFullFieldSearchAndSecretExclusion() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("openvault-cjk-search-\(UUID().uuidString.lowercased())", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let indexURL = VaultSearchIndexDatabase.databaseURL(for: "acct-cjk", in: dir)
+        let key = Data(repeating: 0x5A, count: 32)
+        let indexDB = try VaultSearchIndexDatabase(databaseURL: indexURL, key: key)
+
+        let entries: [CipherSearchIndexEntry] = [
+            CipherSearchIndexEntry(
+                cipherID: "c-note",
+                accountID: "acct-cjk",
+                contentHash: Data([0x01]),
+                name: "General Entry",
+                notes: "包含社保缴费记录和明细"
+            ),
+            CipherSearchIndexEntry(
+                cipherID: "c-folder",
+                accountID: "acct-cjk",
+                contentHash: Data([0x02]),
+                name: "Cloud Account",
+                folder: "银行金融"
+            ),
+            CipherSearchIndexEntry(
+                cipherID: "c-field",
+                accountID: "acct-cjk",
+                contentHash: Data([0x03]),
+                name: "Internal Tool",
+                fields: "部门 研发部"
+            ),
+            CipherSearchIndexEntry(
+                cipherID: "c-uri",
+                accountID: "acct-cjk",
+                contentHash: Data([0x04]),
+                name: "Portal",
+                uris: "example.com/微信/login"
+            ),
+            CipherSearchIndexEntry(
+                cipherID: "c-title-match",
+                accountID: "acct-cjk",
+                contentHash: Data([0x05]),
+                name: "银行网银主账号",
+                folder: "个人"
+            ),
+        ]
+        try await indexDB.upsertEntries(entries)
+
+        // 2-char CJK query hitting notes.
+        let notePage = try await indexDB.querySummaries(
+            accountID: "acct-cjk",
+            request: SummaryQueryRequest(scope: .active, searchQuery: "社保", limit: 20)
+        )
+        #expect(notePage.items.map(\.id) == ["c-note"])
+
+        // 2-char CJK query hitting both title and folder: title match must rank ahead of folder match.
+        let bankPage = try await indexDB.querySummaries(
+            accountID: "acct-cjk",
+            request: SummaryQueryRequest(scope: .active, searchQuery: "银行", limit: 20)
+        )
+        #expect(bankPage.items.map(\.id) == ["c-title-match", "c-folder"])
+
+        // 2-char CJK query hitting custom field.
+        let fieldPage = try await indexDB.querySummaries(
+            accountID: "acct-cjk",
+            request: SummaryQueryRequest(scope: .active, searchQuery: "研发", limit: 20)
+        )
+        #expect(fieldPage.items.map(\.id) == ["c-field"])
+
+        // 2-char CJK query hitting URI path.
+        let uriPage = try await indexDB.querySummaries(
+            accountID: "acct-cjk",
+            request: SummaryQueryRequest(scope: .active, searchQuery: "微信", limit: 20)
+        )
+        #expect(uriPage.items.map(\.id) == ["c-uri"])
+
+        try await indexDB.suspendAndClose()
+    }
 }

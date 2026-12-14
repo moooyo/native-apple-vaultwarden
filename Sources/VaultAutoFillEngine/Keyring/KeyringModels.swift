@@ -102,3 +102,122 @@ public struct EncryptedSendResult: Sendable, Equatable {
         self.shareKeyBase64URL = shareKeyBase64URL
     }
 }
+
+/// Strictly non-secret plaintext fields extracted by `VaultKeyring.decryptSearchDocument`
+/// for encrypted full-field search indexing.
+///
+/// Security boundary: passwords, TOTP seeds, full card numbers, CVVs, SSNs, passport/license
+/// numbers, hidden custom fields, password history, SSH/FIDO2 private keys, and `reprompt != 0`
+/// notes/fields are NEVER decrypted when building this structure.
+public struct SearchDocumentCipher: Sendable, Equatable {
+    public struct CustomField: Sendable, Equatable {
+        public let name: String?
+        public let value: String?
+
+        public init(name: String?, value: String?) {
+            self.name = name
+            self.value = value
+        }
+    }
+
+    public let id: String
+    public let type: CipherType
+    public let name: String
+    public let notes: String?
+    public let folderID: String?
+    public let organizationID: String?
+    public let collectionIDs: [String]
+    public let favorite: Bool
+    public let reprompt: Int
+    public let hasTOTP: Bool
+    public let hasPasskey: Bool
+    public let hasAttachments: Bool
+    public let loginUsername: String?
+    public let loginURIs: [String]
+    public let passkeyRPIDs: [String]
+    public let cardBrand: String?
+    public let cardholderName: String?
+    public let cardLastFour: String?
+    public let identityEmail: String?
+    public let identityFirstName: String?
+    public let identityMiddleName: String?
+    public let identityLastName: String?
+    public let identityUsername: String?
+    public let identityCompany: String?
+    public let identitySearchValues: [String]
+    public let sshFingerprint: String?
+    public let sshPublicKeyComment: String?
+    public let customFields: [CustomField]
+    public let revisionDate: Date
+    public let creationDate: Date?
+    public let deletedDate: Date?
+    public let archivedDate: Date?
+
+    public init(
+        id: String,
+        type: CipherType,
+        name: String,
+        notes: String? = nil,
+        folderID: String? = nil,
+        organizationID: String? = nil,
+        collectionIDs: [String] = [],
+        favorite: Bool = false,
+        reprompt: Int = 0,
+        hasTOTP: Bool = false,
+        hasPasskey: Bool = false,
+        hasAttachments: Bool = false,
+        loginUsername: String? = nil,
+        loginURIs: [String] = [],
+        passkeyRPIDs: [String] = [],
+        cardBrand: String? = nil,
+        cardholderName: String? = nil,
+        cardLastFour: String? = nil,
+        identityEmail: String? = nil,
+        identityFirstName: String? = nil,
+        identityMiddleName: String? = nil,
+        identityLastName: String? = nil,
+        identityUsername: String? = nil,
+        identityCompany: String? = nil,
+        identitySearchValues: [String] = [],
+        sshFingerprint: String? = nil,
+        sshPublicKeyComment: String? = nil,
+        customFields: [CustomField] = [],
+        revisionDate: Date,
+        creationDate: Date? = nil,
+        deletedDate: Date? = nil,
+        archivedDate: Date? = nil
+    ) {
+        self.id = id
+        self.type = type
+        self.name = name
+        self.notes = notes
+        self.folderID = folderID
+        self.organizationID = organizationID
+        self.collectionIDs = collectionIDs
+        self.favorite = favorite
+        self.reprompt = reprompt
+        self.hasTOTP = hasTOTP
+        self.hasPasskey = hasPasskey
+        self.hasAttachments = hasAttachments
+        self.loginUsername = loginUsername
+        self.loginURIs = loginURIs
+        self.passkeyRPIDs = passkeyRPIDs
+        self.cardBrand = cardBrand
+        self.cardholderName = cardholderName
+        self.cardLastFour = cardLastFour
+        self.identityEmail = identityEmail
+        self.identityFirstName = identityFirstName
+        self.identityMiddleName = identityMiddleName
+        self.identityLastName = identityLastName
+        self.identityUsername = identityUsername
+        self.identityCompany = identityCompany
+        self.identitySearchValues = identitySearchValues
+        self.sshFingerprint = sshFingerprint
+        self.sshPublicKeyComment = sshPublicKeyComment
+        self.customFields = customFields
+        self.revisionDate = revisionDate
+        self.creationDate = creationDate
+        self.deletedDate = deletedDate
+        self.archivedDate = archivedDate
+    }
+}
