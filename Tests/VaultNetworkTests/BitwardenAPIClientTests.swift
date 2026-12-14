@@ -610,9 +610,7 @@ struct BitwardenAPIClientTests {
         let splitEnv = try ServerEnvironment(
             baseURL: URL(string: "https://vault.bitwarden.com")!,
             identityURL: URL(string: "https://identity.bitwarden.com")!,
-            apiURL: URL(string: "https://api.bitwarden.com")!,
-            notificationsURL: URL(string: "https://notifications.bitwarden.com")!,
-            iconsURL: URL(string: "https://icons.bitwarden.net")!
+            apiURL: URL(string: "https://api.bitwarden.com")!
         )
 
         #expect(BitwardenAPIClient.shouldApplyServerPin(

@@ -876,7 +876,6 @@ public actor VaultKeyring {
 
             var subtitle: String?
             var domains: [String] = []
-            var iconDomain: String?
             var hasTOTP = false
             var hasPasskey = false
 
@@ -913,7 +912,6 @@ public actor VaultKeyring {
                                 domains.append(normalized.host)
                             }
                         }
-                        iconDomain = domains.first
                     }
                 }
 
@@ -968,7 +966,6 @@ public actor VaultKeyring {
                     hasPasskey: hasPasskey,
                     hasAttachments: hasAttachments,
                     domains: domains,
-                    iconDomain: iconDomain,
                     revisionDate: record.revisionDate,
                     creationDate: record.creationDate,
                     deletedDate: record.deletedDate,
@@ -2472,7 +2469,6 @@ public actor VaultKeyring {
             hasPasskey: false,
             hasAttachments: hasAttachments,
             domains: [],
-            iconDomain: nil,
             revisionDate: record.revisionDate,
             creationDate: record.creationDate,
             deletedDate: record.deletedDate,

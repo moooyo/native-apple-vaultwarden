@@ -38,7 +38,6 @@ struct MacVaultListColumnView: View {
                 VaultItemRow(
                     summary: summary,
                     showUsername: appState.settingsModel.showUsernamesInList,
-                    showWebsiteIcons: appState.settingsModel.showWebsiteIcons,
                     subtitleOverride: hiddenSubtitle(for: summary, folderNamesByID: folderNamesByID)
                 )
                     .tag(summary.id)
@@ -492,15 +491,6 @@ struct MacVaultDetailColumnView: View {
                 viewModel: appState.generatorModel,
                 accountID: account.id,
                 clipboardLifetime: clipboardLifetime
-            )
-
-        case .audit:
-            AuditScreen(
-                viewModel: appState.auditModel,
-                accountID: account.id,
-                onSelectCipher: { cipherID in
-                    appState.navigateToCipher(id: cipherID)
-                }
             )
 
         case .sync:

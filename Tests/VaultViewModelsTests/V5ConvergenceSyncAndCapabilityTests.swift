@@ -196,27 +196,6 @@ private actor NarrowUnlockDouble: VaultUnlockServicing {
     }
 }
 
-private actor NarrowAuditDouble: VaultAuditServicing {
-    func healthReport(accountID: String) async throws -> VaultHealthReport {
-        VaultHealthReport(
-            accountID: accountID,
-            scannedLoginCount: 1,
-            weakFindings: [],
-            reusedGroups: [],
-            insecureURLFindings: [],
-            legacyUserKeyedCount: 0,
-            generatedAt: Date(),
-            missingTwoFactorItems: [],
-            expiringCardItems: []
-        )
-    }
-
-    func upgradeLegacyCipherKeys(accountID: String) async throws -> CipherKeyUpgradeSummary {
-        _ = accountID
-        return CipherKeyUpgradeSummary(upgradedCount: 0, skippedCount: 0, stoppedEarly: false)
-    }
-}
-
 private actor NarrowGeneratorHistoryDouble: GeneratorHistoryServicing {
     private var entries: [GeneratorHistoryItem] = []
 
@@ -493,11 +472,6 @@ struct V5ConvergenceSyncAndCapabilityTests {
         unlockVM.password = "correct"
         let unlocked = await unlockVM.unlockWithPassword()
         #expect(unlocked?.isUnlocked == true)
-
-        // AuditViewModel via VaultAuditServicing
-        let auditVM = AuditViewModel(service: NarrowAuditDouble())
-        let health = await auditVM.runAudit(accountID: "acct-1")
-        #expect(health?.overallSeverity == .good)
 
         // GeneratorViewModel via GeneratorHistoryServicing
         let genVM = GeneratorViewModel(historyService: NarrowGeneratorHistoryDouble())

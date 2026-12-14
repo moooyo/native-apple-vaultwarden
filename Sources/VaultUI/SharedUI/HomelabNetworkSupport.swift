@@ -261,14 +261,6 @@ public enum HomelabNetworkSummary: Sendable {
             let format = VaultSharedStrings.localized("API: %@", locale: locale)
             parts.append(String(format: format, displayHost(api)))
         }
-        if let notif = trimmedNonEmpty(config.notificationsURL) {
-            let format = VaultSharedStrings.localized("Push: %@", locale: locale)
-            parts.append(String(format: format, displayHost(notif)))
-        }
-        if let icons = trimmedNonEmpty(config.iconsURL) {
-            let format = VaultSharedStrings.localized("Icons: %@", locale: locale)
-            parts.append(String(format: format, displayHost(icons)))
-        }
         if !config.pinnedSPKISHA256.isEmpty {
             let format = VaultSharedStrings.localized("%lld SPKI pin(s)", locale: locale)
             parts.append(String(format: format, Int64(config.pinnedSPKISHA256.count)))

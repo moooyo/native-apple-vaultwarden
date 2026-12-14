@@ -99,8 +99,6 @@ extension VaultContainer: ServerRelocationServicing {
                                          clientCertificatePassword: environment.clientCertificatePassword)
         let config = StoredHomelabPublicConfig(
             version: version, alternateSlot: alternate, requiresSecrets: !bundle.isEmpty,
-            notificationsURL: environment.notificationsBaseURL == defaults.notificationsBaseURL ? nil : environment.notificationsBaseURL.absoluteString,
-            iconsURL: environment.iconsBaseURL == defaults.iconsBaseURL ? nil : environment.iconsBaseURL.absoluteString,
             pinnedSPKISHA256: environment.pinnedSPKISHA256Strings.subtracting(defaults.pinnedSPKISHA256Strings).sorted(),
             customRootCADER: environment.customRootCADER
         )

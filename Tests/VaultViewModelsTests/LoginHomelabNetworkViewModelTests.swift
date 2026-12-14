@@ -349,10 +349,6 @@ actor HomelabRecordingCoreProxy: VaultCoreServicing {
         try await base.exportVault(accountID: accountID, masterPassword: masterPassword, format: format, exportPassword: exportPassword)
     }
 
-    func healthReport(accountID: String) async throws -> VaultHealthReport {
-        try await base.healthReport(accountID: accountID)
-    }
-
     func upgradeLegacyCipherKeys(accountID: String) async throws -> CipherKeyUpgradeSummary {
         try await base.upgradeLegacyCipherKeys(accountID: accountID)
     }
@@ -425,8 +421,6 @@ struct LoginHomelabNetworkViewModelTests {
             identityURL: " https://id.homelab.example ",
             apiURL: " https://api.homelab.example ",
             patch: HomelabNetworkConfigPatch(
-                notificationsURL: .some("https://push.homelab.example"),
-                iconsURL: .some("https://icons.homelab.example"),
                 pinnedSPKISHA256: [pin1, pin2],
                 customRootCADER: [ca1, ca2],
                 customHeaders: [
@@ -445,8 +439,6 @@ struct LoginHomelabNetworkViewModelTests {
         #expect(vm.hasClientCertificate == true)
         #expect(vm.homelabNetworkConfig.customRootCADER == [ca1, ca2])
         #expect(vm.homelabNetworkConfig.pinnedSPKISHA256 == [pin1, pin2])
-        #expect(vm.homelabNetworkConfig.notificationsURL == "https://push.homelab.example")
-        #expect(vm.homelabNetworkConfig.iconsURL == "https://icons.homelab.example")
 
         vm.email = "alice@homelab.example"
         vm.password = "MasterPass!2026"
@@ -462,8 +454,6 @@ struct LoginHomelabNetworkViewModelTests {
         #expect(req.serverURL == "https://vault.homelab.example")
         #expect(req.identityURL == "https://id.homelab.example")
         #expect(req.apiURL == "https://api.homelab.example")
-        #expect(req.homelabConfig?.notificationsURL == .some("https://push.homelab.example"))
-        #expect(req.homelabConfig?.iconsURL == .some("https://icons.homelab.example"))
         #expect(req.homelabConfig?.pinnedSPKISHA256 == [pin1, pin2])
         #expect(req.homelabConfig?.customRootCADER == [ca1, ca2])
         #expect(req.homelabConfig?.customHeaders?["CF-Access-Client-Id"] == "id-secret-value")
@@ -507,10 +497,9 @@ struct LoginHomelabNetworkViewModelTests {
         #expect(vm.configuredCustomHeaderNames == ["X-Proxy-Token"])
         #expect(vm.hasClientCertificate == true)
 
-        // 2. Re-open sheet and edit only iconsURL + Root CA (omitting headers & mTLS).
+        // 2. Re-open sheet and edit only Root CA (omitting headers & mTLS).
         vm.applyHomelabNetworkConfiguration(
             patch: HomelabNetworkConfigPatch(
-                iconsURL: .some("https://icons.homelab.example"),
                 customRootCADER: [ca]
             )
         )
@@ -529,7 +518,6 @@ struct LoginHomelabNetworkViewModelTests {
         vm.password = "Secret!1"
         _ = await vm.submit()
         let req1 = try #require(await mock.signInRequests.last)
-        #expect(req1.homelabConfig?.iconsURL == .some("https://icons.homelab.example"))
         #expect(req1.homelabConfig?.customRootCADER == [ca])
         #expect(req1.homelabConfig?.customHeaders == ["X-Proxy-Token": "secret-token"])
         #expect(req1.homelabConfig?.clientCertificatePKCS12 == .some(p12NoPass))
@@ -547,8 +535,6 @@ struct LoginHomelabNetworkViewModelTests {
             identityURL: "",
             apiURL: "",
             patch: HomelabNetworkConfigPatch(
-                notificationsURL: .some(nil),
-                iconsURL: .some(nil),
                 pinnedSPKISHA256: [],
                 customRootCADER: [],
                 customHeaders: [:],
@@ -603,8 +589,6 @@ struct LoginHomelabNetworkViewModelTests {
             identityURL: "https://id.homelab.example",
             apiURL: "https://api.homelab.example",
             patch: HomelabNetworkConfigPatch(
-                notificationsURL: .some("https://push.homelab.example"),
-                iconsURL: .some("https://icons.homelab.example"),
                 pinnedSPKISHA256: [pin],
                 customRootCADER: [ca],
                 customHeaders: ["CF-Access-Client-Id": "cf-id", "CF-Access-Client-Secret": "cf-sec"],
@@ -641,10 +625,8 @@ struct LoginHomelabNetworkViewModelTests {
         #expect(vm.errorMessage != nil)
         #expect(vm.twoFactorChallenge != nil)
 
-        // Edit notifications endpoint and clear icons endpoint before retrying Step 2:
-        // updated endpoint scope must take effect without resurrecting cleared iconsURL.
-        vm.notificationsURL = "https://push-v2.homelab.example"
-        vm.iconsURL = ""
+        // Edit API endpoint before retrying Step 2: updated endpoint scope must take effect.
+        vm.apiURL = "https://api-v2.homelab.example"
 
         // Step 3: correct 2FA code succeeds with updated endpoints + preserved CA/mTLS/headers/pins.
         vm.twoFactorCode = "654321"
@@ -660,17 +642,14 @@ struct LoginHomelabNetworkViewModelTests {
         #expect(requests.count == 3)
         for req in requests {
             #expect(req.identityURL == "https://id.homelab.example")
-            #expect(req.apiURL == "https://api.homelab.example")
             #expect(req.homelabConfig?.pinnedSPKISHA256 == [pin])
             #expect(req.homelabConfig?.customRootCADER == [ca])
             #expect(req.homelabConfig?.customHeaders == ["CF-Access-Client-Id": "cf-id", "CF-Access-Client-Secret": "cf-sec"])
             #expect(req.homelabConfig?.clientCertificatePKCS12 == .some(p12))
             #expect(req.homelabConfig?.clientCertificatePassword == .some("cert-pass"))
         }
-        #expect(requests[0].homelabConfig?.notificationsURL == .some("https://push.homelab.example"))
-        #expect(requests[0].homelabConfig?.iconsURL == .some("https://icons.homelab.example"))
-        #expect(requests[2].homelabConfig?.notificationsURL == .some("https://push-v2.homelab.example"))
-        #expect(requests[2].homelabConfig?.iconsURL == nil)
+        #expect(requests[0].apiURL == "https://api.homelab.example")
+        #expect(requests[2].apiURL == "https://api-v2.homelab.example")
         #expect(requests[2].twoFactorProvider == .email)
         #expect(requests[2].twoFactorToken == "654321")
         #expect(requests[2].rememberTwoFactor == true)
@@ -680,7 +659,7 @@ struct LoginHomelabNetworkViewModelTests {
         #expect(vm.hasClientCertificate == false)
     }
 
-    @Test("Inline customHeadersText combined with notificationsURL is preserved across 2FA continuation and email resend")
+    @Test("Inline customHeadersText combined with SPKI pin is preserved across 2FA continuation and email resend")
     func inlineHeadersWithOtherHomelabFieldsPreservedAcrossTwoFactor() async throws {
         let baseMock = MockVaultCoreService()
         let proxy = HomelabRecordingCoreProxy(base: baseMock)
@@ -693,11 +672,12 @@ struct LoginHomelabNetworkViewModelTests {
             )
         }
 
+        let pin = samplePin("inline-pin")
         let vm = LoginViewModel(core: proxy, defaults: ephemeralDefaults())
         vm.serverURL = "https://vault.homelab.example"
         vm.email = "bob@homelab.example"
         vm.password = "BobPass!123"
-        vm.notificationsURL = "https://push.homelab.example"
+        vm.pinnedSPKISHA256Text = pin
         vm.customHeadersText = "X-Access-Token: secret-inline-value"
 
         let step1 = await vm.submit()
@@ -708,13 +688,13 @@ struct LoginHomelabNetworkViewModelTests {
         // Observable inline header text was cleared immediately before suspension.
         #expect(vm.customHeadersText.isEmpty)
 
-        // Email resend must still carry BOTH notificationsURL and the retained inline header.
+        // Email resend must still carry BOTH pin and the retained inline header.
         await vm.requestEmailCode()
         let emailCall = try #require(await proxy.emailCodeCalls.last)
-        #expect(emailCall.homelabConfig?.notificationsURL == .some("https://push.homelab.example"))
+        #expect(emailCall.homelabConfig?.pinnedSPKISHA256 == [pin])
         #expect(emailCall.homelabConfig?.customHeaders?["X-Access-Token"] == "secret-inline-value")
 
-        // Step 2 sign-in must also carry BOTH notificationsURL and the retained inline header.
+        // Step 2 sign-in must also carry BOTH pin and the retained inline header.
         vm.twoFactorCode = "123456"
         let step2 = await vm.submit()
         guard case .authenticated = step2 else {
@@ -722,7 +702,7 @@ struct LoginHomelabNetworkViewModelTests {
             return
         }
         let step2Req = try #require(await baseMock.signInRequests.last)
-        #expect(step2Req.homelabConfig?.notificationsURL == .some("https://push.homelab.example"))
+        #expect(step2Req.homelabConfig?.pinnedSPKISHA256 == [pin])
         #expect(step2Req.homelabConfig?.customHeaders?["X-Access-Token"] == "secret-inline-value")
     }
 
@@ -806,8 +786,6 @@ struct LoginHomelabNetworkViewModelTests {
             identityURL: "https://id.homelab.example",
             apiURL: "https://api.homelab.example",
             patch: HomelabNetworkConfigPatch(
-                notificationsURL: .some("https://push.homelab.example"),
-                iconsURL: .some("https://icons.homelab.example"),
                 pinnedSPKISHA256: [pin],
                 customRootCADER: [ca],
                 customHeaders: ["CF-Access-Client-Id": "id-dev"],
@@ -835,8 +813,7 @@ struct LoginHomelabNetworkViewModelTests {
         #expect(devCall.serverURL == "https://vault.homelab.example")
         #expect(devCall.identityURL == "https://id.homelab.example")
         #expect(devCall.apiURL == "https://api.homelab.example")
-        #expect(devCall.homelabConfig?.notificationsURL == .some("https://push.homelab.example"))
-        #expect(devCall.homelabConfig?.iconsURL == .some("https://icons.homelab.example"))
+        #expect(devCall.homelabConfig?.pinnedSPKISHA256 == [pin])
         #expect(devCall.homelabConfig?.customRootCADER == [ca])
         #expect(devCall.homelabConfig?.customHeaders == ["CF-Access-Client-Id": "id-dev"])
         #expect(devCall.homelabConfig?.clientCertificatePKCS12 == .some(p12))
@@ -1033,8 +1010,6 @@ struct LoginHomelabNetworkViewModelTests {
         #expect(zhDefault == "默认 TLS 与端点")
 
         let configured = HomelabNetworkConfig(
-            notificationsURL: "https://push.homelab.example",
-            iconsURL: "https://icons.homelab.example",
             pinnedSPKISHA256: [samplePin("p1")],
             customRootCADER: [Data([0x30, 0x01])],
             customHeaderNames: ["CF-Access-Client-Id"],
@@ -1048,8 +1023,6 @@ struct LoginHomelabNetworkViewModelTests {
         )
         #expect(enSummary.contains("Identity: id.homelab.example"))
         #expect(enSummary.contains("API: api.homelab.example"))
-        #expect(enSummary.contains("Push: push.homelab.example"))
-        #expect(enSummary.contains("Icons: icons.homelab.example"))
         #expect(enSummary.contains("1 SPKI pin(s)"))
         #expect(enSummary.contains("1 Root CA(s)"))
         #expect(enSummary.contains("Headers: CF-Access-Client-Id"))
@@ -1063,8 +1036,6 @@ struct LoginHomelabNetworkViewModelTests {
         )
         #expect(zhSummary.contains("身份认证：id.homelab.example"))
         #expect(zhSummary.contains("API：api.homelab.example"))
-        #expect(zhSummary.contains("推送：push.homelab.example"))
-        #expect(zhSummary.contains("图标：icons.homelab.example"))
         #expect(zhSummary.contains("1 个 SPKI 固定指纹"))
         #expect(zhSummary.contains("1 个根 CA"))
         #expect(zhSummary.contains("请求头：CF-Access-Client-Id"))

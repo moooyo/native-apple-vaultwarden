@@ -185,9 +185,8 @@ public protocol VaultTransferServicing: Sendable {
     ) async throws -> TransferExportPayload
 }
 
-/// Import/export, security audit, generator history, and AutoFill policy tools.
+/// Import/export, generator history, and AutoFill policy tools.
 public protocol VaultToolsServicing: VaultTransferServicing {
-    func healthReport(accountID: String) async throws -> VaultHealthReport
     func upgradeLegacyCipherKeys(accountID: String) async throws -> CipherKeyUpgradeSummary
     func generatorHistory(accountID: String) async throws -> [GeneratorHistoryItem]
     func recordGeneratedSecret(accountID: String, value: String) async throws
@@ -200,7 +199,6 @@ public protocol VaultToolsServicing: VaultTransferServicing {
         accountID: String,
         patch: HomelabNetworkConfigPatch
     ) async throws -> HomelabNetworkConfig
-    func fetchWebsiteIcon(accountID: String, domain: String) async throws -> Data?
     func twoFactorProviderStatuses(accountID: String) async throws -> [TwoFactorProviderStatus]
     func beginAuthenticatorTwoFactorSetup(
         accountID: String,
@@ -221,12 +219,6 @@ public protocol VaultToolsServicing: VaultTransferServicing {
         accountID: String,
         masterPassword: String
     ) async throws -> TwoFactorRecoveryCode
-    func checkVaultBreaches(accountID: String) async throws -> VaultBreachReport
-    func checkCipherPasswordBreach(
-        accountID: String,
-        cipherID: String,
-        repromptPassword: String?
-    ) async throws -> PasswordBreachCheckResult
     func changeMasterPassword(
         accountID: String,
         currentPassword: String,
@@ -272,11 +264,6 @@ public extension VaultItemServicing {
 }
 
 public extension VaultToolsServicing {
-    func fetchWebsiteIcon(accountID: String, domain: String) async throws -> Data? {
-        _ = (accountID, domain)
-        return nil
-    }
-
     func twoFactorProviderStatuses(accountID: String) async throws -> [TwoFactorProviderStatus] {
         _ = accountID
         return []
@@ -315,20 +302,6 @@ public extension VaultToolsServicing {
     ) async throws -> TwoFactorRecoveryCode {
         _ = (accountID, masterPassword)
         throw VaultCoreError.invalidInput("Two-factor recovery code is unavailable.")
-    }
-
-    func checkVaultBreaches(accountID: String) async throws -> VaultBreachReport {
-        _ = accountID
-        throw VaultCoreError.invalidInput("Breach check is unavailable.")
-    }
-
-    func checkCipherPasswordBreach(
-        accountID: String,
-        cipherID: String,
-        repromptPassword: String? = nil
-    ) async throws -> PasswordBreachCheckResult {
-        _ = (accountID, cipherID, repromptPassword)
-        throw VaultCoreError.invalidInput("Breach check is unavailable.")
     }
 
     func changeMasterPassword(

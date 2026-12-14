@@ -1713,7 +1713,6 @@ struct VaultCoreTestHarness {
 
     init(
         server: MockBitwardenServer = MockBitwardenServer(),
-        hibpChecker: HIBPBreachChecker = HIBPBreachChecker(),
         identityPublisher: any CredentialIdentityPublishing = NoopCredentialIdentityPublisher()
     ) throws {
         let tempDir = FileManager.default.temporaryDirectory
@@ -1799,7 +1798,6 @@ struct VaultCoreTestHarness {
             identityPublisher: identityPublisher,
             configuration: config,
             apiClientFactory: apiFactory,
-            hibpChecker: hibpChecker,
             now: clock.now
         )
 

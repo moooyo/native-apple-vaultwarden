@@ -184,7 +184,6 @@ private actor FileUploadRecoveryMockCore: VaultCoreServicing, FileUploadRecovery
     func deleteSend(accountID: String, sendID: String) async throws { try await base.deleteSend(accountID: accountID, sendID: sendID) }
     func importVault(accountID: String, data: Data, format: TransferImportFormat, password: String?, destinationFolderID: String?) async throws -> TransferImportSummary { try await base.importVault(accountID: accountID, data: data, format: format, password: password, destinationFolderID: destinationFolderID) }
     func exportVault(accountID: String, masterPassword: String, format: TransferExportFormat, exportPassword: String?) async throws -> TransferExportPayload { try await base.exportVault(accountID: accountID, masterPassword: masterPassword, format: format, exportPassword: exportPassword) }
-    func healthReport(accountID: String) async throws -> VaultHealthReport { try await base.healthReport(accountID: accountID) }
     func upgradeLegacyCipherKeys(accountID: String) async throws -> CipherKeyUpgradeSummary { try await base.upgradeLegacyCipherKeys(accountID: accountID) }
     func generatorHistory(accountID: String) async throws -> [GeneratorHistoryItem] { try await base.generatorHistory(accountID: accountID) }
     func recordGeneratedSecret(accountID: String, value: String) async throws { try await base.recordGeneratedSecret(accountID: accountID, value: value) }

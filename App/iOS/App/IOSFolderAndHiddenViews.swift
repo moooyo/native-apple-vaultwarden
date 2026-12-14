@@ -81,8 +81,7 @@ struct IOSFolderDetailView: View {
                     NavigationLink(value: IOSVaultRoute.item(summary.id)) {
                         VaultItemRow(
                             summary: summary,
-                            showUsername: settingsModel.showUsernamesInList,
-                            showWebsiteIcons: settingsModel.showWebsiteIcons
+                            showUsername: settingsModel.showUsernamesInList
                         )
                     }
                     .onAppear {
@@ -213,7 +212,6 @@ struct IOSHiddenItemsView: View {
     let clipboardLifetime: TimeInterval?
     let folders: [FolderSummary]
     let showUsername: Bool
-    let showWebsiteIcons: Bool
     let revisionToken: UInt64
     let onSelectCipher: ((String) -> Void)?
     let onMutated: () -> Void
@@ -240,7 +238,6 @@ struct IOSHiddenItemsView: View {
         clipboardLifetime: TimeInterval?,
         folders: [FolderSummary],
         showUsername: Bool,
-        showWebsiteIcons: Bool = false,
         revisionToken: UInt64 = 0,
         onSelectCipher: ((String) -> Void)? = nil,
         onMutated: @escaping () -> Void
@@ -252,7 +249,6 @@ struct IOSHiddenItemsView: View {
         self.clipboardLifetime = clipboardLifetime
         self.folders = folders
         self.showUsername = showUsername
-        self.showWebsiteIcons = showWebsiteIcons
         self.revisionToken = revisionToken
         self.onSelectCipher = onSelectCipher
         self.onMutated = onMutated
@@ -495,7 +491,6 @@ struct IOSHiddenItemsView: View {
                     VaultItemRow(
                         summary: summary,
                         showUsername: showUsername,
-                        showWebsiteIcons: showWebsiteIcons,
                         subtitleOverride: isTrashed ? trashedSubtitle(for: summary) : nil
                     )
                 }
@@ -505,7 +500,6 @@ struct IOSHiddenItemsView: View {
                     VaultItemRow(
                         summary: summary,
                         showUsername: showUsername,
-                        showWebsiteIcons: showWebsiteIcons,
                         subtitleOverride: isTrashed ? trashedSubtitle(for: summary) : nil
                     )
                 }

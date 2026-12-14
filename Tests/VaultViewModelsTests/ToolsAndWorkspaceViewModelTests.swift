@@ -531,20 +531,6 @@ struct TransferAuditSyncSettingsViewModelTests {
         #expect(vm.lastExportPayload == payload)
     }
 
-    @Test("AuditViewModel runs health report and upgrades legacy cipher keys")
-    func auditAndKeyUpgrade() async throws {
-        let mock = MockVaultCoreService()
-        let vm = AuditViewModel(core: mock)
-
-        let report = await vm.runAudit(accountID: "acct-1")
-        #expect(report?.legacyUserKeyedCount == 2)
-
-        let summary = try await vm.upgradeLegacyCipherKeys(accountID: "acct-1")
-        #expect(summary.upgradedCount == 2)
-        #expect(vm.lastUpgradeSummary == summary)
-        #expect(vm.report?.legacyUserKeyedCount == 0)
-    }
-
     @Test("SyncStatusViewModel syncs, resolves outbox conflicts, and drains passkey handoffs")
     func syncOutboxAndPasskeys() async throws {
         let mock = MockVaultCoreService()
@@ -589,7 +575,6 @@ struct TransferAuditSyncSettingsViewModelTests {
         vm.timeoutAction = .signOut
         vm.clipboardLifetime = .thirtySeconds
         vm.copyCodeAfterFill = false
-        vm.showWebsiteIcons = false
         vm.sshApprovalPolicy = .cache15Minutes
         vm.language = .simplifiedChinese
         vm.appearance = .dark
@@ -605,7 +590,6 @@ struct TransferAuditSyncSettingsViewModelTests {
         #expect(reloaded.timeoutAction == .signOut)
         #expect(reloaded.clipboardLifetime == .thirtySeconds)
         #expect(reloaded.copyCodeAfterFill == false)
-        #expect(reloaded.showWebsiteIcons == false)
         #expect(reloaded.sshApprovalPolicy == .cache15Minutes)
         #expect(reloaded.language == .simplifiedChinese)
         #expect(reloaded.appearance == .dark)
@@ -779,15 +763,7 @@ struct TransferAuditSyncSettingsViewModelTests {
         _ = try? await exportTask.value
         #expect(transferVM.lastExportPayload == nil)
 
-        // 2. AuditViewModel records auditedAccountID and clears it on clear()
-        let auditVM = AuditViewModel(core: mock)
-        _ = await auditVM.runAudit(accountID: "acct-a")
-        #expect(auditVM.auditedAccountID == "acct-a")
-        auditVM.clear()
-        #expect(auditVM.report == nil)
-        #expect(auditVM.auditedAccountID == nil)
-
-        // 3. SettingsViewModel changing autoLockPolicy clears stale deadlines
+        // 2. SettingsViewModel changing autoLockPolicy clears stale deadlines
         let defaults = UserDefaults(suiteName: "SettingsPolicyChange-\(UUID().uuidString)")!
         let settingsVM = SettingsViewModel(core: mock, defaults: defaults)
         let t0 = ContinuousClock.now

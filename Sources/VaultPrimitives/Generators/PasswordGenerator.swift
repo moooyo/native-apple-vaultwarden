@@ -225,8 +225,8 @@ public enum PasswordGenerator: Sendable {
         strengthLevel(forEntropyBits: entropyBits(for: password))
     }
 
-    /// Maps an entropy estimate in bits to a 5-tier strength level (`0...4`),
-    /// unified with `PasswordStrengthEvaluator` thresholds (`28 / 40 / 55 / 75`).
+    /// Maps an entropy estimate in bits to a 5-tier strength level (`0...4`)
+    /// using entropy thresholds (`28 / 40 / 55 / 75`).
     public static func strengthLevel(forEntropyBits bits: Double) -> PasswordStrengthLevel {
         switch bits {
         case ..<28.0:

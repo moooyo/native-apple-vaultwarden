@@ -749,22 +749,17 @@ struct UnlockViewModelTests {
         #expect(vm.canRetryBiometrics == true)
     }
 
-    @Test("SettingsViewModel defaults showWebsiteIcons to false (Opt-In) and LoginViewModel forwards & wipes Homelab secrets")
-    func optInWebsiteIconsDefaultAndLoginHomelabPassthrough() async throws {
+    @Test("LoginViewModel forwards & wipes Homelab secrets")
+    func loginHomelabPassthrough() async throws {
         let suiteName = "test.phase5.optin.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let mock = MockVaultCoreService()
-        let settings = SettingsViewModel(core: mock, defaults: defaults)
-        #expect(settings.showWebsiteIcons == false)
-
         let login = LoginViewModel(core: mock, defaults: defaults)
         login.serverURL = "https://vault.homelab.example"
         login.email = "alice@homelab.example"
         login.password = "SecretPassword!1"
-        login.notificationsURL = "https://push.homelab.example"
-        login.iconsURL = "https://icons.homelab.example"
         login.customHeadersText = "CF-Access-Client-Id: id-123\nCF-Access-Client-Secret: sec-456"
 
         let outcome = await login.submit()
@@ -774,8 +769,6 @@ struct UnlockViewModelTests {
         #expect(login.customHeadersText.isEmpty)
 
         let lastRequest = await mock.signInRequests.last
-        #expect(lastRequest?.homelabConfig?.notificationsURL == .some("https://push.homelab.example"))
-        #expect(lastRequest?.homelabConfig?.iconsURL == .some("https://icons.homelab.example"))
         #expect(lastRequest?.homelabConfig?.customHeaders?["CF-Access-Client-Id"] == "id-123")
         #expect(lastRequest?.homelabConfig?.customHeaders?["CF-Access-Client-Secret"] == "sec-456")
     }

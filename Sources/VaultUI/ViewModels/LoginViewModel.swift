@@ -43,8 +43,6 @@ public final class LoginViewModel {
     public var serverURL: String
     public var identityURL: String = ""
     public var apiURL: String = ""
-    public var notificationsURL: String = ""
-    public var iconsURL: String = ""
     public var pinnedSPKISHA256Text: String = ""
     public var customRootCADER: [Data] = []
     public var customHeadersText: String = ""
@@ -211,14 +209,10 @@ public final class LoginViewModel {
     /// Redacted view of the staged pre-login Homelab networking overrides safe for UI display.
     /// Sensitive custom HTTP header values, PKCS#12 bytes, and passphrases are never exposed back.
     public var homelabNetworkConfig: HomelabNetworkConfig {
-        let trimmedNotif = notificationsURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedIcons = iconsURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let pins = Self.parseSPKIPins(pinnedSPKISHA256Text)
         let inlineHeaderNames = Self.parseCustomHeaders(customHeadersText).keys.sorted()
         let headerNames = inlineHeaderNames.isEmpty ? configuredCustomHeaderNames : inlineHeaderNames
         return HomelabNetworkConfig(
-            notificationsURL: trimmedNotif.isEmpty ? nil : trimmedNotif,
-            iconsURL: trimmedIcons.isEmpty ? nil : trimmedIcons,
             pinnedSPKISHA256: pins,
             customRootCADER: customRootCADER,
             customHeaderNames: headerNames,
@@ -250,12 +244,6 @@ public final class LoginViewModel {
         }
         if let apiURL {
             self.apiURL = apiURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        if let nextNotif = patch.notificationsURL {
-            self.notificationsURL = nextNotif?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        }
-        if let nextIcons = patch.iconsURL {
-            self.iconsURL = nextIcons?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         }
         if let nextPins = patch.pinnedSPKISHA256 {
             let cleaned = nextPins
@@ -304,8 +292,6 @@ public final class LoginViewModel {
     public func clearHomelabNetworkConfiguration() {
         identityURL = ""
         apiURL = ""
-        notificationsURL = ""
-        iconsURL = ""
         pinnedSPKISHA256Text = ""
         customRootCADER = []
         wipeStagedHomelabSecrets()
@@ -1035,8 +1021,6 @@ public final class LoginViewModel {
     }
 
     private func effectiveHomelabConfigPatch(forTwoFactorContinuation: Bool) -> HomelabNetworkConfigPatch? {
-        let trimmedNotif = notificationsURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedIcons = iconsURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let pins = Self.parseSPKIPins(pinnedSPKISHA256Text)
         let rootCAs = customRootCADER.filter { !$0.isEmpty }
 
@@ -1075,17 +1059,13 @@ public final class LoginViewModel {
             hasClientCert = false
         }
 
-        guard !trimmedNotif.isEmpty
-            || !trimmedIcons.isEmpty
-            || !pins.isEmpty
+        guard !pins.isEmpty
             || !rootCAs.isEmpty
             || !effectiveHeaders.isEmpty
             || hasClientCert else {
             return nil
         }
         return HomelabNetworkConfigPatch(
-            notificationsURL: trimmedNotif.isEmpty ? nil : .some(trimmedNotif),
-            iconsURL: trimmedIcons.isEmpty ? nil : .some(trimmedIcons),
             pinnedSPKISHA256: pins.isEmpty ? nil : pins,
             customRootCADER: rootCAs.isEmpty ? nil : rootCAs,
             customHeaders: effectiveHeaders.isEmpty ? nil : effectiveHeaders,

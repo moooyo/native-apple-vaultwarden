@@ -49,32 +49,24 @@ public struct AccountInfo: Identifiable, Codable, Sendable, Equatable, Hashable 
 /// Sensitive custom HTTP header values, mTLS PKCS#12 archives, and passphrases never leave
 /// Core's private Keychain and are surfaced only as header names and `hasClientCertificate`.
 public struct HomelabNetworkConfig: Codable, Sendable, Equatable, Hashable {
-    public let notificationsURL: String?
-    public let iconsURL: String?
     public let pinnedSPKISHA256: [String]
     public let customRootCADER: [Data]
     public let customHeaderNames: [String]
     public let hasClientCertificate: Bool
 
     public var hasCustomConfiguration: Bool {
-        notificationsURL != nil
-            || iconsURL != nil
-            || !pinnedSPKISHA256.isEmpty
+        !pinnedSPKISHA256.isEmpty
             || !customRootCADER.isEmpty
             || !customHeaderNames.isEmpty
             || hasClientCertificate
     }
 
     public init(
-        notificationsURL: String? = nil,
-        iconsURL: String? = nil,
         pinnedSPKISHA256: [String] = [],
         customRootCADER: [Data] = [],
         customHeaderNames: [String] = [],
         hasClientCertificate: Bool = false
     ) {
-        self.notificationsURL = notificationsURL
-        self.iconsURL = iconsURL
         self.pinnedSPKISHA256 = pinnedSPKISHA256
         self.customRootCADER = customRootCADER
         self.customHeaderNames = customHeaderNames
@@ -85,8 +77,6 @@ public struct HomelabNetworkConfig: Codable, Sendable, Equatable, Hashable {
 /// Write-only patch updating per-account Homelab networking configuration.
 /// Omitted (`nil`) properties preserve existing stored values.
 public struct HomelabNetworkConfigPatch: Codable, Sendable, Equatable {
-    public let notificationsURL: String??
-    public let iconsURL: String??
     public let pinnedSPKISHA256: [String]?
     public let customRootCADER: [Data]?
     public let customHeaders: [String: String]?
@@ -94,16 +84,12 @@ public struct HomelabNetworkConfigPatch: Codable, Sendable, Equatable {
     public let clientCertificatePassword: String??
 
     public init(
-        notificationsURL: String?? = nil,
-        iconsURL: String?? = nil,
         pinnedSPKISHA256: [String]? = nil,
         customRootCADER: [Data]? = nil,
         customHeaders: [String: String]? = nil,
         clientCertificatePKCS12: Data?? = nil,
         clientCertificatePassword: String?? = nil
     ) {
-        self.notificationsURL = notificationsURL
-        self.iconsURL = iconsURL
         self.pinnedSPKISHA256 = pinnedSPKISHA256
         self.customRootCADER = customRootCADER
         self.customHeaders = customHeaders
@@ -246,67 +232,6 @@ public struct TwoFactorRecoveryCode: Codable, Sendable, Equatable {
 
     public init(code: String) {
         self.code = code
-    }
-}
-
-/// Single login item whose password appeared in a Have I Been Pwned k-anonymity range lookup.
-public struct BreachFinding: Identifiable, Codable, Sendable, Equatable, Hashable {
-    public var id: String { cipherID }
-    public let cipherID: String
-    public let cipherName: String
-    public let username: String?
-    public let exposureCount: Int
-
-    public init(
-        cipherID: String,
-        cipherName: String,
-        username: String?,
-        exposureCount: Int
-    ) {
-        self.cipherID = cipherID
-        self.cipherName = cipherName
-        self.username = username
-        self.exposureCount = exposureCount
-    }
-}
-
-/// Aggregated result of an opt-in Have I Been Pwned k-anonymity vault breach check.
-public struct VaultBreachReport: Codable, Sendable, Equatable, Hashable {
-    public let scannedLoginCount: Int
-    public let checkedUniquePasswords: Int
-    public let findings: [BreachFinding]
-    public let skippedCount: Int
-    public let generatedAt: Date
-
-    public init(
-        scannedLoginCount: Int,
-        checkedUniquePasswords: Int,
-        findings: [BreachFinding],
-        skippedCount: Int,
-        generatedAt: Date
-    ) {
-        self.scannedLoginCount = scannedLoginCount
-        self.checkedUniquePasswords = checkedUniquePasswords
-        self.findings = findings
-        self.skippedCount = skippedCount
-        self.generatedAt = generatedAt
-    }
-}
-
-/// Result of an opt-in single-item HIBP k-anonymity password breach check.
-public struct PasswordBreachCheckResult: Codable, Sendable, Equatable, Hashable {
-    public let isBreached: Bool
-    public let exposureCount: Int
-    public let checkedAt: Date
-
-    public init(
-        isBreached: Bool,
-        exposureCount: Int,
-        checkedAt: Date
-    ) {
-        self.isBreached = isBreached
-        self.exposureCount = exposureCount
-        self.checkedAt = checkedAt
     }
 }
 

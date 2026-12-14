@@ -334,12 +334,6 @@ extension SettingsScreen {
 
     private func homelabSummaryText(_ config: HomelabNetworkConfig) -> String {
         var parts: [String] = []
-        if let notif = config.notificationsURL, !notif.isEmpty {
-            parts.append("Push: \(displayHost(notif))")
-        }
-        if let icons = config.iconsURL, !icons.isEmpty {
-            parts.append("Icons: \(displayHost(icons))")
-        }
         if !config.pinnedSPKISHA256.isEmpty {
             parts.append("\(config.pinnedSPKISHA256.count) SPKI pin(s)")
         }
@@ -857,10 +851,6 @@ extension SettingsScreen {
         @Bindable var settingsModel = settingsModel
 
         Section {
-            Toggle(isOn: $settingsModel.showWebsiteIcons) {
-                Text("Show Website Icons", bundle: .module)
-            }
-
             Toggle(isOn: $settingsModel.showUsernamesInList) {
                 Text("Show Usernames in List", bundle: .module)
             }
@@ -944,20 +934,6 @@ extension SettingsScreen {
                             Text(LocalizedStringKey(toolsBadge.accessibilityLabelKey), bundle: .module)
                         )
                     }
-                }
-            }
-
-            NavigationLink {
-                AuditScreen(
-                    viewModel: auditModel,
-                    accountID: account.id,
-                    onSelectCipher: onSelectAuditCipher
-                )
-            } label: {
-                Label {
-                    Text("Password Health", bundle: .module)
-                } icon: {
-                    Image(systemName: "shield.lefthalf.filled")
                 }
             }
         } header: {

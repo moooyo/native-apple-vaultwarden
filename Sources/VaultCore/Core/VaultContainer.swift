@@ -29,7 +29,6 @@ public struct VaultContainerConfiguration: Sendable {
     public let autoFillLeaseLifetime: TimeInterval?
     public let maximumSendFileBytes: Int
     public let generatorHistoryLimit: Int
-    public let enableRealtimePush: Bool
 
     public init(
         deviceMetadata: DeviceMetadata = VaultContainerConfiguration.defaultDeviceMetadata(),
@@ -40,8 +39,7 @@ public struct VaultContainerConfiguration: Sendable {
         autoFillAccessMode: AutoFillAccessMode = .activeAppSession,
         autoFillLeaseLifetime: TimeInterval? = 3600,
         maximumSendFileBytes: Int = 100 * 1_024 * 1_024,
-        generatorHistoryLimit: Int = 100,
-        enableRealtimePush: Bool = true
+        generatorHistoryLimit: Int = 100
     ) {
         self.deviceMetadata = deviceMetadata
         self.pinnedSPKISHA256 = pinnedSPKISHA256
@@ -52,7 +50,6 @@ public struct VaultContainerConfiguration: Sendable {
         self.autoFillLeaseLifetime = autoFillLeaseLifetime
         self.maximumSendFileBytes = maximumSendFileBytes
         self.generatorHistoryLimit = max(1, generatorHistoryLimit)
-        self.enableRealtimePush = enableRealtimePush
     }
 
     public static func defaultDeviceMetadata() -> DeviceMetadata {
@@ -84,13 +81,8 @@ public typealias VaultAPIClientFactory = @Sendable (
     _ authMiddleware: AuthMiddleware
 ) -> BitwardenAPIClient
 
-/// Factory closure for constructing per-account `WebsiteIconFetcher` instances.
-public typealias WebsiteIconFetcherFactory = @Sendable (
-    _ environment: ServerEnvironment
-) -> WebsiteIconFetcher
-
 /// Core domain actor composing cryptographic keyring, SQLCipher storage, security bridge,
-/// Bitwarden/Vaultwarden REST networking, synchronization, transfer, audit, and SSH agent services.
+/// Bitwarden/Vaultwarden REST networking, synchronization, transfer, and SSH agent services.
 ///
 /// Conforms to `VaultCoreServicing` for unified in-process consumption across macOS, iOS, iPadOS,
 /// and automated test suites.
@@ -113,8 +105,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     let mutationCoordinator: VaultMutationCoordinator
     let configuration: VaultContainerConfiguration
     let apiClientFactory: VaultAPIClientFactory
-    let websiteIconFetcherFactory: WebsiteIconFetcherFactory
-    let hibpChecker: HIBPBreachChecker
     let policyGate = VaultMutationCoordinator()
     let networkConfigGate = VaultMutationCoordinator()
     let projectionCoordinator: ProjectionCoordinator
@@ -241,8 +231,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         mutationCoordinator: VaultMutationCoordinator = VaultMutationCoordinator(),
         configuration: VaultContainerConfiguration = VaultContainerConfiguration(),
         apiClientFactory: VaultAPIClientFactory? = nil,
-        websiteIconFetcherFactory: WebsiteIconFetcherFactory? = nil,
-        hibpChecker: HIBPBreachChecker = HIBPBreachChecker(),
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.database = database
@@ -284,70 +272,15 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
                 authMiddleware: auth
             )
         }
-        self.websiteIconFetcherFactory = websiteIconFetcherFactory ?? { environment in
-            WebsiteIconFetcher(environment: environment, enabled: true)
-        }
-        self.hibpChecker = hibpChecker
         self.projectionCoordinator = ProjectionCoordinator(database: database, now: now)
         self.now = now
         let directory = exportStagingDirectory()
         _ = TransferExportStagingRegistry.shared.sweepInterrupted(in: directory)
     }
 
-    // MARK: - Website Icons
-
-    /// Fetches, validates, downsamples (<=128px PNG), and caches a public website icon via
-    /// the account's hardened `WebsiteIconFetcher` on that account's isolated `AccountEngine`.
-    public nonisolated func fetchWebsiteIcon(accountID: String, domain: String) async throws -> Data? {
-        let engine = accountEngine(for: accountID)
-        return try await engine.run { isolatedEngine in
-            try await self.requireUnlocked(accountID: accountID)
-            guard WebsiteIconFetcher.isAllowedDomain(domain) else {
-                return nil
-            }
-
-            let accountRow = try await self.requireAccountRow(accountID: accountID)
-            let environment = try await self.serverEnvironment(for: accountRow)
-
-            // Re-verify unlocked state after suspending so concurrent lock/sign-out never
-            // resurrects a zombie AccountEngine or performs network fetches while locked.
-            guard await self.keyring.isUnlocked(accountID: accountID) else {
-                throw VaultCoreError.locked
-            }
-
-            let fetcher: WebsiteIconFetcher
-            if let cached = isolatedEngine.currentIconFetcher(for: environment) {
-                fetcher = cached
-            } else {
-                let created = self.websiteIconFetcherFactory(environment)
-                let previousFetcher = isolatedEngine.replaceIconFetcher(created, environment: environment)
-                if let previousFetcher {
-                    Task {
-                        await previousFetcher.setEnabled(false)
-                        await previousFetcher.clearCache()
-                    }
-                }
-                fetcher = created
-            }
-
-            return await fetcher.iconData(for: domain)
-        }
-    }
-
     deinit {
-        let engines = enginesLock.withLock { map -> [AccountEngine] in
-            let list = Array(map.values)
+        enginesLock.withLock { map in
             map.removeAll(keepingCapacity: false)
-            return list
-        }
-        for engine in engines {
-            Task {
-                let (pushTask, signalRClient) = await engine.detachRealtimePush()
-                pushTask?.cancel()
-                if let signalRClient {
-                    await signalRClient.disconnect()
-                }
-            }
         }
         let continuations = eventsLock.withLock { map -> [AsyncStream<VaultSessionEvent>.Continuation] in
             let list = Array(map.values)
@@ -404,34 +337,18 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         return await engine.currentFullIndexSyncCount()
     }
 
-    /// Inspection helper verifying whether a real-time SignalR push task is active for `accountID`.
-    package nonisolated func hasActivePushTask(accountID: String) async -> Bool {
-        guard let engine = existingAccountEngine(for: accountID) else { return false }
-        return await engine.hasActivePushTask()
-    }
-
     /// Inspection helper verifying whether `accountID` currently holds a loaded in-memory index.
     package nonisolated func hasLoadedInMemoryIndex(accountID: String) async -> Bool {
         guard let engine = existingAccountEngine(for: accountID) else { return false }
         return await engine.hasLoadedInMemoryIndex()
     }
 
-    /// Atomically tears down all unlocked runtime resources for `accountID` (SignalR push,
-    /// in-memory summary/search index, metadata cache, session lease, and generation fences).
+    /// Atomically tears down all unlocked runtime resources for `accountID` (in-memory
+    /// summary/search index, metadata cache, session lease, and generation fences).
     nonisolated func teardownRuntimeForLock(accountID: String) async {
         _ = TransferExportStagingRegistry.shared.releaseAll(accountID: accountID)
         guard let engine = existingAccountEngine(for: accountID) else { return }
-        let detached = await engine.detachResourcesForLock()
-        detached.pushTask?.cancel()
-        if let client = detached.signalRClient {
-            Task { await client.disconnect() }
-        }
-        if let fetcher = detached.iconFetcher {
-            Task {
-                await fetcher.setEnabled(false)
-                await fetcher.clearCache()
-            }
-        }
+        await engine.clearResourcesForLock()
     }
 
     /// Atomically tears down unlocked runtime resources across every tracked account.
@@ -443,22 +360,9 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         pendingDeviceLogins.removeAll(keepingCapacity: false)
         inFlightDeviceLoginPolls.removeAll(keepingCapacity: false)
 
-        var detachedList: [AccountEngine.DetachedLockResources] = []
         for engine in allAccountEngines() {
             _ = TransferExportStagingRegistry.shared.releaseAll(accountID: engine.accountID)
-            detachedList.append(await engine.detachResourcesForLock())
-        }
-        for detached in detachedList {
-            detached.pushTask?.cancel()
-            if let client = detached.signalRClient {
-                Task { await client.disconnect() }
-            }
-            if let fetcher = detached.iconFetcher {
-                Task {
-                    await fetcher.setEnabled(false)
-                    await fetcher.clearCache()
-                }
-            }
+            await engine.clearResourcesForLock()
         }
     }
 
@@ -468,16 +372,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         _ = TransferExportStagingRegistry.shared.releaseAll(accountID: accountID)
         let engine = removeAccountEngine(for: accountID)
         let detached = await engine?.detachResourcesForSignOut()
-        detached?.pushTask?.cancel()
-        if let client = detached?.signalRClient {
-            Task { await client.disconnect() }
-        }
-        if let fetcher = detached?.iconFetcher {
-            Task {
-                await fetcher.setEnabled(false)
-                await fetcher.clearCache()
-            }
-        }
         return detached?.syncEngine
     }
 
@@ -548,7 +442,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
             _ = TransferExportStagingRegistry.shared.releaseAll(accountID: runtime.accountID)
             await runtime.cancelDelivery()
         }
-        await stopAllRealtimePush()
         do {
             try await database.suspendAndClose()
         } catch {
@@ -563,7 +456,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
             throw VaultCoreError.map(error)
         }
 
-        // Restart SignalR real-time push for any accounts that remained unlocked across backgrounding.
+        // Renew session leases for any accounts that remained unlocked across backgrounding.
         for engine in allAccountEngines() {
             await engine.invalidateSearchIndex()
             let id = engine.accountID
@@ -577,7 +470,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
                 try await database.activateWriter(lease)
                 await engine.setSessionLease(lease)
                 await authMiddleware.registerLease(accountID: id, lease: lease)
-                await startRealtimePushIfEnabled(accountID: id, lease: lease)
                 await scheduleDelivery(lease: lease)
             }
         }
@@ -589,8 +481,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         var version: UUID?
         var alternateSlot = false
         var requiresSecrets = false
-        var notificationsURL: String?
-        var iconsURL: String?
         var pinnedSPKISHA256: [String]
         var customRootCADER: [Data]
     }
@@ -608,8 +498,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         _ = try await requireAccountRow(accountID: accountID)
         let (publicConfig, secrets) = try await activeNetworkConfig(accountID: accountID)
         return HomelabNetworkConfig(
-            notificationsURL: publicConfig.notificationsURL,
-            iconsURL: publicConfig.iconsURL,
             pinnedSPKISHA256: publicConfig.pinnedSPKISHA256,
             customRootCADER: publicConfig.customRootCADER,
             customHeaderNames: secrets.customHeaders.keys.sorted(),
@@ -647,14 +535,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         publicConfig.version = UUID()
         publicConfig.alternateSlot = previous.version != nil && !previous.alternateSlot
 
-        if let nextNotif = patch.notificationsURL {
-            let trimmed = nextNotif?.trimmingCharacters(in: .whitespacesAndNewlines)
-            publicConfig.notificationsURL = (trimmed?.isEmpty == false) ? trimmed : nil
-        }
-        if let nextIcons = patch.iconsURL {
-            let trimmed = nextIcons?.trimmingCharacters(in: .whitespacesAndNewlines)
-            publicConfig.iconsURL = (trimmed?.isEmpty == false) ? trimmed : nil
-        }
         if let nextPins = patch.pinnedSPKISHA256 {
             let cleaned = nextPins
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -712,8 +592,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
             serverURL: serverURL,
             identityURL: accountRow.identityURL,
             apiURL: accountRow.apiURL,
-            notificationsURL: publicConfig.notificationsURL,
-            iconsURL: publicConfig.iconsURL,
             pinnedSPKISHA256Strings: publicConfig.pinnedSPKISHA256,
             customRootCADER: publicConfig.customRootCADER,
             customHeaders: nextSecrets.customHeaders,
@@ -728,22 +606,11 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
             secrets: nextSecrets
         )
 
-        // Recycle cached network clients & restart SignalR if unlocked.
+        // Recycle cached network clients.
         let engine = accountEngine(for: accountID)
-        if let oldFetcher = await engine.invalidateNetworkClients() {
-            Task {
-                await oldFetcher.setEnabled(false)
-                await oldFetcher.clearCache()
-            }
-        }
-        if let lease = await engine.currentSessionLease(),
-           await keyring.isUnlocked(accountID: accountID) {
-            await startRealtimePushIfEnabled(accountID: accountID, lease: lease)
-        }
+        await engine.invalidateNetworkClients()
 
         return HomelabNetworkConfig(
-            notificationsURL: publicConfig.notificationsURL,
-            iconsURL: publicConfig.iconsURL,
             pinnedSPKISHA256: publicConfig.pinnedSPKISHA256,
             customRootCADER: publicConfig.customRootCADER,
             customHeaderNames: nextSecrets.customHeaders.keys.sorted(),
@@ -754,8 +621,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     nonisolated func clearHomelabPublicConfigOnSignOut(accountID: String) async {
         let key = Self.homelabConfigPreferenceKey(for: accountID)
         let empty = StoredHomelabPublicConfig(
-            notificationsURL: nil,
-            iconsURL: nil,
             pinnedSPKISHA256: [],
             customRootCADER: []
         )
@@ -818,8 +683,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         serverURL: String,
         identityURL: String? = nil,
         apiURL: String? = nil,
-        notificationsURL: String? = nil,
-        iconsURL: String? = nil,
         pinnedSPKISHA256Strings: [String] = [],
         customRootCADER: [Data] = [],
         customHeaders: [String: String] = [:],
@@ -843,8 +706,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
 
         let parsedIdentity = try parseOptionalURL(identityURL, label: "identity URL")
         let parsedAPI = try parseOptionalURL(apiURL, label: "API URL")
-        let parsedNotifications = try parseOptionalURL(notificationsURL, label: "notifications URL")
-        let parsedIcons = try parseOptionalURL(iconsURL, label: "icons URL")
 
         var combinedPins = configuration.pinnedSPKISHA256
         if !pinnedSPKISHA256Strings.isEmpty {
@@ -860,8 +721,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
                 baseURL: base,
                 identityURL: parsedIdentity,
                 apiURL: parsedAPI,
-                notificationsURL: parsedNotifications,
-                iconsURL: parsedIcons,
                 pinnedSPKISHA256: combinedPins,
                 allowLoopbackHTTPPort: configuration.allowLoopbackHTTPPort,
                 customHeaders: customHeaders,
@@ -886,8 +745,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
             serverURL: serverURL,
             identityURL: accountRow.identityURL,
             apiURL: accountRow.apiURL,
-            notificationsURL: publicConfig.notificationsURL,
-            iconsURL: publicConfig.iconsURL,
             pinnedSPKISHA256Strings: publicConfig.pinnedSPKISHA256,
             customRootCADER: publicConfig.customRootCADER,
             customHeaders: secrets.customHeaders,

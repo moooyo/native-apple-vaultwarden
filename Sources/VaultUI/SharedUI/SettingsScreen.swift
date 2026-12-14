@@ -18,7 +18,6 @@ public struct SettingsScreen: View {
 
     let settingsModel: SettingsViewModel
     let syncModel: SyncStatusViewModel
-    let auditModel: AuditViewModel
     let transferModel: TransferViewModel
     let sessionModel: AppSessionViewModel
     let account: AccountInfo
@@ -27,7 +26,6 @@ public struct SettingsScreen: View {
     let onCreateFolder: ((String) async -> Void)?
     let onRenameFolder: ((String, String) async -> Void)?
     let onDeleteFolder: ((String) async -> Void)?
-    let onSelectAuditCipher: ((String) -> Void)?
     let onAddAccount: (() -> Void)?
     let onLockVault: (() -> Void)?
 
@@ -54,7 +52,6 @@ public struct SettingsScreen: View {
     public init(
         settingsModel: SettingsViewModel,
         syncModel: SyncStatusViewModel,
-        auditModel: AuditViewModel,
         transferModel: TransferViewModel,
         sessionModel: AppSessionViewModel,
         account: AccountInfo,
@@ -63,13 +60,11 @@ public struct SettingsScreen: View {
         onCreateFolder: ((String) async -> Void)? = nil,
         onRenameFolder: ((String, String) async -> Void)? = nil,
         onDeleteFolder: ((String) async -> Void)? = nil,
-        onSelectAuditCipher: ((String) -> Void)? = nil,
         onAddAccount: (() -> Void)? = nil,
         onLockVault: (() -> Void)? = nil
     ) {
         self.settingsModel = settingsModel
         self.syncModel = syncModel
-        self.auditModel = auditModel
         self.transferModel = transferModel
         self.sessionModel = sessionModel
         self.account = account
@@ -78,7 +73,6 @@ public struct SettingsScreen: View {
         self.onCreateFolder = onCreateFolder
         self.onRenameFolder = onRenameFolder
         self.onDeleteFolder = onDeleteFolder
-        self.onSelectAuditCipher = onSelectAuditCipher
         self.onAddAccount = onAddAccount
         self.onLockVault = onLockVault
     }
@@ -92,7 +86,6 @@ public struct SettingsScreen: View {
         case folders
         case transfer
         case syncStatus
-        case passwordHealth
         case about
 
         var id: String { rawValue }
@@ -473,12 +466,6 @@ public struct SettingsScreen: View {
                     )
                 case .syncStatus:
                     SyncStatusScreen(viewModel: syncModel, accountID: account.id)
-                case .passwordHealth:
-                    AuditScreen(
-                        viewModel: auditModel,
-                        accountID: account.id,
-                        onSelectCipher: onSelectAuditCipher
-                    )
                 case .about:
                     Form {
                         aboutSection
@@ -507,8 +494,6 @@ public struct SettingsScreen: View {
             Label { Text("Import & Export", bundle: .module) } icon: { Image(systemName: "arrow.up.arrow.down") }
         case .syncStatus:
             Label { Text("Sync Status", bundle: .module) } icon: { Image(systemName: "arrow.triangle.2.circlepath") }
-        case .passwordHealth:
-            Label { Text("Password Health", bundle: .module) } icon: { Image(systemName: "shield.lefthalf.filled") }
         case .about:
             Label { Text("About", bundle: .module) } icon: { Image(systemName: "info.circle") }
         }

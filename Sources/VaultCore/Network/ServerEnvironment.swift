@@ -9,8 +9,6 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
     public let baseURL: URL
     public let identityBaseURL: URL
     public let apiBaseURL: URL
-    public let notificationsBaseURL: URL
-    public let iconsBaseURL: URL
     public let pinnedSPKISHA256: Set<Data>
     public let allowLoopbackHTTPPort: Int?
     /// Per-account sanitized custom HTTP headers injected onto outgoing server requests
@@ -34,8 +32,6 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
     /// Routes:
     /// - Identity: `<baseURL>/identity`
     /// - API: `<baseURL>/api`
-    /// - Notifications: `<baseURL>/notifications`
-    /// - Icons: `<baseURL>/icons`
     public init(
         baseURL: URL,
         pinnedSPKISHA256: Set<Data> = [],
@@ -49,8 +45,6 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
             baseURL: baseURL,
             identityURL: nil,
             apiURL: nil,
-            notificationsURL: nil,
-            iconsURL: nil,
             pinnedSPKISHA256: pinnedSPKISHA256,
             allowLoopbackHTTPPort: allowLoopbackHTTPPort,
             customHeaders: customHeaders,
@@ -75,8 +69,6 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
             baseURL: baseURL,
             identityURL: nil,
             apiURL: nil,
-            notificationsURL: nil,
-            iconsURL: nil,
             pinnedSPKISHA256: Self.decodeSPKIPins(pinnedSPKISHA256),
             allowLoopbackHTTPPort: allowLoopbackHTTPPort,
             customHeaders: customHeaders,
@@ -93,8 +85,6 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
         baseURL: URL,
         identityURL: URL?,
         apiURL: URL?,
-        notificationsURL: URL?,
-        iconsURL: URL?,
         pinnedSPKISHA256: Set<Data> = [],
         allowLoopbackHTTPPort: Int? = nil,
         customHeaders: [String: String] = [:],
@@ -131,31 +121,9 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
             normalizedAPI = try Self.appendValidatedComponents(["api"], to: normalizedBase)
         }
 
-        let normalizedNotifications: URL
-        if let notificationsURL {
-            normalizedNotifications = try Self.validateBaseURL(
-                notificationsURL,
-                allowLoopbackHTTPPort: allowLoopbackHTTPPort
-            )
-        } else {
-            normalizedNotifications = try Self.appendValidatedComponents(["notifications"], to: normalizedBase)
-        }
-
-        let normalizedIcons: URL
-        if let iconsURL {
-            normalizedIcons = try Self.validateBaseURL(
-                iconsURL,
-                allowLoopbackHTTPPort: allowLoopbackHTTPPort
-            )
-        } else {
-            normalizedIcons = try Self.appendValidatedComponents(["icons"], to: normalizedBase)
-        }
-
         self.baseURL = normalizedBase
         self.identityBaseURL = normalizedIdentity
         self.apiBaseURL = normalizedAPI
-        self.notificationsBaseURL = normalizedNotifications
-        self.iconsBaseURL = normalizedIcons
         self.pinnedSPKISHA256 = pinnedSPKISHA256
         self.allowLoopbackHTTPPort = allowLoopbackHTTPPort
         self.customHeaders = Self.sanitizeCustomHeaders(customHeaders)
@@ -170,8 +138,6 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
         baseURL: URL,
         identityURL: URL?,
         apiURL: URL?,
-        notificationsURL: URL?,
-        iconsURL: URL?,
         pinnedSPKISHA256: Set<String>,
         allowLoopbackHTTPPort: Int? = nil,
         customHeaders: [String: String] = [:],
@@ -183,8 +149,6 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
             baseURL: baseURL,
             identityURL: identityURL,
             apiURL: apiURL,
-            notificationsURL: notificationsURL,
-            iconsURL: iconsURL,
             pinnedSPKISHA256: Self.decodeSPKIPins(pinnedSPKISHA256),
             allowLoopbackHTTPPort: allowLoopbackHTTPPort,
             customHeaders: customHeaders,
@@ -313,54 +277,6 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
 
     /// Builds the SignalR notifications WebSocket URL (`wss://.../hub`, or `ws://` for an
     /// explicit loopback HTTP test override) without embedding credentials in the query string.
-    public func notificationsWebSocketURL(connectionToken: String? = nil) throws -> URL {
-        let queryItems: [URLQueryItem]
-        if let connectionToken, !connectionToken.isEmpty {
-            queryItems = [URLQueryItem(name: "id", value: connectionToken)]
-        } else {
-            queryItems = []
-        }
-        let httpHub = try Self.appendValidatedComponents(
-            ["hub"],
-            queryItems: queryItems,
-            to: notificationsBaseURL
-        )
-        guard var components = URLComponents(url: httpHub, resolvingAgainstBaseURL: false) else {
-            throw NetworkingError.invalidServerURL
-        }
-        switch components.scheme?.lowercased() {
-        case "https":
-            components.scheme = "wss"
-        case "http":
-            guard allowLoopbackHTTPPort != nil else {
-                throw NetworkingError.insecureScheme
-            }
-            components.scheme = "ws"
-        default:
-            throw NetworkingError.insecureScheme
-        }
-        guard let url = components.url else {
-            throw NetworkingError.invalidServerURL
-        }
-        return url
-    }
-
-    /// Builds the SignalR `/negotiate` endpoint URL (`https://.../hub/negotiate?negotiateVersion=1`,
-    /// or `http://` for an explicit loopback HTTP test override).
-    public func notificationsNegotiateURL() throws -> URL {
-        try Self.appendValidatedComponents(
-            ["hub", "negotiate"],
-            queryItems: [URLQueryItem(name: "negotiateVersion", value: "1")],
-            to: notificationsBaseURL
-        )
-    }
-
-    /// Builds a website icon URL (`<iconsBaseURL>/<domain>/icon.png`) after validating `domain`.
-    public func iconURL(domain: String) throws -> URL {
-        let validated = try Self.validatePathComponent(domain)
-        return try Self.appendValidatedComponents([validated, "icon.png"], to: iconsBaseURL)
-    }
-
     /// Validates an external URL (for example, a server-issued Azure Blob upload or download URL)
     /// against this environment's transport security policy and SSRF host restrictions.
     public func validateExternalURL(_ url: URL) throws -> URL {

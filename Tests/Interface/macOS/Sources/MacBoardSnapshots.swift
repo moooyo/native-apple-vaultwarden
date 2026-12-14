@@ -36,7 +36,6 @@ final class MacBoardSnapshots {
         MacBoardSpec(name: "Mac-Trash", size: CGSize(width: 1280, height: 800)),
         MacBoardSpec(name: "Mac-Settings", size: CGSize(width: 720, height: 520)),
         MacBoardSpec(name: "Mac-Transfer", size: CGSize(width: 640, height: 540)),
-        MacBoardSpec(name: "Mac-Audit", size: CGSize(width: 760, height: 560)),
         MacBoardSpec(name: "Mac-Sync", size: CGSize(width: 760, height: 560)),
         MacBoardSpec(name: "Mac-MenuBar", size: CGSize(width: 380, height: 560)),
     ]
@@ -194,7 +193,6 @@ final class MacBoardSnapshots {
             SettingsScreen(
                 settingsModel: fixture.settingsModel,
                 syncModel: fixture.syncModel,
-                auditModel: fixture.auditModel,
                 transferModel: fixture.transferModel,
                 sessionModel: fixture.sessionModel,
                 account: fixture.activeAccount,
@@ -207,14 +205,6 @@ final class MacBoardSnapshots {
                     viewModel: fixture.transferModel,
                     accountID: fixture.activeAccount.id,
                     folders: fixture.activeListModel.folders
-                )
-            }
-
-        case "Mac-Audit":
-            NavigationStack {
-                AuditScreen(
-                    viewModel: fixture.auditModel,
-                    accountID: fixture.activeAccount.id
                 )
             }
 
@@ -256,7 +246,6 @@ private final class PreparedBoardFixtures {
     let sendModel: SendWorkspaceViewModel
     let settingsModel: SettingsViewModel
     let transferModel: TransferViewModel
-    let auditModel: AuditViewModel
     let syncModel: SyncStatusViewModel
 
     private init(
@@ -274,7 +263,6 @@ private final class PreparedBoardFixtures {
         sendModel: SendWorkspaceViewModel,
         settingsModel: SettingsViewModel,
         transferModel: TransferViewModel,
-        auditModel: AuditViewModel,
         syncModel: SyncStatusViewModel
     ) {
         self.activeAccount = activeAccount
@@ -291,7 +279,6 @@ private final class PreparedBoardFixtures {
         self.sendModel = sendModel
         self.settingsModel = settingsModel
         self.transferModel = transferModel
-        self.auditModel = auditModel
         self.syncModel = syncModel
     }
 
@@ -354,9 +341,6 @@ private final class PreparedBoardFixtures {
 
         let transferModel = TransferViewModel(core: unlockedCore)
 
-        let auditModel = AuditViewModel(core: unlockedCore)
-        _ = await auditModel.runAudit(accountID: activeAccount.id)
-
         let syncModel = SyncStatusViewModel(core: unlockedCore)
         await syncModel.loadOutbox(accountID: activeAccount.id)
 
@@ -375,7 +359,6 @@ private final class PreparedBoardFixtures {
             sendModel: sendModel,
             settingsModel: settingsModel,
             transferModel: transferModel,
-            auditModel: auditModel,
             syncModel: syncModel
         )
     }

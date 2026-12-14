@@ -18,14 +18,13 @@ enum MacSidebarDestination: Hashable {
     case collection(String)
     case send
     case generator
-    case audit
     case sync
     case archive
     case trash
 
     var isWorkspaceOnly: Bool {
         switch self {
-        case .codes, .send, .generator, .audit, .sync:
+        case .codes, .send, .generator, .sync:
             return true
         case .allItems, .favorites, .type, .folder, .unfiled, .organization, .collection, .archive, .trash:
             return false
@@ -54,8 +53,6 @@ enum MacSidebarDestination: Hashable {
             return "Send"
         case .generator:
             return "Generator"
-        case .audit:
-            return "Audit"
         case .sync:
             return "Sync Status"
         case .archive:
@@ -142,10 +139,8 @@ final class MacAppState {
     let generatorModel: GeneratorViewModel
     let sendModel: SendWorkspaceViewModel
     let transferModel: TransferViewModel
-    let auditModel: AuditViewModel
     let syncModel: SyncStatusViewModel
     let settingsModel: SettingsViewModel
-    let websiteIconCache: WebsiteIconCache
     let timeoutMonitor: MacSessionTimeoutMonitor
     let globalHotKeyManager = MacGlobalHotKeyManager()
     let inboxWatcher: MacInboxDirectoryWatcher
@@ -230,13 +225,8 @@ final class MacAppState {
         self.generatorModel = GeneratorViewModel(core: core)
         self.sendModel = SendWorkspaceViewModel(core: core)
         self.transferModel = TransferViewModel(core: core)
-        self.auditModel = AuditViewModel(core: core)
         self.syncModel = SyncStatusViewModel(core: core)
         self.settingsModel = settingsModel
-        self.websiteIconCache = WebsiteIconCache(
-            core: core,
-            isEnabled: settingsModel.showWebsiteIcons
-        )
 
         self.timeoutMonitor = MacSessionTimeoutMonitor(
             sessionModel: sessionModel,
@@ -282,11 +272,6 @@ final class MacAppState {
         }
         settingsModel.onAutoLockPolicyChanged = { [weak self] _ in
             self?.timeoutMonitor.notePolicyChanged()
-        }
-        settingsModel.onShowWebsiteIconsChanged = { [weak self] enabled in
-            guard let self else { return }
-            let unlockedID: String? = if case .unlocked(let acct) = self.sessionModel.phase { acct.id } else { nil }
-            self.websiteIconCache.configure(accountID: unlockedID, enabled: enabled)
         }
         self.activeObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
@@ -446,7 +431,6 @@ final class MacAppState {
         NSApp.keyWindow?.makeFirstResponder(nil)
         clipboard.clearIfOwned()
         platformBridge.cancelActiveFilePanel()
-        websiteIconCache.clear()
         sshApprovalPresenter.cancelAll()
         globalHotKeyManager.unregister()
         inboxWatcher.stop()
@@ -480,7 +464,6 @@ final class MacAppState {
         generatorModel.clear()
         sendModel.clear()
         transferModel.clear()
-        auditModel.clear()
         syncModel.clear()
         settingsModel.clearTransientSessionState()
     }
@@ -488,10 +471,6 @@ final class MacAppState {
     func handlePhaseChanged() async {
         switch sessionModel.phase {
         case .unlocked(let account):
-            websiteIconCache.configure(
-                accountID: account.id,
-                enabled: settingsModel.showWebsiteIcons
-            )
             if lastActiveAccountID != nil && lastActiveAccountID != account.id {
                 sidebarSelection = .allItems
             }
@@ -530,7 +509,6 @@ final class MacAppState {
 
         case .locked(let account):
             inboxWatcher.stop()
-            websiteIconCache.configure(accountID: nil, enabled: settingsModel.showWebsiteIcons)
             if lastActiveAccountID != nil && lastActiveAccountID != account.id {
                 sidebarSelection = .allItems
             }
@@ -548,7 +526,6 @@ final class MacAppState {
 
         case .signedOut, .loading:
             inboxWatcher.stop()
-            websiteIconCache.configure(accountID: nil, enabled: settingsModel.showWebsiteIcons)
             if case .signedOut = sessionModel.phase {
                 lastActiveAccountID = nil
                 sidebarSelection = .allItems
@@ -676,10 +653,6 @@ final class MacAppState {
             vaultListModel.selectedCipherID = nil
             vaultListModel.exitMultiSelectMode()
             await generatorModel.loadHistory(accountID: accountID)
-
-        case .audit:
-            vaultListModel.selectedCipherID = nil
-            vaultListModel.exitMultiSelectMode()
 
         case .sync:
             vaultListModel.selectedCipherID = nil

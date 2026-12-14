@@ -45,9 +45,6 @@ private actor UIStubCoreService: VaultCoreServicing {
     var recordedSecrets: [String] = []
     var clearedHistoryAccountIDs: [String] = []
 
-    var healthReportResult: VaultHealthReport?
-    var healthReportSequence: [VaultHealthReport] = []
-    var healthReportError: Error?
     var upgradeSummary = CipherKeyUpgradeSummary(upgradedCount: 3, skippedCount: 1, stoppedEarly: false)
     var upgradeError: Error?
 
@@ -76,15 +73,6 @@ private actor UIStubCoreService: VaultCoreServicing {
         name: "Saved Item",
         revisionDate: Date(timeIntervalSince1970: 1_760_000_000)
     )
-
-    func setHealthReports(_ reports: [VaultHealthReport]) {
-        healthReportSequence = reports
-    }
-
-    func setHealthReport(_ report: VaultHealthReport?, error: Error? = nil) {
-        healthReportResult = report
-        healthReportError = error
-    }
 
     func setUpgradeResult(_ summary: CipherKeyUpgradeSummary, error: Error? = nil) {
         upgradeSummary = summary
@@ -307,24 +295,6 @@ private actor UIStubCoreService: VaultCoreServicing {
         return exportPayload
     }
 
-    func healthReport(accountID: String) async throws -> VaultHealthReport {
-        if let healthReportError {
-            throw healthReportError
-        }
-        if !healthReportSequence.isEmpty {
-            return healthReportSequence.removeFirst()
-        }
-        return healthReportResult ?? VaultHealthReport(
-            accountID: accountID,
-            scannedLoginCount: 10,
-            weakFindings: [],
-            reusedGroups: [],
-            insecureURLFindings: [],
-            legacyUserKeyedCount: 0,
-            generatedAt: Date(timeIntervalSince1970: 1_760_000_000)
-        )
-    }
-
     func upgradeLegacyCipherKeys(accountID: String) async throws -> CipherKeyUpgradeSummary {
         if let upgradeError {
             throw upgradeError
@@ -502,25 +472,6 @@ struct Phase4VaultUITests {
         }
     }
 
-    // MARK: - WebsiteIconCache Hardening
-
-    @Test("WebsiteIconCache rejects non-HTTP URI schemes and clears activeAccountID on clear()")
-    @MainActor
-    func websiteIconCacheSchemeFilteringAndClear() {
-        #expect(WebsiteIconCache.normalizedKey(for: "https://GitHub.com/login") == "github.com")
-        #expect(WebsiteIconCache.normalizedKey(for: "http://example.org:8080/app") == "example.org")
-        #expect(WebsiteIconCache.normalizedKey(for: "example.com/path") == "example.com")
-        #expect(WebsiteIconCache.normalizedKey(for: "androidapp://com.bank.secret") == nil)
-        #expect(WebsiteIconCache.normalizedKey(for: "ssh://prod.internal.example") == nil)
-        #expect(WebsiteIconCache.normalizedKey(for: "javascript://alert(1)") == nil)
-
-        let cache = WebsiteIconCache(core: UIStubCoreService(), isEnabled: true)
-        cache.configure(accountID: "acct-1", enabled: true)
-        #expect(cache.activeAccountID == "acct-1")
-        cache.clear()
-        #expect(cache.activeAccountID == nil)
-    }
-
     // MARK: - TOTP QR Code Decoding
 
     private static func makeQRPNGData(for payload: String) throws -> Data {
@@ -650,59 +601,6 @@ struct Phase4VaultUITests {
         await vm.clearHistory(accountID: "acct-ui-1")
         #expect(vm.history.isEmpty)
         #expect(await core.clearedHistoryAccountIDs == ["acct-ui-1"])
-    }
-
-    // MARK: - AuditViewModel
-
-    @Test("AuditViewModel loads health report, upgrades legacy cipher keys, and refreshes report")
-    @MainActor
-    func auditViewModelRunAndUpgrade() async throws {
-        let core = UIStubCoreService()
-        let initialReport = VaultHealthReport(
-            accountID: "acct-ui-1",
-            scannedLoginCount: 12,
-            weakFindings: [
-                WeakPasswordFinding(
-                    cipherID: "c-weak",
-                    cipherName: "Legacy Router",
-                    username: "admin",
-                    score: 1,
-                    reasons: [.tooShort, .commonPattern]
-                )
-            ],
-            reusedGroups: [],
-            insecureURLFindings: [],
-            legacyUserKeyedCount: 3,
-            generatedAt: Date(timeIntervalSince1970: 1_760_000_000)
-        )
-        let refreshedReport = VaultHealthReport(
-            accountID: "acct-ui-1",
-            scannedLoginCount: 12,
-            weakFindings: initialReport.weakFindings,
-            reusedGroups: [],
-            insecureURLFindings: [],
-            legacyUserKeyedCount: 0,
-            generatedAt: Date(timeIntervalSince1970: 1_760_000_060)
-        )
-        await core.setHealthReports([initialReport, refreshedReport])
-
-        let vm = AuditViewModel(core: core)
-        let loaded = await vm.runAudit(accountID: "acct-ui-1")
-        #expect(loaded == initialReport)
-        #expect(vm.auditedAccountID == "acct-ui-1")
-        #expect(vm.report?.legacyUserKeyedCount == 3)
-        #expect(!vm.isAnalyzing)
-
-        let summary = try await vm.upgradeLegacyCipherKeys(accountID: "acct-ui-1")
-        #expect(summary.upgradedCount == 3)
-        #expect(vm.lastUpgradeSummary == summary)
-        #expect(vm.report?.legacyUserKeyedCount == 0)
-        #expect(!vm.isUpgradingKeys)
-
-        vm.clear()
-        #expect(vm.report == nil)
-        #expect(vm.auditedAccountID == nil)
-        #expect(vm.lastUpgradeSummary == nil)
     }
 
     // MARK: - TransferViewModel

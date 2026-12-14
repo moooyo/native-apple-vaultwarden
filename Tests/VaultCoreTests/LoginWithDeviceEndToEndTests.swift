@@ -70,7 +70,7 @@ struct LoginWithDeviceEndToEndTests {
         let requesterContainer = VaultContainer(
             database: requesterDB,
             keychain: requesterKeychain,
-            configuration: VaultContainerConfiguration(enableRealtimePush: false),
+            configuration: VaultContainerConfiguration(),
             apiClientFactory: requesterAPI
         )
 

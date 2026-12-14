@@ -43,8 +43,6 @@ struct Phase5HomelabNetworkingTests {
         let sampleP12 = Data([0x30, 0x82, 0x00, 0x20, 0xDE, 0xAD, 0xBE, 0xEF])
 
         let initialPatch = HomelabNetworkConfigPatch(
-            notificationsURL: .some("https://notifications.homelab.example"),
-            iconsURL: .some("https://icons.homelab.example"),
             pinnedSPKISHA256: [samplePin],
             customRootCADER: [sampleCA],
             customHeaders: [
@@ -64,8 +62,6 @@ struct Phase5HomelabNetworkingTests {
 
         // 1. UI-facing config is redacted: header names and cert presence only.
         let redacted = try await harness.container.homelabNetworkConfig(accountID: account.id)
-        #expect(redacted.notificationsURL == "https://notifications.homelab.example")
-        #expect(redacted.iconsURL == "https://icons.homelab.example")
         #expect(redacted.pinnedSPKISHA256 == [samplePin])
         #expect(redacted.customRootCADER == [sampleCA])
         #expect(redacted.customHeaderNames == ["CF-Access-Client-Id", "CF-Access-Client-Secret"])
@@ -91,8 +87,6 @@ struct Phase5HomelabNetworkingTests {
         // 4. ServerEnvironment assembled for this account carries every Homelab field end-to-end.
         let accountRow = try await harness.container.requireAccountRow(accountID: account.id)
         let env = try await harness.container.serverEnvironment(for: accountRow)
-        #expect(env.notificationsBaseURL.absoluteString == "https://notifications.homelab.example")
-        #expect(env.iconsBaseURL.absoluteString == "https://icons.homelab.example")
         #expect(env.pinnedSPKISHA256.contains(Data(base64Encoded: samplePin)!))
         #expect(env.customRootCADER == [sampleCA])
         #expect(env.customHeaders["CF-Access-Client-Id"] == "cf-id-secret-value")
@@ -104,7 +98,6 @@ struct Phase5HomelabNetworkingTests {
         let secretsAfterSignOut = try await harness.container.sessionTokenStore.homelabSecrets(accountID: account.id)
         #expect(secretsAfterSignOut == nil)
         let rawPrefAfterSignOut = try await harness.database.preferenceJSON(forKey: prefKey)
-        #expect(rawPrefAfterSignOut?.contains("notifications.homelab.example") == false)
         #expect(rawPrefAfterSignOut?.contains(samplePin) == false)
     }
 
@@ -146,11 +139,9 @@ struct Phase5HomelabNetworkingTests {
         let updated = try await harness.container.updateHomelabNetworkConfig(
             accountID: account.id,
             patch: HomelabNetworkConfigPatch(
-                iconsURL: .some("https://icons2.homelab.example"),
                 customHeaders: ["X-Homelab-Gate": "token-42"]
             )
         )
-        #expect(updated.iconsURL == "https://icons2.homelab.example")
         #expect(updated.customHeaderNames == ["X-Homelab-Gate"])
 
         let nextClient = try await harness.container.apiClient(for: account.id)

@@ -299,7 +299,6 @@ private struct IOSRootView: View {
                   let settingsModel = root.settingsModel,
                   let generatorModel = root.generatorModel,
                   let transferModel = root.transferModel,
-                  let auditModel = root.auditModel,
                   let syncModel = root.syncModel {
             IOSSessionRouterView(
                 root: root,
@@ -309,7 +308,6 @@ private struct IOSRootView: View {
                 settingsModel: settingsModel,
                 generatorModel: generatorModel,
                 transferModel: transferModel,
-                auditModel: auditModel,
                 syncModel: syncModel
             )
         } else {
@@ -369,7 +367,6 @@ private struct IOSSessionRouterView: View {
     let settingsModel: SettingsViewModel
     let generatorModel: GeneratorViewModel
     let transferModel: TransferViewModel
-    let auditModel: AuditViewModel
     let syncModel: SyncStatusViewModel
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -377,7 +374,6 @@ private struct IOSSessionRouterView: View {
     @State private var displayedPhase: SessionPhase?
     @State private var unlockDelayTask: Task<Void, Never>?
     @State private var isShowingSignedOutSettings: Bool = false
-    @State private var websiteIconCache: WebsiteIconCache
 
     init(
         root: IOSCompositionRoot,
@@ -387,7 +383,6 @@ private struct IOSSessionRouterView: View {
         settingsModel: SettingsViewModel,
         generatorModel: GeneratorViewModel,
         transferModel: TransferViewModel,
-        auditModel: AuditViewModel,
         syncModel: SyncStatusViewModel
     ) {
         self.root = root
@@ -397,13 +392,7 @@ private struct IOSSessionRouterView: View {
         self.settingsModel = settingsModel
         self.generatorModel = generatorModel
         self.transferModel = transferModel
-        self.auditModel = auditModel
         self.syncModel = syncModel
-        let cache = WebsiteIconCache(core: core, isEnabled: settingsModel.showWebsiteIcons)
-        if case .unlocked(let account) = sessionModel.phase {
-            cache.configure(accountID: account.id, enabled: settingsModel.showWebsiteIcons)
-        }
-        self._websiteIconCache = State(initialValue: cache)
     }
 
     private var activePhase: SessionPhase {
@@ -467,7 +456,6 @@ private struct IOSSessionRouterView: View {
                     settingsModel: settingsModel,
                     generatorModel: generatorModel,
                     transferModel: transferModel,
-                    auditModel: auditModel,
                     syncModel: syncModel
                 )
                 .id(sessionModel.contentGeneration)
@@ -504,10 +492,6 @@ private struct IOSSessionRouterView: View {
 
             switch newPhase {
             case .unlocked(let account):
-                websiteIconCache.configure(
-                    accountID: account.id,
-                    enabled: settingsModel.showWebsiteIcons
-                )
                 root.recordUserActivity(force: true)
                 root.autoSyncIfNeeded(for: account, generation: sessionModel.contentGeneration)
                 Task {
@@ -515,28 +499,14 @@ private struct IOSSessionRouterView: View {
                     await root.drainPasskeyHandoffsIfUnlocked(accountID: account.id)
                 }
             case .locked, .signedOut:
-                websiteIconCache.configure(accountID: nil, enabled: settingsModel.showWebsiteIcons)
                 scenePlatformBridge.cancelPendingDocumentOperations()
                 root.clearUnlockedViewModels()
             case .loading:
                 break
             }
         }
-        .environment(\.websiteIconCache, websiteIconCache)
-        .onAppear {
-            let unlockedID: String? = if case .unlocked(let acct) = sessionModel.phase { acct.id } else { nil }
-            websiteIconCache.configure(
-                accountID: unlockedID,
-                enabled: settingsModel.showWebsiteIcons
-            )
-        }
-        .onChange(of: settingsModel.showWebsiteIcons) { _, enabled in
-            let unlockedID: String? = if case .unlocked(let acct) = sessionModel.phase { acct.id } else { nil }
-            websiteIconCache.configure(accountID: unlockedID, enabled: enabled)
-        }
         .onChange(of: sessionModel.contentGeneration) { _, _ in
             scenePlatformBridge.cancelPendingDocumentOperations()
-            websiteIconCache.clear()
         }
     }
 }

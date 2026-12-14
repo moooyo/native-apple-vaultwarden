@@ -24,14 +24,6 @@ struct ServerEnvironmentAndTransportTests {
             try env.identityURL(pathComponents: ["connect", "token"]).absoluteString
                 == "https://vault.example.com/identity/connect/token"
         )
-        #expect(
-            try env.notificationsWebSocketURL().absoluteString
-                == "wss://vault.example.com/notifications/hub"
-        )
-        #expect(
-            try env.iconURL(domain: "github.com").absoluteString
-                == "https://vault.example.com/icons/github.com/icon.png"
-        )
     }
 
     @Test("Split-origin Bitwarden routing")
@@ -39,23 +31,13 @@ struct ServerEnvironmentAndTransportTests {
         let env = try ServerEnvironment(
             baseURL: URL(string: "https://vault.bitwarden.com")!,
             identityURL: URL(string: "https://identity.bitwarden.com")!,
-            apiURL: URL(string: "https://api.bitwarden.com")!,
-            notificationsURL: URL(string: "https://notifications.bitwarden.com")!,
-            iconsURL: URL(string: "https://icons.bitwarden.net")!
+            apiURL: URL(string: "https://api.bitwarden.com")!
         )
 
         #expect(try env.apiURL(pathComponents: ["sync"]).absoluteString == "https://api.bitwarden.com/sync")
         #expect(
             try env.identityURL(pathComponents: ["connect", "token"]).absoluteString
                 == "https://identity.bitwarden.com/connect/token"
-        )
-        #expect(
-            try env.notificationsWebSocketURL().absoluteString
-                == "wss://notifications.bitwarden.com/hub"
-        )
-        #expect(
-            try env.iconURL(domain: "apple.com").absoluteString
-                == "https://icons.bitwarden.net/apple.com/icon.png"
         )
     }
 
@@ -84,7 +66,7 @@ struct ServerEnvironmentAndTransportTests {
             baseURL: URL(string: "http://127.0.0.1:8080")!,
             allowLoopbackHTTPPort: 8080
         )
-        #expect(try loopbackEnv.notificationsWebSocketURL().absoluteString == "ws://127.0.0.1:8080/notifications/hub")
+        #expect(try loopbackEnv.apiURL(pathComponents: ["sync"]).absoluteString == "http://127.0.0.1:8080/api/sync")
     }
 
     @Test("Rejects userinfo, query, and fragment on base URLs")
@@ -123,9 +105,6 @@ struct ServerEnvironmentAndTransportTests {
         for badID in maliciousIDs {
             #expect(throws: NetworkingError.invalidPathComponent(badID)) {
                 _ = try env.apiURL(pathComponents: ["ciphers", badID])
-            }
-            #expect(throws: NetworkingError.invalidPathComponent(badID)) {
-                _ = try env.iconURL(domain: badID)
             }
         }
     }

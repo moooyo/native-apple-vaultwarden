@@ -22,8 +22,6 @@ public final class ItemDetailViewModel {
     public private(set) var currentTOTP: TOTPCodeSnapshot?
     public private(set) var isUploadingAttachment: Bool = false
     public private(set) var activeAttachmentID: String?
-    public private(set) var breachCheckResult: PasswordBreachCheckResult?
-    public private(set) var isCheckingBreach: Bool = false
     public private(set) var isDeletingPasskey: Bool = false
     public private(set) var isCloning: Bool = false
 
@@ -34,26 +32,13 @@ public final class ItemDetailViewModel {
     }
 
     private let core: any VaultItemServicing
-    private let breachChecker: (any PasswordBreachCheckingServicing)?
     private var loadRequestID: UInt64 = 0
     private var lastTOTPRefreshedAt: Date?
     private var lastTOTPRefreshedCipherID: String?
     private var pendingEditRepromptPassword: String?
 
-    public init(
-        core: any VaultItemServicing,
-        breachChecker: (any PasswordBreachCheckingServicing)? = nil
-    ) {
+    public init(core: any VaultItemServicing) {
         self.core = core
-        if let breachChecker {
-            self.breachChecker = breachChecker
-        } else if let direct = core as? any PasswordBreachCheckingServicing {
-            self.breachChecker = direct
-        } else if let tools = core as? any VaultToolsServicing {
-            self.breachChecker = VaultPasswordBreachCheckAdapter(tools: tools)
-        } else {
-            self.breachChecker = nil
-        }
     }
 
     /// Loads a single redacted `CipherDetailView` JIT, immediately hiding any previously revealed secrets.
@@ -81,8 +66,6 @@ public final class ItemDetailViewModel {
         self.statusMessage = nil
         self.isUploadingAttachment = false
         self.activeAttachmentID = nil
-        self.breachCheckResult = nil
-        self.isCheckingBreach = false
         self.isDeletingPasskey = false
         self.isCloning = false
 
@@ -150,7 +133,6 @@ public final class ItemDetailViewModel {
         revealedFields.removeAll()
         revealedValues.removeAll()
         pendingEditRepromptPassword = nil
-        breachCheckResult = nil
     }
 
     private var hideAllGeneration: UInt64 = 0
@@ -415,40 +397,7 @@ public final class ItemDetailViewModel {
         return updated
     }
 
-    // MARK: - Breach Check, Passkey Deletion & Clone
-
-    /// Checks whether the currently loaded login cipher's password appears in Have I Been Pwned.
-    @discardableResult
-    public func checkPasswordBreach(
-        repromptPassword: String? = nil
-    ) async throws -> PasswordBreachCheckResult {
-        guard let accountID, let cipherID else {
-            throw VaultCoreError.invalidInput("No cipher is currently loaded.")
-        }
-        let currentRequestID = loadRequestID
-        let currentHideGen = hideAllGeneration
-        isCheckingBreach = true
-        errorMessage = nil
-        defer {
-            if currentRequestID == loadRequestID {
-                isCheckingBreach = false
-            }
-        }
-
-        guard let breachChecker else {
-            throw VaultCoreError.invalidInput("Breach check is unavailable.")
-        }
-        let result = try await breachChecker.checkCipherPasswordBreach(
-            accountID: accountID,
-            cipherID: cipherID,
-            repromptPassword: repromptPassword
-        )
-        guard currentRequestID == loadRequestID, currentHideGen == hideAllGeneration else {
-            throw VaultCoreError.locked
-        }
-        self.breachCheckResult = result
-        return result
-    }
+    // MARK: - Passkey Deletion & Clone
 
     /// Removes a single passkey (`credentialID`) from the currently loaded login cipher.
     @discardableResult
@@ -522,7 +471,6 @@ public final class ItemDetailViewModel {
         isLoading = false
         isUploadingAttachment = false
         activeAttachmentID = nil
-        isCheckingBreach = false
         isDeletingPasskey = false
         isCloning = false
         errorMessage = nil

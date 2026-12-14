@@ -74,7 +74,6 @@ public enum AutoLockSystemEvent: Sendable, Equatable, Hashable {
 @MainActor
 @Observable
 public final class SettingsViewModel {
-    private static let showWebsiteIconsKey = "openvault.privacy.showWebsiteIcons"
     private static let showUsernamesInListKey = "openvault.privacy.showUsernamesInList"
     private static let showInMenuBarKey = "openvault.macos.showInMenuBar"
     private static let lockOnSleepOrScreenLockKey = "openvault.security.lockOnSleepOrScreenLock"
@@ -138,15 +137,6 @@ public final class SettingsViewModel {
 
     public private(set) var autoFillIndependentBiometric: Bool = false
     public private(set) var isUpdatingAutoFillAccessMode: Bool = false
-
-    public var showWebsiteIcons: Bool {
-        didSet {
-            if oldValue != showWebsiteIcons {
-                defaults.set(showWebsiteIcons, forKey: Self.showWebsiteIconsKey)
-                onShowWebsiteIconsChanged?(showWebsiteIcons)
-            }
-        }
-    }
 
     public var showUsernamesInList: Bool {
         didSet {
@@ -271,7 +261,6 @@ public final class SettingsViewModel {
     private var twoFactorSessionGeneration: UInt64 = 0
     private var twoFactorLoadGeneration: UInt64 = 0
     private var twoFactorSecretGeneration: UInt64 = 0
-    public var onShowWebsiteIconsChanged: ((Bool) -> Void)?
 
     public init(
         core: any VaultCoreServicing,
@@ -297,12 +286,6 @@ public final class SettingsViewModel {
 
         self.copyCodeAfterFill = true
         self.autoFillConditionalPasskeyUpgrade = true
-
-        if defaults.object(forKey: Self.showWebsiteIconsKey) != nil {
-            self.showWebsiteIcons = defaults.bool(forKey: Self.showWebsiteIconsKey)
-        } else {
-            self.showWebsiteIcons = false
-        }
 
         if defaults.object(forKey: Self.showUsernamesInListKey) != nil {
             self.showUsernamesInList = defaults.bool(forKey: Self.showUsernamesInListKey)

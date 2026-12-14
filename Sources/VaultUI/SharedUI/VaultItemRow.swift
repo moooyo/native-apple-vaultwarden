@@ -16,14 +16,12 @@ public struct VaultItemRow: View, Equatable {
 
     private let summary: CipherSummary
     private let showUsername: Bool
-    private let showWebsiteIcons: Bool
     private let subtitleOverride: String?
     private let isSelected: Bool
 
     public nonisolated static func == (lhs: VaultItemRow, rhs: VaultItemRow) -> Bool {
         lhs.summary == rhs.summary
             && lhs.showUsername == rhs.showUsername
-            && lhs.showWebsiteIcons == rhs.showWebsiteIcons
             && lhs.subtitleOverride == rhs.subtitleOverride
             && lhs.isSelected == rhs.isSelected
     }
@@ -31,13 +29,11 @@ public struct VaultItemRow: View, Equatable {
     public init(
         summary: CipherSummary,
         showUsername: Bool = true,
-        showWebsiteIcons: Bool = false,
         subtitleOverride: String? = nil,
         isSelected: Bool = false
     ) {
         self.summary = summary
         self.showUsername = showUsername
-        self.showWebsiteIcons = showWebsiteIcons
         self.subtitleOverride = subtitleOverride
         self.isSelected = isSelected
     }
@@ -45,7 +41,6 @@ public struct VaultItemRow: View, Equatable {
     public var body: some View {
         let isAccessibility = dynamicTypeSize.isAccessibilitySize
         let lineLimit = isAccessibility ? 3 : 1
-        let useWebsiteMonogram = showWebsiteIcons && summary.type == .login && !summary.domains.isEmpty
         let hasIndicators = summary.hasTOTP || summary.hasPasskey || summary.hasAttachments || summary.pendingIssue != nil || summary.hasPendingChanges
         #if os(macOS)
         let isActiveSelected = isSelected && controlActiveState == .key
@@ -67,9 +62,8 @@ public struct VaultItemRow: View, Equatable {
                 VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
                     HStack(alignment: .center, spacing: VaultTokens.Spacing.sm) {
                         ItemTileBadge(
-                            symbolName: useWebsiteMonogram ? nil : summary.type.symbolName,
+                            symbolName: summary.type.symbolName,
                             monogram: summary.name,
-                            iconDomain: useWebsiteMonogram ? summary.domains.first : nil,
                             accentColor: badgeAccent,
                             size: 32
                         )
@@ -108,9 +102,8 @@ public struct VaultItemRow: View, Equatable {
             } else {
                 HStack(alignment: .center, spacing: VaultTokens.Spacing.md) {
                     ItemTileBadge(
-                        symbolName: useWebsiteMonogram ? nil : summary.type.symbolName,
+                        symbolName: summary.type.symbolName,
                         monogram: summary.name,
-                        iconDomain: useWebsiteMonogram ? summary.domains.first : nil,
                         accentColor: badgeAccent,
                         size: 36
                     )

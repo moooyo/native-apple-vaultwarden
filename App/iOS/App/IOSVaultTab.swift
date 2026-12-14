@@ -42,7 +42,6 @@ struct IOSVaultTab: View {
     var forcedTitleKey: LocalizedStringKey? = nil
     var forcedVerbatimTitle: String? = nil
     var pendingCompactHiddenRoute: Binding<VaultScope?> = .constant(nil)
-    var pendingAuditCipherID: Binding<String?> = .constant(nil)
     var editCommandTrigger: Int = 0
     var onSwitchToVaultTab: (() -> Void)? = nil
     let onOpenSettings: () -> Void
@@ -200,15 +199,6 @@ struct IOSVaultTab: View {
             guard let scope = newScope, !usesPadSplitLayout else { return }
             navigationPath = [.hidden(scope)]
             pendingCompactHiddenRoute.wrappedValue = nil
-        }
-        .onChange(of: pendingAuditCipherID.wrappedValue, initial: true) { _, targetID in
-            guard let targetID else { return }
-            pendingAuditCipherID.wrappedValue = nil
-            vaultListModel.selectedCipherID = targetID
-            hasExplicitSelection = true
-            if !usesPadSplitLayout {
-                navigationPath = [.item(targetID)]
-            }
         }
         .onChange(of: navigationPath) { _, newPath in
             if case .item(let id) = newPath.last {
@@ -420,7 +410,6 @@ struct IOSVaultTab: View {
                 clipboardLifetime: settingsModel.clipboardLifetime.timeInterval,
                 folders: vaultListModel.folders,
                 showUsername: settingsModel.showUsernamesInList,
-                showWebsiteIcons: settingsModel.showWebsiteIcons,
                 revisionToken: sessionModel.vaultChangeRevision,
                 onSelectCipher: { cipherID in
                     vaultListModel.selectedCipherID = cipherID
@@ -445,7 +434,6 @@ struct IOSVaultTab: View {
                 clipboardLifetime: settingsModel.clipboardLifetime.timeInterval,
                 folders: vaultListModel.folders,
                 showUsername: settingsModel.showUsernamesInList,
-                showWebsiteIcons: settingsModel.showWebsiteIcons,
                 revisionToken: sessionModel.vaultChangeRevision,
                 onSelectCipher: { cipherID in
                     vaultListModel.selectedCipherID = cipherID
@@ -1199,8 +1187,7 @@ struct IOSVaultTab: View {
                         .foregroundStyle(isChecked ? Color.accentColor : .secondary)
                     VaultItemRow(
                         summary: summary,
-                        showUsername: settingsModel.showUsernamesInList,
-                        showWebsiteIcons: settingsModel.showWebsiteIcons
+                        showUsername: settingsModel.showUsernamesInList
                     )
                 }
             }
@@ -1210,7 +1197,6 @@ struct IOSVaultTab: View {
                 VaultItemRow(
                     summary: summary,
                     showUsername: settingsModel.showUsernamesInList,
-                    showWebsiteIcons: settingsModel.showWebsiteIcons,
                     isSelected: vaultListModel.selectedCipherID == summary.id
                 )
             }
@@ -1218,8 +1204,7 @@ struct IOSVaultTab: View {
             NavigationLink(value: IOSVaultRoute.item(summary.id)) {
                 VaultItemRow(
                     summary: summary,
-                    showUsername: settingsModel.showUsernamesInList,
-                    showWebsiteIcons: settingsModel.showWebsiteIcons
+                    showUsername: settingsModel.showUsernamesInList
                 )
             }
         }

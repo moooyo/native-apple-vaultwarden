@@ -9,21 +9,12 @@ import VaultCoreAPI
 /// Gives every signed-in account its own independent Swift concurrency executor, its own
 /// `AccountSessionActor` FSM, its own FIFO `VaultMutationCoordinator`, its own
 /// `ProjectionCoordinator`, and all per-account handles (`SyncEngine`, `BitwardenAPIClient`,
-/// `VaultSearchIndexDatabase`, SignalR push task/client, metadata cache, and icon fetcher).
+/// `InMemoryVaultIndex`, and metadata cache).
 ///
 /// Per-account work is scheduled independently. The writer and compute budgets are
 /// shared, so interference must be measured under concurrent workloads.
 public actor AccountEngine {
-    public struct DetachedLockResources: Sendable {
-        public let pushTask: Task<Void, Never>?
-        public let signalRClient: SignalRClient?
-        public let iconFetcher: WebsiteIconFetcher?
-    }
-
     public struct DetachedSignOutResources: Sendable {
-        public let pushTask: Task<Void, Never>?
-        public let signalRClient: SignalRClient?
-        public let iconFetcher: WebsiteIconFetcher?
         public let syncEngine: SyncEngine?
     }
 
@@ -38,7 +29,6 @@ public actor AccountEngine {
     var sessionLease: AccountSessionLease?
     var apiClient: (environment: ServerEnvironment, client: BitwardenAPIClient)?
     var syncEngine: (environment: ServerEnvironment, engine: SyncEngine)?
-    var iconFetcher: (environment: ServerEnvironment, fetcher: WebsiteIconFetcher)?
 
     var metadataCache: VaultContainer.SnapshotMetadataCache?
     var indexGeneration: UInt64 = 0
@@ -48,10 +38,8 @@ public actor AccountEngine {
 
     nonisolated let indexWriteGate = VaultMutationCoordinator()
     var memoryIndex: InMemoryVaultIndex?
-    var pushTask: Task<Void, Never>?
     var retryTask: Task<Void, Never>?
     var retryGeneration: UInt64 = 0
-    var signalRClient: SignalRClient?
     /// Ephemeral Bitwarden/Vaultwarden `userVerificationToken` JWT returned by
     /// `POST /api/two-factor/get-authenticator`, retained strictly inside Core memory and wiped
     /// on lock, sign-out, or authenticator activation.
@@ -118,10 +106,6 @@ public actor AccountEngine {
 
     func currentFullIndexSyncCount() -> Int {
         fullIndexSyncCount
-    }
-
-    func hasActivePushTask() -> Bool {
-        pushTask != nil
     }
 
     func hasLoadedInMemoryIndex() -> Bool {
@@ -218,40 +202,9 @@ public actor AccountEngine {
         return candidate
     }
 
-    func invalidateNetworkClients() -> WebsiteIconFetcher? {
+    func invalidateNetworkClients() {
         apiClient = nil
         syncEngine = nil
-        let oldIconFetcher = iconFetcher?.fetcher
-        iconFetcher = nil
-        return oldIconFetcher
-    }
-
-    func currentIconFetcher(for environment: ServerEnvironment) -> WebsiteIconFetcher? {
-        guard let cached = iconFetcher, cached.environment == environment else { return nil }
-        return cached.fetcher
-    }
-
-    func replaceIconFetcher(
-        _ fetcher: WebsiteIconFetcher,
-        environment: ServerEnvironment
-    ) -> WebsiteIconFetcher? {
-        let old = iconFetcher?.fetcher
-        iconFetcher = (environment, fetcher)
-        return old
-    }
-
-    func setPushTask(_ task: Task<Void, Never>?) {
-        pushTask = task
-    }
-
-    func setSignalRClient(_ client: SignalRClient?) {
-        signalRClient = client
-    }
-
-    func clearSignalRClientIfMatching(_ client: SignalRClient) {
-        if signalRClient === client {
-            signalRClient = nil
-        }
     }
 
     func setPendingAuthenticatorUVT(_ value: (secretKey: String, token: String, issuedAt: Date)?) {
@@ -262,40 +215,20 @@ public actor AccountEngine {
         pendingAuthenticatorUVT
     }
 
-    func detachRealtimePush() -> (Task<Void, Never>?, SignalRClient?) {
-        let task = pushTask
-        let client = signalRClient
-        pushTask = nil
-        signalRClient = nil
-        return (task, client)
-    }
-
-    func detachResourcesForLock() -> DetachedLockResources {
+    func clearResourcesForLock() {
         cancelDelivery()
-        let detached = DetachedLockResources(
-            pushTask: pushTask,
-            signalRClient: signalRClient,
-            iconFetcher: iconFetcher?.fetcher
-        )
-        pushTask = nil
-        signalRClient = nil
-        iconFetcher = nil
         sessionLease = nil
         pendingAuthenticatorUVT = nil
         clearInMemoryIndex()
-        return detached
     }
 
     func detachResourcesForSignOut() -> DetachedSignOutResources {
-        let lockResources = detachResourcesForLock()
+        clearResourcesForLock()
         let detachedEngine = syncEngine?.engine
         syncEngine = nil
         apiClient = nil
         autoFillAccessMode = nil
         return DetachedSignOutResources(
-            pushTask: lockResources.pushTask,
-            signalRClient: lockResources.signalRClient,
-            iconFetcher: lockResources.iconFetcher,
             syncEngine: detachedEngine
         )
     }

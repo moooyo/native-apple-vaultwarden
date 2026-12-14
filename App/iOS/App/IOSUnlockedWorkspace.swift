@@ -27,7 +27,6 @@ struct IOSUnlockedWorkspace: View {
     let settingsModel: SettingsViewModel
     let generatorModel: GeneratorViewModel
     let transferModel: TransferViewModel
-    let auditModel: AuditViewModel
     let syncModel: SyncStatusViewModel
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -43,7 +42,6 @@ struct IOSUnlockedWorkspace: View {
     @State private var selectedTab: IOSDestination = .vault
     @State private var preserveFiltersOnNextVaultSwitch: Bool = false
     @State private var pendingCompactHiddenRoute: VaultScope?
-    @State private var pendingAuditCipherID: String?
     @State private var isShowingSettings: Bool = false
     @State private var isPresentingAddAccountSheet: Bool = false
     @State private var addAccountLoginModel: LoginViewModel?
@@ -66,7 +64,6 @@ struct IOSUnlockedWorkspace: View {
         settingsModel: SettingsViewModel,
         generatorModel: GeneratorViewModel,
         transferModel: TransferViewModel,
-        auditModel: AuditViewModel,
         syncModel: SyncStatusViewModel
     ) {
         self.root = root
@@ -76,7 +73,6 @@ struct IOSUnlockedWorkspace: View {
         self.settingsModel = settingsModel
         self.generatorModel = generatorModel
         self.transferModel = transferModel
-        self.auditModel = auditModel
         self.syncModel = syncModel
         self._vaultListModel = State(initialValue: VaultListViewModel(core: core))
         self._searchListModel = State(initialValue: VaultListViewModel(core: core))
@@ -95,7 +91,6 @@ struct IOSUnlockedWorkspace: View {
                     vaultListModel: vaultListModel,
                     syncModel: syncModel,
                     pendingCompactHiddenRoute: $pendingCompactHiddenRoute,
-                    pendingAuditCipherID: $pendingAuditCipherID,
                     editCommandTrigger: selectedTab == .vault ? editCommandTrigger : 0,
                     onOpenSettings: { isShowingSettings = true },
                     onActivity: { root.recordUserActivity() }
@@ -276,7 +271,6 @@ struct IOSUnlockedWorkspace: View {
                             clipboardLifetime: settingsModel.clipboardLifetime.timeInterval,
                             folders: vaultListModel.folders,
                             showUsername: settingsModel.showUsernamesInList,
-                            showWebsiteIcons: settingsModel.showWebsiteIcons,
                             revisionToken: sessionModel.vaultChangeRevision,
                             onMutated: {
                                 Task {
@@ -308,7 +302,6 @@ struct IOSUnlockedWorkspace: View {
                             clipboardLifetime: settingsModel.clipboardLifetime.timeInterval,
                             folders: vaultListModel.folders,
                             showUsername: settingsModel.showUsernamesInList,
-                            showWebsiteIcons: settingsModel.showWebsiteIcons,
                             revisionToken: sessionModel.vaultChangeRevision,
                             onMutated: {
                                 Task {
@@ -426,7 +419,6 @@ struct IOSUnlockedWorkspace: View {
                 SettingsScreen(
                     settingsModel: settingsModel,
                     syncModel: syncModel,
-                    auditModel: auditModel,
                     transferModel: transferModel,
                     sessionModel: sessionModel,
                     account: account,
@@ -440,16 +432,6 @@ struct IOSUnlockedWorkspace: View {
                     },
                     onDeleteFolder: { id in
                         try? await vaultListModel.deleteFolder(accountID: account.id, folderID: id)
-                    },
-                    onSelectAuditCipher: { cipherID in
-                        isShowingSettings = false
-                        selectedTab = .vault
-                        vaultListModel.applyFilters(
-                            scope: .active,
-                            typeFilter: nil,
-                            folderFilter: nil
-                        )
-                        pendingAuditCipherID = cipherID
                     },
                     onAddAccount: {
                         addAccountLoginModel = LoginViewModel(core: core)

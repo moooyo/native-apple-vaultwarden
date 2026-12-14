@@ -14,194 +14,7 @@ public protocol SingleCipherFetchingAPI: Sendable {
 
 extension BitwardenAPIClient: SingleCipherFetchingAPI {}
 
-/// Coalesced SignalR sync work item emitted by `PushNotificationCoalescer` after its debounce window.
-public enum CoalescedPushAction: Sendable, Equatable {
-    /// Incremental sync for `1...maxIncrementalCipherCount` unique cipher IDs.
-    case incrementalCiphers([String])
-    /// Single collapsed full sync for bursts exceeding `maxIncrementalCipherCount` or non-cipher events.
-    case fullSync
-}
-
-/// Debounced SignalR push notification coalescer collapsing rapid push bursts into either
-/// incremental single-cipher fetches (1...8 unique cipher IDs) or one single full sync.
-public actor PushNotificationCoalescer {
-    public static let defaultDebounceDuration: Duration = .milliseconds(300)
-    public static let defaultMaxIncrementalCipherCount = 8
-
-    private let debounceDuration: Duration
-    private let maxIncrementalCipherCount: Int
-    private let onFlush: @Sendable (CoalescedPushAction) async -> Void
-
-    private var orderedCipherIDs: [String] = []
-    private var seenCipherIDs: Set<String> = []
-    private var requiresFullSync: Bool = false
-    private var debounceTask: Task<Void, Never>?
-    private var inFlightFlushTask: Task<Void, Never>?
-
-    public init(
-        debounceDuration: Duration = PushNotificationCoalescer.defaultDebounceDuration,
-        maxIncrementalCipherCount: Int = PushNotificationCoalescer.defaultMaxIncrementalCipherCount,
-        onFlush: @escaping @Sendable (CoalescedPushAction) async -> Void
-    ) {
-        self.debounceDuration = debounceDuration
-        self.maxIncrementalCipherCount = max(1, maxIncrementalCipherCount)
-        self.onFlush = onFlush
-    }
-
-    deinit {
-        debounceTask?.cancel()
-    }
-
-    /// Records a sync-triggering push notification and resets the trailing debounce timer.
-    public func enqueue(_ notification: PushNotification) {
-        switch notification {
-        case .syncCipherCreate(let id), .syncCipherUpdate(let id):
-            if !requiresFullSync {
-                if seenCipherIDs.insert(id).inserted {
-                    orderedCipherIDs.append(id)
-                }
-                if orderedCipherIDs.count > maxIncrementalCipherCount {
-                    requiresFullSync = true
-                    orderedCipherIDs.removeAll(keepingCapacity: false)
-                    seenCipherIDs.removeAll(keepingCapacity: false)
-                }
-            }
-
-        case .syncCipherDelete,
-             .syncFolderUpdate,
-             .syncFolderDelete,
-             .syncVault,
-             .syncCiphers,
-             .syncSettings:
-            requiresFullSync = true
-            orderedCipherIDs.removeAll(keepingCapacity: false)
-            seenCipherIDs.removeAll(keepingCapacity: false)
-
-        case .logOut, .authRequest, .syncSendCreate, .syncSendUpdate, .syncSendDelete:
-            return
-        }
-
-        scheduleDebounce()
-    }
-
-    /// Cancels any pending debounce timer without flushing buffered notifications.
-    public func cancel() {
-        debounceTask?.cancel()
-        debounceTask = nil
-        orderedCipherIDs.removeAll(keepingCapacity: false)
-        seenCipherIDs.removeAll(keepingCapacity: false)
-        requiresFullSync = false
-    }
-
-    /// Flushes any pending coalesced action immediately and awaits completion of in-flight flushes.
-    public func flushNow() async {
-        debounceTask?.cancel()
-        debounceTask = nil
-        await triggerFlush()
-    }
-
-    private func scheduleDebounce() {
-        debounceTask?.cancel()
-        let delay = debounceDuration
-        debounceTask = Task<Void, Never> { [weak self] in
-            do {
-                try await Task.sleep(for: delay)
-            } catch {
-                return
-            }
-            guard !Task.isCancelled else { return }
-            await self?.triggerFlush()
-        }
-    }
-
-    private func triggerFlush() async {
-        debounceTask = nil
-        let action: CoalescedPushAction?
-        if requiresFullSync {
-            action = .fullSync
-        } else if !orderedCipherIDs.isEmpty {
-            action = .incrementalCiphers(orderedCipherIDs)
-        } else {
-            action = nil
-        }
-
-        orderedCipherIDs.removeAll(keepingCapacity: false)
-        seenCipherIDs.removeAll(keepingCapacity: false)
-        requiresFullSync = false
-
-        guard let action else {
-            if let existing = inFlightFlushTask {
-                await existing.value
-            }
-            return
-        }
-
-        let previous = inFlightFlushTask
-        let callback = onFlush
-        let flushTask = Task<Void, Never> {
-            if let previous {
-                await previous.value
-            }
-            guard !Task.isCancelled else { return }
-            await callback(action)
-        }
-        inFlightFlushTask = flushTask
-        await flushTask.value
-    }
-}
-
-/// Circuit breaker stopping SignalR reconnect loops cleanly when permanent authentication
-/// failures (HTTP 401 / revoked refresh grant / missing session lease) are observed.
-public struct PushAuthCircuitBreaker: Sendable, Equatable {
-    public private(set) var consecutiveUnauthorizedDisconnects: Int = 0
-    public private(set) var isTripped: Bool = false
-
-    public init() {}
-
-    /// Returns `true` when `error` indicates a permanent authentication failure that should
-    /// not be retried indefinitely.
-    public static func isPermanentAuthError(_ error: Error) -> Bool {
-        if let netError = error as? NetworkingError {
-            switch netError {
-            case .unauthorized, .accessTokenUnavailable:
-                return true
-            default:
-                return false
-            }
-        }
-        return false
-    }
-
-    /// Records an error from `AuthMiddleware.validBearer` (token fetch / refresh).
-    /// Any permanent auth failure immediately trips the circuit breaker.
-    @discardableResult
-    public mutating func recordTokenFetchFailure(_ error: Error) -> Bool {
-        if Self.isPermanentAuthError(error) {
-            isTripped = true
-            return true
-        }
-        return false
-    }
-
-    /// Records an HTTP 401 rejection from SignalR `/negotiate` or WebSocket upgrade.
-    /// Allows at most one forced token refresh retry before tripping permanently.
-    @discardableResult
-    public mutating func recordSignalRUnauthorized() -> Bool {
-        consecutiveUnauthorizedDisconnects += 1
-        if consecutiveUnauthorizedDisconnects >= 2 {
-            isTripped = true
-            return true
-        }
-        return false
-    }
-
-    /// Resets transient unauthorized count once a SignalR connection establishes and receives frames.
-    public mutating func recordHealthyActivity() {
-        consecutiveUnauthorizedDisconnects = 0
-    }
-}
-
-/// Multi-account vault synchronization, outbox flushing, SignalR push handling,
+/// Multi-account vault synchronization, outbox flushing,
 /// and incremental AutoFill credential identity publishing engine.
 public actor SyncEngine {
     let api: any VaultSyncAPI
@@ -372,7 +185,7 @@ public actor SyncEngine {
         try await database.requireSyncPermit(permit)
         let delivery = try await deliverOutboxInternal(accountID: accountID, lease: lease,
                                                        publishIdentities: false, evidence: evidence)
-        if let error = delivery.firstError, PushAuthCircuitBreaker.isPermanentAuthError(error) { throw error }
+        if let error = delivery.firstError, Self.isPermanentAuthError(error) { throw error }
         report.flushedOutboxOperations = delivery.flushedCount
         report.deliveryInterrupted = delivery.interrupted
         report.deferredForCoverage = delivery.deferredForCoverage
@@ -582,6 +395,18 @@ public actor SyncEngine {
     /// Compares a queued outbox row's `lastKnownRevisionDate` against the fresh remote cipher's
     /// `revisionDate`. Fails closed (`true`) when `lastKnownRevisionDate` is missing or unparseable
     /// so stale updates can never silently overwrite newer remote edits.
+    private static func isPermanentAuthError(_ error: Error) -> Bool {
+        if let netError = error as? NetworkingError {
+            switch netError {
+            case .unauthorized, .accessTokenUnavailable:
+                return true
+            default:
+                return false
+            }
+        }
+        return false
+    }
+
     static func isRemoteAdvanced(
         lastKnownRevisionDate: String?,
         remoteRevision: RevisionTimestamp
@@ -591,44 +416,5 @@ public actor SyncEngine {
             return true
         }
         return remoteRevision.compare(to: known) == .orderedDescending
-    }
-
-    // MARK: - SignalR Push Integration
-
-    /// Handles a parsed SignalR `PushNotification` by triggering a full sync for vault/cipher/folder/send
-    /// updates, clearing AutoFill identities on `.logOut`, or ignoring non-sync events like `.authRequest`.
-    @discardableResult
-    public func handlePushNotification(
-        _ notification: PushNotification,
-        accountID: String,
-        lease: AccountSessionLease
-    ) async throws -> SyncOutcome? {
-        try validateLease(lease, for: accountID)
-
-        switch notification {
-        case .syncCipherUpdate,
-             .syncCipherCreate,
-             .syncCipherDelete,
-             .syncFolderUpdate,
-             .syncFolderDelete,
-             .syncVault,
-             .syncCiphers,
-             .syncSettings,
-             .syncSendCreate,
-             .syncSendUpdate,
-             .syncSendDelete:
-            return try await syncIfNeeded(
-                accountID: accountID,
-                lease: lease,
-                forceFullSync: true
-            )
-
-        case .logOut:
-            await clearPublishedIdentities(accountID: accountID)
-            return nil
-
-        case .authRequest:
-            return nil
-        }
     }
 }
