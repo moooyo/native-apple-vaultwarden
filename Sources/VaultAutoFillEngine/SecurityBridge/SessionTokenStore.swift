@@ -4,6 +4,7 @@ import VaultPrimitives
 /// Sensitive per-account Homelab networking secrets stored strictly inside Core's private
 /// Keychain access group (inaccessible to AutoFill extensions and never stored in SQLCipher).
 public struct HomelabSecretBundle: Codable, Sendable, Equatable {
+    public let version: UUID?
     public let customHeaders: [String: String]
     public let clientCertificatePKCS12: Data?
     public let clientCertificatePassword: String?
@@ -13,10 +14,12 @@ public struct HomelabSecretBundle: Codable, Sendable, Equatable {
     }
 
     public init(
+        version: UUID? = nil,
         customHeaders: [String: String] = [:],
         clientCertificatePKCS12: Data? = nil,
         clientCertificatePassword: String? = nil
     ) {
+        self.version = version
         self.customHeaders = customHeaders
         self.clientCertificatePKCS12 = clientCertificatePKCS12
         self.clientCertificatePassword = clientCertificatePassword
@@ -169,7 +172,7 @@ public actor KeychainSessionTokenStore: SessionTokenStoring {
             return nil
         }
         defer { data.withUnsafeMutableBytes(SecureBytes.erase) }
-        return try? JSONDecoder().decode(HomelabSecretBundle.self, from: data)
+        return try JSONDecoder().decode(HomelabSecretBundle.self, from: data)
     }
 
     public func clearAccount(accountID: String) async {

@@ -37,6 +37,10 @@ public enum SearchIndexDocumentBuilder {
         withUnsafeBytes(of: &favoriteByte) { hasher.update(bufferPointer: $0) }
         var pendingByte: UInt8 = hasPendingChanges ? 1 : 0
         withUnsafeBytes(of: &pendingByte) { hasher.update(bufferPointer: $0) }
+        updateOptionalField(&hasher, row.accountID)
+        updateOptionalField(&hasher, row.id)
+        updateOptionalField(&hasher, row.organizationID)
+        hasher.update(data: Data([row.edit ? 1 : 0, row.viewPassword ? 1 : 0]))
         updateOptionalField(&hasher, pendingIssue?.rawValue)
         updateOptionalField(&hasher, row.encName)
         updateOptionalField(&hasher, row.encNotes)
@@ -567,10 +571,10 @@ extension VaultContainer {
             let metadata = try await self.cachedSnapshotMetadata(accountID: accountID)
 
             let stats: SearchIndexOverviewStats
-            let outboxRows: [OutboxRow]
+            let outboxRows: [PendingChangeSummary]
             do {
                 stats = try await indexDB.overviewStats(accountID: accountID, previewLimit: 20)
-                outboxRows = try await self.database.outbox(accountID: accountID)
+                outboxRows = try await self.database.pendingChangeSummaries(accountID: accountID)
             } catch {
                 throw VaultCoreError.map(error)
             }
@@ -597,13 +601,13 @@ extension VaultContainer {
                 archivedCount: stats.archivedCount,
                 trashedCount: stats.trashedCount,
                 typeCounts: stats.typeCounts,
-                folders: folders,
+                folders: try await self.database.localFolders(folders),
                 organizations: metadata.organizations,
                 collections: metadata.collections,
                 pendingOutboxCount: pendingOutboxCount,
                 outboxIssuesCount: outboxIssuesCount,
-                pinnedSummaries: stats.pinnedSummaries,
-                recentActiveSummaries: stats.recentActiveSummaries
+                pinnedSummaries: try await self.database.localSummaries(stats.pinnedSummaries),
+                recentActiveSummaries: try await self.database.localSummaries(stats.recentActiveSummaries)
             )
         }
     }
@@ -619,7 +623,26 @@ extension VaultContainer {
             try await self.requireUnlocked(accountID: accountID)
             let indexDB = try await self.ensureSearchIndexSynced(accountID: accountID)
             do {
-                return try await indexDB.querySummaries(accountID: accountID, request: request)
+                var continuation: BoundSummaryPageCursor?
+                if case let .bound(owner, fingerprint, revision, position) = request.cursor {
+                    guard owner == accountID else { throw VaultCoreError.invalidInput("Account changed during pagination.") }
+                    continuation = BoundSummaryPageCursor(queryFingerprint: fingerprint, indexRevision: revision, cursor: position)
+                }
+                var indexedRequest = request
+                if let folder = request.folderID {
+                    indexedRequest.folderID = try await self.database.resolveFolderID(folder, accountID: accountID)
+                }
+                let response = try await indexDB.queryBoundSummaries(
+                    accountID: accountID, request: indexedRequest, boundCursor: continuation
+                )
+                let next: SummaryPageCursor? = response.nextBoundCursor.map {
+                    .bound(accountID: accountID, fingerprint: $0.queryFingerprint, revision: $0.indexRevision, position: $0.cursor)
+                }
+                return SummaryPageResponse(
+                    items: try await engine.presentPage(response.page.items, database: self.database),
+                    nextCursor: next, totalMatchedCount: response.page.totalMatchedCount,
+                    isSearchResult: response.page.isSearchResult, didRestartPagination: response.didRestartPagination
+                )
             } catch {
                 throw VaultCoreError.map(error)
             }
@@ -901,7 +924,7 @@ extension VaultContainer {
                 updatedRows.reserveCapacity(uniqueIDs.count)
 
                 for rawID in uniqueIDs {
-                    let resolvedID = (try? await self.database.resolveCipherID(rawID, accountID: accountID)) ?? rawID
+                    let resolvedID = try await self.database.resolveCipherID(rawID, accountID: accountID)
                     resolvedIDs.insert(rawID)
                     resolvedIDs.insert(resolvedID)
                     if let row = try await self.database.cipher(id: resolvedID, accountID: accountID) {

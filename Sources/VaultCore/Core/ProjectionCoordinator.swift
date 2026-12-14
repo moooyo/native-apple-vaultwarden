@@ -1,4 +1,5 @@
 import Foundation
+import VaultPrimitives
 
 /// Unified, revision-driven, per-account single-flight coordinator for all external derived
 /// projections (`.ovsnap`, `recents.ovrec`, SSH `identities.bin`, and `ASCredentialIdentityStore`).
@@ -18,18 +19,21 @@ public actor ProjectionCoordinator {
         public let publishAutoFillSnapshot: @Sendable (String) async -> Bool
         public let publishAutoFillRecents: @Sendable (String) async -> Bool
         public let publishSSHIdentities: @Sendable (String) async -> Bool
+        let publishDelta: (@Sendable (String, ProjectionTarget, [String]) async -> Bool)?
         public let publishOSCredentialStore: @Sendable (String) async -> Bool
 
         public init(
             publishAutoFillSnapshot: @escaping @Sendable (String) async -> Bool,
             publishAutoFillRecents: @escaping @Sendable (String) async -> Bool,
             publishSSHIdentities: @escaping @Sendable (String) async -> Bool,
-            publishOSCredentialStore: @escaping @Sendable (String) async -> Bool
+            publishOSCredentialStore: @escaping @Sendable (String) async -> Bool,
+            publishDelta: (@Sendable (String, ProjectionTarget, [String]) async -> Bool)? = nil
         ) {
             self.publishAutoFillSnapshot = publishAutoFillSnapshot
             self.publishAutoFillRecents = publishAutoFillRecents
             self.publishSSHIdentities = publishSSHIdentities
             self.publishOSCredentialStore = publishOSCredentialStore
+            self.publishDelta = publishDelta
         }
 
         func run(target: ProjectionTarget, accountID: String) async -> Bool {
@@ -49,6 +53,8 @@ public actor ProjectionCoordinator {
     private struct AccountSlot {
         var inFlight: Bool = false
         var needsRerun: Bool = false
+        var pendingTargets: Set<ProjectionTarget> = []
+        var pendingLease: AccountSessionLease?
         var pendingForceTargets: Set<ProjectionTarget> = []
         var waiters: [CheckedContinuation<Void, Never>] = []
     }
@@ -78,13 +84,16 @@ public actor ProjectionCoordinator {
         accountID: String,
         targets: Set<ProjectionTarget>? = nil,
         forceTargets: Set<ProjectionTarget> = [],
-        handlers: Handlers
+        handlers: Handlers,
+        lease: AccountSessionLease? = nil
     ) async {
         guard !accountID.isEmpty else { return }
 
         var slot = slots[accountID] ?? AccountSlot()
         if slot.inFlight {
             slot.needsRerun = true
+            slot.pendingLease = lease
+            slot.pendingTargets.formUnion(targets ?? Set(ProjectionTarget.allCases))
             slot.pendingForceTargets.formUnion(forceTargets)
             slots[accountID] = slot
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
@@ -100,18 +109,23 @@ public actor ProjectionCoordinator {
         slot.pendingForceTargets.removeAll(keepingCapacity: false)
         slots[accountID] = slot
 
+        var nextTargets = targets.map { $0.union(forceTargets) }
         var nextForceTargets = forceTargets
+        var nextLease = lease
         while true {
             await performSinglePass(
                 accountID: accountID,
-                allowedTargets: targets,
+                allowedTargets: nextTargets,
                 forceTargets: nextForceTargets,
-                handlers: handlers
+                handlers: handlers, lease: nextLease
             )
 
             var current = slots[accountID] ?? AccountSlot()
             if current.needsRerun {
                 current.needsRerun = false
+                nextLease = current.pendingLease
+                nextTargets = current.pendingTargets.union(current.pendingForceTargets)
+                current.pendingTargets = []
                 nextForceTargets = current.pendingForceTargets
                 current.pendingForceTargets.removeAll(keepingCapacity: false)
                 slots[accountID] = current
@@ -131,7 +145,8 @@ public actor ProjectionCoordinator {
         accountID: String,
         allowedTargets: Set<ProjectionTarget>?,
         forceTargets: Set<ProjectionTarget>,
-        handlers: Handlers
+        handlers: Handlers,
+        lease: AccountSessionLease? = nil
     ) async {
         guard let revisionState = try? await database.vaultRevisionState(accountID: accountID),
               let cursors = try? await database.projectionCursors(accountID: accountID) else {
@@ -150,6 +165,7 @@ public actor ProjectionCoordinator {
         var snapshotPublishedInThisPass = false
 
         for target in orderedTargets {
+            if let lease, (try? await database.accepts(lease)) != true { return }
             if let allowedTargets, !allowedTargets.contains(target) {
                 continue
             }
@@ -172,15 +188,21 @@ public actor ProjectionCoordinator {
                         accountID: accountID,
                         target: .autofillRecents,
                         appliedRevision: required,
-                        at: now()
+                        at: now(), lease: lease
                     )
                 }
                 continue
             }
 
-            let succeeded = await handlers.run(target: target, accountID: accountID)
+            var usedDelta = false
+            if !isForced, let publish = handlers.publishDelta,
+               target == .autofillSnapshot || target == .osCredentialStore,
+               let ids = try? await database.projectionDelta(accountID: accountID, target: target, through: required) {
+                usedDelta = await publish(accountID, target, ids)
+            }
+            let succeeded = usedDelta ? true : await handlers.run(target: target, accountID: accountID)
             if succeeded {
-                if target == .autofillSnapshot {
+                if target == .autofillSnapshot, !usedDelta {
                     snapshotPublishedInThisPass = true
                 }
                 if required > applied {
@@ -188,7 +210,7 @@ public actor ProjectionCoordinator {
                         accountID: accountID,
                         target: target,
                         appliedRevision: required,
-                        at: now()
+                        at: now(), lease: lease
                     )
                 }
             }

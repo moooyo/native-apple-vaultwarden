@@ -115,6 +115,8 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     let apiClientFactory: VaultAPIClientFactory
     let websiteIconFetcherFactory: WebsiteIconFetcherFactory
     let hibpChecker: HIBPBreachChecker
+    let policyGate = VaultMutationCoordinator()
+    let networkConfigGate = VaultMutationCoordinator()
     let projectionCoordinator: ProjectionCoordinator
     let now: @Sendable () -> Date
 
@@ -132,6 +134,9 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     /// Per-account `AccountEngine` actor table protected by an unfair lock so `accountEngine(for:)`
     /// routes single-account operations directly onto each account's dedicated actor executor
     /// without ever contending on `VaultContainer` (`VaultHub`).
+    // The session serializer outlives the unlocked runtime. A login arriving during
+    // sign-out must not install new grants on a replacement actor mid-cleanup.
+    private let sessionOwners = OSAllocatedUnfairLock<[String: AccountSessionActor]>(initialState: [:])
     private let enginesLock = OSAllocatedUnfairLock<[String: AccountEngine]>(initialState: [:])
     private let eventsLock = OSAllocatedUnfairLock<[UUID: AsyncStream<VaultSessionEvent>.Continuation]>(initialState: [:])
 
@@ -144,6 +149,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         let identityURL: String?
         let apiURL: String?
         let email: String
+        let homelabConfig: HomelabNetworkConfigPatch?
         let accessCode: String
         let privateKeyPKCS8: ErasableBuffer
         let createdAt: Date
@@ -153,6 +159,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         }
     }
 
+    var removalAssessments: [String: (assessment: RemovalAssessment, lease: AccountSessionLease, revision: UInt64)] = [:]
     var pendingDeviceLogins: [String: EphemeralDeviceLoginSession] = [:]
     var inFlightDeviceLoginPolls: Set<String> = []
 
@@ -176,6 +183,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
             let created = AccountEngine(
                 accountID: accountID,
                 database: database,
+                sessionActor: sessionActor(for: accountID),
                 mutationCoordinator: VaultMutationCoordinator(),
                 now: now
             )
@@ -247,17 +255,17 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         self.identityCoordinator = MultiAccountIdentityCoordinator(
             underlying: identityPublisher,
             coldLaunchSeedProvider: { [database] in
-                (try? await database.loadAllPublishedCredentialIdentities()) ?? [:]
+                try await database.loadAllPublishedCredentialIdentities()
             },
             onAccountIdentitiesCommitted: { [database, now] accountID, identities in
-                try? await database.savePublishedCredentialIdentities(
+                try await database.savePublishedCredentialIdentities(
                     accountID: accountID,
                     identities: identities,
                     at: now()
                 )
             },
             onAccountIdentitiesCleared: { [database] accountID in
-                try? await database.clearPublishedCredentialIdentities(accountID: accountID)
+                try await database.clearPublishedCredentialIdentities(accountID: accountID)
             }
         )
         self.sshApprovalPrompter = sshApprovalPrompter
@@ -548,14 +556,21 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         "\(autoFillAccessModePreferenceKeyPrefix)\(accountID)"
     }
 
-    /// Returns the dedicated per-account finite-state-machine actor for `accountID`,
-    /// creating its `AccountEngine` lazily on first access.
     package nonisolated func sessionActor(for accountID: String) -> AccountSessionActor {
-        accountEngine(for: accountID).sessionActor
+        sessionOwners.withLock { owners in
+            if let existing = owners[accountID] { return existing }
+            let actor = AccountSessionActor(accountID: accountID)
+            owners[accountID] = actor
+            return actor
+        }
+    }
+
+    nonisolated func forgetSessionOwner(_ id: String) {
+        _ = sessionOwners.withLock { $0.removeValue(forKey: id) }
     }
 
     nonisolated func allKnownSessionAccountIDs() -> [String] {
-        enginesLock.withLock { Array($0.keys) }
+        sessionOwners.withLock { Array($0.keys) }
     }
 
     /// Resolves the AutoFill access mode strictly scoped to `accountID`.
@@ -565,34 +580,21 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
             return cached
         }
         let key = Self.autoFillAccessModePreferenceKey(for: accountID)
-        if let raw = try? await database.preferenceJSON(forKey: key),
-           let data = raw.data(using: .utf8),
-           let decoded = try? JSONDecoder().decode(AutoFillAccessMode.self, from: data) {
-            await engine.setAutoFillAccessMode(decoded)
-            return decoded
+        do {
+            guard let raw = try await database.preferenceJSON(forKey: key) else { return configuration.autoFillAccessMode }
+            let mode = try JSONDecoder().decode(AutoFillAccessMode.self, from: Data(raw.utf8))
+            await engine.setAutoFillAccessMode(mode)
+            return mode
+        } catch {
+            return .activeAppSession
         }
-
-        let resolved: AutoFillAccessMode
-        if let allPrefs = try? await database.allPreferences(),
-           !allPrefs.keys.contains(where: { $0.hasPrefix(Self.autoFillAccessModePreferenceKeyPrefix) }),
-           let legacyRaw = allPrefs["openvault.core.policy.v1"],
-           let legacyData = legacyRaw.data(using: .utf8),
-           let legacyPolicy = try? JSONDecoder().decode(CorePolicySnapshot.self, from: legacyData) {
-            resolved = legacyPolicy.autoFillIndependentBiometric ? .independentBiometric : .activeAppSession
-        } else {
-            resolved = autoFillAccessMode
-        }
-        await engine.setAutoFillAccessMode(resolved)
-        return resolved
     }
 
-    func setAutoFillAccessMode(_ mode: AutoFillAccessMode, for accountID: String) async {
-        await accountEngine(for: accountID).setAutoFillAccessMode(mode)
+    func setAutoFillAccessMode(_ mode: AutoFillAccessMode, for accountID: String) async throws {
         let key = Self.autoFillAccessModePreferenceKey(for: accountID)
-        if let encoded = try? JSONEncoder().encode(mode),
-           let json = String(data: encoded, encoding: .utf8) {
-            try? await database.setPreferenceJSON(json, forKey: key, at: now())
-        }
+        let json = String(decoding: try JSONEncoder().encode(mode), as: UTF8.self)
+        try await database.setPreferenceJSON(json, forKey: key, at: now())
+        await accountEngine(for: accountID).setAutoFillAccessMode(mode)
     }
 
     func resetAutoFillAccessModeOnSignOut(for accountID: String) async {
@@ -607,6 +609,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     // MARK: - Background Lifecycle
 
     public func suspendForBackground() async throws {
+        for runtime in allAccountEngines() { await runtime.cancelDelivery() }
         await stopAllRealtimePush()
         await closeAllSearchIndexDatabases()
         do {
@@ -628,6 +631,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
             if let lease = await engine.currentSessionLease(),
                await keyring.isUnlocked(accountID: engine.accountID) {
                 await startRealtimePushIfEnabled(accountID: engine.accountID, lease: lease)
+                await scheduleDelivery(lease: lease)
             }
         }
     }
@@ -635,6 +639,9 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     // MARK: - Homelab Per-Account Networking Configuration
 
     private struct StoredHomelabPublicConfig: Codable, Sendable, Equatable {
+        var version: UUID?
+        var alternateSlot = false
+        var requiresSecrets = false
         var notificationsURL: String?
         var iconsURL: String?
         var pinnedSPKISHA256: [String]
@@ -652,8 +659,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     /// Core's private Keychain).
     public nonisolated func homelabNetworkConfig(accountID: String) async throws -> HomelabNetworkConfig {
         _ = try await requireAccountRow(accountID: accountID)
-        let publicConfig = await loadStoredHomelabPublicConfig(accountID: accountID)
-        let secrets = (try? await sessionTokenStore.homelabSecrets(accountID: accountID)) ?? HomelabSecretBundle()
+        let (publicConfig, secrets) = try await activeNetworkConfig(accountID: accountID)
         return HomelabNetworkConfig(
             notificationsURL: publicConfig.notificationsURL,
             iconsURL: publicConfig.iconsURL,
@@ -671,13 +677,24 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         accountID: String,
         patch: HomelabNetworkConfigPatch
     ) async throws -> HomelabNetworkConfig {
+        try await networkConfigGate.run { [self] in
+            try await applyNetworkPatch(accountID: accountID, patch: patch)
+        }
+    }
+
+    private nonisolated func applyNetworkPatch(
+        accountID: String, patch: HomelabNetworkConfigPatch
+    ) async throws -> HomelabNetworkConfig {
+        guard let session = try await database.session(accountID: accountID) else { throw VaultCoreError.notAuthenticated }
         let accountRow = try await requireAccountRow(accountID: accountID)
         guard let serverURL = accountRow.serverURL, !serverURL.isEmpty else {
             throw VaultCoreError.invalidInput("Account is missing a server URL.")
         }
 
-        var publicConfig = await loadStoredHomelabPublicConfig(accountID: accountID)
-        let existingSecrets = (try? await sessionTokenStore.homelabSecrets(accountID: accountID)) ?? HomelabSecretBundle()
+        let (previous, existingSecrets) = try await activeNetworkConfig(accountID: accountID)
+        var publicConfig = previous
+        publicConfig.version = UUID()
+        publicConfig.alternateSlot = previous.version != nil && !previous.alternateSlot
 
         if let nextNotif = patch.notificationsURL {
             let trimmed = nextNotif?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -733,6 +750,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         }
 
         let nextSecrets = HomelabSecretBundle(
+            version: publicConfig.version,
             customHeaders: nextHeaders,
             clientCertificatePKCS12: nextP12,
             clientCertificatePassword: nextP12Password
@@ -752,8 +770,9 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
             clientCertificatePassword: nextSecrets.clientCertificatePassword
         )
 
+        publicConfig.requiresSecrets = !nextSecrets.isEmpty
         try await persistHomelabConfig(
-            accountID: accountID,
+            accountID: accountID, sessionID: session.sessionID,
             publicConfig: publicConfig,
             secrets: nextSecrets
         )
@@ -795,39 +814,50 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         }
     }
 
-    private nonisolated func loadStoredHomelabPublicConfig(accountID: String) async -> StoredHomelabPublicConfig {
+    private nonisolated func activeNetworkConfig(
+        accountID: String
+    ) async throws -> (StoredHomelabPublicConfig, HomelabSecretBundle) {
         let key = Self.homelabConfigPreferenceKey(for: accountID)
-        guard let raw = try? await database.preferenceJSON(forKey: key),
-              let data = raw.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode(StoredHomelabPublicConfig.self, from: data) else {
-            return StoredHomelabPublicConfig(
-                notificationsURL: nil,
-                iconsURL: nil,
-                pinnedSPKISHA256: [],
-                customRootCADER: []
-            )
+        guard let raw = try await database.preferenceJSON(forKey: key) else {
+            return (StoredHomelabPublicConfig(pinnedSPKISHA256: [], customRootCADER: []), HomelabSecretBundle())
         }
-        return decoded
+        let config = try JSONDecoder().decode(StoredHomelabPublicConfig.self, from: Data(raw.utf8))
+        guard config.requiresSecrets else { return (config, HomelabSecretBundle()) }
+        let slot = config.alternateSlot ? accountID + ":network-alt" : accountID
+        guard let version = config.version, let secrets = try await sessionTokenStore.homelabSecrets(accountID: slot),
+              secrets.version == version, !secrets.isEmpty else {
+            throw VaultCoreError.storage("The active network settings could not be loaded.")
+        }
+        return (config, secrets)
     }
 
+    /// Two bounded Keychain slots. An interruption before the SQL pointer switch leaves
+    /// the previous pair active; after it, only the newly verified version can be read.
     private nonisolated func persistHomelabConfig(
-        accountID: String,
-        publicConfig: StoredHomelabPublicConfig,
-        secrets: HomelabSecretBundle
+        accountID: String, sessionID: UUID, publicConfig: StoredHomelabPublicConfig, secrets: HomelabSecretBundle
     ) async throws {
         let key = Self.homelabConfigPreferenceKey(for: accountID)
+        let json = String(decoding: try JSONEncoder().encode(publicConfig), as: UTF8.self)
+        let slot = publicConfig.alternateSlot ? accountID + ":network-alt" : accountID
+        let previous = publicConfig.alternateSlot ? accountID : accountID + ":network-alt"
+        let staged = secrets.isEmpty ? nil : secrets
+        try await sessionTokenStore.setHomelabSecrets(staged, accountID: slot)
         do {
-            let encoded = try JSONEncoder().encode(publicConfig)
-            guard let json = String(data: encoded, encoding: .utf8) else {
-                throw VaultCoreError.storage("Unable to encode Homelab network configuration.")
+            guard try await sessionTokenStore.homelabSecrets(accountID: slot) == staged else {
+                throw VaultCoreError.storage("Could not verify staged network settings.")
             }
-            try await database.setPreferenceJSON(json, forKey: key, at: now())
-            try await sessionTokenStore.setHomelabSecrets(secrets.isEmpty ? nil : secrets, accountID: accountID)
-        } catch let error as VaultCoreError {
-            throw error
+            let date = now()
+            try await database.inTransaction { db in
+                guard try db.session(accountID: accountID)?.sessionID == sessionID else {
+                    throw VaultCoreError.notAuthenticated
+                }
+                try db.setPreferenceJSON(json, forKey: key, at: date)
+            }
         } catch {
+            try? await sessionTokenStore.setHomelabSecrets(nil, accountID: slot)
             throw VaultCoreError.map(error)
         }
+        try? await sessionTokenStore.setHomelabSecrets(nil, accountID: previous)
     }
 
     // MARK: - Shared Account & Client Resolution Helpers
@@ -896,8 +926,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         guard let serverURL = accountRow.serverURL, !serverURL.isEmpty else {
             throw VaultCoreError.invalidInput("Account is missing a server URL.")
         }
-        let publicConfig = await loadStoredHomelabPublicConfig(accountID: accountRow.id)
-        let secrets = (try? await sessionTokenStore.homelabSecrets(accountID: accountRow.id)) ?? HomelabSecretBundle()
+        let (publicConfig, secrets) = try await activeNetworkConfig(accountID: accountRow.id)
         return try makeServerEnvironment(
             serverURL: serverURL,
             identityURL: accountRow.identityURL,
@@ -923,8 +952,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
 
         let client = apiClientFactory(environment, authMiddleware)
         await wireRefreshHandler(on: client)
-        await engine.installAPIClient(client, environment: environment)
-        return client
+        return try await engine.installClientIfAbsent(client, environment: environment)
     }
 
     nonisolated func syncEngine(for accountID: String) async throws -> SyncEngine {
@@ -943,10 +971,11 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
             keyring: keyring,
             mutationCoordinator: acctEngine.mutationCoordinator,
             identityPublisher: identityCoordinator.publisher(for: accountID),
+            managedProjections: true,
+            boundSubject: try await database.remoteUserID(for: accountID),
             now: now
         )
-        await acctEngine.installSyncEngine(engine, environment: environment)
-        return engine
+        return try await acctEngine.installSyncEngine(engine, environment: environment)
     }
 
     nonisolated func wireRefreshHandler(on client: BitwardenAPIClient) async {
@@ -1026,6 +1055,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
             generation: postGeneration,
             issuedAt: now()
         )
+        guard try await database.accepts(lease) else { throw VaultCoreError.locked }
         await engine.setSessionLease(lease)
         await authMiddleware.registerLease(accountID: accountID, lease: lease)
         return lease

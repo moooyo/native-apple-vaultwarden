@@ -88,8 +88,11 @@ extension VaultDatabase {
             dirtyByAccount[row.accountID] = targets
         }
 
+        let ids = Dictionary(grouping: rows, by: \.accountID)
         for (accountID, targets) in dirtyByAccount {
-            try bumpVaultRevisionInCurrentTransaction(accountID: accountID, dirtyTargets: targets)
+            try bumpVaultRevisionInCurrentTransaction(
+                accountID: accountID, dirtyTargets: targets, changedIDs: ids[accountID]?.map(\.id) ?? []
+            )
         }
     }
 
@@ -162,7 +165,7 @@ extension VaultDatabase {
             }
             try bumpVaultRevisionInCurrentTransaction(
                 accountID: accountID,
-                dirtyTargets: .allCipherProjections
+                dirtyTargets: .allCipherProjections, changedIDs: [id]
             )
         }
     }
@@ -205,7 +208,7 @@ extension VaultDatabase {
         }
         try bumpVaultRevisionInCurrentTransaction(
             accountID: accountID,
-            dirtyTargets: .allCipherProjections
+            dirtyTargets: .allCipherProjections, changedIDs: [id]
         )
     }
 
@@ -247,7 +250,7 @@ extension VaultDatabase {
         }
         try bumpVaultRevisionInCurrentTransaction(
             accountID: accountID,
-            dirtyTargets: [.autofillSnapshot]
+            dirtyTargets: [.autofillSnapshot, .osCredentialStore], changedIDs: [id]
         )
     }
 
@@ -312,6 +315,10 @@ extension VaultDatabase {
     }
 
     /// Returns all folders for `accountID` ordered by revision date descending.
+    func exportSourceRows(accountID: String) throws -> ([CipherRow], [FolderRow]) {
+        try (ciphers(accountID: accountID, scope: .all), folders(accountID: accountID))
+    }
+
     public func folders(accountID: String) throws -> [FolderRow] {
         let sql = """
         SELECT id, account_id, enc_name, revision_date
@@ -334,6 +341,14 @@ extension VaultDatabase {
     }
 
     /// Fetches a single folder row scoped to `accountID`.
+    func resolveFolderID(_ id: String?, accountID: String) throws -> String? {
+        guard let id else { return nil }
+        let stmt = try prepare("SELECT server_id FROM folder_alias WHERE account_id = ? AND local_id = ?;")
+        try stmt.bind(accountID, at: 1)
+        try stmt.bind(id, at: 2)
+        return try stmt.step() == .row ? stmt.text(at: 0) : id
+    }
+
     public func folder(id: String, accountID: String) throws -> FolderRow? {
         let sql = """
         SELECT id, account_id, enc_name, revision_date

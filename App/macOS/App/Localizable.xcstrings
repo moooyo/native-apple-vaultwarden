@@ -1,6 +1,182 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "Unable to verify staged AutoFill saves. Open and unlock to review.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unable to verify staged AutoFill saves. Open and unlock to review."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法确认自动填充的暂存状态。请打开并解锁以检查。"
+          }
+        }
+      }
+    },
+    "Saved by AutoFill on this device. Importing into your vault.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved by AutoFill on this device. Importing into your vault."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动填充已保存到本设备，正在导入保险库。"
+          }
+        }
+      }
+    },
+    "Open and unlock to finish saving.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open and unlock to finish saving."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请打开并解锁以完成保存。"
+          }
+        }
+      }
+    },
+    "Staged AutoFill data needs attention.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Staged AutoFill data needs attention."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂存的自动填充数据需要处理。"
+          }
+        }
+      }
+    },
+    "Imported %lld AutoFill item(s) and synced.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Imported %lld AutoFill item(s) and synced."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已导入并同步 %lld 条自动填充记录。"
+          }
+        }
+      }
+    },
+    "Saved %lld AutoFill item(s) on this device. Waiting for server confirmation.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved %lld AutoFill item(s) on this device. Waiting for server confirmation."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已在本机保存 %lld 条自动填充记录，正在等待服务器确认。"
+          }
+        }
+      }
+    },
+    "Saved %lld AutoFill item(s) on this device. %lld staged item(s) remaining.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved %lld AutoFill item(s) on this device. %lld staged item(s) remaining."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已在本机保存 %lld 条自动填充记录，仍有 %lld 条待导入。"
+          }
+        }
+      }
+    },
+    "AutoFill handoff needs attention.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AutoFill handoff needs attention."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动填充交接需要处理。"
+          }
+        }
+      }
+    },
+    "Saved %lld AutoFill item(s) on this device.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved %lld AutoFill item(s) on this device."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已在本机保存 %lld 条自动填充记录。"
+          }
+        }
+      }
+    },
+    "Sync needs attention": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sync needs attention"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同步需要处理"
+          }
+        }
+      }
+    },
+    "Saved on this device. Waiting for server confirmation.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved on this device. Waiting for server confirmation."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已保存到本设备，等待服务器确认。"
+          }
+        }
+      }
+    },
     "%lld Items Selected": {
       "extractionState": "manual",
       "localizations": {

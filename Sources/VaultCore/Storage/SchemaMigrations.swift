@@ -5,7 +5,7 @@ import VaultPrimitives
 /// Deterministic `PRAGMA user_version`-driven schema migration engine for `VaultDatabase`.
 public enum SchemaMigrations {
     /// Current schema version expected by `VaultStorage`.
-    public static let currentVersion: Int = 8
+    public static let currentVersion: Int = 9
 
     /// Reads the database's `PRAGMA user_version`.
     static func userVersion(of db: OpaquePointer) throws -> Int {
@@ -60,6 +60,8 @@ public enum SchemaMigrations {
                 try applyV7Schema(db)
             case 8:
                 try applyV8Schema(db)
+            case 9:
+                try applyV9Schema(db)
             default:
                 throw VaultStorageError.migrationFailed(version, "Unknown migration version \(version)")
             }
@@ -490,5 +492,76 @@ public enum SchemaMigrations {
         );
         """
         try VaultDatabase.exec(db, ddl)
+    }
+
+    // Keep existing local primary keys and all encrypted payloads in place. New accounts
+    // get independently allocated IDs. Never combine subjects across server profiles.
+    private static func applyV9Schema(_ db: OpaquePointer) throws {
+        try VaultDatabase.exec(db, """
+        CREATE TABLE server_profile (
+            id TEXT PRIMARY KEY NOT NULL,
+            base_url TEXT NOT NULL,
+            identity_url TEXT NOT NULL,
+            api_url TEXT NOT NULL,
+            UNIQUE(base_url, identity_url, api_url)
+        );
+        CREATE TABLE account_binding (
+            local_id TEXT PRIMARY KEY NOT NULL,
+            profile_id TEXT NOT NULL REFERENCES server_profile(id),
+            remote_id TEXT NOT NULL,
+            UNIQUE(profile_id, remote_id)
+        );
+        INSERT INTO server_profile (id, base_url, identity_url, api_url)
+        SELECT lower(hex(randomblob(16))), base, auth, api FROM (
+            SELECT DISTINCT rtrim(server_url, '/') AS base,
+                   coalesce(rtrim(nullif(identity_url, ''), '/'), rtrim(server_url, '/') || '/identity') AS auth,
+                   coalesce(rtrim(nullif(api_url, ''), '/'), rtrim(server_url, '/') || '/api') AS api
+            FROM account WHERE server_url IS NOT NULL
+        );
+        INSERT INTO account_binding (local_id, profile_id, remote_id)
+        SELECT a.id, p.id, a.id FROM account a JOIN server_profile p
+          ON p.base_url = rtrim(a.server_url, '/')
+         AND p.identity_url = coalesce(rtrim(nullif(a.identity_url, ''), '/'), p.base_url || '/identity')
+         AND p.api_url = coalesce(rtrim(nullif(a.api_url, ''), '/'), p.base_url || '/api');
+        CREATE TRIGGER forget_binding AFTER DELETE ON account BEGIN
+            DELETE FROM account_binding WHERE local_id = old.id;
+        END;
+        CREATE TABLE import_folder_receipt (
+            account_id TEXT NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+            receipt_id TEXT NOT NULL,
+            local_id TEXT NOT NULL,
+            PRIMARY KEY(account_id, receipt_id)
+        ) WITHOUT ROWID;
+        CREATE TABLE command_attempt (
+            command_id INTEGER PRIMARY KEY REFERENCES outbox(id) ON DELETE CASCADE,
+            attempt_id TEXT NOT NULL, attempt_count INTEGER NOT NULL,
+            state TEXT NOT NULL CHECK(state IN ('inFlight', 'retryScheduled', 'uncertain')),
+            next_attempt_at REAL
+        );
+        CREATE TABLE removal_cleanup (local_id TEXT PRIMARY KEY NOT NULL);
+        CREATE TABLE send_alias (
+            account_id TEXT NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+            local_id TEXT NOT NULL,
+            server_id TEXT NOT NULL,
+            PRIMARY KEY(account_id, local_id), UNIQUE(account_id, server_id)
+        ) WITHOUT ROWID;
+        CREATE TABLE folder_alias (
+            account_id TEXT NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+            local_id TEXT NOT NULL,
+            server_id TEXT NOT NULL,
+            PRIMARY KEY(account_id, local_id)
+        ) WITHOUT ROWID;
+        CREATE UNIQUE INDEX IF NOT EXISTS cipher_remote_binding ON entity_id_alias(account_id, server_id);
+        CREATE UNIQUE INDEX folder_remote_binding ON folder_alias(account_id, server_id);
+        CREATE TABLE projection_change (
+            account_id TEXT NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+            target TEXT NOT NULL,
+            revision INTEGER NOT NULL,
+            cipher_id TEXT NOT NULL,
+            PRIMARY KEY(account_id, target, cipher_id)
+        ) WITHOUT ROWID;
+        CREATE INDEX projection_change_range ON projection_change(account_id, target, revision);
+        DELETE FROM projection_cursor WHERE target IN ('autofill_snapshot', 'os_credential_store');
+        """)
     }
 }

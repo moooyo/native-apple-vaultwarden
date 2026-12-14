@@ -446,6 +446,14 @@ private struct IOSSessionRouterView: View {
                         await sessionModel.signOut(accountID: account.id)
                     }
                 }
+                .safeAreaInset(edge: .bottom) {
+                    if let message = root.pendingAutoFillPromptMessage {
+                        Label(message, systemImage: "tray.and.arrow.down")
+                            .font(.callout)
+                            .multilineTextAlignment(.center)
+                            .padding()
+                    }
+                }
                 .id(account.id)
                 .zIndex(2)
                 .transition(VaultMotion.unlockExitTransition(reduceMotion: reduceMotion))

@@ -347,7 +347,13 @@ public struct PlaintextPasswordHistory: Codable, Sendable, Equatable, Hashable {
 /// Decrypted Bitwarden Send for UI inspection and management.
 public struct PlaintextSend: Identifiable, Codable, Sendable, Equatable, Hashable {
     public var id: String
-    public var accessID: String
+    public var accessID: String {
+        didSet {
+            if accessID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                shareURL = nil
+            }
+        }
+    }
     public var type: SendType
     public var name: String
     public var notes: String?
@@ -365,7 +371,36 @@ public struct PlaintextSend: Identifiable, Codable, Sendable, Equatable, Hashabl
     public var revisionDate: Date
     public var expirationDate: Date?
     public var deletionDate: Date
-    public var shareURL: String?
+    public var shareURL: String? {
+        didSet {
+            if !publicationState.allowsSharing
+                || accessID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if shareURL != nil {
+                    shareURL = nil
+                }
+            }
+        }
+    }
+    public var publicationState: SendPublicationState {
+        didSet {
+            if !publicationState.allowsSharing {
+                shareURL = nil
+            }
+        }
+    }
+    public var pendingIssue: OutboxIssue?
+    public var localCommitReceipt: SendLocalCommitReceipt?
+
+    /// Returns `true` strictly when this Send has a server-confirmed `accessID`, a non-empty
+    /// `shareURL`, and a publication state that allows sharing.
+    public var hasConfirmedShareLink: Bool {
+        guard publicationState.allowsSharing else { return false }
+        guard !accessID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        guard let url = shareURL?.trimmingCharacters(in: .whitespacesAndNewlines), !url.isEmpty else {
+            return false
+        }
+        return true
+    }
 
     public init(
         id: String,
@@ -387,7 +422,10 @@ public struct PlaintextSend: Identifiable, Codable, Sendable, Equatable, Hashabl
         revisionDate: Date,
         expirationDate: Date? = nil,
         deletionDate: Date,
-        shareURL: String? = nil
+        shareURL: String? = nil,
+        publicationState: SendPublicationState = .published,
+        pendingIssue: OutboxIssue? = nil,
+        localCommitReceipt: SendLocalCommitReceipt? = nil
     ) {
         self.id = id
         self.accessID = accessID
@@ -408,7 +446,95 @@ public struct PlaintextSend: Identifiable, Codable, Sendable, Equatable, Hashabl
         self.revisionDate = revisionDate
         self.expirationDate = expirationDate
         self.deletionDate = deletionDate
-        self.shareURL = shareURL
+        self.publicationState = publicationState
+        self.pendingIssue = pendingIssue
+        self.localCommitReceipt = localCommitReceipt
+        let trimmedAccessID = accessID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if publicationState.allowsSharing, !trimmedAccessID.isEmpty {
+            self.shareURL = shareURL
+        } else {
+            self.shareURL = nil
+        }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case accessID
+        case type
+        case name
+        case notes
+        case text
+        case textHidden
+        case fileID
+        case fileName
+        case fileSize
+        case fileSizeName
+        case hasPassword
+        case maxAccessCount
+        case accessCount
+        case disabled
+        case hideEmail
+        case revisionDate
+        case expirationDate
+        case deletionDate
+        case shareURL
+        case publicationState
+        case pendingIssue
+        case localCommitReceipt
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try container.decode(String.self, forKey: .id)
+        let accessID = try container.decode(String.self, forKey: .accessID)
+        let type = try container.decode(SendType.self, forKey: .type)
+        let name = try container.decode(String.self, forKey: .name)
+        let notes = try container.decodeIfPresent(String.self, forKey: .notes)
+        let text = try container.decodeIfPresent(String.self, forKey: .text)
+        let textHidden = try container.decodeIfPresent(Bool.self, forKey: .textHidden) ?? false
+        let fileID = try container.decodeIfPresent(String.self, forKey: .fileID)
+        let fileName = try container.decodeIfPresent(String.self, forKey: .fileName)
+        let fileSize = try container.decodeIfPresent(String.self, forKey: .fileSize)
+        let fileSizeName = try container.decodeIfPresent(String.self, forKey: .fileSizeName)
+        let hasPassword = try container.decodeIfPresent(Bool.self, forKey: .hasPassword) ?? false
+        let maxAccessCount = try container.decodeIfPresent(Int.self, forKey: .maxAccessCount)
+        let accessCount = try container.decodeIfPresent(Int.self, forKey: .accessCount) ?? 0
+        let disabled = try container.decodeIfPresent(Bool.self, forKey: .disabled) ?? false
+        let hideEmail = try container.decodeIfPresent(Bool.self, forKey: .hideEmail) ?? false
+        let revisionDate = try container.decode(Date.self, forKey: .revisionDate)
+        let expirationDate = try container.decodeIfPresent(Date.self, forKey: .expirationDate)
+        let deletionDate = try container.decode(Date.self, forKey: .deletionDate)
+        let rawShareURL = try container.decodeIfPresent(String.self, forKey: .shareURL)
+        let publicationState = try container.decodeIfPresent(SendPublicationState.self, forKey: .publicationState)
+            ?? .published
+        let pendingIssue = try container.decodeIfPresent(OutboxIssue.self, forKey: .pendingIssue)
+        let localCommitReceipt = try container.decodeIfPresent(SendLocalCommitReceipt.self, forKey: .localCommitReceipt)
+
+        self.init(
+            id: id,
+            accessID: accessID,
+            type: type,
+            name: name,
+            notes: notes,
+            text: text,
+            textHidden: textHidden,
+            fileID: fileID,
+            fileName: fileName,
+            fileSize: fileSize,
+            fileSizeName: fileSizeName,
+            hasPassword: hasPassword,
+            maxAccessCount: maxAccessCount,
+            accessCount: accessCount,
+            disabled: disabled,
+            hideEmail: hideEmail,
+            revisionDate: revisionDate,
+            expirationDate: expirationDate,
+            deletionDate: deletionDate,
+            shareURL: rawShareURL,
+            publicationState: publicationState,
+            pendingIssue: pendingIssue,
+            localCommitReceipt: localCommitReceipt
+        )
     }
 }
 

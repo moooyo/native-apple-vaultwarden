@@ -105,9 +105,25 @@ public enum OpenVaultConstants {
 
     /// Shared `UserDefaults` preference keys and helpers.
     public enum Preference {
-        public static let copyCodeAfterFill = "openvault.autofill.copyCode"
-        public static let autoFillIndependentBiometric = "openvault.autofill.independentBiometric"
-        public static let autoFillConditionalPasskeyUpgrade = "openvault.autofill.conditionalPasskeyUpgrade"
+        private static let providerPolicyKey = "openvault.autofill.policy.v1"
+
+        private struct ProviderPolicy: Codable {
+            let revision: UInt64
+            let copyCode: Bool
+            let conditionalUpgrade: Bool
+        }
+
+        package static func publishProviderPolicy(revision: UInt64, copyCode: Bool, conditionalUpgrade: Bool,
+                                                  in defaults: UserDefaults) throws {
+            let policy = ProviderPolicy(revision: revision, copyCode: copyCode, conditionalUpgrade: conditionalUpgrade)
+            defaults.set(try JSONEncoder().encode(policy), forKey: providerPolicyKey)
+        }
+
+        private static func providerPolicy(in defaults: UserDefaults) -> ProviderPolicy? {
+            guard let data = defaults.data(forKey: providerPolicyKey) else { return nil }
+            return try? JSONDecoder().decode(ProviderPolicy.self, from: data)
+        }
+
         public static let clipboardTimeout = "openvault.security.clipboardTimeout"
         public static let autoLockPolicy = "openvault.security.autoLockPolicy"
         public static let timeoutAction = "openvault.security.timeoutAction"
@@ -122,15 +138,12 @@ public enum OpenVaultConstants {
             return .standard
         }
 
-        public static func isIndependentBiometricAutoFillEnabled(in defaults: UserDefaults = defaults) -> Bool {
-            defaults.bool(forKey: autoFillIndependentBiometric)
+        public static func shouldCopyCodeAfterFill(in defaults: UserDefaults = defaults) -> Bool {
+            providerPolicy(in: defaults)?.copyCode == true
         }
 
         public static func isConditionalPasskeyUpgradeEnabled(in defaults: UserDefaults = defaults) -> Bool {
-            if defaults.object(forKey: autoFillConditionalPasskeyUpgrade) == nil {
-                return true
-            }
-            return defaults.bool(forKey: autoFillConditionalPasskeyUpgrade)
+            providerPolicy(in: defaults)?.conditionalUpgrade == true
         }
 
         public static func clipboardLifetime(in defaults: UserDefaults) -> TimeInterval? {

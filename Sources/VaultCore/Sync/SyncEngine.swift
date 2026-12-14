@@ -209,6 +209,16 @@ public actor SyncEngine {
     let keyring: VaultKeyring
     let mutationCoordinator: VaultMutationCoordinator
     let identityPublisher: any CredentialIdentityPublishing
+    let managedProjections: Bool
+    private let boundSubject: String?
+
+    /// Standalone engines use the wire subject directly. The host injects its
+    /// profile-scoped binding before creating a managed engine.
+    func protocolSubject(for accountID: String) async throws -> String {
+        if let boundSubject { return boundSubject }
+        if managedProjections { return try await database.remoteUserID(for: accountID) }
+        return accountID
+    }
     let nowProvider: @Sendable () -> Date
 
     /// Serializes calls to `identityPublisher` and cache updates without blocking
@@ -264,6 +274,8 @@ public actor SyncEngine {
         keyring: VaultKeyring,
         mutationCoordinator: VaultMutationCoordinator = VaultMutationCoordinator(),
         identityPublisher: any CredentialIdentityPublishing = NoopCredentialIdentityPublisher(),
+        managedProjections: Bool = false,
+        boundSubject: String? = nil,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.api = api
@@ -271,6 +283,8 @@ public actor SyncEngine {
         self.keyring = keyring
         self.mutationCoordinator = mutationCoordinator
         self.identityPublisher = identityPublisher
+        self.managedProjections = managedProjections
+        self.boundSubject = boundSubject
         self.nowProvider = now
     }
 
@@ -366,9 +380,10 @@ public actor SyncEngine {
             excludeDomains: false
         )
 
-        guard syncResponse.profile.id == accountID else {
+        let remoteSubject = try await protocolSubject(for: accountID)
+        guard syncResponse.profile.id == remoteSubject else {
             throw SyncError.profileAccountMismatch(
-                expected: accountID,
+                expected: remoteSubject,
                 actual: syncResponse.profile.id
             )
         }
@@ -565,7 +580,7 @@ public actor SyncEngine {
 
         let syncStateRow = SyncStateRow(
             accountID: accountID,
-            lastRevisionDate: revisionDateString,
+            lastRevisionDate: droppedMessages.isEmpty ? revisionDateString : nil,
             lastSecurityStamp: syncResponse.profile.securityStamp,
             lastFullSyncAt: BitwardenJSON.formatISO8601Date(nowProvider())
         )
@@ -583,6 +598,7 @@ public actor SyncEngine {
         }
 
         // Short Read-Execute-CAS commit via VaultMutationCoordinator into ONE atomic transaction.
+        let expectedSessionID = managedProjections ? lease.sessionID : nil
         let commitMetrics = try await mutationCoordinator.run { [
             database,
             preparedCiphersByID,
@@ -595,6 +611,7 @@ public actor SyncEngine {
             sendsToCache,
             syncStateRow,
             cleanCipherListing,
+            cleanFolderListing,
             suppressOmissionDeletes,
             isUnlocked,
             existingSyncState,
@@ -636,7 +653,6 @@ public actor SyncEngine {
             // Reconcile `.unconfirmedCreate` outbox rows only on a clean full listing
             // with a unique exact-ciphertext match.
             var reconciliations: [SyncUnconfirmedCreateReconciliation] = []
-            var reconciledServerIDs = Set<String>()
             var reconciledLocalIDs = Set<String>()
 
             if cleanCipherListing {
@@ -647,7 +663,6 @@ public actor SyncEngine {
                 )
                 reconciliations = matches
                 for match in matches {
-                    reconciledServerIDs.insert(match.serverCipher.id)
                     reconciledLocalIDs.insert(match.localEntityID)
                 }
             }
@@ -657,16 +672,16 @@ public actor SyncEngine {
             var batchAttachments: [String: [AttachmentRow]] = [:]
             var batchBlindIndexes: [String: [BlindIndexEntry]] = [:]
 
+            let successors = Set(liveOutbox.filter { $0.entityType == .cipher && $0.opType == .update }.map(\.entityID))
+            let tombstones = Set(liveOutbox.filter { $0.entityType == .cipher && $0.opType == .delete }.map(\.entityID))
+            let sourceByServerID = Dictionary(uniqueKeysWithValues: reconciliations.map { ($0.serverCipher.id, $0.localEntityID) })
             for (cipherID, entry) in preparedCiphersByID {
-                if reconciledServerIDs.contains(cipherID) {
-                    // Reconciled ciphers are upserted by `finalizeOutboxWriteInCurrentTransaction`;
-                    // attach their server attachments and blind indexes in the same transaction.
-                    if let att = attachmentsByCipherID[cipherID] {
-                        batchAttachments[cipherID] = att
-                    }
-                    if let indexes = blindIndexesByCipherID[cipherID] {
-                        batchBlindIndexes[cipherID] = indexes
-                    }
+                if let source = sourceByServerID[cipherID] {
+                    // The create can confirm after local deletion. Do not recreate its
+                    // indexes or attachments when only a tombstone remains.
+                    guard !tombstones.contains(source) else { continue }
+                    batchAttachments[cipherID] = attachmentsByCipherID[cipherID]
+                    if !successors.contains(source) { batchBlindIndexes[cipherID] = blindIndexesByCipherID[cipherID] }
                     continue
                 }
                 if pendingCipherIDs.contains(cipherID) {
@@ -729,7 +744,13 @@ public actor SyncEngine {
                 syncState: syncStateRow
             )
 
-            try await database.applySyncBatch(batch)
+            try await database.inTransaction { db in
+                if expectedSessionID != nil, try !db.accepts(lease) { throw VaultCoreError.locked }
+                try db.applySyncBatch(batch, expectedSessionID: expectedSessionID)
+                if cleanFolderListing {
+                    try db.reconcileFolderCreates(accountID: accountID, remote: Array(folderRowsByID.values))
+                }
+            }
 
             // Detect concurrent remote edits, revoked edit permissions, lifecycle transitions
             // (trash/restore or archive/unarchive), or remote deletion BEFORE flushing queued
@@ -740,7 +761,11 @@ public actor SyncEngine {
             // When the vault is unlocked and a common-ancestor `basePayloadJSON` was captured,
             // defer pure revision-advance conflicts to field-level 3-way merge outside the DB lock.
             var mergeCandidates: [MergeCandidate] = []
+            let waitingForCreate = Set(liveOutbox.compactMap { row in
+                row.entityType == .cipher && row.opType == .create ? row.entityID : nil
+            })
             for row in liveOutbox where row.entityType == .cipher && row.opType == .update && row.issue == nil {
+                guard !waitingForCreate.contains(row.entityID) else { continue }
                 let authoritativeFolderID = try? await database.outboxFolderID(
                     id: row.id,
                     accountID: accountID
@@ -860,12 +885,12 @@ public actor SyncEngine {
             )
         } catch {
             // Ensure AutoFill reflects the committed sync batch even if a subsequent flush fails.
-            await publishAllIdentities(accountID: accountID)
+            if !managedProjections { await publishAllIdentities(accountID: accountID) }
             throw error
         }
 
         // Publish AutoFill credential identities (replaceAll on first init, incremental diff thereafter).
-        await publishAllIdentities(accountID: accountID)
+        if !managedProjections { await publishAllIdentities(accountID: accountID) }
 
         return SyncOutcome(
             skippedUnchanged: false,
@@ -958,6 +983,7 @@ public actor SyncEngine {
             let localArchivedDate: Date?
         }
 
+        let expectedSessionID = managedProjections ? lease.sessionID : nil
         let mergeCandidate: SingleMergeCandidate? = try await mutationCoordinator.run { [
             database,
             row,
@@ -978,7 +1004,10 @@ public actor SyncEngine {
                     attachmentsByCipherID: [cipher.id: attachments],
                     blindIndexesByCipherID: blindIndexes.map { [cipher.id: $0] } ?? [:]
                 )
-                try await database.applySyncBatch(batch)
+                try await database.inTransaction { db in
+                    if expectedSessionID != nil, try !db.accepts(lease) { throw VaultCoreError.locked }
+                    try db.applySyncBatch(batch, expectedSessionID: expectedSessionID)
+                }
                 return nil
             }
 
@@ -1047,10 +1076,9 @@ public actor SyncEngine {
             )
         }
 
-        await publishIncrementalDiff(
-            accountID: accountID,
-            changedCipherIDs: [cipher.id]
-        )
+        if !managedProjections {
+            await publishIncrementalDiff(accountID: accountID, changedCipherIDs: [cipher.id])
+        }
 
         return true
     }

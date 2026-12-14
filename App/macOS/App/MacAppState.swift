@@ -173,6 +173,22 @@ final class MacAppState {
     var deletingFolder: FolderSummary?
     var archivedCount: Int { vaultListModel.archivedCount }
     var trashedCount: Int { vaultListModel.trashedCount }
+    var pendingAutoFillSaveCount: Int { syncModel.pendingAutoFillStatus.pendingEventCount }
+    var pendingAutoFillPromptMessage: String? {
+        if syncModel.isAutoFillStatusIndeterminate {
+            return localized("Unable to verify staged AutoFill saves. Open and unlock to review.")
+        }
+        if syncModel.pendingAutoFillStatus.hasPendingEvents {
+            if case .unlocked = sessionModel.phase {
+                return localized("Saved by AutoFill on this device. Importing into your vault.")
+            }
+            return localized("Open and unlock to finish saving.")
+        }
+        if syncModel.pendingAutoFillStatus.hasQuarantinedEvents {
+            return localized("Staged AutoFill data needs attention.")
+        }
+        return nil
+    }
     var resultToastMessage: String?
     var editCommandTrigger: Int = 0
     var infoCommandTrigger: Int = 0
@@ -303,15 +319,61 @@ final class MacAppState {
     }
 
     private func drainAutoFillHandoffsOnForeground() async {
-        guard case .unlocked(let account) = sessionModel.phase else { return }
-        let drained = (try? await core.drainPasskeyHandoffs(accountID: account.id)) ?? 0
-        if drained > 0 {
-            await applySidebarSelection(
-                sidebarSelection ?? .allItems,
+        switch sessionModel.phase {
+        case .unlocked(let account):
+            await drainAutoFillHandoffsIfUnlocked(
                 accountID: account.id,
-                forceReload: true
+                queueSyncAfterImport: true,
+                showToast: true
             )
-            await refreshRecentActiveSummaries(accountID: account.id)
+        case .locked(let account):
+            _ = await syncModel.refreshPendingAutoFillHandoffs(
+                accountID: account.id,
+                isAccountLocked: true
+            )
+        case .signedOut, .loading:
+            break
+        }
+    }
+
+    private func drainAutoFillHandoffsIfUnlocked(
+        accountID: String,
+        queueSyncAfterImport: Bool,
+        showToast: Bool
+    ) async {
+        guard case .unlocked(let account) = sessionModel.phase,
+              account.id == accountID else {
+            return
+        }
+        let drained = (try? await syncModel.drainPasskeyHandoffs(
+            accountID: accountID,
+            queueSyncAfterImport: queueSyncAfterImport
+        )) ?? 0
+        guard drained > 0,
+              case .unlocked(let current) = sessionModel.phase,
+              current.id == accountID else {
+            return
+        }
+
+        await applySidebarSelection(
+            sidebarSelection ?? .allItems,
+            accountID: accountID,
+            forceReload: true
+        )
+        await refreshRecentActiveSummaries(accountID: accountID)
+
+        guard showToast else { return }
+        switch syncModel.lastHandoffOutcome {
+        case .importedAndSynced(let count):
+            showResultToast(localized("Imported \(count) AutoFill item(s) and synced."))
+        case .importedPendingSync(let count, _):
+            showResultToast(localized("Saved \(count) AutoFill item(s) on this device. Waiting for server confirmation."))
+        case .stagedRemaining(let imported, let pending, _):
+            showResultToast(localized("Saved \(imported) AutoFill item(s) on this device. \(pending) staged item(s) remaining."))
+        case .needsAttention:
+            showResultToast(localized("AutoFill handoff needs attention."))
+        case .waitingForUnlock, .none:
+            showResultToast(localized("Saved \(drained) AutoFill item(s) on this device."))
         }
     }
 
@@ -440,10 +502,27 @@ final class MacAppState {
                 self.lockVault()
             }
             await settingsModel.loadStatus(for: account)
-            await applySidebarSelection(sidebarSelection ?? .allItems, accountID: account.id)
+            // Drain staged AutoFill saves into SQLCipher + outbox before loading the list and
+            // kicking off initial auto-sync so newly imported saves appear and flush immediately.
+            let initialDrained = (try? await syncModel.drainPasskeyHandoffs(
+                accountID: account.id,
+                queueSyncAfterImport: false
+            )) ?? 0
+            guard case .unlocked(let current) = sessionModel.phase,
+                  current.id == account.id else {
+                return
+            }
+            await applySidebarSelection(
+                sidebarSelection ?? .allItems,
+                accountID: account.id,
+                forceReload: initialDrained > 0
+            )
             await refreshRecentActiveSummaries(accountID: account.id)
             await syncModel.loadOutbox(accountID: account.id)
-            _ = try? await core.drainPasskeyHandoffs(accountID: account.id)
+            guard case .unlocked(let stillCurrent) = sessionModel.phase,
+                  stillCurrent.id == account.id else {
+                return
+            }
             inboxWatcher.watch(accountID: account.id) { [weak self] _ in
                 await self?.drainAutoFillHandoffsOnForeground()
             }
@@ -462,6 +541,10 @@ final class MacAppState {
             lastAutoSyncedGeneration = nil
             _ = unlockViewModel(for: account)
             await settingsModel.loadStatus(for: account)
+            _ = await syncModel.refreshPendingAutoFillHandoffs(
+                accountID: account.id,
+                isAccountLocked: true
+            )
 
         case .signedOut, .loading:
             inboxWatcher.stop()
@@ -505,7 +588,11 @@ final class MacAppState {
                 forceReload: true
             )
             await self.refreshRecentActiveSummaries(accountID: accountID)
-            _ = try? await self.core.drainPasskeyHandoffs(accountID: accountID)
+            await self.drainAutoFillHandoffsIfUnlocked(
+                accountID: accountID,
+                queueSyncAfterImport: true,
+                showToast: false
+            )
         }
     }
 
@@ -824,13 +911,23 @@ final class MacAppState {
         guard case .unlocked(let account) = sessionModel.phase else { return }
         Task {
             do {
+                _ = try? await syncModel.drainPasskeyHandoffs(
+                    accountID: account.id,
+                    queueSyncAfterImport: false
+                )
                 _ = try await syncModel.sync(accountID: account.id, forceFullSync: false)
                 await vaultListModel.load(accountID: account.id)
                 await refreshRecentActiveSummaries(accountID: account.id)
                 if sidebarSelection == .codes {
                     await codesModel.load(accountID: account.id)
                 }
-                showResultToast(localized("Synced"))
+                if syncModel.hasOutboxIssues {
+                    showResultToast(localized("Sync needs attention"))
+                } else if syncModel.hasPendingServerDelivery {
+                    showResultToast(localized("Saved on this device. Waiting for server confirmation."))
+                } else {
+                    showResultToast(localized("Synced"))
+                }
             } catch {
                 showResultToast(error.localizedDescription)
             }

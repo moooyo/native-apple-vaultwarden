@@ -228,7 +228,7 @@ public struct UnlockScreen: View {
             }
         } message: {
             Text(
-                "Signing out removes the locally cached vault and encryption keys for \(viewModel.account.email) from this device.",
+                "Signing out ends access to \(viewModel.account.email) on this device. Encrypted data and pending changes are kept until you sign in again.",
                 bundle: .module
             )
         }

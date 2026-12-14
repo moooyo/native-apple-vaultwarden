@@ -159,6 +159,9 @@ struct LiveVaultwardenIntegrationTests {
             fileURL: nil
         )
         #expect(textSend.hasPassword)
+        _ = try await harness.container.sync(accountID: account.id, forceFullSync: true)
+        let published = try #require(try await harness.container.listSends(accountID: account.id).first { $0.id == textSend.id })
+        #expect(published.hasConfirmedShareLink)
         let clearedPasswordSend = try await harness.container.removeSendPassword(
             accountID: account.id,
             sendID: textSend.id
@@ -185,6 +188,9 @@ struct LiveVaultwardenIntegrationTests {
 
         try await harness.container.deleteSend(accountID: account.id, sendID: textSend.id)
         try await harness.container.deleteSend(accountID: account.id, sendID: fileSend.id)
+        _ = try await harness.container.sync(accountID: account.id, forceFullSync: true)
+        #expect(try await harness.container.pendingChanges(accountID: account.id).isEmpty)
+        #expect(try await harness.container.listSends(accountID: account.id).isEmpty)
 
         // 7. Health report & password-protected encrypted export.
         let report = try await harness.container.healthReport(accountID: account.id)
@@ -333,12 +339,14 @@ struct LiveVaultwardenIntegrationTests {
             )
         )
 
+        _ = try await clientB.container.sync(accountID: accountB.id, forceFullSync: true)
+        let wireID = try await clientB.database.resolveCipherID(remoteCreated.id, accountID: accountB.id)
         // Wait up to 10 seconds for Client A to auto-sync via push without manual sync().
         let deadline = ContinuousClock.now + .seconds(10)
         var syncedViaPush = false
         while ContinuousClock.now < deadline {
             let snap = try await clientA.container.vaultSnapshot(accountID: accountA.id, scope: .active)
-            if snap.summaries.contains(where: { $0.id == remoteCreated.id && $0.name == "Pushed Over SignalR!" }) {
+            if snap.summaries.contains(where: { $0.id == wireID && $0.name == "Pushed Over SignalR!" }) {
                 syncedViaPush = true
                 break
             }
@@ -397,6 +405,8 @@ struct LiveVaultwardenIntegrationTests {
                 secureNote: PlaintextSecureNote(type: .generic)
             )
         )
+        _ = try await clientA.container.sync(accountID: accountA.id, forceFullSync: true)
+        let remoteID = try await clientA.database.resolveCipherID(created.id, accountID: accountA.id)
         _ = try await clientB.container.sync(accountID: accountB.id, forceFullSync: true)
 
         // Ensure revisionDate advances strictly on server clock (1s granularity safety).
@@ -406,7 +416,7 @@ struct LiveVaultwardenIntegrationTests {
         _ = try await clientB.container.patchCipher(
             accountID: accountB.id,
             patch: CipherPatch(
-                cipherID: created.id,
+                cipherID: remoteID,
                 name: "Server Winner v2",
                 notes: .replace("Updated remotely by Client B")
             )
@@ -414,9 +424,9 @@ struct LiveVaultwardenIntegrationTests {
 
         // 3. Client A edits OFFLINE (queued into outbox with stale v1 lastKnownRevisionDate)
         //    then syncs -> Vaultwarden rejects stale update and SyncEngine parks `.updateConflict`.
-        let staleRowA = try #require(try await clientA.database.cipher(id: created.id, accountID: accountA.id))
+        let staleRowA = try #require(try await clientA.database.cipher(id: remoteID, accountID: accountA.id))
         let localEditA = PlaintextCipher(
-            id: created.id,
+            id: remoteID,
             type: .secureNote,
             name: "Client A Offline Edit",
             notes: "Edited offline on Client A",
@@ -442,7 +452,7 @@ struct LiveVaultwardenIntegrationTests {
             accountID: accountA.id,
             opType: .update,
             entityType: .cipher,
-            entityID: created.id,
+            entityID: remoteID,
             payloadJSON: try outboxPayloadA.encodedJSON(),
             lastKnownRevisionDate: staleRowA.revisionDate
         ))
@@ -472,12 +482,12 @@ struct LiveVaultwardenIntegrationTests {
         _ = try await clientB.container.sync(accountID: accountB.id, forceFullSync: true)
         _ = try await clientB.container.patchCipher(
             accountID: accountB.id,
-            patch: CipherPatch(cipherID: created.id, name: "Server Winner v3")
+            patch: CipherPatch(cipherID: remoteID, name: "Server Winner v3")
         )
 
-        let staleRowA2 = try #require(try await clientA.database.cipher(id: created.id, accountID: accountA.id))
+        let staleRowA2 = try #require(try await clientA.database.cipher(id: remoteID, accountID: accountA.id))
         let localEditA2 = PlaintextCipher(
-            id: created.id,
+            id: remoteID,
             type: .secureNote,
             name: "Client A Discarded Edit",
             notes: "Initial body",
@@ -503,7 +513,7 @@ struct LiveVaultwardenIntegrationTests {
             accountID: accountA.id,
             opType: .update,
             entityType: .cipher,
-            entityID: created.id,
+            entityID: remoteID,
             payloadJSON: try outboxPayloadA2.encodedJSON(),
             lastKnownRevisionDate: staleRowA2.revisionDate
         ))
@@ -584,7 +594,9 @@ struct LiveVaultwardenIntegrationTests {
             )
         }
 
-        let cipherRow = try #require(try await harness.database.cipher(id: created.id, accountID: account.id))
+        _ = try await harness.container.sync(accountID: account.id, forceFullSync: true)
+        let remoteID = try await harness.database.resolveCipherID(created.id, accountID: account.id)
+        let cipherRow = try #require(try await harness.database.cipher(id: remoteID, accountID: account.id))
         let itemKey: SymmetricCryptoKey?
         if let rawEncKey = cipherRow.encCipherKey, let parsedEncKey = try? EncString(parsing: rawEncKey) {
             itemKey = try await harness.keyring.unwrapCipherKey(parsedEncKey, accountID: account.id)
@@ -616,7 +628,7 @@ struct LiveVaultwardenIntegrationTests {
         let lease = try #require(await harness.authMiddleware.currentLease(accountID: account.id))
 
         let uploadInit = try await client.createAttachment(
-            cipherID: created.id,
+            cipherID: remoteID,
             request: AttachmentUploadRequest(
                 key: wrappedAttachmentKey,
                 fileName: encryptedFileName,
@@ -629,7 +641,7 @@ struct LiveVaultwardenIntegrationTests {
 
         let uploadType = FileUploadType(rawValue: uploadInit.fileUploadType) ?? .direct
         try await client.uploadAttachment(
-            cipherID: created.id,
+            cipherID: remoteID,
             attachmentID: uploadInit.attachmentId,
             fileURL: encFileURL,
             uploadURL: uploadInit.url,
@@ -647,7 +659,7 @@ struct LiveVaultwardenIntegrationTests {
 
         // 4. Fetch download info, download encrypted bytes, decrypt with unwrapped attachment key, and verify byte-exact match.
         let downloadInfo = try await client.attachmentDownloadInfo(
-            cipherID: created.id,
+            cipherID: remoteID,
             attachmentID: uploadInit.attachmentId,
             accountID: account.id,
             lease: lease
@@ -699,7 +711,7 @@ struct LiveVaultwardenIntegrationTests {
 
         // 5. Delete attachment, re-sync, and verify removal.
         try await client.deleteAttachment(
-            cipherID: created.id,
+            cipherID: remoteID,
             attachmentID: uploadInit.attachmentId,
             accountID: account.id,
             lease: lease
@@ -820,14 +832,15 @@ struct LiveVaultwardenIntegrationTests {
             Issue.record("Expected .authenticated after live Vaultwarden approval, got \(approvedPoll)")
             return
         }
-        #expect(requesterAccount.id == approverAccount.id)
+        #expect(requesterAccount.id != approverAccount.id)
+        #expect(requesterAccount.email == approverAccount.email)
         #expect(requesterAccount.isUnlocked)
 
         // 7. Device B syncs from Vaultwarden and decrypts Device A's secret password without ever seeing the master password.
         _ = try await requester.container.sync(accountID: requesterAccount.id, forceFullSync: true)
         let decryptedPassword = try await requester.container.revealSecret(
             accountID: requesterAccount.id,
-            cipherID: createdItem.id,
+            cipherID: try await approver.database.resolveCipherID(createdItem.id, accountID: approverAccount.id),
             field: .password,
             repromptPassword: nil
         )

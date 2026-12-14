@@ -107,10 +107,13 @@ extension VaultDatabase {
     /// unconfirmed create reconciliations, ciphers, visibility/classification updates,
     /// attachments, blind indexes, sends, and sync watermark) inside a single atomic
     /// `BEGIN IMMEDIATE` transaction. Any failure rolls back the entire batch cleanly.
-    public func applySyncBatch(_ batch: SyncBatch) throws {
+    public func applySyncBatch(_ batch: SyncBatch, expectedSessionID: UUID? = nil) throws {
         try validateSyncBatchOwnership(batch)
 
         try transaction {
+            if let expectedSessionID, try session(accountID: batch.accountID)?.sessionID != expectedSessionID {
+                throw VaultStorageError.constraintViolation("The sync session has ended")
+            }
             if let account = batch.account {
                 try upsertAccountsInCurrentTransaction([account])
             }

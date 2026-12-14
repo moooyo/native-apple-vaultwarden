@@ -356,7 +356,8 @@ actor MockVaultCoreService: VaultCoreServicing {
         serverURL: String,
         identityURL: String?,
         apiURL: String?,
-        email: String
+        email: String,
+        homelabConfig: HomelabNetworkConfigPatch? = nil
     ) async throws -> PendingDeviceLoginRequest {
         if let configured = pendingDeviceLoginToReturn {
             return configured
@@ -568,7 +569,8 @@ actor MockVaultCoreService: VaultCoreServicing {
         identityURL: String?,
         apiURL: String?,
         email: String,
-        password: String
+        password: String,
+        homelabConfig: HomelabNetworkConfigPatch? = nil
     ) async throws {
         emailCodeRequests.append((serverURL: serverURL, identityURL: identityURL, apiURL: apiURL, email: email, password: password))
         if let emailCodeError {
@@ -580,7 +582,8 @@ actor MockVaultCoreService: VaultCoreServicing {
         serverURL: String,
         identityURL: String?,
         apiURL: String?,
-        email: String
+        email: String,
+        homelabConfig: HomelabNetworkConfigPatch? = nil
     ) async throws {
         passwordHintRequests.append((serverURL: serverURL, identityURL: identityURL, apiURL: apiURL, email: email))
         if let passwordHintError {
@@ -1163,8 +1166,8 @@ actor MockVaultCoreService: VaultCoreServicing {
         return syncOutcomeToReturn
     }
 
-    func pendingOutbox(accountID: String) async throws -> [OutboxRow] {
-        outboxRows
+    func pendingChanges(accountID: String) async throws -> [PendingChangeSummary] {
+        outboxRows.map(PendingChangeSummary.init)
     }
 
     func resolveOutboxIssue(accountID: String, outboxID: Int64, action: OutboxResolutionAction) async throws {
@@ -1366,6 +1369,7 @@ actor MockVaultCoreService: VaultCoreServicing {
         if let v = patch.autoFillIndependentBiometric { storedCorePolicy.autoFillIndependentBiometric = v }
         if let v = patch.conditionalPasskeyUpgradeEnabled { storedCorePolicy.conditionalPasskeyUpgradeEnabled = v }
         if let v = patch.copyCodeAfterFill { storedCorePolicy.copyCodeAfterFill = v }
+        if let v = patch.autoLockPolicyJSON { storedCorePolicy.autoLockPolicyJSON = v }
         if let v = patch.sshAgentEnabled { storedCorePolicy.sshAgentEnabled = v }
         if let v = patch.sshAgentUseCompatPath { storedCorePolicy.sshAgentUseCompatPath = v }
         if let v = patch.sshApprovalPolicy { storedCorePolicy.sshApprovalPolicy = v }

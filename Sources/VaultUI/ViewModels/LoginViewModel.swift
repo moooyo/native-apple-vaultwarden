@@ -39,7 +39,12 @@ public final class LoginViewModel {
     public var notificationsURL: String = ""
     public var iconsURL: String = ""
     public var pinnedSPKISHA256Text: String = ""
+    public var customRootCADER: [Data] = []
     public var customHeadersText: String = ""
+    /// Sorted names of staged custom HTTP headers (values are stored privately and never exposed back).
+    public private(set) var configuredCustomHeaderNames: [String] = []
+    /// `true` when an mTLS PKCS#12 client certificate has been staged for first login.
+    public private(set) var hasClientCertificate: Bool = false
     public var email: String = ""
     public var password: String = ""
     public private(set) var recentServers: [String]
@@ -85,8 +90,14 @@ public final class LoginViewModel {
     /// so the observable `password` text field remains cleared immediately on submit.
     private var pendingTwoFactorPassword: String?
     /// Ephemeral Homelab patch retained privately while completing an active 2FA challenge
-    /// so sensitive custom header values do not remain in observable text state.
-    private var pendingTwoFactorHomelabConfig: HomelabNetworkConfigPatch?
+    /// so sensitive custom header values and mTLS credentials do not remain in observable text state.
+    @ObservationIgnored private var pendingTwoFactorHomelabConfig: HomelabNetworkConfigPatch?
+    /// Private pre-login custom HTTP headers staged through the Homelab networking sheet.
+    @ObservationIgnored private var stagedCustomHeaders: [String: String] = [:]
+    /// Private pre-login mTLS PKCS#12 archive staged through the Homelab networking sheet.
+    @ObservationIgnored private var stagedClientCertificatePKCS12: Data?
+    /// Private optional passphrase unlocking `stagedClientCertificatePKCS12`.
+    @ObservationIgnored private var stagedClientCertificatePassword: String?
     /// Monotonic token incremented whenever device-login flow is started, cancelled, or reset
     /// so late `requestDeviceLogin()` / `pollDeviceLogin()` completions cannot resurrect stale state.
     private var deviceLoginGeneration: UInt64 = 0
@@ -105,6 +116,106 @@ public final class LoginViewModel {
 
     public var isWebAuthnTwoFactorActive: Bool {
         twoFactorChallenge != nil && twoFactorProvider == .webAuthn
+    }
+
+    /// Redacted view of the staged pre-login Homelab networking overrides safe for UI display.
+    /// Sensitive custom HTTP header values, PKCS#12 bytes, and passphrases are never exposed back.
+    public var homelabNetworkConfig: HomelabNetworkConfig {
+        let trimmedNotif = notificationsURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedIcons = iconsURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pins = Self.parseSPKIPins(pinnedSPKISHA256Text)
+        let inlineHeaderNames = Self.parseCustomHeaders(customHeadersText).keys.sorted()
+        let headerNames = inlineHeaderNames.isEmpty ? configuredCustomHeaderNames : inlineHeaderNames
+        return HomelabNetworkConfig(
+            notificationsURL: trimmedNotif.isEmpty ? nil : trimmedNotif,
+            iconsURL: trimmedIcons.isEmpty ? nil : trimmedIcons,
+            pinnedSPKISHA256: pins,
+            customRootCADER: customRootCADER,
+            customHeaderNames: headerNames,
+            hasClientCertificate: hasClientCertificate
+        )
+    }
+
+    /// `true` when any pre-login split endpoint or Homelab TLS/header/mTLS override is staged.
+    public var hasCustomNetworkConfiguration: Bool {
+        !identityURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !apiURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || homelabNetworkConfig.hasCustomConfiguration
+    }
+
+    /// Applies pre-login split-endpoint and Homelab networking overrides staged by the UI sheet.
+    /// Omitted (`nil`) properties on `patch` preserve existing staged values.
+    /// Sensitive custom header values and mTLS credentials are stored privately and never exposed back.
+    public func applyHomelabNetworkConfiguration(
+        identityURL: String? = nil,
+        apiURL: String? = nil,
+        patch: HomelabNetworkConfigPatch
+    ) {
+        if let identityURL {
+            self.identityURL = identityURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let apiURL {
+            self.apiURL = apiURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let nextNotif = patch.notificationsURL {
+            self.notificationsURL = nextNotif?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        }
+        if let nextIcons = patch.iconsURL {
+            self.iconsURL = nextIcons?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        }
+        if let nextPins = patch.pinnedSPKISHA256 {
+            let cleaned = nextPins
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            self.pinnedSPKISHA256Text = cleaned.joined(separator: "\n")
+        }
+        if let nextCAs = patch.customRootCADER {
+            self.customRootCADER = nextCAs.filter { !$0.isEmpty }
+        }
+        if let nextHeaders = patch.customHeaders {
+            var sanitized: [String: String] = [:]
+            for (rawKey, rawValue) in nextHeaders {
+                let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                let value = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !key.isEmpty else { continue }
+                sanitized[key] = value
+            }
+            self.stagedCustomHeaders = sanitized
+            self.configuredCustomHeaderNames = sanitized.keys.sorted()
+            self.customHeadersText = ""
+        }
+        if let nextP12 = patch.clientCertificatePKCS12 {
+            if let data = nextP12, !data.isEmpty {
+                self.stagedClientCertificatePKCS12 = data
+                self.hasClientCertificate = true
+            } else {
+                self.stagedClientCertificatePKCS12 = nil
+                self.stagedClientCertificatePassword = nil
+                self.hasClientCertificate = false
+            }
+        }
+        if let nextP12Password = patch.clientCertificatePassword {
+            if self.stagedClientCertificatePKCS12 != nil {
+                self.stagedClientCertificatePassword = nextP12Password.flatMap { $0.isEmpty ? nil : $0 }
+            } else {
+                self.stagedClientCertificatePassword = nil
+            }
+        }
+        if patch.customHeaders != nil || patch.clientCertificatePKCS12 != nil || patch.clientCertificatePassword != nil {
+            pendingTwoFactorHomelabConfig = effectiveHomelabConfigPatch(forTwoFactorContinuation: false)
+        }
+    }
+
+    /// Clears all pre-login split-endpoint and Homelab networking overrides, including staged secrets.
+    public func clearHomelabNetworkConfiguration() {
+        identityURL = ""
+        apiURL = ""
+        notificationsURL = ""
+        iconsURL = ""
+        pinnedSPKISHA256Text = ""
+        customRootCADER = []
+        wipeStagedHomelabSecrets()
+        pendingTwoFactorHomelabConfig = nil
     }
 
     /// Parsed WebAuthn 2FA challenge for the active sign-in flow, if available.
@@ -134,7 +245,11 @@ public final class LoginViewModel {
         guard !isRequestingDeviceLogin, !isSubmitting else { return nil }
         let trimmedServer = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveIdentity = resolvedIdentityURL()
+        let effectiveAPI = resolvedAPIURL()
+        let capturedHomelabConfig = effectiveHomelabConfigPatch(forTwoFactorContinuation: false)
         password = ""
+        customHeadersText = ""
         errorMessage = nil
         emailCodeSentMessage = nil
         passwordHintMessage = nil
@@ -156,9 +271,10 @@ public final class LoginViewModel {
         do {
             let pending = try await core.requestDeviceLogin(
                 serverURL: trimmedServer,
-                identityURL: resolvedIdentityURL(),
-                apiURL: resolvedAPIURL(),
-                email: trimmedEmail
+                identityURL: effectiveIdentity,
+                apiURL: effectiveAPI,
+                email: trimmedEmail,
+                homelabConfig: capturedHomelabConfig
             )
             guard deviceLoginGeneration == capturedGeneration else {
                 await core.cancelDeviceLogin(requestID: pending.requestID)
@@ -199,6 +315,9 @@ public final class LoginViewModel {
             case .authenticated(let account):
                 recordRecentServer(serverURL.trimmingCharacters(in: .whitespacesAndNewlines))
                 pendingDeviceLogin = nil
+                pendingTwoFactorPassword = nil
+                pendingTwoFactorHomelabConfig = nil
+                wipeStagedHomelabSecrets()
                 authenticatedAccount = account
                 errorMessage = nil
                 return .authenticated(account)
@@ -246,14 +365,9 @@ public final class LoginViewModel {
             capturedPassword = ""
         }
 
-        let capturedHomelabConfig: HomelabNetworkConfigPatch?
-        if let built = buildHomelabConfigPatch() {
-            capturedHomelabConfig = built
-        } else if isTwoFactorStep {
-            capturedHomelabConfig = pendingTwoFactorHomelabConfig
-        } else {
-            capturedHomelabConfig = nil
-        }
+        let capturedHomelabConfig = effectiveHomelabConfigPatch(
+            forTwoFactorContinuation: isTwoFactorStep
+        )
 
         // Clear observable password and custom header secrets immediately before any suspension point.
         password = ""
@@ -310,6 +424,8 @@ public final class LoginViewModel {
                     recordRecentServer(trimmedServer)
                     pendingDeviceLogin = nil
                     pendingTwoFactorPassword = nil
+                    pendingTwoFactorHomelabConfig = nil
+                    wipeStagedHomelabSecrets()
                     twoFactorChallenge = nil
                     twoFactorProvider = nil
                     twoFactorCode = ""
@@ -362,6 +478,7 @@ public final class LoginViewModel {
                 recordRecentServer(trimmedServer)
                 pendingTwoFactorPassword = nil
                 pendingTwoFactorHomelabConfig = nil
+                wipeStagedHomelabSecrets()
                 twoFactorChallenge = nil
                 twoFactorProvider = nil
                 twoFactorCode = ""
@@ -402,9 +519,13 @@ public final class LoginViewModel {
         let effectiveAPI = resolvedAPIURL()
         let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectivePassword = !password.isEmpty ? password : (pendingTwoFactorPassword ?? "")
+        let capturedHomelabConfig = effectiveHomelabConfigPatch(
+            forTwoFactorContinuation: twoFactorChallenge != nil
+        )
 
-        // Never leave password in observable state across suspension.
+        // Never leave password or inline header secrets in observable state across suspension.
         password = ""
+        customHeadersText = ""
         errorMessage = nil
         emailCodeSentMessage = nil
 
@@ -422,7 +543,8 @@ public final class LoginViewModel {
                 identityURL: effectiveIdentity,
                 apiURL: effectiveAPI,
                 email: trimmedEmail,
-                password: effectivePassword
+                password: effectivePassword,
+                homelabConfig: capturedHomelabConfig
             )
             emailCodeSentMessage = "Verification code sent to your email."
         } catch {
@@ -439,7 +561,11 @@ public final class LoginViewModel {
         let effectiveIdentity = resolvedIdentityURL()
         let effectiveAPI = resolvedAPIURL()
         let trimmedEmail = (overrideEmail ?? email).trimmingCharacters(in: .whitespacesAndNewlines)
+        let capturedHomelabConfig = effectiveHomelabConfigPatch(
+            forTwoFactorContinuation: twoFactorChallenge != nil
+        )
 
+        customHeadersText = ""
         errorMessage = nil
         passwordHintMessage = nil
 
@@ -460,7 +586,8 @@ public final class LoginViewModel {
                 serverURL: trimmedServer,
                 identityURL: effectiveIdentity,
                 apiURL: effectiveAPI,
-                email: trimmedEmail
+                email: trimmedEmail,
+                homelabConfig: capturedHomelabConfig
             )
             if email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 email = trimmedEmail
@@ -494,7 +621,14 @@ public final class LoginViewModel {
     }
 
     /// Selects a server URL from `recentServers`.
+    /// Switching to a different server clears staged Homelab overrides and credentials so one
+    /// server's trust policy, headers, or mTLS certificate is never sent to another host.
     public func selectRecentServer(_ url: String) {
+        let currentTrimmed = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nextTrimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !currentTrimmed.isEmpty && currentTrimmed.caseInsensitiveCompare(nextTrimmed) != .orderedSame {
+            clearHomelabNetworkConfiguration()
+        }
         serverURL = url
     }
 
@@ -504,7 +638,7 @@ public final class LoginViewModel {
         persistRecentServers()
     }
 
-    /// Resets transient form credentials and error state.
+    /// Resets transient form credentials, staged Homelab overrides, and error state.
     public func reset() {
         deviceLoginGeneration &+= 1
         if let staleDeviceLogin = pendingDeviceLogin {
@@ -516,7 +650,7 @@ public final class LoginViewModel {
         }
         password = ""
         pendingTwoFactorPassword = nil
-        pendingTwoFactorHomelabConfig = nil
+        clearHomelabNetworkConfiguration()
         twoFactorChallenge = nil
         twoFactorProvider = nil
         twoFactorCode = ""
@@ -529,6 +663,15 @@ public final class LoginViewModel {
 
     // MARK: - Helpers
 
+    private func wipeStagedHomelabSecrets() {
+        customHeadersText = ""
+        stagedCustomHeaders = [:]
+        configuredCustomHeaderNames = []
+        stagedClientCertificatePKCS12 = nil
+        stagedClientCertificatePassword = nil
+        hasClientCertificate = false
+    }
+
     private func resolvedIdentityURL() -> String? {
         let explicit = identityURL.trimmingCharacters(in: .whitespacesAndNewlines)
         if !explicit.isEmpty {
@@ -539,20 +682,63 @@ public final class LoginViewModel {
         return configured.isEmpty ? nil : configured
     }
 
-    private func buildHomelabConfigPatch() -> HomelabNetworkConfigPatch? {
+    private func effectiveHomelabConfigPatch(forTwoFactorContinuation: Bool) -> HomelabNetworkConfigPatch? {
         let trimmedNotif = notificationsURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedIcons = iconsURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let pins = Self.parseSPKIPins(pinnedSPKISHA256Text)
-        let headers = Self.parseCustomHeaders(customHeadersText)
+        let rootCAs = customRootCADER.filter { !$0.isEmpty }
 
-        guard !trimmedNotif.isEmpty || !trimmedIcons.isEmpty || !pins.isEmpty || !headers.isEmpty else {
+        let inlineHeaders = Self.parseCustomHeaders(customHeadersText)
+        let effectiveHeaders: [String: String]
+        if !inlineHeaders.isEmpty {
+            effectiveHeaders = inlineHeaders
+        } else if !stagedCustomHeaders.isEmpty {
+            effectiveHeaders = stagedCustomHeaders
+        } else if forTwoFactorContinuation,
+                  let retainedHeaders = pendingTwoFactorHomelabConfig?.customHeaders,
+                  !retainedHeaders.isEmpty {
+            effectiveHeaders = retainedHeaders
+        } else {
+            effectiveHeaders = [:]
+        }
+
+        let effectiveClientCert: Data??
+        let effectiveClientCertPassword: String??
+        if let p12 = stagedClientCertificatePKCS12, !p12.isEmpty {
+            effectiveClientCert = .some(p12)
+            effectiveClientCertPassword = .some(stagedClientCertificatePassword)
+        } else if forTwoFactorContinuation,
+                  let retainedP12 = pendingTwoFactorHomelabConfig?.clientCertificatePKCS12 {
+            effectiveClientCert = retainedP12
+            effectiveClientCertPassword = pendingTwoFactorHomelabConfig?.clientCertificatePassword
+        } else {
+            effectiveClientCert = nil
+            effectiveClientCertPassword = nil
+        }
+
+        let hasClientCert: Bool
+        if case .some(.some) = effectiveClientCert {
+            hasClientCert = true
+        } else {
+            hasClientCert = false
+        }
+
+        guard !trimmedNotif.isEmpty
+            || !trimmedIcons.isEmpty
+            || !pins.isEmpty
+            || !rootCAs.isEmpty
+            || !effectiveHeaders.isEmpty
+            || hasClientCert else {
             return nil
         }
         return HomelabNetworkConfigPatch(
             notificationsURL: trimmedNotif.isEmpty ? nil : .some(trimmedNotif),
             iconsURL: trimmedIcons.isEmpty ? nil : .some(trimmedIcons),
             pinnedSPKISHA256: pins.isEmpty ? nil : pins,
-            customHeaders: headers.isEmpty ? nil : headers
+            customRootCADER: rootCAs.isEmpty ? nil : rootCAs,
+            customHeaders: effectiveHeaders.isEmpty ? nil : effectiveHeaders,
+            clientCertificatePKCS12: effectiveClientCert,
+            clientCertificatePassword: effectiveClientCertPassword
         )
     }
 

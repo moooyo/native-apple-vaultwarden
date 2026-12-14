@@ -100,6 +100,10 @@ struct SendEditorSheet: View {
 
     private var canSave: Bool {
         guard !viewModel.isSubmitting else { return false }
+        if let existing,
+           existing.publicationState == .revocationPending || existing.publicationState == .revocationFailed {
+            return false
+        }
         guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         if hasMaxAccessCount {
             guard let parsed = Int(maxAccessCountText), parsed > 0 else { return false }
@@ -492,7 +496,9 @@ struct SendEditorSheet: View {
                         draft: draft,
                         fileURL: stagedFileURL
                     )
-                    if let shareLink = viewModel.shareURL(for: created, serverBaseURL: serverBaseURL) {
+                    if created.publicationState.allowsSharing,
+                       !created.disabled,
+                       let shareLink = viewModel.shareURL(for: created, serverBaseURL: serverBaseURL) {
                         platformBridge.copySecret(shareLink, lifetime: clipboardLifetime)
                     }
                 }

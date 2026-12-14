@@ -1,4 +1,5 @@
 import Foundation
+import VaultPrimitives
 
 /// External derived projection targets driven by `vault_revision` / `projection_cursor`.
 public enum ProjectionTarget: String, CaseIterable, Sendable, Codable, Hashable {
@@ -83,6 +84,7 @@ extension VaultDatabase {
     func bumpVaultRevisionInCurrentTransaction(
         accountID: String,
         dirtyTargets: ProjectionTargetSet,
+        changedIDs: [String] = [],
         at date: Date = Date()
     ) throws -> UInt64 {
         guard !accountID.isEmpty, !dirtyTargets.isEmpty else { return 0 }
@@ -110,7 +112,8 @@ extension VaultDatabase {
         }
         try readStmt.reset()
 
-        let nextRev = currentRev &+ 1
+        let nextRev = transactionRevisions[accountID] ?? (currentRev + 1)
+        transactionRevisions[accountID] = nextRev
         if dirtyTargets.contains(.autofillSnapshot) { snapRev = nextRev }
         if dirtyTargets.contains(.autofillRecents) { recentsRev = nextRev }
         if dirtyTargets.contains(.sshIdentities) { sshRev = nextRev }
@@ -138,6 +141,10 @@ extension VaultDatabase {
         try upsert.bind(date.timeIntervalSince1970, at: 7)
         try upsert.stepDone()
         try upsert.reset()
+        for (mask, target) in [(ProjectionTargetSet.autofillSnapshot, ProjectionTarget.autofillSnapshot),
+                               (.osCredentialStore, .osCredentialStore)] where dirtyTargets.contains(mask) {
+            try recordChanges(accountID: accountID, target: target, revision: nextRev, ids: changedIDs)
+        }
         return nextRev
     }
 
@@ -203,10 +210,14 @@ extension VaultDatabase {
         accountID: String,
         target: ProjectionTarget,
         appliedRevision: UInt64,
-        at date: Date = Date()
+        at date: Date = Date(),
+        lease: AccountSessionLease? = nil
     ) throws {
         guard !accountID.isEmpty else { return }
         try transaction {
+            if let lease {
+                guard lease.accountID == accountID, try accepts(lease) else { throw VaultStorageError.notFound }
+            }
             let stmt = try prepareWrite("""
             INSERT INTO projection_cursor (account_id, target, applied_revision, updated_at)
             VALUES (?1, ?2, ?3, ?4)
@@ -219,7 +230,63 @@ extension VaultDatabase {
             try stmt.bind(Int64(bitPattern: appliedRevision), at: 3)
             try stmt.bind(date.timeIntervalSince1970, at: 4)
             try stmt.stepDone()
+            let prune = try prepareWrite("DELETE FROM projection_change WHERE account_id = ? AND target = ? AND revision <= ?;")
+            try prune.bind(accountID, at: 1)
+            try prune.bind(target.rawValue, at: 2)
+            try prune.bind(Int64(appliedRevision), at: 3)
+            try prune.stepDone()
         }
+    }
+
+    /// The empty ID is a structural rebuild marker. A newer change to the same item
+    /// supersedes the older row; pruning an in-flight prefix cannot erase that change.
+    private func recordChanges(accountID: String, target: ProjectionTarget, revision: UInt64, ids: [String]) throws {
+        let stmt = try prepareWrite("""
+            INSERT INTO projection_change(account_id, target, revision, cipher_id) VALUES (?, ?, ?, ?)
+            ON CONFLICT(account_id, target, cipher_id) DO UPDATE SET revision = excluded.revision;
+            """)
+        // Once an account has accumulated a full batch, retain just one rebuild
+        // obligation. Move that marker forward on every change, including when a
+        // rebuild is already in flight. Disabled sinks cannot grow the journal.
+        let size = try prepare("""
+            SELECT count(*), min(cipher_id) FROM projection_change WHERE account_id = ? AND target = ?;
+            """)
+        try size.bind(accountID, at: 1)
+        try size.bind(target.rawValue, at: 2)
+        guard try size.step() == .row else { throw VaultStorageError.stepFailed("Projection count failed") }
+        let rebuild = ids.isEmpty || size.text(at: 1) == "" || (size.int(at: 0) ?? 0) + ids.count > 64
+        try size.reset()
+        if rebuild {
+            let discard = try prepareWrite("DELETE FROM projection_change WHERE account_id = ? AND target = ?;")
+            try discard.bind(accountID, at: 1)
+            try discard.bind(target.rawValue, at: 2)
+            try discard.stepDone()
+        }
+        for id in rebuild ? [""] : ids {
+            try stmt.bind(accountID, at: 1)
+            try stmt.bind(target.rawValue, at: 2)
+            try stmt.bind(Int64(revision), at: 3)
+            try stmt.bind(id, at: 4)
+            try stmt.stepDone()
+            try stmt.reset()
+        }
+    }
+
+    /// A nil result requires a full reconcile. If a newer transaction already
+    /// superseded a captured change, do not use a partial delta for the old prefix.
+    func projectionDelta(accountID: String, target: ProjectionTarget, through high: UInt64) throws -> [String]? {
+        guard try vaultRevisionState(accountID: accountID).requiredRevision(for: target) == high else { return nil }
+        let query = try prepare("""
+            SELECT cipher_id FROM projection_change WHERE account_id = ? AND target = ? LIMIT 65;
+            """)
+        try query.bind(accountID, at: 1)
+        try query.bind(target.rawValue, at: 2)
+        var ids: [String] = []
+        while try query.step() == .row {
+            guard ids.count < 64, let id = query.text(at: 0), !id.isEmpty else { return nil }
+            ids.append(id)
+        }
+        return ids.isEmpty ? nil : ids
     }
 
     /// Returns all projection targets for `accountID` whose required revision exceeds their
@@ -290,7 +357,7 @@ extension VaultDatabase {
             guard let accountID = stmt.text(at: 0),
                   let blob = stmt.data(at: 1),
                   let items = try? decoder.decode([PublishedCredentialIdentity].self, from: blob) else {
-                continue
+                throw VaultStorageError.stepFailed("Unable to recover the published identity inventory")
             }
             result[accountID] = Set(items)
         }

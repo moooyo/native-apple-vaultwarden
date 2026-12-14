@@ -440,6 +440,8 @@ public enum SecretPatch<Value: Codable & Sendable & Equatable>: Codable, Sendabl
 /// When `viewPassword == false`, password, TOTP seed, card security code, SSH private key,
 /// and hidden custom field values arrive as `.redacted`.
 public struct CipherEditDraft: Identifiable, Codable, Sendable, Equatable {
+    /// Opaque version of the encrypted working copy when this editor opened.
+    public package(set) var baseVersion: Data?
     public var id: String { cipherID }
     public let cipherID: String
     public let type: CipherType
@@ -952,6 +954,7 @@ public struct FieldPatch: Codable, Sendable, Equatable {
 
 /// Partial update delta applied to an existing cipher strictly inside Core.
 public struct CipherPatch: Codable, Sendable, Equatable {
+    public var expectedVersion: Data?
     public let cipherID: String
     public var name: String?
     public var folderID: SecretPatch<String>

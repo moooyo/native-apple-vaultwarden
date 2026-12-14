@@ -940,9 +940,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
     }
 
     private static func shouldCopyTOTPOnFill() -> Bool {
-        OpenVaultConstants.Preference.defaults.bool(
-            forKey: OpenVaultConstants.Preference.copyCodeAfterFill
-        )
+        OpenVaultConstants.Preference.shouldCopyCodeAfterFill()
     }
 
     private static func copyOneTimeCodeLocally(_ code: String) {

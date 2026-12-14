@@ -473,6 +473,7 @@ public final class VaultListViewModel {
             let page = try await core.querySummaries(accountID: accountID, request: queryRequest)
             guard capturedRequestID == requestID else { return }
 
+            if page.didRestartPagination { rawSummaries.removeAll(keepingCapacity: true) }
             var seen = Set(rawSummaries.map(\.id))
             let newItems = page.items.filter { seen.insert($0.id).inserted }
             rawSummaries.append(contentsOf: newItems)

@@ -24,6 +24,8 @@ extension VaultContainer {
                 throw VaultCoreError.map(error)
             }
 
+            guard let runtime = self.existingAccountEngine(for: accountID),
+                  await runtime.currentSessionLease()?.matches(lease) == true else { throw VaultCoreError.locked }
             if outcome.accountKeyChanged {
                 await self.invalidateSummaryCache(accountID: accountID)
                 await self.keychain.disableBiometricUnlock(accountID: accountID)
@@ -34,29 +36,21 @@ extension VaultContainer {
 
             if !outcome.skippedUnchanged {
                 await self.invalidateSummaryCache(accountID: accountID)
-                // SyncEngine already published OS credential identities; reconcile remaining projections
-                // (`.ovsnap`, `recents.ovrec`, SSH `identities.bin`) driven by `vault_revision`.
-                if let rev = try? await self.database.vaultRevisionState(accountID: accountID).osCredentialStoreRevision,
-                   rev > 0 {
-                    try? await self.database.advanceProjectionCursor(
-                        accountID: accountID,
-                        target: .osCredentialStore,
-                        appliedRevision: rev,
-                        at: self.now()
-                    )
-                }
-                await self.reconcileProjections(
-                    accountID: accountID,
-                    targets: [.autofillSnapshot, .autofillRecents, .sshIdentities]
-                )
                 self.emit(.vaultChanged(accountID: accountID))
             }
+            // An unchanged remote revision does not mean all local sinks are current.
+            await self.reconcileProjections(accountID: accountID)
             self.emit(.syncCompleted(accountID: accountID, outcome: outcome))
             return outcome
         }
     }
 
-    public func pendingOutbox(accountID: String) async throws -> [OutboxRow] {
+    public func pendingChanges(accountID: String) async throws -> [PendingChangeSummary] {
+        try await requireUnlocked(accountID: accountID)
+        return try await database.pendingChangeSummaries(accountID: accountID)
+    }
+
+    package func pendingOutbox(accountID: String) async throws -> [OutboxRow] {
         try await requireUnlocked(accountID: accountID)
         do {
             return try await database.outbox(accountID: accountID)
@@ -77,6 +71,11 @@ extension VaultContainer {
             throw VaultCoreError.invalidInput("Outbox entry \(outboxID) was not found.")
         }
 
+        let lease = try await activeLease(for: accountID)
+        guard target.issue != nil else { throw VaultCoreError.conflict("This command is not blocked.") }
+        if target.issue == .unconfirmedCreate && action == .keepLocalCopy {
+            throw VaultCoreError.conflict("Sync to verify the original creation before making another copy.")
+        }
         if target.issue == .accountKeyChanged && action == .keepLocalCopy {
             throw VaultCoreError.invalidInput(
                 "Offline changes encrypted with a previous account key cannot be uploaded. Choose Use Server to discard them."
@@ -84,70 +83,43 @@ extension VaultContainer {
         }
 
         switch target.entityType {
-        case .folder:
-            do {
-                try await mutationCoordinator(for: accountID).run { [database] in
+        case .folder, .send:
+            try await mutationCoordinator(for: accountID).run { [database] in
+                try await database.inTransaction { db in
+                    guard try db.accepts(lease),
+                          try db.outboxRowsForEntity(accountID: accountID, entityType: target.entityType,
+                                                     entityID: target.entityID) == [target],
+                          try !db.hasActiveAttempt(commandID: target.id) else {
+                        throw VaultCoreError.conflict("Delivery state changed. Sync before resolving this change.")
+                    }
                     switch action {
                     case .useServer:
-                        try await database.clearOutbox(id: target.id, accountID: accountID)
-                        if target.opType == .create {
-                            do {
-                                try await database.deleteFolder(id: target.entityID, accountID: accountID)
-                            } catch VaultStorageError.notFound {}
-                        } else if let existingSync = try await database.syncState(accountID: accountID) {
-                            // Clear cached revision watermark so the next sync fetches authoritative server folder state.
-                            try await database.setSyncState(
-                                SyncStateRow(
-                                    accountID: accountID,
-                                    lastRevisionDate: nil,
-                                    lastSecurityStamp: existingSync.lastSecurityStamp,
-                                    lastFullSyncAt: existingSync.lastFullSyncAt
-                                )
-                            )
+                        try db.clearOutbox(id: target.id, accountID: accountID)
+                        if target.entityType == .send {
+                            try db.evictSend(id: target.entityID, accountID: accountID)
+                        } else if target.opType == .create {
+                            try db.deleteFolderInCurrentTransaction(id: target.entityID, accountID: accountID, requireExisting: false)
+                        }
+                        if let existing = try db.syncState(accountID: accountID) {
+                            try db.setSyncState(SyncStateRow(accountID: accountID, lastRevisionDate: nil,
+                                                            lastSecurityStamp: existing.lastSecurityStamp,
+                                                            lastFullSyncAt: existing.lastFullSyncAt))
                         }
                     case .keepLocalCopy:
-                        _ = try await database.setOutboxIssue(expected: target, issue: nil)
+                        guard try db.setOutboxIssue(expected: target, issue: nil) else { throw VaultStorageError.notFound }
+                        try db.releaseReviewedAttempt(commandID: target.id)
                     }
                 }
-            } catch {
-                throw VaultCoreError.map(error)
             }
-            await invalidateSummaryCache(accountID: accountID)
-            emit(.vaultChanged(accountID: accountID))
-
-        case .send:
-            do {
-                try await mutationCoordinator(for: accountID).run { [database] in
-                    switch action {
-                    case .useServer:
-                        try await database.clearOutbox(id: target.id, accountID: accountID)
-                        if target.opType == .create {
-                            try? await database.evictSend(id: target.entityID, accountID: accountID)
-                        } else if let existingSync = try await database.syncState(accountID: accountID) {
-                            try await database.setSyncState(
-                                SyncStateRow(
-                                    accountID: accountID,
-                                    lastRevisionDate: nil,
-                                    lastSecurityStamp: existingSync.lastSecurityStamp,
-                                    lastFullSyncAt: existingSync.lastFullSyncAt
-                                )
-                            )
-                        }
-                    case .keepLocalCopy:
-                        _ = try await database.setOutboxIssue(expected: target, issue: nil)
-                    }
-                }
-            } catch {
-                throw VaultCoreError.map(error)
-            }
+            await invalidateMetadataCache(accountID: accountID)
+            await scheduleDelivery(lease: lease)
             emit(.vaultChanged(accountID: accountID))
 
         case .cipher:
             let resolvedID = try await database.resolveCipherID(target.entityID, accountID: accountID)
             let serverCipherResponse = try await fetchServerCipherForResolution(
                 accountID: accountID,
-                cipherID: resolvedID,
-                opType: target.opType
+                cipherID: resolvedID
             )
 
             let serverRow: CipherRow?
@@ -261,26 +233,32 @@ extension VaultContainer {
 
             do {
                 try await mutationCoordinator(for: accountID).run { [database, copyRow, copyOperation, serverRow, serverBlindIndexes, copyBlindIndexes] in
-                    try await database.resolveCipherOutbox(
-                        expected: target,
-                        serverCipher: serverRow,
-                        copy: copyRow,
-                        copyOperation: copyOperation,
-                        copyFolderID: copyRow?.folderID
-                    )
-                    if let serverRow, let serverBlindIndexes {
-                        try await database.replaceBlindIndexes(
-                            accountID: accountID,
-                            cipherID: serverRow.id,
-                            entries: serverBlindIndexes
+                    try await database.inTransaction { db in
+                        guard try db.accepts(lease),
+                              try !db.hasActiveAttempt(commandID: target.id) else {
+                            throw VaultCoreError.conflict("Delivery state changed. Sync before resolving this change.")
+                        }
+                        try db.resolveCipherOutbox(
+                            expected: target,
+                            serverCipher: serverRow,
+                            copy: copyRow,
+                            copyOperation: copyOperation,
+                            copyFolderID: copyRow?.folderID
                         )
-                    }
-                    if let copyRow, let copyBlindIndexes {
-                        try await database.replaceBlindIndexes(
-                            accountID: accountID,
-                            cipherID: copyRow.id,
-                            entries: copyBlindIndexes
-                        )
+                        if let serverRow, let serverBlindIndexes {
+                            try db.replaceBlindIndexesInCurrentTransaction(
+                                accountID: accountID,
+                                cipherID: serverRow.id,
+                                entries: serverBlindIndexes
+                            )
+                        }
+                        if let copyRow, let copyBlindIndexes {
+                            try db.replaceBlindIndexesInCurrentTransaction(
+                                accountID: accountID,
+                                cipherID: copyRow.id,
+                                entries: copyBlindIndexes
+                            )
+                        }
                     }
                 }
             } catch {
@@ -308,8 +286,7 @@ extension VaultContainer {
     }
 
     private func drainPasskeyHandoffsSerialized(accountID: String) async throws -> Int {
-        try await requireUnlocked(accountID: accountID)
-
+        let drainLease = try await activeLease(for: accountID)
         guard let inbox = eventInbox else { return 0 }
 
         let snapshot: AutoFillInboxSnapshot
@@ -377,8 +354,7 @@ extension VaultContainer {
 
                 let existingRow: CipherRow?
                 if let targetCipherID = registration.cipherID, !targetCipherID.isEmpty {
-                    let resolved = (try? await database.resolveCipherID(targetCipherID, accountID: accountID)) ?? targetCipherID
-                    existingRow = try? await database.cipher(id: resolved, accountID: accountID)
+                    existingRow = try await database.resolvedCipher(targetCipherID, accountID: accountID)
                 } else {
                     existingRow = nil
                 }
@@ -504,21 +480,24 @@ extension VaultContainer {
                 let committed: Bool
                 do {
                     committed = try await mutationCoordinator(for: accountID).run { [database] in
-                        let didCommit = try await database.enqueueOutboxForPasskeyImport(
-                            receiptID: registration.id,
-                            accountID: accountID,
-                            operation: outboxDraft,
-                            localCipher: localRow,
-                            folderID: localRow.folderID
-                        )
-                        if didCommit {
-                            try await database.replaceBlindIndexes(
-                                accountID: accountID,
-                                cipherID: localRow.id,
-                                entries: blindEntries
+                        try await database.inTransaction { db in
+                            guard try db.accepts(drainLease) else {
+                                throw VaultCoreError.notAuthenticated
+                            }
+                            if opType == .update, try db.cipher(id: entityID, accountID: accountID) != existingRow {
+                                throw VaultCoreError.conflict("Passkey target changed before import.")
+                            }
+                            let committed = try db.enqueueOutboxForPasskeyImport(
+                                receiptID: registration.id, accountID: accountID, operation: outboxDraft,
+                                localCipher: localRow, folderID: localRow.folderID
                             )
+                            if committed {
+                                try db.replaceBlindIndexesInCurrentTransaction(
+                                    accountID: accountID, cipherID: localRow.id, entries: blindEntries
+                                )
+                            }
+                            return committed
                         }
-                        return didCommit
                     }
                 } catch {
                     throw VaultCoreError.map(error)
@@ -572,10 +551,10 @@ extension VaultContainer {
             )
             let eventIDs = snapshot.signCountEventIDsByKey[key] ?? [update.id]
 
+            let receipts = eventIDs.map { "sign-count:" + $0 }
             let existingRow: CipherRow?
             do {
-                let resolvedID = try await database.resolveCipherID(update.cipherID, accountID: accountID)
-                existingRow = try await database.cipher(id: resolvedID, accountID: accountID)
+                existingRow = try await database.resolvedCipher(update.cipherID, accountID: accountID)
             } catch {
                 // Transient DB/lock/suspended error: preserve event in inbox for next drain.
                 continue
@@ -583,7 +562,7 @@ extension VaultContainer {
 
             guard let existingRow else {
                 // Target cipher genuinely does not exist (deleted) — safe to acknowledge.
-                await inbox.acknowledge(ids: eventIDs, accountID: accountID)
+                await acknowledgeCountEvents(eventIDs, receipts: receipts, lease: drainLease, inbox: inbox)
                 continue
             }
 
@@ -595,7 +574,7 @@ extension VaultContainer {
                 continue
             }
             guard var login = detail.login else {
-                await inbox.acknowledge(ids: eventIDs, accountID: accountID)
+                await acknowledgeCountEvents(eventIDs, receipts: receipts, lease: drainLease, inbox: inbox)
                 continue
             }
 
@@ -603,7 +582,7 @@ extension VaultContainer {
             guard let passkeyIndex = login.passkeys.firstIndex(where: { passkey in
                 Self.passkeyCredentialIDMatches(passkey.credentialID, target: update.credentialID, targetBase64URL: targetBase64URL)
             }) else {
-                await inbox.acknowledge(ids: eventIDs, accountID: accountID)
+                await acknowledgeCountEvents(eventIDs, receipts: receipts, lease: drainLease, inbox: inbox)
                 continue
             }
 
@@ -614,21 +593,20 @@ extension VaultContainer {
                 login.passkeys[passkeyIndex].counter = String(update.signCount)
                 detail.login = login
                 do {
-                    _ = try await updatePlaintextCipher(accountID: accountID, cipher: detail)
+                    _ = try await updatePlaintextCipher(accountID: accountID, cipher: detail, source: existingRow,
+                                                        receipts: receipts, expectedLease: drainLease)
                     drainedCount += 1
                 } catch {
                     continue
                 }
             }
 
-            await inbox.acknowledge(ids: eventIDs, accountID: accountID)
+            await acknowledgeCountEvents(eventIDs, receipts: receipts, lease: drainLease, inbox: inbox)
         }
 
         // Drain relying-party credential update reports (`SupportsCredentialUpdate`).
         drainedCount += await drainCredentialUpdateReports(
-            updates: snapshot.credentialUpdates,
-            inbox: inbox,
-            accountID: accountID
+            updates: snapshot.credentialUpdates, inbox: inbox, lease: drainLease
         )
 
         // Drain password saves staged by iOS AutoFill (`SupportsSavePasswordCredentials`).
@@ -636,10 +614,25 @@ extension VaultContainer {
             confirmed: snapshot.confirmedPasswordSaves,
             drafts: snapshot.draftPasswordSaves,
             inbox: inbox,
-            accountID: accountID
+            lease: drainLease
         )
 
         return drainedCount
+    }
+
+    private func recordHandoffOutcome(_ ids: [String], lease: AccountSessionLease) async throws {
+        try await database.inTransaction { db in
+            guard try db.accepts(lease) else {
+                throw VaultCoreError.notAuthenticated
+            }
+            for id in ids { try db.completePasskeyImport(id: id, accountID: lease.accountID) }
+        }
+    }
+
+    private func acknowledgeCountEvents(_ ids: [String], receipts: [String], lease: AccountSessionLease,
+                                        inbox: AutoFillEventInbox) async {
+        do { try await recordHandoffOutcome(receipts, lease: lease) } catch { return }
+        await inbox.acknowledge(ids: ids, accountID: lease.accountID)
     }
 
     private enum PasswordSaveImportOutcome {
@@ -658,8 +651,9 @@ extension VaultContainer {
         confirmed: [StagedPasswordSave],
         drafts: [StagedPasswordSave],
         inbox: AutoFillEventInbox,
-        accountID: String
+        lease: AccountSessionLease
     ) async -> Int {
+        let accountID = lease.accountID
         // Import all user-confirmed saves immediately, plus unconfirmed generated-password drafts
         // older than 5 minutes so SPA/interrupted submissions never lose a generated password.
         let draftPromotionCutoff = now().addingTimeInterval(-300)
@@ -698,14 +692,11 @@ extension VaultContainer {
                 continue
             }
 
-            let outcome = await importStagedPasswordSave(entry, accountID: accountID)
+            let receipts = entry.state == .confirmed ? [entryReceiptID, sessionReceiptID] : [entryReceiptID]
+            let outcome = await importStagedPasswordSave(entry, lease: lease, receipts: receipts)
             switch outcome {
             case .imported:
                 importedCount += 1
-                try? await database.completePasskeyImport(id: entryReceiptID, accountID: accountID)
-                if entry.state == .confirmed {
-                    try? await database.completePasskeyImport(id: sessionReceiptID, accountID: accountID)
-                }
                 if entry.state == .confirmed && entry.targetCipherID == nil {
                     let normalizedHost = BlindIndex.normalizeDomain(entry.serviceIdentifier)?.host
                         ?? entry.serviceIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -734,10 +725,9 @@ extension VaultContainer {
                 try? await inbox.acknowledge(id: entry.id, accountID: accountID)
 
             case .alreadyImported:
-                try? await database.completePasskeyImport(id: entryReceiptID, accountID: accountID)
-                if entry.state == .confirmed {
-                    try? await database.completePasskeyImport(id: sessionReceiptID, accountID: accountID)
-                }
+                do {
+                    try await recordHandoffOutcome(receipts, lease: lease)
+                } catch { continue }
                 try? await inbox.acknowledge(id: entry.id, accountID: accountID)
 
             case .transientFailure:
@@ -753,8 +743,10 @@ extension VaultContainer {
 
     private func importStagedPasswordSave(
         _ entry: StagedPasswordSave,
-        accountID: String
+        lease: AccountSessionLease,
+        receipts: [String]
     ) async -> PasswordSaveImportOutcome {
+        let accountID = lease.accountID
         let trimmedService = entry.serviceIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedHost = BlindIndex.normalizeDomain(trimmedService)?.host ?? trimmedService
         let trimmedUser = entry.username.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -763,8 +755,7 @@ extension VaultContainer {
         if let targetID = entry.targetCipherID, !targetID.isEmpty {
             let existingRow: CipherRow?
             do {
-                let resolved = try await database.resolveCipherID(targetID, accountID: accountID)
-                existingRow = try await database.cipher(id: resolved, accountID: accountID)
+                existingRow = try await database.resolvedCipher(targetID, accountID: accountID)
             } catch {
                 return .transientFailure
             }
@@ -802,7 +793,7 @@ extension VaultContainer {
                         detail.name = entry.title
                     }
                     do {
-                        _ = try await updatePlaintextCipher(accountID: accountID, cipher: detail)
+                        _ = try await updatePlaintextCipher(accountID: accountID, cipher: detail, source: existingRow, receipts: receipts, expectedLease: lease)
                         return .imported
                     } catch {
                         return .transientFailure
@@ -840,7 +831,7 @@ extension VaultContainer {
             )
         )
         do {
-            _ = try await createPlaintextCipher(accountID: accountID, draft: draft)
+            _ = try await createPlaintextCipher(accountID: accountID, draft: draft, receipts: receipts, expectedLease: lease)
             return .imported
         } catch {
             return .transientFailure
@@ -878,30 +869,31 @@ extension VaultContainer {
     }
 
     private func drainCredentialUpdateReports(
-        updates: [StagedCredentialUpdate],
-        inbox: AutoFillEventInbox,
-        accountID: String
+        updates: [StagedCredentialUpdate], inbox: AutoFillEventInbox, lease: AccountSessionLease
     ) async -> Int {
         var appliedCount = 0
         for staged in updates {
-            switch await applyCredentialUpdateEvent(staged.event, accountID: accountID) {
-            case .applied:
-                appliedCount += 1
-                try? await inbox.acknowledge(id: staged.id, accountID: accountID)
-            case .notFoundOrNoOp:
-                try? await inbox.acknowledge(id: staged.id, accountID: accountID)
-            case .transientFailure:
-                // Never acknowledge when applying failed due to transient DB/lock/suspended errors.
-                break
-            }
+            let receipt = "credential-update:" + staged.id
+            do {
+                if try await !database.isPasskeyImportCompleted(id: receipt, accountID: lease.accountID) {
+                    let outcome = await applyCredentialUpdateEvent(staged.event, lease: lease, receipt: receipt)
+                    switch outcome {
+                    case .applied: appliedCount += 1
+                    case .notFoundOrNoOp: break
+                    case .transientFailure: continue
+                    }
+                    try await recordHandoffOutcome([receipt], lease: lease)
+                }
+                try await inbox.acknowledge(id: staged.id, accountID: lease.accountID)
+            } catch { continue }
         }
         return appliedCount
     }
 
     private func applyCredentialUpdateEvent(
-        _ event: AutoFillCredentialUpdateEvent,
-        accountID: String
+        _ event: AutoFillCredentialUpdateEvent, lease: AccountSessionLease, receipt: String
     ) async -> CredentialUpdateApplyOutcome {
+        let accountID = lease.accountID
         switch event {
         case .passkeyUserNameUpdated(let rpID, let userHandle, let newName, _):
             let trimmedNewName = newName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -946,7 +938,11 @@ extension VaultContainer {
                 if rowChanged {
                     detail.login = login
                     do {
-                        _ = try await updatePlaintextCipher(accountID: accountID, cipher: detail)
+                        let localID = try await database.localCipherID(row.id, accountID: accountID)
+                        let rowReceipt = receipt + ":" + localID
+                        if try await database.isPasskeyImportCompleted(id: rowReceipt, accountID: accountID) { continue }
+                        _ = try await updatePlaintextCipher(accountID: accountID, cipher: detail, source: row,
+                                                            receipts: [rowReceipt], expectedLease: lease)
                         mutated = true
                     } catch {
                         hadTransientFailure = true
@@ -1005,7 +1001,11 @@ extension VaultContainer {
                 if rowChanged {
                     detail.login = login
                     do {
-                        _ = try await updatePlaintextCipher(accountID: accountID, cipher: detail)
+                        let localID = try await database.localCipherID(row.id, accountID: accountID)
+                        let rowReceipt = receipt + ":" + localID
+                        if try await database.isPasskeyImportCompleted(id: rowReceipt, accountID: accountID) { continue }
+                        _ = try await updatePlaintextCipher(accountID: accountID, cipher: detail, source: row,
+                                                            receipts: [rowReceipt], expectedLease: lease)
                         mutated = true
                     } catch {
                         hadTransientFailure = true
@@ -1063,7 +1063,11 @@ extension VaultContainer {
                 if rowChanged {
                     detail.login = login
                     do {
-                        _ = try await updatePlaintextCipher(accountID: accountID, cipher: detail)
+                        let localID = try await database.localCipherID(row.id, accountID: accountID)
+                        let rowReceipt = receipt + ":" + localID
+                        if try await database.isPasskeyImportCompleted(id: rowReceipt, accountID: accountID) { continue }
+                        _ = try await updatePlaintextCipher(accountID: accountID, cipher: detail, source: row,
+                                                            receipts: [rowReceipt], expectedLease: lease)
                         mutated = true
                     } catch {
                         hadTransientFailure = true
@@ -1249,7 +1253,7 @@ extension VaultContainer {
                 key: encrypted.encCipherKey,
                 payload: encrypted.payload,
                 lastKnownRevisionDate: BitwardenJSON.parseISO8601Date(row.revisionDate),
-                encryptedFor: accountID
+                encryptedFor: try await database.remoteUserID(for: accountID)
             )
 
             do {
@@ -1302,23 +1306,8 @@ extension VaultContainer {
 
     private func fetchServerCipherForResolution(
         accountID: String,
-        cipherID: String,
-        opType: OutboxOpType
+        cipherID: String
     ) async throws -> CipherResponse? {
-        if opType == .create {
-            // A failed or unconfirmed local create may not exist on the server.
-            if let lease = try? await activeLease(for: accountID),
-               let client = try? await apiClient(for: accountID),
-               let syncResponse = try? await client.sync(
-                   accountID: accountID,
-                   lease: lease,
-                   excludeDomains: true
-               ) {
-                return syncResponse.ciphers.first(where: { $0.id == cipherID })
-            }
-            return nil
-        }
-
         let lease = try await activeLease(for: accountID)
         let client = try await apiClient(for: accountID)
         do {
@@ -1327,7 +1316,11 @@ extension VaultContainer {
                 lease: lease,
                 excludeDomains: true
             )
-            return syncResponse.ciphers.first(where: { $0.id == cipherID })
+            let match = syncResponse.ciphers.first(where: { $0.id == cipherID })
+            guard match != nil || syncResponse.droppedCipherErrors.isEmpty else {
+                throw VaultCoreError.conflict("Incomplete server listing. Sync again before resolving this change.")
+            }
+            return match
         } catch {
             throw VaultCoreError.map(error)
         }

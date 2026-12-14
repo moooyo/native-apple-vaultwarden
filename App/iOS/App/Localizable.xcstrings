@@ -1,6 +1,70 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "Unable to verify staged AutoFill saves. Open and unlock to review.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unable to verify staged AutoFill saves. Open and unlock to review."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法确认自动填充的暂存状态。请打开并解锁以检查。"
+          }
+        }
+      }
+    },
+    "Saved by AutoFill on this device. Importing into your vault.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved by AutoFill on this device. Importing into your vault."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动填充已保存到本设备，正在导入保险库。"
+          }
+        }
+      }
+    },
+    "Open and unlock to finish saving.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open and unlock to finish saving."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请打开并解锁以完成保存。"
+          }
+        }
+      }
+    },
+    "Staged AutoFill data needs attention.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Staged AutoFill data needs attention."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂存的自动填充数据需要处理。"
+          }
+        }
+      }
+    },
     "%lld Result": {
       "localizations": {
         "en": {

@@ -33,6 +33,11 @@ public actor VaultDatabase {
     private let resolvedDatabasePath: String
     private var isInTransaction: Bool = false
     private var savepointDepth: Int = 0
+    // A persisted session can outlive many lock/unlock cycles. This writer-local
+    // fence must match as well before an old runtime may commit any result.
+    var activeWriterLeases: [String: AccountSessionLease] = [:]
+    // Scoped to the outer transaction, including nested repository calls.
+    var transactionRevisions: [String: UInt64] = [:]
     private var sidecarsProtected: Bool = false
 
     /// Returns `true` when the underlying SQLCipher connection is currently open.
@@ -198,6 +203,7 @@ public actor VaultDatabase {
         try requireReadWrite()
 
         if isInTransaction {
+            let priorRevisions = transactionRevisions
             let savepoint = "ov_sp_\(savepointDepth)"
             savepointDepth += 1
             try Self.exec(handle, "SAVEPOINT \(savepoint);")
@@ -207,6 +213,7 @@ public actor VaultDatabase {
                 savepointDepth -= 1
                 return value
             } catch {
+                transactionRevisions = priorRevisions
                 try? Self.exec(handle, "ROLLBACK TO SAVEPOINT \(savepoint);")
                 try? Self.exec(handle, "RELEASE SAVEPOINT \(savepoint);")
                 savepointDepth -= 1
@@ -216,6 +223,7 @@ public actor VaultDatabase {
 
         try Self.exec(handle, "BEGIN IMMEDIATE TRANSACTION;")
         isInTransaction = true
+        defer { transactionRevisions.removeAll(keepingCapacity: true) }
         do {
             let value = try body()
             try Self.exec(handle, "COMMIT;")
@@ -392,6 +400,7 @@ public actor VaultDatabase {
                 try exec(handle, "PRAGMA wal_autocheckpoint = 1000;")
                 try exec(handle, "PRAGMA secure_delete = ON;")
                 try SchemaMigrations.migrate(handle)
+                try recoverInterruptedAttempts(handle)
                 if !isInMemory {
                     sidecarsProtected = applyFileProtectionIfNeeded(
                         openPath: openPath,

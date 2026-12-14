@@ -72,6 +72,7 @@ public final class ItemEditViewModel {
 
     public let isEditing: Bool
     public let existingCipherID: String?
+    private var baseVersion: Data?
 
     public var type: CipherType
     public var name: String = ""
@@ -216,6 +217,7 @@ public final class ItemEditViewModel {
         self.core = core
         self.isEditing = true
         self.existingCipherID = existing.cipherID
+        self.baseVersion = existing.baseVersion
         self.type = existing.type
         self.name = existing.name
         self.notes = existing.notes.stringValue
@@ -502,6 +504,7 @@ public final class ItemEditViewModel {
             repromptPassword: repromptPassword
         )
 
+        patch.expectedVersion = baseVersion
         switch type {
         case .login:
             patch.login = LoginPatch(

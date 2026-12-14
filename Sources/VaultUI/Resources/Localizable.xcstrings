@@ -1,6 +1,982 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "Synced to server": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Synced to server"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已同步到服务器"
+          }
+        }
+      }
+    },
+    "Ready to share.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ready to share."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可以分享。"
+          }
+        }
+      }
+    },
+    "Saved on this device": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved on this device"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已保存在此设备"
+          }
+        }
+      }
+    },
+    "Waiting for server confirmation. A share link will be available after this Send is published.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for server confirmation. A share link will be available after this Send is published."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在等待服务器确认。发布后即可获取分享链接。"
+          }
+        }
+      }
+    },
+    "Waiting for server confirmation": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for server confirmation"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待服务器确认"
+          }
+        }
+      }
+    },
+    "Creation could not be confirmed with the server. Sync to verify status before sharing.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Creation could not be confirmed with the server. Sync to verify status before sharing."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法确认创建结果。请先同步以核实发布状态，再分享。"
+          }
+        }
+      }
+    },
+    "Needs attention": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Needs attention"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "需要处理"
+          }
+        }
+      }
+    },
+    "Publication failed and no share link was created. Review pending changes to resolve.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Publication failed and no share link was created. Review pending changes to resolve."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发布失败，未生成分享链接。请检查待同步的更改。"
+          }
+        }
+      }
+    },
+    "Update pending — waiting for server confirmation. The existing link may still work until synced.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Update pending — waiting for server confirmation. The existing link may still work until synced."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更新等待服务器确认。同步前，现有链接可能仍然有效。"
+          }
+        }
+      }
+    },
+    "Update pending — waiting for server confirmation. Recipients may still see the previously confirmed version.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Update pending — waiting for server confirmation. Recipients may still see the previously confirmed version."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更新等待服务器确认。接收者可能仍看到上个版本。"
+          }
+        }
+      }
+    },
+    "Changes could not be confirmed by the server. Recipients may still see the previously confirmed version.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Changes could not be confirmed by the server. Recipients may still see the previously confirmed version."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "服务器未能确认更改。接收者可能仍看到上个版本。"
+          }
+        }
+      }
+    },
+    "Revocation pending; the link may still work.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Revocation pending; the link may still work."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在等待撤销，链接可能仍然有效。"
+          }
+        }
+      }
+    },
+    "Revocation could not be confirmed; the link may still work.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Revocation could not be confirmed; the link may still work."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法确认撤销结果，链接可能仍然有效。"
+          }
+        }
+      }
+    },
+    "Pending Publish": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pending Publish"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待发布"
+          }
+        }
+      }
+    },
+    "Unconfirmed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unconfirmed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未确认"
+          }
+        }
+      }
+    },
+    "Publish Failed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Publish Failed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发布失败"
+          }
+        }
+      }
+    },
+    "Update Pending": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Update Pending"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待更新"
+          }
+        }
+      }
+    },
+    "Update Failed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Update Failed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更新失败"
+          }
+        }
+      }
+    },
+    "Revocation Pending": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Revocation Pending"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待撤销"
+          }
+        }
+      }
+    },
+    "Revocation Failed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Revocation Failed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "撤销失败"
+          }
+        }
+      }
+    },
+    "Delete local draft \"%@\"? It has not been published to the server.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete local draft \"%@\"? It has not been published to the server."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除本地草稿“%@”？该草稿尚未发布到服务器。"
+          }
+        }
+      }
+    },
+    "Queue deletion for \"%@\"? Creation is awaiting server confirmation; deletion will apply once reconciled.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Queue deletion for \"%@\"? Creation is awaiting server confirmation; deletion will apply once reconciled."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将“%@”加入删除队列？服务器尚未确认创建结果，核实后才会执行删除。"
+          }
+        }
+      }
+    },
+    "Permanently delete \"%@\"? Once confirmed by the server, anyone with the link will lose access.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Permanently delete \"%@\"? Once confirmed by the server, anyone with the link will lose access."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "永久删除“%@”？服务器确认后，所有人都将无法通过该链接访问。"
+          }
+        }
+      }
+    },
+    "Sending to server": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sending to server"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在发送到服务器"
+          }
+        }
+      }
+    },
+    "Waiting to retry": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting to retry"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待重试"
+          }
+        }
+      }
+    },
+    "Attempts: %lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Attempts: %lld"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尝试次数：%lld"
+          }
+        }
+      }
+    },
+    "Queued for sync": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Queued for sync"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待同步"
+          }
+        }
+      }
+    },
+    "AutoFill data on this device is waiting to refresh.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AutoFill data on this device is waiting to refresh."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此设备上的自动填充数据尚未刷新。"
+          }
+        }
+      }
+    },
+    "System suggestions are not up to date. Sync again to retry.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "System suggestions are not up to date. Sync again to retry."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "系统建议尚未更新。请再次同步以重试。"
+          }
+        }
+      }
+    },
+    "Discard this local change?": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Discard this local change?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "要放弃此本地更改吗？"
+          }
+        }
+      }
+    },
+    "This discards the local change. An earlier request may already have reached the server.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This discards the local change. An earlier request may already have reached the server."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此操作将放弃本地更改。先前的请求可能已经送达服务器。"
+          }
+        }
+      }
+    },
+    "Review Import": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review Import"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "确认导入"
+          }
+        }
+      }
+    },
+    "Items: %lld. Folders: %lld. Skipped: %lld. Previously imported: %lld. Organization bindings removed: %lld.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Items: %lld. Folders: %lld. Skipped: %lld. Previously imported: %lld. Organization bindings removed: %lld."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "条目：%lld。文件夹：%lld。跳过：%lld。此前已导入：%lld。移除组织归属：%lld。"
+          }
+        }
+      }
+    },
+    "Forget Import Progress?": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Forget Import Progress?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "忘记导入进度？"
+          }
+        }
+      }
+    },
+    "Already imported items will remain. Importing the file again may create duplicates.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Already imported items will remain. Importing the file again may create duplicates."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已导入的项目将保留。再次导入同一文件可能产生重复项目。"
+          }
+        }
+      }
+    },
+    "Forget Progress": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Forget Progress"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "忘记进度"
+          }
+        }
+      }
+    },
+    "%lld items remaining": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld items remaining"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "剩余 %lld 条"
+          }
+        }
+      }
+    },
+    "Unfinished Imports": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unfinished Imports"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未完成的导入"
+          }
+        }
+      }
+    },
+    "Select the same file, format, and destination to resume.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select the same file, format, and destination to resume."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择之前的文件、格式和目标文件夹以继续。"
+          }
+        }
+      }
+    },
+    "Imported %lld of %lld items": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Imported %lld of %lld items"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已导入 %lld 条，共 %lld 条"
+          }
+        }
+      }
+    },
+    "Waiting to Sync": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting to Sync"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待同步"
+          }
+        }
+      }
+    },
+    "Review conflict before all local changes can be confirmed on the server.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review conflict before all local changes can be confirmed on the server."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请先处理冲突，以便服务器确认所有本地更改。"
+          }
+        }
+      }
+    },
+    "Saved on this device. Waiting for server confirmation (%lld pending).": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved on this device. Waiting for server confirmation (%lld pending)."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已保存到本设备，等待服务器确认（%lld 条待处理）。"
+          }
+        }
+      }
+    },
+    "Saved on this device. Waiting for server confirmation.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved on this device. Waiting for server confirmation."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已保存到本设备，等待服务器确认。"
+          }
+        }
+      }
+    },
+    "%lld Staged": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld Staged"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已暂存 %lld 条"
+          }
+        }
+      }
+    },
+    "Unable to read staged AutoFill saves. Verify storage availability and try importing again.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unable to read staged AutoFill saves. Verify storage availability and try importing again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法读取暂存的自动填充记录。请确认存储可用后重新导入。"
+          }
+        }
+      }
+    },
+    "Saved by AutoFill on this device (%lld pending). Import now to save into your vault and queue sync.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved by AutoFill on this device (%lld pending). Import now to save into your vault and queue sync."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动填充已保存到本设备（%lld 条待处理）。立即导入保险库并加入同步队列。"
+          }
+        }
+      }
+    },
+    "%lld unreadable AutoFill item(s) were quarantined and need attention.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld unreadable AutoFill item(s) were quarantined and need attention."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已隔离 %lld 条无法读取的自动填充记录，请检查。"
+          }
+        }
+      }
+    },
+    "Open and unlock to finish saving (%lld pending).": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open and unlock to finish saving (%lld pending)."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开并解锁以完成保存（%lld 条待处理）。"
+          }
+        }
+      }
+    },
+    "Imported %lld AutoFill item(s) and synced to server.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Imported %lld AutoFill item(s) and synced to server."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已导入 %lld 条自动填充记录并同步到服务器。"
+          }
+        }
+      }
+    },
+    "Saved on this device (%lld imported). Waiting for server confirmation (%lld pending).": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved on this device (%lld imported). Waiting for server confirmation (%lld pending)."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已保存到本设备（已导入 %lld 条），等待服务器确认（%lld 条待处理）。"
+          }
+        }
+      }
+    },
+    "Saved on this device (%lld imported). Waiting for server confirmation.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved on this device (%lld imported). Waiting for server confirmation."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已保存到本设备（已导入 %lld 条），等待服务器确认。"
+          }
+        }
+      }
+    },
+    "Imported %lld item(s) on this device. %lld staged item(s) still waiting to import.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Imported %lld item(s) on this device. %lld staged item(s) still waiting to import."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本设备已导入 %lld 条，仍有 %lld 条暂存记录等待导入。"
+          }
+        }
+      }
+    },
+    "%lld staged item(s) still waiting to import (%lld quarantined).": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld staged item(s) still waiting to import (%lld quarantined)."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仍有 %lld 条暂存记录等待导入（已隔离 %lld 条）。"
+          }
+        }
+      }
+    },
+    "%lld staged AutoFill item(s) are still waiting to import.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld staged AutoFill item(s) are still waiting to import."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仍有 %lld 条暂存的自动填充记录等待导入。"
+          }
+        }
+      }
+    },
+    "AutoFill handoff status is unavailable and needs attention.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AutoFill handoff status is unavailable and needs attention."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动填充交接状态不可用，请检查。"
+          }
+        }
+      }
+    },
+    "%lld unreadable AutoFill item(s) need attention.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld unreadable AutoFill item(s) need attention."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "有 %lld 条无法读取的自动填充记录需要处理。"
+          }
+        }
+      }
+    },
+    "Remove from This Device": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove from This Device"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "从此设备移除"
+          }
+        }
+      }
+    },
+    "Finish Pending Work First": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Finish Pending Work First"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请先处理待完成的操作"
+          }
+        }
+      }
+    },
+    "Queued changes: %lld. AutoFill events: %lld. Unfinished imports: %lld.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Queued changes: %lld. AutoFill events: %lld. Unfinished imports: %lld."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待同步更改：%lld。自动填充事件：%lld。未完成的导入：%lld。"
+          }
+        }
+      }
+    },
+    "Remove this local vault and its settings? The server account will not be deleted.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove this local vault and its settings? The server account will not be deleted."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除此设备上的保险库及其设置？不会删除服务器账户。"
+          }
+        }
+      }
+    },
     "%@ · %@": {
       "extractionState": "manual",
       "localizations": {
@@ -84,6 +1060,40 @@
         }
       }
     },
+    "%lld Root CA(s)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld Root CA(s)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 个根 CA"
+          }
+        }
+      }
+    },
+    "%lld SPKI pin(s)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld SPKI pin(s)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 个 SPKI 固定指纹"
+          }
+        }
+      }
+    },
     "%lld bits": {
       "localizations": {
         "en": {
@@ -108,6 +1118,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "%lld 比特"
+          }
+        }
+      }
+    },
+    "%lld installed": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld installed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已导入 %lld 个"
           }
         }
       }
@@ -455,6 +1482,23 @@
         }
       }
     },
+    "API: %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "API: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "API：%@"
+          }
+        }
+      }
+    },
     "About": {
       "localizations": {
         "en": {
@@ -615,6 +1659,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "当前配置"
+          }
+        }
+      }
+    },
+    "Active Headers": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Active Headers"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已启用的请求头"
           }
         }
       }
@@ -1215,6 +2276,23 @@
         }
       }
     },
+    "Base64 or hex SHA-256 pins (one per line)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Base64 or hex SHA-256 pins (one per line)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Base64 或十六进制 SHA-256 指纹（每行一个）"
+          }
+        }
+      }
+    },
     "Biometric authentication failed.": {
       "extractionState": "manual",
       "localizations": {
@@ -1374,6 +2452,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "构建配置"
+          }
+        }
+      }
+    },
+    "CF-Access-Client-Id: value": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CF-Access-Client-Id: value"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CF-Access-Client-Id: 值"
           }
         }
       }
@@ -1550,6 +2645,74 @@
           "stringUnit": {
             "state": "translated",
             "value": "泛解析邮箱"
+          }
+        }
+      }
+    },
+    "Certificate Password": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Certificate Password"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "证书密码"
+          }
+        }
+      }
+    },
+    "Certificate Password (Optional)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Certificate Password (Optional)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "证书密码（可选）"
+          }
+        }
+      }
+    },
+    "Certificate file does not contain a valid DER or PEM X.509 certificate.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Certificate file does not contain a valid DER or PEM X.509 certificate."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "证书文件不包含有效的 DER 或 PEM 格式 X.509 证书。"
+          }
+        }
+      }
+    },
+    "Certificate file must be non-empty and under 256 KiB.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Certificate file must be non-empty and under 256 KiB."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "证书文件不能为空且须小于 256 KiB。"
           }
         }
       }
@@ -1768,6 +2931,40 @@
         }
       }
     },
+    "Clear Custom Headers": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear Custom Headers"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清除自定义请求头"
+          }
+        }
+      }
+    },
+    "Clear Custom Root CA": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear Custom Root CA"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清除自定义根 CA"
+          }
+        }
+      }
+    },
     "Clear Generator History?": {
       "localizations": {
         "en": {
@@ -1910,6 +3107,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "以明文 JSON 导出完整保险库结构，包括文件夹、银行卡、身份信息和 SSH 密钥。"
+          }
+        }
+      }
+    },
+    "Configured": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Configured"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已配置"
           }
         }
       }
@@ -2433,6 +3647,40 @@
         }
       }
     },
+    "Custom HTTP Headers": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Custom HTTP Headers"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自定义 HTTP 请求头"
+          }
+        }
+      }
+    },
+    "Custom Root CA": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Custom Root CA"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自定义根 CA"
+          }
+        }
+      }
+    },
     "Custom Server Endpoints": {
       "localizations": {
         "en": {
@@ -2445,6 +3693,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "自定义服务端点"
+          }
+        }
+      }
+    },
+    "Custom header '%@' cannot override reserved HTTP headers.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Custom header '%@' cannot override reserved HTTP headers."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自定义请求头“%@”不能覆盖保留的 HTTP 请求头。"
           }
         }
       }
@@ -2494,6 +3759,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "默认匹配"
+          }
+        }
+      }
+    },
+    "Default TLS & endpoints": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Default TLS & endpoints"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认 TLS 与端点"
           }
         }
       }
@@ -2922,6 +4204,23 @@
         }
       }
     },
+    "Each custom header must use the format 'Name: Value' with a valid header name.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Each custom header must use the format 'Name: Value' with a valid header name."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每条自定义请求头必须使用“名称: 值”格式，且请求头名称有效。"
+          }
+        }
+      }
+    },
     "Edit": {
       "localizations": {
         "en": {
@@ -3198,6 +4497,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "请输入有效的 https:// 地址（留空则自动从服务器地址推导）。"
+          }
+        }
+      }
+    },
+    "Enter a valid https:// URL (or loopback http:// URL) for each custom endpoint.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enter a valid https:// URL (or loopback http:// URL) for each custom endpoint."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请为每个自定义端点输入有效的 https:// 地址（或本地回环 http:// 地址）。"
           }
         }
       }
@@ -4057,6 +5373,74 @@
         }
       }
     },
+    "Header values (such as Cloudflare Access service tokens) are sent only during sign-in, stored exclusively in Core's private Keychain, and never displayed back.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Header values (such as Cloudflare Access service tokens) are sent only during sign-in, stored exclusively in Core's private Keychain, and never displayed back."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请求头的值（如 Cloudflare Access 服务令牌）仅在登录时发送，随后仅保存在核心私有钥匙串中，且绝不会回显。"
+          }
+        }
+      }
+    },
+    "Header values (such as Cloudflare Access service tokens) are stored exclusively in Core's private Keychain and are never displayed back.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Header values (such as Cloudflare Access service tokens) are stored exclusively in Core's private Keychain and are never displayed back."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请求头的值（如 Cloudflare Access 服务令牌）仅保存在核心私有钥匙串中，绝不会回显。"
+          }
+        }
+      }
+    },
+    "Headers (Name: Value)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Headers (Name: Value)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请求头（名称: 值）"
+          }
+        }
+      }
+    },
+    "Headers: %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Headers: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请求头：%@"
+          }
+        }
+      }
+    },
     "Healthy": {
       "localizations": {
         "en": {
@@ -4284,6 +5668,23 @@
         }
       }
     },
+    "Homelab Networking": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Homelab Networking"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自建网络配置"
+          }
+        }
+      }
+    },
     "Host": {
       "localizations": {
         "en": {
@@ -4296,6 +5697,40 @@
           "stringUnit": {
             "state": "translated",
             "value": "主机名"
+          }
+        }
+      }
+    },
+    "Icons URL": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Icons URL"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "图标地址"
+          }
+        }
+      }
+    },
+    "Icons: %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Icons: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "图标：%@"
           }
         }
       }
@@ -4344,6 +5779,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "身份认证地址（可选）"
+          }
+        }
+      }
+    },
+    "Identity: %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Identity: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "身份认证：%@"
           }
         }
       }
@@ -4412,6 +5864,23 @@
         }
       }
     },
+    "Import PKCS#12 (.p12 / .pfx)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Import PKCS#12 (.p12 / .pfx)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导入 PKCS#12 (.p12 / .pfx)"
+          }
+        }
+      }
+    },
     "Import Password": {
       "localizations": {
         "en": {
@@ -4440,6 +5909,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "导入待处理通行密钥"
+          }
+        }
+      }
+    },
+    "Import Root CA (.der / .cer / .pem)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Import Root CA (.der / .cer / .pem)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导入根 CA (.der / .cer / .pem)"
           }
         }
       }
@@ -5157,6 +6643,40 @@
         }
       }
     },
+    "Leave blank to derive SignalR notifications and website icon endpoints from the server URL.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Leave blank to derive SignalR notifications and website icon endpoints from the server URL."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "留空则从服务器地址自动推导 SignalR 通知和网站图标端点。"
+          }
+        }
+      }
+    },
+    "Leave blank to derive identity, API, SignalR notifications, and website icon endpoints from the server URL.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Leave blank to derive identity, API, SignalR notifications, and website icon endpoints from the server URL."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "留空则从服务器地址自动推导身份认证、API、SignalR 通知和网站图标端点。"
+          }
+        }
+      }
+    },
     "Legacy Item Keys": {
       "localizations": {
         "en": {
@@ -5854,6 +7374,23 @@
         }
       }
     },
+    "Mutual TLS (mTLS)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mutual TLS (mTLS)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "双向 TLS (mTLS)"
+          }
+        }
+      }
+    },
     "My Email": {
       "localizations": {
         "en": {
@@ -5899,6 +7436,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "当前无网络连接。"
+          }
+        }
+      }
+    },
+    "Network…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Network…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "网络…"
           }
         }
       }
@@ -6432,6 +7986,23 @@
         }
       }
     },
+    "Notifications URL": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Notifications URL"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通知地址"
+          }
+        }
+      }
+    },
     "Numbers (0-9)": {
       "localizations": {
         "en": {
@@ -6525,6 +8096,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "系统空闲时（%lld 分钟）"
+          }
+        }
+      }
+    },
+    "One or more SPKI SHA-256 certificate pins are invalid. Enter 32-byte Base64 (optional sha256/ prefix) or 64-character hex digests.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "One or more SPKI SHA-256 certificate pins are invalid. Enter 32-byte Base64 (optional sha256/ prefix) or 64-character hex digests."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "一个或多个 SPKI SHA-256 证书固定指纹无效。请输入 32 字节 Base64（可选 sha256/ 前缀）或 64 位十六进制摘要。"
           }
         }
       }
@@ -7372,6 +8960,23 @@
         }
       }
     },
+    "Push: %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Push: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "推送：%@"
+          }
+        }
+      }
+    },
     "Random Word": {
       "localizations": {
         "en": {
@@ -7599,6 +9204,23 @@
         }
       }
     },
+    "Remove Client Certificate": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove Client Certificate"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除客户端证书"
+          }
+        }
+      }
+    },
     "Remove Passkey": {
       "extractionState": "manual",
       "localizations": {
@@ -7755,6 +9377,23 @@
         }
       }
     },
+    "Reset Network Overrides": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reset Network Overrides"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重置网络覆盖配置"
+          }
+        }
+      }
+    },
     "Restore": {
       "localizations": {
         "en": {
@@ -7863,6 +9502,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "SHA256:…"
+          }
+        }
+      }
+    },
+    "SPKI SHA-256 Pins": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SPKI SHA-256 Pins"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SPKI SHA-256 固定指纹"
           }
         }
       }
@@ -8499,6 +10155,23 @@
         }
       }
     },
+    "Set or Replace Custom Headers": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Set or Replace Custom Headers"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "设置或替换自定义请求头"
+          }
+        }
+      }
+    },
     "Settings": {
       "localizations": {
         "en": {
@@ -8768,18 +10441,18 @@
         }
       }
     },
-    "Signing out removes the locally cached vault and encryption keys for %@ from this device.": {
+    "Signing out ends access to %@ on this device. Encrypted data and pending changes are kept until you sign in again.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Signing out removes the locally cached vault and encryption keys for %@ from this device."
+            "value": "Signing out ends access to %@ on this device. Encrypted data and pending changes are kept until you sign in again."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "退出登录将从此设备移除 %@ 的本地缓存保险库和加密密钥。"
+            "value": "退出登录将结束此设备对 %@ 的访问。加密数据与未同步的更改会保留，重新登录后可继续处理。"
           }
         }
       }
@@ -8844,6 +10517,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "源格式"
+          }
+        }
+      }
+    },
+    "Split Endpoints": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Split Endpoints"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "分离端点"
           }
         }
       }
@@ -9194,6 +10884,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "系统设置"
+          }
+        }
+      }
+    },
+    "TLS Trust & Pinning": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "TLS Trust & Pinning"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "TLS 信任与证书固定"
           }
         }
       }
@@ -10802,6 +12509,23 @@
         }
       }
     },
+    "https://api.example.com": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "https://api.example.com"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "https://api.example.com"
+          }
+        }
+      }
+    },
     "https://example.com": {
       "localizations": {
         "en": {
@@ -10818,6 +12542,57 @@
         }
       }
     },
+    "https://icons.example.com": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "https://icons.example.com"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "https://icons.example.com"
+          }
+        }
+      }
+    },
+    "https://identity.example.com": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "https://identity.example.com"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "https://identity.example.com"
+          }
+        }
+      }
+    },
+    "https://notifications.example.com": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "https://notifications.example.com"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "https://notifications.example.com"
+          }
+        }
+      }
+    },
     "https://vault.example.com": {
       "localizations": {
         "en": {
@@ -10830,6 +12605,40 @@
           "stringUnit": {
             "state": "translated",
             "value": "https://vault.example.com"
+          }
+        }
+      }
+    },
+    "mTLS Client Certificate": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "mTLS Client Certificate"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "mTLS 客户端证书"
+          }
+        }
+      }
+    },
+    "mTLS client cert": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "mTLS client cert"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "mTLS 客户端证书"
           }
         }
       }

@@ -10,9 +10,8 @@ import VaultPrimitives
 /// `ProjectionCoordinator`, and all per-account handles (`SyncEngine`, `BitwardenAPIClient`,
 /// `VaultSearchIndexDatabase`, SignalR push task/client, metadata cache, and icon fetcher).
 ///
-/// Heavy operations for Account A (full sync, large vault import, FTS5 search index backfill,
-/// HIBP breach checks, projection publishing) execute strictly on Account A's `AccountEngine`
-/// without blocking Account B's unlock, search, or credential reads.
+/// Per-account work is scheduled independently. The writer and compute budgets are
+/// shared, so interference must be measured under concurrent workloads.
 public actor AccountEngine {
     public struct DetachedLockResources: Sendable {
         public let pushTask: Task<Void, Never>?
@@ -33,6 +32,7 @@ public actor AccountEngine {
     public nonisolated let sessionActor: AccountSessionActor
     public nonisolated let mutationCoordinator: VaultMutationCoordinator
     public nonisolated let projectionCoordinator: ProjectionCoordinator
+    nonisolated let importGate = VaultMutationCoordinator()
 
     var autoFillAccessMode: AutoFillAccessMode?
     var sessionLease: AccountSessionLease?
@@ -41,13 +41,52 @@ public actor AccountEngine {
     var iconFetcher: (environment: ServerEnvironment, fetcher: WebsiteIconFetcher)?
 
     var metadataCache: VaultContainer.SnapshotMetadataCache?
-    var indexGeneration: UInt64 = 0
+    struct PageBinding: Sendable {
+        let localID: String
+        let sourceFolderID: String?
+        let folderID: String?
+    }
+
+    // One page of opaque identifiers, not item contents. Warm reads on account B
+    // need not queue behind an unrelated import transaction on account A.
+    private var pageBindings: [String: PageBinding] = [:]
+    var indexGeneration: UInt64 = 0 {
+        didSet { pageBindings.removeAll(keepingCapacity: true) }
+    }
+
+    func presentPage(_ items: [CipherSummary], database: VaultDatabase) async throws -> [CipherSummary] {
+        guard let lease = sessionLease else { throw VaultCoreError.locked }
+        let generation = indexGeneration
+        if items.allSatisfy({ item in
+            guard let binding = pageBindings[item.id] else { return false }
+            return binding.sourceFolderID == item.folderID
+        }) {
+            return items.map { item in
+                guard let binding = pageBindings[item.id] else { return item }
+                var copy = item
+                copy.id = binding.localID
+                copy.folderID = binding.folderID
+                return copy
+            }
+        }
+        let local = try await database.localSummaries(items)
+        guard sessionLease?.matches(lease) == true else { throw VaultCoreError.locked }
+        if generation == indexGeneration {
+            pageBindings.removeAll(keepingCapacity: true)
+            for (wire, result) in zip(items, local) {
+                pageBindings[wire.id] = PageBinding(localID: result.id, sourceFolderID: wire.folderID, folderID: result.folderID)
+            }
+        }
+        return local
+    }
     var syncedIndexGeneration: UInt64?
     var fullIndexSyncCount: Int = 0
     var masterPasswordUnlockGeneration: UInt64 = 0
 
     var searchIndexDatabase: VaultSearchIndexDatabase?
     var pushTask: Task<Void, Never>?
+    var retryTask: Task<Void, Never>?
+    var retryGeneration: UInt64 = 0
     var signalRClient: SignalRClient?
     /// Ephemeral Bitwarden/Vaultwarden `userVerificationToken` JWT returned by
     /// `POST /api/two-factor/get-authenticator`, retained strictly inside Core memory and wiped
@@ -57,11 +96,12 @@ public actor AccountEngine {
     public init(
         accountID: String,
         database: VaultDatabase,
+        sessionActor: AccountSessionActor? = nil,
         mutationCoordinator: VaultMutationCoordinator = VaultMutationCoordinator(),
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.accountID = accountID
-        self.sessionActor = AccountSessionActor(accountID: accountID)
+        self.sessionActor = sessionActor ?? AccountSessionActor(accountID: accountID)
         self.mutationCoordinator = mutationCoordinator
         self.projectionCoordinator = ProjectionCoordinator(database: database, now: now)
     }
@@ -121,6 +161,7 @@ public actor AccountEngine {
     }
 
     func setSessionLease(_ lease: AccountSessionLease?) {
+        if sessionLease != lease { cancelDelivery() }
         sessionLease = lease
     }
 
@@ -192,8 +233,18 @@ public actor AccountEngine {
         return cached.engine
     }
 
-    func installSyncEngine(_ engine: SyncEngine, environment: ServerEnvironment) {
+    func installSyncEngine(_ engine: SyncEngine, environment: ServerEnvironment) throws -> SyncEngine {
+        guard apiClient?.environment == environment, sessionLease != nil else { throw VaultCoreError.locked }
+        if let current = currentSyncEngine(for: environment) { return current }
         syncEngine = (environment, engine)
+        return engine
+    }
+
+    func installClientIfAbsent(_ candidate: BitwardenAPIClient, environment: ServerEnvironment) throws -> BitwardenAPIClient {
+        guard sessionLease != nil else { throw VaultCoreError.locked }
+        if let current = currentAPIClient(for: environment) { return current }
+        installAPIClient(candidate, environment: environment)
+        return candidate
     }
 
     func invalidateNetworkClients() -> WebsiteIconFetcher? {
@@ -265,6 +316,7 @@ public actor AccountEngine {
     }
 
     func detachResourcesForLock() -> DetachedLockResources {
+        cancelDelivery()
         let detached = DetachedLockResources(
             pushTask: pushTask,
             signalRClient: signalRClient,

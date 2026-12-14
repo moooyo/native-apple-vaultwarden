@@ -411,6 +411,8 @@ public enum SummaryPageCursor: Codable, Sendable, Equatable, Hashable {
     )
     /// Ranked offset cursor for BM25 / short-token search result pagination.
     case searchOffset(Int)
+    /// A continuation is valid only for its original account, query and index revision.
+    indirect case bound(accountID: String, fingerprint: String, revision: Int64, position: SummaryPageCursor)
 }
 
 /// Bounded filter, sort, search, and pagination descriptor for `querySummaries(accountID:request:)`.
@@ -420,7 +422,7 @@ public struct SummaryQueryRequest: Codable, Sendable, Equatable, Hashable {
 
     public let scope: VaultScope
     public let typeFilter: CipherType?
-    public let folderID: String?
+    public package(set) var folderID: String?
     public let unfiledOnly: Bool
     public let favoritesOnly: Bool
     public let codesOnly: Bool
@@ -469,17 +471,20 @@ public struct SummaryPageResponse: Codable, Sendable, Equatable {
     public let nextCursor: SummaryPageCursor?
     public let totalMatchedCount: Int
     public let isSearchResult: Bool
+    public let didRestartPagination: Bool
 
     public init(
         items: [CipherSummary],
         nextCursor: SummaryPageCursor? = nil,
         totalMatchedCount: Int? = nil,
-        isSearchResult: Bool = false
+        isSearchResult: Bool = false,
+        didRestartPagination: Bool = false
     ) {
         self.items = items
         self.nextCursor = nextCursor
         self.totalMatchedCount = totalMatchedCount ?? items.count
         self.isSearchResult = isSearchResult
+        self.didRestartPagination = didRestartPagination
     }
 }
 
@@ -585,6 +590,50 @@ public struct TOTPCodeSnapshot: Identifiable, Codable, Sendable, Equatable, Hash
         self.code = code
         self.secondsRemaining = secondsRemaining
         self.period = period
+    }
+}
+
+public enum DeliveryStatus: String, Sendable, Equatable {
+    case queued, inFlight, uncertain, retryScheduled, blocked, conflict
+}
+
+/// Read-only command status. Excludes serialized commands and merge bases.
+public struct PendingChangeSummary: Identifiable, Sendable, Equatable {
+    public let id: Int64
+    public let opType: OutboxOpType
+    public let entityType: OutboxEntityType
+    public let entityID: String
+    public let issue: OutboxIssue?
+    public let createdAt: Date?
+
+    public let status: DeliveryStatus
+    public let attemptCount: Int
+    public let retryAt: Date?
+
+    public init(_ row: OutboxRow) {
+        self.init(id: row.id, opType: row.opType, entityType: row.entityType,
+                  entityID: row.entityID, issue: row.issue, createdAt: row.createdAt)
+    }
+
+    public init(
+        id: Int64, opType: OutboxOpType, entityType: OutboxEntityType, entityID: String,
+        issue: OutboxIssue?, createdAt: Date?, attemptState: DeliveryStatus? = nil,
+        attemptCount: Int = 0, retryAt: Date? = nil
+    ) {
+        self.id = id
+        self.opType = opType
+        self.entityType = entityType
+        self.entityID = entityID
+        self.issue = issue
+        self.createdAt = createdAt
+        self.attemptCount = attemptCount
+        self.retryAt = retryAt
+        status = switch issue {
+        case .unconfirmedCreate: attemptState == .inFlight ? .inFlight : .uncertain
+        case .updateConflict, .deleteConflict: .conflict
+        case .accountKeyChanged, .validationRejected: .blocked
+        case nil: attemptState ?? .queued
+        }
     }
 }
 
@@ -705,6 +754,7 @@ public enum SSHApprovalPolicyPreference: String, Codable, Sendable, Equatable, H
 /// Core-owned policy preferences stored in SQLCipher `app_preference` and mirrored to the
 /// shared App Group `UserDefaults` for `OpenVaultAutoFill.appex`.
 public struct CorePolicySnapshot: Codable, Sendable, Equatable {
+    public var version: UInt64 = 0
     public var autoFillIndependentBiometric: Bool
     public var conditionalPasskeyUpgradeEnabled: Bool
     public var copyCodeAfterFill: Bool
@@ -735,6 +785,7 @@ public struct CorePolicySnapshot: Codable, Sendable, Equatable {
 
 /// Partial update patch for `CorePolicySnapshot`.
 public struct CorePolicyPatch: Codable, Sendable, Equatable {
+    public var expectedVersion: UInt64?
     public var autoFillIndependentBiometric: Bool?
     public var conditionalPasskeyUpgradeEnabled: Bool?
     public var copyCodeAfterFill: Bool?
