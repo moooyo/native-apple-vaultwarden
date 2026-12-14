@@ -53,8 +53,6 @@ public final class VaultListViewModel {
     public private(set) var folders: [FolderSummary] = []
     public private(set) var organizations: [OrganizationSummary] = []
     public private(set) var collections: [CollectionSummary] = []
-    public private(set) var pendingOutboxCount: Int = 0
-    public private(set) var outboxIssuesCount: Int = 0
 
     // Live counts derived from the active snapshot for filter chips and sidebar badges.
     public private(set) var totalActiveCount: Int = 0
@@ -371,8 +369,6 @@ public final class VaultListViewModel {
                 collectionFilter = nil
             }
         }
-        if pendingOutboxCount != overview.pendingOutboxCount { pendingOutboxCount = overview.pendingOutboxCount }
-        if outboxIssuesCount != overview.outboxIssuesCount { outboxIssuesCount = overview.outboxIssuesCount }
         if totalActiveCount != overview.totalActiveCount { totalActiveCount = overview.totalActiveCount }
         if pinnedCount != overview.pinnedCount { pinnedCount = overview.pinnedCount }
         if codesCount != overview.codesCount { codesCount = overview.codesCount }
@@ -1022,8 +1018,6 @@ public final class VaultListViewModel {
         folders = []
         organizations = []
         collections = []
-        pendingOutboxCount = 0
-        outboxIssuesCount = 0
         totalActiveCount = 0
         pinnedCount = 0
         codesCount = 0

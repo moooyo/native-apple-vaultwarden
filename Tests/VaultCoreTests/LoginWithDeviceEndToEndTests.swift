@@ -137,7 +137,7 @@ struct LoginWithDeviceEndToEndTests {
         _ = try await requesterContainer.sync(accountID: requesterAccount.id, forceFullSync: true)
         let revealed = try await requesterContainer.revealSecret(
             accountID: requesterAccount.id,
-            cipherID: try await approverHarness.database.resolveCipherID(createdItem.id, accountID: approverAccount.id),
+            cipherID: createdItem.id,
             field: .password,
             repromptPassword: nil
         )

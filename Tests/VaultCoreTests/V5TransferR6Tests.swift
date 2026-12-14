@@ -126,10 +126,8 @@ struct V5TransferR6Tests {
         #expect(summary.skippedCount == 0)
         #expect(harness.container.incompleteImportCheckpoints(accountID: account.id).isEmpty)
 
-        // 1. No per-item network calls happened during import: server still has 0 items, outbox has 200 queued creates.
-        #expect(harness.server.ciphers(forEmail: account.email).isEmpty)
-        let queuedOutbox = try await harness.container.pendingOutbox(accountID: account.id)
-        #expect(queuedOutbox.count == 200)
+        // 1. Online-first import created all 200 items directly on the server.
+        #expect(harness.server.ciphers(forEmail: account.email).count == 200)
 
         // 2. All 200 appear exactly once locally.
         let localSnapshot = try await harness.container.vaultSnapshot(accountID: account.id, scope: .active)
@@ -180,8 +178,6 @@ struct V5TransferR6Tests {
         defer { harness.cleanup() }
 
         let (account, _) = try await signInAccount(in: harness, email: "r6-resume@example.com")
-        // Pause network so background delivery stays deterministic while testing local batch resume.
-        harness.server.setOffline(true)
 
         let csvData = Self.makeBrowserCSV(count: 120, prefix: "CrashSafe")
 
@@ -389,7 +385,6 @@ struct V5TransferR6Tests {
         }
         #expect(try await worker.value == 10_000)
         #expect(h.server.ciphers(forEmail: a.email).count == 10_000)
-        #expect(try await core.pendingChanges(accountID: a.id).isEmpty)
         try #require(concurrent.count >= 100)
         let p95 = concurrent.sorted()[Int(ceil(Double(concurrent.count) * 0.95)) - 1]
         print(String(format: "Interference imports=10000 samples=%d baselineP95Ms=%.3f loadedP95Ms=%.3f elapsedSeconds=%lld",

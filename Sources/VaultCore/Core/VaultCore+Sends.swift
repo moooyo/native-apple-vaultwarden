@@ -195,18 +195,48 @@ extension VaultContainer {
             var fileRequest = encrypted.request
             fileRequest.fileLength = encryptedByteCount
 
-            guard let send = try await stageAndDeliverFile(
-                .fileSend(fileRequest),
-                encryptedURL: encryptedTempURL,
-                byteCount: encryptedByteCount,
-                lease: lease
-            ) else {
-                throw VaultCoreError.storage("Missing file Send confirmation.")
+            let client = try await apiClient(for: accountID)
+            let permit = SyncWritePermit.host(lease, try await database.syncRoute(accountID: accountID))
+            let created: SendUploadResponse
+            do {
+                created = try await client.createFileSend(fileRequest, accountID: accountID, lease: lease)
+            } catch let error as NetworkingError {
+                throw VaultCoreError.mapNetworkingError(error)
+            } catch {
+                throw VaultCoreError.map(error)
             }
-            let cached = try await database.cachedSend(id: send.id, accountID: accountID) ?? send
+            let send = created.sendResponse
+            guard send.type == .file, send.key == fileRequest.key, !send.id.isEmpty,
+                  let uploadType = FileUploadType(rawValue: created.fileUploadType) else {
+                throw VaultCoreError.conflict("Unexpected file Send response.")
+            }
+            let fileID = send.file?.id ?? send.id
+            do {
+                try await client.uploadSendFile(
+                    sendID: send.id,
+                    fileID: fileID,
+                    fileURL: encryptedTempURL,
+                    encryptedFileName: send.file?.fileName.stringValue,
+                    uploadURL: created.url,
+                    uploadType: uploadType,
+                    accountID: accountID,
+                    lease: lease
+                )
+            } catch let error as NetworkingError {
+                throw VaultCoreError.mapNetworkingError(error)
+            } catch {
+                throw VaultCoreError.map(error)
+            }
+
+            try await mutationCoordinator(for: accountID).run { [database] in
+                try await database.withSyncPermit(permit) { db in
+                    _ = try db.cacheSendsInCurrentTransaction([send], accountID: accountID, update: .mutation)
+                }
+            }
+            emit(.vaultChanged(accountID: accountID))
             return try await decryptSendWithState(
                 accountID: accountID,
-                send: cached,
+                send: send,
                 vaultBaseURL: vaultBaseURL
             )
         }
@@ -230,9 +260,6 @@ extension VaultContainer {
         let client = try await apiClient(for: accountID)
 
         let existing = try await resolveExistingSend(accountID: accountID, sendID: sendID, lease: lease)
-        if existing.type == .file, try await database.isUnverifiedFileSend(accountID: accountID, key: existing.key) {
-            throw VaultCoreError.conflict("Check this file upload in Sync Status before editing the Send.")
-        }
 
         let resolvedFileName: String?
         if existing.type == .file {
@@ -321,10 +348,7 @@ extension VaultContainer {
         let permit = SyncWritePermit.host(lease, try await database.syncRoute(accountID: accountID))
         let client = try await apiClient(for: accountID)
 
-        let existing = try await resolveExistingSend(accountID: accountID, sendID: sendID, lease: lease)
-        if existing.type == .file, try await database.isUnverifiedFileSend(accountID: accountID, key: existing.key) {
-            throw VaultCoreError.conflict("Check this file upload in Sync Status before editing the Send.")
-        }
+        _ = try await resolveExistingSend(accountID: accountID, sendID: sendID, lease: lease)
 
         let updated: SendResponse
         do {
@@ -387,20 +411,12 @@ extension VaultContainer {
         send: SendResponse,
         vaultBaseURL: URL?
     ) async throws -> PlaintextSend {
-        var publicationState: SendPublicationState = .published
-        var pendingIssue: OutboxIssue? = nil
-        if send.type == .file, try await database.isUnverifiedFileSend(accountID: accountID, key: send.key) {
-            publicationState = .publishUncertain
-            pendingIssue = .unconfirmedCreate
-        }
-        let effectiveBaseURL: URL? = (publicationState.allowsSharing
-            && !send.accessId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        let effectiveBaseURL: URL? = !send.accessId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? vaultBaseURL
             : nil
 
-        let base: PlaintextSend
         do {
-            base = try await keyring.decryptSend(
+            return try await keyring.decryptSend(
                 accountID: accountID,
                 send: send,
                 vaultBaseURL: effectiveBaseURL
@@ -408,31 +424,6 @@ extension VaultContainer {
         } catch {
             throw VaultCoreError.map(error)
         }
-
-        return PlaintextSend(
-            id: base.id,
-            accessID: base.accessID,
-            type: base.type,
-            name: base.name,
-            notes: base.notes,
-            text: base.text,
-            textHidden: base.textHidden,
-            fileID: base.fileID,
-            fileName: base.fileName,
-            fileSize: base.fileSize,
-            fileSizeName: base.fileSizeName,
-            hasPassword: base.hasPassword,
-            maxAccessCount: base.maxAccessCount,
-            accessCount: base.accessCount,
-            disabled: base.disabled,
-            hideEmail: base.hideEmail,
-            revisionDate: base.revisionDate,
-            expirationDate: base.expirationDate,
-            deletionDate: base.deletionDate,
-            shareURL: publicationState.allowsSharing ? base.shareURL : nil,
-            publicationState: publicationState,
-            pendingIssue: pendingIssue
-        )
     }
 
     private func resolveExistingSend(

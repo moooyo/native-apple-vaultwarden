@@ -22,7 +22,7 @@ struct RelocationSource: Sendable, Equatable {
     let siblings: Int
     let revision: UInt64
     let config: String?
-    let changes: [PendingChangeSummary]
+    let queuedCount: Int
     let blocked: Int
     let uploads: Int
 }
@@ -76,24 +76,10 @@ extension VaultDatabase {
                 throw VaultCoreError.conflict("This account already exists at the new address. Accounts cannot be merged.")
             }
         }
-        let pending = try pendingChangeSummaries(accountID: id)
-        // Permit only personal creates known not to have reached the old server.
-        // Updates, deletes, Sends, organization writes and ambiguous claims stay put.
-        let safe = try prepare("""
-            SELECT count(*) FROM outbox o LEFT JOIN command_attempt t ON t.command_id = o.id
-            WHERE o.account_id = ? AND o.op_type = 'create' AND o.issue IS NULL
-              AND (t.state IS NULL OR t.state = 'retryScheduled')
-              AND ((o.entity_type = 'folder' AND EXISTS (
-                     SELECT 1 FROM folder f WHERE f.account_id = o.account_id AND f.id = o.entity_id))
-                OR (o.entity_type = 'cipher' AND EXISTS (
-                     SELECT 1 FROM cipher c WHERE c.account_id = o.account_id AND c.id = o.entity_id AND c.organization_id IS NULL)));
-            """)
-        try safe.bind(id, at: 1)
-        guard try safe.step() == .row, let count = safe.int(at: 0) else { throw VaultStorageError.notFound }
         return try RelocationSource(account: account, profileID: profile, subject: subject, siblings: siblings,
                                     revision: vaultRevisionState(accountID: id).revision,
                                     config: preferenceJSON(forKey: VaultContainer.homelabConfigPreferenceKey(for: id)),
-                                    changes: pending, blocked: pending.count - count, uploads: uploadCount(accountID: id))
+                                    queuedCount: 0, blocked: 0, uploads: 0)
     }
 
     /// Verify coverage without applying the candidate pull. A restored but older
@@ -105,27 +91,22 @@ extension VaultDatabase {
         let sendIDs = Set(response.sends.map(\.id))
         let organizationIDs = Set(response.profile.organizations.map(\.id))
         let collectionIDs = Set(response.collections.map(\.id))
-        let localCiphers = Set(source.changes.filter { $0.entityType == .cipher }.map(\.entityID))
         guard response.profile.id == source.subject, SyncEngine.collectRawDecodeDrops(from: response).isEmpty,
               cipherIDs.count == response.cipherResults.count, folderIDs.count == response.folderResults.count,
               sendIDs.count == response.sendResults.count, collectionIDs.count == response.collectionResults.count,
-              organizationIDs.count == response.profile.organizations.count,
-              localCiphers.isDisjoint(with: cipherIDs) else {
+              organizationIDs.count == response.profile.organizations.count else {
             throw VaultCoreError.conflict("The new server returned an incomplete or ambiguous vault.")
         }
         let inventory = try prepare("""
             SELECT id, revision_date, organization_id FROM cipher WHERE account_id = ?;
             """)
         try inventory.bind(accountID, at: 1)
-        let bindings = try incomingEntities(accountID: accountID)
         var remote: [String: CipherResponse] = [:]
         for record in response.ciphers {
-            let local = try bindings.cipher(record)
-            remote[local.id] = local
+            remote[record.id] = record
         }
         while try inventory.step() == .row {
             guard let id = inventory.text(at: 0) else { throw VaultStorageError.notFound }
-            if localCiphers.contains(id) { continue }
             guard let item = remote[id], item.organizationId == inventory.text(at: 2),
                   let revision = inventory.text(at: 1).flatMap(RevisionTimestamp.init(rawValue:)),
                   item.revision.compare(to: revision) != .orderedAscending else {

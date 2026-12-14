@@ -129,13 +129,61 @@ extension VaultContainer {
             throw VaultCoreError.map(error)
         }
 
-        let request = AttachmentUploadRequest(key: prepared.wrappedKey, fileName: prepared.encryptedFileName,
-                                              fileSize: encryptedByteCount)
-        _ = try await stageAndDeliverFile(
-            .attachment(owner: existingRow.id, itemKey: existingRow.encCipherKey, organization: existingRow.organizationID,
-                        reprompt: existingRow.reprompt != 0, request: request),
-            encryptedURL: encryptedTempURL, byteCount: encryptedByteCount, lease: lease
+        let request = AttachmentUploadRequest(
+            key: prepared.wrappedKey,
+            fileName: prepared.encryptedFileName,
+            fileSize: encryptedByteCount
         )
+        let route = try await database.syncRoute(accountID: accountID)
+        let wireCipherID = try await resolveAttachmentWireCipherID(
+            expected: existingRow,
+            requireEditable: true,
+            requireNotDeleted: true,
+            lease: lease
+        )
+        let client = try await apiClient(for: accountID)
+        let reservation: AttachmentUploadResponse
+        do {
+            reservation = try await client.createAttachment(
+                cipherID: wireCipherID,
+                request: request,
+                accountID: accountID,
+                lease: lease
+            )
+        } catch let error as NetworkingError {
+            throw VaultCoreError.mapNetworkingError(error)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+        guard !reservation.attachmentId.isEmpty,
+              let uploadType = FileUploadType(rawValue: reservation.fileUploadType) else {
+            throw VaultCoreError.conflict("Unexpected attachment reservation.")
+        }
+        do {
+            try await client.uploadAttachment(
+                cipherID: wireCipherID,
+                attachmentID: reservation.attachmentId,
+                fileURL: encryptedTempURL,
+                uploadURL: reservation.url,
+                uploadType: uploadType,
+                accountID: accountID,
+                lease: lease
+            )
+        } catch let error as NetworkingError {
+            throw VaultCoreError.mapNetworkingError(error)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+        let serverCipher: CipherResponse
+        do {
+            serverCipher = try await client.fetchCipher(id: wireCipherID, accountID: accountID, lease: lease)
+        } catch let error as NetworkingError {
+            throw VaultCoreError.mapNetworkingError(error)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+        try await persistAuthoritativeAttachmentCipher(serverCipher, expected: existingRow, lease: lease, route: route)
+        await postVaultMutationRefresh(accountID: accountID, changedCipherIDs: [existingRow.id])
         return try await cipherDetail(accountID: accountID, cipherID: existingRow.id)
     }
 
@@ -390,7 +438,7 @@ extension VaultContainer {
                 guard try db.accepts(lease) else {
                     throw VaultCoreError.locked
                 }
-                guard let latest = try db.resolvedCipher(expected.id, accountID: lease.accountID),
+                guard let latest = try db.cipher(id: expected.id, accountID: lease.accountID),
                       latest.id == expected.id,
                       latest.encCipherKey == expected.encCipherKey,
                       latest.organizationID == expected.organizationID,
@@ -403,15 +451,7 @@ extension VaultContainer {
                 if requireNotDeleted, latest.deletedDate != nil {
                     throw VaultCoreError.invalidInput("Restore this item from Trash before modifying attachments.")
                 }
-                let pending = try db.outboxRowsForEntity(
-                    accountID: lease.accountID,
-                    entityType: .cipher,
-                    entityID: latest.id
-                )
-                guard !pending.contains(where: { $0.opType == .create || $0.opType == .delete }) else {
-                    throw VaultCoreError.conflict("Sync this item before accessing its attachments.")
-                }
-                return try db.resolveCipherID(latest.id, accountID: lease.accountID)
+                return latest.id
             }
         } catch let error as VaultCoreError {
             throw error
@@ -421,41 +461,27 @@ extension VaultContainer {
     }
 
     func persistAuthoritativeAttachmentCipher(
-        _ serverCipher: CipherResponse, expected: CipherRow, lease: AccountSessionLease, route: SyncRoute, job: FileUploadJob? = nil
+        _ serverCipher: CipherResponse, expected: CipherRow, lease: AccountSessionLease, route: SyncRoute
     ) async throws {
         let accountID = lease.accountID
         try await commitAttachment(lease: lease, route: route, expected: expected) { db, latest in
-            let pending = try db.outboxRowsForEntity(
-                accountID: accountID,
-                entityType: .cipher,
-                entityID: latest.id
-            )
-            guard !pending.contains(where: { $0.opType == .create || $0.opType == .delete }) else {
-                throw VaultCoreError.conflict("Attachment target changed. Sync to refresh the item.")
-            }
-            let wireID = try db.resolveCipherID(latest.id, accountID: accountID)
-            guard serverCipher.id == wireID else {
+            guard serverCipher.id == latest.id,
+                  serverCipher.key?.stringValue == expected.encCipherKey,
+                  serverCipher.organizationId == expected.organizationID else {
                 throw VaultCoreError.conflict("Attachment owner changed.")
             }
-            let localCipher = try db.localCipherResponse(serverCipher, accountID: accountID)
-            guard localCipher.id == latest.id,
-                  localCipher.key?.stringValue == expected.encCipherKey,
-                  localCipher.organizationId == expected.organizationID else {
-                throw VaultCoreError.conflict("Attachment owner changed.")
-            }
-            let remote = try Self.makeCipherRow(from: localCipher, accountID: accountID)
-            let attachments = SyncEngine.makeAttachmentRows(from: localCipher, accountID: accountID)
+            let remote = try Self.makeCipherRow(from: serverCipher, accountID: accountID)
+            let attachments = SyncEngine.makeAttachmentRows(from: serverCipher, accountID: accountID)
             let updated: CipherRow
-            if latest == expected, pending.isEmpty {
+            if latest == expected {
                 updated = remote
             } else {
                 var payload = try latest.encBlob.map(CipherPayload.decode(from:)) ?? CipherPayload()
-                payload.attachments = CipherPayload(from: localCipher).attachments
+                payload.attachments = CipherPayload(from: serverCipher).attachments
                 updated = try Self.copyingCipherRow(latest, encBlob: Self.encodeCipherPayload(payload), revisionDate: latest.revisionDate)
             }
             try db.upsertCiphers([updated])
             try db.replaceAttachments(accountID: accountID, cipherID: latest.id, rows: attachments)
-            if let job { try db.removeUpload(job, lease: lease, confirmed: true) }
         }
     }
 
@@ -466,7 +492,7 @@ extension VaultContainer {
         do {
             try await mutationCoordinator(for: lease.accountID).run { [database] in
                 try await database.withSyncPermit(.host(lease, route)) { db in
-                    guard let latest = try db.resolvedCipher(expected.id, accountID: lease.accountID),
+                    guard let latest = try db.cipher(id: expected.id, accountID: lease.accountID),
                           latest.id == expected.id,
                           latest.encCipherKey == expected.encCipherKey,
                           latest.organizationID == expected.organizationID else {

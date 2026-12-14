@@ -19,9 +19,7 @@ struct VaultKeyringCipherAndBatchTests {
         accountID: String = "acct-1",
         plaintext: PlaintextCipher,
         encrypted: EncryptedCipherResult,
-        revisionDate: Date = Date(timeIntervalSince1970: 1_700_000_000),
-        hasPendingChanges: Bool = false,
-        pendingIssue: OutboxIssue? = nil
+        revisionDate: Date = Date(timeIntervalSince1970: 1_700_000_000)
     ) throws -> CipherRecordInput {
         CipherRecordInput(
             id: id,
@@ -40,9 +38,7 @@ struct VaultKeyringCipherAndBatchTests {
             encName: encrypted.encName,
             encNotes: encrypted.encNotes,
             encBlob: try encrypted.payload.encodedJSON(),
-            encCipherKey: encrypted.encCipherKey,
-            hasPendingChanges: hasPendingChanges,
-            pendingIssue: pendingIssue
+            encCipherKey: encrypted.encCipherKey
         )
     }
 
@@ -273,9 +269,7 @@ struct VaultKeyringCipherAndBatchTests {
             revisionDate: now,
             encName: try SymmetricCrypto.encrypt("GitHub", using: userKey),
             encNotes: poisoned,
-            encBlob: try loginPayload.encodedJSON(),
-            hasPendingChanges: true,
-            pendingIssue: .updateConflict
+            encBlob: try loginPayload.encodedJSON()
         )
 
         // 2. Card with poisoned CVV and notes
@@ -382,8 +376,6 @@ struct VaultKeyringCipherAndBatchTests {
         #expect(summaries[0].hasPasskey == true)
         #expect(summaries[0].hasAttachments == true)
         #expect(summaries[0].collectionIDs == ["col-a"])
-        #expect(summaries[0].hasPendingChanges == true)
-        #expect(summaries[0].pendingIssue == .updateConflict)
 
         // Card summary assertions
         #expect(summaries[1].name == "Personal Visa")

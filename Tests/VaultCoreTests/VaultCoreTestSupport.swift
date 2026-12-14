@@ -1692,8 +1692,6 @@ struct VaultCoreTestHarness {
                 let engine = try await container.syncEngine(for: account.id)
                 try await engine.runExclusiveWithSync(accountID: account.id) {}
             }
-            let rows = try await database.pendingChangeSummaries(accountID: account.id)
-            if let deadline = rows.compactMap(\.retryAt).max() { clock.advance(to: deadline) }
         }
     }
     let tempDirectory: URL

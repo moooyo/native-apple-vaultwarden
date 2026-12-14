@@ -254,8 +254,6 @@ private actor UIStubCoreService: VaultCoreServicing {
     func sync(accountID: String, forceFullSync: Bool) async throws -> SyncOutcome {
         SyncOutcome(syncedCiphers: 0, syncedFolders: 0)
     }
-    func pendingChanges(accountID: String) async throws -> [PendingChangeSummary] { [] }
-    func resolveOutboxIssue(accountID: String, outboxID: Int64, action: OutboxResolutionAction) async throws {}
     func drainPasskeyHandoffs(accountID: String) async throws -> Int { 0 }
 
     // MARK: VaultSendServicing

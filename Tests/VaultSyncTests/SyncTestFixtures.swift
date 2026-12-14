@@ -192,7 +192,8 @@ actor FakeVaultSyncAPI: VaultSyncAPI {
         try await deleteCipherHandler(id, accountID, lease)
     }
 
-    typealias VisibilityHandler = @Sendable (OutboxOpType, String) async throws -> CipherResponse
+    enum VisibilityOp: Sendable { case trash, restore, archive, unarchive }
+    typealias VisibilityHandler = @Sendable (VisibilityOp, String) async throws -> CipherResponse
     private var visibilityHandler: VisibilityHandler?
 
     func setVisibilityHandler(_ handler: @escaping VisibilityHandler) { visibilityHandler = handler }

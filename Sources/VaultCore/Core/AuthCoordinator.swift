@@ -458,9 +458,6 @@ extension VaultContainer {
                            let priorEncKey = existingAccount.encUserKey,
                            !priorEncKey.isEmpty,
                            priorEncKey != accountRow.encUserKey {
-                            // Account key rotated on server before re-sign-in: park local outbox
-                            // mutations encrypted under the old key so sync cannot corrupt items.
-                            try db.parkOutboxForChangedAccountKey(accountID: accountID)
                             rotated = true
                         }
                         try db.upsertAccount(accountRow)
@@ -585,7 +582,6 @@ extension VaultContainer {
                 throw VaultCoreError.locked
             }
 
-            await scheduleDelivery(lease: finalLease)
             emit(.signedIn(info))
             emit(.unlocked(accountID: accountID))
             emit(.activeAccountChanged(accountID: accountID))
@@ -1429,7 +1425,6 @@ extension VaultContainer {
             throw VaultCoreError.locked
         }
 
-        await scheduleDelivery(lease: lease)
         emit(.unlocked(accountID: accountRow.id))
         return try await buildAccountInfo(accountRow: accountRow, sessionRow: session)
     }

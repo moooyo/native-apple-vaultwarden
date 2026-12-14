@@ -10,7 +10,6 @@ private actor Phase7SyncMockCore: VaultCoreServicing {
     private let base = MockVaultCoreService()
 
     var pendingStatusResult: Result<PendingAutoFillHandoffStatus, Error> = .success(PendingAutoFillHandoffStatus())
-    var outboxRows: [OutboxRow] = []
     var syncHandler: (@Sendable (String, Bool) async throws -> SyncOutcome)?
     var drainHandler: (@Sendable (String) async throws -> Int)?
     private(set) var syncCallCount: Int = 0
@@ -18,10 +17,6 @@ private actor Phase7SyncMockCore: VaultCoreServicing {
 
     func setPendingStatusResult(_ result: Result<PendingAutoFillHandoffStatus, Error>) {
         pendingStatusResult = result
-    }
-
-    func setOutboxRows(_ rows: [OutboxRow]) {
-        outboxRows = rows
     }
 
     func setSyncHandler(_ handler: (@Sendable (String, Bool) async throws -> SyncOutcome)?) {
@@ -39,17 +34,7 @@ private actor Phase7SyncMockCore: VaultCoreServicing {
         if let syncHandler {
             return try await syncHandler(accountID, forceFullSync)
         }
-        return SyncOutcome(skippedUnchanged: false, syncedCiphers: 1, syncedFolders: 0, flushedOutboxOperations: 0)
-    }
-
-    func pendingChanges(accountID: String) async throws -> [PendingChangeSummary] {
-        _ = accountID
-        return outboxRows.map(PendingChangeSummary.init)
-    }
-
-    func resolveOutboxIssue(accountID: String, outboxID: Int64, action: OutboxResolutionAction) async throws {
-        _ = (accountID, action)
-        outboxRows.removeAll { $0.id == outboxID }
+        return SyncOutcome(skippedUnchanged: false, syncedCiphers: 1, syncedFolders: 0)
     }
 
     func drainPasskeyHandoffs(accountID: String) async throws -> Int {
@@ -207,26 +192,15 @@ struct Phase7HandoffSyncStatusViewModelTests {
         #expect(vm.lastHandoffOutcome == .needsAttention(quarantinedCount: 0, isIndeterminate: true))
     }
 
-    @Test("Offline import queues sync with truthful pending feedback and upgrades to synced on reconnect")
-    func offlineImportQueuesSyncThenUpgradesOnReconnect() async throws {
+    @Test("Online drain uploads directly and reports importedAndSynced")
+    func onlineDrainReportsImportedAndSynced() async throws {
         let mock = Phase7SyncMockCore()
-        let queuedRow = OutboxRow(
-            id: 42,
-            accountID: "acct-1",
-            opType: .create,
-            entityType: .cipher,
-            entityID: "local-cipher-1",
-            payloadJSON: "{}",
-            issue: nil
-        )
-
         await mock.setDrainHandler { _ in
-            await mock.setOutboxRows([queuedRow])
             await mock.setPendingStatusResult(.success(PendingAutoFillHandoffStatus(pendingEventCount: 0, quarantinedEventCount: 0)))
             return 1
         }
         await mock.setSyncHandler { _, _ in
-            throw VaultCoreError.offline
+            SyncOutcome(skippedUnchanged: false, syncedCiphers: 1, syncedFolders: 0)
         }
 
         let vm = Self.makeViewModel(core: mock)
@@ -234,90 +208,9 @@ struct Phase7HandoffSyncStatusViewModelTests {
 
         #expect(imported == 1)
         #expect(vm.lastDrainedPasskeyCount == 1)
-        #expect(vm.pendingOutbox.count == 1)
-        #expect(vm.hasPendingServerDelivery == true)
-        #expect(vm.hasQueuedPostImportSync == true)
-        #expect(vm.lastHandoffOutcome == .importedPendingSync(importedCount: 1, queuedOutboxCount: 1))
-        #expect(vm.errorMessage != nil)
-        #expect(await mock.syncCallCount == 1)
-
-        // Device reconnects and sync succeeds -> outbox empties and status upgrades truthfully to synced.
-        await mock.setSyncHandler { _, _ in
-            await mock.setOutboxRows([])
-            return SyncOutcome(skippedUnchanged: false, syncedCiphers: 1, syncedFolders: 0, flushedOutboxOperations: 1)
-        }
-
-        _ = try await vm.sync(accountID: "acct-1", forceFullSync: false)
-        #expect(vm.pendingOutbox.isEmpty)
-        #expect(vm.hasPendingServerDelivery == false)
-        #expect(vm.hasQueuedPostImportSync == false)
+        #expect(vm.lastHandoffOutcome == .importedAndSynced(importedCount: 1))
         #expect(vm.errorMessage == nil)
-        #expect(vm.lastHandoffOutcome == .importedAndSynced(importedCount: 1))
-    }
-
-    @Test("Handoff import arriving during an in-flight sync triggers one coalesced follow-up sync")
-    func importDuringInFlightSyncTriggersCoalescedFollowUpSync() async throws {
-        let mock = Phase7SyncMockCore()
-        let queuedRow = OutboxRow(
-            id: 77,
-            accountID: "acct-1",
-            opType: .create,
-            entityType: .cipher,
-            entityID: "cipher-mid-sync",
-            payloadJSON: "{}",
-            issue: nil
-        )
-
-        let syncEnteredStream = AsyncStream<Void>.makeStream()
-        let releaseFirstSyncStream = AsyncStream<Void>.makeStream()
-        let callIndex = CounterBox()
-
-        await mock.setSyncHandler { _, _ in
-            let current = await callIndex.increment()
-            if current == 1 {
-                syncEnteredStream.continuation.yield(())
-                for await _ in releaseFirstSyncStream.stream {
-                    break
-                }
-                return SyncOutcome(skippedUnchanged: true, syncedCiphers: 0, syncedFolders: 0, flushedOutboxOperations: 0)
-            } else {
-                await mock.setOutboxRows([])
-                return SyncOutcome(skippedUnchanged: false, syncedCiphers: 1, syncedFolders: 0, flushedOutboxOperations: 1)
-            }
-        }
-        await mock.setDrainHandler { _ in
-            await mock.setOutboxRows([queuedRow])
-            await mock.setPendingStatusResult(.success(PendingAutoFillHandoffStatus()))
-            return 1
-        }
-
-        let vm = Self.makeViewModel(core: mock)
-        let firstSyncTask = Task { @MainActor in
-            try await vm.sync(accountID: "acct-1", forceFullSync: false)
-        }
-
-        // Wait until first sync is actively in flight.
-        for await _ in syncEnteredStream.stream {
-            break
-        }
-        #expect(vm.isSyncing == true)
-
-        // Drain an AutoFill handoff while sync is in flight -> must queue follow-up sync instead of dropping it.
-        let imported = try await vm.drainPasskeyHandoffs(accountID: "acct-1", queueSyncAfterImport: true)
-        #expect(imported == 1)
-        #expect(vm.hasQueuedPostImportSync == true)
-        #expect(vm.lastHandoffOutcome == .importedPendingSync(importedCount: 1, queuedOutboxCount: 1))
-
-        // Release first sync -> ViewModel must automatically run the coalesced follow-up sync pass.
-        releaseFirstSyncStream.continuation.yield(())
-        releaseFirstSyncStream.continuation.finish()
-
-        let finalOutcome = try await firstSyncTask.value
-        #expect(finalOutcome.flushedOutboxOperations == 1)
-        #expect(await mock.syncCallCount == 2)
-        #expect(vm.pendingOutbox.isEmpty)
-        #expect(vm.hasQueuedPostImportSync == false)
-        #expect(vm.lastHandoffOutcome == .importedAndSynced(importedCount: 1))
+        #expect(await mock.syncCallCount == 1)
     }
 
     @Test("Partial drain with remaining staged or quarantined files never falsely reports importedAndSynced")
@@ -330,7 +223,7 @@ struct Phase7HandoffSyncStatusViewModelTests {
             return 1
         }
         await mock.setSyncHandler { _, _ in
-            SyncOutcome(skippedUnchanged: false, syncedCiphers: 1, syncedFolders: 0, flushedOutboxOperations: 1)
+            SyncOutcome(skippedUnchanged: false, syncedCiphers: 1, syncedFolders: 0)
         }
 
         let vm = Self.makeViewModel(core: mock)
@@ -354,7 +247,6 @@ struct Phase7HandoffSyncStatusViewModelTests {
         #expect(vm.pendingAutoFillStatus == PendingAutoFillHandoffStatus())
         #expect(vm.isAutoFillStatusIndeterminate == false)
         #expect(vm.lastHandoffOutcome == nil)
-        #expect(vm.hasQueuedPostImportSync == false)
     }
 }
 

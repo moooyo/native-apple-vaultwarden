@@ -152,49 +152,6 @@ extension SyncEngine {
         }
     }
 
-    static func classifyUpdateHTTP400(message: String?) -> OutboxIssue {
-        guard let raw = message?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !raw.isEmpty else {
-            return .updateConflict
-        }
-        let lower = raw.lowercased()
-        let concurrencyKeywords = [
-            "revision",
-            "outdated",
-            "conflict",
-            "modified",
-            "stale",
-            "concurrent",
-            "newer",
-            "lastknownrevisiondate",
-            "not found",
-            "does not exist",
-        ]
-        if concurrencyKeywords.contains(where: { lower.contains($0) }) {
-            return .updateConflict
-        }
-
-        let validationKeywords = [
-            "validation",
-            "invalid",
-            "required",
-            "too long",
-            "exceeds",
-            "maximum",
-            "cannot be empty",
-            "must be",
-            "malformed",
-            "unsupported",
-            "length",
-            "field",
-        ]
-        if validationKeywords.contains(where: { lower.contains($0) }) {
-            return .validationRejected
-        }
-
-        return .updateConflict
-    }
-
     static func collectRawDecodeDrops(from response: SyncResponse) -> [String] {
         var drops: [String] = []
         if response.hasContinuation { drops.append("Incomplete paged inventory") }
@@ -306,86 +263,6 @@ extension SyncEngine {
         }
 
         return nil
-    }
-
-    static func computeUniqueUnconfirmedCreateReconciliations(
-        outbox: [OutboxRow],
-        pendingCipherIDs: Set<String>,
-        candidateIDs: inout Set<String>,
-        preparedCiphersByID: [String: (response: CipherResponse, row: CipherRow, payload: CipherPayload)]
-    ) -> [SyncUnconfirmedCreateReconciliation] {
-        let unconfirmedCreates = outbox.filter {
-            $0.entityType == .cipher
-                && $0.opType == .create
-                && $0.issue == .unconfirmedCreate
-        }
-        guard !unconfirmedCreates.isEmpty else { return [] }
-
-        // Pre-normalize server payloads once.
-        let serverCandidates: [(
-            id: String,
-            type: CipherType,
-            encName: EncString,
-            encNotes: EncString?,
-            encCipherKey: EncString?,
-            normalizedPayload: CipherPayload,
-            row: CipherRow
-        )] = preparedCiphersByID.values.compactMap { entry in
-            // Do not match a server cipher that already has unrelated pending outbox work.
-            if pendingCipherIDs.contains(entry.response.id) {
-                return nil
-            }
-            return (
-                id: entry.response.id,
-                type: entry.response.type,
-                encName: entry.response.name,
-                encNotes: entry.response.notes,
-                encCipherKey: entry.response.key,
-                normalizedPayload: entry.payload.normalizedForCreateConfirmation(),
-                row: entry.row
-            )
-        }
-
-        var provisionalMatches: [(outboxRow: OutboxRow, serverRow: CipherRow)] = []
-        var serverMatchCounts: [String: Int] = [:]
-
-        for outboxRow in unconfirmedCreates {
-            guard let localDraft = try? OutboxCipherPayload
-                .decode(from: outboxRow.payloadJSON)
-                .normalizedForCreateConfirmation() else {
-                continue
-            }
-
-            let matchingServerRows = serverCandidates.filter { candidate in
-                candidate.type == localDraft.type
-                    && candidate.encName == localDraft.name
-                    && candidate.encNotes == localDraft.notes
-                    && candidate.encCipherKey == localDraft.key
-                    && candidate.normalizedPayload == localDraft.payload
-            }
-
-            candidateIDs.formUnion(matchingServerRows.map(\.id))
-            // Reconcile strictly when there is a UNIQUE single server match.
-            guard matchingServerRows.count == 1, let uniqueMatch = matchingServerRows.first else {
-                continue
-            }
-
-            provisionalMatches.append((outboxRow, uniqueMatch.row))
-            serverMatchCounts[uniqueMatch.id, default: 0] += 1
-        }
-
-        // Also reject ambiguity if two distinct outbox rows matched the same server cipher.
-        var reconciliations: [SyncUnconfirmedCreateReconciliation] = []
-        for match in provisionalMatches where serverMatchCounts[match.serverRow.id] == 1 {
-            reconciliations.append(
-                SyncUnconfirmedCreateReconciliation(
-                    outboxID: match.outboxRow.id,
-                    localEntityID: match.outboxRow.entityID,
-                    serverCipher: match.serverRow
-                )
-            )
-        }
-        return reconciliations
     }
 
     static func makeCipherRow(

@@ -9,10 +9,10 @@ extension VaultContainer: AccountRemovalServicing {
         let staged = try await pendingAutoFillHandoffStatus(accountID: accountID)
         let assessment = RemovalAssessment(
             accountID: accountID,
-            queued: try await database.pendingChangeSummaries(accountID: accountID).count,
+            queued: 0,
             staged: staged.pendingEventCount + staged.quarantinedEventCount,
             unfinishedImports: try transferCheckpointStore()?.checkedIncomplete(accountID: accountID).count ?? 0,
-            pendingUploads: try await database.uploadCount(accountID: accountID)
+            pendingUploads: 0
         )
         removalAssessments[accountID] = (assessment, lease, version)
         return assessment
@@ -42,8 +42,6 @@ extension VaultContainer: AccountRemovalServicing {
         let id = lease.accountID
         guard await engine.currentSessionLease()?.matches(lease) == true,
               try await database.vaultRevisionState(accountID: id).revision == revision,
-              try await database.pendingChangeSummaries(accountID: id).isEmpty,
-              try await database.uploadCount(accountID: id) == 0,
               try transferCheckpointStore()?.checkedIncomplete(accountID: id).isEmpty != false else {
             throw VaultCoreError.conflict("Account state changed. Review it again.")
         }
@@ -53,9 +51,7 @@ extension VaultContainer: AccountRemovalServicing {
         try await eventInbox?.retireEmptyInbox(accountID: id)
         try await database.inTransaction { db in
             guard try db.session(accountID: id) == nil,
-                  try db.vaultRevisionState(accountID: id).revision == revision + 1,
-                  try db.uploadCount(accountID: id) == 0,
-                  try db.outbox(accountID: id).isEmpty else {
+                  try db.vaultRevisionState(accountID: id).revision == revision + 1 else {
                 throw VaultCoreError.conflict("New local work was retained. Sign in again to review it.")
             }
             let cleanup = try db.prepareWrite("INSERT INTO removal_cleanup(local_id) VALUES (?);")

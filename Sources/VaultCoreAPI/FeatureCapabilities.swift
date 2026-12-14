@@ -10,16 +10,13 @@ public protocol VaultEventServicing: Sendable {
 }
 
 /// Narrow capability bundle required by `SyncStatusViewModel`.
-/// Never grants item decryption, Send, transfer, audit, or SSH agent access.
 public struct SyncStatusCapabilities: Sendable {
     public let sync: any VaultSyncServicing
     public let eventStream: (@Sendable () async -> AsyncStream<VaultSessionEvent>)?
-    public let fileUploadRecovery: (any FileUploadRecoveryServicing)?
 
     public init(
         sync: any VaultSyncServicing,
-        events: (any VaultEventServicing)? = nil,
-        fileUploadRecovery: (any FileUploadRecoveryServicing)? = nil
+        events: (any VaultEventServicing)? = nil
     ) {
         self.sync = sync
         if let events {
@@ -31,7 +28,6 @@ public struct SyncStatusCapabilities: Sendable {
         } else {
             self.eventStream = nil
         }
-        self.fileUploadRecovery = fileUploadRecovery ?? (sync as? any FileUploadRecoveryServicing)
     }
 }
 

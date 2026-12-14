@@ -24,8 +24,6 @@ public struct CipherSummary: Identifiable, Codable, Sendable, Equatable, Hashabl
     public let creationDate: Date?
     public let deletedDate: Date?
     public let archivedDate: Date?
-    public let hasPendingChanges: Bool
-    public let pendingIssue: OutboxIssue?
 
     public var isTrashed: Bool { deletedDate != nil }
     public var isArchived: Bool { archivedDate != nil && deletedDate == nil }
@@ -49,9 +47,7 @@ public struct CipherSummary: Identifiable, Codable, Sendable, Equatable, Hashabl
         revisionDate: Date,
         creationDate: Date? = nil,
         deletedDate: Date? = nil,
-        archivedDate: Date? = nil,
-        hasPendingChanges: Bool = false,
-        pendingIssue: OutboxIssue? = nil
+        archivedDate: Date? = nil
     ) {
         self.id = id
         self.accountID = accountID
@@ -71,8 +67,6 @@ public struct CipherSummary: Identifiable, Codable, Sendable, Equatable, Hashabl
         self.creationDate = creationDate
         self.deletedDate = deletedDate
         self.archivedDate = archivedDate
-        self.hasPendingChanges = hasPendingChanges
-        self.pendingIssue = pendingIssue
     }
 }
 

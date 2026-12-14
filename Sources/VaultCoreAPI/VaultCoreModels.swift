@@ -289,8 +289,6 @@ public struct VaultSnapshot: Codable, Sendable, Equatable {
     public let folders: [FolderSummary]
     public let organizations: [OrganizationSummary]
     public let collections: [CollectionSummary]
-    public let pendingOutboxCount: Int
-    public let outboxIssuesCount: Int
     public let archivedCount: Int
     public let trashedCount: Int
 
@@ -300,8 +298,6 @@ public struct VaultSnapshot: Codable, Sendable, Equatable {
         folders: [FolderSummary],
         organizations: [OrganizationSummary],
         collections: [CollectionSummary],
-        pendingOutboxCount: Int,
-        outboxIssuesCount: Int,
         archivedCount: Int = 0,
         trashedCount: Int = 0
     ) {
@@ -310,8 +306,6 @@ public struct VaultSnapshot: Codable, Sendable, Equatable {
         self.folders = folders
         self.organizations = organizations
         self.collections = collections
-        self.pendingOutboxCount = pendingOutboxCount
-        self.outboxIssuesCount = outboxIssuesCount
         self.archivedCount = archivedCount
         self.trashedCount = trashedCount
     }
@@ -444,8 +438,6 @@ public struct VaultOverview: Codable, Sendable, Equatable {
     public let folders: [FolderSummary]
     public let organizations: [OrganizationSummary]
     public let collections: [CollectionSummary]
-    public let pendingOutboxCount: Int
-    public let outboxIssuesCount: Int
     public let pinnedSummaries: [CipherSummary]
     public let recentActiveSummaries: [CipherSummary]
 
@@ -461,8 +453,6 @@ public struct VaultOverview: Codable, Sendable, Equatable {
         folders: [FolderSummary] = [],
         organizations: [OrganizationSummary] = [],
         collections: [CollectionSummary] = [],
-        pendingOutboxCount: Int = 0,
-        outboxIssuesCount: Int = 0,
         pinnedSummaries: [CipherSummary] = [],
         recentActiveSummaries: [CipherSummary] = []
     ) {
@@ -477,8 +467,6 @@ public struct VaultOverview: Codable, Sendable, Equatable {
         self.folders = folders
         self.organizations = organizations
         self.collections = collections
-        self.pendingOutboxCount = pendingOutboxCount
-        self.outboxIssuesCount = outboxIssuesCount
         self.pinnedSummaries = pinnedSummaries
         self.recentActiveSummaries = recentActiveSummaries
     }
@@ -518,56 +506,6 @@ public struct TOTPCodeSnapshot: Identifiable, Codable, Sendable, Equatable, Hash
         self.secondsRemaining = secondsRemaining
         self.period = period
     }
-}
-
-public enum DeliveryStatus: String, Sendable, Equatable {
-    case queued, inFlight, uncertain, retryScheduled, blocked, conflict
-}
-
-/// Read-only command status. Excludes serialized commands and merge bases.
-public struct PendingChangeSummary: Identifiable, Sendable, Equatable {
-    public let id: Int64
-    public let opType: OutboxOpType
-    public let entityType: OutboxEntityType
-    public let entityID: String
-    public let issue: OutboxIssue?
-    public let createdAt: Date?
-
-    public let status: DeliveryStatus
-    public let attemptCount: Int
-    public let retryAt: Date?
-
-    public init(_ row: OutboxRow) {
-        self.init(id: row.id, opType: row.opType, entityType: row.entityType,
-                  entityID: row.entityID, issue: row.issue, createdAt: row.createdAt)
-    }
-
-    public init(
-        id: Int64, opType: OutboxOpType, entityType: OutboxEntityType, entityID: String,
-        issue: OutboxIssue?, createdAt: Date?, attemptState: DeliveryStatus? = nil,
-        attemptCount: Int = 0, retryAt: Date? = nil
-    ) {
-        self.id = id
-        self.opType = opType
-        self.entityType = entityType
-        self.entityID = entityID
-        self.issue = issue
-        self.createdAt = createdAt
-        self.attemptCount = attemptCount
-        self.retryAt = retryAt
-        status = switch issue {
-        case .unconfirmedCreate: attemptState == .inFlight ? .inFlight : .uncertain
-        case .updateConflict, .deleteConflict: .conflict
-        case .accountKeyChanged, .validationRejected: .blocked
-        case nil: attemptState ?? .queued
-        }
-    }
-}
-
-/// Resolution choice for a conflicted or blocked outbox mutation.
-public enum OutboxResolutionAction: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
-    case useServer
-    case keepLocalCopy
 }
 
 /// Progress summary returned after upgrading legacy user-keyed ciphers to per-item keys.

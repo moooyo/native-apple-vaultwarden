@@ -73,7 +73,7 @@ struct Phase7PendingHandoffStatusCoreTests {
         #expect(statusA.hasPendingEvents == true)
         #expect(statusB == PendingAutoFillHandoffStatus(pendingEventCount: 0, quarantinedEventCount: 0))
 
-        // Resume SQLCipher, unlock account A while OFFLINE, and drain handoffs.
+        // Resume SQLCipher, unlock account A while OFFLINE, and attempt to drain handoffs.
         try await harness.container.resumeFromBackground(passphrase: harness.databasePassphrase)
         _ = try await harness.container.unlockWithMasterPassword(
             accountID: accountA.id,
@@ -81,25 +81,20 @@ struct Phase7PendingHandoffStatusCoreTests {
         )
         harness.server.setOffline(true)
 
-        let drained = try await harness.container.drainPasskeyHandoffs(accountID: accountA.id)
-        #expect(drained == 1)
+        let offlineDrained = try await harness.container.drainPasskeyHandoffs(accountID: accountA.id)
+        #expect(offlineDrained == 0)
 
-        // Inbox count drops to zero while SQLCipher outbox durably holds the queued upload.
+        // While offline, the sealed inbox event stays safely staged for retry on reconnect.
+        let stillStaged = try await harness.container.pendingAutoFillHandoffStatus(accountID: accountA.id)
+        #expect(stillStaged.pendingEventCount == 1)
+
+        // Reconnect and drain -> staged AutoFill event uploads directly to Vaultwarden.
+        harness.server.setOffline(false)
+        let onlineDrained = try await harness.container.drainPasskeyHandoffs(accountID: accountA.id)
+        #expect(onlineDrained == 1)
+
         let postDrainStatus = try await harness.container.pendingAutoFillHandoffStatus(accountID: accountA.id)
         #expect(postDrainStatus.pendingEventCount == 0)
-
-        let queuedOutbox = try await harness.container.pendingOutbox(accountID: accountA.id)
-        #expect(queuedOutbox.count == 1)
-        #expect(queuedOutbox[0].entityType == .cipher)
-        #expect(queuedOutbox[0].opType == .create)
-
-        // Reconnect and sync -> queued outbox operation flushes to the server.
-        try await harness.advancePastRetries()
-        harness.server.setOffline(false)
-        let syncOutcome = try await harness.container.sync(accountID: accountA.id, forceFullSync: false)
-        #expect(syncOutcome.flushedOutboxOperations == 1)
-
-        let postSyncOutbox = try await harness.container.pendingOutbox(accountID: accountA.id)
-        #expect(postSyncOutbox.isEmpty)
+        #expect(harness.server.ciphers(forEmail: fixtureA.email).count == 1)
     }
 }

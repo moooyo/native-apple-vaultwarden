@@ -49,8 +49,6 @@ public struct CipherSearchIndexEntry: Sendable, Equatable {
     public let creationDate: Date?
     public let deletedDate: Date?
     public let archivedDate: Date?
-    public let hasPendingChanges: Bool
-    public let pendingIssue: OutboxIssue?
     public let name: String
     public let subtitle: String
     public let displaySubtitle: String?
@@ -85,8 +83,6 @@ public struct CipherSearchIndexEntry: Sendable, Equatable {
         creationDate: Date? = nil,
         deletedDate: Date? = nil,
         archivedDate: Date? = nil,
-        hasPendingChanges: Bool = false,
-        pendingIssue: OutboxIssue? = nil,
         name: String,
         subtitle: String = "",
         displaySubtitle: String? = nil,
@@ -116,8 +112,6 @@ public struct CipherSearchIndexEntry: Sendable, Equatable {
         self.creationDate = creationDate
         self.deletedDate = deletedDate
         self.archivedDate = archivedDate
-        self.hasPendingChanges = hasPendingChanges
-        self.pendingIssue = pendingIssue
         self.name = name
         self.subtitle = subtitle
         self.displaySubtitle = displaySubtitle ?? (subtitle.isEmpty ? nil : subtitle)
@@ -153,9 +147,7 @@ public struct CipherSearchIndexEntry: Sendable, Equatable {
             revisionDate: revisionDate,
             creationDate: creationDate,
             deletedDate: deletedDate,
-            archivedDate: archivedDate,
-            hasPendingChanges: hasPendingChanges,
-            pendingIssue: pendingIssue
+            archivedDate: archivedDate
         )
     }
 }
@@ -595,31 +587,5 @@ extension VaultDatabase {
         let stmt = try prepare("\(Self.cipherSelectColumns) WHERE account_id = ?1 ORDER BY id;")
         try stmt.bind(accountID, at: 1)
         return try collectCipherRows(from: stmt)
-    }
-
-    func overviewPendingCounts(accountID: String) throws -> (pending: Int, issues: Int) {
-        let stmt = try prepare("SELECT count(*), count(issue) FROM outbox WHERE account_id = ?;")
-        try stmt.bind(accountID, at: 1)
-        guard try stmt.step() == .row else { throw VaultStorageError.notFound }
-        return (stmt.int(at: 0) ?? 0, stmt.int(at: 1) ?? 0)
-    }
-
-    func cipherPendingFlags(accountID: String) throws -> (ids: Set<String>, issues: [String: OutboxIssue]) {
-        let stmt = try prepare("""
-            SELECT entity_id, issue FROM outbox
-            WHERE account_id = ? AND entity_type = 'cipher'
-            ORDER BY id;
-            """)
-        try stmt.bind(accountID, at: 1)
-        var pending: Set<String> = []
-        var issues: [String: OutboxIssue] = [:]
-        while try stmt.step() == .row {
-            guard let id = stmt.text(at: 0) else { continue }
-            pending.insert(id)
-            if let raw = stmt.text(at: 1), let issue = OutboxIssue(rawValue: raw) {
-                issues[id] = issue
-            }
-        }
-        return (pending, issues)
     }
 }

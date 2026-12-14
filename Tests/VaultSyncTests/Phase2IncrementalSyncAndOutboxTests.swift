@@ -5,10 +5,8 @@ import VaultPrimitives
 import VaultAutoFillEngine
 @testable import VaultCore
 
-@Suite("Phase 2 Track 2C: Incremental Sync, Dependency-Aware Outbox, Merge Guards & Push Coalescing")
+@Suite("Incremental Single-Cipher Sync")
 struct Phase2IncrementalSyncAndOutboxTests {
-
-    // MARK: - Helper API with SingleCipherFetchingAPI Support
 
     private actor SingleCipherCapableAPI: VaultSyncAPI, SingleCipherFetchingAPI {
         let base = FakeVaultSyncAPI()
@@ -85,8 +83,6 @@ struct Phase2IncrementalSyncAndOutboxTests {
         }
     }
 
-    // MARK: - 1. Incremental Single-Cipher Sync (`GET /api/ciphers/{id}`)
-
     @Test("syncSingleCipher fetches single cipher, commits attachments and blind indexes atomically, and publishes incremental AutoFill diff")
     func syncSingleCipherIncrementalCommitAndAutoFillDiff() async throws {
         let harness = try await SyncTestHarness()
@@ -103,7 +99,6 @@ struct Phase2IncrementalSyncAndOutboxTests {
 
         try await harness.database.upsertAccount(AccountRow(id: harness.accountID, email: "user@example.com"))
 
-        try await harness.database.bindEntity(accountID: harness.accountID, kind: .cipher, localID: "local-inc", remoteID: "c-inc-1")
         let t1 = Date(timeIntervalSince1970: 1_767_225_700)
         let encFileName = try SymmetricCrypto.encrypt("recovery.txt", using: harness.userKey)
         let baseCipher = try await harness.makeEncryptedLoginCipher(
@@ -153,22 +148,17 @@ struct Phase2IncrementalSyncAndOutboxTests {
         #expect(await api.fetchedCipherIDs == ["c-inc-1"])
         #expect(await api.base.syncCallCount() == 0)
 
-        // Cipher row persisted.
-        let persisted = try #require(try await harness.database.cipher(id: "local-inc", accountID: harness.accountID))
+        let persisted = try #require(try await harness.database.cipher(id: "c-inc-1", accountID: harness.accountID))
         #expect(persisted.favorite == true)
         #expect(persisted.folderID == "wire-folder")
-        #expect(try await harness.database.cipher(id: "c-inc-1", accountID: harness.accountID) == nil)
 
-        // Attachment row persisted atomically.
-        let attachments = try await harness.database.attachments(accountID: harness.accountID, cipherID: "local-inc")
+        let attachments = try await harness.database.attachments(accountID: harness.accountID, cipherID: "c-inc-1")
         #expect(attachments.count == 1)
         #expect(attachments[0].id == "att-1")
 
-        // Blind index persisted atomically.
         let activeBlind = try await harness.database.allActiveBlindIndexes(accountID: harness.accountID)
-        #expect(activeBlind.contains(where: { $0.cipherID == "local-inc" }))
+        #expect(activeBlind.contains(where: { $0.cipherID == "c-inc-1" }))
 
-        // Incremental AutoFill identity diff published (no full replaceAll needed).
         let events = await harness.publisher.events
         #expect(events.count == 1)
         if case .applyIncremental(let added, let removed) = events[0] {
@@ -179,218 +169,5 @@ struct Phase2IncrementalSyncAndOutboxTests {
         } else {
             Issue.record("Expected .applyIncremental event, got \(events[0])")
         }
-    }
-
-    // MARK: - 2. Superseded In-Place Update Preserves base_payload_json & folder_id CAS
-
-    @Test("finalizeOutboxWrite preserves base_payload_json from serverCipher on superseded in-place update and CAS detects concurrent folder deletion")
-    func supersededUpdatePreservesBasePayloadAndFolderIDCAS() async throws {
-        let harness = try await SyncTestHarness()
-        defer { Task { await harness.cleanup() } }
-
-        try await harness.database.upsertAccount(AccountRow(id: harness.accountID, email: "user@example.com"))
-        let encFolderName = try SymmetricCrypto.encrypt("Work", using: harness.userKey)
-        try await harness.database.upsertFolders([
-            FolderRow(id: "f-work", accountID: harness.accountID, encName: encFolderName.stringValue, revisionDate: "2026-01-01T00:00:00Z"),
-        ])
-
-        let v1Enc = try await harness.keyring.encryptCipher(
-            accountID: harness.accountID,
-            plaintext: PlaintextCipher(id: "c-sup", type: .login, name: "V1", notes: "n1", folderID: "f-work")
-        )
-        let v1PayloadJSON = try OutboxCipherPayload(
-            type: .login,
-            name: v1Enc.encName,
-            notes: v1Enc.encNotes,
-            folderId: "f-work",
-            key: v1Enc.encCipherKey,
-            payload: v1Enc.payload
-        ).encodedJSON()
-        let v1Row = CipherRow(
-            id: "c-sup",
-            accountID: harness.accountID,
-            type: 1,
-            folderID: "f-work",
-            revisionDate: "2026-01-01T00:00:00Z",
-            creationDate: "2026-01-01T00:00:00Z",
-            encName: v1Enc.encName.stringValue,
-            encNotes: v1Enc.encNotes?.stringValue,
-            encBlob: try v1Enc.payload.encodedJSON(),
-            encCipherKey: v1Enc.encCipherKey?.stringValue
-        )
-
-        try await harness.database.enqueueAndCoalesceOutbox(
-            OutboxDraft(
-                accountID: harness.accountID,
-                opType: .update,
-                entityType: .cipher,
-                entityID: "c-sup",
-                payloadJSON: v1PayloadJSON,
-                lastKnownRevisionDate: "2026-01-01T00:00:00Z"
-            ),
-            folderID: "f-work",
-            localCipher: v1Row
-        )
-        let initialOutboxRow = try #require(try await harness.database.outbox(accountID: harness.accountID).first)
-
-        // Concurrent local edit V2 coalesces in place while PUT(V1) is in flight.
-        let v2Enc = try await harness.keyring.encryptCipher(
-            accountID: harness.accountID,
-            plaintext: PlaintextCipher(id: "c-sup", type: .login, name: "V2", notes: "n2", folderID: "f-work")
-        )
-        let v2PayloadJSON = try OutboxCipherPayload(
-            type: .login,
-            name: v2Enc.encName,
-            notes: v2Enc.encNotes,
-            folderId: "f-work",
-            key: v2Enc.encCipherKey,
-            payload: v2Enc.payload
-        ).encodedJSON()
-        let v2Row = CipherRow(
-            id: "c-sup",
-            accountID: harness.accountID,
-            type: 1,
-            folderID: "f-work",
-            revisionDate: "2026-01-01T00:00:05Z",
-            creationDate: "2026-01-01T00:00:00Z",
-            encName: v2Enc.encName.stringValue,
-            encNotes: v2Enc.encNotes?.stringValue,
-            encBlob: try v2Enc.payload.encodedJSON(),
-            encCipherKey: v2Enc.encCipherKey?.stringValue
-        )
-        try await harness.database.enqueueAndCoalesceOutbox(
-            OutboxDraft(
-                accountID: harness.accountID,
-                opType: .update,
-                entityType: .cipher,
-                entityID: "c-sup",
-                payloadJSON: v2PayloadJSON,
-                lastKnownRevisionDate: "2026-01-01T00:00:00Z"
-            ),
-            folderID: "f-work",
-            localCipher: v2Row
-        )
-
-        // Finalize PUT(V1) with serverV1 response.
-        let serverV1 = CipherRow(
-            id: "c-sup",
-            accountID: harness.accountID,
-            type: 1,
-            folderID: "f-work",
-            revisionDate: "2026-01-01T00:01:00Z",
-            creationDate: "2026-01-01T00:00:00Z",
-            encName: v1Enc.encName.stringValue,
-            encNotes: v1Enc.encNotes?.stringValue,
-            encBlob: try v1Enc.payload.encodedJSON(),
-            encCipherKey: v1Enc.encCipherKey?.stringValue
-        )
-        try await harness.database.finalizeOutboxWrite(
-            id: initialOutboxRow.id,
-            accountID: harness.accountID,
-            localEntityID: "c-sup",
-            serverCipher: serverV1,
-            blindIndexes: nil,
-            expectedPayloadJSON: v1PayloadJSON
-        )
-
-        // Remaining outbox row keeps V2 AND persists base_payload_json from serverV1!
-        let remaining = try #require(try await harness.database.outbox(accountID: harness.accountID).first)
-        #expect(remaining.payloadJSON == v2PayloadJSON)
-        #expect(remaining.lastKnownRevisionDate == "2026-01-01T00:01:00Z")
-        let persistedBaseJSON = try #require(remaining.basePayloadJSON)
-        let decodedBase = try OutboxCipherPayload.decode(from: persistedBaseJSON)
-        #expect(decodedBase.name == v1Enc.encName)
-        #expect(decodedBase.notes == v1Enc.encNotes)
-        #expect(decodedBase.folderId == "f-work")
-
-        // Now delete folder `f-work` concurrently, clearing `outbox.folder_id` to NULL via FK.
-        try await harness.database.deleteFolder(id: "f-work", accountID: harness.accountID)
-        #expect(try await harness.database.outboxFolderID(id: remaining.id, accountID: harness.accountID) == nil)
-
-        // CAS with stale expectedFolderID ("f-work") MUST fail for setOutboxIssue!
-        let staleIssueApplied = try await harness.database.setOutboxIssue(
-            expected: remaining,
-            expectedFolderID: "f-work",
-            issue: .updateConflict
-        )
-        #expect(staleIssueApplied == false)
-
-        // CAS with current expectedFolderID (nil) succeeds!
-        let freshIssueApplied = try await harness.database.setOutboxIssue(
-            expected: remaining,
-            expectedFolderID: nil,
-            issue: .updateConflict
-        )
-        #expect(freshIssueApplied == true)
-    }
-
-    // MARK: - 3. Queued `.delete` Parks `.updateConflict` on Concurrent Remote Edit
-
-    @Test("Queued offline cipher delete parks updateConflict when another device edited the cipher remotely")
-    func queuedDeleteParksUpdateConflictOnRemoteEdit() async throws {
-        let harness = try await SyncTestHarness()
-        defer { Task { await harness.cleanup() } }
-
-        let t0 = Date(timeIntervalSince1970: 1_767_225_600)
-        let t1 = t0.addingTimeInterval(120)
-
-        let initialCipher = try await harness.makeEncryptedLoginCipher(
-            id: "c-del-race",
-            name: "Important Entry",
-            password: "pw-v0",
-            revisionDate: t0
-        )
-        await harness.api.setRevisionDateHandler { _, _ in
-            RevisionDateResponse(milliseconds: Int64(t0.timeIntervalSince1970 * 1000))
-        }
-        await harness.api.setSyncHandler { accountID, _, _ in
-            SyncResponse(
-                profile: ProfileResponse(id: accountID, email: "user@example.com", key: harness.protectedUserKey),
-                ciphers: [initialCipher]
-            )
-        }
-        _ = try await harness.engine.syncIfNeeded(accountID: harness.accountID, lease: harness.lease, forceFullSync: true)
-
-        // User deletes cipher offline (leaving lastKnownRevisionDate nil, as VaultContainer does,
-        // so SyncEngine compares against sync_state.lastRevisionDate).
-        try await harness.database.enqueueAndCoalesceOutbox(
-            OutboxDraft(
-                accountID: harness.accountID,
-                opType: .delete,
-                entityType: .cipher,
-                entityID: "c-del-race",
-                payloadJSON: "{}"
-            )
-        )
-
-        // Another device edits the cipher remotely at t1 > t0.
-        let editedRemoteCipher = try await harness.makeEncryptedLoginCipher(
-            id: "c-del-race",
-            name: "Important Entry (Updated Remotely)",
-            password: "pw-v1-rotated",
-            revisionDate: t1
-        )
-        await harness.api.setRevisionDateHandler { _, _ in
-            RevisionDateResponse(milliseconds: Int64(t1.timeIntervalSince1970 * 1000))
-        }
-        await harness.api.setSyncHandler { accountID, _, _ in
-            SyncResponse(
-                profile: ProfileResponse(id: accountID, email: "user@example.com", key: harness.protectedUserKey),
-                ciphers: [editedRemoteCipher]
-            )
-        }
-        let deleteCalled = OSAllocatedUnfairLock<Bool>(initialState: false)
-        await harness.api.setDeleteCipherHandler { _, _, _ in
-            deleteCalled.withLock { $0 = true }
-        }
-
-        _ = try await harness.engine.syncIfNeeded(accountID: harness.accountID, lease: harness.lease, forceFullSync: true)
-
-        // Remote edit must NOT be destroyed; queued delete must be parked as `.updateConflict`.
-        #expect(deleteCalled.withLock { $0 } == false)
-        let outbox = try await harness.database.outbox(accountID: harness.accountID)
-        #expect(outbox.count == 1)
-        #expect(outbox[0].opType == .delete)
-        #expect(outbox[0].issue == .updateConflict)
     }
 }

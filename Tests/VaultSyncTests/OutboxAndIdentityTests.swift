@@ -4,295 +4,8 @@ import VaultPrimitives
 import VaultAutoFillEngine
 @testable import VaultCore
 
-@Suite("Outbox & Incremental AutoFill Publishing")
+@Suite("Incremental AutoFill Publishing")
 struct OutboxAndIdentityTests {
-    @Test("Non-idempotent create claims before POST, parks on .cipherCreateUnconfirmed, and reconciles uniquely on next clean sync")
-    func unconfirmedCreateClaimAndUniqueReconciliation() async throws {
-        let harness = try await SyncTestHarness()
-        defer { Task { await harness.cleanup() } }
-
-        let profile = ProfileResponse(
-            id: harness.accountID,
-            email: "alice@example.com",
-            key: harness.protectedUserKey
-        )
-        await harness.api.setSyncHandler { _, _, _ in
-            SyncResponse(profile: profile, ciphers: [])
-        }
-        _ = try await harness.engine.syncIfNeeded(accountID: harness.accountID, lease: harness.lease)
-
-        // Queue a local offline create with placeholder ID.
-        let localID = "local-placeholder-\(UUID().uuidString)"
-        let encName = try SymmetricCrypto.encrypt("Offline Bank", using: harness.userKey)
-        let encUser = try SymmetricCrypto.encrypt("alice", using: harness.userKey)
-        let encPass = try SymmetricCrypto.encrypt("p@ss-123", using: harness.userKey)
-        let encURI = try SymmetricCrypto.encrypt("https://bank.example.com", using: harness.userKey)
-        let login = LoginModel(
-            username: encUser,
-            password: encPass,
-            uris: [LoginUriModel(uri: encURI, match: .domain)]
-        )
-        let cipherPayload = CipherPayload(login: login)
-        let outboxPayload = OutboxCipherPayload(
-            type: .login,
-            name: encName,
-            payload: cipherPayload
-        )
-        let now = Date(timeIntervalSince1970: 1_767_225_600)
-        let localRow = CipherRow(
-            id: localID,
-            accountID: harness.accountID,
-            type: CipherType.login.rawValue,
-            revisionDate: BitwardenJSON.formatISO8601Date(now),
-            creationDate: BitwardenJSON.formatISO8601Date(now),
-            encName: encName.stringValue,
-            encBlob: try cipherPayload.encodedJSON()
-        )
-        try await harness.database.enqueueAndCoalesceOutbox(
-            OutboxDraft(
-                accountID: harness.accountID,
-                opType: .create,
-                entityType: .cipher,
-                entityID: localID,
-                payloadJSON: try outboxPayload.encodedJSON()
-            ),
-            localCipher: localRow
-        )
-
-        // Verify `.unconfirmedCreate` is persisted in DB BEFORE POST executes,
-        // and simulate a post-send drop returning `.cipherCreateUnconfirmed`.
-        let db = harness.database
-        let acctID = harness.accountID
-        await harness.api.setCreateCipherHandler { _, _, _ in
-            let midFlightOutbox = try await db.outbox(accountID: acctID)
-            #expect(midFlightOutbox.count == 1)
-            #expect(midFlightOutbox[0].issue == .unconfirmedCreate)
-            throw NetworkingError.cipherCreateUnconfirmed
-        }
-
-        await #expect(throws: NetworkingError.cipherCreateUnconfirmed) {
-            try await harness.engine.flushOutbox(accountID: harness.accountID, lease: harness.lease)
-        }
-
-        // Row remains parked as `.unconfirmedCreate`.
-        let parkedOutbox = try await harness.database.outbox(accountID: harness.accountID)
-        #expect(parkedOutbox.count == 1)
-        #expect(parkedOutbox[0].issue == .unconfirmedCreate)
-
-        // Build server echo carrying the exact same ciphertexts under a server-assigned ID
-        // (with empty arrays normalized differently to exercise `normalizedForCreateConfirmation`).
-        let serverID = "server-cipher-9001"
-        let serverEcho = CipherResponse(
-            id: serverID,
-            type: .login,
-            name: encName,
-            notes: nil,
-            login: LoginModel(
-                username: encUser,
-                password: encPass,
-                uris: [LoginUriModel(uri: encURI, match: .domain)],
-                fido2Credentials: [] // empty vs nil normalized
-            ),
-            fields: [], // empty vs nil normalized
-            attachments: [], // empty vs nil normalized
-            collectionIds: [], // empty vs nil normalized
-            revisionDate: now.addingTimeInterval(5),
-            creationDate: now.addingTimeInterval(5)
-        )
-
-        // First verify a NON-UNIQUE duplicate echo does NOT reconcile.
-        let duplicateEcho = CipherResponse(
-            id: "server-cipher-9002",
-            type: .login,
-            name: encName,
-            notes: nil,
-            login: serverEcho.login,
-            revisionDate: now.addingTimeInterval(6),
-            creationDate: now.addingTimeInterval(6)
-        )
-        await harness.api.setSyncHandler { _, _, _ in
-            SyncResponse(profile: profile, ciphers: [serverEcho, duplicateEcho])
-        }
-        let ambiguousOutcome = try await harness.engine.syncIfNeeded(
-            accountID: harness.accountID,
-            lease: harness.lease,
-            forceFullSync: true
-        )
-        #expect(ambiguousOutcome.reconciledCreates == 0)
-        #expect(try await db.ciphers(accountID: acctID).map(\.id) == [localID])
-        #expect(try await harness.database.outbox(accountID: harness.accountID).count == 1)
-
-        // Now perform a clean full sync with a UNIQUE single match!
-        await harness.api.setCreateCipherHandler { _, _, _ in
-            Issue.record("Must NOT re-POST parked .unconfirmedCreate")
-            throw NetworkingError.cipherCreateUnconfirmed
-        }
-        await harness.api.setSyncHandler { _, _, _ in
-            SyncResponse(profile: profile, ciphers: [serverEcho])
-        }
-
-        let reconciledOutcome = try await harness.engine.syncIfNeeded(
-            accountID: harness.accountID,
-            lease: harness.lease,
-            forceFullSync: true
-        )
-        #expect(reconciledOutcome.reconciledCreates == 1)
-        #expect(try await harness.database.outbox(accountID: harness.accountID).isEmpty)
-
-        // Acknowledge without swapping the local primary key.
-        #expect(try await harness.database.cipher(id: localID, accountID: harness.accountID) != nil)
-        #expect(try await harness.database.cipher(id: serverID, accountID: harness.accountID) == nil)
-        #expect(try await harness.database.resolveCipherID(localID, accountID: harness.accountID) == serverID)
-
-        // Verify blind index was populated for the retained local cipher ID.
-        let tokens = try await harness.keyring.blindTokens(
-            accountID: harness.accountID,
-            scope: .domain,
-            values: ["bank.example.com"]
-        )
-        let matches = try await harness.database.cipherIDsMatchingBlindTokens(
-            accountID: harness.accountID,
-            scope: .domain,
-            tokenHashes: tokens
-        )
-        #expect(matches == [localID])
-    }
-
-    @Test("Pre-connect error reverts .unconfirmedCreate to nil; org collection create uses /api/ciphers/create")
-    func createPreConnectRevertAndCollectionsEndpoint() async throws {
-        let harness = try await SyncTestHarness()
-        defer { Task { await harness.cleanup() } }
-
-        try await harness.database.upsertAccount(
-            AccountRow(id: harness.accountID, email: "alice@example.com", encUserKey: harness.protectedUserKey.stringValue)
-        )
-
-        let localID = "local-col-cipher"
-        let encName = try SymmetricCrypto.encrypt("Shared Secret", using: harness.userKey)
-        let payload = OutboxCipherPayload(
-            type: .login,
-            name: encName,
-            organizationId: "org-1",
-            payload: CipherPayload(
-                login: LoginModel(username: try SymmetricCrypto.encrypt("team", using: harness.userKey)),
-                collectionIds: ["col-a", "col-b"]
-            )
-        )
-        let now = Date(timeIntervalSince1970: 1_767_225_600)
-        try await harness.database.enqueueAndCoalesceOutbox(
-            OutboxDraft(
-                accountID: harness.accountID,
-                opType: .create,
-                entityType: .cipher,
-                entityID: localID,
-                payloadJSON: try payload.encodedJSON()
-            ),
-            localCipher: CipherRow(
-                id: localID,
-                accountID: harness.accountID,
-                type: CipherType.login.rawValue,
-                organizationID: "org-1",
-                revisionDate: BitwardenJSON.formatISO8601Date(now),
-                creationDate: BitwardenJSON.formatISO8601Date(now),
-                encName: encName.stringValue,
-                encBlob: try payload.payload.encodedJSON()
-            )
-        )
-
-        // Pre-connect `.offline` reverts `.unconfirmedCreate` back to `nil`.
-        await harness.api.setCreateCipherWithCollectionsHandler { _, _, _ in
-            throw NetworkingError.offline
-        }
-        await #expect(throws: NetworkingError.offline) {
-            try await harness.engine.flushOutbox(accountID: harness.accountID, lease: harness.lease)
-        }
-        let afterOffline = try await harness.database.outbox(accountID: harness.accountID)
-        #expect(afterOffline.count == 1)
-        #expect(afterOffline[0].issue == nil)
-
-        // Retry succeeds via `POST /api/ciphers/create` and finalizes atomically.
-        await harness.api.setCreateCipherWithCollectionsHandler { req, _, _ in
-            CipherResponse(
-                id: "server-shared-1",
-                organizationId: req.cipher.organizationId,
-                type: req.cipher.type,
-                name: req.cipher.name,
-                login: req.cipher.login,
-                collectionIds: req.collectionIds,
-                revisionDate: now.addingTimeInterval(10),
-                creationDate: now.addingTimeInterval(10)
-            )
-        }
-        harness.advanceClock(by: 5)
-        let flushed = try await harness.engine.flushOutbox(accountID: harness.accountID, lease: harness.lease)
-        #expect(flushed == 1)
-        #expect(try await harness.database.outbox(accountID: harness.accountID).isEmpty)
-        #expect(try await harness.database.resolveCipherID(localID, accountID: harness.accountID) == "server-shared-1")
-
-        let calls = await harness.api.calls
-        #expect(calls.contains(.createCipherWithCollections(accountID: harness.accountID, collectionIDs: ["col-a", "col-b"])))
-    }
-
-    @Test("Update conflict (409/404) marks .updateConflict, HTTP 400 validation marks .validationRejected, and delete is idempotent on 404")
-    func updateConflictsValidationAndIdempotentDelete() async throws {
-        let harness = try await SyncTestHarness()
-        defer { Task { await harness.cleanup() } }
-
-        try await harness.database.upsertAccount(
-            AccountRow(id: harness.accountID, email: "alice@example.com", encUserKey: harness.protectedUserKey.stringValue)
-        )
-
-        let baseRev = Date(timeIntervalSince1970: 1_767_225_600)
-        let baseRevStr = BitwardenJSON.formatISO8601Date(baseRev)
-        let payload = OutboxCipherPayload(
-            type: .login,
-            name: try SymmetricCrypto.encrypt("Item", using: harness.userKey),
-            payload: CipherPayload(login: LoginModel())
-        )
-        let payloadJSON = try payload.encodedJSON()
-
-        // Queue 4 operations: 409 conflict, 404 conflict, 400 validation, and 404 idempotent delete.
-        try await harness.database.upsertCiphers([
-            CipherRow(id: "c-409", accountID: harness.accountID, type: 1, revisionDate: baseRevStr, creationDate: baseRevStr, encName: payload.name.stringValue, encBlob: "{}"),
-            CipherRow(id: "c-404", accountID: harness.accountID, type: 1, revisionDate: baseRevStr, creationDate: baseRevStr, encName: payload.name.stringValue, encBlob: "{}"),
-            CipherRow(id: "c-400", accountID: harness.accountID, type: 1, revisionDate: baseRevStr, creationDate: baseRevStr, encName: payload.name.stringValue, encBlob: "{}"),
-            CipherRow(id: "c-del", accountID: harness.accountID, type: 1, revisionDate: baseRevStr, creationDate: baseRevStr, encName: payload.name.stringValue, encBlob: "{}"),
-        ])
-
-        try await harness.database.enqueueOutbox(OutboxDraft(accountID: harness.accountID, opType: .update, entityType: .cipher, entityID: "c-409", payloadJSON: payloadJSON, lastKnownRevisionDate: baseRevStr))
-        try await harness.database.enqueueOutbox(OutboxDraft(accountID: harness.accountID, opType: .update, entityType: .cipher, entityID: "c-404", payloadJSON: payloadJSON, lastKnownRevisionDate: baseRevStr))
-        try await harness.database.enqueueOutbox(OutboxDraft(accountID: harness.accountID, opType: .update, entityType: .cipher, entityID: "c-400", payloadJSON: payloadJSON, lastKnownRevisionDate: baseRevStr))
-        try await harness.database.enqueueOutbox(OutboxDraft(accountID: harness.accountID, opType: .delete, entityType: .cipher, entityID: "c-del", payloadJSON: "{}"))
-
-        await harness.api.setUpdateCipherHandler { id, req, _, _ in
-            #expect(req.lastKnownRevisionDate != nil)
-            switch id {
-            case "c-409":
-                throw NetworkingError.httpStatus(409, message: "Conflict", retryAfter: nil)
-            case "c-404":
-                throw NetworkingError.httpStatus(404, message: "Not Found", retryAfter: nil)
-            case "c-400":
-                throw NetworkingError.httpStatus(400, message: "Field name is required and exceeds maximum length", retryAfter: nil)
-            default:
-                throw NetworkingError.httpStatus(500, message: "Unexpected", retryAfter: nil)
-            }
-        }
-        await harness.api.setDeleteCipherHandler { _, _, _ in
-            throw NetworkingError.httpStatus(404, message: "Already deleted", retryAfter: nil)
-        }
-
-        let flushed = try await harness.engine.flushOutbox(accountID: harness.accountID, lease: harness.lease)
-        #expect(flushed == 1) // Only the idempotent 404 delete completed.
-
-        let remaining = try await harness.database.outbox(accountID: harness.accountID)
-        let issuesByEntity = Dictionary(uniqueKeysWithValues: remaining.map { ($0.entityID, $0.issue) })
-        #expect(issuesByEntity["c-409"] == .updateConflict)
-        #expect(issuesByEntity["c-404"] == .updateConflict)
-        #expect(issuesByEntity["c-400"] == .validationRejected)
-        #expect(issuesByEntity["c-del"] == nil)
-        #expect(try await harness.database.cipher(id: "c-del", accountID: harness.accountID) == nil)
-    }
-
     @Test("Incremental AutoFill identity publishing diffs only changed cipher and excludes trashed/archived/unreadable org items")
     func incrementalAutoFillIdentityDiffing() async throws {
         let harness = try await SyncTestHarness()
@@ -359,8 +72,6 @@ struct OutboxAndIdentityTests {
             )
         }
 
-        // Initial sync calls `replaceAll` with ONLY active, decryptable login identities:
-        // c-1 -> password + oneTimeCode + passkey (3), c-2 -> password (1) => total 4.
         _ = try await harness.engine.syncIfNeeded(accountID: harness.accountID, lease: harness.lease)
 
         let initialEvents = await harness.publisher.events
@@ -374,7 +85,6 @@ struct OutboxAndIdentityTests {
             #expect(!initialList.contains { $0.serviceIdentifier.contains("archived") })
             #expect(!initialList.contains { $0.serviceIdentifier.contains("secret-org") })
 
-            // Verify recordIdentifier round-trips through CredentialRecordIdentifier.decode.
             for identity in initialList {
                 let decodedCipherID = CredentialRecordIdentifier.decode(
                     identity.recordIdentifier,
@@ -391,8 +101,6 @@ struct OutboxAndIdentityTests {
 
         await harness.publisher.resetEvents()
 
-        // 1) Local single-cipher edit + `publishIncrementalDiff`:
-        // Update ONLY c-2's username -> MUST call `applyIncremental` with ONLY c-2's old/new identity!
         let updatedCipher2 = try await harness.makeEncryptedLoginCipher(
             id: "c-2",
             name: "Beta",
@@ -435,7 +143,6 @@ struct OutboxAndIdentityTests {
 
         await harness.publisher.resetEvents()
 
-        // 2) Subsequent full sync adding 1 new cipher (c-3) MUST call `applyIncremental` with ONLY c-3!
         let addedCipher3 = try await harness.makeEncryptedLoginCipher(
             id: "c-3",
             name: "Gamma",
@@ -464,10 +171,8 @@ struct OutboxAndIdentityTests {
             Issue.record("Expected subsequent sync to call applyIncremental with only the new cipher, not replaceAll")
         }
 
-        // Total tracked store has 5 identities (3 from c-1, 1 from c-2, 1 from c-3).
         #expect(await harness.publisher.currentStore.count == 5)
 
-        // 3) Trashing c-2 locally + `publishIncrementalDiff` removes ONLY c-2's identity!
         await harness.publisher.resetEvents()
         try await harness.database.setCipherVisibility(
             id: "c-2",
@@ -489,111 +194,6 @@ struct OutboxAndIdentityTests {
             Issue.record("Expected trashing a cipher to call applyIncremental with removal only")
         }
         #expect(await harness.publisher.currentStore.count == 4)
-    }
-
-    @Test("Dirty sync listing suppresses .unconfirmedCreate reconciliation and HTTP 400 concurrency marks .updateConflict")
-    func dirtyListingSkipsReconciliationAndHTTP400ConcurrencyMarksConflict() async throws {
-        let harness = try await SyncTestHarness()
-        defer { Task { await harness.cleanup() } }
-
-        let now = Date(timeIntervalSince1970: 1_767_225_600)
-        let nowStr = BitwardenJSON.formatISO8601Date(now)
-        try await harness.database.upsertAccount(
-            AccountRow(id: harness.accountID, email: "alice@example.com", encUserKey: harness.protectedUserKey.stringValue)
-        )
-
-        let encName = try SymmetricCrypto.encrypt("Pending Create", using: harness.userKey)
-        let outboxPayload = OutboxCipherPayload(
-            type: .login,
-            name: encName,
-            payload: CipherPayload(login: LoginModel())
-        )
-        let localID = "local-dirty-test"
-        try await harness.database.enqueueAndCoalesceOutbox(
-            OutboxDraft(
-                accountID: harness.accountID,
-                opType: .create,
-                entityType: .cipher,
-                entityID: localID,
-                payloadJSON: try outboxPayload.encodedJSON(),
-                issue: .unconfirmedCreate
-            ),
-            localCipher: CipherRow(
-                id: localID,
-                accountID: harness.accountID,
-                type: CipherType.login.rawValue,
-                revisionDate: nowStr,
-                creationDate: nowStr,
-                encName: encName.stringValue,
-                encBlob: try outboxPayload.payload.encodedJSON()
-            )
-        )
-
-        let serverEcho = CipherResponse(
-            id: "server-echo-1",
-            type: .login,
-            name: encName,
-            login: LoginModel(),
-            revisionDate: now
-        )
-        let profile = ProfileResponse(
-            id: harness.accountID,
-            email: "alice@example.com",
-            key: harness.protectedUserKey
-        )
-
-        // Sync listing contains a corrupt item (`droppedCipherErrors` non-empty) -> MUST NOT reconcile!
-        await harness.api.setSyncHandler { _, _, _ in
-            SyncResponse(
-                profile: profile,
-                cipherResults: [
-                    Failable(value: serverEcho),
-                    Failable(error: "Corrupt item"),
-                ],
-                folderResults: [],
-                collectionResults: [],
-                sendResults: []
-            )
-        }
-        let dirtyOutcome = try await harness.engine.syncIfNeeded(
-            accountID: harness.accountID,
-            lease: harness.lease,
-            forceFullSync: true
-        )
-        #expect(dirtyOutcome.reconciledCreates == 0)
-        #expect(try await harness.database.outbox(accountID: harness.accountID).count == 1)
-
-        // Verify HTTP 400 with concurrency message marks `.updateConflict` while skipping parked rows.
-        try await harness.database.upsertCiphers([
-            CipherRow(id: "c-stale-400", accountID: harness.accountID, type: 1, revisionDate: nowStr, creationDate: nowStr, encName: encName.stringValue, encBlob: "{}"),
-        ])
-        try await harness.database.enqueueOutbox(
-            OutboxDraft(
-                accountID: harness.accountID,
-                opType: .update,
-                entityType: .cipher,
-                entityID: "c-stale-400",
-                payloadJSON: try outboxPayload.encodedJSON(),
-                lastKnownRevisionDate: nowStr
-            )
-        )
-        await harness.api.setUpdateCipherHandler { _, _, _, _ in
-            throw NetworkingError.httpStatus(400, message: "Cipher revision is outdated", retryAfter: nil)
-        }
-
-        let flushed = try await harness.engine.flushOutbox(accountID: harness.accountID, lease: harness.lease)
-        #expect(flushed == 0)
-        // Direct delivery cannot override the dirty listing. Obtain independent
-        // evidence for this item before exercising the server's HTTP 400 path.
-        #expect(await harness.api.calls.allSatisfy { if case .updateCipher = $0 { false } else { true } })
-        let stale = try await harness.makeEncryptedLoginCipher(id: "c-stale-400", name: "server", revisionDate: now)
-        await harness.api.setSyncHandler { _, _, _ in SyncResponse(profile: profile, ciphers: [stale]) }
-        _ = try await harness.engine.syncIfNeeded(accountID: harness.accountID, lease: harness.lease, forceFullSync: true)
-        #expect(await harness.api.calls.filter { if case .updateCipher = $0 { true } else { false } }.count == 1)
-        let rows = try await harness.database.outbox(accountID: harness.accountID)
-        let byID = Dictionary(uniqueKeysWithValues: rows.map { ($0.entityID, $0.issue) })
-        #expect(byID[localID] == .unconfirmedCreate)
-        #expect(byID["c-stale-400"] == .updateConflict)
     }
 
     @Test("Identity publishing preserves full URLs for .exact, .startsWith, and non-default-port .host URIs")
@@ -649,7 +249,6 @@ struct OutboxAndIdentityTests {
             #expect(decoded == "c-uri-modes")
         }
 
-        // Verify SyncError redacts embedded EncString-shaped secrets in storage/keyring descriptions.
         let leakedEnc = "2.AAAAAAAAAAAAAAAAAAAAAA==|BBBBBBBBBBBBBBBBBBBBBB==|CCCCCCCCCCCCCCCCCCCCCC=="
         let storageErr = SyncError.storage(.stepFailed("bad \(leakedEnc)"))
         #expect(storageErr.errorDescription?.contains(leakedEnc) == false)

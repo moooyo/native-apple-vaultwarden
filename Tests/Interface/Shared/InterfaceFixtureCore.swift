@@ -30,7 +30,6 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
     private var ciphers: [String: StoredCipher]
     private var folders: [FolderSummary]
     private var sends: [PlaintextSend]
-    private var outbox: [OutboxRow]
     private var history: [GeneratorHistoryItem]
     private var sshStatus: SSHAgentStatus
     private let cancelBiometricUnlock: Bool
@@ -268,19 +267,6 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
                 deletionDate: baseDate.addingTimeInterval(86_400 * 3),
                 shareURL: "\(Self.serverURL)/#/send/zYxWvUtSrQpOnM/ZmVkY2JhOTg3NjU0MzIxMA"
             ),
-        ]
-
-        self.outbox = [
-            OutboxRow(
-                id: 1,
-                accountID: Self.primaryAccountID,
-                opType: .update,
-                entityType: .cipher,
-                entityID: "cipher-cloud",
-                payloadJSON: "{}",
-                lastKnownRevisionDate: "2026-12-09T00:00:00Z",
-                issue: .updateConflict
-            )
         ]
 
         self.history = [
@@ -578,8 +564,6 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
         }
         pinned.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         let recent = active.sorted { $0.revisionDate > $1.revisionDate }
-        let pendingCount = outbox.filter { $0.accountID == accountID && $0.issue == nil }.count
-        let issueCount = outbox.filter { $0.accountID == accountID && $0.issue != nil }.count
         return VaultOverview(
             accountID: accountID,
             totalActiveCount: active.count,
@@ -592,8 +576,6 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
             folders: folders,
             organizations: [],
             collections: [],
-            pendingOutboxCount: pendingCount,
-            outboxIssuesCount: issueCount,
             pinnedSummaries: Array(pinned.prefix(20)),
             recentActiveSummaries: Array(recent.prefix(20))
         )
@@ -887,25 +869,16 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
         emit(.vaultChanged(accountID: accountID))
     }
 
-    // MARK: - Sync & Outbox
+    // MARK: - Sync
 
     public func sync(accountID: String, forceFullSync: Bool) async throws -> SyncOutcome {
         let outcome = SyncOutcome(
-            skippedUnchanged: !forceFullSync && outbox.isEmpty,
+            skippedUnchanged: !forceFullSync,
             syncedCiphers: ciphers.count,
             syncedFolders: folders.count
         )
         emit(.syncCompleted(accountID: accountID, outcome: outcome))
         return outcome
-    }
-
-    public func pendingChanges(accountID: String) async throws -> [PendingChangeSummary] {
-        outbox.filter { $0.accountID == accountID }.map(PendingChangeSummary.init)
-    }
-
-    public func resolveOutboxIssue(accountID: String, outboxID: Int64, action: OutboxResolutionAction) async throws {
-        outbox.removeAll { $0.id == outboxID && $0.accountID == accountID }
-        emit(.vaultChanged(accountID: accountID))
     }
 
     public func drainPasskeyHandoffs(accountID: String) async throws -> Int { 0 }
@@ -1130,7 +1103,6 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
             domains = []
         }
 
-        let itemOutbox = outbox.first { $0.entityID == cipherID }
         return CipherSummary(
             id: cipherID,
             accountID: entry.accountID,
@@ -1149,9 +1121,7 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
             revisionDate: cipher.revisionDate ?? Self.fixedReferenceDate,
             creationDate: cipher.creationDate,
             deletedDate: cipher.deletedDate,
-            archivedDate: cipher.archivedDate,
-            hasPendingChanges: itemOutbox != nil,
-            pendingIssue: itemOutbox?.issue
+            archivedDate: cipher.archivedDate
         )
     }
 }

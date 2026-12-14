@@ -190,22 +190,10 @@ struct BlindIndexAndSyncCommitTests {
         try await db.upsertFolders([
             FolderRow(id: "folder-old", accountID: "acct-1", encName: "2.o|o|o", revisionDate: "2026-01-01T00:00:00Z"),
         ])
-        let localPlaceholder = TestDBFactory.makeCipher(id: "local-placeholder-1", folderID: "folder-old")
         try await db.upsertCiphers([
-            localPlaceholder,
             TestDBFactory.makeCipher(id: "c-keep", folderID: "folder-old"),
             TestDBFactory.makeCipher(id: "c-to-delete"),
         ])
-        let unconfirmedOutboxID = try await db.enqueueOutbox(
-            OutboxDraft(
-                accountID: "acct-1",
-                opType: .create,
-                entityType: .cipher,
-                entityID: "local-placeholder-1",
-                payloadJSON: "{}",
-                issue: .unconfirmedCreate
-            )
-        )
 
         let blindToken = Data([0xAA, 0xBB, 0xCC, 0xDD])
         let sendResp = TestDBFactory.makeSendResponse(id: "send-1")
@@ -219,13 +207,6 @@ struct BlindIndexAndSyncCommitTests {
             collections: [CollectionRow(id: "col-new", accountID: "acct-1", organizationID: "org-new", encName: "2.c|c|c")],
             upsertFolders: [FolderRow(id: "folder-new", accountID: "acct-1", encName: "2.n|n|n", revisionDate: "2026-09-09T00:00:00Z")],
             deleteFolderIDs: ["folder-old"],
-            unconfirmedCreateReconciliations: [
-                SyncUnconfirmedCreateReconciliation(
-                    outboxID: unconfirmedOutboxID,
-                    localEntityID: "local-placeholder-1",
-                    serverCipher: TestDBFactory.makeCipher(id: "server-id-1")
-                )
-            ],
             upsertCiphers: [TestDBFactory.makeCipher(id: "c-new")],
             deleteCipherIDs: ["c-to-delete"],
             blindIndexesByCipherID: [
@@ -251,11 +232,8 @@ struct BlindIndexAndSyncCommitTests {
         #expect(try await db.organizations(accountID: "acct-1").map(\.id) == ["org-old"])
         #expect(try await db.collections(accountID: "acct-1").isEmpty)
         #expect(try await db.folders(accountID: "acct-1").map(\.id) == ["folder-old"])
-        #expect(try await db.cipher(id: "local-placeholder-1", accountID: "acct-1") != nil)
-        #expect(try await db.cipher(id: "server-id-1", accountID: "acct-1") == nil)
         #expect(try await db.cipher(id: "c-new", accountID: "acct-1") == nil)
         #expect(try await db.cipher(id: "c-to-delete", accountID: "acct-1") != nil)
-        #expect(try await db.outbox(accountID: "acct-1").count == 1)
         #expect(try await db.completeCachedSends(accountID: "acct-1") == nil)
         #expect(try await db.syncState(accountID: "acct-1") == nil)
 
@@ -267,13 +245,6 @@ struct BlindIndexAndSyncCommitTests {
             collections: [CollectionRow(id: "col-new", accountID: "acct-1", organizationID: "org-new", encName: "2.c|c|c")],
             upsertFolders: [FolderRow(id: "folder-new", accountID: "acct-1", encName: "2.n|n|n", revisionDate: "2026-09-09T00:00:00Z")],
             deleteFolderIDs: ["folder-old"],
-            unconfirmedCreateReconciliations: [
-                SyncUnconfirmedCreateReconciliation(
-                    outboxID: unconfirmedOutboxID,
-                    localEntityID: "local-placeholder-1",
-                    serverCipher: TestDBFactory.makeCipher(id: "server-id-1")
-                )
-            ],
             upsertCiphers: [TestDBFactory.makeCipher(id: "c-new")],
             visibilityUpdates: [SyncCipherVisibilityUpdate(id: "c-keep", deletedDate: nil, archivedDate: "2026-09-09T00:00:00Z")],
             classificationUpdates: [SyncCipherClassificationUpdate(id: "c-new", folderID: "folder-new", favorite: true)],
@@ -299,9 +270,6 @@ struct BlindIndexAndSyncCommitTests {
         #expect(try await db.organizations(accountID: "acct-1").map(\.id) == ["org-new"])
         #expect(try await db.collections(accountID: "acct-1").map(\.id) == ["col-new"])
         #expect(try await db.folders(accountID: "acct-1").map(\.id) == ["folder-new"])
-        #expect(try await db.cipher(id: "local-placeholder-1", accountID: "acct-1") != nil)
-        #expect(try await db.cipher(id: "server-id-1", accountID: "acct-1") == nil)
-        #expect(try await db.resolveCipherID("local-placeholder-1", accountID: "acct-1") == "server-id-1")
         #expect(try await db.cipher(id: "c-keep", accountID: "acct-1")?.archivedDate == "2026-09-09T00:00:00Z")
         #expect(try await db.cipher(id: "c-keep", accountID: "acct-1")?.folderID == nil)
         #expect(try await db.cipher(id: "c-new", accountID: "acct-1")?.folderID == "folder-new")
@@ -309,7 +277,6 @@ struct BlindIndexAndSyncCommitTests {
         #expect(try await db.cipher(id: "c-to-delete", accountID: "acct-1") == nil)
         #expect(try await db.attachments(accountID: "acct-1", cipherID: "c-new").map(\.id) == ["att-new"])
         #expect(try await db.cipherIDsMatchingBlindTokens(accountID: "acct-1", scope: .domain, tokenHashes: [blindToken]) == ["c-new"])
-        #expect(try await db.outbox(accountID: "acct-1").isEmpty)
         #expect(try await db.completeCachedSends(accountID: "acct-1")?.map(\.id) == ["send-1"])
         #expect(try await db.syncState(accountID: "acct-1")?.lastSecurityStamp == "stamp-2")
     }

@@ -14,8 +14,7 @@ public protocol SingleCipherFetchingAPI: Sendable {
 
 extension BitwardenAPIClient: SingleCipherFetchingAPI {}
 
-/// Multi-account vault synchronization, outbox flushing,
-/// and incremental AutoFill credential identity publishing engine.
+/// Multi-account vault synchronization and AutoFill credential identity publishing engine.
 public actor SyncEngine {
     let api: any VaultSyncAPI
     let database: VaultDatabase
@@ -25,7 +24,6 @@ public actor SyncEngine {
     let managedProjections: Bool
     private let boundSubject: String?
     nonisolated let route: SyncRoute?
-    nonisolated let capacity: DeliveryCapacity
     private let supervisor = AccountSyncSupervisor()
 
     nonisolated func writerPermit(_ lease: AccountSessionLease) -> SyncWritePermit {
@@ -91,7 +89,6 @@ public actor SyncEngine {
         managedProjections: Bool = false,
         boundSubject: String? = nil,
         route: SyncRoute? = nil,
-        capacity: DeliveryCapacity? = nil,
         hostGate: VaultMutationCoordinator? = nil,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
@@ -102,7 +99,6 @@ public actor SyncEngine {
         self.identityPublisher = identityPublisher
         self.managedProjections = managedProjections
         self.route = route
-        self.capacity = capacity ?? DeliveryCapacity()
         self.boundSubject = route?.subject.rawValue ?? boundSubject
         self.nowProvider = now
         if let route, let hostGate { accountSyncCoordinators[route.account.rawValue] = hostGate }
@@ -158,50 +154,22 @@ public actor SyncEngine {
         }
     }
 
-    /// All effectful command paths, including fast local delivery and manual
-    /// retries, reserve the same lane before acquiring an attempt.
-    func deliverOutboxInternal(
-        accountID: String, lease: AccountSessionLease, publishIdentities: Bool, captured: [OutboxRow]? = nil,
-        evidence: DeliveryEvidence = .direct
-    ) async throws -> OutboxDeliveryReport {
-        try validateLease(lease, for: accountID)
-        let permit = writerPermit(lease)
-        return try await capacity.run(account: accountID, lane: .commands) { [self] in
-            try await database.requireSyncPermit(permit)
-            return try await dispatchOutboxRound(accountID: accountID, lease: lease,
-                                                 publishIdentities: publishIdentities, captured: captured, evidence: evidence)
-        }
-    }
-
     private func performSyncIfNeeded(
         accountID: String,
         lease: AccountSessionLease,
         forceFullSync: Bool
     ) async throws -> SyncOutcome {
-        let (outcome, evidence) = try await pull(accountID: accountID, lease: lease, forceFullSync: forceFullSync)
-        var report = outcome
+        let report = try await pull(accountID: accountID, lease: lease, forceFullSync: forceFullSync)
         guard !report.skippedUnchanged, !report.accountKeyChanged else { return report }
         let permit = writerPermit(lease)
-        try await database.requireSyncPermit(permit)
-        let delivery = try await deliverOutboxInternal(accountID: accountID, lease: lease,
-                                                       publishIdentities: false, evidence: evidence)
-        if let error = delivery.firstError, Self.isPermanentAuthError(error) { throw error }
-        report.flushedOutboxOperations = delivery.flushedCount
-        report.deliveryInterrupted = delivery.interrupted
-        report.deferredForCoverage = delivery.deferredForCoverage
         try await database.requireSyncPermit(permit)
         if !managedProjections { await publishAllIdentities(accountID: accountID) }
         return report
     }
 
     /// Incrementally fetches and commits a single cipher (`GET /api/ciphers/{id}`) along with
-    /// its attachments and blind indexes in one atomic SQLCipher transaction, respecting any
-    /// pending local outbox mutation via the same conflict/merge checks as full sync, and
-    /// publishes an incremental AutoFill identity diff for that single cipher.
-    ///
-    /// - Returns: `true` if the single cipher was fetched and processed; `false` if the API client
-    ///   does not support single-cipher fetch or the remote cipher uses an unsupported encryption
-    ///   type (signaling callers to fall back to a full sync).
+    /// its attachments and blind indexes in one atomic SQLCipher transaction, and publishes an
+    /// incremental AutoFill identity diff for that single cipher.
     public func syncSingleCipher(
         accountID: String,
         lease: AccountSessionLease,
@@ -233,22 +201,18 @@ public actor SyncEngine {
             return false
         }
 
-        let remote = try await fetcher.fetchCipher(
+        let cipher = try await fetcher.fetchCipher(
             id: cipherID,
             accountID: accountID,
             lease: lease
         )
         try Task.checkCancellation()
-        guard remote.id == cipherID else { return false }
-        // Only a complete pull can prove uniqueness for an uncertain create.
-        // Do not materialize its push echo as a second local object.
-        if try await database.hasUnconfirmedCreates(accountID: accountID) { return false }
-        if let org = remote.organizationId {
+        guard cipher.id == cipherID else { return false }
+        if let org = cipher.organizationId {
             guard try await database.organizations(accountID: accountID).contains(where: {
                 $0.id == org && $0.enabled && $0.status == 2
             }) else { return false }
         }
-        let cipher = try await database.localCipherResponse(remote, accountID: accountID)
 
         if Self.firstNonType2EncryptionType(in: cipher) != nil {
             return false
@@ -260,7 +224,6 @@ public actor SyncEngine {
 
         let isUnlocked = await keyring.isUnlocked(accountID: accountID)
         let existingRow = try? await database.cipher(id: cipher.id, accountID: accountID)
-        let existingSyncState = try? await database.syncState(accountID: accountID)
 
         let blindIndexes: [BlindIndexEntry]?
         if isUnlocked && !Self.isCipherUnchangedForBlindIndex(existing: existingRow, incoming: row) {
@@ -274,66 +237,15 @@ public actor SyncEngine {
             blindIndexes = nil
         }
 
-        try await mutationCoordinator.run { [
-            database,
-            row,
-            attachments,
-            blindIndexes,
-            existingSyncState
-        ] () async throws in
+        try await mutationCoordinator.run { [database, row, attachments, blindIndexes] () async throws in
             try await database.withSyncPermit(permit) { db in
-                let liveOutbox = try db.outbox(accountID: accountID)
-                let pendingForCipher = liveOutbox.filter {
-                    $0.entityType == .cipher && $0.entityID == cipher.id
-                }
-
-                if pendingForCipher.isEmpty {
-                    let batch = SyncBatch(
-                        accountID: accountID,
-                        upsertCiphers: [row],
-                        attachmentsByCipherID: [cipher.id: attachments],
-                        blindIndexesByCipherID: blindIndexes.map { [cipher.id: $0] } ?? [:]
-                    )
-                    try db.applySyncBatch(batch, permit: permit, coverage: nil)
-                    return
-                }
-
-                // Preserve pending local mutations while applying fail-closed conflict detection
-                // so newer remote revisions are never overwritten silently.
-                let localRow = try db.cipher(id: cipher.id, accountID: accountID)
-                for outboxRow in pendingForCipher.prefix(1) where outboxRow.issue == nil {
-                    if outboxRow.opType == .update {
-                        let authoritativeFolderID = try db.outboxFolderID(
-                            id: outboxRow.id,
-                            accountID: accountID
-                        )
-                        let mustFailClosed = Self.mustFailClosedOnRemoteState(
-                            localRow: localRow,
-                            expectedBasePayloadJSON: outboxRow.basePayloadJSON,
-                            remoteResponse: cipher
-                        )
-                        let remoteAdvanced = Self.isRemoteAdvanced(
-                            lastKnownRevisionDate: outboxRow.lastKnownRevisionDate,
-                            remoteRevision: cipher.revision
-                        )
-                        if mustFailClosed || remoteAdvanced {
-                            _ = try db.setOutboxIssue(
-                                expected: outboxRow,
-                                expectedFolderID: authoritativeFolderID,
-                                issue: .updateConflict
-                            )
-                        }
-                    } else if outboxRow.opType == .delete {
-                        let referenceRevision = outboxRow.lastKnownRevisionDate ?? existingSyncState?.lastRevisionDate
-                        if let referenceRevision,
-                           Self.isRemoteAdvanced(
-                               lastKnownRevisionDate: referenceRevision,
-                               remoteRevision: cipher.revision
-                           ) {
-                            _ = try db.setOutboxIssue(expected: outboxRow, issue: .updateConflict)
-                        }
-                    }
-                }
+                let batch = SyncBatch(
+                    accountID: accountID,
+                    upsertCiphers: [row],
+                    attachmentsByCipherID: [cipher.id: attachments],
+                    blindIndexesByCipherID: blindIndexes.map { [cipher.id: $0] } ?? [:]
+                )
+                try db.applySyncBatch(batch, permit: permit, coverage: nil)
             }
         }
 
@@ -357,64 +269,5 @@ public actor SyncEngine {
             && existing.encBlob == incoming.encBlob
             && existing.encCipherKey == incoming.encCipherKey
             && existing.organizationID == incoming.organizationID
-    }
-
-    /// Returns `true` when a remote cipher state cannot be safely merged automatically:
-    /// revoked edit permission (`remote.edit == false`) or any forward/reverse trash or archive
-    /// lifecycle divergence between the pre-head ancestor (falling back to `localRow` when no
-    /// ancestor was captured) and the remote state.
-    static func mustFailClosedOnRemoteState(
-        localRow: CipherRow?,
-        expectedBasePayloadJSON: String? = nil,
-        remoteResponse: CipherResponse
-    ) -> Bool {
-        if remoteResponse.edit == false {
-            return true
-        }
-        let expectedDeleted: Bool
-        let expectedArchived: Bool
-        if let rawBase = expectedBasePayloadJSON,
-           let base = try? OutboxCipherPayload.decode(from: rawBase) {
-            expectedDeleted = (base.deletedDate != nil)
-            expectedArchived = (base.archivedDate != nil)
-        } else {
-            expectedDeleted = (localRow?.deletedDate != nil)
-            expectedArchived = (localRow?.archivedDate != nil)
-        }
-        let remoteDeleted = (remoteResponse.deletedDate != nil)
-        if expectedDeleted != remoteDeleted {
-            return true
-        }
-        let remoteArchived = (remoteResponse.archivedDate != nil)
-        if expectedArchived != remoteArchived {
-            return true
-        }
-        return false
-    }
-
-    /// Compares a queued outbox row's `lastKnownRevisionDate` against the fresh remote cipher's
-    /// `revisionDate`. Fails closed (`true`) when `lastKnownRevisionDate` is missing or unparseable
-    /// so stale updates can never silently overwrite newer remote edits.
-    private static func isPermanentAuthError(_ error: Error) -> Bool {
-        if let netError = error as? NetworkingError {
-            switch netError {
-            case .unauthorized, .accessTokenUnavailable:
-                return true
-            default:
-                return false
-            }
-        }
-        return false
-    }
-
-    static func isRemoteAdvanced(
-        lastKnownRevisionDate: String?,
-        remoteRevision: RevisionTimestamp
-    ) -> Bool {
-        guard let knownRaw = lastKnownRevisionDate,
-              let known = RevisionTimestamp(rawValue: knownRaw) else {
-            return true
-        }
-        return remoteRevision.compare(to: known) == .orderedDescending
     }
 }

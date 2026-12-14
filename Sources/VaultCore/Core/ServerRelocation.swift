@@ -29,7 +29,7 @@ extension VaultContainer: ServerRelocationServicing {
         let preview = ServerRelocationPreview(
             accountID: accountID, sourceURL: base, destinationURL: route.base,
             identityURL: route.identity, apiURL: route.api, otherAccountsOnSource: source.siblings,
-            queuedChanges: source.changes.count - source.blocked, blockedChanges: source.blocked,
+            queuedChanges: source.queuedCount, blockedChanges: source.blocked,
             stagedEvents: inbox.pendingEventCount + inbox.quarantinedEventCount,
             unfinishedImports: imports, pendingUploads: source.uploads
         )
