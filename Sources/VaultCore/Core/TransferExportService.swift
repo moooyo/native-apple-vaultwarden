@@ -3,11 +3,6 @@ import VaultAutoFillEngine
 import VaultCoreAPI
 import VaultPrimitives
 
-/// Internal signal raised when the pinned vault revision changes mid-export.
-private struct ExportSnapshotChangedSignal: Error, Sendable {
-    let observedRevision: UInt64
-}
-
 extension VaultContainer: TransferExportServicing {
     /// Private staging directory for finalized and in-progress protected export files.
     package nonisolated func exportStagingDirectory() -> URL {
@@ -23,8 +18,8 @@ extension VaultContainer: TransferExportServicing {
             .appendingPathComponent("openvault-transfer-exports", isDirectory: true)
     }
 
-    /// Streams a consistent, paged personal vault export into a protected (`0600`) temporary file
-    /// and returns a single-owner `TransferExportFile` handle for UI/platform handoff.
+    /// Exports the personal vault into a protected (`0600`) temporary file and returns a
+    /// single-owner `TransferExportFile` handle for UI/platform handoff.
     public nonisolated func exportVaultToFile(
         accountID: String,
         masterPassword: String,
@@ -36,10 +31,6 @@ extension VaultContainer: TransferExportServicing {
             masterPassword: masterPassword,
             format: format,
             exportPassword: exportPassword,
-            chunkSize: TransferExportLimits.defaultChunkSize,
-            maxChunkBytes: TransferExportLimits.defaultMaxChunkBytes,
-            maxRecordBytes: TransferExportLimits.defaultMaxRecordBytes,
-            maxSnapshotRestarts: TransferExportLimits.defaultMaxSnapshotRestarts,
             temporaryDirectory: nil
         )
         return staged.toTransferExportFile()
@@ -57,267 +48,63 @@ extension VaultContainer: TransferExportServicing {
         TransferExportStagingRegistry.shared.sweepInterrupted(in: exportStagingDirectory())
     }
 
-    /// Paged, source-pinned temporary file export with injectable ceilings and test hooks.
-    package nonisolated func runConsistentPagedExportToFile(
+    /// Single-pass personal vault export to an atomically staged `0600` temporary file.
+    package nonisolated func runPersonalExportToFile(
         accountID: String,
         masterPassword: String,
         format: TransferExportFormat,
         exportPassword: String?,
-        chunkSize: Int = TransferExportLimits.defaultChunkSize,
-        maxChunkBytes: Int = TransferExportLimits.defaultMaxChunkBytes,
-        maxRecordBytes: Int = TransferExportLimits.defaultMaxRecordBytes,
         maxOutputBytes: Int? = nil,
-        maxSnapshotRestarts: Int = TransferExportLimits.defaultMaxSnapshotRestarts,
-        temporaryDirectory: URL? = nil,
-        onBeforePageRead: (@Sendable (_ pageIndex: Int, _ attempt: Int) async throws -> Void)? = nil,
-        writeChunkToFile: (@Sendable (FileHandle, Data) throws -> Void)? = nil
+        temporaryDirectory: URL? = nil
     ) async throws -> StagedTransferExportFile {
         try await accountEngine(for: accountID).run { _ in
-            let lease = try await self.authorizeExportRequest(
-                accountID: accountID,
-                masterPassword: masterPassword,
-                format: format,
-                exportPassword: exportPassword
-            )
-
-            let stagingDir = temporaryDirectory ?? self.exportStagingDirectory()
-            let allowedRestarts = max(0, maxSnapshotRestarts)
-            var restartCount = 0
-
-            while true {
-                try Task.checkCancellation()
-                try await self.requireUnlocked(accountID: accountID)
-
-                let header: TransferExportSnapshotHeader
-                do {
-                    header = try await self.database.beginPersonalExportSnapshot(
-                        lease: lease,
-                        maxRecordBytes: maxRecordBytes
-                    )
-                } catch let error as VaultCoreError {
-                    throw error
-                } catch {
-                    throw VaultCoreError.map(error)
-                }
-
-                try Self.enforceUpfrontMaterializationLimit(
-                    format: format,
-                    activePersonalCipherCount: header.activePersonalCipherCount,
-                    maxOutputBytes: maxOutputBytes
-                )
-
-                let decryptedFolders = try await self.decryptExportFolderRows(
+            do {
+                let lease = try await self.authorizeExportRequest(
                     accountID: accountID,
-                    folderRows: header.folderRows
-                )
-                let context = header.context
-                let attemptNumber = restartCount
-
-                actor PageCounter {
-                    var value = 0
-                    func next() -> Int {
-                        defer { value += 1 }
-                        return value
-                    }
-                }
-                let pageCounter = PageCounter()
-
-                do {
-                    let staged = try await TransferStreamingExporter.exportPagedToTemporaryFile(
-                        accountID: accountID,
-                        sourceRevision: context.sourceRevision,
-                        folders: decryptedFolders,
-                        initialExcludedTrashCount: header.excludedTrashCount,
-                        format: format,
-                        password: exportPassword,
-                        maxChunkRows: chunkSize,
-                        maxChunkBytes: maxChunkBytes,
-                        maxRecordBytes: maxRecordBytes,
-                        maxOutputBytes: maxOutputBytes,
-                        temporaryDirectory: stagingDir,
-                        sweepInterruptedBeforeStart: attemptNumber == 0,
-                        snapshotRestarts: restartCount,
-                        fetchNextPage: { [self] (cursor: TransferExportPageCursor?) in
-                            let pageIndex = await pageCounter.next()
-                            if let onBeforePageRead {
-                                try await onBeforePageRead(pageIndex, attemptNumber)
-                            }
-                            let pageResult = try await self.database.nextPersonalExportPage(
-                                context: context,
-                                after: cursor,
-                                maxRows: chunkSize,
-                                maxBytes: maxChunkBytes,
-                                maxRecordBytes: maxRecordBytes
-                            )
-                            switch pageResult {
-                            case .page(let page):
-                                return TransferStreamingExporter.PagedBatch(
-                                    rows: page.rows,
-                                    rawBytes: page.rawBytes,
-                                    nextCursor: page.nextCursor
-                                )
-                            case .sourceChanged(let observedRevision):
-                                throw ExportSnapshotChangedSignal(observedRevision: observedRevision)
-                            }
-                        },
-                        classifyRow: { row in
-                            Self.classifyPersonalExportRow(row, format: format)
-                        },
-                        checkActive: { [self] in
-                            try Task.checkCancellation()
-                            try await self.requireUnlocked(accountID: accountID)
-                            guard try await self.database.accepts(lease) else {
-                                throw VaultCoreError.locked
-                            }
-                        },
-                        verifyConsistentBeforeFinalize: { [self] in
-                            let stillConsistent = try await self.database.verifyPersonalExportContext(context)
-                            guard stillConsistent else {
-                                let rev = (try? await self.database.vaultRevisionState(accountID: accountID).revision) ?? context.sourceRevision
-                                throw ExportSnapshotChangedSignal(observedRevision: rev)
-                            }
-                        },
-                        decryptChunk: { [self] chunkRows in
-                            try await self.decryptExportChunk(accountID: accountID, rows: chunkRows)
-                        },
-                        runCrypto: { [computePool] work in
-                            try await computePool.run(priority: .maintenance, accountID: accountID, work)
-                        },
-                        writeChunkToFile: writeChunkToFile
-                    )
-                    // Lock may have raced the final rename after the last page.
-                    do {
-                        try Task.checkCancellation()
-                        try await self.database.requireSyncPermit(.session(lease))
-                        return staged
-                    } catch {
-                        staged.cleanup()
-                        throw error
-                    }
-                } catch is ExportSnapshotChangedSignal {
-                    if restartCount < allowedRestarts {
-                        restartCount += 1
-                        continue
-                    }
-                    throw VaultCoreError.conflict("The vault changed while exporting. Please try again.")
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch let error as VaultCoreError {
-                    throw error
-                } catch {
-                    throw VaultCoreError.map(error)
-                }
-            }
-        }
-    }
-
-    /// Paged, source-pinned in-memory export backing the legacy `VaultToolsServicing.exportVault` API.
-    package nonisolated func runConsistentPagedExportPayload(
-        accountID: String,
-        masterPassword: String,
-        format: TransferExportFormat,
-        exportPassword: String?,
-        chunkSize: Int = TransferExportLimits.defaultChunkSize,
-        maxChunkBytes: Int = TransferExportLimits.defaultMaxChunkBytes,
-        maxRecordBytes: Int = TransferExportLimits.defaultMaxRecordBytes,
-        maxSnapshotRestarts: Int = TransferExportLimits.defaultMaxSnapshotRestarts
-    ) async throws -> TransferExportPayload {
-        let lease = try await authorizeExportRequest(
-            accountID: accountID,
-            masterPassword: masterPassword,
-            format: format,
-            exportPassword: exportPassword
-        )
-
-        let allowedRestarts = max(0, maxSnapshotRestarts)
-        var restartCount = 0
-
-        while true {
-            try Task.checkCancellation()
-            try await requireUnlocked(accountID: accountID)
-
-            let header: TransferExportSnapshotHeader
-            do {
-                header = try await database.beginPersonalExportSnapshot(
-                    lease: lease,
-                    maxRecordBytes: maxRecordBytes
-                )
-            } catch let error as VaultCoreError {
-                throw error
-            } catch {
-                throw VaultCoreError.map(error)
-            }
-
-            try Self.enforceUpfrontMaterializationLimit(
-                format: format,
-                activePersonalCipherCount: header.activePersonalCipherCount,
-                maxOutputBytes: nil
-            )
-
-            let decryptedFolders = try await decryptExportFolderRows(
-                accountID: accountID,
-                folderRows: header.folderRows
-            )
-            let context = header.context
-
-            do {
-                return try await TransferStreamingExporter.exportPagedChunked(
-                    folders: decryptedFolders,
-                    initialExcludedTrashCount: header.excludedTrashCount,
+                    masterPassword: masterPassword,
                     format: format,
-                    password: exportPassword,
-                    maxChunkRows: chunkSize,
-                    maxChunkBytes: maxChunkBytes,
-                    maxRecordBytes: maxRecordBytes,
-                    fetchNextPage: { [self] (cursor: TransferExportPageCursor?) in
-                        let pageResult = try await self.database.nextPersonalExportPage(
-                            context: context,
-                            after: cursor,
-                            maxRows: chunkSize,
-                            maxBytes: maxChunkBytes,
-                            maxRecordBytes: maxRecordBytes
-                        )
-                        switch pageResult {
-                        case .page(let page):
-                            return TransferStreamingExporter.PagedBatch(
-                                rows: page.rows,
-                                rawBytes: page.rawBytes,
-                                nextCursor: page.nextCursor
-                            )
-                        case .sourceChanged(let observedRevision):
-                            throw ExportSnapshotChangedSignal(observedRevision: observedRevision)
-                        }
-                    },
-                    classifyRow: { row in
-                        Self.classifyPersonalExportRow(row, format: format)
-                    },
-                    checkActive: { [self] in
-                        try Task.checkCancellation()
-                        try await self.requireUnlocked(accountID: accountID)
-                        guard try await self.database.accepts(lease) else {
-                            throw VaultCoreError.locked
-                        }
-                    },
-                    verifyConsistentBeforeFinalize: { [self] in
-                        let stillConsistent = try await self.database.verifyPersonalExportContext(context)
-                        guard stillConsistent else {
-                            let rev = (try? await self.database.vaultRevisionState(accountID: accountID).revision) ?? context.sourceRevision
-                            throw ExportSnapshotChangedSignal(observedRevision: rev)
-                        }
-                    },
-                    decryptChunk: { [self] chunkRows in
-                        try await self.decryptExportChunk(accountID: accountID, rows: chunkRows)
-                    },
-                    runCrypto: { [computePool] work in
-                        try await computePool.run(priority: .maintenance, accountID: accountID, work)
-                    }
+                    exportPassword: exportPassword
                 )
-            } catch is ExportSnapshotChangedSignal {
-                if restartCount < allowedRestarts {
-                    restartCount += 1
-                    continue
+
+                var prepared = try await self.preparePersonalExport(
+                    accountID: accountID,
+                    lease: lease,
+                    format: format,
+                    exportPassword: exportPassword
+                )
+                defer { prepared.data.withUnsafeMutableBytes(SecureBytes.erase) }
+
+                if let maxOutputBytes, prepared.data.count > maxOutputBytes {
+                    throw TransferError.fileTooLarge
                 }
-                throw VaultCoreError.conflict("The vault changed while exporting. Please try again.")
+
+                let stagingDir = temporaryDirectory ?? self.exportStagingDirectory()
+                let (exportID, finalURL) = try TransferExportStagingRegistry.shared.stageAtomically(
+                    data: prepared.data,
+                    accountID: accountID,
+                    in: stagingDir,
+                    fileExtension: prepared.metadata.suggestedFileExtension
+                )
+
+                let staged = StagedTransferExportFile(
+                    id: exportID,
+                    fileURL: finalURL,
+                    metadata: prepared.metadata,
+                    sourceRevision: prepared.sourceRevision,
+                    metrics: prepared.metrics
+                )
+
+                // Re-verify unlock and session lease after finalize so a concurrent lock or
+                // sign-out never exposes a finalized export file.
+                do {
+                    try Task.checkCancellation()
+                    try await self.requireUnlocked(accountID: accountID)
+                    try await self.database.requireSyncPermit(.session(lease))
+                    return staged
+                } catch {
+                    staged.cleanup()
+                    throw error
+                }
             } catch is CancellationError {
                 throw CancellationError()
             } catch let error as VaultCoreError {
@@ -328,7 +115,139 @@ extension VaultContainer: TransferExportServicing {
         }
     }
 
-    // MARK: - Export Helpers
+    /// Single-pass personal vault export returning an in-memory `TransferExportPayload`.
+    package nonisolated func runPersonalExportPayload(
+        accountID: String,
+        masterPassword: String,
+        format: TransferExportFormat,
+        exportPassword: String?
+    ) async throws -> TransferExportPayload {
+        do {
+            let lease = try await authorizeExportRequest(
+                accountID: accountID,
+                masterPassword: masterPassword,
+                format: format,
+                exportPassword: exportPassword
+            )
+
+            var prepared = try await preparePersonalExport(
+                accountID: accountID,
+                lease: lease,
+                format: format,
+                exportPassword: exportPassword
+            )
+            var completed = false
+            defer {
+                if !completed {
+                    prepared.data.withUnsafeMutableBytes(SecureBytes.erase)
+                }
+            }
+
+            try Task.checkCancellation()
+            try await requireUnlocked(accountID: accountID)
+            try await database.requireSyncPermit(.session(lease))
+
+            completed = true
+            return TransferExportPayload(
+                data: prepared.data,
+                suggestedFileExtension: prepared.metadata.suggestedFileExtension,
+                isEncrypted: prepared.metadata.isEncrypted,
+                excludedAttachmentsCount: prepared.metadata.excludedAttachmentsCount,
+                excludedTrashCount: prepared.metadata.excludedTrashCount,
+                excludedUnsupportedTypesCount: prepared.metadata.excludedUnsupportedTypesCount
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as VaultCoreError {
+            throw error
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+    }
+
+    // MARK: - Single-Pass Export Helpers
+
+    private struct PreparedPersonalExport: Sendable {
+        var data: Data
+        let metadata: TransferExportMetadata
+        let sourceRevision: UInt64
+        let metrics: TransferExportPipelineMetrics
+    }
+
+    private nonisolated func preparePersonalExport(
+        accountID: String,
+        lease: AccountSessionLease,
+        format: TransferExportFormat,
+        exportPassword: String?
+    ) async throws -> PreparedPersonalExport {
+        try Task.checkCancellation()
+        try await requireUnlocked(accountID: accountID)
+
+        let snapshot = try await database.loadPersonalExportSnapshot(lease: lease)
+        let folders = try await decryptExportFolderRows(
+            accountID: accountID,
+            folderRows: snapshot.folderRows
+        )
+        let ciphers = try await decryptExportCipherRows(
+            accountID: accountID,
+            rows: snapshot.activePersonalCipherRows,
+            lease: lease
+        )
+
+        try Task.checkCancellation()
+        try await requireUnlocked(accountID: accountID)
+        guard try await database.accepts(lease) else {
+            throw VaultCoreError.locked
+        }
+
+        let payload: TransferExportPayload
+        if format == .bitwardenEncryptedJSON {
+            payload = try await computePool.run(priority: .maintenance, accountID: accountID) {
+                try TransferEngine.exportVault(
+                    ciphers: ciphers,
+                    folders: folders,
+                    format: format,
+                    password: exportPassword
+                )
+            }
+        } else {
+            payload = try TransferEngine.exportVault(
+                ciphers: ciphers,
+                folders: folders,
+                format: format,
+                password: exportPassword
+            )
+        }
+
+        let outputData = payload.data
+        let totalExcludedTrash = snapshot.excludedTrashCount + payload.excludedTrashCount
+        let exportedCipherCount = max(
+            0,
+            ciphers.count - payload.excludedTrashCount - payload.excludedUnsupportedTypesCount
+        )
+        let metadata = TransferExportMetadata(
+            suggestedFileExtension: payload.suggestedFileExtension,
+            isEncrypted: payload.isEncrypted,
+            excludedAttachmentsCount: payload.excludedAttachmentsCount,
+            excludedTrashCount: totalExcludedTrash,
+            excludedUnsupportedTypesCount: payload.excludedUnsupportedTypesCount,
+            byteCount: outputData.count
+        )
+        let metrics = TransferExportPipelineMetrics(
+            maxBufferedRows: snapshot.activePersonalCipherRows.count,
+            maxBufferedBytes: outputData.count,
+            pagesRead: 1,
+            exportedCipherCount: exportedCipherCount,
+            snapshotRestarts: 0,
+            temporaryBytes: outputData.count
+        )
+        return PreparedPersonalExport(
+            data: outputData,
+            metadata: metadata,
+            sourceRevision: snapshot.sourceRevision,
+            metrics: metrics
+        )
+    }
 
     private nonisolated func authorizeExportRequest(
         accountID: String,
@@ -356,22 +275,6 @@ extension VaultContainer: TransferExportServicing {
         return lease
     }
 
-    /// Rejects encrypted JSON exports before staging when even minimal per-item JSON framing
-    /// exceeds the disclosed 24 MiB plaintext materialization ceiling.
-    private static func enforceUpfrontMaterializationLimit(
-        format: TransferExportFormat,
-        activePersonalCipherCount: Int,
-        maxOutputBytes: Int?
-    ) throws {
-        guard format.requiresFullMaterialization else { return }
-        let limit = maxOutputBytes ?? TransferExportLimits.maxEncryptedExportPlaintextBytes
-        // Minimal serialized Bitwarden JSON item framing (`{"favorite":false,"id":"...","name":"","reprompt":0,"type":1}`) is >= 64 bytes.
-        let minimumFramingBytes = activePersonalCipherCount * 64
-        if minimumFramingBytes > limit {
-            throw VaultCoreError.map(TransferError.fileTooLarge)
-        }
-    }
-
     private nonisolated func decryptExportFolderRows(
         accountID: String,
         folderRows: [FolderRow]
@@ -385,53 +288,29 @@ extension VaultContainer: TransferExportServicing {
             )
         }
 
-        do {
-            let summaries = try await keyring.decryptFolderNames(
-                accountID: accountID,
-                folders: folderInputs
-            )
-            return summaries.map {
-                PlaintextFolder(id: $0.id, name: $0.name, revisionDate: $0.revisionDate)
-            }
-        } catch {
-            throw VaultCoreError.map(error)
+        let summaries = try await keyring.decryptFolderNames(
+            accountID: accountID,
+            folders: folderInputs
+        )
+        return summaries.map {
+            PlaintextFolder(id: $0.id, name: $0.name, revisionDate: $0.revisionDate)
         }
     }
 
-    private nonisolated func decryptExportChunk(
+    private nonisolated func decryptExportCipherRows(
         accountID: String,
-        rows: [CipherRow]
+        rows: [CipherRow],
+        lease: AccountSessionLease
     ) async throws -> [PlaintextCipher] {
         var decrypted: [PlaintextCipher] = []
         decrypted.reserveCapacity(rows.count)
         for row in rows {
             try Task.checkCancellation()
-            let detail = try await decryptSingleRow(accountID: accountID, row: row)
-            decrypted.append(detail)
+            guard try await database.accepts(lease) else {
+                throw VaultCoreError.locked
+            }
+            decrypted.append(try await decryptSingleRow(accountID: accountID, row: row))
         }
         return decrypted
-    }
-
-    private static func classifyPersonalExportRow(
-        _ row: CipherRow,
-        format: TransferExportFormat
-    ) -> TransferExportRowClassification {
-        if row.deletedDate != nil {
-            return .excludedTrash
-        }
-        if format == .bitwardenCSV,
-           row.type != CipherType.login.rawValue,
-           row.type != CipherType.secureNote.rawValue {
-            if let rawBlob = row.encBlob, !rawBlob.isEmpty {
-                // Count encrypted attachment metadata without decrypting card/identity/SSH secrets;
-                // fall back to `.include` if the blob is malformed so export fails loudly.
-                if let payload = try? CipherPayload.decode(from: rawBlob) {
-                    return .excludedUnsupportedType(attachmentCount: payload.attachments?.count ?? 0)
-                }
-                return .include
-            }
-            return .excludedUnsupportedType(attachmentCount: 0)
-        }
-        return .include
     }
 }

@@ -267,8 +267,8 @@ struct V5TransferPhase6Tests {
         #expect(drafts[1].folderID == "local-folder-3")
     }
 
-    @Test("Streaming exporter bounds decrypted chunk size, skips excluded rows before decryption, and roundtrips all 3 formats")
-    func streamingExportBoundedChunksAndRoundTrips() async throws {
+    @Test("Single-pass exporter excludes trashed and unsupported rows and roundtrips all 3 formats")
+    func singlePassExportRoundTripsAllFormats() async throws {
         let folders = [
             PlaintextFolder(id: "f-work", name: "Work"),
             PlaintextFolder(id: "f-home", name: "Home"),
@@ -319,35 +319,17 @@ struct V5TransferPhase6Tests {
                 id: "trashed-1",
                 type: .login,
                 name: "Deleted Secret",
-                login: PlaintextLogin(username: "gone", password: "MustNeverBeDecrypted"),
+                login: PlaintextLogin(username: "gone", password: "MustNeverBeExported"),
                 deletedDate: Date(timeIntervalSince1970: 1_700_000_000)
             )
         )
 
-        actor DecryptStats {
-            var maxChunkSize = 0
-            var decryptedIDs: [String] = []
-            func record(_ chunk: [PlaintextCipher]) {
-                maxChunkSize = max(maxChunkSize, chunk.count)
-                decryptedIDs.append(contentsOf: chunk.compactMap(\.id))
-            }
-        }
-
-        // 1. Unencrypted JSON with chunkSize = 4
-        let jsonStats = DecryptStats()
-        let jsonPayload = try await TransferStreamingExporter.exportChunked(
-            rows: sourceCiphers,
+        // 1. Unencrypted JSON
+        let jsonPayload = try TransferEngine.exportVault(
+            ciphers: sourceCiphers,
             folders: folders,
-            format: .bitwardenJSON,
-            chunkSize: 4,
-            classifyRow: { $0.deletedDate != nil ? .excludedTrash : .include },
-            decryptChunk: { chunk in
-                await jsonStats.record(chunk)
-                return chunk
-            }
+            format: .bitwardenJSON
         )
-        #expect(await jsonStats.maxChunkSize == 4)
-        #expect(!(await jsonStats.decryptedIDs.contains("trashed-1")))
         #expect(jsonPayload.excludedTrashCount == 1)
         #expect(jsonPayload.excludedAttachmentsCount == 4)
 
@@ -356,16 +338,13 @@ struct V5TransferPhase6Tests {
         #expect(importedJSON.ciphers.count == 17)
         #expect(importedJSON.ciphers.last?.type == .card)
 
-        // 2. Encrypted JSON with chunkSize = 4 (PBKDF2 minimum iterations for fast deterministic test)
-        let encPayload = try await TransferStreamingExporter.exportChunked(
-            rows: sourceCiphers,
+        // 2. Encrypted JSON (PBKDF2 minimum iterations for fast deterministic test)
+        let encPayload = try TransferEngine.exportVault(
+            ciphers: sourceCiphers,
             folders: folders,
             format: .bitwardenEncryptedJSON,
             password: "ExportPassphrase!2026",
-            kdf: .pbkdf2(iterations: KDF.minimumPBKDF2Iterations),
-            chunkSize: 4,
-            classifyRow: { $0.deletedDate != nil ? .excludedTrash : .include },
-            decryptChunk: { $0 }
+            kdf: .pbkdf2(iterations: KDF.minimumPBKDF2Iterations)
         )
         #expect(encPayload.isEncrypted == true)
         #expect(encPayload.excludedTrashCount == 1)
@@ -378,29 +357,12 @@ struct V5TransferPhase6Tests {
         #expect(importedEnc.ciphers == importedJSON.ciphers)
         #expect(importedEnc.folders == folders)
 
-        // 3. Bitwarden CSV skips BOTH trashed items AND cards before decryption
-        let csvStats = DecryptStats()
-        let csvPayload = try await TransferStreamingExporter.exportChunked(
-            rows: sourceCiphers,
+        // 3. Bitwarden CSV excludes both trashed items and cards
+        let csvPayload = try TransferEngine.exportVault(
+            ciphers: sourceCiphers,
             folders: folders,
-            format: .bitwardenCSV,
-            chunkSize: 4,
-            classifyRow: { cipher in
-                if cipher.deletedDate != nil { return .excludedTrash }
-                if cipher.type != .login && cipher.type != .secureNote {
-                    return .excludedUnsupportedType(attachmentCount: cipher.attachments.count)
-                }
-                return .include
-            },
-            decryptChunk: { chunk in
-                await csvStats.record(chunk)
-                return chunk
-            }
+            format: .bitwardenCSV
         )
-        #expect(await csvStats.maxChunkSize == 4)
-        let csvDecrypted = await csvStats.decryptedIDs
-        #expect(!csvDecrypted.contains("trashed-1"))
-        #expect(!csvDecrypted.contains("card-1"))
         #expect(csvPayload.excludedTrashCount == 1)
         #expect(csvPayload.excludedUnsupportedTypesCount == 1)
         #expect(csvPayload.excludedAttachmentsCount == 4)
@@ -409,10 +371,10 @@ struct V5TransferPhase6Tests {
         #expect(importedCSV.ciphers.count == 16)
     }
 
-    @Test("Temporary file streaming export publishes atomically on success and cleans up partial file on cancellation")
-    func temporaryFileExportAtomicPublishAndCancelCleanup() async throws {
+    @Test("Staged export file enforces 0600 permissions, backup exclusion, and atomic publish")
+    func stagedExportFileAtomicPublishAndLeaseCleanup() async throws {
         let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("v5-stream-export-\(UUID().uuidString.lowercased())", isDirectory: true)
+            .appendingPathComponent("v5-stage-export-\(UUID().uuidString.lowercased())", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         let ciphers = (0..<10).map { idx in
@@ -423,51 +385,42 @@ struct V5TransferPhase6Tests {
                 login: PlaintextLogin(username: "u\(idx)", password: "p\(idx)")
             )
         }
-
-        // 1. Mid-stream cancellation must remove the partial temporary file automatically.
-        actor ChunkCounter {
-            var count = 0
-            func next() -> Int {
-                count += 1
-                return count
-            }
-        }
-        let counter = ChunkCounter()
-
-        await #expect(throws: CancellationError.self) {
-            _ = try await TransferStreamingExporter.exportToTemporaryFile(
-                rows: ciphers,
-                folders: [],
-                format: .bitwardenJSON,
-                chunkSize: 3,
-                temporaryDirectory: tempDir,
-                checkActive: {
-                    if await counter.next() >= 3 {
-                        throw CancellationError()
-                    }
-                },
-                decryptChunk: { $0 }
-            )
-        }
-        let leftoverAfterCancel = try FileManager.default.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: nil)
-        #expect(leftoverAfterCancel.isEmpty)
-
-        // 2. Uninterrupted export stages a 0600 file and publishes atomically to destination.
-        let staged = try await TransferStreamingExporter.exportToTemporaryFile(
-            rows: ciphers,
+        let payload = try TransferEngine.exportVault(
+            ciphers: ciphers,
             folders: [],
-            format: .bitwardenJSON,
-            chunkSize: 3,
-            temporaryDirectory: tempDir,
-            decryptChunk: { $0 }
+            format: .bitwardenJSON
         )
+
+        let (exportID, fileURL) = try TransferExportStagingRegistry.shared.stageAtomically(
+            data: payload.data,
+            accountID: "acct-stage-test",
+            in: tempDir,
+            fileExtension: "json",
+            sweepInterruptedBeforeStart: false
+        )
+        let staged = StagedTransferExportFile(
+            id: exportID,
+            fileURL: fileURL,
+            metadata: TransferExportMetadata(
+                suggestedFileExtension: "json",
+                isEncrypted: false,
+                excludedAttachmentsCount: 0,
+                excludedTrashCount: 0,
+                excludedUnsupportedTypesCount: 0,
+                byteCount: payload.data.count
+            )
+        )
+
         let attrs = try FileManager.default.attributesOfItem(atPath: staged.fileURL.path)
         let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
         #expect(perms == 0o600)
+        #expect(try staged.fileURL.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true)
+        #expect(TransferExportStagingRegistry.shared.isActive(id: staged.id))
 
         let finalURL = tempDir.appendingPathComponent("published-export.json")
         try staged.publish(to: finalURL)
         #expect(!FileManager.default.fileExists(atPath: staged.fileURL.path))
+        #expect(!TransferExportStagingRegistry.shared.isActive(id: staged.id))
         #expect(FileManager.default.fileExists(atPath: finalURL.path))
 
         let roundTripped = try TransferEngine.importData(try Data(contentsOf: finalURL), format: .bitwardenJSON)
