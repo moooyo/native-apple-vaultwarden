@@ -17,7 +17,6 @@ public struct SyncStatusCapabilities: Sendable {
     public let statusSampler: (any SyncStatusSamplingServicing)?
     public let projectionHealth: (any ProjectionHealthServicing)?
     public let fileUploadRecovery: (any FileUploadRecoveryServicing)?
-    public let searchRecovery: (any SearchRecoveryServicing)?
     /// Sources explicitly designated as not applicable by the composition root.
     /// A missing runtime service for any source NOT listed here is treated as unavailable,
     /// never as proof of success.
@@ -29,7 +28,6 @@ public struct SyncStatusCapabilities: Sendable {
         statusSampler: (any SyncStatusSamplingServicing)? = nil,
         projectionHealth: (any ProjectionHealthServicing)? = nil,
         fileUploadRecovery: (any FileUploadRecoveryServicing)? = nil,
-        searchRecovery: (any SearchRecoveryServicing)? = nil,
         unsupportedSources: Set<SyncStatusSource> = []
     ) {
         self.sync = sync
@@ -45,7 +43,6 @@ public struct SyncStatusCapabilities: Sendable {
         self.statusSampler = statusSampler ?? (sync as? any SyncStatusSamplingServicing)
         self.projectionHealth = projectionHealth ?? (sync as? any ProjectionHealthServicing)
         self.fileUploadRecovery = fileUploadRecovery ?? (sync as? any FileUploadRecoveryServicing)
-        self.searchRecovery = searchRecovery ?? (sync as? any SearchRecoveryServicing)
         self.unsupportedSources = unsupportedSources
     }
 }
@@ -168,26 +165,17 @@ public struct VaultItemListServiceAdapter: VaultListServicing {
 /// Narrow capability bundle required by `VaultListViewModel`.
 public struct VaultListCapabilities: Sendable {
     public let list: any VaultListServicing
-    public let searchRecovery: (any SearchRecoveryServicing)?
 
-    public init(
-        list: any VaultListServicing,
-        searchRecovery: (any SearchRecoveryServicing)? = nil
-    ) {
+    public init(list: any VaultListServicing) {
         self.list = list
-        self.searchRecovery = searchRecovery ?? (list as? any SearchRecoveryServicing)
     }
 
-    public init(
-        items: any VaultItemServicing,
-        searchRecovery: (any SearchRecoveryServicing)? = nil
-    ) {
+    public init(items: any VaultItemServicing) {
         if let existing = items as? any VaultListServicing {
             self.list = existing
         } else {
             self.list = VaultItemListServiceAdapter(items: items)
         }
-        self.searchRecovery = searchRecovery ?? (items as? any SearchRecoveryServicing)
     }
 }
 

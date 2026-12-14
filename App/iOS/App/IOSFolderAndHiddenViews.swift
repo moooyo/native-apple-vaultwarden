@@ -66,22 +66,6 @@ struct IOSFolderDetailView: View {
                 }
             }
 
-            if folderModel.searchIndexStatus != .ready {
-                Section {
-                    SearchRecoveryStatusBanner(
-                        status: folderModel.searchIndexStatus,
-                        isRetrying: folderModel.isRetryingSearchIndex,
-                        onRetry: {
-                            Task {
-                                await folderModel.retrySearchIndex(accountID: account.id)
-                            }
-                        }
-                    )
-                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-                    .listRowBackground(Color.clear)
-                }
-            }
-
             if folderModel.isLoading && folderModel.summaries.isEmpty {
                 ProgressView()
                     .frame(maxWidth: .infinity, alignment: .center)
@@ -286,28 +270,6 @@ struct IOSHiddenItemsView: View {
             if let error = viewModel.errorMessage ?? archivedViewModel.errorMessage {
                 Section {
                     ErrorBannerView(message: error)
-                }
-            }
-
-            let degradedStatus: SearchIndexStatus = viewModel.searchIndexStatus != .ready
-                ? viewModel.searchIndexStatus
-                : archivedViewModel.searchIndexStatus
-            if degradedStatus != .ready {
-                Section {
-                    SearchRecoveryStatusBanner(
-                        status: degradedStatus,
-                        isRetrying: viewModel.isRetryingSearchIndex || archivedViewModel.isRetryingSearchIndex,
-                        onRetry: {
-                            Task {
-                                await viewModel.retrySearchIndex(accountID: accountID)
-                                if includeArchivedSection {
-                                    await archivedViewModel.load(accountID: accountID)
-                                }
-                            }
-                        }
-                    )
-                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-                    .listRowBackground(Color.clear)
                 }
             }
 

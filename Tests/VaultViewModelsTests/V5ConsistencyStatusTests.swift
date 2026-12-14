@@ -13,8 +13,7 @@ private actor R14StatusDouble:
     VaultSyncServicing,
     VaultEventServicing,
     ProjectionHealthServicing,
-    FileUploadRecoveryServicing,
-    SearchRecoveryServicing
+    FileUploadRecoveryServicing
 {
     private var eventContinuations: [UUID: AsyncStream<VaultSessionEvent>.Continuation] = [:]
 
@@ -22,19 +21,15 @@ private actor R14StatusDouble:
     var pendingChangesHandler: (@Sendable (String) async throws -> [PendingChangeSummary])?
     var fileUploadsHandler: (@Sendable (String) async throws -> [PendingFileUpload])?
     var projectionHealthHandler: (@Sendable (String) async throws -> ProjectionHealth)?
-    var searchStatusHandler: (@Sendable (String) async throws -> SearchIndexStatus)?
     var handoffStatusHandler: (@Sendable (String) async throws -> PendingAutoFillHandoffStatus)?
     var drainHandler: (@Sendable (String) async throws -> Int)?
-    var retrySearchHandler: (@Sendable (String) async throws -> Void)?
 
     private(set) var syncCallCount: Int = 0
     private(set) var pendingChangesCallCount: Int = 0
     private(set) var fileUploadsCallCount: Int = 0
     private(set) var projectionHealthCallCount: Int = 0
-    private(set) var searchStatusCallCount: Int = 0
     private(set) var handoffStatusCallCount: Int = 0
     private(set) var drainCallCount: Int = 0
-    private(set) var retrySearchCallCount: Int = 0
     private(set) var resumeUploadCallCount: Int = 0
     private(set) var discardUploadCallCount: Int = 0
 
@@ -54,20 +49,12 @@ private actor R14StatusDouble:
         projectionHealthHandler = handler
     }
 
-    func setSearchStatusHandler(_ handler: (@Sendable (String) async throws -> SearchIndexStatus)?) {
-        searchStatusHandler = handler
-    }
-
     func setHandoffStatusHandler(_ handler: (@Sendable (String) async throws -> PendingAutoFillHandoffStatus)?) {
         handoffStatusHandler = handler
     }
 
     func setDrainHandler(_ handler: (@Sendable (String) async throws -> Int)?) {
         drainHandler = handler
-    }
-
-    func setRetrySearchHandler(_ handler: (@Sendable (String) async throws -> Void)?) {
-        retrySearchHandler = handler
     }
 
     func emit(_ event: VaultSessionEvent) {
@@ -152,48 +139,22 @@ private actor R14StatusDouble:
         discardUploadCallCount += 1
     }
 
-    func interactiveVaultOverview(accountID: String) async throws -> VaultOverview {
-        VaultOverview(accountID: accountID)
-    }
-
-    func interactiveSummaries(accountID: String, request: SummaryQueryRequest) async throws -> InteractiveSummaryPage {
-        _ = (accountID, request)
-        return InteractiveSummaryPage(page: SummaryPageResponse(items: []), status: .ready)
-    }
-
-    func searchIndexStatus(accountID: String) async throws -> SearchIndexStatus {
-        searchStatusCallCount += 1
-        if let searchStatusHandler {
-            return try await searchStatusHandler(accountID)
-        }
-        return .ready
-    }
-
-    func retrySearchIndex(accountID: String) async throws {
-        retrySearchCallCount += 1
-        if let retrySearchHandler {
-            try await retrySearchHandler(accountID)
-        }
-    }
 }
 
 /// Coherent-sampler double implementing `SyncStatusSamplingServicing` for testing
 /// independent snapshot/suggestions failures and freshness recheck retries.
 private actor R14CoherentSamplerDouble:
     VaultSyncServicing,
-    SyncStatusSamplingServicing,
-    SearchRecoveryServicing
+    SyncStatusSamplingServicing
 {
     var syncHandler: (@Sendable (String, Bool) async throws -> SyncOutcome)?
     var hostSampleHandler: (@Sendable (String, Int) async throws -> SyncHostStatusSample)?
     var freshnessHandler: (@Sendable (SyncStatusSampleContext, Int) async throws -> Bool)?
-    var searchHandler: (@Sendable (String) async throws -> SearchIndexStatus)?
     var inboxHandler: (@Sendable (String) async throws -> PendingAutoFillHandoffStatus)?
 
     private(set) var hostSampleCalls: Int = 0
     private(set) var freshnessCalls: Int = 0
     private(set) var syncCalls: Int = 0
-    private(set) var retrySearchCalls: Int = 0
 
     func setSyncHandler(_ handler: (@Sendable (String, Bool) async throws -> SyncOutcome)?) {
         syncHandler = handler
@@ -205,10 +166,6 @@ private actor R14CoherentSamplerDouble:
 
     func setFreshnessHandler(_ handler: (@Sendable (SyncStatusSampleContext, Int) async throws -> Bool)?) {
         freshnessHandler = handler
-    }
-
-    func setSearchHandler(_ handler: (@Sendable (String) async throws -> SearchIndexStatus)?) {
-        searchHandler = handler
     }
 
     func setInboxHandler(_ handler: (@Sendable (String) async throws -> PendingAutoFillHandoffStatus)?) {
@@ -271,27 +228,6 @@ private actor R14CoherentSamplerDouble:
         }
         return true
     }
-
-    func interactiveVaultOverview(accountID: String) async throws -> VaultOverview {
-        VaultOverview(accountID: accountID)
-    }
-
-    func interactiveSummaries(accountID: String, request: SummaryQueryRequest) async throws -> InteractiveSummaryPage {
-        _ = (accountID, request)
-        return InteractiveSummaryPage(page: SummaryPageResponse(items: []), status: .ready)
-    }
-
-    func searchIndexStatus(accountID: String) async throws -> SearchIndexStatus {
-        if let searchHandler {
-            return try await searchHandler(accountID)
-        }
-        return .ready
-    }
-
-    func retrySearchIndex(accountID: String) async throws {
-        _ = accountID
-        retrySearchCalls += 1
-    }
 }
 
 /// Minimal `VaultSyncServicing`-only double that omits optional health/upload/search protocols at runtime.
@@ -326,7 +262,6 @@ private enum R14FaultSource: CaseIterable, Sendable {
     case fileUploads
     case autoFillSnapshot
     case systemSuggestions
-    case searchIndex
     case autoFillInbox
 }
 
@@ -346,7 +281,6 @@ struct V5ConsistencyStatusTests {
             SyncStatusSource.pendingCommands,
             .fileUploads,
             .rescanState,
-            .searchIndex,
             .autoFillInbox,
         ] {
             let double = R14StatusDouble()
@@ -359,8 +293,6 @@ struct V5ConsistencyStatusTests {
                 await double.setFileUploadsHandler { _ in throw VaultCoreError.storage("Upload store unreadable") }
             case .rescanState, .autoFillSnapshot, .systemSuggestions:
                 await double.setProjectionHealthHandler { _ in throw VaultCoreError.storage("Projection read failed") }
-            case .searchIndex:
-                await double.setSearchStatusHandler { _ in throw VaultCoreError.locked }
             case .autoFillInbox:
                 await double.setHandoffStatusHandler { _ in throw VaultCoreError.storage("Inbox unreadable") }
             }
@@ -388,18 +320,15 @@ struct V5ConsistencyStatusTests {
             await double.setPendingChangesHandler(nil)
             await double.setFileUploadsHandler(nil)
             await double.setProjectionHealthHandler(nil)
-            await double.setSearchStatusHandler(nil)
             await double.setHandoffStatusHandler(nil)
 
             let syncsBefore = await double.syncCallCount
             let drainsBefore = await double.drainCallCount
-            let searchRebuildsBefore = await double.retrySearchCallCount
 
             await vm.retryUnavailableStatusReads(accountID: "acct-1")
 
             #expect(await double.syncCallCount == syncsBefore)
             #expect(await double.drainCallCount == drainsBefore)
-            #expect(await double.retrySearchCallCount == searchRebuildsBefore)
             #expect(
                 vm.statusReport.isFullySynchronized == true,
                 "After healing \(source), a targeted read retry must restore fully synchronized status"
@@ -411,7 +340,7 @@ struct V5ConsistencyStatusTests {
         }
     }
 
-    @Test("R14 matrix: independently failing all 6 sources across clean, partial, and not-run pulls never renders false green in EN or zh-Hans")
+    @Test("R14 matrix: independently failing all 5 sources across clean, partial, and not-run pulls never renders false green in EN or zh-Hans")
     func r14FullSixByThreeMatrixAndLocalization() async throws {
         let en = Locale(identifier: "en")
         let zh = Locale(identifier: "zh-Hans")
@@ -436,9 +365,6 @@ struct V5ConsistencyStatusTests {
                             ? .unavailable(reason: .storageUnavailable)
                             : .known(false)
                     )
-                }
-                if fault == .searchIndex {
-                    await sampler.setSearchHandler { _ in throw VaultCoreError.storage("Search read error") }
                 }
                 if fault == .autoFillInbox {
                     await sampler.setInboxHandler { _ in throw VaultCoreError.storage("Inbox unreadable") }
@@ -479,14 +405,9 @@ struct V5ConsistencyStatusTests {
                 #expect(SyncStatusPresentation.localizedAnnouncement(for: report, locale: zh) != "已是最新")
                 #expect(SyncStatusPresentation.shouldRetryReadOnly(report: report, lastSyncAttemptFailed: vm.lastSyncAttemptFailed) == true)
 
-                if fault == .searchIndex {
-                    // A failed search status READ must NOT offer search index rebuild (`canRetrySearchOnly`).
-                    #expect(report.publication.canRetrySearchOnly == false)
-                }
-
                 // Healing an independent read cannot reuse an old clean host
                 // observation if a new rescan obligation arrived meanwhile.
-                if mode == .clean, fault == .searchIndex || fault == .autoFillInbox {
+                if mode == .clean, fault == .autoFillInbox {
                     await sampler.setHostSampleHandler { id, _ in
                         SyncHostStatusSample(
                             context: SyncStatusSampleContext(accountID: id, leaseGeneration: 1, sampleRevision: 2),
@@ -494,7 +415,6 @@ struct V5ConsistencyStatusTests {
                             autoFillSnapshotPending: .known(false), systemSuggestionsPending: .known(false)
                         )
                     }
-                    await sampler.setSearchHandler(nil)
                     await sampler.setInboxHandler(nil)
                     await vm.retryUnavailableStatusReads(accountID: "acct-1")
                     #expect(!vm.statusReport.isFullySynchronized)
@@ -504,7 +424,6 @@ struct V5ConsistencyStatusTests {
                 }
                 // Heal the fault and re-read.
                 await sampler.setHostSampleHandler(nil)
-                await sampler.setSearchHandler(nil)
                 await sampler.setInboxHandler(nil)
                 await vm.retryUnavailableStatusReads(accountID: "acct-1")
 
@@ -539,14 +458,13 @@ struct V5ConsistencyStatusTests {
         #expect(strictVM.statusReport.hasUnavailableSources == true)
         #expect(strictVM.statusReport.unavailableReason(for: .fileUploads) == .serviceUnavailable)
         #expect(strictVM.statusReport.unavailableReason(for: .rescanState) == .serviceUnavailable)
-        #expect(strictVM.statusReport.unavailableReason(for: .searchIndex) == .serviceUnavailable)
         #expect(SyncStatusPresentation.badge(for: strictVM.statusReport).titleKey == "Status Unavailable")
 
         // When composition root explicitly designates those capabilities as unsupported -> green is permitted.
         let scopedVM = SyncStatusViewModel(
             capabilities: SyncStatusCapabilities(
                 sync: bare,
-                unsupportedSources: SyncStatusSource.projectionHealth.union([.fileUploads, .searchIndex])
+                unsupportedSources: SyncStatusSource.projectionHealth.union([.fileUploads])
             )
         )
         _ = try await scopedVM.sync(accountID: "acct-1", forceFullSync: false)
@@ -554,7 +472,6 @@ struct V5ConsistencyStatusTests {
         #expect(scopedVM.statusReport.hasUnavailableSources == false)
         #expect(scopedVM.statusReport.isFullySynchronized == true)
         #expect(scopedVM.fileUploadsObservation == .unsupported)
-        #expect(scopedVM.searchIndexObservation == .unsupported)
         #expect(SyncStatusPresentation.badge(for: scopedVM.statusReport).tone == .strong)
     }
 
@@ -596,7 +513,7 @@ struct V5ConsistencyStatusTests {
         await double.setProjectionHealthHandler(nil)
         await double.setPendingChangesHandler { _ in [conflictRow] }
         await double.setFileUploadsHandler { _ in [uploadJob] }
-        await double.setSearchStatusHandler { _ in throw VaultCoreError.storage("Search read failed") }
+        await double.setHandoffStatusHandler { _ in throw VaultCoreError.storage("Inbox read failed") }
         await vm.loadOutbox(accountID: "acct-1")
 
         #expect(vm.pendingOutbox == [conflictRow])
@@ -605,9 +522,9 @@ struct V5ConsistencyStatusTests {
         #expect(vm.statusReport.delivery.conflictCount == 1)
         #expect(vm.statusReport.delivery.pendingFileUploadCount == 1)
         #expect(vm.statusReport.hasUnavailableSources == true)
-        #expect(vm.statusReport.unavailableSources == [.searchIndex])
+        #expect(vm.statusReport.unavailableSources == [.autoFillInbox])
         #expect(vm.statusReport.isFullySynchronized == false)
-        // Known failure headline stays visible alongside the unavailable search source.
+        // Known failure headline stays visible alongside the unavailable inbox source.
         #expect(vm.statusReport.headline == .needsReview(issueCount: 1))
     }
 
@@ -666,9 +583,9 @@ struct V5ConsistencyStatusTests {
         #expect(vm.lastSyncedAt == nil)
         #expect(vm.lastFullyVerifiedAt == nil)
 
-        // Clean pull while search read fails -> advances lastSuccessfulPullAt, NOT lastFullyVerifiedAt.
+        // Clean pull while inbox read fails -> advances lastSuccessfulPullAt, NOT lastFullyVerifiedAt.
         await double.setSyncHandler(nil)
-        await double.setSearchStatusHandler { _ in throw VaultCoreError.storage("Search unreadable") }
+        await double.setHandoffStatusHandler { _ in throw VaultCoreError.storage("Inbox unreadable") }
         _ = try await vm.sync(accountID: "acct-1", forceFullSync: false)
 
         #expect(vm.lastSuccessfulPullAt != nil)
@@ -676,8 +593,8 @@ struct V5ConsistencyStatusTests {
         #expect(vm.lastFullyVerifiedAt == nil)
         #expect(vm.statusReport.isFullySynchronized == false)
 
-        // Healing search read verifies full status and sets lastFullyVerifiedAt.
-        await double.setSearchStatusHandler(nil)
+        // Healing inbox read verifies full status and sets lastFullyVerifiedAt.
+        await double.setHandoffStatusHandler(nil)
         await vm.retryUnavailableStatusReads(accountID: "acct-1")
         #expect(vm.statusReport.isFullySynchronized == true)
         #expect(vm.lastFullyVerifiedAt != nil)
@@ -822,7 +739,6 @@ struct V5ConsistencyStatusTests {
                 rescanRequired: .known(false),
                 autoFillSnapshotPending: .known(false),
                 systemSuggestionsPending: .known(false),
-                searchIndex: .known(.ready),
                 autoFillInbox: .known(PendingAutoFillHandoffStatus())
             )
         )

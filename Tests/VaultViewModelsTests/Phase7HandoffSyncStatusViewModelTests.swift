@@ -182,7 +182,7 @@ private actor Phase7SyncMockCore: VaultCoreServicing {
 @Suite("Phase 7 — SyncStatusViewModel AutoFill Handoff & Queued Sync")
 struct Phase7HandoffSyncStatusViewModelTests {
     private static let phase7UnsupportedSources: Set<SyncStatusSource> =
-        SyncStatusSource.projectionHealth.union([.fileUploads, .searchIndex])
+        SyncStatusSource.projectionHealth.union([.fileUploads])
 
     private static func makeViewModel(core: Phase7SyncMockCore) -> SyncStatusViewModel {
         SyncStatusViewModel(

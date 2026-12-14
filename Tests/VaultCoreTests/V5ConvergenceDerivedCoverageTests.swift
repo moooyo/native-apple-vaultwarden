@@ -28,21 +28,8 @@ struct V5ConvergenceDerivedCoverageTests {
         }
     }
 
-    private func settled(_ core: VaultContainer, _ accountID: String) async throws -> SearchIndexStatus {
-        let deadline = ContinuousClock.now + .seconds(10)
-        while ContinuousClock.now < deadline {
-            let status = try await core.searchIndexStatus(accountID: accountID)
-            if case .rebuilding = status {
-                try await Task.sleep(for: .milliseconds(10))
-            } else {
-                return status
-            }
-        }
-        throw VaultCoreError.storage("Search rebuild timed out")
-    }
-
     private func signInFixture(
-        _ body: (VaultCoreTestHarness, String, URL) async throws -> Void
+        _ body: (VaultCoreTestHarness, String) async throws -> Void
     ) async throws {
         let h = try VaultCoreTestHarness()
         defer { h.cleanup() }
@@ -66,9 +53,7 @@ struct V5ConvergenceDerivedCoverageTests {
                 throw VaultCoreError.notAuthenticated
             }
             _ = try await h.container.sync(accountID: account.id, forceFullSync: true)
-            let dir = try #require(h.database.searchIndexDirectoryURL)
-            let url = VaultSearchIndexDatabase.databaseURL(for: account.id, in: dir)
-            try await body(h, account.id, url)
+            try await body(h, account.id)
             try await h.container.suspendForBackground()
         } catch {
             try? await h.container.suspendForBackground()
@@ -78,7 +63,7 @@ struct V5ConvergenceDerivedCoverageTests {
 
     @Test("Suppressed-notification folder rename and >64-item folder delete recover and match a fresh index oracle across reopen")
     func lostNotificationFolderRenameAndStructuralDeleteMatchFreshOracle() async throws {
-        try await signInFixture { h, id, indexURL in
+        try await signInFixture { h, id in
             let core = h.container
             let folderID = "folder-ops"
             let encAlpha = try await h.keyring.encryptString("Alpha Ops", accountID: id).stringValue
@@ -109,12 +94,12 @@ struct V5ConvergenceDerivedCoverageTests {
             try await core.syncSearchIndex(accountID: id)
             await core.reconcileProjections(accountID: id)
 
-            let beforeRename = try await core.interactiveVaultOverview(accountID: id)
+            let beforeRename = try await core.vaultOverview(accountID: id)
             #expect(beforeRename.folders.map(\.name) == ["Alpha Ops"])
             #expect(beforeRename.folders.first?.itemCount == 70)
             #expect(beforeRename.unfiledCount == 3)
-            let beforeSearch = try await core.interactiveSummaries(accountID: id, request: .init(searchQuery: "Alpha Ops", limit: 100))
-            #expect(beforeSearch.status == .ready && beforeSearch.page.totalMatchedCount == 70)
+            let beforeSearch = try await core.querySummaries(accountID: id, request: .init(searchQuery: "Alpha Ops", limit: 100))
+            #expect(beforeSearch.totalMatchedCount == 70)
 
             // Suppress ALL runtime notifications: rename the folder directly in SQLCipher.
             let encBeta = try await h.keyring.encryptString("Beta Finance", accountID: id).stringValue
@@ -124,16 +109,15 @@ struct V5ConvergenceDerivedCoverageTests {
             // Folder rename must not dirty external credential projections.
             #expect(try await h.database.pendingProjectionTargets(accountID: id).isEmpty)
 
-            // Immediate interactive read detects stale coverage and serves fresh folder metadata.
-            let immediateAfterRename = try await core.interactiveVaultOverview(accountID: id)
+            // Immediate read detects stale revision and serves fresh folder metadata and search hits.
+            let immediateAfterRename = try await core.vaultOverview(accountID: id)
             #expect(immediateAfterRename.folders.map(\.name) == ["Beta Finance"])
             #expect(immediateAfterRename.folders.first?.itemCount == 70)
 
-            #expect(try await settled(core, id) == .ready)
-            let newFolderHits = try await core.interactiveSummaries(accountID: id, request: .init(searchQuery: "Beta Finance", limit: 100))
-            #expect(newFolderHits.status == .ready && newFolderHits.page.totalMatchedCount == 70)
-            let oldFolderHits = try await core.interactiveSummaries(accountID: id, request: .init(searchQuery: "Alpha Ops", limit: 100))
-            #expect(oldFolderHits.status == .ready && oldFolderHits.page.items.isEmpty)
+            let newFolderHits = try await core.querySummaries(accountID: id, request: .init(searchQuery: "Beta Finance", limit: 100))
+            #expect(newFolderHits.totalMatchedCount == 70)
+            let oldFolderHits = try await core.querySummaries(accountID: id, request: .init(searchQuery: "Alpha Ops", limit: 100))
+            #expect(oldFolderHits.items.isEmpty)
 
             // Suppress ALL runtime notifications again: delete the folder (detaching 70 > 64 items).
             try await h.database.deleteFolder(id: folderID, accountID: id)
@@ -142,7 +126,6 @@ struct V5ConvergenceDerivedCoverageTests {
             // Simulate full close/reopen lifecycle with lost notifications.
             try await core.suspendForBackground()
             try await core.resumeFromBackground(passphrase: h.databasePassphrase)
-            #expect(try await settled(core, id) == .ready)
 
             let incrementalOverview = try await core.vaultOverview(accountID: id)
             let incrementalPage = try await core.querySummaries(accountID: id, request: .init(limit: 200))
@@ -154,11 +137,10 @@ struct V5ConvergenceDerivedCoverageTests {
             #expect(incrementalPage.items.allSatisfy { $0.folderID == nil })
             #expect(incrementalOldSearch.items.isEmpty)
 
-            // Oracle comparison: delete the derived search index file and rebuild from scratch.
+            // Oracle comparison: lock (wiping in-memory index) and rebuild from scratch on unlock.
             _ = await core.lock(accountID: id)
-            VaultSearchIndexDatabase.removeFiles(at: indexURL)
+            #expect(await core.hasLoadedInMemoryIndex(accountID: id) == false)
             _ = try await core.unlockWithMasterPassword(accountID: id, password: "test-only")
-            #expect(try await settled(core, id) == .ready)
 
             let freshOverview = try await core.vaultOverview(accountID: id)
             let freshPage = try await core.querySummaries(accountID: id, request: .init(limit: 200))
@@ -171,60 +153,24 @@ struct V5ConvergenceDerivedCoverageTests {
         }
     }
 
-    @Test("Suppressed-notification folder updates remain fresh in direct overview even while search index is unavailable")
-    func lostNotificationMetadataFreshWhenSearchUnavailable() async throws {
-        try await signInFixture { h, id, indexURL in
-            let core = h.container
-            let encOne = try await h.keyring.encryptString("Folder One", accountID: id).stringValue
-            try await h.database.upsertFolders([
-                FolderRow(id: "f-unavail", accountID: id, encName: encOne, revisionDate: "2026-01-01T00:00:00.000Z"),
-            ])
-
-            // Block index file path so search enters .unavailable.
-            try FileManager.default.createDirectory(at: indexURL, withIntermediateDirectories: true)
-            #expect(try await settled(core, id) == .unavailable)
-
-            // First overview read loads metadata while unavailable.
-            let first = try await core.interactiveVaultOverview(accountID: id)
-            #expect(first.folders.map(\.name) == ["Folder One"])
-
-            // Mutate folders directly in SQLCipher with zero runtime notifications.
-            let encTwo = try await h.keyring.encryptString("Folder Two", accountID: id).stringValue
-            let encThree = try await h.keyring.encryptString("Folder Three", accountID: id).stringValue
-            try await h.database.upsertFolders([
-                FolderRow(id: "f-unavail", accountID: id, encName: encTwo, revisionDate: "2026-01-02T00:00:00.000Z"),
-                FolderRow(id: "f-second", accountID: id, encName: encThree, revisionDate: "2026-01-02T00:00:00.000Z"),
-            ])
-
-            let second = try await core.interactiveVaultOverview(accountID: id)
-            #expect(second.folders.map(\.name) == ["Folder Three", "Folder Two"])
-            #expect(try await core.searchIndexStatus(accountID: id) == .unavailable)
-
-            try FileManager.default.removeItem(at: indexURL)
-        }
-    }
-
     @Test("Recent use only dirties autofillRecents without triggering search or credential rebuilds, while deleting a recent item dirties recents")
     func recentUseOnlyDoesNotRebuildSearchOrCredentials() async throws {
-        try await signInFixture { h, id, _ in
+        try await signInFixture { h, id in
             let core = h.container
             try await core.syncSearchIndex(accountID: id)
             await core.reconcileProjections(accountID: id)
             #expect(try await h.database.pendingProjectionTargets(accountID: id).isEmpty)
 
             let syncCountBefore = await core.searchIndexFullSyncCount(accountID: id)
-            let deltaCountBefore = await core.searchIndexDeltaPatchCount(accountID: id)
             try await h.database.recordUse(of: "seed-0", accountID: id, context: "autofill")
 
             let pendingAfterUse = try await h.database.pendingProjectionTargets(accountID: id)
             #expect(Set(pendingAfterUse.keys) == [.autofillRecents])
-            #expect(try await core.searchIndexStatus(accountID: id) == .ready)
 
-            let page = try await core.interactiveSummaries(accountID: id, request: .init(searchQuery: "Seed Item"))
-            #expect(page.status == .ready && page.page.totalMatchedCount == 3)
-            _ = try await core.interactiveVaultOverview(accountID: id)
+            let page = try await core.querySummaries(accountID: id, request: .init(searchQuery: "Seed Item"))
+            #expect(page.totalMatchedCount == 3)
+            _ = try await core.vaultOverview(accountID: id)
             #expect(await core.searchIndexFullSyncCount(accountID: id) == syncCountBefore)
-            #expect(await core.searchIndexDeltaPatchCount(accountID: id) == deltaCountBefore)
 
             // Reconcile recents, then delete the recently-used item directly without notifications.
             await core.reconcileProjections(accountID: id)
@@ -236,14 +182,10 @@ struct V5ConvergenceDerivedCoverageTests {
             #expect(pendingAfterDelete[.autofillSnapshot] != nil)
             #expect(pendingAfterDelete[.osCredentialStore] != nil)
 
-            #expect(try await settled(core, id) == .ready)
-            // Single-item deletion across a recent-use global revision gap heals via the certified
-            // bounded delta fast path rather than a full O(N) rebuild.
+            let afterDelete = try await core.querySummaries(accountID: id, request: .init(searchQuery: "Seed Item"))
             #expect(await core.searchIndexFullSyncCount(accountID: id) == syncCountBefore)
-            #expect(await core.searchIndexDeltaPatchCount(accountID: id) == deltaCountBefore + 1)
-            let afterDelete = try await core.interactiveSummaries(accountID: id, request: .init(searchQuery: "Seed Item"))
-            #expect(afterDelete.page.totalMatchedCount == 2)
-            #expect(afterDelete.page.items.map(\.id) == ["seed-1", "seed-2"])
+            #expect(afterDelete.totalMatchedCount == 2)
+            #expect(afterDelete.items.map(\.id) == ["seed-1", "seed-2"])
         }
     }
 
@@ -378,7 +320,7 @@ struct V5ConvergenceDerivedCoverageTests {
 
     @Test("Suppressed-notification organization access change invalidates incremental search and matches fresh build")
     func lostNotificationOrganizationChangeInvalidatesAndMatchesFreshOracle() async throws {
-        try await signInFixture { h, id, indexURL in
+        try await signInFixture { h, id in
             let core = h.container
             let orgID = "org-access"
             let sample = try #require(try await h.database.cipher(id: "seed-0", accountID: id))
@@ -402,7 +344,6 @@ struct V5ConvergenceDerivedCoverageTests {
             try await core.syncSearchIndex(accountID: id)
             await core.reconcileProjections(accountID: id)
 
-            let syncsBefore = await core.searchIndexFullSyncCount(accountID: id)
             let overviewBefore = try await core.vaultOverview(accountID: id)
             #expect(overviewBefore.organizations.first?.enabled == false)
 
@@ -414,18 +355,13 @@ struct V5ConvergenceDerivedCoverageTests {
             #expect(try await h.database.projectionHasRebuildMarker(accountID: id, target: .osCredentialStore))
             #expect(try await h.database.pendingProjectionTargets(accountID: id)[.sshIdentities] != nil)
 
-            #expect(try await settled(core, id) == .ready)
-            #expect(await core.searchIndexFullSyncCount(accountID: id) == syncsBefore + 1)
-
             let incrementalOverview = try await core.vaultOverview(accountID: id)
             let incrementalPage = try await core.querySummaries(accountID: id, request: .init(limit: 50))
             #expect(incrementalOverview.organizations.first?.enabled == true)
 
             // Compare against fresh rebuild from scratch.
             _ = await core.lock(accountID: id)
-            VaultSearchIndexDatabase.removeFiles(at: indexURL)
             _ = try await core.unlockWithMasterPassword(accountID: id, password: "test-only")
-            #expect(try await settled(core, id) == .ready)
 
             let freshOverview = try await core.vaultOverview(accountID: id)
             let freshPage = try await core.querySummaries(accountID: id, request: .init(limit: 50))
@@ -482,7 +418,6 @@ struct V5ConvergenceDerivedCoverageTests {
 
             // Account B's revisions and search index remain completely untouched.
             #expect(try await h.database.vaultRevisionState(accountID: acctB.id).revision == bRevBefore)
-            #expect(try await h.container.searchIndexStatus(accountID: acctB.id) == .ready)
             #expect(await h.container.searchIndexFullSyncCount(accountID: acctB.id) == bSyncsBefore)
 
             try await h.container.suspendForBackground()

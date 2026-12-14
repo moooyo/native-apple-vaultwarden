@@ -625,3 +625,8 @@ Repeat the two cost commands serially three times each; the measured order was c
 
 **Supersedes the host schema 12 design (`405bae0`).** For OpenVault's personal-vault scope (≤ 5,000 items), the [simplification plan](V5_SIMPLIFICATION.md) cancels host schema 12 and removes the isolated storage-gate, admission, slot, continuity, and direct-browse scale prototypes (`V5StorageGate*`, `Schema12*`, `RevisionOrderCost*`, `RevisionOrderScale*`, and the superseded planning docs `V5_SCHEMA_12.md`, `V5_STORAGE_DECISION.md`, `V5_BUSINESS_SEMANTICS.md`). Exact wire `RevisionTimestamp` preservation and `RevisionOrderingTests` / `RevisionFidelityTests` remain in force. Historical references above describe archived experiments in git history.
 
+## Option C simplification (Stage 2) — 2026-12-15
+
+Replaced the secondary SQLCipher FTS5 search database (`SearchIndexStore`, `SearchCoveragePlan`, `VaultReadPool`, `DirectBrowseStore`, `SearchRecovery*`) with `InMemoryVaultIndex` built lazily while unlocked, refreshed incrementally via `contentHash` diffs, and wiped on lock/sign-out/removal. Preserved `SearchIndexDocumentBuilder`'s strict secret-exclusion allowlist. Verified with full SwiftPM suite (17 products, 762 tests across 132 suites, 0 failures), `./Scripts/verify-security-boundaries.sh`, and unsigned macOS + iOS Simulator builds.
+
+

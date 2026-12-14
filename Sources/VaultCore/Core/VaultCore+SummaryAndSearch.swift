@@ -568,27 +568,25 @@ public enum SearchIndexDocumentBuilder {
 }
 
 extension VaultContainer {
-    private static let searchIndexBackfillBatchSize = 250
+    // MARK: - In-Memory Overview & Paginated Queries
 
-    // MARK: - SQL-Backed Overview & Cursor-Paginated Queries
-
-    /// Returns a compact (~1–2 KiB) SQL-aggregated overview of sidebar badge counts, decrypted
-    /// folders/organizations/collections, outbox status, and top pinned/recent active items.
-    /// Executes strictly on `accountID`'s isolated `AccountEngine`.
+    /// Returns a compact overview of sidebar badge counts, decrypted folders/organizations/collections,
+    /// outbox status, and top pinned/recent active items from `accountID`'s in-memory index.
     public nonisolated func vaultOverview(accountID: String) async throws -> VaultOverview {
         let engine = accountEngine(for: accountID)
         return try await engine.run { _ in
             let lease = try await self.activeLease(for: accountID)
-            let indexDB = try await self.ensureSearchIndexSynced(engine: engine, lease: lease)
-            let stats = try await indexDB.overviewStats(accountID: accountID, previewLimit: 20)
-            let overview = try await self.makeOverview(accountID: accountID, stats: stats)
-            _ = try await engine.indexStatus(for: lease)
-            return overview
+            let (index, metadata) = try await self.ensureInMemoryIndexSynced(engine: engine, lease: lease)
+            let stats = index.overviewStats(previewLimit: 20)
+            return try await self.makeOverview(accountID: accountID, stats: stats, metadata: metadata)
         }
     }
 
-    nonisolated func makeOverview(accountID: String, stats: SearchIndexOverviewStats) async throws -> VaultOverview {
-        let metadata = try await cachedSnapshotMetadata(accountID: accountID)
+    nonisolated func makeOverview(
+        accountID: String,
+        stats: SearchIndexOverviewStats,
+        metadata: SnapshotMetadataCache
+    ) async throws -> VaultOverview {
         let counts = try await database.overviewPendingCounts(accountID: accountID)
         let folders = metadata.folders.map { folder in
             FolderSummary(
@@ -619,8 +617,7 @@ extension VaultContainer {
         )
     }
 
-    /// Executes a bounded filter/sort/search query against the per-account `HKDF(UserKey)`-encrypted
-    /// `VaultSearchIndexDatabase` WAL read pool on `accountID`'s isolated `AccountEngine`.
+    /// Executes a bounded filter/sort/search query against `accountID`'s unlocked `InMemoryVaultIndex`.
     public nonisolated func querySummaries(
         accountID: String,
         request: SummaryQueryRequest
@@ -628,74 +625,146 @@ extension VaultContainer {
         let engine = accountEngine(for: accountID)
         return try await engine.run { _ in
             let lease = try await self.activeLease(for: accountID)
-            let indexDB = try await self.ensureSearchIndexSynced(engine: engine, lease: lease)
-            let page = try await self.indexedSummaries(accountID: accountID, request: request, indexDB: indexDB)
-            _ = try await engine.indexStatus(for: lease)
-            return page
-        }
-    }
-
-    nonisolated func indexedSummaries(accountID: String, request: SummaryQueryRequest,
-                                      indexDB: VaultSearchIndexDatabase) async throws -> SummaryPageResponse {
-        do {
-            var continuation: BoundSummaryPageCursor?
-            if case let .bound(owner, fingerprint, revision, position) = request.cursor {
-                guard owner == accountID else { throw VaultCoreError.invalidInput("Account changed during pagination.") }
-                continuation = BoundSummaryPageCursor(queryFingerprint: fingerprint, indexRevision: revision, cursor: position)
+            let (index, _) = try await self.ensureInMemoryIndexSynced(engine: engine, lease: lease)
+            do {
+                return try index.querySummaries(accountID: accountID, request: request)
+            } catch {
+                throw VaultCoreError.map(error)
             }
-            let response = try await indexDB.queryBoundSummaries(
-                accountID: accountID, request: request, boundCursor: continuation
-            )
-            let next: SummaryPageCursor? = response.nextBoundCursor.map {
-                .bound(accountID: accountID, fingerprint: $0.queryFingerprint, revision: $0.indexRevision, position: $0.cursor)
-            }
-            return SummaryPageResponse(
-                items: response.page.items,
-                nextCursor: next, totalMatchedCount: response.page.totalMatchedCount,
-                isSearchResult: response.page.isSearchResult, didRestartPagination: response.didRestartPagination
-            )
-        } catch {
-            throw VaultCoreError.map(error)
         }
     }
 
-    private nonisolated func ensureSearchIndexSynced(engine: AccountEngine, lease: AccountSessionLease) async throws -> VaultSearchIndexDatabase {
-        let accountID = lease.accountID
-        for _ in 0..<3 {
-            try Task.checkCancellation()
-            let revision = try await database.committedSearchRevision(accountID: accountID)
-            try await engine.checkSearchCoverage(revision, lease: lease)
-            if let task = try await engine.startSearchPass(core: self, lease: lease) { try await task.value }
-            let status = try await engine.indexStatus(for: lease)
-            if status == .unavailable { throw VaultCoreError.storage("Search is unavailable. Retry the local index rebuild.") }
-            if status == .ready, let db = await engine.currentSearchIndexDatabase(), await db.isOpen { return db }
-        }
-        throw VaultCoreError.conflict("Search is catching up with changes.")
-    }
-
-    /// Inspection helper returning how many certified bounded delta passes ran for `accountID`.
-    package nonisolated func searchIndexDeltaPatchCount(accountID: String) async -> Int {
-        guard let engine = existingAccountEngine(for: accountID) else { return 0 }
-        return await engine.currentDeltaPatchCount()
-    }
-
-    private nonisolated func cachedSnapshotMetadata(
-        accountID: String,
-        expectedSearchRevision: UInt64? = nil,
-        bypassCache: Bool = false
-    ) async throws -> SnapshotMetadataCache {
+    /// Synchronizes `accountID`'s in-memory unlocked index to the latest committed host revision,
+    /// decrypting ONLY ciphers whose `contentHash` changed.
+    public nonisolated func syncSearchIndex(accountID: String) async throws {
+        let lease = try await activeLease(for: accountID)
         let engine = accountEngine(for: accountID)
-        let searchRevision: UInt64
-        if let expectedSearchRevision {
-            searchRevision = expectedSearchRevision
-        } else {
-            searchRevision = try await database.committedSearchRevision(accountID: accountID)
-        }
-        if !bypassCache, let cached = await engine.freshMetadataCache(for: searchRevision) {
-            return cached
+        _ = try await ensureInMemoryIndexSynced(engine: engine, lease: lease)
+    }
+
+    /// Marks `accountID`'s in-memory index dirty after a local mutation.
+    /// Does not eagerly rebuild per batch; the next query refreshes incrementally via `contentHash`.
+    nonisolated func patchSummaryCache(
+        accountID: String,
+        changedCipherIDs _: [String]
+    ) async {
+        guard let engine = existingAccountEngine(for: accountID) else { return }
+        await engine.invalidateSearchIndex()
+    }
+
+    private nonisolated func ensureInMemoryIndexSynced(
+        engine: AccountEngine,
+        lease: AccountSessionLease
+    ) async throws -> (InMemoryVaultIndex, SnapshotMetadataCache) {
+        let accountID = lease.accountID
+
+        // Fast path: already synced to the latest committed search revision.
+        let fastRevision = try await database.committedSearchRevision(accountID: accountID)
+        let fastState = await engine.currentMemoryIndexState()
+        if let index = fastState.index,
+           fastState.coveredRevision == fastRevision,
+           let metadata = await engine.freshMetadataCache(for: fastRevision) {
+            return (index, metadata)
         }
 
-        let capturedGeneration = await engine.currentIndexState().generation
+        // Serialized incremental refresh (or initial load on first unlocked read).
+        return try await engine.indexWriteGate.run { [self] in
+            for _ in 0..<5 {
+                try Task.checkCancellation()
+                guard try await database.accepts(lease) else { throw VaultCoreError.locked }
+
+                let revision = try await database.searchRequiredRevision(accountID: accountID)
+                let currentState = await engine.currentMemoryIndexState()
+                if let existing = currentState.index,
+                   currentState.coveredRevision == revision,
+                   let cachedMeta = await engine.freshMetadataCache(for: revision) {
+                    return (existing, cachedMeta)
+                }
+
+                let metadata = try await loadSnapshotMetadata(accountID: accountID)
+                let folderNameByID = Dictionary(uniqueKeysWithValues: metadata.folders.map { ($0.id, $0.name) })
+                let orgRows = try await database.organizations(accountID: accountID)
+                let organizationsByID = Dictionary(uniqueKeysWithValues: orgRows.map { ($0.id, $0) })
+                let rows = try await database.allCiphers(accountID: accountID)
+                let flags = try await database.cipherPendingFlags(accountID: accountID)
+
+                let isInitialBuild = currentState.index == nil
+                var index = currentState.index ?? InMemoryVaultIndex()
+                var seenIDs = Set<String>(minimumCapacity: rows.count)
+                var upserts: [CipherSearchIndexEntry] = []
+
+                for row in rows {
+                    try Task.checkCancellation()
+                    seenIDs.insert(row.id)
+                    let folderName = row.folderID.flatMap { folderNameByID[$0] }
+                    let hasPending = flags.ids.contains(row.id)
+                    let issue = flags.issues[row.id]
+                    let orgState = SearchIndexDocumentBuilder.organizationAccessState(
+                        for: row.organizationID,
+                        organizationsByID: organizationsByID
+                    )
+                    let hash = SearchIndexDocumentBuilder.contentHash(
+                        for: row,
+                        folderName: folderName,
+                        hasPendingChanges: hasPending,
+                        pendingIssue: issue,
+                        organizationAccessState: orgState
+                    )
+                    if index.contentHash(for: row.id) == hash {
+                        continue
+                    }
+                    if let entry = await buildSearchIndexEntryBestEffort(
+                        accountID: accountID,
+                        row: row,
+                        folderName: folderName,
+                        contentHash: hash,
+                        hasPendingChanges: hasPending,
+                        pendingIssue: issue
+                    ) {
+                        upserts.append(entry)
+                    } else if let type = CipherType(rawValue: row.type) {
+                        let unreadable = CipherSummary(
+                            id: row.id,
+                            accountID: accountID,
+                            type: type,
+                            name: "[Unreadable Item]",
+                            folderID: row.folderID,
+                            organizationID: row.organizationID,
+                            favorite: row.favorite,
+                            reprompt: row.reprompt,
+                            revisionDate: BitwardenJSON.parseISO8601Date(row.revisionDate) ?? .distantPast,
+                            deletedDate: row.deletedDate.flatMap(BitwardenJSON.parseISO8601Date),
+                            archivedDate: row.archivedDate.flatMap(BitwardenJSON.parseISO8601Date),
+                            hasPendingChanges: hasPending,
+                            pendingIssue: issue
+                        )
+                        upserts.append(SearchIndexDocumentBuilder.buildPlaceholder(from: unreadable, contentHash: hash))
+                    }
+                }
+
+                let removedIDs = index.entries.keys.filter { !seenIDs.contains($0) }
+                index.apply(upserts: upserts, removingCipherIDs: removedIDs)
+
+                try Task.checkCancellation()
+                guard try await database.accepts(lease) else { throw VaultCoreError.locked }
+                guard try await database.searchRequiredRevision(accountID: accountID) == revision else {
+                    continue
+                }
+
+                try await engine.installMemoryIndex(
+                    index,
+                    sourceRevision: revision,
+                    metadata: metadata,
+                    lease: lease,
+                    didFullBuild: isInitialBuild
+                )
+                return (index, metadata)
+            }
+            throw VaultCoreError.conflict("The vault changed while refreshing summaries. Retry when changes settle.")
+        }
+    }
+
+    private nonisolated func loadSnapshotMetadata(accountID: String) async throws -> SnapshotMetadataCache {
         let folderRows: [FolderRow]
         let orgRows: [OrganizationRow]
         let collectionRows: [CollectionRow]
@@ -761,357 +830,11 @@ extension VaultContainer {
         }
         collections.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
 
-        let metadata = SnapshotMetadataCache(
+        return SnapshotMetadataCache(
             folders: folders,
             organizations: organizations,
             collections: collections
         )
-        if await keyring.isUnlocked(accountID: accountID) {
-            await engine.storeMetadataCacheIfGenerationMatches(metadata, expectedGeneration: capturedGeneration)
-        }
-        return metadata
-    }
-
-    /// Incrementally synchronizes the `HKDF(UserKey)`-encrypted `VaultSearchIndexDatabase`
-    /// (`cipher_summary` + `cipher_fts`) for `accountID` on its isolated `AccountEngine`,
-    /// decrypting ONLY ciphers whose `contentHash` changed and committing backfills in 250-item batches.
-    public nonisolated func syncSearchIndex(accountID: String) async throws {
-        let lease = try await activeLease(for: accountID)
-        let engine = accountEngine(for: accountID)
-        if let task = try await engine.startSearchPass(core: self, lease: lease, force: true) {
-            try await task.value
-        }
-    }
-
-    /// Single-worker certified search reconciliation executing inside `engine.indexWriteGate`.
-    /// Obtains an authoritative plan from the host `VaultDatabase` for
-    /// `(account, lease, materialization, applied low, required high]`:
-    /// - `.upToDate`: verified derived stamp matches host cursor triple and required revision.
-    /// - `.delta`: bounded certified fast path (`<= 64` distinct local IDs) committed atomically.
-    /// - `.rebuild`: batched backfill verified by exact `cipher_id` membership digest before certification.
-    nonisolated func reconcileSearchIndex(
-        engine: AccountEngine,
-        lease: AccountSessionLease,
-        pass: UUID,
-        reset: Bool
-    ) async throws {
-        let id = lease.accountID
-        if reset, let stale = try await engine.takeIndexForRepair(pass: pass) {
-            try await stale.suspendAndClose()
-        }
-        try Task.checkCancellation()
-        let index = try await searchIndexDatabase(engine: engine, lease: lease)
-        if reset { try await index.clear() }
-
-        // A generation or source revision can change during preparation, derived commit,
-        // or host cursor advancement. Never advertise partial or uncertified coverage.
-        for _ in 0..<5 {
-            try Task.checkCancellation()
-            guard try await database.accepts(lease) else { throw VaultCoreError.locked }
-            let generation = await engine.currentIndexState().generation
-            let derivedStamp = try await index.currentStamp()
-            let plan = try await database.planSearchCoverage(
-                accountID: id,
-                lease: lease,
-                derivedStamp: derivedStamp
-            )
-
-            switch plan {
-            case .upToDate(let stamp, let requiredRevision):
-                try Task.checkCancellation()
-                guard try await database.accepts(lease) else { throw VaultCoreError.locked }
-                guard try await database.searchRequiredRevision(accountID: id) == requiredRevision else { continue }
-                await engine.markSearchIndexSyncedIfGenerationMatches(
-                    expectedGeneration: generation,
-                    sourceRevision: requiredRevision,
-                    materializationID: stamp.materializationID,
-                    didFullRebuild: false,
-                    didDeltaPatch: false
-                )
-                if await engine.currentIndexState().syncedGeneration == generation { return }
-
-            case .delta(let expectedStamp, let low, let high, let changedIDs):
-                let updatedRows = try await database.searchDeltaRows(accountID: id, ids: changedIDs)
-                let flags = try await database.directPendingFlags(accountID: id, ids: changedIDs)
-
-                var folderNameByID: [String: String] = [:]
-                if updatedRows.contains(where: { $0.folderID != nil }) {
-                    if let cachedMeta = await engine.currentMetadataCache() {
-                        folderNameByID = Dictionary(
-                            uniqueKeysWithValues: cachedMeta.folders.map { ($0.id, $0.name) }
-                        )
-                    } else {
-                        let loadedMeta = try await cachedSnapshotMetadata(
-                            accountID: id,
-                            expectedSearchRevision: high
-                        )
-                        folderNameByID = Dictionary(
-                            uniqueKeysWithValues: loadedMeta.folders.map { ($0.id, $0.name) }
-                        )
-                    }
-                }
-
-                var organizationsByID: [String: OrganizationRow] = [:]
-                if updatedRows.contains(where: { $0.organizationID != nil }) {
-                    let orgRows = try await database.organizations(accountID: id)
-                    organizationsByID = Dictionary(uniqueKeysWithValues: orgRows.map { ($0.id, $0) })
-                }
-
-                var entries: [CipherSearchIndexEntry] = []
-                entries.reserveCapacity(updatedRows.count)
-                for row in updatedRows {
-                    try Task.checkCancellation()
-                    let folderName = row.folderID.flatMap { folderNameByID[$0] }
-                    let hasPending = flags.ids.contains(row.id)
-                    let issue = flags.issues[row.id]
-                    let orgState = SearchIndexDocumentBuilder.organizationAccessState(
-                        for: row.organizationID,
-                        organizationsByID: organizationsByID
-                    )
-                    let hash = SearchIndexDocumentBuilder.contentHash(
-                        for: row,
-                        folderName: folderName,
-                        hasPendingChanges: hasPending,
-                        pendingIssue: issue,
-                        organizationAccessState: orgState
-                    )
-                    guard let entry = await buildSearchIndexEntryBestEffort(
-                        accountID: id,
-                        row: row,
-                        folderName: folderName,
-                        contentHash: hash,
-                        hasPendingChanges: hasPending,
-                        pendingIssue: issue
-                    ) else { throw VaultCoreError.storage("Unable to build a vault summary.") }
-                    entries.append(entry)
-                }
-
-                let updatedRowIDs = Set(updatedRows.map(\.id))
-                let removedIDs = changedIDs.filter { !updatedRowIDs.contains($0) }
-
-                // Validate revision and context before writing to the derived store;
-                // discard an invalidated delta plan without mutating derived state.
-                try Task.checkCancellation()
-                guard await engine.currentIndexState().generation == generation else { continue }
-                guard try await database.accepts(lease) else { throw VaultCoreError.locked }
-                guard try await database.searchRequiredRevision(accountID: id) == high else { continue }
-
-                if let barrier = await engine.currentSearchWorkerBarrier() {
-                    try await barrier(.beforeDerivedCommit)
-                }
-
-                let newStamp: SearchIndexStamp
-                do {
-                    newStamp = try await index.applyCertifiedDelta(
-                        entries: entries,
-                        removingCipherIDs: removedIDs,
-                        expectedStamp: expectedStamp,
-                        targetSourceRevision: high
-                    )
-                } catch VaultStorageError.constraintViolation {
-                    continue
-                }
-
-                if let barrier = await engine.currentSearchWorkerBarrier() {
-                    try await barrier(.beforeHostCursorAdvance)
-                }
-
-                let advance = try await database.advanceSearchAppliedCursor(
-                    accountID: id,
-                    lease: lease,
-                    expectedLow: low,
-                    expectedStamp: expectedStamp,
-                    newStamp: newStamp
-                )
-                guard advance.advanced else { continue }
-
-                try Task.checkCancellation()
-                guard try await database.accepts(lease) else { throw VaultCoreError.locked }
-                guard advance.currentRequired == high,
-                      try await database.searchRequiredRevision(accountID: id) == high else { continue }
-                await engine.markSearchIndexSyncedIfGenerationMatches(
-                    expectedGeneration: generation,
-                    sourceRevision: high,
-                    materializationID: newStamp.materializationID,
-                    didFullRebuild: false,
-                    didDeltaPatch: true
-                )
-                if await engine.currentIndexState().syncedGeneration == generation { return }
-
-            case .rebuild(let revision):
-                let metadata = try await cachedSnapshotMetadata(
-                    accountID: id,
-                    expectedSearchRevision: revision,
-                    bypassCache: true
-                )
-                let folders = Dictionary(uniqueKeysWithValues: metadata.folders.map { ($0.id, $0.name) })
-                let orgRows = try await database.organizations(accountID: id)
-                let organizationsByID = Dictionary(uniqueKeysWithValues: orgRows.map { ($0.id, $0) })
-                let total = try await database.searchRowCount(accountID: id)
-                await engine.reportSearchProgress(0, total: total, pass: pass)
-
-                var hashes = try await index.contentHashes()
-                var membership = SearchMembershipDigest()
-                var completed = 0
-                var after: String?
-                var invalidated = false
-
-                while true {
-                    try Task.checkCancellation()
-                    guard await engine.currentIndexState().generation == generation,
-                          try await database.searchRequiredRevision(accountID: id) == revision else {
-                        invalidated = true
-                        break
-                    }
-                    let rows = try await database.searchBackfillRows(
-                        accountID: id,
-                        afterID: after,
-                        limit: Self.searchIndexBackfillBatchSize
-                    )
-                    guard let last = rows.last else { break }
-                    let flags = try await database.directPendingFlags(accountID: id, ids: rows.map(\.id))
-                    var entries: [CipherSearchIndexEntry] = []
-                    for row in rows {
-                        try Task.checkCancellation()
-                        membership.append(cipherID: row.id)
-                        let folder = row.folderID.flatMap { folders[$0] }
-                        let hasPending = flags.ids.contains(row.id)
-                        let issue = flags.issues[row.id]
-                        let orgState = SearchIndexDocumentBuilder.organizationAccessState(
-                            for: row.organizationID,
-                            organizationsByID: organizationsByID
-                        )
-                        let hash = SearchIndexDocumentBuilder.contentHash(
-                            for: row,
-                            folderName: folder,
-                            hasPendingChanges: hasPending,
-                            pendingIssue: issue,
-                            organizationAccessState: orgState
-                        )
-                        guard hashes.removeValue(forKey: row.id) != hash else { continue }
-                        guard let entry = await buildSearchIndexEntryBestEffort(
-                            accountID: id, row: row, folderName: folder, contentHash: hash,
-                            hasPendingChanges: hasPending, pendingIssue: issue
-                        ) else { throw VaultCoreError.storage("Unable to build a vault summary.") }
-                        entries.append(entry)
-                    }
-                    try Task.checkCancellation()
-                    guard try await database.searchRequiredRevision(accountID: id) == revision else {
-                        invalidated = true
-                        break
-                    }
-                    try await index.upsertEntries(entries)
-                    after = last.id
-                    completed += rows.count
-                    await engine.reportSearchProgress(min(completed, total), total: total, pass: pass)
-                    await Task.yield()
-                }
-
-                guard !invalidated,
-                      completed == total,
-                      await engine.currentIndexState().generation == generation,
-                      try await database.searchRequiredRevision(accountID: id) == revision else {
-                    continue
-                }
-
-                let stale = Array(hashes.keys)
-                for offset in stride(from: 0, to: stale.count, by: Self.searchIndexBackfillBatchSize) {
-                    try Task.checkCancellation()
-                    guard try await database.searchRequiredRevision(accountID: id) == revision else {
-                        invalidated = true
-                        break
-                    }
-                    try await index.upsertEntries(
-                        [],
-                        removingCipherIDs: Array(stale[offset...].prefix(Self.searchIndexBackfillBatchSize))
-                    )
-                }
-                guard !invalidated,
-                      try await database.searchRequiredRevision(accountID: id) == revision else {
-                    continue
-                }
-
-                if let barrier = await engine.currentSearchWorkerBarrier() {
-                    try await barrier(.beforeDerivedCommit)
-                }
-
-                let newMaterializationID = VaultSearchIndexDatabase.nextMaterializationID(
-                    excluding: derivedStamp.materializationID
-                )
-                let newStamp = try await index.finishBackfill(
-                    sourceRevision: revision,
-                    materializationID: newMaterializationID,
-                    expectedCount: completed,
-                    expectedMembershipDigest: membership.finalize()
-                )
-
-                if let barrier = await engine.currentSearchWorkerBarrier() {
-                    try await barrier(.beforeHostCursorAdvance)
-                }
-
-                let advance = try await database.advanceSearchAppliedCursor(
-                    accountID: id,
-                    lease: lease,
-                    expectedLow: nil,
-                    expectedStamp: nil,
-                    newStamp: newStamp
-                )
-                guard advance.advanced else { continue }
-
-                try Task.checkCancellation()
-                guard try await database.accepts(lease) else { throw VaultCoreError.locked }
-                guard advance.currentRequired == revision,
-                      try await database.searchRequiredRevision(accountID: id) == revision else { continue }
-                await engine.markSearchIndexSyncedIfGenerationMatches(
-                    expectedGeneration: generation,
-                    sourceRevision: revision,
-                    materializationID: newStamp.materializationID,
-                    didFullRebuild: true,
-                    didDeltaPatch: false
-                )
-                if await engine.currentIndexState().syncedGeneration == generation { return }
-            }
-        }
-        throw VaultCoreError.conflict("The vault changed during the index rebuild. Retry when changes settle.")
-    }
-
-    // MARK: - Search Notification Wake-Up
-
-    /// Wakes the single per-account search worker after a local mutation.
-    /// Caller-supplied `changedCipherIDs` are never trusted as coverage proof: readiness is
-    /// invalidated whenever the host search revision moved ahead, and the worker obtains an
-    /// authoritative delta or rebuild plan from `VaultDatabase`.
-    nonisolated func patchSummaryCache(
-        accountID: String,
-        changedCipherIDs _: [String]
-    ) async {
-        guard let engine = existingAccountEngine(for: accountID),
-              let lease = await engine.currentSessionLease() else {
-            return
-        }
-        do {
-            for _ in 0..<3 {
-                try Task.checkCancellation()
-                let revision = try await database.committedSearchRevision(accountID: accountID)
-                try await engine.checkSearchCoverage(revision, lease: lease)
-                let status = try await engine.indexStatus(for: lease)
-                if status == .ready || status == .unavailable {
-                    return
-                }
-                if let task = try await engine.startSearchPass(core: self, lease: lease) {
-                    try await task.value
-                } else {
-                    return
-                }
-            }
-        } catch {
-            // Never allow a failed or cancelled notification wake-up to leave stale coverage certified.
-            if let revision = try? await database.committedSearchRevision(accountID: accountID) {
-                try? await engine.checkSearchCoverage(revision, lease: lease)
-            } else {
-                await engine.invalidateSearchIndex()
-            }
-        }
     }
 
     private nonisolated func buildSearchIndexEntryBestEffort(

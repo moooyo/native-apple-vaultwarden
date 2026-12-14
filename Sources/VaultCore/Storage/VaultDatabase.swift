@@ -86,13 +86,6 @@ public actor VaultDatabase {
         isInMemory
     }
 
-    /// Sibling directory for per-account `HKDF(UserKey)`-encrypted `VaultSearchIndexDatabase` files,
-    /// or `nil` when the main database is in-memory.
-    public nonisolated var searchIndexDirectoryURL: URL? {
-        guard !isInMemory else { return nil }
-        return resolvedParentDirectory.appendingPathComponent("search-indexes", isDirectory: true)
-    }
-
     /// Opens the SQLCipher database at `databaseURL` with `passphrase` and `mode`.
     public init(databaseURL: URL, passphrase: Data, mode: DatabaseOpenMode = .readWrite) throws {
         self.databaseURL = databaseURL

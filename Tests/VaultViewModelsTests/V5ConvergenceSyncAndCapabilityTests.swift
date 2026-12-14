@@ -11,21 +11,17 @@ private actor NarrowSyncStatusDouble:
     VaultSyncServicing,
     VaultEventServicing,
     ProjectionHealthServicing,
-    FileUploadRecoveryServicing,
-    SearchRecoveryServicing
+    FileUploadRecoveryServicing
 {
     private var eventContinuations: [UUID: AsyncStream<VaultSessionEvent>.Continuation] = [:]
 
     var pendingRowsByAccount: [String: [PendingChangeSummary]] = [:]
     var projectionHealthByAccount: [String: ProjectionHealth] = [:]
-    var searchStatusByAccount: [String: SearchIndexStatus] = [:]
     var handoffStatusByAccount: [String: PendingAutoFillHandoffStatus] = [:]
     var syncHandler: (@Sendable (String, Bool) async throws -> SyncOutcome)?
     var drainHandler: (@Sendable (String) async throws -> Int)?
-    var retrySearchHandler: (@Sendable (String) async throws -> Void)?
 
     private(set) var syncCalls: [(accountID: String, forceFullSync: Bool)] = []
-    private(set) var retrySearchCalls: [String] = []
 
     func setPendingRows(_ rows: [PendingChangeSummary], for accountID: String) {
         pendingRowsByAccount[accountID] = rows
@@ -35,20 +31,12 @@ private actor NarrowSyncStatusDouble:
         projectionHealthByAccount[accountID] = health
     }
 
-    func setSearchStatus(_ status: SearchIndexStatus, for accountID: String) {
-        searchStatusByAccount[accountID] = status
-    }
-
     func setSyncHandler(_ handler: (@Sendable (String, Bool) async throws -> SyncOutcome)?) {
         syncHandler = handler
     }
 
     func setDrainHandler(_ handler: (@Sendable (String) async throws -> Int)?) {
         drainHandler = handler
-    }
-
-    func setRetrySearchHandler(_ handler: (@Sendable (String) async throws -> Void)?) {
-        retrySearchHandler = handler
     }
 
     func emit(_ event: VaultSessionEvent) {
@@ -120,44 +108,15 @@ private actor NarrowSyncStatusDouble:
     func discardFileUpload(accountID: String, jobID: UUID) async throws {
         _ = (accountID, jobID)
     }
-
-    // SearchRecoveryServicing
-    func interactiveVaultOverview(accountID: String) async throws -> VaultOverview {
-        VaultOverview(accountID: accountID)
-    }
-
-    func interactiveSummaries(accountID: String, request: SummaryQueryRequest) async throws -> InteractiveSummaryPage {
-        _ = (accountID, request)
-        return InteractiveSummaryPage(page: SummaryPageResponse(items: []), status: .ready)
-    }
-
-    func searchIndexStatus(accountID: String) async throws -> SearchIndexStatus {
-        searchStatusByAccount[accountID] ?? .ready
-    }
-
-    func retrySearchIndex(accountID: String) async throws {
-        retrySearchCalls.append(accountID)
-        if let retrySearchHandler {
-            try await retrySearchHandler(accountID)
-        } else {
-            searchStatusByAccount[accountID] = .rebuilding(completed: 0, total: 10)
-        }
-    }
 }
 
-/// Minimal `VaultListViewModel` test double conforming ONLY to `VaultListServicing` & `SearchRecoveryServicing`.
-private actor NarrowVaultListDouble: VaultListServicing, SearchRecoveryServicing {
+/// Minimal `VaultListViewModel` test double conforming ONLY to `VaultListServicing`.
+private actor NarrowVaultListDouble: VaultListServicing {
     var summaries: [CipherSummary] = []
-    var searchStatus: SearchIndexStatus = .ready
     private(set) var archivedIDs: [String] = []
-    private(set) var retryCalls: [String] = []
 
     func setSummaries(_ items: [CipherSummary]) {
         summaries = items
-    }
-
-    func setSearchStatus(_ status: SearchIndexStatus) {
-        searchStatus = status
     }
 
     func vaultOverview(accountID: String) async throws -> VaultOverview {
@@ -202,34 +161,6 @@ private actor NarrowVaultListDouble: VaultListServicing, SearchRecoveryServicing
         FolderSummary(id: folderID, accountID: accountID, name: name)
     }
     func deleteFolder(accountID: String, folderID: String) async throws { _ = (accountID, folderID) }
-
-    func interactiveVaultOverview(accountID: String) async throws -> VaultOverview {
-        try await vaultOverview(accountID: accountID)
-    }
-
-    func interactiveSummaries(accountID: String, request: SummaryQueryRequest) async throws -> InteractiveSummaryPage {
-        _ = accountID
-        if searchStatus != .ready && request.searchQuery != nil {
-            return InteractiveSummaryPage(
-                page: SummaryPageResponse(items: [], totalMatchedCount: 0, isSearchResult: true),
-                status: searchStatus
-            )
-        }
-        return InteractiveSummaryPage(
-            page: SummaryPageResponse(items: summaries, totalMatchedCount: summaries.count),
-            status: searchStatus
-        )
-    }
-
-    func searchIndexStatus(accountID: String) async throws -> SearchIndexStatus {
-        _ = accountID
-        return searchStatus
-    }
-
-    func retrySearchIndex(accountID: String) async throws {
-        retryCalls.append(accountID)
-        searchStatus = .ready
-    }
 }
 
 private actor NarrowCodesDouble: CodesServicing {
@@ -486,7 +417,6 @@ struct V5ConvergenceSyncAndCapabilityTests {
             ProjectionHealth(snapshotPending: true, suggestionsPending: true, requiresFullRefresh: false),
             for: "acct-1"
         )
-        await double.setSearchStatus(.unavailable, for: "acct-1")
         await double.setSyncHandler { _, _ in
             SyncOutcome(skippedUnchanged: false, syncedCiphers: 3, syncedFolders: 1, flushedOutboxOperations: 2)
         }
@@ -500,19 +430,8 @@ struct V5ConvergenceSyncAndCapabilityTests {
         #expect(report.delivery.flushedCount == 2)
         #expect(report.publication.autoFillSnapshotPending == true)
         #expect(report.publication.systemSuggestionsPending == true)
-        #expect(report.publication.searchIndexStatus == .unavailable)
-        #expect(report.publication.canRetrySearchOnly == true)
+        #expect(report.publication.hasAnyLag == true)
         #expect(report.isFullySynchronized == false)
-        #expect(report.needsAttention == true)
-
-        // Retrying search index must only invoke retrySearchIndex and never trigger another server sync.
-        let syncCountBefore = await double.syncCalls.count
-        await vm.retrySearchIndex(accountID: "acct-1")
-        #expect(await double.syncCalls.count == syncCountBefore)
-        #expect(await double.retrySearchCalls == ["acct-1"])
-        #expect(vm.searchIndexStatus == .rebuilding(completed: 0, total: 10))
-        #expect(vm.statusReport.publication.hasAnyLag == true)
-        #expect(vm.statusReport.isFullySynchronized == false)
     }
 
     @Test("Second window updates on syncCompleted and account switch fences stale sync outcomes")
@@ -572,20 +491,15 @@ struct V5ConvergenceSyncAndCapabilityTests {
 
     @Test("Narrow capability ViewModels operate without VaultCoreServicing")
     func narrowCapabilityViewModelsWorkWithoutFullCore() async throws {
-        // VaultListViewModel via VaultListServicing + SearchRecoveryServicing
+        // VaultListViewModel via VaultListServicing
         let listDouble = NarrowVaultListDouble()
         await listDouble.setSummaries([
             CipherSummary(id: "i1", accountID: "acct-1", type: .login, name: "Alpha", revisionDate: Date()),
             CipherSummary(id: "i2", accountID: "acct-1", type: .secureNote, name: "Beta", revisionDate: Date()),
         ])
-        await listDouble.setSearchStatus(.unavailable)
         let listVM = VaultListViewModel(service: listDouble)
         await listVM.load(accountID: "acct-1")
         #expect(listVM.summaries.count == 2)
-        #expect(listVM.searchIndexStatus == .unavailable)
-        await listVM.retrySearchIndex(accountID: "acct-1")
-        #expect(await listDouble.retryCalls == ["acct-1"])
-        #expect(listVM.searchIndexStatus == .ready)
         try await listVM.archiveCipher(accountID: "acct-1", cipherID: "i1")
         #expect(await listDouble.archivedIDs == ["i1"])
         #expect(listVM.summaries.count == 1)

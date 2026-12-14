@@ -19,7 +19,6 @@ public actor VaultKeyring {
     public static let passwordSaveHandoffHKDFInfo = "OpenVault.PasswordSaveHandoff.v1"
     public static let writeOnlyBoxKeyHKDFInfo = "OpenVault.WriteOnlyBoxKey.v1"
     public static let autoFillSnapshotHKDFInfo = "OpenVault.AutoFillSnapshot.v1"
-    public static let searchIndexDatabaseHKDFInfo = "OpenVault.SearchIndexDB.v1"
 
     private struct AccountKeyContext {
         let userKey: SymmetricCryptoKey
@@ -537,24 +536,6 @@ public actor VaultKeyring {
     public func deriveAutoFillSnapshotKey(accountID: String) throws -> ErasableBuffer {
         let context = try requireContext(for: accountID)
         let derived = try context.userKey.deriveScopedKey(info: Self.autoFillSnapshotHKDFInfo)
-        defer { derived.erase() }
-        let buffer = ErasableBuffer(count: 32)
-        try derived.withLiveCombinedBytes { bytes in
-            buffer.withUnsafeMutableBytes { dest in
-                dest.copyMemory(from: UnsafeRawBufferPointer(rebasing: bytes.prefix(32)))
-            }
-        }
-        return buffer
-    }
-
-    /// Derives a dedicated 32-byte HKDF-SHA256 SQLCipher key from `accountID`'s `UserKey`
-    /// for encrypting the per-account derived search index database (`index-<acctTag>.sqlite`).
-    /// Keeps decrypted titles, usernames, URIs, and notes strictly under Master-Password/biometric
-    /// protection instead of the device-level Keychain DB key.
-    /// Caller MUST erase the returned buffer when done.
-    public func deriveSearchIndexDatabaseKey(accountID: String) throws -> ErasableBuffer {
-        let context = try requireContext(for: accountID)
-        let derived = try context.userKey.deriveScopedKey(info: Self.searchIndexDatabaseHKDFInfo)
         defer { derived.erase() }
         let buffer = ErasableBuffer(count: 32)
         try derived.withLiveCombinedBytes { bytes in

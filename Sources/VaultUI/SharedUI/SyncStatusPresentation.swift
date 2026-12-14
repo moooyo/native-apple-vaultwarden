@@ -380,8 +380,6 @@ public enum SyncStatusPresentation {
             return "AutoFill data status"
         case .systemSuggestions:
             return "System suggestions status"
-        case .searchIndex:
-            return "Local search index status"
         case .autoFillInbox:
             return "AutoFill handoff inbox"
         }
