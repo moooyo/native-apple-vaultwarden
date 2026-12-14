@@ -16,12 +16,16 @@ let package = Package(
         .package(url: "https://github.com/sqlcipher/SQLCipher.swift.git", exact: "4.17.0"),
     ],
     targets: [
-        // MARK: - 1. CArgon2 (Internal C Argon2id engine)
+        // MARK: - 1. CArgon2 (Audited upstream phc-winner-argon2 20190702 with pthreads)
         .target(
             name: "CArgon2",
+            exclude: [
+                "upstream/LICENSE",
+                "upstream/README.md",
+            ],
             publicHeadersPath: "include",
             cSettings: [
-                .define("OPENVAULT_ARGON2_PTHREADS", to: "1"),
+                .headerSearchPath("upstream/include"),
             ]
         ),
 
