@@ -774,7 +774,8 @@ struct LiveVaultwardenIntegrationTests {
             apiURL: nil,
             email: email
         )
-        #expect(pendingReq.fingerprintPhrase.split(separator: "-").count == 5)
+        let fingerprintWords = try #require(try parseEFFFingerprintWords(pendingReq.fingerprintPhrase))
+        #expect(fingerprintWords.count == 5)
 
         // Polling before approval returns `.pending`.
         let beforePoll = try await requester.container.pollDeviceLogin(
