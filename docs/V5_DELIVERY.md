@@ -6,7 +6,7 @@
 
 **Review baseline:** `a981cbc`. Timings and observations below describe that baseline, not the proposed implementation.
 
-**Follow-up:** The [convergence plan](V5_CONVERGENCE.md) orders the remaining work at `f008c62` and proposes R8–R10 in addition to the original regression scenarios below.
+**Follow-up:** The [convergence plan](V5_CONVERGENCE.md) adds R8–R10 at `f008c62`, [consistency hardening](V5_CONSISTENCY.md) defines R11–R15 and the [business semantics and recovery plan](V5_BUSINESS_SEMANTICS.md) proposes R16–R22 at `0fe8668`. These extend rather than replace the original scenarios and gates.
 
 ## 1. Start with reproducible evidence
 

@@ -4,7 +4,7 @@
 
 **Baseline:** `a981cbc` (v4, main database schema 8).
 
-**Companions:** [Original delivery plan, regression scenarios, and release gates](V5_DELIVERY.md) and [convergence plan for the schema 11 implementation](V5_CONVERGENCE.md).
+**Companions:** [Original delivery plan and release gates](V5_DELIVERY.md), [convergence](V5_CONVERGENCE.md), [consistency hardening](V5_CONSISTENCY.md) and [business semantics and recovery closure](V5_BUSINESS_SEMANTICS.md).
 
 **Current implementation:** [Architecture overview](ARCHITECTURE.md) and [v4 design record](ARCHITECTURE_V4_REDESIGN.md).
 
