@@ -1,6 +1,6 @@
 # OpenVault v5: final consistency hardening
 
-**Proposed, 2026-12-15 · Review baseline `b1d7f3d` · Host schema 11, search schema 5.** K–Q continue [A–J](V5_CONVERGENCE.md). This is a plan, not a patch or a release decision. The [v5 invariants](ARCHITECTURE_V5.md#1-product-contract), [R1–R7 and release gates](V5_DELIVERY.md) and R8–R10 remain in force. [Review evidence](V5_EVIDENCE.md#post-convergence-review--2026-12-15) separates temporary observations from permanent tests.
+**Decision record, 2026-12-15 · Review baseline `b1d7f3d` · Host schema 11, search schema 5.** K–Q continue [A–J](V5_CONVERGENCE.md). This document preserves the acceptance plan. See [implementation results](V5_EVIDENCE.md#consistency-hardening--2026-12-15) for executed tests, deviations and release blockers. The [v5 invariants](ARCHITECTURE_V5.md#1-product-contract), [R1–R7 and release gates](V5_DELIVERY.md) and R8–R10 remain in force. [Review evidence](V5_EVIDENCE.md#post-convergence-review--2026-12-15) separates temporary observations from permanent tests.
 
 ## 1. Decisions and acceptance criteria
 
@@ -12,7 +12,7 @@ Three decisions govern every package:
 2. **Prove coverage.** The writer identifies which changes a projection must cover. A caller's list of refreshed IDs and a consecutive revision number are not proof.
 3. **Represent uncertainty.** Missing evidence neither authorizes an effect nor confirms success. A failure blocks only the operations that actually depend on that evidence, unless account authority itself is uncertain.
 
-| Proposed test | Priority | Smallest passing trace | Owner and contract |
+| Regression | Priority | Smallest passing trace | Owner and contract |
 | --- | --- | --- | --- |
 | R11 | P0 | Accept A, dispatch A, accept B, acknowledge A. B is recoverable and eligible after any applicable delay, not in flight under A. Deliver B, reopen, verify remote B and no orphan attempt. | L · I2, I3, I4, I6 |
 | R12 | P0 | Dispatch trash, accept restore, observe remote trash, then pull. Restore remains actionable until confirmed; final local and remote states are active. A never-dispatched pair still cancels safely. | L · I2, I4, I8 |
@@ -40,7 +40,7 @@ L, M and N can proceed in parallel after the K traces and shared contracts are a
 
 ## 3. K — Test the sequence, not just the callback
 
-Extend [sync fixtures](../Tests/VaultSyncTests/SyncTestFixtures.swift), [deterministic simulation](../Tests/VaultCoreTests/DeterministicSimulationTests.swift), [search recovery](../Tests/VaultCoreTests/SearchRecoveryTests.swift) and [status doubles](../Tests/VaultViewModelsTests/V5ConvergenceSyncAndCapabilityTests.swift). Proposed suite prefix: `V5Consistency`. No such suite is claimed to exist yet.
+Extend [sync fixtures](../Tests/VaultSyncTests/SyncTestFixtures.swift), [deterministic simulation](../Tests/VaultCoreTests/DeterministicSimulationTests.swift), [search recovery](../Tests/VaultCoreTests/SearchRecoveryTests.swift) and [status doubles](../Tests/VaultViewModelsTests/V5ConvergenceSyncAndCapabilityTests.swift). The permanent regression suites use the `V5Consistency` prefix.
 
 The reference model records an ordered list of synthetic user decisions, a separate fake server inventory, issued requests and confirmed observations. Derive expected visible state by applying accepted decisions to the confirmed base. Do not reuse the production coalescer, diff, search hashes or status reducer as the oracle. Compare values within tests; retain only counts, seed, barrier, minimized action sequence and outcome in logs.
 
