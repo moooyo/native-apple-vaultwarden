@@ -10,6 +10,8 @@ This is an implementation overview, not a release certificate. See the [v4 desig
 
 **Database versions.** The running host still uses schema 11 and search uses 5. The [storage decision](V5_STORAGE_DECISION.md) reserves host 12 for four durable facts required by the second edition. Only isolated test databases exercise the candidate. There is no installed-store conversion or new reader in this change.
 
+**Revision identity.** The host retains the original [wire timestamp](../Sources/VaultPrimitives/Protocol/RevisionTimestamp.swift) through cache rewrites, command preparation, acknowledgements and conflict checks. Dates used for presentation are not concurrency tokens. The host orders mixed precision and offsets with a separate chronological key, including the direct-browse cursor. This [fix and storage review](V5_EVIDENCE.md#revision-fidelity-and-storage-review--2026-12-15) requires no database migration and does not certify account-marker freshness.
+
 ## Ownership and recovery
 
 **Accounts.** The host allocates a local account for a profile and server subject. Profiles are currently matched on normalized base, identity and API URLs. Changing that tuple selects a different profile; there is no implicit move of pending work. The host stages private network settings in the inactive Keychain slot, reads them back, then switches a versioned SQLCipher preference. Missing or mismatched required secrets stop configuration loading. Signing out revokes access but retains encrypted data. Removing a settled account rechecks its session, revision, inbox, unfinished imports and uploads, then records cleanup work before deleting the binding.

@@ -403,27 +403,28 @@ public struct ProfileOrganization: Codable, Sendable, Equatable {
 
 /// Vault folder returned by `/api/sync` or `/api/folders`.
 public struct FolderResponse: Codable, Sendable, Equatable {
-    public let id: String
+    public package(set) var id: String
     public let name: EncString
-    public let revisionDate: Date
+    public let revision: RevisionTimestamp
+    public var revisionDate: Date { revision.date }
 
     public init(id: String, name: EncString, revisionDate: Date) {
         self.id = id
         self.name = name
-        self.revisionDate = revisionDate
+        self.revision = RevisionTimestamp(date: revisionDate)
     }
 
     enum CodingKeys: String, CodingKey {
         case id
         case name
-        case revisionDate
+        case revision = "revisionDate"
     }
 
     public init(from decoder: any Decoder) throws {
         let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
         self.id = try container.decode(String.self, forKey: CodingKeys.id)
         self.name = try container.decode(EncString.self, forKey: CodingKeys.name)
-        self.revisionDate = try container.decode(Date.self, forKey: CodingKeys.revisionDate)
+        self.revision = try container.decode(RevisionTimestamp.self, forKey: CodingKeys.revision)
     }
 }
 
@@ -548,7 +549,8 @@ public struct SendResponse: Codable, Sendable, Equatable {
     public let accessCount: Int
     public let disabled: Bool
     public let hideEmail: Bool?
-    public let revisionDate: Date
+    public let revision: RevisionTimestamp
+    public var revisionDate: Date { revision.date }
     public let expirationDate: Date?
     public let deletionDate: Date
 
@@ -572,6 +574,32 @@ public struct SendResponse: Codable, Sendable, Equatable {
         expirationDate: Date? = nil,
         deletionDate: Date
     ) {
+        self.init(id: id, accessId: accessId, type: type, key: key, name: name, notes: notes, text: text,
+                  file: file, password: password, authType: authType, emails: emails, maxAccessCount: maxAccessCount,
+                  accessCount: accessCount, disabled: disabled, hideEmail: hideEmail, revision: RevisionTimestamp(date: revisionDate),
+                  expirationDate: expirationDate, deletionDate: deletionDate)
+    }
+
+    package init(
+        id: String,
+        accessId: String,
+        type: SendType,
+        key: EncString,
+        name: EncString,
+        notes: EncString? = nil,
+        text: SendTextModel? = nil,
+        file: SendFileModel? = nil,
+        password: String? = nil,
+        authType: Int? = nil,
+        emails: String? = nil,
+        maxAccessCount: Int? = nil,
+        accessCount: Int = 0,
+        disabled: Bool = false,
+        hideEmail: Bool? = nil,
+        revision: RevisionTimestamp,
+        expirationDate: Date? = nil,
+        deletionDate: Date
+    ) {
         self.id = id
         self.accessId = accessId
         self.type = type
@@ -587,7 +615,7 @@ public struct SendResponse: Codable, Sendable, Equatable {
         self.accessCount = accessCount
         self.disabled = disabled
         self.hideEmail = hideEmail
-        self.revisionDate = revisionDate
+        self.revision = revision
         self.expirationDate = expirationDate
         self.deletionDate = deletionDate
     }
@@ -608,7 +636,7 @@ public struct SendResponse: Codable, Sendable, Equatable {
         case accessCount
         case disabled
         case hideEmail
-        case revisionDate
+        case revision = "revisionDate"
         case expirationDate
         case deletionDate
     }
@@ -630,7 +658,7 @@ public struct SendResponse: Codable, Sendable, Equatable {
         self.accessCount = try container.decodeIfPresent(Int.self, forKey: CodingKeys.accessCount) ?? 0
         self.disabled = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.disabled) ?? false
         self.hideEmail = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.hideEmail)
-        self.revisionDate = try container.decode(Date.self, forKey: CodingKeys.revisionDate)
+        self.revision = try container.decode(RevisionTimestamp.self, forKey: CodingKeys.revision)
         self.expirationDate = try container.decodeIfPresent(Date.self, forKey: CodingKeys.expirationDate)
         self.deletionDate = try container.decode(Date.self, forKey: CodingKeys.deletionDate)
     }
@@ -944,9 +972,11 @@ public struct TokenResponse: Codable, Sendable, Equatable {
 /// numeric strings, `null`, or object-wrapped `{ "revisionDate": ... }` forms.
 public struct RevisionDateResponse: Codable, Sendable, Equatable {
     public let revisionDate: Date?
+    public let wireTimestamp: RevisionTimestamp?
     public let rawMilliseconds: Int64?
 
     public init(revisionDate: Date?, rawMilliseconds: Int64? = nil) {
+        self.wireTimestamp = nil
         self.revisionDate = revisionDate
         if let rawMilliseconds {
             self.rawMilliseconds = rawMilliseconds
@@ -958,8 +988,15 @@ public struct RevisionDateResponse: Codable, Sendable, Equatable {
     }
 
     public init(milliseconds: Int64) {
+        self.wireTimestamp = nil
         self.rawMilliseconds = milliseconds
         self.revisionDate = Date(timeIntervalSince1970: Double(milliseconds) / 1000.0)
+    }
+
+    private init(timestamp: RevisionTimestamp) {
+        self.wireTimestamp = timestamp
+        self.revisionDate = timestamp.date
+        self.rawMilliseconds = Int64((timestamp.date.timeIntervalSince1970 * 1000).rounded())
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -981,8 +1018,8 @@ public struct RevisionDateResponse: Codable, Sendable, Equatable {
                     self.init(milliseconds: ms)
                     return
                 }
-                if let date = BitwardenJSON.parseISO8601Date(string) {
-                    self.init(revisionDate: date)
+                if let timestamp = RevisionTimestamp(rawValue: string) {
+                    self.init(timestamp: timestamp)
                     return
                 }
                 throw DecodingError.dataCorruptedError(
@@ -997,8 +1034,8 @@ public struct RevisionDateResponse: Codable, Sendable, Equatable {
             self.init(milliseconds: ms)
             return
         }
-        if let date = try container.decodeIfPresent(Date.self, forKey: CodingKeys.revisionDate) {
-            self.init(revisionDate: date)
+        if let timestamp = try container.decodeIfPresent(RevisionTimestamp.self, forKey: CodingKeys.revisionDate) {
+            self.init(timestamp: timestamp)
             return
         }
         self.init(revisionDate: nil, rawMilliseconds: nil)
@@ -1006,7 +1043,9 @@ public struct RevisionDateResponse: Codable, Sendable, Equatable {
 
     public func encode(to encoder: any Encoder) throws {
         var container = encoder.singleValueContainer()
-        if let rawMilliseconds {
+        if let wireTimestamp {
+            try container.encode(wireTimestamp)
+        } else if let rawMilliseconds {
             try container.encode(rawMilliseconds)
         } else {
             try container.encodeNil()

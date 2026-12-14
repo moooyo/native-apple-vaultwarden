@@ -22,7 +22,8 @@ public struct CipherRequest: Codable, Sendable, Equatable {
     public var fields: [FieldModel]?
     public var passwordHistory: [PasswordHistoryModel]?
     /// Optimistic-concurrency token sent on updates; the server rejects stale writes.
-    public var lastKnownRevisionDate: Date?
+    public var lastKnownRevision: RevisionTimestamp?
+    public var lastKnownRevisionDate: Date? { lastKnownRevision?.date }
     public var encryptedFor: String?
 
     public init(
@@ -41,7 +42,7 @@ public struct CipherRequest: Codable, Sendable, Equatable {
         sshKey: SshKeyModel? = nil,
         fields: [FieldModel]? = nil,
         passwordHistory: [PasswordHistoryModel]? = nil,
-        lastKnownRevisionDate: Date? = nil,
+        lastKnownRevision: RevisionTimestamp? = nil,
         encryptedFor: String? = nil
     ) {
         self.type = type
@@ -59,7 +60,7 @@ public struct CipherRequest: Codable, Sendable, Equatable {
         self.sshKey = sshKey
         self.fields = fields
         self.passwordHistory = passwordHistory
-        self.lastKnownRevisionDate = lastKnownRevisionDate
+        self.lastKnownRevision = lastKnownRevision
         self.encryptedFor = encryptedFor
     }
 
@@ -73,7 +74,7 @@ public struct CipherRequest: Codable, Sendable, Equatable {
         reprompt: Int = 0,
         key: EncString? = nil,
         payload: CipherPayload,
-        lastKnownRevisionDate: Date? = nil,
+        lastKnownRevision: RevisionTimestamp? = nil,
         encryptedFor: String? = nil
     ) {
         self.init(
@@ -92,7 +93,7 @@ public struct CipherRequest: Codable, Sendable, Equatable {
             sshKey: payload.sshKey,
             fields: payload.fields,
             passwordHistory: payload.passwordHistory,
-            lastKnownRevisionDate: lastKnownRevisionDate,
+            lastKnownRevision: lastKnownRevision,
             encryptedFor: encryptedFor
         )
     }
@@ -113,7 +114,7 @@ public struct CipherRequest: Codable, Sendable, Equatable {
         case sshKey
         case fields
         case passwordHistory
-        case lastKnownRevisionDate
+        case lastKnownRevision = "lastKnownRevisionDate"
         case encryptedFor
     }
 
@@ -134,7 +135,7 @@ public struct CipherRequest: Codable, Sendable, Equatable {
         self.sshKey = try container.decodeIfPresent(SshKeyModel.self, forKey: CodingKeys.sshKey)
         self.fields = try container.decodeIfPresent([FieldModel].self, forKey: CodingKeys.fields)
         self.passwordHistory = try container.decodeIfPresent([PasswordHistoryModel].self, forKey: CodingKeys.passwordHistory)
-        self.lastKnownRevisionDate = try container.decodeIfPresent(Date.self, forKey: CodingKeys.lastKnownRevisionDate)
+        self.lastKnownRevision = try container.decodeIfPresent(RevisionTimestamp.self, forKey: CodingKeys.lastKnownRevision)
         self.encryptedFor = try container.decodeIfPresent(String.self, forKey: CodingKeys.encryptedFor)
     }
 }

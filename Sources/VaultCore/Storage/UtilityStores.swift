@@ -220,7 +220,7 @@ extension VaultDatabase {
           AND c.archived_date IS NULL
           AND c.view_password = 1
           AND c.reprompt = 0
-        ORDER BY c.revision_date DESC, c.id ASC;
+        ORDER BY revision_order(c.revision_date) DESC, c.id ASC;
         """)
         try stmt.bind(accountID, at: 1)
         try stmt.bind(CipherType.sshKey.rawValue, at: 2)

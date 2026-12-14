@@ -201,6 +201,7 @@ final class MockBitwardenServer: Sendable {
 
     private struct State: Sendable {
         var isOffline: Bool = false
+        var textSendCreationRevision: Date?
         var requestCount = 0
         var sawSourceHeader = false
         var accountsByEmail: [String: AccountFixture] = [:]
@@ -256,6 +257,10 @@ final class MockBitwardenServer: Sendable {
             state.accountEmailByToken[restored.accessToken] = email
             state.accountEmailByRefreshToken[restored.refreshToken] = email
         }
+    }
+
+    func setTextSendCreationRevision(_ date: Date) {
+        state.withLock { $0.textSendCreationRevision = date }
     }
 
     func setOffline(_ offline: Bool) {
@@ -1537,7 +1542,7 @@ final class MockBitwardenServer: Sendable {
             accessCount: 0,
             disabled: req.disabled,
             hideEmail: req.hideEmail,
-            revisionDate: Date(),
+            revisionDate: state.withLock { $0.textSendCreationRevision } ?? Date(),
             expirationDate: req.expirationDate,
             deletionDate: req.deletionDate
         )

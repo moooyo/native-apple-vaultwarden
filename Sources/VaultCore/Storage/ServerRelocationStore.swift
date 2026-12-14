@@ -128,8 +128,8 @@ extension VaultDatabase {
             guard let id = inventory.text(at: 0) else { throw VaultStorageError.notFound }
             if localCiphers.contains(id) { continue }
             guard let item = remote[id], item.organizationId == inventory.text(at: 2),
-                  let revision = inventory.text(at: 1).flatMap(BitwardenJSON.parseISO8601Date),
-                  item.revisionDate.timeIntervalSince(revision) >= -0.001 else {
+                  let revision = inventory.text(at: 1).flatMap(RevisionTimestamp.init(rawValue:)),
+                  item.revision.compare(to: revision) != .orderedAscending else {
                 throw VaultCoreError.conflict("The new server is missing items or has older revisions. Sync both servers first.")
             }
         }
@@ -140,16 +140,16 @@ extension VaultDatabase {
             guard let owner = attachments.text(at: 0), let id = attachments.text(at: 1),
                   remote[owner]?.attachments?.contains(where: { $0.id == id }) == true else { throw missing }
         }
-        let folderDates = Dictionary(uniqueKeysWithValues: try response.folders.map { (try bindings.folder($0.id), $0.revisionDate) })
+        let folderDates = Dictionary(uniqueKeysWithValues: try response.folders.map { (try bindings.folder($0.id), $0.revision) })
         for folder in try folders(accountID: accountID) where !localFolders.contains(folder.id) {
-            guard let date = folderDates[folder.id], let revision = BitwardenJSON.parseISO8601Date(folder.revisionDate),
-                  date.timeIntervalSince(revision) >= -0.001 else { throw missing }
+            guard let date = folderDates[folder.id], let revision = RevisionTimestamp(rawValue: folder.revisionDate),
+                  date.compare(to: revision) != .orderedAscending else { throw missing }
         }
-        let sendDates = Dictionary(uniqueKeysWithValues: try response.sends.map { (try localSendID($0.id, accountID: accountID), $0.revisionDate) })
+        let sendDates = Dictionary(uniqueKeysWithValues: try response.sends.map { (try localSendID($0.id, accountID: accountID), $0.revision) })
         let decoder = BitwardenJSON.decoder()
         for send in try sendRows(accountID: accountID) {
             let cached = try decoder.decode(SendResponse.self, from: Data(send.encBlob.utf8))
-            guard let date = sendDates[send.id], date.timeIntervalSince(cached.revisionDate) >= -0.001 else { throw missing }
+            guard let date = sendDates[send.id], date.compare(to: cached.revision) != .orderedAscending else { throw missing }
         }
         let owners = Dictionary(uniqueKeysWithValues: response.collections.map { ($0.id, $0.organizationId) })
         guard try organizations(accountID: accountID).allSatisfy({ organizationIDs.contains($0.id) }),

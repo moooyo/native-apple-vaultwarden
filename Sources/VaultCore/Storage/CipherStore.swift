@@ -205,7 +205,7 @@ extension VaultDatabase {
         let sql = """
         \(Self.cipherSelectColumns)
         WHERE account_id = ?1 AND \(predicate)
-        ORDER BY revision_date DESC, id ASC;
+        ORDER BY revision_order(revision_date) DESC, id ASC;
         """
         let stmt = try prepare(sql)
         try stmt.bind(accountID, at: 1)
@@ -234,7 +234,7 @@ extension VaultDatabase {
             WHERE u.account_id = cipher.account_id
               AND u.cipher_id = cipher.id
               AND u.context <> ''
-        ) DESC, revision_date DESC, id ASC
+        ) DESC, revision_order(revision_date) DESC, id ASC
         LIMIT ?3;
         """
         let stmt = try prepare(sql)
@@ -454,7 +454,7 @@ extension VaultDatabase {
         SELECT id, account_id, enc_name, revision_date
         FROM folder
         WHERE account_id = ?1
-        ORDER BY revision_date DESC, id ASC;
+        ORDER BY revision_order(revision_date) DESC, id ASC;
         """
         let stmt = try prepare(sql)
         try stmt.bind(accountID, at: 1)

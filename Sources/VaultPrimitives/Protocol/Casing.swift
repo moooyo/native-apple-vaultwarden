@@ -49,7 +49,18 @@ public enum BitwardenJSON {
 
     /// Formats a `Date` as an ISO-8601 UTC timestamp with millisecond precision.
     public static func formatISO8601Date(_ date: Date) -> String {
-        Date.ISO8601FormatStyle(includingFractionalSeconds: true).format(date)
+        // Foundation can truncate an exact millisecond to its predecessor after
+        // a Date round trip. Split the second before formatting and absorb only
+        // floating-point representation error at a millisecond boundary.
+        let epoch = date.timeIntervalSince1970
+        let whole = epoch.rounded(.down)
+        let fraction = (epoch - whole) * 1000
+        let nearest = fraction.rounded()
+        let error = max(epoch.ulp, date.timeIntervalSinceReferenceDate.ulp) * 1000
+        let milliseconds = Int(abs(fraction - nearest) <= error ? nearest : fraction)
+        let second = Date(timeIntervalSince1970: whole + (milliseconds == 1000 ? 1 : 0))
+        let prefix = Date.ISO8601FormatStyle(includingFractionalSeconds: false).format(second).dropLast()
+        return prefix + String(format: ".%03dZ", milliseconds % 1000)
     }
 
     /// Parses an ISO-8601 timestamp with or without fractional seconds, including

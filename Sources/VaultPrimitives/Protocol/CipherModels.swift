@@ -22,7 +22,8 @@ public struct CipherResponse: Codable, Sendable, Equatable {
     public let collectionIds: [String]?
     public let passwordHistory: [PasswordHistoryModel]?
     public let key: EncString?
-    public let revisionDate: Date
+    public let revision: RevisionTimestamp
+    public var revisionDate: Date { revision.date }
     public let creationDate: Date?
     public let deletedDate: Date?
     public let archivedDate: Date?
@@ -73,7 +74,7 @@ public struct CipherResponse: Codable, Sendable, Equatable {
         self.collectionIds = collectionIds
         self.passwordHistory = passwordHistory
         self.key = key
-        self.revisionDate = revisionDate
+        self.revision = RevisionTimestamp(date: revisionDate)
         self.creationDate = creationDate
         self.deletedDate = deletedDate
         self.archivedDate = archivedDate
@@ -100,7 +101,7 @@ public struct CipherResponse: Codable, Sendable, Equatable {
         case collectionIds
         case passwordHistory
         case key
-        case revisionDate
+        case revision = "revisionDate"
         case creationDate
         case deletedDate
         case archivedDate
@@ -135,7 +136,7 @@ public struct CipherResponse: Codable, Sendable, Equatable {
         self.collectionIds = try container.decodeIfPresent([String].self, forKey: CodingKeys.collectionIds)
         self.passwordHistory = try container.decodeIfPresent([PasswordHistoryModel].self, forKey: CodingKeys.passwordHistory)
         self.key = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.key)
-        self.revisionDate = try container.decode(Date.self, forKey: CodingKeys.revisionDate)
+        self.revision = try container.decode(RevisionTimestamp.self, forKey: CodingKeys.revision)
         self.creationDate = try container.decodeIfPresent(Date.self, forKey: CodingKeys.creationDate)
         self.deletedDate = try container.decodeIfPresent(Date.self, forKey: CodingKeys.deletedDate)
         self.archivedDate = try container.decodeIfPresent(Date.self, forKey: CodingKeys.archivedDate)

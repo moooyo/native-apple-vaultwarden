@@ -385,7 +385,8 @@ struct V5ConsistencySendTests {
             let localID = "local-send-r11"
             let wireID = "srv-send-r11"
             let t0 = Date(timeIntervalSince1970: 1_767_225_600)
-            let t1 = Date(timeIntervalSince1970: 1_767_225_700)
+            let wireRevision = "2026-01-01T00:01:40.0050001Z"
+            let t1 = try #require(BitwardenJSON.parseISO8601Date(wireRevision))
             let t2 = Date(timeIntervalSince1970: 1_767_225_800)
 
             let reqV0 = try makeSendRequest(name: "v0", text: "body 0", userKey: f.userKey)
@@ -449,7 +450,11 @@ struct V5ConsistencySendTests {
                 #expect(midChain[0] == originalRow)
                 #expect(midChain[1].id == receiptC.outboxRowID)
                 #expect(midChain[1].payloadJSON == (try OutboxSendPayload(request: reqC).encodedJSON()))
-                return self.makeSendResponse(id: id, accessId: seeded.accessId, from: req, revisionDate: t1)
+                let response = self.makeSendResponse(id: id, accessId: seeded.accessId, from: req, revisionDate: t1)
+                let bytes = try BitwardenJSON.encoder().encode(response)
+                var json = try #require(try JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+                json["revisionDate"] = wireRevision
+                return try BitwardenJSON.decoder().decode(SendResponse.self, from: JSONSerialization.data(withJSONObject: json))
             }
 
             // Flush A -> retires A and its attempt, keeps C unattempted with rebased revisionDate.
@@ -463,7 +468,7 @@ struct V5ConsistencySendTests {
 
             let remaining = try await f.db.outbox(accountID: f.accountID)
             #expect(remaining.count == 1)
-            #expect(remaining[0].lastKnownRevisionDate == BitwardenJSON.formatISO8601Date(t1))
+            #expect(remaining[0].lastKnownRevisionDate == wireRevision)
 
             let cachedAfterA = try #require(try await f.db.cachedSend(id: localID, accountID: f.accountID))
             #expect(cachedAfterA.name == reqC.name)
@@ -477,6 +482,8 @@ struct V5ConsistencySendTests {
 
             let afterReopen = try await f.db.outbox(accountID: f.accountID)
             #expect(afterReopen.count == 1)
+            #expect(afterReopen.first?.lastKnownRevisionDate == wireRevision)
+            #expect(try await f.db.cachedSend(id: localID, accountID: f.accountID)?.revision.rawValue == wireRevision)
             #expect(afterReopen[0].id == remaining[0].id)
             #expect(try await f.db.cachedSend(id: localID, accountID: f.accountID)?.name == reqC.name)
 
@@ -1022,6 +1029,8 @@ struct V5ConsistencySendTests {
     func vaultContainerConcurrentUpdateSendWhileInFlight() async throws {
         let harness = try VaultCoreTestHarness()
         defer { harness.cleanup() }
+        // The wire millisecond .005 used to drift to .004 and then .003 on cache rewrites.
+        harness.server.setTextSendCreationRevision(try #require(BitwardenJSON.parseISO8601Date("2026-12-15T01:01:01.005500Z")))
 
         let proxy = SendBarrierProxy(upstream: harness.server)
         defer { proxy.cleanup() }

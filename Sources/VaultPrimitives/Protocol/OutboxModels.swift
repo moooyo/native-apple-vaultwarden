@@ -314,7 +314,7 @@ public struct OutboxCipherPayload: Codable, Sendable, Equatable {
 
     /// Builds a wire `CipherRequest` directly from this outbox payload.
     public func toCipherRequest(
-        lastKnownRevisionDate: Date? = nil,
+        lastKnownRevision: RevisionTimestamp? = nil,
         encryptedFor: String? = nil
     ) -> CipherRequest {
         CipherRequest(
@@ -327,7 +327,7 @@ public struct OutboxCipherPayload: Codable, Sendable, Equatable {
             reprompt: reprompt,
             key: key,
             payload: payload,
-            lastKnownRevisionDate: lastKnownRevisionDate,
+            lastKnownRevision: lastKnownRevision,
             encryptedFor: encryptedFor
         )
     }

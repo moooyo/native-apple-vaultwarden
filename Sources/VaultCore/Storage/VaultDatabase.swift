@@ -442,6 +442,7 @@ public actor VaultDatabase {
             // SQLCipher requires `sqlite3_key` (and `cipher_compatibility`) to execute immediately
             // after `sqlite3_open_v2`, before any PRAGMA (including `busy_timeout`) or SQL statement.
             try applyEncryption(db: handle, passphrase: passphrase)
+            try registerRevisionOrder(handle)
             try exec(handle, "PRAGMA temp_store = MEMORY;")
             // Cap SQLite page cache at ~4 MB to keep AutoFill extensions well within 120 MB limit.
             try exec(handle, "PRAGMA cache_size = -4000;")
