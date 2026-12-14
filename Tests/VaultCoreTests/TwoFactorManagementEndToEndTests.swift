@@ -88,5 +88,19 @@ struct TwoFactorManagementEndToEndTests {
         )
         let disabledStatuses = try await harness.container.twoFactorProviderStatuses(accountID: account.id)
         #expect(disabledStatuses.first(where: { $0.provider == .authenticator })?.enabled == false)
+
+        // 8. Locking the vault revokes any cached AutoFill lease and rejects subsequent lease acquisition.
+        _ = await harness.container.lock(accountID: account.id)
+        await #expect(throws: VaultCoreError.locked) {
+            _ = try await harness.container.twoFactorProviderStatuses(accountID: account.id)
+        }
+        await #expect(throws: VaultCoreError.locked) {
+            _ = try await harness.container.enableAuthenticatorTwoFactor(
+                accountID: account.id,
+                masterPassword: fixture.password,
+                secretKey: setup.secretKey,
+                verificationCode: liveCode
+            )
+        }
     }
 }

@@ -994,9 +994,9 @@ extension VaultContainer {
         _ = await sessionActor.setState(.locking)
         let wasActive = (try? await database.activeSession()?.accountID) == accountID
 
-        let detachedSyncEngine = await teardownAndRemoveRuntimeForSignOut(accountID: accountID)
         await keyring.lock(accountID: accountID)
         await authMiddleware.revoke(accountID: accountID)
+        let detachedSyncEngine = await teardownAndRemoveRuntimeForSignOut(accountID: accountID)
 
         if let detachedSyncEngine {
             await detachedSyncEngine.clearPublishedIdentities(accountID: accountID)

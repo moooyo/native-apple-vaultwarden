@@ -4,6 +4,8 @@ import VaultAutoFillEngine
 import VaultCoreAPI
 
 extension VaultContainer {
+    private static let authenticatorUVTLifetime: TimeInterval = 5 * 60
+
     // MARK: - In-App Two-Factor Management
 
     /// Lists configured two-factor authentication providers for an unlocked account
@@ -19,26 +21,30 @@ extension VaultContainer {
         } catch {
             throw VaultCoreError.map(error)
         }
+        try await requireUnlocked(accountID: accountID)
 
         // Canonical display order: Authenticator, WebAuthn, Email, YubiKey, Duo.
         let order: [TwoFactorProvider] = [.authenticator, .webAuthn, .email, .yubikey, .duo]
-        let byType = Dictionary(uniqueKeysWithValues: responses.map { ($0.type, $0.enabled) })
+        let byType = Dictionary(
+            responses.map { ($0.type, $0.enabled) },
+            uniquingKeysWith: { $0 || $1 }
+        )
 
         var results: [TwoFactorProviderStatus] = order.map { provider in
             TwoFactorProviderStatus(provider: provider, enabled: byType[provider] ?? false)
         }
-        // Append any extra server-reported enabled providers not in the standard list.
-        for response in responses where !order.contains(response.type) && response.type != .remember {
-            if response.enabled {
-                results.append(TwoFactorProviderStatus(provider: response.type, enabled: true))
-            }
+        var seen = Set(order)
+        for response in responses where response.enabled && response.type != .remember && !seen.contains(response.type) {
+            seen.insert(response.type)
+            results.append(TwoFactorProviderStatus(provider: response.type, enabled: true))
         }
         return results
     }
 
     /// Verifies `masterPassword` and retrieves the account's TOTP authenticator setup key
-    /// (`POST /api/two-factor/get-authenticator`), returning the Base32 key and canonical
-    /// `otpauth://totp/...` URI for QR rendering.
+    /// (`POST /api/two-factor/get-authenticator`), retaining any server `userVerificationToken`
+    /// strictly inside `AccountRuntime` (never crossing XPC) and returning the Base32 key plus
+    /// canonical `otpauth://totp/...` URI for QR rendering.
     public func beginAuthenticatorTwoFactorSetup(
         accountID: String,
         masterPassword: String
@@ -49,6 +55,8 @@ extension VaultContainer {
             accountRow: accountRow,
             masterPassword: masterPassword
         )
+        // Re-verify unlock state after slow KDF await so concurrent lock cannot resurrect a lease.
+        try await requireUnlocked(accountID: accountID)
         let lease = try await activeLease(for: accountID)
         let client = try await apiClient(for: accountID)
 
@@ -63,15 +71,28 @@ extension VaultContainer {
         } catch {
             throw VaultCoreError.map(error)
         }
+        try await requireUnlocked(accountID: accountID)
 
-        let rawKey = (setup.key ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !rawKey.isEmpty else {
-            throw VaultCoreError.invalidInput("Server did not return a TOTP authenticator secret key.")
+        let rawKey = String((setup.key ?? "").filter { !$0.isWhitespace }).uppercased()
+        guard !rawKey.isEmpty,
+              let decodedSecret = try? Base32.decode(rawKey),
+              !decodedSecret.isEmpty else {
+            throw VaultCoreError.invalidInput("Server returned an invalid TOTP authenticator secret key.")
+        }
+
+        let issuedAt = now()
+        if let uvt = setup.userVerificationToken?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !uvt.isEmpty {
+            withRuntime(accountID) {
+                $0.pendingAuthenticatorUVT = (secretKey: rawKey, token: uvt, issuedAt: issuedAt)
+            }
+        } else {
+            withRuntime(accountID) { $0.pendingAuthenticatorUVT = nil }
         }
 
         let email = (accountRow.email ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let issuer = Self.issuerLabel(for: accountRow.serverURL)
-        let otpauthURI = Self.makeAuthenticatorOtpauthURI(
+        let otpauthURI = try Self.makeAuthenticatorOtpauthURI(
             secretKey: rawKey,
             email: email,
             issuer: issuer
@@ -80,8 +101,7 @@ extension VaultContainer {
         return AuthenticatorTwoFactorSetup(
             enabled: setup.enabled,
             secretKey: rawKey,
-            otpauthURI: otpauthURI,
-            userVerificationToken: setup.userVerificationToken
+            otpauthURI: otpauthURI
         )
     }
 
@@ -90,13 +110,14 @@ extension VaultContainer {
         accountID: String,
         masterPassword: String,
         secretKey: String,
-        verificationCode: String,
-        userVerificationToken: String? = nil
+        verificationCode: String
     ) async throws {
         try await requireUnlocked(accountID: accountID)
-        let normalizedKey = secretKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalizedKey.isEmpty else {
-            throw VaultCoreError.invalidInput("Authenticator secret key is required.")
+        let normalizedKey = String(secretKey.filter { !$0.isWhitespace }).uppercased()
+        guard !normalizedKey.isEmpty,
+              let decodedSecret = try? Base32.decode(normalizedKey),
+              !decodedSecret.isEmpty else {
+            throw VaultCoreError.invalidInput("Authenticator secret key is invalid.")
         }
         let normalizedCode = String(verificationCode.filter { !$0.isWhitespace })
         guard normalizedCode.count == 6,
@@ -110,8 +131,18 @@ extension VaultContainer {
             accountRow: accountRow,
             masterPassword: masterPassword
         )
+        try await requireUnlocked(accountID: accountID)
         let lease = try await activeLease(for: accountID)
         let client = try await apiClient(for: accountID)
+
+        let cachedUVT: String?
+        if let entry = accountRuntimes[accountID]?.pendingAuthenticatorUVT,
+           entry.secretKey == normalizedKey,
+           now().timeIntervalSince(entry.issuedAt) <= Self.authenticatorUVTLifetime {
+            cachedUVT = entry.token
+        } else {
+            cachedUVT = nil
+        }
 
         do {
             let response = try await client.enableAuthenticator(
@@ -119,7 +150,7 @@ extension VaultContainer {
                     token: normalizedCode,
                     key: normalizedKey,
                     masterPasswordHash: passwordHash,
-                    userVerificationToken: userVerificationToken
+                    userVerificationToken: cachedUVT
                 ),
                 accountID: accountID,
                 lease: lease
@@ -127,6 +158,7 @@ extension VaultContainer {
             guard response.enabled else {
                 throw VaultCoreError.invalidInput("Server did not confirm authenticator activation.")
             }
+            withRuntime(accountID) { $0.pendingAuthenticatorUVT = nil }
         } catch let error as VaultCoreError {
             throw error
         } catch {
@@ -134,7 +166,7 @@ extension VaultContainer {
         }
     }
 
-    /// Disables a configured two-factor provider (`POST /api/two-factor/disable`).
+    /// Disables a configured two-factor provider (`DELETE /api/two-factor/<provider>`).
     public func disableTwoFactorProvider(
         accountID: String,
         provider: TwoFactorProvider,
@@ -150,18 +182,37 @@ extension VaultContainer {
             accountRow: accountRow,
             masterPassword: masterPassword
         )
+        try await requireUnlocked(accountID: accountID)
         let lease = try await activeLease(for: accountID)
         let client = try await apiClient(for: accountID)
 
+        // Obtain fresh `userVerificationToken` (and current `key` for authenticator) required
+        // by modern Bitwarden/Vaultwarden `DELETE /api/two-factor/<provider>` endpoints.
+        // Never swallow cancellation, auth, rate-limit, or transport errors.
+        let verified: TwoFactorProviderSetupResponse?
         do {
-            // Obtain fresh `userVerificationToken` (and current `key` for authenticator) required
-            // by modern Bitwarden/Vaultwarden `DELETE /api/two-factor/<provider>` endpoints.
-            let verified = try? await client.verifyTwoFactor(
+            verified = try await client.verifyTwoFactor(
                 provider: provider,
                 request: TwoFactorVerifyRequest(masterPasswordHash: passwordHash),
                 accountID: accountID,
                 lease: lease
             )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as NetworkingError {
+            if case .httpStatus(let code, _, _) = error, code == 404 || code == 405 {
+                verified = nil
+            } else {
+                throw VaultCoreError.mapNetworkingError(error)
+            }
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        try Task.checkCancellation()
+        try await requireUnlocked(accountID: accountID)
+
+        do {
             _ = try await client.disableTwoFactor(
                 TwoFactorDisableRequest(
                     type: provider,
@@ -172,6 +223,9 @@ extension VaultContainer {
                 accountID: accountID,
                 lease: lease
             )
+            if provider == .authenticator {
+                withRuntime(accountID) { $0.pendingAuthenticatorUVT = nil }
+            }
         } catch {
             throw VaultCoreError.map(error)
         }
@@ -188,6 +242,7 @@ extension VaultContainer {
             accountRow: accountRow,
             masterPassword: masterPassword
         )
+        try await requireUnlocked(accountID: accountID)
         let lease = try await activeLease(for: accountID)
         let client = try await apiClient(for: accountID)
 
@@ -201,6 +256,7 @@ extension VaultContainer {
         } catch {
             throw VaultCoreError.map(error)
         }
+        try await requireUnlocked(accountID: accountID)
 
         let code = (response.code ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !code.isEmpty else {
@@ -278,16 +334,30 @@ extension VaultContainer {
         return "OpenVault"
     }
 
+    private static let otpauthLabelAllowed: CharacterSet = {
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/:")
+        return allowed
+    }()
+
     private static func makeAuthenticatorOtpauthURI(
         secretKey: String,
         email: String,
         issuer: String
-    ) -> String {
-        let label = email.isEmpty ? issuer : "\(issuer):\(email)"
+    ) throws -> String {
+        let encodedIssuer = issuer.addingPercentEncoding(withAllowedCharacters: otpauthLabelAllowed) ?? "OpenVault"
+        let encodedPath: String
+        if email.isEmpty {
+            encodedPath = "/\(encodedIssuer)"
+        } else {
+            let encodedEmail = email.addingPercentEncoding(withAllowedCharacters: otpauthLabelAllowed) ?? ""
+            encodedPath = encodedEmail.isEmpty ? "/\(encodedIssuer)" : "/\(encodedIssuer):\(encodedEmail)"
+        }
+
         var components = URLComponents()
         components.scheme = "otpauth"
         components.host = "totp"
-        components.path = "/\(label)"
+        components.percentEncodedPath = encodedPath
         components.queryItems = [
             URLQueryItem(name: "secret", value: secretKey),
             URLQueryItem(name: "issuer", value: issuer),
@@ -295,7 +365,9 @@ extension VaultContainer {
             URLQueryItem(name: "digits", value: "6"),
             URLQueryItem(name: "period", value: "30"),
         ]
-        return components.url?.absoluteString
-            ?? "otpauth://totp/\(label)?secret=\(secretKey)&issuer=\(issuer)&digits=6&period=30"
+        guard let url = components.url else {
+            throw VaultCoreError.invalidInput("Unable to encode authenticator setup URI.")
+        }
+        return url.absoluteString
     }
 }

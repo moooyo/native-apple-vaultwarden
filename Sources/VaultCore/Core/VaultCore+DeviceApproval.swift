@@ -129,7 +129,8 @@ extension VaultContainer {
         } catch let error as NetworkingError {
             if case .httpStatus(let statusCode, let message, _) = error {
                 let lower = (message ?? "").lowercased()
-                if statusCode == 404 || lower.contains("expired") {
+                if statusCode == 404 || statusCode == 410
+                    || (statusCode == 400 && lower.contains("expired")) {
                     if let removed = pendingDeviceLogins.removeValue(forKey: requestID) {
                         removed.erase()
                     }
@@ -137,8 +138,11 @@ extension VaultContainer {
                 }
                 // Vaultwarden deletes the AuthRequest row immediately upon denial (`requestApproved: false`)
                 // and returns HTTP 400 "AuthRequest doesn't exist" on subsequent response polls.
-                if statusCode == 400,
-                   lower.contains("authrequest") || lower.contains("doesn't exist") || lower.contains("not found") {
+                let mentionsAuthRequest = lower.contains("authrequest") || lower.contains("auth request")
+                let mentionsMissing = lower.contains("doesn't exist")
+                    || lower.contains("does not exist")
+                    || lower.contains("not found")
+                if statusCode == 400, mentionsAuthRequest, mentionsMissing {
                     if let removed = pendingDeviceLogins.removeValue(forKey: requestID) {
                         removed.erase()
                     }

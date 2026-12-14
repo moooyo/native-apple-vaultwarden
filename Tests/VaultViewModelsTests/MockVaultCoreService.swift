@@ -433,10 +433,9 @@ actor MockVaultCoreService: VaultCoreServicing {
         accountID: String,
         masterPassword: String,
         secretKey: String,
-        verificationCode: String,
-        userVerificationToken: String?
+        verificationCode: String
     ) async throws {
-        _ = (accountID, masterPassword, secretKey, verificationCode, userVerificationToken)
+        _ = (accountID, masterPassword, secretKey, verificationCode)
         storedTwoFactorStatuses = storedTwoFactorStatuses.map {
             $0.provider == .authenticator ? TwoFactorProviderStatus(provider: .authenticator, enabled: true) : $0
         }
@@ -701,6 +700,7 @@ actor MockVaultCoreService: VaultCoreServicing {
             }
             if request.favoritesOnly && !item.favorite { return false }
             if request.codesOnly && !item.hasTOTP { return false }
+            if let orgID = request.organizationID, item.organizationID != orgID { return false }
             if let colID = request.collectionID, !item.collectionIDs.contains(colID) { return false }
             return true
         }
@@ -829,14 +829,15 @@ actor MockVaultCoreService: VaultCoreServicing {
         )
     }
 
-    var updatedCipherCollections: [(cipherID: String, collectionIDs: [String])] = []
+    var updatedCipherCollections: [(cipherID: String, collectionIDs: [String], repromptPassword: String?)] = []
 
     func updateCipherCollections(
         accountID: String,
         cipherID: String,
-        collectionIDs: [String]
+        collectionIDs: [String],
+        repromptPassword: String?
     ) async throws -> CipherSummary {
-        updatedCipherCollections.append((cipherID: cipherID, collectionIDs: collectionIDs))
+        updatedCipherCollections.append((cipherID: cipherID, collectionIDs: collectionIDs, repromptPassword: repromptPassword))
         var existing = ciphersByID[cipherID] ?? PlaintextCipher(id: cipherID, name: "Item")
         existing.collectionIDs = collectionIDs
         ciphersByID[cipherID] = existing

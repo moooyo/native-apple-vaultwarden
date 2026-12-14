@@ -36,6 +36,8 @@ public enum TOTPQRCodeError: Error, Equatable, Sendable, LocalizedError {
 public enum TOTPQRCodeDecoder: Sendable {
     public static let maximumImageBytes: Int = 16 * 1024 * 1024
     public static let maximumPixelDimension: Int = 4096
+    public static let maximumSourceDimension: Int = 16_384
+    public static let maximumSourcePixels: Int64 = 64_000_000
     public static let maximumPayloadCharacters: Int = 2048
 
     /// Validates a raw scanned QR payload string, requiring an `otpauth://` or `steam://` URI
@@ -71,34 +73,35 @@ public enum TOTPQRCodeDecoder: Sendable {
             throw TOTPQRCodeError.imageTooLarge
         }
 
-        guard let source = CGImageSourceCreateWithData(imageData as CFData, nil) else {
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithData(imageData as CFData, sourceOptions as CFDictionary),
+              CGImageSourceGetCount(source) > 0 else {
             throw TOTPQRCodeError.invalidImage
         }
 
-        let cgImage: CGImage
-        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
-        let width = properties?[kCGImagePropertyPixelWidth] as? Int ?? 0
-        let height = properties?[kCGImagePropertyPixelHeight] as? Int ?? 0
+        // Enforce strict pre-decode dimension and total-pixel ceilings to block PNG/TIFF/HEIF
+        // decompression bombs before ImageIO allocates any full raster buffer.
+        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+              let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+              width > 0, height > 0 else {
+            throw TOTPQRCodeError.invalidImage
+        }
+        guard width <= maximumSourceDimension,
+              height <= maximumSourceDimension,
+              Int64(width) * Int64(height) <= maximumSourcePixels else {
+            throw TOTPQRCodeError.imageTooLarge
+        }
 
-        if max(width, height) > maximumPixelDimension {
-            let options: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: maximumPixelDimension,
-                kCGImageSourceShouldCacheImmediately: true,
-            ]
-            guard let downsampled = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
-                throw TOTPQRCodeError.invalidImage
-            }
-            cgImage = downsampled
-        } else {
-            let options: [CFString: Any] = [
-                kCGImageSourceShouldCacheImmediately: true,
-            ]
-            guard let fullImage = CGImageSourceCreateImageAtIndex(source, 0, options as CFDictionary) else {
-                throw TOTPQRCodeError.invalidImage
-            }
-            cgImage = fullImage
+        let targetMaxPixel = min(max(width, height), maximumPixelDimension)
+        let thumbnailOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: targetMaxPixel,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary) else {
+            throw TOTPQRCodeError.invalidImage
         }
 
         return try decodeOTPURI(from: cgImage)

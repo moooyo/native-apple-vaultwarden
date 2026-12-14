@@ -50,25 +50,28 @@ public protocol CoreUIService: Sendable {
     @RPCMethod(idempotent: true)
     func twoFactorProviderStatuses(accountID: String) async throws -> [TwoFactorProviderStatus]
 
+    @RPCMethod(rateLimit: .secretReveal)
     func beginAuthenticatorTwoFactorSetup(
         accountID: String,
         masterPassword: String
     ) async throws -> AuthenticatorTwoFactorSetup
 
+    @RPCMethod(rateLimit: .secretReveal)
     func enableAuthenticatorTwoFactor(
         accountID: String,
         masterPassword: String,
         secretKey: String,
-        verificationCode: String,
-        userVerificationToken: String?
+        verificationCode: String
     ) async throws
 
+    @RPCMethod(rateLimit: .secretReveal)
     func disableTwoFactorProvider(
         accountID: String,
         provider: TwoFactorProvider,
         masterPassword: String
     ) async throws
 
+    @RPCMethod(rateLimit: .secretReveal)
     func twoFactorRecoveryCode(
         accountID: String,
         masterPassword: String
@@ -150,7 +153,8 @@ public protocol CoreUIService: Sendable {
     func updateCipherCollections(
         accountID: String,
         cipherID: String,
-        collectionIDs: [String]
+        collectionIDs: [String],
+        repromptPassword: String?
     ) async throws -> CipherSummary
     func trashCipher(accountID: String, cipherID: String) async throws
     func restoreCipher(accountID: String, cipherID: String) async throws
@@ -380,15 +384,13 @@ public struct VaultCoreUIServiceAdapter: CoreUIService, Sendable {
         accountID: String,
         masterPassword: String,
         secretKey: String,
-        verificationCode: String,
-        userVerificationToken: String?
+        verificationCode: String
     ) async throws {
         try await service.enableAuthenticatorTwoFactor(
             accountID: accountID,
             masterPassword: masterPassword,
             secretKey: secretKey,
-            verificationCode: verificationCode,
-            userVerificationToken: userVerificationToken
+            verificationCode: verificationCode
         )
     }
 
@@ -542,12 +544,14 @@ public struct VaultCoreUIServiceAdapter: CoreUIService, Sendable {
     public func updateCipherCollections(
         accountID: String,
         cipherID: String,
-        collectionIDs: [String]
+        collectionIDs: [String],
+        repromptPassword: String?
     ) async throws -> CipherSummary {
         try await service.updateCipherCollections(
             accountID: accountID,
             cipherID: cipherID,
-            collectionIDs: collectionIDs
+            collectionIDs: collectionIDs,
+            repromptPassword: repromptPassword
         )
     }
 

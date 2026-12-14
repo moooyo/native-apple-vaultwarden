@@ -42,6 +42,10 @@ struct AccountRuntime: Sendable {
     var searchIndexDatabase: VaultSearchIndexDatabase?
     var pushTask: Task<Void, Never>?
     var signalRClient: SignalRClient?
+    /// Ephemeral Bitwarden/Vaultwarden `userVerificationToken` JWT returned by
+    /// `POST /api/two-factor/get-authenticator`, retained strictly inside Core memory and wiped
+    /// on lock, sign-out, or authenticator activation.
+    var pendingAuthenticatorUVT: (secretKey: String, token: String, issuedAt: Date)?
 
     init(accountID: String) {
         self.accountID = accountID
@@ -79,6 +83,7 @@ struct AccountRuntime: Sendable {
         searchIndexDatabase = nil
         iconFetcher = nil
         sessionLease = nil
+        pendingAuthenticatorUVT = nil
         metadataCache = nil
         syncedIndexGeneration = nil
         indexGeneration &+= 1

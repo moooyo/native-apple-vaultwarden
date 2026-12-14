@@ -176,11 +176,37 @@ public final class VaultListViewModel {
 
     private static let prefetchThreshold = 20
 
+    private struct LoadedFilterSnapshot: Equatable {
+        let scope: VaultScope
+        let typeFilter: CipherType?
+        let folderFilter: String?
+        let unfiledOnly: Bool
+        let favoritesOnly: Bool
+        let codesOnly: Bool
+        let organizationFilter: String?
+        let collectionFilter: String?
+
+        /// Returns `true` when `current` is guaranteed to be a subset of items already fetched
+        /// under `self` (no server-side predicate was widened or switched).
+        func covers(_ current: LoadedFilterSnapshot) -> Bool {
+            guard scope == current.scope else { return false }
+            if let loadedType = typeFilter, current.typeFilter != loadedType { return false }
+            if let loadedFolder = folderFilter, current.folderFilter != loadedFolder { return false }
+            if unfiledOnly && !current.unfiledOnly { return false }
+            if favoritesOnly && !current.favoritesOnly { return false }
+            if codesOnly && !current.codesOnly { return false }
+            if let loadedOrg = organizationFilter, current.organizationFilter != loadedOrg { return false }
+            if let loadedCol = collectionFilter, current.collectionFilter != loadedCol { return false }
+            return true
+        }
+    }
+
     private let core: any VaultCoreServicing
     private var rawSummaries: [CipherSummary] = []
     private var nextCursor: SummaryPageCursor?
     private var loadedAccountID: String?
     private var loadedScope: VaultScope?
+    private var loadedFilterSnapshot: LoadedFilterSnapshot?
     private var isSearchResult: Bool = false
     private var searchAppliedTypeFilter: CipherType?
     private var searchAppliedFolderFilter: String?
@@ -254,11 +280,29 @@ public final class VaultListViewModel {
         loadedAccountID == accountID && loadedScope == scope
     }
 
+    private var currentFilterSnapshot: LoadedFilterSnapshot {
+        LoadedFilterSnapshot(
+            scope: scope,
+            typeFilter: typeFilter,
+            folderFilter: folderFilter,
+            unfiledOnly: unfiledOnly,
+            favoritesOnly: favoritesOnly,
+            codesOnly: codesOnly,
+            organizationFilter: organizationFilter,
+            collectionFilter: collectionFilter
+        )
+    }
+
+    private var needsServerReloadForCurrentFilters: Bool {
+        guard let loaded = loadedFilterSnapshot else { return true }
+        return hasMorePages || !loaded.covers(currentFilterSnapshot)
+    }
+
     /// Reloads the first non-search page for `(accountID, scope)` (for example when clearing a
-    /// search query back to empty) directly from the Core SQL query engine.
+    /// search query back to empty or widening a SQL-pushed filter) directly from Core.
     public func restoreCachedSnapshotIfAvailable(accountID: String) async {
         if hasLoadedSnapshot(accountID: accountID, scope: scope) {
-            guard isSearchResult else { return }
+            guard isSearchResult || needsServerReloadForCurrentFilters else { return }
             await reloadQuery(accountID: accountID)
         } else {
             await load(accountID: accountID)
@@ -275,6 +319,19 @@ public final class VaultListViewModel {
         if folders != overview.folders { folders = overview.folders }
         if organizations != overview.organizations { organizations = overview.organizations }
         if collections != overview.collections { collections = overview.collections }
+        // Automatically clear stale organization/collection filters if an org was disabled or removed on sync.
+        let enabledOrgIDs = Set(overview.organizations.filter(\.enabled).map(\.id))
+        if let activeOrg = organizationFilter, !enabledOrgIDs.contains(activeOrg) {
+            organizationFilter = nil
+        }
+        if let activeCol = collectionFilter {
+            let stillValid = overview.collections.contains {
+                $0.id == activeCol && enabledOrgIDs.contains($0.organizationID)
+            }
+            if !stillValid {
+                collectionFilter = nil
+            }
+        }
         if pendingOutboxCount != overview.pendingOutboxCount { pendingOutboxCount = overview.pendingOutboxCount }
         if outboxIssuesCount != overview.outboxIssuesCount { outboxIssuesCount = overview.outboxIssuesCount }
         if totalActiveCount != overview.totalActiveCount { totalActiveCount = overview.totalActiveCount }
@@ -297,6 +354,7 @@ public final class VaultListViewModel {
         let requestedScope = scope
         let requestedTypeFilter = typeFilter
         let requestedFolderFilter = folderFilter
+        let requestedFilterSnapshot = currentFilterSnapshot
         let effectiveLimit: Int
         if loadedAccountID == accountID, loadedScope == requestedScope, summaries.count > pageSize {
             effectiveLimit = min(summaries.count, SummaryQueryRequest.maximumPageSize)
@@ -317,6 +375,7 @@ public final class VaultListViewModel {
             applyOverview(overview)
             loadedAccountID = accountID
             loadedScope = requestedScope
+            loadedFilterSnapshot = requestedFilterSnapshot
             rawSummaries = page.items
             nextCursor = page.nextCursor
             hasMorePages = page.nextCursor != nil
@@ -341,6 +400,7 @@ public final class VaultListViewModel {
         let currentRequestID = requestID
         let requestedTypeFilter = typeFilter
         let requestedFolderFilter = folderFilter
+        let requestedFilterSnapshot = currentFilterSnapshot
         let queryRequest = makeQueryRequest(cursor: nil, limit: pageSize)
         isLoading = true
         isLoadingNextPage = false
@@ -352,6 +412,7 @@ public final class VaultListViewModel {
 
             loadedAccountID = accountID
             loadedScope = scope
+            loadedFilterSnapshot = requestedFilterSnapshot
             rawSummaries = page.items
             nextCursor = page.nextCursor
             hasMorePages = page.nextCursor != nil
@@ -406,9 +467,10 @@ public final class VaultListViewModel {
     }
 
     private func scheduleReloadQueryIfPaginated() {
-        guard let accountID = loadedAccountID, hasMorePages else { return }
+        guard let accountID = loadedAccountID, needsServerReloadForCurrentFilters else { return }
         activeFilterReloadTask?.cancel()
         activeFilterReloadTask = Task { [weak self] in
+            guard !Task.isCancelled else { return }
             await self?.reloadQuery(accountID: accountID)
         }
     }
@@ -425,6 +487,7 @@ public final class VaultListViewModel {
         totalMatchedCount = 0
         loadedAccountID = nil
         loadedScope = nil
+        loadedFilterSnapshot = nil
         summaries = []
         folders = []
         organizations = []

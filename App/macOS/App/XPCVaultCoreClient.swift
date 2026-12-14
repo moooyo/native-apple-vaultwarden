@@ -420,15 +420,13 @@ final class XPCVaultCoreClient: VaultCoreServicing, CoreRPCClientTransport, @unc
         accountID: String,
         masterPassword: String,
         secretKey: String,
-        verificationCode: String,
-        userVerificationToken: String?
+        verificationCode: String
     ) async throws {
         try await rpcClient.enableAuthenticatorTwoFactor(
             accountID: accountID,
             masterPassword: masterPassword,
             secretKey: secretKey,
-            verificationCode: verificationCode,
-            userVerificationToken: userVerificationToken
+            verificationCode: verificationCode
         )
     }
 
@@ -601,12 +599,14 @@ final class XPCVaultCoreClient: VaultCoreServicing, CoreRPCClientTransport, @unc
     func updateCipherCollections(
         accountID: String,
         cipherID: String,
-        collectionIDs: [String]
+        collectionIDs: [String],
+        repromptPassword: String?
     ) async throws -> CipherSummary {
         try await rpcClient.updateCipherCollections(
             accountID: accountID,
             cipherID: cipherID,
-            collectionIDs: collectionIDs
+            collectionIDs: collectionIDs,
+            repromptPassword: repromptPassword
         )
     }
 

@@ -91,7 +91,32 @@ struct IOSVaultTab: View {
             && !vaultListModel.codesOnly
             && vaultListModel.folderFilter == nil
             && !vaultListModel.unfiledOnly
+            && vaultListModel.organizationFilter == nil
+            && vaultListModel.collectionFilter == nil
             && !vaultListModel.pinnedSummaries.isEmpty
+    }
+
+    private func makeCreatePresentation(type: CipherType) -> IOSEditPresentation {
+        if let collectionID = vaultListModel.collectionFilter,
+           let collection = vaultListModel.collections.first(where: { $0.id == collectionID }),
+           !collection.readOnly {
+            return .create(
+                type: type,
+                folderID: nil,
+                organizationID: collection.organizationID,
+                collectionIDs: [collection.id]
+            )
+        }
+        if let orgID = vaultListModel.organizationFilter,
+           let defaultCollection = vaultListModel.collections(for: orgID).first(where: { !$0.readOnly }) {
+            return .create(
+                type: type,
+                folderID: nil,
+                organizationID: orgID,
+                collectionIDs: [defaultCollection.id]
+            )
+        }
+        return .create(type: type, folderID: vaultListModel.folderFilter)
     }
 
     var body: some View {
@@ -573,27 +598,27 @@ struct IOSVaultTab: View {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Menu {
                     Button {
-                        editPresentation = .create(type: .login, folderID: vaultListModel.folderFilter)
+                        editPresentation = makeCreatePresentation(type: .login)
                     } label: {
                         Label("Login", systemImage: "key.fill")
                     }
                     Button {
-                        editPresentation = .create(type: .card, folderID: vaultListModel.folderFilter)
+                        editPresentation = makeCreatePresentation(type: .card)
                     } label: {
                         Label("Card", systemImage: "creditcard.fill")
                     }
                     Button {
-                        editPresentation = .create(type: .identity, folderID: vaultListModel.folderFilter)
+                        editPresentation = makeCreatePresentation(type: .identity)
                     } label: {
                         Label("Identity", systemImage: "person.text.rectangle.fill")
                     }
                     Button {
-                        editPresentation = .create(type: .secureNote, folderID: vaultListModel.folderFilter)
+                        editPresentation = makeCreatePresentation(type: .secureNote)
                     } label: {
                         Label("Secure Note", systemImage: "note.text")
                     }
                     Button {
-                        editPresentation = .create(type: .sshKey, folderID: vaultListModel.folderFilter)
+                        editPresentation = makeCreatePresentation(type: .sshKey)
                     } label: {
                         Label("SSH Key", systemImage: "terminal.fill")
                     }
@@ -780,7 +805,7 @@ struct IOSVaultTab: View {
             }
 
             let enabledOrgs = vaultListModel.organizations.filter(\.enabled)
-            if !isScopedSidebarView && (!enabledOrgs.isEmpty || !vaultListModel.collections.isEmpty) {
+            if !isScopedSidebarView && !enabledOrgs.isEmpty {
                 Section("Collections") {
                     if vaultListModel.organizationFilter != nil || vaultListModel.collectionFilter != nil {
                         Button {
@@ -1007,7 +1032,13 @@ struct IOSVaultTab: View {
 
     @ViewBuilder
     private var itemsSectionHeaderView: some View {
-        if vaultListModel.unfiledOnly {
+        if let collectionID = vaultListModel.collectionFilter,
+           let collection = vaultListModel.collections.first(where: { $0.id == collectionID }) {
+            Text(verbatim: collection.name)
+        } else if let organizationID = vaultListModel.organizationFilter,
+                  let organization = vaultListModel.organizations.first(where: { $0.id == organizationID }) {
+            Text(verbatim: organization.name)
+        } else if vaultListModel.unfiledOnly {
             Text("Unfiled")
         } else if let folderID = vaultListModel.folderFilter,
                   let folder = vaultListModel.folders.first(where: { $0.id == folderID }) {

@@ -153,22 +153,20 @@ public struct TwoFactorProviderStatus: Identifiable, Codable, Sendable, Equatabl
 }
 
 /// Ephemeral TOTP authenticator setup payload returned by Core after verifying master password.
+/// Note: server `userVerificationToken` JWTs remain strictly inside `VaultCore` and never cross XPC.
 public struct AuthenticatorTwoFactorSetup: Codable, Sendable, Equatable {
     public let enabled: Bool
     public let secretKey: String
     public let otpauthURI: String
-    public let userVerificationToken: String?
 
     public init(
         enabled: Bool,
         secretKey: String,
-        otpauthURI: String,
-        userVerificationToken: String? = nil
+        otpauthURI: String
     ) {
         self.enabled = enabled
         self.secretKey = secretKey
         self.otpauthURI = otpauthURI
-        self.userVerificationToken = userVerificationToken
     }
 }
 
