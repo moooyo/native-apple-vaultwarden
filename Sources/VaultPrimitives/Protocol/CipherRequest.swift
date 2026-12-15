@@ -119,24 +119,24 @@ public struct CipherRequest: Codable, Sendable, Equatable {
     }
 
     public init(from decoder: any Decoder) throws {
-        let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
-        self.type = try container.decode(CipherType.self, forKey: CodingKeys.type)
-        self.name = try container.decode(EncString.self, forKey: CodingKeys.name)
-        self.notes = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.notes)
-        self.folderId = try container.decodeIfPresent(String.self, forKey: CodingKeys.folderId)
-        self.organizationId = try container.decodeIfPresent(String.self, forKey: CodingKeys.organizationId)
-        self.favorite = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.favorite) ?? false
-        self.reprompt = try container.decodeIfPresent(Int.self, forKey: CodingKeys.reprompt) ?? 0
-        self.key = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.key)
-        self.login = try container.decodeIfPresent(LoginModel.self, forKey: CodingKeys.login)
-        self.card = try container.decodeIfPresent(CardModel.self, forKey: CodingKeys.card)
-        self.identity = try container.decodeIfPresent(IdentityModel.self, forKey: CodingKeys.identity)
-        self.secureNote = try container.decodeIfPresent(SecureNoteModel.self, forKey: CodingKeys.secureNote)
-        self.sshKey = try container.decodeIfPresent(SshKeyModel.self, forKey: CodingKeys.sshKey)
-        self.fields = try container.decodeIfPresent([FieldModel].self, forKey: CodingKeys.fields)
-        self.passwordHistory = try container.decodeIfPresent([PasswordHistoryModel].self, forKey: CodingKeys.passwordHistory)
-        self.lastKnownRevision = try container.decodeIfPresent(RevisionTimestamp.self, forKey: CodingKeys.lastKnownRevision)
-        self.encryptedFor = try container.decodeIfPresent(String.self, forKey: CodingKeys.encryptedFor)
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.type = try container.decode(CipherType.self, forKey: .type)
+        self.name = try container.decode(EncString.self, forKey: .name)
+        self.notes = try container.decodeIfPresent(EncString.self, forKey: .notes)
+        self.folderId = try container.decodeIfPresent(String.self, forKey: .folderId)
+        self.organizationId = try container.decodeIfPresent(String.self, forKey: .organizationId)
+        self.favorite = try container.decodeIfPresent(Bool.self, forKey: .favorite) ?? false
+        self.reprompt = try container.decodeIfPresent(Int.self, forKey: .reprompt) ?? 0
+        self.key = try container.decodeIfPresent(EncString.self, forKey: .key)
+        self.login = try container.decodeIfPresent(LoginModel.self, forKey: .login)
+        self.card = try container.decodeIfPresent(CardModel.self, forKey: .card)
+        self.identity = try container.decodeIfPresent(IdentityModel.self, forKey: .identity)
+        self.secureNote = try container.decodeIfPresent(SecureNoteModel.self, forKey: .secureNote)
+        self.sshKey = try container.decodeIfPresent(SshKeyModel.self, forKey: .sshKey)
+        self.fields = try container.decodeIfPresent([FieldModel].self, forKey: .fields)
+        self.passwordHistory = try container.decodeIfPresent([PasswordHistoryModel].self, forKey: .passwordHistory)
+        self.lastKnownRevision = try container.decodeIfPresent(RevisionTimestamp.self, forKey: .lastKnownRevision)
+        self.encryptedFor = try container.decodeIfPresent(String.self, forKey: .encryptedFor)
     }
 }
 
@@ -150,15 +150,10 @@ public struct CipherCreateWithCollectionsRequest: Codable, Sendable, Equatable {
         self.collectionIds = collectionIds
     }
 
-    enum CodingKeys: String, CodingKey {
-        case cipher
-        case collectionIds
-    }
-
     public init(from decoder: any Decoder) throws {
-        let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
-        self.cipher = try container.decode(CipherRequest.self, forKey: CodingKeys.cipher)
-        self.collectionIds = try container.decodeIfPresent([String].self, forKey: CodingKeys.collectionIds) ?? []
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.cipher = try container.decode(CipherRequest.self, forKey: .cipher)
+        self.collectionIds = try container.decodeIfPresent([String].self, forKey: .collectionIds) ?? []
     }
 }
 
@@ -171,15 +166,6 @@ public struct FolderRequest: Codable, Sendable, Equatable {
     public init(name: EncString) {
         self.name = name
     }
-
-    enum CodingKeys: String, CodingKey {
-        case name
-    }
-
-    public init(from decoder: any Decoder) throws {
-        let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
-        self.name = try container.decode(EncString.self, forKey: CodingKeys.name)
-    }
 }
 
 // MARK: - Send Requests
@@ -190,15 +176,6 @@ public struct SendFileRequest: Codable, Sendable, Equatable {
 
     public init(fileName: EncString) {
         self.fileName = fileName
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case fileName
-    }
-
-    public init(from decoder: any Decoder) throws {
-        let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
-        self.fileName = try container.decode(EncString.self, forKey: CodingKeys.fileName)
     }
 }
 
@@ -254,41 +231,23 @@ public struct SendRequest: Codable, Sendable, Equatable {
         self.disabled = disabled
     }
 
-    enum CodingKeys: String, CodingKey {
-        case type
-        case key
-        case name
-        case notes
-        case text
-        case file
-        case fileLength
-        case password
-        case authType
-        case emails
-        case maxAccessCount
-        case expirationDate
-        case deletionDate
-        case hideEmail
-        case disabled
-    }
-
     public init(from decoder: any Decoder) throws {
-        let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
-        self.type = try container.decode(SendType.self, forKey: CodingKeys.type)
-        self.key = try container.decode(EncString.self, forKey: CodingKeys.key)
-        self.name = try container.decode(EncString.self, forKey: CodingKeys.name)
-        self.notes = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.notes)
-        self.text = try container.decodeIfPresent(SendTextModel.self, forKey: CodingKeys.text)
-        self.file = try container.decodeIfPresent(SendFileRequest.self, forKey: CodingKeys.file)
-        self.fileLength = try container.decodeIfPresent(Int.self, forKey: CodingKeys.fileLength)
-        self.password = try container.decodeIfPresent(String.self, forKey: CodingKeys.password)
-        self.authType = try container.decodeIfPresent(Int.self, forKey: CodingKeys.authType)
-        self.emails = try container.decodeIfPresent(String.self, forKey: CodingKeys.emails)
-        self.maxAccessCount = try container.decodeIfPresent(Int.self, forKey: CodingKeys.maxAccessCount)
-        self.expirationDate = try container.decodeIfPresent(Date.self, forKey: CodingKeys.expirationDate)
-        self.deletionDate = try container.decode(Date.self, forKey: CodingKeys.deletionDate)
-        self.hideEmail = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.hideEmail) ?? false
-        self.disabled = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.disabled) ?? false
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.type = try container.decode(SendType.self, forKey: .type)
+        self.key = try container.decode(EncString.self, forKey: .key)
+        self.name = try container.decode(EncString.self, forKey: .name)
+        self.notes = try container.decodeIfPresent(EncString.self, forKey: .notes)
+        self.text = try container.decodeIfPresent(SendTextModel.self, forKey: .text)
+        self.file = try container.decodeIfPresent(SendFileRequest.self, forKey: .file)
+        self.fileLength = try container.decodeIfPresent(Int.self, forKey: .fileLength)
+        self.password = try container.decodeIfPresent(String.self, forKey: .password)
+        self.authType = try container.decodeIfPresent(Int.self, forKey: .authType)
+        self.emails = try container.decodeIfPresent(String.self, forKey: .emails)
+        self.maxAccessCount = try container.decodeIfPresent(Int.self, forKey: .maxAccessCount)
+        self.expirationDate = try container.decodeIfPresent(Date.self, forKey: .expirationDate)
+        self.deletionDate = try container.decode(Date.self, forKey: .deletionDate)
+        self.hideEmail = try container.decodeIfPresent(Bool.self, forKey: .hideEmail) ?? false
+        self.disabled = try container.decodeIfPresent(Bool.self, forKey: .disabled) ?? false
     }
 }
 
@@ -304,66 +263,6 @@ public struct AttachmentUploadRequest: Codable, Sendable, Equatable {
         self.key = key
         self.fileName = fileName
         self.fileSize = fileSize
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case key
-        case fileName
-        case fileSize
-    }
-
-    public init(from decoder: any Decoder) throws {
-        let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
-        self.key = try container.decode(EncString.self, forKey: CodingKeys.key)
-        self.fileName = try container.decode(EncString.self, forKey: CodingKeys.fileName)
-        self.fileSize = try container.decode(Int.self, forKey: CodingKeys.fileSize)
-    }
-}
-
-// MARK: - Device Approval Requests
-
-/// Request body for approving or denying a login-with-device request (`PUT /api/auth-requests/{id}`).
-public struct DeviceApprovalResponseRequest: Codable, Sendable, Equatable {
-    public var deviceIdentifier: String
-    /// Wrapped user key `EncString.stringValue` when approved, or empty string `""` when denied.
-    public var key: String
-    public var masterPasswordHash: String?
-    public var requestApproved: Bool
-
-    public init(
-        deviceIdentifier: String,
-        key: String,
-        masterPasswordHash: String? = nil,
-        requestApproved: Bool
-    ) {
-        self.deviceIdentifier = deviceIdentifier
-        self.key = key
-        self.masterPasswordHash = masterPasswordHash
-        self.requestApproved = requestApproved
-    }
-
-    /// Creates an approval response carrying an RSA-OAEP wrapped user key.
-    public static func approve(
-        deviceIdentifier: String,
-        wrappedKey: EncString,
-        masterPasswordHash: String? = nil
-    ) -> DeviceApprovalResponseRequest {
-        DeviceApprovalResponseRequest(
-            deviceIdentifier: deviceIdentifier,
-            key: wrappedKey.stringValue,
-            masterPasswordHash: masterPasswordHash,
-            requestApproved: true
-        )
-    }
-
-    /// Creates a denial response (Vaultwarden expects an empty string `key` on denial).
-    public static func deny(deviceIdentifier: String) -> DeviceApprovalResponseRequest {
-        DeviceApprovalResponseRequest(
-            deviceIdentifier: deviceIdentifier,
-            key: "",
-            masterPasswordHash: nil,
-            requestApproved: false
-        )
     }
 }
 
@@ -396,28 +295,5 @@ public struct TwoFactorEmailLoginRequest: Codable, Sendable, Equatable {
         self.email = email
         self.masterPasswordHash = masterPasswordHash
         self.ssoEmail2faSessionToken = ssoEmail2faSessionToken
-    }
-}
-
-/// Request body for disabling a two-factor provider (`DELETE /api/two-factor/<provider>`).
-public struct TwoFactorDisableRequest: Codable, Sendable, Equatable {
-    public var type: TwoFactorProvider
-    public var masterPasswordHash: String?
-    public var otp: String?
-    public var key: String?
-    public var userVerificationToken: String?
-
-    public init(
-        type: TwoFactorProvider,
-        masterPasswordHash: String? = nil,
-        otp: String? = nil,
-        key: String? = nil,
-        userVerificationToken: String? = nil
-    ) {
-        self.type = type
-        self.masterPasswordHash = masterPasswordHash
-        self.otp = otp
-        self.key = key
-        self.userVerificationToken = userVerificationToken
     }
 }

@@ -98,7 +98,7 @@ struct InventoryCoverage: Sendable {
         if scopes.contains(.collections), response.enumerated(.folders), response.droppedFolderErrors.isEmpty,
            response.hasCompleteCiphers, itemsReady { scopes.formUnion([.ciphers, .folders]) }
         self.complete = scopes
-        self.supportsDomains = !response.hasContinuation && response.domains != nil
+        self.supportsDomains = response.domains != nil
     }
 
     func validate(_ batch: SyncBatch) throws {

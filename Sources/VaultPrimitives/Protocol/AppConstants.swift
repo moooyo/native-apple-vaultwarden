@@ -73,15 +73,6 @@ public enum OpenVaultConstants {
 
     /// Canonical Keychain generic-password item names shared across the main app and AutoFill extension.
     public enum KeychainAccount {
-        public static let databasePassphrase = "openvault.db-passphrase"
-        public static let activeAccountID = "openvault.active-account-id"
-        public static let activeSessionID = "openvault.active-session-id"
-        public static let biometricAccountID = "openvault.biometric-account-id"
-        public static let passkeyRegistrationPrefix = "openvault.passkey-registration."
-        public static let passwordSavePrefix = "openvault.password-save."
-        public static let credentialUpdatePrefix = "openvault.credential-update."
-        public static let conditionalPasskeyUpgradeTicket = "openvault.autofill.conditional-passkey-ticket"
-
         public static func autoFillWriteOnlyPublicKey(accountID: String) -> String {
             "openvault.autofill-write-only.pub|\(accountID)"
         }

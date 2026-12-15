@@ -206,7 +206,6 @@ extension SyncEngine {
             }
 
             let cleanCipherListing = cleanFolderListing && cleanCollectionListing && orgKeyDrops.isEmpty
-                && !syncResponse.droppedPolicies
                 && syncResponse.hasCompleteCiphers
                 && !hadUnsupportedCipher
                 && !hadCipherEncodeFailure
@@ -275,7 +274,7 @@ extension SyncEngine {
                 lastFullSyncAt: droppedMessages.isEmpty ? BitwardenJSON.formatISO8601Date(nowProvider()) : existingSyncState?.lastFullSyncAt
             )
 
-            let equivalentDomains: [[String]]? = (syncResponse.hasContinuation ? nil : syncResponse.domains).map { domains in
+            let equivalentDomains: [[String]]? = syncResponse.domains.map { domains in
                 EquivalentDomainMatcher(domainsResponse: domains).groups.map { Array($0).sorted() }
             }
 

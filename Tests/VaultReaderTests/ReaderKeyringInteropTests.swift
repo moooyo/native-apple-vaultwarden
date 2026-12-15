@@ -252,15 +252,6 @@ struct Phase3ProtocolAndKeyringInteropTests {
         #expect(domains.globalEquivalentDomains?.count == 2)
         #expect(domains.globalEquivalentDomains?.first?.excluded == false)
 
-        let policies = try #require(sync.policies)
-        #expect(policies.count == 1)
-        #expect(policies[0].id == "pol-1")
-        #expect(policies[0].type == 2)
-        #expect(policies[0].enabled == true)
-        #expect(policies[0].data?["minLength"] == .int(14))
-        #expect(policies[0].data?["useUppercase"] == .bool(true))
-        #expect(policies[0].data?["type"] == .string("password"))
-
         // TokenResponse.userDecryptionOptions
         let tokenJSON = """
         {
@@ -269,12 +260,6 @@ struct Phase3ProtocolAndKeyringInteropTests {
             "token_type": "Bearer",
             "UserDecryptionOptions": {
                 "HasMasterPassword": false,
-                "KeyConnectorOption": { "KeyConnectorUrl": "https://kc.corp.example" },
-                "TrustedDeviceOption": {
-                    "HasAdminApproval": true,
-                    "HasLoginApprovingDevice": true,
-                    "HasManageResetPasswordPermission": false
-                },
                 "MasterPasswordUnlock": {
                     "Kdf": { "KdfType": 1, "Iterations": 3, "Memory": 64, "Parallelism": 4 },
                     "Salt": "alice@corp.example"
@@ -285,8 +270,6 @@ struct Phase3ProtocolAndKeyringInteropTests {
         let token = try decoder.decode(TokenResponse.self, from: Data(tokenJSON.utf8))
         let opts = try #require(token.userDecryptionOptions)
         #expect(opts.hasMasterPassword == false)
-        #expect(opts.keyConnectorOption?.keyConnectorUrl == "https://kc.corp.example")
-        #expect(opts.trustedDeviceOption?.hasAdminApproval == true)
         #expect(opts.masterPasswordUnlock?.kdf?.kdfType == 1)
         #expect(opts.masterPasswordUnlock?.salt == "alice@corp.example")
     }

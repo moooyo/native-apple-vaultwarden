@@ -46,7 +46,7 @@ struct V5ConvergenceAuthorityTests {
         await h.cleanup()
     }
 
-    @Test(arguments: ["folders", "collections", "organizations", "sends", "page", "policies"])
+    @Test(arguments: ["folders", "collections", "organizations", "sends"])
     func r8IndependentScopesAndReopen(_ mode: String) async throws {
         let h = try await SyncTestHarness()
         do {
@@ -60,8 +60,6 @@ struct V5ConvergenceAuthorityTests {
             if mode == "organizations" { profile[mode] = NSNull() }
             var body: [String: Any] = ["profile": profile, "ciphers": [], "folders": [], "collections": [], "sends": []]
             switch mode {
-            case "page": body["ContinuationToken"] = "another-page"
-            case "policies": body["policies"] = [["enabled": true]]
             case "organizations": break
             default: body[mode] = nil
             }
@@ -70,10 +68,10 @@ struct V5ConvergenceAuthorityTests {
             let partial = try await engine.syncIfNeeded(accountID: id, lease: h.lease, forceFullSync: true)
             #expect(partial.partialPull)
             #expect(try await db.organizations(accountID: id).count == 1)
-            if ["collections", "organizations", "page"].contains(mode) {
+            if ["collections", "organizations"].contains(mode) {
                 #expect(try await db.collections(accountID: id).count == 1)
             }
-            if ["folders", "page"].contains(mode) { #expect(try await db.folders(accountID: id).count == 1) }
+            if mode == "folders" { #expect(try await db.folders(accountID: id).count == 1) }
             try await db.suspendAndClose()
             try await db.reopen()
             #expect(try await db.syncState(accountID: id)?.lastRevisionDate == nil)

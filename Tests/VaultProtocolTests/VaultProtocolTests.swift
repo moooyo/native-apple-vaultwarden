@@ -315,12 +315,6 @@ struct CipherPayloadTests {
         )
 
         #expect(withEmpties != withNils)
-        #expect(withEmpties.normalizedForCreateConfirmation() == withNils.normalizedForCreateConfirmation())
-
-        // Collection order should not affect create confirmation equality.
-        let orderedA = CipherPayload(collectionIds: ["col-2", "col-1"])
-        let orderedB = CipherPayload(collectionIds: ["col-1", "col-2"])
-        #expect(orderedA.normalizedForCreateConfirmation() == orderedB.normalizedForCreateConfirmation())
 
         // Canonical JSON round-trip preserves everything identically.
         let json = try withEmpties.encodedJSON()
@@ -358,14 +352,6 @@ struct CipherPayloadTests {
         let wrappedDecoded = try BitwardenJSON.decoder().decode(CipherCreateWithCollectionsRequest.self, from: wrappedData)
         #expect(wrappedDecoded.collectionIds == ["c-1"])
         #expect(wrappedDecoded.cipher.name == encName)
-
-        let deny = DeviceApprovalResponseRequest.deny(deviceIdentifier: "dev-1")
-        #expect(deny.requestApproved == false)
-        #expect(deny.key == "")
-
-        let approve = DeviceApprovalResponseRequest.approve(deviceIdentifier: "dev-1", wrappedKey: sampleRsaEnc())
-        #expect(approve.requestApproved == true)
-        #expect(approve.key.hasPrefix("4."))
     }
 }
 
@@ -889,11 +875,6 @@ struct AppConstantsAndSecurityTests {
         let attachData = try BitwardenJSON.encoder().encode(attachReq)
         let attachDecoded = try BitwardenJSON.decoder().decode(AttachmentUploadRequest.self, from: attachData)
         #expect(attachDecoded == attachReq)
-
-        let twoFactorDisable = TwoFactorDisableRequest(type: .authenticator, masterPasswordHash: "hash")
-        let tfData = try BitwardenJSON.encoder().encode(twoFactorDisable)
-        let tfDecoded = try BitwardenJSON.decoder().decode(TwoFactorDisableRequest.self, from: tfData)
-        #expect(tfDecoded == twoFactorDisable)
 
         // Reject empty cipher ID and non-base64url padding characters in CredentialRecordIdentifier.
         let emptyEncoded = CredentialRecordIdentifier.encode(

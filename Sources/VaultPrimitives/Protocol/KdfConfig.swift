@@ -33,19 +33,4 @@ public struct PreloginResponse: Codable, Sendable, Equatable, Hashable {
         self.kdfMemory = kdfMemory
         self.kdfParallelism = kdfParallelism
     }
-
-    enum CodingKeys: String, CodingKey {
-        case kdf
-        case kdfIterations
-        case kdfMemory
-        case kdfParallelism
-    }
-
-    public init(from decoder: any Decoder) throws {
-        let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
-        self.kdf = try container.decode(Int.self, forKey: CodingKeys.kdf)
-        self.kdfIterations = try container.decode(Int.self, forKey: CodingKeys.kdfIterations)
-        self.kdfMemory = try container.decodeIfPresent(Int.self, forKey: CodingKeys.kdfMemory)
-        self.kdfParallelism = try container.decodeIfPresent(Int.self, forKey: CodingKeys.kdfParallelism)
-    }
 }
