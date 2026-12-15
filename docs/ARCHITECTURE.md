@@ -27,7 +27,7 @@ flowchart LR
 | Target | Responsibility | Key Dependencies |
 | --- | --- | --- |
 | `CArgon2` | Vendored `phc-winner-argon2` (`20190702`) for Argon2id KDF. | None |
-| `VaultPrimitives` | Cryptography (`SecretBox`, `SymmetricCrypto`, `RSACrypto`, `CipherEnvelope`, `KDF`, `KeyStretch`, `TOTP`, `BlindIndex` domain normalization, `PublicSuffixList`), Bitwarden wire protocol models (`CipherPayload`, `EncString`, `CipherResponse`, `SyncResponse`, `SendResponse`), FIDO2/WebAuthn (`CBOR`, `Fido2Authenticator`, `CredentialKey`), and password/passphrase/username generators. | `CArgon2` |
+| `VaultPrimitives` | Cryptography (`SecretBox`, `SymmetricCrypto`, `RSACrypto`, `KDF`, `KeyStretch`, `TOTP`, `BlindIndex` domain normalization, `PublicSuffixList`), Bitwarden wire protocol models (`CipherPayload`, `EncString`, `CipherResponse`, `SyncResponse`, `SendResponse`), redacted detail & edit boundary models (`CipherDetailModels`, `CipherEditModels`), FIDO2/WebAuthn (`CBOR`, `Fido2Authenticator`, `CredentialKey`), and password/passphrase/username generators. | `CArgon2` |
 | `VaultCoreAPI` | Narrow feature capability protocols (`VaultSessionServicing`, `VaultItemServicing`, `VaultListServicing`, `ItemEditorServicing`, `CodesServicing`, `VaultSyncServicing`, `VaultSendServicing`, `VaultTransferServicing`, `VaultToolsServicing`, `VaultSSHAgentServicing`) and redacted UI boundary models (`CipherSummary`, `CipherDetailView`, `CipherEditDraft`, `CipherPatch`, `SyncStatusReport`, `TransferImportPreview`). | `VaultPrimitives` |
 | `VaultAutoFillEngine` | Least-privilege AutoFill engine: `VaultKeyring`, `VaultReader`, single-file `AutoFillSnapshotStore`, `LockFreeAutoFillLease`, `AutoFillEventInbox`, `AutoFillWriteOnlyBox`, `ConditionalPasskeyUpgradeTicketStore`, `KeychainBridge`, `SessionTokenStore`, and `DatabaseKeyProvider`. **Never imports `VaultCore` or `SQLCipher`.** | `VaultPrimitives` |
 | `VaultCore` | Host runtime: `VaultContainer` (hub), per-account `AccountEngine` + `AccountSessionActor` + `DerivedProjectionRefresher`, `AuthCoordinator`, `SyncEngine`, `BitwardenAPIClient` + Homelab `HTTPTransport`, SQLCipher `VaultDatabase` + `InMemoryVaultIndex`, single-pass `TransferEngine`, `MultiAccountIdentityCoordinator`, and macOS `SSHAgentServer`. | `VaultPrimitives`, `VaultCoreAPI`, `VaultAutoFillEngine`, `SQLCipher` |
@@ -41,8 +41,8 @@ Vaultwarden is the single source of truth for all vault entities.
 
 - **Direct online mutations:** Creating, editing, trashing, restoring, archiving, permanently deleting, or moving ciphers; creating/renaming/deleting folders; uploading/downloading/deleting attachments; and creating/updating/deleting text or file Sends call `BitwardenAPIClient` directly. On server confirmation, `VaultContainer` updates the local SQLCipher cache, patches `InMemoryVaultIndex`, and triggers a per-account derived projection refresh. Offline host writes fail closed without mutating cached rows.
 - **Optimistic concurrency:** Updates submit `lastKnownRevision`. On server conflict (`revisionDate` mismatch), the host surfaces a conflict error so the user can refresh and re-apply intentionally.
-- **Foreground & manual sync:** `SyncEngine.syncIfNeeded` checks `GET /api/accounts/revision-date` before issuing a full `GET /api/sync`. Full pulls validate response completeness (`InventoryCoverage`) and commit account, organizations, collections, folders, ciphers, attachments, sends, equivalent domains, and sync watermark inside one atomic `BEGIN IMMEDIATE` SQLCipher transaction (`SyncCommitStore`).
-- **Unknown remote field protection:** Unknown Bitwarden encryption types (such as Type 7 `COSE_Encrypt0`) parse on the wire without crashing sync and fail closed as read-only / unsupported rather than overwriting remote data.
+- **Foreground & manual sync:** `SyncEngine.syncIfNeeded` checks `GET /api/accounts/revision-date` before issuing a full `GET /api/sync`. Full pulls validate response completeness (`InventoryCoverage`) and commit account, organizations, collections, folders, ciphers, attachments, equivalent domains, and sync watermark inside one atomic `BEGIN IMMEDIATE` SQLCipher transaction (`SyncCommitStore`). Sends are online-only and queried directly from Vaultwarden without a local SQLite cache.
+- **Strict modern cryptography & unknown remote field protection:** Vaultwarden Type 2 (`AES-256-CBC + HMAC-SHA256`) symmetric envelopes and RSA-OAEP Type 3/4 keys are enforced end to end. Unknown or unsupported Bitwarden encryption types (such as Type 7 `COSE_Encrypt0`) parse on the wire without crashing sync and fail closed as read-only / unsupported rather than overwriting remote data.
 
 ---
 
@@ -50,10 +50,10 @@ Vaultwarden is the single source of truth for all vault entities.
 
 Local storage (`Sources/VaultCore/Storage/`) is a rebuildable SQLCipher cache encrypted with a device-Keychain-wrapped 256-bit key (`DatabaseKeyProvider`) and `PRAGMA secure_delete = ON`.
 
-`SchemaMigrations.currentVersion` is `1`, defining 19 active tables in a single baseline DDL:
+`SchemaMigrations.currentVersion` is `1`, defining 17 active tables in a single baseline DDL:
 
 - **Account & isolation:** `account`, `account_session` (enforcing a single active account), `server_profile`, `account_binding` (scoping local account IDs by `(profile_id, remote_id)` with `forget_binding` cleanup trigger).
-- **Vault entities:** `cipher`, `folder`, `organization`, `collection`, `attachment`, `send`, `send_cache_state`, `sync_state`.
+- **Vault entities:** `cipher`, `folder`, `organization`, `collection`, `attachment`, `sync_state`.
 - **Host auxiliary state:** `passkey_import_receipt`, `recent_use`, `generator_history`, `ssh_agent_public_identity` (with invalidation triggers on `cipher` and `organization` updates), `app_preference`, `published_credential_identities` (for multi-account OS QuickType preservation), `account_equivalent_domains`.
 
 No plaintext OAuth refresh tokens, biometric envelopes, or FTS5 search tables exist in `VaultDatabase`.

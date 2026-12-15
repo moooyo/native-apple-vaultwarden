@@ -51,77 +51,28 @@ struct Phase3ProtocolAndKeyringInteropTests {
         return EncString(type: .aesCbc128_HmacSha256_B64, iv: iv, ciphertext: ct, mac: Data(hmac.finalize()))
     }
 
-    // MARK: - VaultKeyring Legacy 32-byte UserKey & CipherEnvelope Routing
+    // MARK: - VaultKeyring Type-2 Enforcement
 
-    @Test("VaultKeyring unlocks legacy 32-byte UserKey and decrypts Type 0, Type 1, and RSA Type 5/6 org keys")
-    func keyringLegacy32ByteUserKeyAndCipherEnvelope() async throws {
-        let keyring = VaultKeyring()
-        let params = KdfParameters.pbkdf2(iterations: KDF.minimumPBKDF2Iterations)
-        let masterKey = try KDF.deriveMasterKey(password: "legacy-master", email: "legacy@example.com", parameters: params)
-        let masterBytes = masterKey.withUnsafeBytes { Data($0) }
-
-        let legacyUserKey32 = try SecureRandom.bytes(32)
-        let protectedLegacyUserKey = try Self.makeType0(legacyUserKey32, key32: masterBytes)
-
-        // Unlock with allowLegacyUserKey: true (Type 0 protected 32-byte UserKey).
-        _ = try await keyring.unlock(
-            accountID: "acct-legacy",
-            password: "legacy-master",
-            email: "legacy@example.com",
-            parameters: params,
-            protectedUserKey: protectedLegacyUserKey,
-            allowLegacyUserKey: true
-        )
-        #expect(await keyring.isUnlocked(accountID: "acct-legacy"))
-
-        // Decrypt legacy Type 0 and Type 1 vault items using the expanded legacy key.
-        let type0Item = try Self.makeType0(Data("Legacy Type 0 Secret".utf8), key32: legacyUserKey32)
-        let type1Item = try Self.makeType1(Data("Legacy Type 1 Secret".utf8), key32: legacyUserKey32)
-        #expect(try await keyring.decryptString(type0Item, accountID: "acct-legacy") == "Legacy Type 0 Secret")
-        #expect(try await keyring.decryptString(type1Item, accountID: "acct-legacy") == "Legacy Type 1 Secret")
-
-        // Type 7 COSE_Encrypt0 fails closed as unsupportedEncryptionType(7) (read-only fallback).
-        let type7Unsupported = EncString(type: .coseEncrypt0_B64, iv: nil, ciphertext: Data([0xD0, 0x01]), mac: nil)
-        await #expect(throws: VaultKeyringError.unsupportedEncryptionType(7)) {
-            _ = try await keyring.decrypt(type7Unsupported, accountID: "acct-legacy")
-        }
-
-        // Direct 32-byte legacy unlock overload + Type 5/6 RSA-HMAC org key unwrap.
-        let keyring2 = VaultKeyring()
-        let rsaPair = try RSACrypto.generateKeyPair()
-        var pkcs8 = rsaPair.privateKeyPKCS8.withUnsafeBytes { Data($0) }
-        defer { pkcs8.withUnsafeMutableBytes(SecureBytes.erase) }
-        let encPrivKey = try Self.makeType0(pkcs8, key32: legacyUserKey32)
-
-        let orgKey = try SymmetricCryptoKey.random()
-        defer { orgKey.erase() }
-        let rawOrg = orgKey.withCombinedBytes { Data($0) }
-        let rsa3 = try RSACrypto.encrypt(rawOrg, publicKeySPKI: rsaPair.publicKeySPKI, type: .rsa2048_OaepSha256_B64)
-        let orgMac = Data(HMAC<SHA256>.authenticationCode(for: rsa3.ciphertext, using: SymmetricKey(data: legacyUserKey32)))
-        let type5OrgKey = EncString(type: .rsa2048_OaepSha256_HmacSha256_B64, iv: nil, ciphertext: rsa3.ciphertext, mac: orgMac)
-
-        _ = try await keyring2.unlock(
-            accountID: "acct-legacy-2",
-            legacyUserKey32: legacyUserKey32,
-            protectedPrivateKey: encPrivKey,
-            protectedOrgKeys: ["org-5": type5OrgKey]
-        )
-        let orgEnc = try await keyring2.encryptString("org-secret", accountID: "acct-legacy-2", organizationID: "org-5")
-        #expect(try SymmetricCrypto.decryptString(orgEnc, using: orgKey) == "org-secret")
-
-        // Modern 64-byte UserKey must strictly reject unauthenticated Type 0 and key-splitting Type 1 downgrade.
+    @Test("VaultKeyring rejects non-Type-2 envelopes (Type 0, Type 1, Type 7) cleanly")
+    func keyringRejectsNonType2Envelopes() async throws {
         let modernKeyring = VaultKeyring()
         let modernKey = try SymmetricCryptoKey.random()
         defer { modernKey.erase() }
         try await modernKeyring.unlock(accountID: "acct-modern", userKey: modernKey)
+
         let modernEncHalf = modernKey.withCombinedBytes { Data($0.prefix(32)) }
         let downgradedType0 = try Self.makeType0(Data("downgraded".utf8), key32: modernEncHalf)
         let downgradedType1 = try Self.makeType1(Data("downgraded".utf8), key32: modernEncHalf)
+        let type7Unsupported = EncString(type: .coseEncrypt0_B64, iv: nil, ciphertext: Data([0xD0, 0x01]), mac: nil)
+
         await #expect(throws: VaultKeyringError.unsupportedEncryptionType(0)) {
             _ = try await modernKeyring.decryptString(downgradedType0, accountID: "acct-modern")
         }
         await #expect(throws: VaultKeyringError.unsupportedEncryptionType(1)) {
             _ = try await modernKeyring.decryptString(downgradedType1, accountID: "acct-modern")
+        }
+        await #expect(throws: VaultKeyringError.unsupportedEncryptionType(7)) {
+            _ = try await modernKeyring.decrypt(type7Unsupported, accountID: "acct-modern")
         }
     }
 
@@ -228,60 +179,19 @@ struct Phase3ProtocolAndKeyringInteropTests {
         #expect(unwrappedPersonalAgain == originalItemKey)
     }
 
-    // MARK: - Canonical Passkey Credential ID & Strict Match Type Blind Indexing
+    // MARK: - Canonical Passkey Credential ID Normalization
 
-    @Test("computeCipherBlindIndexes canonicalizes passkey credentialId across UUID/Base64/Base64URL and omits eTLD+1 for strict match types")
-    func canonicalCredentialIDAndStrictMatchTypeBlindIndexes() async throws {
-        let keyring = VaultKeyring()
-        let userKey = try SymmetricCryptoKey.random()
-        defer { userKey.erase() }
-        try await keyring.unlock(accountID: "acct-bi", userKey: userKey)
-
+    @Test("VaultKeyring.canonicalCredentialID normalizes UUID, Base64, and Base64URL identically")
+    func canonicalCredentialIDNormalization() throws {
         let uuid = try #require(UUID(uuidString: "550e8400-e29b-41d4-a716-446655440000"))
         let rawBytes = withUnsafeBytes(of: uuid.uuid) { Data($0) }
         let b64Standard = rawBytes.base64EncodedString()
         let b64URL = Base64URL.encode(rawBytes)
 
-        let plain = PlaintextCipher(
-            id: "c-pk",
-            type: .login,
-            name: "Passkey + Strict URIs",
-            login: PlaintextLogin(
-                username: "alice",
-                password: "pw",
-                uris: [
-                    PlaintextUri(uri: "https://strict.example.org/admin", match: .exact),
-                    PlaintextUri(uri: "https://hostonly.example.net:8443", match: .host),
-                    PlaintextUri(uri: "iosapp://com.MyBank.App", match: .domain),
-                ],
-                passkeys: [
-                    PlaintextPasskey(credentialID: uuid.uuidString.lowercased(), rpID: "example.org"),
-                ]
-            )
-        )
-        let enc = try await keyring.encryptCipher(accountID: "acct-bi", plaintext: plain)
-        let entries = try await keyring.computeCipherBlindIndexes(
-            accountID: "acct-bi",
-            payload: enc.payload,
-            encCipherKey: enc.encCipherKey
-        )
-
-        // No `.etldPlusOne` tokens emitted for `.exact`, `.host`, or `iosapp://` URIs.
-        #expect(entries.filter { $0.scope == .etldPlusOne }.isEmpty)
-
-        // `iosapp://com.MyBank.App` is indexed under `.domain` as `com.mybank.app`.
-        let appTokens = try await keyring.blindTokens(accountID: "acct-bi", scope: .domain, values: ["iosapp://com.mybank.app"])
-        #expect(entries.contains { $0.scope == .domain && $0.tokenHash == appTokens[0] })
-
-        // Passkey credentialId indexed with UUID matches lookups by Base64, Base64URL, and uppercase UUID in O(1).
-        let indexedCredTokens = Set(entries.filter { $0.scope == .credentialID }.map(\.tokenHash))
-        #expect(indexedCredTokens.count == 2) // raw UUID + canonical Base64URL
-        let b64Lookup = Set(try await keyring.blindTokens(accountID: "acct-bi", scope: .credentialID, values: [b64Standard]))
-        let b64URLLookup = Set(try await keyring.blindTokens(accountID: "acct-bi", scope: .credentialID, values: [b64URL]))
-        let upperUUIDLookup = Set(try await keyring.blindTokens(accountID: "acct-bi", scope: .credentialID, values: [uuid.uuidString.uppercased()]))
-        #expect(!indexedCredTokens.isDisjoint(with: b64Lookup))
-        #expect(!indexedCredTokens.isDisjoint(with: b64URLLookup))
-        #expect(!indexedCredTokens.isDisjoint(with: upperUUIDLookup))
+        #expect(VaultKeyring.canonicalCredentialID(uuid.uuidString.lowercased()) == b64URL)
+        #expect(VaultKeyring.canonicalCredentialID(uuid.uuidString.uppercased()) == b64URL)
+        #expect(VaultKeyring.canonicalCredentialID(b64Standard) == b64URL)
+        #expect(VaultKeyring.canonicalCredentialID(b64URL) == b64URL)
     }
 
     // MARK: - Protocol Decoding: Domains, Policies, UserDecryptionOptions, Send v2

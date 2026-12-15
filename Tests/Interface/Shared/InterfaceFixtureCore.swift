@@ -1016,10 +1016,6 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
         )
     }
 
-    public func upgradeLegacyCipherKeys(accountID: String) async throws -> CipherKeyUpgradeSummary {
-        CipherKeyUpgradeSummary(upgradedCount: 1, skippedCount: 0, stoppedEarly: false)
-    }
-
     public func generatorHistory(accountID: String) async throws -> [GeneratorHistoryItem] { history }
 
     public func recordGeneratedSecret(accountID: String, value: String) async throws {

@@ -558,101 +558,6 @@ struct VaultKeyringCipherAndBatchTests {
         #expect(summaries[2] == FolderSummary(id: "f-3", accountID: "acct-1", name: "", itemCount: 0, revisionDate: now))
     }
 
-    // MARK: - Blind Indexes
-
-    @Test("blindTokens and computeCipherBlindIndexes extract, normalize, and deduplicate domain, eTLD+1, rpID, and credentialID")
-    func blindIndexComputationAndLookup() async throws {
-        let keyring = VaultKeyring()
-        let keyA = try SymmetricCryptoKey.random()
-        let keyB = try SymmetricCryptoKey.random()
-        defer {
-            keyA.erase()
-            keyB.erase()
-        }
-
-        try await keyring.unlock(accountID: "acct-a", userKey: keyA)
-        try await keyring.unlock(accountID: "acct-b", userKey: keyB)
-
-        let plain = PlaintextCipher(
-            id: "login-bi",
-            type: .login,
-            name: "UK Bank",
-            login: PlaintextLogin(
-                username: "alice",
-                password: "pw",
-                uris: [
-                    PlaintextUri(uri: "https://Portal.MyBank.co.uk:8443/login"),
-                    PlaintextUri(uri: "https://portal.mybank.co.uk/dashboard"), // duplicate host & eTLD+1
-                    PlaintextUri(uri: "https://api.mybank.co.uk/v1"),           // new host, duplicate eTLD+1
-                ],
-                passkeys: [
-                    PlaintextPasskey(credentialID: "Cred-ID-CaseSensitive", rpID: "MyBank.co.uk"),
-                    PlaintextPasskey(credentialID: "Cred-ID-CaseSensitive", rpID: "mybank.co.uk"), // duplicate
-                ]
-            )
-        )
-
-        let encrypted = try await keyring.encryptCipher(
-            accountID: "acct-a",
-            plaintext: plain,
-            generatePerItemKey: true
-        )
-
-        let entries = try await keyring.computeCipherBlindIndexes(
-            accountID: "acct-a",
-            payload: encrypted.payload,
-            encCipherKey: encrypted.encCipherKey,
-            organizationID: nil
-        )
-
-        let domainTokens = entries.filter { $0.scope == .domain }.map(\.tokenHash)
-        let etldTokens = entries.filter { $0.scope == .etldPlusOne }.map(\.tokenHash)
-        let rpTokens = entries.filter { $0.scope == .rpID }.map(\.tokenHash)
-        let credTokens = entries.filter { $0.scope == .credentialID }.map(\.tokenHash)
-
-        // Deduplicated counts: 2 distinct hosts, 1 distinct eTLD+1, 1 distinct rpID, 1 distinct credentialID.
-        #expect(domainTokens.count == 2)
-        #expect(etldTokens.count == 1)
-        #expect(rpTokens.count == 1)
-        #expect(credTokens.count == 1)
-        #expect(entries.allSatisfy { $0.tokenHash.count == 16 })
-
-        // Lookup tokens match computed index entries bit-for-bit.
-        let expectedDomains = try await keyring.blindTokens(
-            accountID: "acct-a",
-            scope: .domain,
-            values: ["portal.mybank.co.uk", "API.MYBANK.CO.UK"]
-        )
-        let expectedETLD = try await keyring.blindTokens(
-            accountID: "acct-a",
-            scope: .etldPlusOne,
-            values: ["https://sub.mybank.co.uk/anything"]
-        )
-        let expectedRPID = try await keyring.blindTokens(
-            accountID: "acct-a",
-            scope: .rpID,
-            values: ["MYBANK.CO.UK"]
-        )
-        let expectedCredID = try await keyring.blindTokens(
-            accountID: "acct-a",
-            scope: .credentialID,
-            values: ["Cred-ID-CaseSensitive"]
-        )
-
-        #expect(domainTokens == expectedDomains)
-        #expect(etldTokens == expectedETLD)
-        #expect(rpTokens == expectedRPID)
-        #expect(credTokens == expectedCredID)
-
-        // Account isolation: acct-b produces different blind tokens for the same domain.
-        let accountBDomains = try await keyring.blindTokens(
-            accountID: "acct-b",
-            scope: .domain,
-            values: ["portal.mybank.co.uk"]
-        )
-        #expect(accountBDomains.first != expectedDomains.first)
-    }
-
     // MARK: - Bitwarden Send Encrypt / Decrypt
 
     @Test("encryptSend and decryptSend round-trip for text and file Sends including key reuse")
@@ -899,19 +804,6 @@ struct VaultKeyringCipherAndBatchTests {
 
         let detail = try await keyring.decryptDetail(accountID: "acct-org", record: record)
         #expect(detail == plain)
-
-        let blindEntries = try await keyring.computeCipherBlindIndexes(
-            accountID: "acct-org",
-            payload: encrypted.payload,
-            encCipherKey: encrypted.encCipherKey,
-            organizationID: "org-shared"
-        )
-        let expectedHost = try await keyring.blindTokens(
-            accountID: "acct-org",
-            scope: .domain,
-            values: ["console.aws.amazon.com"]
-        )
-        #expect(blindEntries.contains { $0.scope == .domain && $0.tokenHash == expectedHost[0] })
     }
 
     @Test("encryptCipher reuses existingEncCipherKey and preserves attachments without orphaning them")
@@ -991,38 +883,6 @@ struct VaultKeyringCipherAndBatchTests {
         )
         let legacyDetail = try await keyring.decryptDetail(accountID: "acct-att", record: legacyRecord)
         #expect(legacyDetail.attachments.map { $0.fileName } == ["legacy.pdf"])
-    }
-
-    @Test("computeCipherBlindIndexes tags .regex URIs with .regexURI sentinel and skips .never URIs")
-    func computeCipherBlindIndexesHandlesRegexAndNeverURIs() async throws {
-        let (keyring, _) = try await Self.makeUnlockedKeyring(accountID: "acct-regex")
-        let plain = PlaintextCipher(
-            id: "c-regex",
-            type: .login,
-            name: "Regex Login",
-            login: PlaintextLogin(
-                username: "alice",
-                password: "pw",
-                uris: [
-                    PlaintextUri(uri: #"^https://[a-z]+\.corp\.example\.com/login$"#, match: .regex),
-                    PlaintextUri(uri: "https://never.example.com", match: .never),
-                ]
-            )
-        )
-        let encrypted = try await keyring.encryptCipher(accountID: "acct-regex", plaintext: plain)
-        let entries = try await keyring.computeCipherBlindIndexes(
-            accountID: "acct-regex",
-            payload: encrypted.payload,
-            encCipherKey: encrypted.encCipherKey,
-            organizationID: nil
-        )
-        let expectedSentinel = try await keyring.blindTokens(
-            accountID: "acct-regex",
-            scope: .regexURI,
-            values: [BlindIndex.regexSentinelValue]
-        )
-        #expect(entries.contains { $0.scope == .regexURI && $0.tokenHash == expectedSentinel[0] })
-        #expect(!entries.contains { $0.scope == .domain })
     }
 
     // MARK: - Concurrent Batch Summary Decryption & Lock Race Safety

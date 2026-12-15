@@ -40,9 +40,6 @@ public final class TransferViewModel {
 
     public func refreshJobs(accountID: String) async {
         _ = accountID
-        if let fileService = core as? any TransferExportServicing {
-            _ = await fileService.sweepInterruptedExportFiles()
-        }
     }
 
     func prepareReview(accountID: String, data: Data) async throws {
@@ -295,24 +292,13 @@ public final class TransferViewModel {
         }
     }
 
-    /// Releases and removes a single-owner staged export file.
+    /// Releases and securely deletes a staged export file.
     public func releaseExportFile(_ file: TransferExportFile? = nil) {
         guard let target = file ?? activeExportFile else { return }
         if activeExportFile?.id == target.id {
             activeExportFile = nil
         }
         TransferFileHandoff.secureDelete(at: target.fileURL)
-        if let fileService = core as? any TransferExportServicing {
-            let id = target.id
-            Task { await fileService.releaseExportFile(id: id) }
-        }
-    }
-
-    /// Sweeps any interrupted temporary export files left by a prior terminated process.
-    @discardableResult
-    public func sweepInterruptedExports() async -> Int {
-        guard let fileService = core as? any TransferExportServicing else { return 0 }
-        return await fileService.sweepInterruptedExportFiles()
     }
 
     /// Cooperatively cancels any in-flight export and releases buffered export bytes or staged files immediately.

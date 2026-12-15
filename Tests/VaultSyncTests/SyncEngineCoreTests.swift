@@ -397,8 +397,9 @@ struct SyncEngineCoreTests {
         let (outcome1, outcome2) = try await (first, second)
 
         #expect(await probe.maxConcurrent == 1)
-        // First call performs the full sync; second waits for it and short-circuits on identical revisionDate.
+        // Overlapping calls either share the single in-flight pull or short-circuit on unchanged revisionDate.
         #expect(await harness.api.syncCallCount() == 1)
-        #expect([outcome1.skippedUnchanged, outcome2.skippedUnchanged].filter { $0 }.count == 1)
+        #expect([outcome1.skippedUnchanged, outcome2.skippedUnchanged].contains(false))
+        #expect(outcome1.revisionDate != nil && outcome1.revisionDate == outcome2.revisionDate)
     }
 }

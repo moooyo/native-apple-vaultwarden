@@ -269,11 +269,7 @@ final class MacInteractionChecks {
         _ = try await syncModel.sync(accountID: accountID, forceFullSync: true)
         try require(syncModel.statusReport.headline == .upToDate, "Expected clean sync status after full sync.")
 
-        // 8. Legacy key upgrade.
-        let upgradeSummary = try await core.upgradeLegacyCipherKeys(accountID: accountID)
-        try require(upgradeSummary.upgradedCount == 1, "Expected legacy key upgrade count == 1.")
-
-        // 9. TransferViewModel: master-password-gated export.
+        // 8. TransferViewModel: master-password-gated export.
         let transferModel = TransferViewModel(core: core)
         transferModel.selectedExportFormat = .bitwardenJSON
         transferModel.exportMasterPassword = ""

@@ -43,8 +43,6 @@ public struct SyncBatch: Sendable, Equatable {
     public let classificationUpdates: [SyncCipherClassificationUpdate]
     public let deleteCipherIDs: [String]
     public let attachmentsByCipherID: [String: [AttachmentRow]]
-    /// When non-nil, replaces the account's complete Send listing cache.
-    public let sends: [SendResponse]?
     /// When non-nil, replaces the account's persisted Bitwarden equivalent-domain groups.
     public let equivalentDomains: [[String]]?
     public let syncState: SyncStateRow?
@@ -61,7 +59,6 @@ public struct SyncBatch: Sendable, Equatable {
         classificationUpdates: [SyncCipherClassificationUpdate] = [],
         deleteCipherIDs: [String] = [],
         attachmentsByCipherID: [String: [AttachmentRow]] = [:],
-        sends: [SendResponse]? = nil,
         equivalentDomains: [[String]]? = nil,
         syncState: SyncStateRow? = nil
     ) {
@@ -76,7 +73,6 @@ public struct SyncBatch: Sendable, Equatable {
         self.classificationUpdates = classificationUpdates
         self.deleteCipherIDs = deleteCipherIDs
         self.attachmentsByCipherID = attachmentsByCipherID
-        self.sends = sends
         self.equivalentDomains = equivalentDomains
         self.syncState = syncState
     }
@@ -87,8 +83,7 @@ enum InventoryTable: String, Sendable {
     case folder
 }
 
-/// Missing arrays never become replacement authority. Incremental fetches
-/// provide no inventory evidence, even if their individual item is valid.
+/// Missing arrays never become replacement authority.
 struct InventoryCoverage: Sendable {
     private let complete: Set<SyncResponse.Scope>
     private let accountID: String
@@ -102,7 +97,6 @@ struct InventoryCoverage: Sendable {
            response.droppedCollectionErrors.isEmpty { scopes.insert(.collections) }
         if scopes.contains(.collections), response.enumerated(.folders), response.droppedFolderErrors.isEmpty,
            response.hasCompleteCiphers, itemsReady { scopes.formUnion([.ciphers, .folders]) }
-        if response.hasCompleteSends { scopes.insert(.sends) }
         self.complete = scopes
         self.supportsDomains = !response.hasContinuation && response.domains != nil
     }
@@ -111,11 +105,10 @@ struct InventoryCoverage: Sendable {
         guard batch.accountID == accountID,
               batch.organizations == nil || complete.contains(.organizations),
               batch.collections == nil || complete.contains(.collections),
-              batch.sends == nil || complete.contains(.sends),
               batch.equivalentDomains == nil || supportsDomains,
               batch.deleteFolderIDs.isEmpty || complete.contains(.folders),
               batch.deleteCipherIDs.isEmpty || complete.contains(.ciphers),
-              batch.syncState?.lastRevisionDate == nil || complete.isSuperset(of: [.ciphers, .folders, .organizations, .collections, .sends]) else {
+              batch.syncState?.lastRevisionDate == nil || complete.isSuperset(of: [.ciphers, .folders, .organizations, .collections]) else {
             throw VaultStorageError.constraintViolation("Inventory coverage does not authorize this change")
         }
     }
@@ -123,15 +116,14 @@ struct InventoryCoverage: Sendable {
 
 extension VaultDatabase {
     /// Commits an entire `SyncBatch` (account, organizations, collections, folders,
-    /// ciphers, visibility/classification updates,
-    /// attachments, blind indexes, sends, and sync watermark) inside a single atomic
-    /// `BEGIN IMMEDIATE` transaction. Any failure rolls back the entire batch cleanly.
+    /// ciphers, visibility/classification updates, attachments, equivalent domains,
+    /// and sync watermark) inside a single atomic `BEGIN IMMEDIATE` transaction.
     func applySyncBatch(_ batch: SyncBatch, coverage: InventoryCoverage?) throws {
         if let coverage {
             try coverage.validate(batch)
         } else {
             guard batch.account == nil, batch.syncState == nil, batch.organizations == nil,
-                  batch.collections == nil, batch.sends == nil, batch.equivalentDomains == nil,
+                  batch.collections == nil, batch.equivalentDomains == nil,
                   batch.deleteFolderIDs.isEmpty, batch.deleteCipherIDs.isEmpty else {
                 throw VaultStorageError.constraintViolation("Incremental changes cannot replace an inventory")
             }
@@ -223,15 +215,6 @@ extension VaultDatabase {
                         try upsertAttachmentsInCurrentTransaction(rows)
                     }
                 }
-            }
-
-            if let sends = batch.sends {
-                _ = try cacheSendsInCurrentTransaction(
-                    sends,
-                    accountID: batch.accountID,
-                    update: .completeListing,
-                    ifUnchangedSince: nil
-                )
             }
 
             if let equivalentDomains = batch.equivalentDomains {

@@ -1,7 +1,7 @@
 # OpenVault Personal Online-First Simplification Plan
 
 **Date:** 2026-12-15
-**Status:** Completed (Phases 1–5 merged to `main`)
+**Status:** Completed (Phases 1–6 merged to `main`)
 
 OpenVault is a personal self-hosted Vaultwarden client for macOS, iOS, and iPadOS. Following the completed Option C simplification ([V5_SIMPLIFICATION.md](V5_SIMPLIFICATION.md)), this plan removes remaining enterprise/distributed-systems reliability machinery and low-value edge modules while preserving every core personal-vault feature and security boundary.
 
@@ -73,6 +73,12 @@ OpenVault is a personal self-hosted Vaultwarden client for macOS, iOS, and iPadO
 1. Slim `VaultCoreAPI` and `CipherBoundaryModels` while strictly preserving redacted `CipherSummary` list views and JIT secret decryption.
 2. Replace `LinearRegex` with Swift `Regex`, remove `COSEEncrypt0` (Type 7 read-only fallback), and reduce `MotionComponents` / `VaultMotion` to lightweight native SwiftUI transitions.
 3. Rewrite `docs/ARCHITECTURE.md` and `README.md` to match the simplified implementation and archive superseded V4/V5 proposals under `docs/archive/`.
+
+### Phase 6 — Post-Review Dead-Code Cleanup & Structural Slimming
+
+1. Remove dead blind-index token generation (`BlindIndexKey`, `BlindIndexScope`, `VaultKeyring.blindTokens` / `computeCipherBlindIndexes`), unused `upgradeLegacyCipherKeys`, and legacy Type 0 / Type 1 / 32-byte `UserKey` / `CipherEnvelope` compatibility branches.
+2. Clean SignalR/Outbox leftovers in `SyncEngine` (`syncSingleCipher`, `managedProjections`, `publishIncrementalDiff`, `seedPublishedIdentitiesIfAbsent`, and per-cipher ABA generation maps) and delete `SendStore` + `send` / `send_cache_state` tables (17 active SQLCipher tables; Sends are online-only).
+3. Replace the global `TransferExportStagingRegistry` singleton and crash-sweep hooks with direct `0600` private temporary file staging (`TransferExportStaging`), slim `NonCooperativeWorkerPool` (FIFO bounded GCD executor without unused priority/budget enums), and split `VaultKeyring` (3 files) and `CipherBoundaryModels` (`CipherDetailModels` + `CipherEditModels`).
 
 ---
 

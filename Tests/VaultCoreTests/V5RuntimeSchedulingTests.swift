@@ -137,7 +137,7 @@ struct V5RuntimeSchedulingTests {
         let executed = OSAllocatedUnfairLock<[String]>(initialState: [])
 
         let holder = Task {
-            try await pool.run(priority: .interactive, budget: .memoryHeavyCompute, accountID: "acct-a") {
+            try await pool.run {
                 executed.withLock { $0.append("holder") }
                 barrier.signalEnteredAndWait()
                 return "holder-done"
@@ -146,19 +146,19 @@ struct V5RuntimeSchedulingTests {
         await barrier.waitUntilEntered()
 
         let waiter1 = Task {
-            try await pool.run(priority: .interactive, budget: .memoryHeavyCompute, accountID: "acct-a") {
+            try await pool.run {
                 executed.withLock { $0.append("waiter-1") }
                 return "w1"
             }
         }
         let waiter2 = Task {
-            try await pool.run(priority: .interactive, budget: .memoryHeavyCompute, accountID: "acct-a") {
+            try await pool.run {
                 executed.withLock { $0.append("waiter-2-SHOULD-NOT-RUN") }
                 return "w2"
             }
         }
         let waiter3 = Task {
-            try await pool.run(priority: .interactive, budget: .memoryHeavyCompute, accountID: "acct-a") {
+            try await pool.run {
                 executed.withLock { $0.append("waiter-3") }
                 return "w3"
             }
@@ -225,7 +225,7 @@ struct V5RuntimeSchedulingTests {
         let chunkBarrier = WorkerBarrier()
         let chunksCompleted = OSAllocatedUnfairLock<Int>(initialState: 0)
         let chunkedTask = Task {
-            try await pool.run(priority: .delivery, budget: .indexing, accountID: "acct-chunk") { context in
+            try await pool.run { context in
                 chunksCompleted.withLock { $0 += 1 }
                 chunkBarrier.signalEnteredAndWait()
                 try context.checkCancellation()
@@ -247,7 +247,7 @@ struct V5RuntimeSchedulingTests {
         let nonInterruptibleBarrier = WorkerBarrier()
         let finishedPrivately = OSAllocatedUnfairLock<Bool>(initialState: false)
         let runningTask = Task {
-            try await pool.run(priority: .delivery, budget: .memoryHeavyCompute, accountID: "acct-priv") {
+            try await pool.run {
                 nonInterruptibleBarrier.signalEnteredAndWait()
                 finishedPrivately.withLock { $0 = true }
                 return "obsolete-secret-result"
@@ -267,71 +267,20 @@ struct V5RuntimeSchedulingTests {
         #expect(pool.occupancy().active == 0)
     }
 
-    @Test("NonCooperativeWorkerPool schedules queued work strictly by priority: lifecycle > interactive > delivery > maintenance")
-    func workerPoolPriorityOrdering() async throws {
-        let pool = NonCooperativeWorkerPool(
-            maxConcurrency: 1,
-            label: "dev.moooyo.openvault.v5.priority.test"
-        )
-        let barrier = WorkerBarrier()
-        let order = OSAllocatedUnfairLock<[NonCooperativeWorkerPool.Priority]>(initialState: [])
-
-        let holder = Task {
-            try await pool.run(priority: .interactive, budget: .memoryHeavyCompute) {
-                barrier.signalEnteredAndWait()
-            }
-        }
-        await barrier.waitUntilEntered()
-
-        // Submit in reverse priority order while slot is occupied.
-        let submissions: [NonCooperativeWorkerPool.Priority] = [
-            .maintenance,
-            .delivery,
-            .interactive,
-            .lifecycle,
-        ]
-        var tasks: [Task<Void, Error>] = []
-        for priority in submissions {
-            tasks.append(Task {
-                try await pool.run(priority: priority, budget: .memoryHeavyCompute, accountID: "acct-p") {
-                    order.withLock { $0.append(priority) }
-                }
-            })
-        }
-
-        let allQueued = await waitForCondition { pool.occupancy().queued == 4 }
-        #expect(allQueued)
-
-        barrier.open()
-        try await holder.value
-        for task in tasks {
-            try await task.value
-        }
-
-        let observed = order.withLock { $0 }
-        #expect(observed == [.lifecycle, .interactive, .delivery, .maintenance])
-    }
-
-    @Test("NonCooperativeWorkerPool remains leak-free under concurrent cancellation, errors, and multi-account stress")
+    @Test("NonCooperativeWorkerPool remains leak-free under concurrent cancellation and errors")
     func workerPoolConcurrentCancellationStress() async {
         let pool = NonCooperativeWorkerPool(
             maxConcurrency: 3,
             label: "dev.moooyo.openvault.v5.stress.test"
         )
-        let priorities = NonCooperativeWorkerPool.Priority.allCases
-        let budgets = NonCooperativeWorkerPool.ResourceBudget.allCases
-        let accounts = ["acct-1", "acct-2", "acct-3"]
 
         var tasks: [(index: Int, shouldCancel: Bool, shouldFail: Bool, task: Task<Int, Error>)] = []
         for idx in 0..<60 {
-            let priority = priorities[idx % priorities.count]
-            let budget = budgets[(idx / 2) % budgets.count]
-            let account = accounts[idx % accounts.count]
             let shouldCancel = idx.isMultiple(of: 3)
             let shouldFail = !shouldCancel && idx.isMultiple(of: 7)
 
             let task = Task<Int, Error> {
-                try await pool.run(priority: priority, budget: budget, accountID: account) { ctx in
+                try await pool.run { ctx in
                     for _ in 0..<3 {
                         try ctx.checkCancellation()
                         Thread.sleep(forTimeInterval: 0.002)

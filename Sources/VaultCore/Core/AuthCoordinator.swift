@@ -333,7 +333,7 @@ extension VaultContainer {
                 userKey = preUnwrappedUserKey.isolatedCopy()
             } else {
                 do {
-                    userKey = try await computePool.run(accountID: accountID) {
+                    userKey = try await computePool.run {
                         try Self.deriveAndUnwrapUserKey(
                             password: password,
                             email: effectiveEmail,
@@ -661,7 +661,7 @@ extension VaultContainer {
 
             let userKey: SymmetricCryptoKey
             do {
-                userKey = try await computePool.run(accountID: accountID) {
+                userKey = try await computePool.run {
                     try Self.deriveAndUnwrapUserKey(
                         password: password,
                         email: email,
@@ -1057,7 +1057,6 @@ extension VaultContainer {
         await writeOnlyBox.deleteKeyPair(accountID: accountID)
         await snapshotStore?.deleteSnapshot(accountID: accountID)
         await eventInbox?.clearAccount(accountID: accountID)
-        _ = TransferExportStagingRegistry.shared.releaseAll(accountID: accountID)
         if let server = sshAgentServer {
             await server.approvalCache.clear(accountID: accountID)
         }
@@ -1255,7 +1254,7 @@ extension VaultContainer {
         let accountRow = try await requireAccountRow(accountID: accountID)
         let (kdfParameters, email, protectedUserKey, _, _) = try await loadUnlockMaterials(for: accountRow)
 
-        try await computePool.run(accountID: accountID) {
+        try await computePool.run {
             let masterKey: SecretBox
             do {
                 masterKey = try KDF.deriveMasterKey(

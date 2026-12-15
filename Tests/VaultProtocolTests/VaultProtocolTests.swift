@@ -857,7 +857,6 @@ struct AppConstantsAndSecurityTests {
         #expect(EmergencyAccessType.takeover.rawValue == 1)
         #expect(EmergencyAccessStatus.recoveryApproved.rawValue == 4)
         #expect(TimeoutAction.signOut.rawValue == "signOut")
-        #expect(BlindIndexScope.etldPlusOne.rawValue == "etldPlusOne")
         #expect(VaultScope.trashed.rawValue == "trashed")
 
         let enc = try sampleEnc("send")

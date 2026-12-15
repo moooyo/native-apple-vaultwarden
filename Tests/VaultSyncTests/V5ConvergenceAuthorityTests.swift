@@ -9,7 +9,7 @@ struct V5ConvergenceAuthorityTests {
         try await h.database.upsertAccount(AccountRow(id: h.accountID, encUserKey: h.protectedUserKey.stringValue))
         try await h.database.upsertSession(AccountSessionRow(accountID: h.accountID, sessionID: h.lease.sessionID))
         return SyncEngine(api: h.api, database: h.database, keyring: h.keyring,
-                          managedProjections: true, boundSubject: h.accountID)
+                          publishIdentitiesOnPull: false, boundSubject: h.accountID)
     }
 
     @Test(arguments: ["missing", "null", "empty", "invalid"])

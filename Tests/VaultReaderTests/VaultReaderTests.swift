@@ -552,8 +552,6 @@ struct VaultReaderTests {
         defer { Task { await fixture.cleanup() } }
 
         let totalCount = 1_500
-        let blindKey = try BlindIndexKey(derivingFrom: fixture.userKey)
-        defer { blindKey.erase() }
 
         let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
         let sharedPassword = try SymmetricCrypto.encrypt("pw-1500", using: fixture.userKey)

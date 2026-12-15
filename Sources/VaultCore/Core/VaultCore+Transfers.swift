@@ -95,7 +95,7 @@ extension VaultContainer {
 
         let result: TransferImportResult
         do {
-            result = try await computePool.run(priority: .maintenance, accountID: accountID) {
+            result = try await computePool.run {
                 try TransferEngine.importData(
                     data,
                     format: format,

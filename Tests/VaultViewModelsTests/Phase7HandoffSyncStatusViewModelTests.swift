@@ -157,7 +157,6 @@ private actor Phase7SyncMockCore: VaultCoreServicing {
     func exportVault(accountID: String, masterPassword: String, format: TransferExportFormat, exportPassword: String?) async throws -> TransferExportPayload {
         try await base.exportVault(accountID: accountID, masterPassword: masterPassword, format: format, exportPassword: exportPassword)
     }
-    func upgradeLegacyCipherKeys(accountID: String) async throws -> CipherKeyUpgradeSummary { try await base.upgradeLegacyCipherKeys(accountID: accountID) }
     func generatorHistory(accountID: String) async throws -> [GeneratorHistoryItem] { try await base.generatorHistory(accountID: accountID) }
     func recordGeneratedSecret(accountID: String, value: String) async throws { try await base.recordGeneratedSecret(accountID: accountID, value: value) }
     func clearGeneratorHistory(accountID: String) async throws { try await base.clearGeneratorHistory(accountID: accountID) }

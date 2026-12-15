@@ -126,49 +126,4 @@ struct Phase0CryptoAndCodecTests {
         #expect((keyA == keyB) == false)
         #expect((keyB == keyA) == false)
     }
-
-    @Test("BlindIndexKey.== returns false for erased keys and token(scope:value:) throws CryptoError.keyErased")
-    func blindIndexKeyEqualityAndTokenAfterErase() throws {
-        let symA = try SymmetricCryptoKey.random()
-        let symB = try SymmetricCryptoKey.random()
-        defer {
-            symA.erase()
-            symB.erase()
-        }
-
-        let biA = try BlindIndexKey(derivingFrom: symA)
-        let biACopy = biA.isolatedCopy()
-        let biB = try BlindIndexKey(derivingFrom: symB)
-        defer { biACopy.erase() }
-
-        #expect(biA == biA)
-        #expect(biA == biACopy)
-        #expect(biA != biB)
-
-        let expectedToken = try biA.token(scope: "domain", value: "example.com")
-        #expect(expectedToken.count == 16)
-        #expect(try biACopy.token(scope: "domain", value: "example.com") == expectedToken)
-
-        // Erase biA: equality must be false against itself and live copies, and token() must throw keyErased.
-        biA.erase()
-        #expect(biA.isErased)
-        #expect((biA == biA) == false)
-        #expect((biA == biACopy) == false)
-        #expect((biACopy == biA) == false)
-        #expect(throws: CryptoError.keyErased) {
-            _ = try biA.token(scope: "domain", value: "example.com")
-        }
-
-        // Isolated copy remains functional.
-        #expect(try biACopy.token(scope: "domain", value: "example.com") == expectedToken)
-
-        // Erase biB: two erased BlindIndexKeys must never compare equal.
-        biB.erase()
-        #expect(biB.isErased)
-        #expect((biA == biB) == false)
-        #expect((biB == biA) == false)
-        #expect(throws: CryptoError.keyErased) {
-            _ = try biB.token(scope: "domain", value: "example.com")
-        }
-    }
 }

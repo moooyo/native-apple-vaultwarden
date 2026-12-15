@@ -40,8 +40,8 @@ public struct TransferExportPipelineMetrics: Codable, Sendable, Equatable {
 ///
 /// The file is written with owner-only (`0600`) permissions and complete file protection, and is
 /// only exposed after the full export completes and its pinned source context is re-verified.
-/// Exactly one owner holds this handle and must release it via `TransferExportServicing.releaseExportFile(id:)`
-/// (or `TransferFileHandoff.secureDelete(at:)`) once the handoff finishes, cancels, or deactivates.
+/// The owner must delete it via `TransferFileHandoff.secureDelete(at:)` once the handoff finishes,
+/// cancels, or deactivates.
 public struct TransferExportFile: Sendable, Equatable, Identifiable {
     public let id: UUID
     public let fileURL: URL
@@ -101,7 +101,7 @@ public extension TransferExportFormat {
     }
 }
 
-/// Narrow capability protocol for bounded, protected-file vault export handoff and cleanup.
+/// Narrow capability protocol for protected-file vault export handoff.
 public protocol TransferExportServicing: Sendable {
     func exportVaultToFile(
         accountID: String,
@@ -109,11 +109,6 @@ public protocol TransferExportServicing: Sendable {
         format: TransferExportFormat,
         exportPassword: String?
     ) async throws -> TransferExportFile
-
-    func releaseExportFile(id: UUID) async
-
-    @discardableResult
-    func sweepInterruptedExportFiles() async -> Int
 }
 
 /// Bounded-buffer private file handoff and secure deletion utilities shared by Core and platform bridges.
