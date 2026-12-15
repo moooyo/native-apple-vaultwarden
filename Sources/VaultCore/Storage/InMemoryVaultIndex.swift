@@ -166,19 +166,52 @@ public struct SearchIndexOverviewStats: Sendable, Equatable {
     public let recentActiveSummaries: [CipherSummary]
 }
 
-/// Per-account unlocked in-memory summary and search index.
+/// Reference-backed mutable storage for an account's unlocked in-memory summary & search index.
 ///
-/// Built lazily from SQLCipher while unlocked, updated incrementally via `contentHash` diffs
-/// whenever the account's committed source revision advances, and wiped immediately on lock,
-/// sign-out, account removal, or server relocation. No decrypted search data is ever written
-/// to a secondary disk database.
-public struct InMemoryVaultIndex: Sendable {
+/// Designed for exclusive ownership by an `AccountRuntime` actor (or CoW-guarded ownership by
+/// `InMemoryVaultIndex`) to eliminate copy-on-write Dictionary doubling on incremental deltas.
+/// Maintains O(1) overview counters and two warm pre-sorted views (`(.name, sortPinnedFirst: true)`
+/// and `(.modifiedDate, sortPinnedFirst: false)`) updated via O(log N) binary-search insert/remove
+/// for small deltas (`<= max(16, count / 8)`).
+public final class InMemoryVaultIndexStore: @unchecked Sendable {
     public private(set) var entries: [String: CipherSearchIndexEntry] = [:]
     public private(set) var indexRevision: Int64 = 0
     public let cursorNamespace: String
 
+    // O(1) incrementally maintained overview counters
+    private var totalActiveCount: Int = 0
+    private var pinnedCount: Int = 0
+    private var codesCount: Int = 0
+    private var unfiledCount: Int = 0
+    private var archivedCount: Int = 0
+    private var trashedCount: Int = 0
+    private var typeCounts: [CipherType: Int] = [:]
+    private var activeCountByFolder: [String: Int] = [:]
+
+    // Warm pre-sorted views
+    private var viewNamePinnedFirst: [CipherSearchIndexEntry] = []
+    private var viewModifiedDate: [CipherSearchIndexEntry] = []
+
     public init(cursorNamespace: String = UUID().uuidString) {
         self.cursorNamespace = cursorNamespace
+    }
+
+    /// Creates an independent deep copy of this store (preserving `cursorNamespace` and `indexRevision`).
+    public func copy() -> InMemoryVaultIndexStore {
+        let clone = InMemoryVaultIndexStore(cursorNamespace: cursorNamespace)
+        clone.entries = entries
+        clone.indexRevision = indexRevision
+        clone.totalActiveCount = totalActiveCount
+        clone.pinnedCount = pinnedCount
+        clone.codesCount = codesCount
+        clone.unfiledCount = unfiledCount
+        clone.archivedCount = archivedCount
+        clone.trashedCount = trashedCount
+        clone.typeCounts = typeCounts
+        clone.activeCountByFolder = activeCountByFolder
+        clone.viewNamePinnedFirst = viewNamePinnedFirst
+        clone.viewModifiedDate = viewModifiedDate
+        return clone
     }
 
     public var count: Int { entries.count }
@@ -187,76 +220,124 @@ public struct InMemoryVaultIndex: Sendable {
         entries[cipherID]?.contentHash
     }
 
-    public mutating func apply(
-        upserts: [CipherSearchIndexEntry],
-        removingCipherIDs: [String] = []
+    /// Applies an incremental delta of upserted entries and deleted cipher IDs in place.
+    ///
+    /// Maintains all overview counters in O(delta) and updates both pre-sorted warm views using
+    /// O(log N) binary-search insert/remove when `deltaSize <= max(16, count / 8)`, falling back
+    /// to a single O(N log N) rebuild for large bulk deltas.
+    public func applyDelta(
+        upserted: [CipherSearchIndexEntry],
+        deletedIDs: [String] = []
     ) {
-        guard !upserts.isEmpty || !removingCipherIDs.isEmpty else { return }
-        for id in removingCipherIDs {
-            entries.removeValue(forKey: id)
+        guard !upserted.isEmpty || !deletedIDs.isEmpty else { return }
+
+        // Deduplicate upserts preserving last entry per cipherID so views never hold duplicates.
+        let normalizedUpserts: [CipherSearchIndexEntry]
+        if upserted.count <= 1 {
+            normalizedUpserts = upserted
+        } else {
+            var order: [String] = []
+            order.reserveCapacity(upserted.count)
+            var latestByID: [String: CipherSearchIndexEntry] = [:]
+            latestByID.reserveCapacity(upserted.count)
+            for entry in upserted {
+                if latestByID[entry.cipherID] == nil {
+                    order.append(entry.cipherID)
+                }
+                latestByID[entry.cipherID] = entry
+            }
+            normalizedUpserts = order.compactMap { latestByID[$0] }
         }
-        for entry in upserts {
-            entries[entry.cipherID] = entry
+
+        let deltaSize = deletedIDs.count + normalizedUpserts.count
+        let incrementalThreshold = max(16, entries.count / 8)
+        let useIncrementalViews = !entries.isEmpty && deltaSize <= incrementalThreshold
+
+        if useIncrementalViews {
+            for id in deletedIDs {
+                guard let old = entries.removeValue(forKey: id) else { continue }
+                adjustCounters(for: old, delta: -1)
+                Self.removeEntry(old, from: &viewNamePinnedFirst, comesBefore: Self.comesBeforeNamePinnedFirst)
+                Self.removeEntry(old, from: &viewModifiedDate, comesBefore: Self.comesBeforeModifiedDate)
+            }
+
+            for entry in normalizedUpserts {
+                if let old = entries[entry.cipherID] {
+                    adjustCounters(for: old, delta: -1)
+                    Self.removeEntry(old, from: &viewNamePinnedFirst, comesBefore: Self.comesBeforeNamePinnedFirst)
+                    Self.removeEntry(old, from: &viewModifiedDate, comesBefore: Self.comesBeforeModifiedDate)
+                }
+                entries[entry.cipherID] = entry
+                adjustCounters(for: entry, delta: 1)
+                Self.insertEntry(entry, into: &viewNamePinnedFirst, comesBefore: Self.comesBeforeNamePinnedFirst)
+                Self.insertEntry(entry, into: &viewModifiedDate, comesBefore: Self.comesBeforeModifiedDate)
+            }
+        } else {
+            for id in deletedIDs {
+                guard let old = entries.removeValue(forKey: id) else { continue }
+                adjustCounters(for: old, delta: -1)
+            }
+            for entry in normalizedUpserts {
+                if let old = entries[entry.cipherID] {
+                    adjustCounters(for: old, delta: -1)
+                }
+                entries[entry.cipherID] = entry
+                adjustCounters(for: entry, delta: 1)
+            }
+            let values = Array(entries.values)
+            viewNamePinnedFirst = values.sorted(by: Self.comesBeforeNamePinnedFirst)
+            viewModifiedDate = values.sorted(by: Self.comesBeforeModifiedDate)
         }
+
         indexRevision &+= 1
     }
 
-    public mutating func clear() {
+    public func clear() {
         entries.removeAll(keepingCapacity: false)
+        totalActiveCount = 0
+        pinnedCount = 0
+        codesCount = 0
+        unfiledCount = 0
+        archivedCount = 0
+        trashedCount = 0
+        typeCounts.removeAll(keepingCapacity: false)
+        activeCountByFolder.removeAll(keepingCapacity: false)
+        viewNamePinnedFirst.removeAll(keepingCapacity: false)
+        viewModifiedDate.removeAll(keepingCapacity: false)
         indexRevision &+= 1
     }
 
+    /// Returns overview statistics directly from O(1) incremental counters and the leading prefix
+    /// of the warm pre-sorted views with zero full-vault sort.
     public func overviewStats(previewLimit: Int = 20) -> SearchIndexOverviewStats {
-        var totalActive = 0
-        var pinnedCount = 0
-        var codesCount = 0
-        var unfiledCount = 0
-        var archivedCount = 0
-        var trashedCount = 0
-        var typeCounts: [CipherType: Int] = [:]
-        var activeCountByFolder: [String: Int] = [:]
-        var activeEntries: [CipherSearchIndexEntry] = []
-        var pinnedEntries: [CipherSearchIndexEntry] = []
+        let boundedLimit = max(0, previewLimit)
 
-        for entry in entries.values {
-            switch entry.scope {
-            case .trashed:
-                trashedCount += 1
-            case .archived:
-                archivedCount += 1
-            case .active, .all:
-                totalActive += 1
-                typeCounts[entry.cipherType, default: 0] += 1
-                if entry.favorite {
-                    pinnedCount += 1
-                    pinnedEntries.append(entry)
+        var pinnedSummaries: [CipherSummary] = []
+        if boundedLimit > 0 && pinnedCount > 0 {
+            pinnedSummaries.reserveCapacity(min(boundedLimit, pinnedCount))
+            for entry in viewNamePinnedFirst {
+                // In `viewNamePinnedFirst`, all `favorite == true` entries strictly precede `favorite == false`.
+                if !entry.favorite { break }
+                if entry.scope == .active || entry.scope == .all {
+                    pinnedSummaries.append(entry.toSummary())
+                    if pinnedSummaries.count >= boundedLimit { break }
                 }
-                if entry.hasTOTP {
-                    codesCount += 1
-                }
-                if let folderID = entry.folderID, !folderID.isEmpty {
-                    activeCountByFolder[folderID, default: 0] += 1
-                } else {
-                    unfiledCount += 1
-                }
-                activeEntries.append(entry)
             }
         }
 
-        pinnedEntries.sort { lhs, rhs in
-            if lhs.nameFolded != rhs.nameFolded { return lhs.nameFolded < rhs.nameFolded }
-            return lhs.cipherID < rhs.cipherID
-        }
-        activeEntries.sort { lhs, rhs in
-            let lEpoch = lhs.revisionDate.timeIntervalSince1970
-            let rEpoch = rhs.revisionDate.timeIntervalSince1970
-            if lEpoch != rEpoch { return lEpoch > rEpoch }
-            return lhs.cipherID < rhs.cipherID
+        var recentActiveSummaries: [CipherSummary] = []
+        if boundedLimit > 0 && totalActiveCount > 0 {
+            recentActiveSummaries.reserveCapacity(min(boundedLimit, totalActiveCount))
+            for entry in viewModifiedDate {
+                if entry.scope == .active || entry.scope == .all {
+                    recentActiveSummaries.append(entry.toSummary())
+                    if recentActiveSummaries.count >= boundedLimit { break }
+                }
+            }
         }
 
-        let boundedLimit = max(0, previewLimit)
         return SearchIndexOverviewStats(
-            totalActiveCount: totalActive,
+            totalActiveCount: totalActiveCount,
             pinnedCount: pinnedCount,
             codesCount: codesCount,
             unfiledCount: unfiledCount,
@@ -264,8 +345,8 @@ public struct InMemoryVaultIndex: Sendable {
             trashedCount: trashedCount,
             typeCounts: typeCounts,
             activeCountByFolder: activeCountByFolder,
-            pinnedSummaries: pinnedEntries.prefix(boundedLimit).map { $0.toSummary() },
-            recentActiveSummaries: activeEntries.prefix(boundedLimit).map { $0.toSummary() }
+            pinnedSummaries: pinnedSummaries,
+            recentActiveSummaries: recentActiveSummaries
         )
     }
 
@@ -275,7 +356,7 @@ public struct InMemoryVaultIndex: Sendable {
     ) throws -> SummaryPageResponse {
         let trimmedQuery = request.searchQuery?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let isSearch = !trimmedQuery.isEmpty
-        let fingerprint = Self.queryFingerprint(
+        let fingerprint = InMemoryVaultIndex.queryFingerprint(
             namespace: cursorNamespace,
             request: request,
             trimmedQuery: trimmedQuery
@@ -302,10 +383,8 @@ public struct InMemoryVaultIndex: Sendable {
 
         let limit = min(max(request.limit, 1), SummaryQueryRequest.maximumPageSize)
 
-        let filtered = entries.values.filter { matchesFilters($0, request: request) }
-
         if isSearch {
-            let tokens = Self.searchTokens(from: trimmedQuery)
+            let tokens = InMemoryVaultIndex.searchTokens(from: trimmedQuery)
             guard !tokens.isEmpty else {
                 return SummaryPageResponse(
                     items: [],
@@ -317,9 +396,9 @@ public struct InMemoryVaultIndex: Sendable {
             }
 
             var scored: [(entry: CipherSearchIndexEntry, score: Int)] = []
-            scored.reserveCapacity(min(filtered.count, 64))
-            for entry in filtered {
-                if let score = Self.relevanceScore(entry: entry, tokens: tokens) {
+            scored.reserveCapacity(min(entries.count, 64))
+            for entry in entries.values where matchesFilters(entry, request: request) {
+                if let score = InMemoryVaultIndex.relevanceScore(entry: entry, tokens: tokens) {
                     scored.append((entry, score))
                 }
             }
@@ -371,17 +450,42 @@ public struct InMemoryVaultIndex: Sendable {
             )
         }
 
-        // Browse query (no search terms)
-        let sorted = filtered.sorted { lhs, rhs in
-            Self.browseComesBefore(lhs, rhs, sortOrder: request.sortOrder, sortPinnedFirst: request.sortPinnedFirst)
+        // Browse query (no search terms): reuse warm pre-sorted views when sort order matches.
+        let sorted: [CipherSearchIndexEntry]
+        if request.sortOrder == .name && request.sortPinnedFirst {
+            if Self.hasNoFilters(request) {
+                sorted = viewNamePinnedFirst
+            } else {
+                sorted = viewNamePinnedFirst.filter { matchesFilters($0, request: request) }
+            }
+        } else if request.sortOrder == .modifiedDate && !request.sortPinnedFirst {
+            if Self.hasNoFilters(request) {
+                sorted = viewModifiedDate
+            } else {
+                sorted = viewModifiedDate.filter { matchesFilters($0, request: request) }
+            }
+        } else {
+            let filtered = entries.values.filter { matchesFilters($0, request: request) }
+            sorted = filtered.sorted { lhs, rhs in
+                Self.browseComesBefore(
+                    lhs,
+                    rhs,
+                    sortOrder: request.sortOrder,
+                    sortPinnedFirst: request.sortPinnedFirst
+                )
+            }
         }
         let total = sorted.count
 
+        // Locate keyset cursor via O(log N) binary search over the monotonic keyset predicate.
         let startIndex: Int
         if case let .keyset(cursorFavorite, cursorName, cursorEpoch, cursorTypeRaw, cursorID) = activePosition {
-            startIndex = sorted.firstIndex { entry in
-                Self.entryComesAfterKeyset(
-                    entry,
+            var lo = 0
+            var hi = total
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                if Self.entryComesAfterKeyset(
+                    sorted[mid],
                     cursorFavorite: cursorFavorite,
                     cursorName: cursorName,
                     cursorEpoch: cursorEpoch,
@@ -389,8 +493,13 @@ public struct InMemoryVaultIndex: Sendable {
                     cursorID: cursorID,
                     sortOrder: request.sortOrder,
                     sortPinnedFirst: request.sortPinnedFirst
-                )
-            } ?? total
+                ) {
+                    hi = mid
+                } else {
+                    lo = mid + 1
+                }
+            }
+            startIndex = lo
         } else {
             if activePosition != nil { didRestart = true }
             startIndex = 0
@@ -426,7 +535,114 @@ public struct InMemoryVaultIndex: Sendable {
         )
     }
 
-    // MARK: - Filtering, Ranking & Ordering
+    // MARK: - Private Incremental Counter & Sorted View Helpers
+
+    private func adjustCounters(for entry: CipherSearchIndexEntry, delta: Int) {
+        switch entry.scope {
+        case .trashed:
+            trashedCount += delta
+        case .archived:
+            archivedCount += delta
+        case .active, .all:
+            totalActiveCount += delta
+            let nextTypeCount = (typeCounts[entry.cipherType] ?? 0) + delta
+            if nextTypeCount > 0 {
+                typeCounts[entry.cipherType] = nextTypeCount
+            } else {
+                typeCounts.removeValue(forKey: entry.cipherType)
+            }
+            if entry.favorite {
+                pinnedCount += delta
+            }
+            if entry.hasTOTP {
+                codesCount += delta
+            }
+            if let folderID = entry.folderID, !folderID.isEmpty {
+                let nextFolderCount = (activeCountByFolder[folderID] ?? 0) + delta
+                if nextFolderCount > 0 {
+                    activeCountByFolder[folderID] = nextFolderCount
+                } else {
+                    activeCountByFolder.removeValue(forKey: folderID)
+                }
+            } else {
+                unfiledCount += delta
+            }
+        }
+    }
+
+    private static func comesBeforeNamePinnedFirst(
+        _ lhs: CipherSearchIndexEntry,
+        _ rhs: CipherSearchIndexEntry
+    ) -> Bool {
+        if lhs.favorite != rhs.favorite {
+            return lhs.favorite && !rhs.favorite
+        }
+        if lhs.nameFolded != rhs.nameFolded {
+            return lhs.nameFolded < rhs.nameFolded
+        }
+        return lhs.cipherID < rhs.cipherID
+    }
+
+    private static func comesBeforeModifiedDate(
+        _ lhs: CipherSearchIndexEntry,
+        _ rhs: CipherSearchIndexEntry
+    ) -> Bool {
+        let lEpoch = lhs.revisionDate.timeIntervalSince1970
+        let rEpoch = rhs.revisionDate.timeIntervalSince1970
+        if lEpoch != rEpoch { return lEpoch > rEpoch }
+        return lhs.cipherID < rhs.cipherID
+    }
+
+    private static func lowerBound(
+        for target: CipherSearchIndexEntry,
+        in array: [CipherSearchIndexEntry],
+        comesBefore: (CipherSearchIndexEntry, CipherSearchIndexEntry) -> Bool
+    ) -> Int {
+        var lo = 0
+        var hi = array.count
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if comesBefore(array[mid], target) {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        return lo
+    }
+
+    private static func insertEntry(
+        _ entry: CipherSearchIndexEntry,
+        into array: inout [CipherSearchIndexEntry],
+        comesBefore: (CipherSearchIndexEntry, CipherSearchIndexEntry) -> Bool
+    ) {
+        let idx = lowerBound(for: entry, in: array, comesBefore: comesBefore)
+        array.insert(entry, at: idx)
+    }
+
+    private static func removeEntry(
+        _ entry: CipherSearchIndexEntry,
+        from array: inout [CipherSearchIndexEntry],
+        comesBefore: (CipherSearchIndexEntry, CipherSearchIndexEntry) -> Bool
+    ) {
+        let idx = lowerBound(for: entry, in: array, comesBefore: comesBefore)
+        if idx < array.count && array[idx].cipherID == entry.cipherID {
+            array.remove(at: idx)
+        } else if let fallback = array.firstIndex(where: { $0.cipherID == entry.cipherID }) {
+            array.remove(at: fallback)
+        }
+    }
+
+    private static func hasNoFilters(_ request: SummaryQueryRequest) -> Bool {
+        request.scope == .all
+            && request.typeFilter == nil
+            && request.folderID == nil
+            && !request.unfiledOnly
+            && !request.favoritesOnly
+            && !request.codesOnly
+            && request.organizationID == nil
+            && request.collectionID == nil
+    }
 
     private func matchesFilters(_ entry: CipherSearchIndexEntry, request: SummaryQueryRequest) -> Bool {
         if request.scope != .all, entry.scope != request.scope {
@@ -456,6 +672,136 @@ public struct InMemoryVaultIndex: Sendable {
         }
         return true
     }
+
+    fileprivate static func browseComesBefore(
+        _ lhs: CipherSearchIndexEntry,
+        _ rhs: CipherSearchIndexEntry,
+        sortOrder: SummarySortOrder,
+        sortPinnedFirst: Bool
+    ) -> Bool {
+        if sortPinnedFirst && lhs.favorite != rhs.favorite {
+            return lhs.favorite && !rhs.favorite
+        }
+        switch sortOrder {
+        case .name:
+            if lhs.nameFolded != rhs.nameFolded { return lhs.nameFolded < rhs.nameFolded }
+            return lhs.cipherID < rhs.cipherID
+        case .modifiedDate:
+            let lEpoch = lhs.revisionDate.timeIntervalSince1970
+            let rEpoch = rhs.revisionDate.timeIntervalSince1970
+            if lEpoch != rEpoch { return lEpoch > rEpoch }
+            return lhs.cipherID < rhs.cipherID
+        case .type:
+            if lhs.cipherType.rawValue != rhs.cipherType.rawValue {
+                return lhs.cipherType.rawValue < rhs.cipherType.rawValue
+            }
+            if lhs.nameFolded != rhs.nameFolded { return lhs.nameFolded < rhs.nameFolded }
+            return lhs.cipherID < rhs.cipherID
+        }
+    }
+
+    fileprivate static func entryComesAfterKeyset(
+        _ entry: CipherSearchIndexEntry,
+        cursorFavorite: Bool,
+        cursorName: String,
+        cursorEpoch: Double,
+        cursorTypeRaw: Int,
+        cursorID: String,
+        sortOrder: SummarySortOrder,
+        sortPinnedFirst: Bool
+    ) -> Bool {
+        if sortPinnedFirst {
+            if entry.favorite != cursorFavorite {
+                return !entry.favorite && cursorFavorite
+            }
+        }
+        switch sortOrder {
+        case .name:
+            if entry.nameFolded != cursorName { return entry.nameFolded > cursorName }
+            return entry.cipherID > cursorID
+        case .modifiedDate:
+            let epoch = entry.revisionDate.timeIntervalSince1970
+            if epoch != cursorEpoch { return epoch < cursorEpoch }
+            return entry.cipherID > cursorID
+        case .type:
+            if entry.cipherType.rawValue != cursorTypeRaw {
+                return entry.cipherType.rawValue > cursorTypeRaw
+            }
+            if entry.nameFolded != cursorName { return entry.nameFolded > cursorName }
+            return entry.cipherID > cursorID
+        }
+    }
+}
+
+/// Per-account unlocked in-memory summary and search index backed by `InMemoryVaultIndexStore`.
+///
+/// Built lazily from SQLCipher while unlocked, updated incrementally via committed cipher deltas
+/// or `contentHash` diffs whenever the account's committed source revision advances, and wiped
+/// immediately on lock, sign-out, account removal, or server relocation. No decrypted search data
+/// is ever written to a secondary disk database.
+public struct InMemoryVaultIndex: Sendable {
+    private var store: InMemoryVaultIndexStore
+
+    public init(cursorNamespace: String = UUID().uuidString) {
+        self.store = InMemoryVaultIndexStore(cursorNamespace: cursorNamespace)
+    }
+
+    init(store: InMemoryVaultIndexStore) {
+        self.store = store
+    }
+
+    public var entries: [String: CipherSearchIndexEntry] { store.entries }
+    public var indexRevision: Int64 { store.indexRevision }
+    public var cursorNamespace: String { store.cursorNamespace }
+    public var count: Int { store.count }
+
+    public func contentHash(for cipherID: String) -> Data? {
+        store.contentHash(for: cipherID)
+    }
+
+    func makeIsolatedStore() -> InMemoryVaultIndexStore {
+        store.copy()
+    }
+
+    private mutating func ensureUniqueStorage() {
+        if !isKnownUniquelyReferenced(&store) {
+            store = store.copy()
+        }
+    }
+
+    public mutating func apply(
+        upserts: [CipherSearchIndexEntry],
+        removingCipherIDs: [String] = []
+    ) {
+        applyDelta(upserted: upserts, deletedIDs: removingCipherIDs)
+    }
+
+    public mutating func applyDelta(
+        upserted: [CipherSearchIndexEntry],
+        deletedIDs: [String] = []
+    ) {
+        guard !upserted.isEmpty || !deletedIDs.isEmpty else { return }
+        ensureUniqueStorage()
+        store.applyDelta(upserted: upserted, deletedIDs: deletedIDs)
+    }
+
+    public mutating func clear() {
+        ensureUniqueStorage()
+        store.clear()
+    }
+
+    public func overviewStats(previewLimit: Int = 20) -> SearchIndexOverviewStats {
+        store.overviewStats(previewLimit: previewLimit)
+    }
+
+    public func querySummaries(
+        accountID: String,
+        request: SummaryQueryRequest
+    ) throws -> SummaryPageResponse {
+        try store.querySummaries(accountID: accountID, request: request)
+    }
+
+    // MARK: - Search Tokenization, Ranking & Query Fingerprinting
 
     static func searchTokens(from trimmedQuery: String) -> [String] {
         SearchTextFolding.fold(trimmedQuery)
@@ -499,65 +845,6 @@ public struct InMemoryVaultIndex: Sendable {
             totalScore += tokenBest
         }
         return totalScore
-    }
-
-    private static func browseComesBefore(
-        _ lhs: CipherSearchIndexEntry,
-        _ rhs: CipherSearchIndexEntry,
-        sortOrder: SummarySortOrder,
-        sortPinnedFirst: Bool
-    ) -> Bool {
-        if sortPinnedFirst && lhs.favorite != rhs.favorite {
-            return lhs.favorite && !rhs.favorite
-        }
-        switch sortOrder {
-        case .name:
-            if lhs.nameFolded != rhs.nameFolded { return lhs.nameFolded < rhs.nameFolded }
-            return lhs.cipherID < rhs.cipherID
-        case .modifiedDate:
-            let lEpoch = lhs.revisionDate.timeIntervalSince1970
-            let rEpoch = rhs.revisionDate.timeIntervalSince1970
-            if lEpoch != rEpoch { return lEpoch > rEpoch }
-            return lhs.cipherID < rhs.cipherID
-        case .type:
-            if lhs.cipherType.rawValue != rhs.cipherType.rawValue {
-                return lhs.cipherType.rawValue < rhs.cipherType.rawValue
-            }
-            if lhs.nameFolded != rhs.nameFolded { return lhs.nameFolded < rhs.nameFolded }
-            return lhs.cipherID < rhs.cipherID
-        }
-    }
-
-    private static func entryComesAfterKeyset(
-        _ entry: CipherSearchIndexEntry,
-        cursorFavorite: Bool,
-        cursorName: String,
-        cursorEpoch: Double,
-        cursorTypeRaw: Int,
-        cursorID: String,
-        sortOrder: SummarySortOrder,
-        sortPinnedFirst: Bool
-    ) -> Bool {
-        if sortPinnedFirst {
-            if entry.favorite != cursorFavorite {
-                return !entry.favorite && cursorFavorite
-            }
-        }
-        switch sortOrder {
-        case .name:
-            if entry.nameFolded != cursorName { return entry.nameFolded > cursorName }
-            return entry.cipherID > cursorID
-        case .modifiedDate:
-            let epoch = entry.revisionDate.timeIntervalSince1970
-            if epoch != cursorEpoch { return epoch < cursorEpoch }
-            return entry.cipherID > cursorID
-        case .type:
-            if entry.cipherType.rawValue != cursorTypeRaw {
-                return entry.cipherType.rawValue > cursorTypeRaw
-            }
-            if entry.nameFolded != cursorName { return entry.nameFolded > cursorName }
-            return entry.cipherID > cursorID
-        }
     }
 
     static func queryFingerprint(

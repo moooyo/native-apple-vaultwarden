@@ -97,7 +97,7 @@ extension VaultContainer {
         }
         defer { prepared.contentKey.erase() }
 
-        let encryptedTempURL = try Self.createPrivateAttachmentTempFile(prefix: "openvault-att-up")
+        let encryptedTempURL = try VaultCoreHelpers.createPrivateAttachmentTempFile(prefix: "openvault-att-up")
         defer {
             try? FileManager.default.removeItem(at: encryptedTempURL)
         }
@@ -181,8 +181,14 @@ extension VaultContainer {
         } catch {
             throw VaultCoreError.map(error)
         }
-        try await persistAuthoritativeAttachmentCipher(serverCipher, expected: existingRow, lease: lease)
-        await postVaultMutationRefresh(accountID: accountID, changedCipherIDs: [existingRow.id])
+        let delta = try await persistAuthoritativeAttachmentCipher(serverCipher, expected: existingRow, lease: lease)
+        await postVaultMutationRefresh(
+            accountID: accountID,
+            changedCipherIDs: [existingRow.id],
+            mutatedCipherTypes: CipherType(rawValue: existingRow.type).map { [$0] },
+            delta: delta,
+            lease: lease
+        )
         return try await cipherDetail(accountID: accountID, cipherID: existingRow.id)
     }
 
@@ -274,7 +280,7 @@ extension VaultContainer {
         }
         defer { resolved.contentKey.erase() }
 
-        let encryptedTempURL = try Self.createPrivateAttachmentTempFile(prefix: "openvault-att-dl-enc")
+        let encryptedTempURL = try VaultCoreHelpers.createPrivateAttachmentTempFile(prefix: "openvault-att-dl-enc")
         defer {
             try? FileManager.default.removeItem(at: encryptedTempURL)
         }
@@ -407,17 +413,24 @@ extension VaultContainer {
             fetchedCipher = nil
         }
 
+        let delta: CommittedCipherDelta
         if let serverCipher = fetchedCipher {
-            try await persistAuthoritativeAttachmentCipher(serverCipher, expected: existingRow, lease: lease)
+            delta = try await persistAuthoritativeAttachmentCipher(serverCipher, expected: existingRow, lease: lease)
         } else {
-            try await applyLocalAttachmentDeletion(
+            delta = try await applyLocalAttachmentDeletion(
                 existingRow: existingRow,
                 attachmentID: attachmentID,
                 lease: lease
             )
         }
 
-        await postVaultMutationRefresh(accountID: accountID, changedCipherIDs: [existingRow.id])
+        await postVaultMutationRefresh(
+            accountID: accountID,
+            changedCipherIDs: [existingRow.id],
+            mutatedCipherTypes: CipherType(rawValue: existingRow.type).map { [$0] },
+            delta: delta,
+            lease: lease
+        )
         return try await cipherDetail(accountID: accountID, cipherID: existingRow.id)
     }
 
@@ -454,11 +467,12 @@ extension VaultContainer {
         }
     }
 
+    @discardableResult
     func persistAuthoritativeAttachmentCipher(
         _ serverCipher: CipherResponse, expected: CipherRow, lease: AccountSessionLease
-    ) async throws {
+    ) async throws -> CommittedCipherDelta {
         let accountID = lease.accountID
-        try await commitAttachment(lease: lease, expected: expected) { db, latest in
+        return try await commitAttachment(lease: lease, expected: expected) { db, latest in
             guard serverCipher.id == latest.id,
                   serverCipher.key?.stringValue == expected.encCipherKey,
                   serverCipher.organizationId == expected.organizationID else {
@@ -474,27 +488,46 @@ extension VaultContainer {
                 payload.attachments = CipherPayload(from: serverCipher).attachments
                 updated = try Self.copyingCipherRow(latest, encBlob: Self.encodeCipherPayload(payload), revisionDate: latest.revisionDate)
             }
-            try db.upsertCiphers([updated])
-            try db.replaceAttachments(accountID: accountID, cipherID: latest.id, rows: attachments)
+            let applied = try db.upsertCiphersInCurrentTransaction([updated])
+            if !applied.isEmpty {
+                try db.replaceAttachments(accountID: accountID, cipherID: latest.id, rows: attachments)
+            }
+            return applied.first
         }
     }
 
     private func commitAttachment(
         lease: AccountSessionLease, expected: CipherRow,
-        mutation: @escaping @Sendable (isolated VaultDatabase, CipherRow) throws -> Void
-    ) async throws {
+        mutation: @escaping @Sendable (isolated VaultDatabase, CipherRow) throws -> CipherRow?
+    ) async throws -> CommittedCipherDelta {
         do {
-            try await mutationCoordinator(for: lease.accountID).run { [database] in
+            guard let runtime = existingAccountEngine(for: lease.accountID) else { throw VaultCoreError.locked }
+            return try await runtime.mutationCoordinator.run { [database] () async throws -> CommittedCipherDelta in
                 try await self.requireActiveLease(lease)
-                try await database.inTransaction { db in
+                let result = try await database.inTransaction { db -> (UInt64, CipherRow?, UInt64) in
+                    let prevRev = db.searchRequiredRevision(accountID: lease.accountID)
                     guard let latest = try db.cipher(id: expected.id, accountID: lease.accountID),
                           latest.id == expected.id,
                           latest.encCipherKey == expected.encCipherKey,
                           latest.organizationID == expected.organizationID else {
                         throw VaultCoreError.conflict("Attachment target changed. Sync to refresh the item.")
                     }
-                    try mutation(db, latest)
+                    let applied = try mutation(db, latest)
+                    let nextRev = db.searchRequiredRevision(accountID: lease.accountID)
+                    return (prevRev, applied, nextRev)
                 }
+                if let applied = result.1 {
+                    runtime.mutationLedger.recordCipherUpsert(
+                        id: applied.id,
+                        revisionOrderKey: RevisionTimestamp.orderingKey(applied.revisionDate)
+                    )
+                }
+                return CommittedCipherDelta(
+                    previousSearchRevision: result.0,
+                    committedSearchRevision: result.2,
+                    upsertedRows: result.1.map { [$0] } ?? [],
+                    deletedCipherIDs: []
+                )
             }
         } catch let error as VaultCoreError {
             throw error
@@ -505,7 +538,7 @@ extension VaultContainer {
 
     private func applyLocalAttachmentDeletion(
         existingRow: CipherRow, attachmentID: String, lease: AccountSessionLease
-    ) async throws {
+    ) async throws -> CommittedCipherDelta {
         try await commitAttachment(lease: lease, expected: existingRow) { db, latest in
             var payload = try latest.encBlob.map(CipherPayload.decode(from:)) ?? CipherPayload()
             if var attachments = payload.attachments {
@@ -513,8 +546,11 @@ extension VaultContainer {
                 payload.attachments = attachments.isEmpty ? nil : attachments
             }
             let updated = try Self.copyingCipherRow(latest, encBlob: Self.encodeCipherPayload(payload), revisionDate: latest.revisionDate)
-            try db.upsertCiphers([updated])
-            try db.deleteAttachment(id: attachmentID, cipherID: latest.id, accountID: lease.accountID)
+            let applied = try db.upsertCiphersInCurrentTransaction([updated])
+            if !applied.isEmpty {
+                try db.deleteAttachment(id: attachmentID, cipherID: latest.id, accountID: lease.accountID)
+            }
+            return applied.first
         }
     }
 
@@ -568,31 +604,6 @@ extension VaultContainer {
             encBlob: existing.encBlob,
             encCipherKey: existing.encCipherKey
         )
-    }
-
-    /// Creates an owner-only (`0o600`), non-symlink temporary file (`O_EXCL | O_NOFOLLOW | O_CLOEXEC`)
-    /// with `NSFileProtectionComplete` on iOS.
-    static func createPrivateAttachmentTempFile(prefix: String) throws -> URL {
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("\(prefix)-\(UUID().uuidString.lowercased()).tmp", isDirectory: false)
-        let fd = Darwin.open(
-            url.path,
-            O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
-            0o600
-        )
-        guard fd >= 0 else {
-            throw VaultCoreError.storage("Unable to create temporary file for attachment processing.")
-        }
-        _ = Darwin.close(fd)
-        #if os(iOS)
-        do {
-            try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: url.path)
-        } catch {
-            try? FileManager.default.removeItem(at: url)
-            throw VaultCoreError.storage("Could not protect the temporary encrypted file.")
-        }
-        #endif
-        return url
     }
 
     /// Strips directory components, NUL bytes, and control characters from an attachment filename

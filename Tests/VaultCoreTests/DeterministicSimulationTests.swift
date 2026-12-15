@@ -610,7 +610,7 @@ struct DeterministicSimulationTests {
         _ = await standaloneEngine.sessionActor.setState(.unlocked)
         #expect(standaloneEngine.sessionActor.matchesActiveLease(leaseLate) == true)
 
-        let emptyMeta = VaultContainer.SnapshotMetadataCache(folders: [], organizations: [], collections: [])
+        let emptyMeta = SnapshotMetadataCache(folders: [], organizations: [], collections: [])
         try await standaloneEngine.installMemoryIndex(
             InMemoryVaultIndex(),
             sourceRevision: 1,
@@ -1143,5 +1143,889 @@ struct DeterministicSimulationTests {
         }
 
         try await db.suspendAndClose()
+    }
+
+    // MARK: - DST-7: AccountMutationLedger vs In-Flight Pull
+
+    @Test("DST-7: In-flight api.sync() vs concurrent create, edit, hard-delete, folder create, and genuine server delete")
+    func accountMutationLedgerConcurrentPullDST() async throws {
+        actor PausedSyncAPI: VaultSyncAPI {
+            private let onSync: @Sendable (String, AccountSessionLease, Bool) async throws -> SyncResponse
+            private let onRev: @Sendable () -> RevisionDateResponse
+            init(
+                onRev: @escaping @Sendable () -> RevisionDateResponse,
+                onSync: @escaping @Sendable (String, AccountSessionLease, Bool) async throws -> SyncResponse
+            ) {
+                self.onRev = onRev
+                self.onSync = onSync
+            }
+            func revisionDate(accountID: String, lease: AccountSessionLease) async throws -> RevisionDateResponse {
+                onRev()
+            }
+            func sync(accountID: String, lease: AccountSessionLease, excludeDomains: Bool) async throws -> SyncResponse {
+                try await onSync(accountID, lease, excludeDomains)
+            }
+        }
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dst7-ledger-\(UUID().uuidString.lowercased())", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let db = try VaultDatabase(
+            databaseURL: dir.appendingPathComponent("vault.sqlite"),
+            passphrase: Data(repeating: 0x71, count: 32),
+            mode: .readWrite
+        )
+        let keyring = VaultKeyring()
+        let userKey = try SymmetricCryptoKey.random()
+        defer { userKey.erase() }
+        let wrapKey = try SymmetricCryptoKey.random()
+        defer { wrapKey.erase() }
+        let protectedUserKey = try SymmetricCrypto.encrypt(userKey.withCombinedBytes { Data($0) }, using: wrapKey)
+
+        let accountID = "acct-dst7"
+        let lease = AccountSessionLease(accountID: accountID, sessionID: UUID(), generation: 1)
+        try await keyring.unlock(accountID: accountID, userKey: userKey)
+        try await db.upsertAccount(AccountRow(id: accountID, email: "dst7@example.com", encUserKey: protectedUserKey.stringValue))
+        try await db.upsertSession(AccountSessionRow(accountID: accountID, sessionID: lease.sessionID))
+
+        let t1 = "2026-12-15T01:01:01.0050001Z"
+        let t2 = "2026-12-15T01:01:01.0050002Z"
+        let encEditOld = try SymmetricCrypto.encrypt("Old Title", using: userKey)
+        let encEditNew = try SymmetricCrypto.encrypt("New Title", using: userKey)
+        let encHardDel = try SymmetricCrypto.encrypt("To Delete", using: userKey)
+        let encServerDel = try SymmetricCrypto.encrypt("Server Deleted", using: userKey)
+        let encNewItem = try SymmetricCrypto.encrypt("Concurrent Created", using: userKey)
+        let encNewFolder = try SymmetricCrypto.encrypt("Concurrent Folder", using: userKey)
+        let encOldFolder = try SymmetricCrypto.encrypt("Server Deleted Folder", using: userKey)
+
+        @Sendable func makeCipherResponse(id: String, name: EncString, rev: String) throws -> CipherResponse {
+            let json = try JSONSerialization.data(withJSONObject: [
+                "Id": id,
+                "Type": CipherType.login.rawValue,
+                "Name": name.stringValue,
+                "RevisionDate": rev,
+            ])
+            return try BitwardenJSON.decoder().decode(CipherResponse.self, from: json)
+        }
+
+        // Seed initial state: c-edit (t1), c-hard-del (t1), c-server-del (t1), f-server-del (t1).
+        try await db.upsertFolders([
+            FolderRow(id: "f-server-del", accountID: accountID, encName: encOldFolder.stringValue, revisionDate: t1)
+        ])
+        try await db.upsertCiphers([
+            CipherRow(id: "c-edit", accountID: accountID, type: 1, revisionDate: t1, creationDate: t1, encName: encEditOld.stringValue),
+            CipherRow(id: "c-hard-del", accountID: accountID, type: 1, revisionDate: t1, creationDate: t1, encName: encHardDel.stringValue),
+            CipherRow(id: "c-server-del", accountID: accountID, type: 1, revisionDate: t1, creationDate: t1, encName: encServerDel.stringValue),
+        ])
+
+        let pullEntered = AsyncStream<Void>.makeStream()
+        let allowPullReturn = AsyncStream<Void>.makeStream()
+        let profile = ProfileResponse(id: accountID, email: "dst7@example.com", key: protectedUserKey)
+
+        let api = PausedSyncAPI(
+            onRev: { RevisionDateResponse(milliseconds: 1_767_225_600_000) },
+            onSync: { _, _, _ in
+                pullEntered.continuation.yield()
+                for await _ in allowPullReturn.stream { break }
+                // Stale pull snapshot:
+                // - contains c-edit at t1 (stale vs concurrent local edit at t2)
+                // - contains c-hard-del at t1 (must NOT resurrect hard-deleted item)
+                // - omits c-new and f-new (concurrent local creates -> must NOT be omission-deleted)
+                // - omits c-server-del and f-server-del (untouched -> MUST be genuinely deleted!)
+                return SyncResponse(
+                    profile: profile,
+                    ciphers: [
+                        try makeCipherResponse(id: "c-edit", name: encEditOld, rev: t1),
+                        try makeCipherResponse(id: "c-hard-del", name: encHardDel, rev: t1),
+                    ],
+                    folders: []
+                )
+            }
+        )
+
+        let localCommitGate = VaultMutationCoordinator()
+        let ledger = AccountMutationLedger()
+        let syncEngine = SyncEngine(
+            api: api,
+            database: db,
+            keyring: keyring,
+            mutationCoordinator: localCommitGate,
+            mutationLedger: ledger,
+            publishIdentitiesOnPull: false,
+            boundSubject: accountID,
+            accountID: accountID
+        )
+
+        let pullTask = Task {
+            try await syncEngine.syncIfNeeded(accountID: accountID, lease: lease, forceFullSync: true)
+        }
+        for await _ in pullEntered.stream { break }
+
+        // While api.sync() is paused in flight, commit concurrent create, edit, hard-delete, and folder create.
+        try await localCommitGate.run {
+            let appliedCiphers = try await db.inTransaction { db in
+                let applied = try db.upsertCiphersInCurrentTransaction([
+                    CipherRow(id: "c-edit", accountID: accountID, type: 1, revisionDate: t2, creationDate: t1, encName: encEditNew.stringValue),
+                    CipherRow(id: "c-new", accountID: accountID, type: 1, revisionDate: t2, creationDate: t2, encName: encNewItem.stringValue),
+                ])
+                try db.deleteCipher(id: "c-hard-del", accountID: accountID)
+                _ = try db.upsertFoldersInCurrentTransaction([
+                    FolderRow(id: "f-new", accountID: accountID, encName: encNewFolder.stringValue, revisionDate: t2)
+                ])
+                return applied
+            }
+            for row in appliedCiphers {
+                ledger.recordCipherUpsert(id: row.id, revisionOrderKey: RevisionTimestamp.orderingKey(row.revisionDate))
+            }
+            ledger.recordCipherDelete(id: "c-hard-del")
+            ledger.recordFolderUpsert(id: "f-new", revisionOrderKey: RevisionTimestamp.orderingKey(t2))
+        }
+
+        allowPullReturn.continuation.yield()
+        allowPullReturn.continuation.finish()
+        let outcome = try await pullTask.value
+
+        // Verify ledger pruned cleanly after endPull.
+        let ledgerCounts = ledger.debugCounts()
+        #expect(ledgerCounts.activePulls == 0)
+        #expect(ledgerCounts.retainedEntries == 0)
+
+        // 1. Concurrent created item & folder MUST NOT be omission-deleted.
+        #expect(try await db.cipher(id: "c-new", accountID: accountID) != nil)
+        #expect(try await db.folder(id: "f-new", accountID: accountID) != nil)
+
+        // 2. Concurrent hard-deleted item MUST NOT be resurrected.
+        #expect(try await db.cipher(id: "c-hard-del", accountID: accountID) == nil)
+
+        // 3. Concurrent newer edit MUST be preserved.
+        let edited = try #require(try await db.cipher(id: "c-edit", accountID: accountID))
+        #expect(edited.revisionDate == t2)
+        #expect(edited.encName == encEditNew.stringValue)
+
+        // 4. Genuine server deletes of untouched items MUST still execute!
+        #expect(try await db.cipher(id: "c-server-del", accountID: accountID) == nil)
+        #expect(try await db.folder(id: "f-server-del", accountID: accountID) == nil)
+        #expect(outcome.deletedCiphers == 1)
+
+        // 5. sync_state.lastRevisionDate MUST remain nil so the follow-up sync converges cleanly.
+        let syncState = try await db.syncState(accountID: accountID)
+        #expect(syncState?.lastRevisionDate == nil)
+        #expect(outcome.revisionDate == nil)
+
+        try await db.suspendAndClose()
+    }
+
+    // MARK: - DST-8: Out-of-Order SQL revision_order_key Fence
+
+    @Test("DST-8: Out-of-order concurrent cipher and folder updates reject stale revisions (including 7-digit sub-millisecond) and guard attachments")
+    func sqlRevisionOrderKeyFenceDST() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dst8-revfence-\(UUID().uuidString.lowercased())", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let db = try VaultDatabase(
+            databaseURL: dir.appendingPathComponent("vault.sqlite"),
+            passphrase: Data(repeating: 0x82, count: 32),
+            mode: .readWrite
+        )
+        let accountID = "acct-dst8"
+        try await db.upsertAccount(AccountRow(id: accountID, email: "dst8@example.com"))
+
+        let t1 = "2026-12-15T01:01:01.0050001Z"
+        let t2 = "2026-12-15T01:01:01.0050002Z"
+        let t2PlusOffset = "2026-12-15T02:01:01.0050002+01:00" // Equal instant to t2
+
+        // Commit newer t2 first with attachment att-new.
+        let newerRow = CipherRow(
+            id: "c-1",
+            accountID: accountID,
+            type: CipherType.login.rawValue,
+            revisionDate: t2,
+            creationDate: t1,
+            encName: "2.newer|iv|mac"
+        )
+        let newerFolder = FolderRow(
+            id: "f-1",
+            accountID: accountID,
+            encName: "2.folder-new|iv|mac",
+            revisionDate: t2
+        )
+        let initialResult = try await db.applySyncBatch(SyncBatch(
+            accountID: accountID,
+            upsertFolders: [newerFolder],
+            upsertCiphers: [newerRow],
+            attachmentsByCipherID: [
+                "c-1": [AttachmentRow(id: "att-new", accountID: accountID, cipherID: "c-1", fileSize: 128)]
+            ]
+        ))
+        #expect(initialResult.appliedCiphers.count == 1)
+        #expect(initialResult.appliedFolders.count == 1)
+
+        // Attempt stale t1 < t2 write with stale attachment att-old — MUST be rejected by SQL WHERE guard!
+        let staleRow = CipherRow(
+            id: "c-1",
+            accountID: accountID,
+            type: CipherType.login.rawValue,
+            revisionDate: t1,
+            creationDate: t1,
+            encName: "2.stale|iv|mac"
+        )
+        let staleFolder = FolderRow(
+            id: "f-1",
+            accountID: accountID,
+            encName: "2.folder-stale|iv|mac",
+            revisionDate: t1
+        )
+        let staleResult = try await db.applySyncBatch(SyncBatch(
+            accountID: accountID,
+            upsertFolders: [staleFolder],
+            upsertCiphers: [staleRow],
+            attachmentsByCipherID: [
+                "c-1": [AttachmentRow(id: "att-old", accountID: accountID, cipherID: "c-1", fileSize: 64)]
+            ]
+        ))
+        #expect(staleResult.appliedCiphers.isEmpty)
+        #expect(staleResult.appliedFolders.isEmpty)
+
+        let storedCipher = try #require(try await db.cipher(id: "c-1", accountID: accountID))
+        #expect(storedCipher.revisionDate == t2)
+        #expect(storedCipher.encName == "2.newer|iv|mac")
+        let storedAttachments = try await db.attachments(accountID: accountID, cipherID: "c-1")
+        #expect(storedAttachments.map(\.id) == ["att-new"])
+        let storedFolder = try #require(try await db.folder(id: "f-1", accountID: accountID))
+        #expect(storedFolder.encName == "2.folder-new|iv|mac")
+
+        // Equal instant (t2PlusOffset == t2) soft-delete (deletedDate changed at same revision_order_key) MUST succeed (`>=`).
+        let trashedAtSameRev = CipherRow(
+            id: "c-1",
+            accountID: accountID,
+            type: CipherType.login.rawValue,
+            revisionDate: t2PlusOffset,
+            creationDate: t1,
+            deletedDate: "2026-12-15T01:02:00Z",
+            encName: "2.newer|iv|mac"
+        )
+        let trashApplied = try await db.inTransaction { db in
+            try db.upsertCiphersInCurrentTransaction([trashedAtSameRev])
+        }
+        #expect(trashApplied.count == 1)
+        #expect(try await db.cipher(id: "c-1", accountID: accountID)?.deletedDate == "2026-12-15T01:02:00Z")
+
+        // Randomized out-of-order storm: highest revision_order_key must always win.
+        var rng = DeterministicRNG(seed: 0xD578_0001)
+        var timestamps = (1...25).map { String(format: "2026-12-15T02:00:00.%07dZ", $0) }
+        for i in stride(from: timestamps.count - 1, through: 1, by: -1) {
+            let j = rng.nextInt(upperBound: i + 1)
+            timestamps.swapAt(i, j)
+        }
+        let targetID = "c-storm"
+        for ts in timestamps {
+            try await db.upsertCiphers([
+                CipherRow(
+                    id: targetID,
+                    accountID: accountID,
+                    type: CipherType.login.rawValue,
+                    revisionDate: ts,
+                    creationDate: "2026-12-15T01:00:00Z",
+                    encName: "2.\(ts)|iv|mac"
+                )
+            ])
+        }
+        let winner = try #require(try await db.cipher(id: targetID, accountID: accountID))
+        #expect(winner.revisionDate == "2026-12-15T02:00:00.0000025Z")
+
+        try await db.suspendAndClose()
+    }
+
+    // MARK: - DST-9: AccountSyncSupervisor Pre-Registration Cancellation & Lock cancelAll Teardown
+
+    @Test("DST-9: AccountSyncSupervisor handles pre-registration cancellation and cancelAll teardown with zero hung continuations")
+    func accountSyncSupervisorCancellationAndTeardownDST() async throws {
+        let supervisor = AccountSyncSupervisor()
+        let gate = VaultMutationCoordinator()
+        let lease = AccountSessionLease(accountID: "acct-dst9", sessionID: UUID(), generation: 1)
+
+        // Part A: Immediate & rapid cancellation storm (exercises pre-registration cancellation hole).
+        let seeds: [UInt64] = [0xD579_0001, 0xD579_0002, 0xD579_0003]
+        for seed in seeds {
+            var rng = DeterministicRNG(seed: seed)
+            let started = AsyncStream<Void>.makeStream()
+            let release = AsyncStream<Void>.makeStream()
+            let blockerTask = Task {
+                try await supervisor.request(lease: lease, force: false, gate: gate) { _ in
+                    started.continuation.yield()
+                    for await _ in release.stream { break }
+                    try Task.checkCancellation()
+                    return SyncOutcome(skippedUnchanged: false)
+                }
+            }
+            for await _ in started.stream { break }
+
+            var cancelledTasks: [Task<SyncOutcome, Error>] = []
+            for _ in 0..<24 {
+                let immediateCancel = rng.nextBool(probabilityPercent: 50)
+                let task = Task {
+                    try await supervisor.request(lease: lease, force: true, gate: gate) { _ in
+                        SyncOutcome(skippedUnchanged: false)
+                    }
+                }
+                if immediateCancel {
+                    task.cancel()
+                } else {
+                    await Task.yield()
+                    task.cancel()
+                }
+                cancelledTasks.append(task)
+            }
+
+            for task in cancelledTasks {
+                let result = await task.result
+                switch result {
+                case .failure(is CancellationError):
+                    break
+                case .failure(let error):
+                    Issue.record("Seed \(seed): unexpected error for cancelled caller: \(error)")
+                case .success:
+                    // Permissible only if caller somehow completed before cancellation, though blocker was held.
+                    Issue.record("Seed \(seed): cancelled queued caller should not succeed while blocker is held")
+                }
+            }
+
+            release.continuation.yield()
+            release.continuation.finish()
+            _ = try await blockerTask.value
+
+            let stateAfter = await supervisor.debugState()
+            #expect(stateAfter.activeBatches == 0, "Seed \(seed): leaked active batch")
+            #expect(stateAfter.queuedCallers == 0, "Seed \(seed): leaked queued caller")
+            #expect(stateAfter.pendingRegistration == 0, "Seed \(seed): leaked pending registration")
+            #expect(stateAfter.preCancelled == 0, "Seed \(seed): leaked preCancelled entry")
+        }
+
+        // Part B: cancelAll(throwing: .locked) aborts active batch + all queued waiters immediately.
+        let batchEntered = AsyncStream<Void>.makeStream()
+        let batchCancelled = OSAllocatedUnfairLock(initialState: false)
+        let activeCaller = Task {
+            try await supervisor.request(lease: lease, force: false, gate: gate) { _ in
+                batchEntered.continuation.yield()
+                do {
+                    try await Task.sleep(for: .seconds(30))
+                } catch {
+                    batchCancelled.withLock { $0 = true }
+                    throw error
+                }
+                return SyncOutcome(skippedUnchanged: false)
+            }
+        }
+        for await _ in batchEntered.stream { break }
+
+        var queuedCallers: [Task<SyncOutcome, Error>] = []
+        for _ in 0..<8 {
+            queuedCallers.append(Task {
+                try await supervisor.request(lease: lease, force: true, gate: gate) { _ in
+                    SyncOutcome(skippedUnchanged: false)
+                }
+            })
+        }
+        // Let queued callers attach to the pending next-pass batch.
+        for _ in 0..<8 { await Task.yield() }
+
+        await supervisor.cancelAll(throwing: VaultCoreError.locked)
+
+        for caller in [activeCaller] + queuedCallers {
+            let result = await caller.result
+            guard case .failure(let error) = result,
+                  let coreError = error as? VaultCoreError,
+                  case .locked = coreError else {
+                Issue.record("Expected VaultCoreError.locked from cancelAll, got \(result)")
+                continue
+            }
+        }
+
+        // Wait briefly for cancelled inner batch task to observe cancellation.
+        for _ in 0..<20 where !batchCancelled.withLock({ $0 }) {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(batchCancelled.withLock { $0 } == true)
+
+        let finalState = await supervisor.debugState()
+        #expect(finalState.activeBatches == 0)
+        #expect(finalState.queuedCallers == 0)
+        #expect(finalState.pendingRegistration == 0)
+        #expect(finalState.preCancelled == 0)
+    }
+
+    // MARK: - DST-10: Incremental InMemoryVaultIndex Differential Oracle
+
+    @Test("DST-10: Incremental InMemoryVaultIndexStore matches fresh full rebuild bit-for-bit across randomized mutations and preserves fullIndexSyncCount == 1")
+    func incrementalInMemoryVaultIndexDifferentialOracleDST() async throws {
+        // Part A: Differential oracle on InMemoryVaultIndexStore across randomized creates, edits,
+        // scope transitions, folder/favorite/TOTP flips, and deletes (both small incremental deltas
+        // and bulk threshold deltas).
+        let seeds: [UInt64] = [0xD57A_0001, 0xD57A_0002, 0xD57A_0003]
+        let scopes: [VaultScope] = [.active, .active, .active, .archived, .trashed]
+        let types: [CipherType] = [.login, .card, .identity, .secureNote, .sshKey]
+        let folders: [String?] = [nil, "f-work", "f-home", "f-fin"]
+        let baseDate = Date(timeIntervalSince1970: 1_760_000_000)
+
+        for seed in seeds {
+            var rng = DeterministicRNG(seed: seed)
+            let incremental = InMemoryVaultIndexStore(cursorNamespace: "ns-\(seed)")
+            var oracleMap: [String: CipherSearchIndexEntry] = [:]
+
+            func makeEntry(id: String) -> CipherSearchIndexEntry {
+                let scope = rng.pick(scopes) ?? .active
+                let type = rng.pick(types) ?? .login
+                let folder = rng.pick(folders) ?? nil
+                let fav = rng.nextBool(probabilityPercent: 30)
+                let totp = type == .login && rng.nextBool(probabilityPercent: 40)
+                let revOffset = Double(rng.nextInt(upperBound: 10_000))
+                let names = ["Alpha", "Beta", "Café", "delta", "Echo", "银行", "Zeta", "Gamma"]
+                let title = "\(rng.pick(names) ?? "Item")-\(rng.nextInt(upperBound: 50))"
+                return CipherSearchIndexEntry(
+                    cipherID: id,
+                    accountID: "acct-dst10",
+                    contentHash: Data([UInt8(rng.nextInt(upperBound: 256))]),
+                    scope: scope,
+                    cipherType: type,
+                    folderID: folder,
+                    favorite: fav,
+                    hasTOTP: totp,
+                    revisionDate: baseDate.addingTimeInterval(revOffset),
+                    name: title,
+                    subtitle: "user-\(id)@example.com"
+                )
+            }
+
+            // Seed 40 items (triggers bulk path).
+            var initialBatch: [CipherSearchIndexEntry] = []
+            for i in 0..<40 {
+                let e = makeEntry(id: String(format: "c-%03d", i))
+                initialBatch.append(e)
+                oracleMap[e.cipherID] = e
+            }
+            incremental.applyDelta(upserted: initialBatch)
+
+            var nextID = 40
+            for step in 0..<60 {
+                let op = rng.nextInt(upperBound: 100)
+                if op < 35 {
+                    // Single create (incremental binary-search path).
+                    let e = makeEntry(id: String(format: "c-%03d", nextID))
+                    nextID += 1
+                    oracleMap[e.cipherID] = e
+                    incremental.applyDelta(upserted: [e])
+                } else if op < 75, let existingID = rng.pick(Array(oracleMap.keys).sorted()) {
+                    // Single edit flipping scope/favorite/folder/revisionDate/name.
+                    let e = makeEntry(id: existingID)
+                    oracleMap[existingID] = e
+                    incremental.applyDelta(upserted: [e])
+                } else if op < 95, let delID = rng.pick(Array(oracleMap.keys).sorted()) {
+                    // Single delete.
+                    oracleMap.removeValue(forKey: delID)
+                    incremental.applyDelta(upserted: [], deletedIDs: [delID])
+                } else {
+                    // Mixed small batch delete + upsert (applyDelta applies deletions then upserts).
+                    var deletes: [String] = []
+                    if let delID = rng.pick(Array(oracleMap.keys).sorted()) {
+                        oracleMap.removeValue(forKey: delID)
+                        deletes.append(delID)
+                    }
+                    var upserts: [CipherSearchIndexEntry] = []
+                    for _ in 0..<3 {
+                        let e = makeEntry(id: String(format: "c-%03d", nextID))
+                        nextID += 1
+                        oracleMap[e.cipherID] = e
+                        upserts.append(e)
+                    }
+                    incremental.applyDelta(upserted: upserts, deletedIDs: deletes)
+                }
+
+                // Periodically compare bit-for-bit against a brand-new fresh rebuild oracle.
+                if step % 10 == 9 {
+                    let fresh = InMemoryVaultIndexStore(cursorNamespace: "ns-\(seed)")
+                    fresh.applyDelta(upserted: Array(oracleMap.values))
+
+                    #expect(
+                        incremental.overviewStats(previewLimit: 15) == fresh.overviewStats(previewLimit: 15),
+                        "Seed \(seed) step \(step): overviewStats diverged from fresh rebuild"
+                    )
+
+                    let queries: [SummaryQueryRequest] = [
+                        SummaryQueryRequest(scope: .active, sortOrder: .name, sortPinnedFirst: true, limit: 7),
+                        SummaryQueryRequest(scope: .active, sortOrder: .modifiedDate, sortPinnedFirst: false, limit: 7),
+                        SummaryQueryRequest(scope: .all, sortOrder: .name, sortPinnedFirst: true, limit: 11),
+                        SummaryQueryRequest(scope: .active, typeFilter: .login, sortOrder: .type, sortPinnedFirst: false, limit: 5),
+                        SummaryQueryRequest(scope: .active, folderID: "f-work", sortOrder: .name, sortPinnedFirst: true, limit: 4),
+                    ]
+                    for baseReq in queries {
+                        func drainAll(_ store: InMemoryVaultIndexStore) throws -> [CipherSummary] {
+                            var collected: [CipherSummary] = []
+                            var cursor: SummaryPageCursor?
+                            var pages = 0
+                            repeat {
+                                let req = SummaryQueryRequest(
+                                    scope: baseReq.scope,
+                                    typeFilter: baseReq.typeFilter,
+                                    folderID: baseReq.folderID,
+                                    unfiledOnly: baseReq.unfiledOnly,
+                                    favoritesOnly: baseReq.favoritesOnly,
+                                    codesOnly: baseReq.codesOnly,
+                                    organizationID: baseReq.organizationID,
+                                    collectionID: baseReq.collectionID,
+                                    searchQuery: baseReq.searchQuery,
+                                    sortOrder: baseReq.sortOrder,
+                                    sortPinnedFirst: baseReq.sortPinnedFirst,
+                                    cursor: cursor,
+                                    limit: baseReq.limit
+                                )
+                                let page = try store.querySummaries(accountID: "acct-dst10", request: req)
+                                #expect(page.didRestartPagination == false)
+                                collected.append(contentsOf: page.items)
+                                cursor = page.nextCursor
+                                pages += 1
+                                #expect(pages <= 50, "Pagination loop guard triggered")
+                            } while cursor != nil
+                            return collected
+                        }
+                        let incAll = try drainAll(incremental)
+                        let freshAll = try drainAll(fresh)
+                        #expect(
+                            incAll == freshAll,
+                            "Seed \(seed) step \(step): paginated querySummaries diverged for sort=\(baseReq.sortOrder) pinned=\(baseReq.sortPinnedFirst)"
+                        )
+                    }
+                }
+            }
+        }
+
+        // Part B: End-to-end VaultHub single-item mutations keep fullIndexSyncCount == 1!
+        let harness = try VaultCoreTestHarness()
+        defer { harness.cleanup() }
+        let fixture = try harness.server.addAccount(
+            email: "dst10@example.com",
+            password: "DST10Password!2026",
+            kdfParameters: .pbkdf2(iterations: 5_000)
+        )
+        guard case .authenticated(let account) = try await harness.container.signIn(
+            LoginRequest(serverURL: harness.server.baseURLString, email: fixture.email, password: fixture.password)
+        ) else {
+            Issue.record("Expected authenticated sign-in for DST-10")
+            return
+        }
+
+        // Initial warm load (fullIndexSyncCount becomes 1).
+        let overview0 = try await harness.container.vaultOverview(accountID: account.id)
+        #expect(overview0.totalActiveCount == 0)
+        #expect(await harness.container.searchIndexFullSyncCount(accountID: account.id) == 1)
+
+        // Create, patch, trash, restore, and permanently delete — index updates incrementally in place!
+        let created = try await harness.container.createCipher(
+            accountID: account.id,
+            draft: CipherCreateInput(
+                type: .login,
+                name: "Incremental Alpha",
+                favorite: true,
+                login: PlaintextLogin(username: "alpha@example.com", password: "P@ss1", uris: [PlaintextUri(uri: "https://alpha.example.com")])
+            )
+        )
+        let overview1 = try await harness.container.vaultOverview(accountID: account.id)
+        #expect(overview1.totalActiveCount == 1)
+        #expect(overview1.pinnedCount == 1)
+        #expect(await harness.container.searchIndexFullSyncCount(accountID: account.id) == 1)
+
+        _ = try await harness.container.patchCipher(
+            accountID: account.id,
+            patch: CipherPatch(cipherID: created.id, name: "Incremental Beta", favorite: false)
+        )
+        let overview2 = try await harness.container.vaultOverview(accountID: account.id)
+        #expect(overview2.totalActiveCount == 1)
+        #expect(overview2.pinnedCount == 0)
+        #expect(overview2.recentActiveSummaries.first?.name == "Incremental Beta")
+        #expect(await harness.container.searchIndexFullSyncCount(accountID: account.id) == 1)
+
+        try await harness.container.trashCipher(accountID: account.id, cipherID: created.id)
+        let overview3 = try await harness.container.vaultOverview(accountID: account.id)
+        #expect(overview3.totalActiveCount == 0)
+        #expect(overview3.trashedCount == 1)
+        #expect(await harness.container.searchIndexFullSyncCount(accountID: account.id) == 1)
+
+        try await harness.container.permanentlyDeleteCipher(accountID: account.id, cipherID: created.id)
+        let overview4 = try await harness.container.vaultOverview(accountID: account.id)
+        #expect(overview4.totalActiveCount == 0)
+        #expect(overview4.trashedCount == 0)
+        #expect(await harness.container.searchIndexFullSyncCount(accountID: account.id) == 1)
+    }
+
+    // MARK: - DST-11: MultiAccountIdentityCoordinator Fault Injection
+
+    @Test("DST-11: MultiAccountIdentityCoordinator prevents SQLite/OS split-brain, reconciles after OS failure, preserves sibling accounts, rejects stale epochs, and clears persisted rows on removeAll")
+    func multiAccountIdentityCoordinatorFaultInjectionDST() async throws {
+        actor FaultyOSPublisher: CredentialIdentityPublishing {
+            var shouldFail = false
+            var replaceAllHistory: [[PublishedCredentialIdentity]] = []
+            var incrementalHistory: [(add: [PublishedCredentialIdentity], remove: [PublishedCredentialIdentity])] = []
+            var removeAllCount = 0
+            var liveStore: Set<PublishedCredentialIdentity> = []
+            var onBeforeOSWrite: (@Sendable () async -> Void)?
+
+            func setFail(_ value: Bool) { shouldFail = value }
+            func setBeforeWriteHook(_ hook: (@Sendable () async -> Void)?) { onBeforeOSWrite = hook }
+
+            func replaceAll(_ identities: [PublishedCredentialIdentity]) async {
+                _ = await replaceAllReturningSuccess(identities)
+            }
+            func applyIncremental(add: [PublishedCredentialIdentity], remove: [PublishedCredentialIdentity]) async {
+                _ = await applyIncrementalReturningSuccess(add: add, remove: remove)
+            }
+            func removeAll() async {
+                _ = await removeAllReturningSuccess()
+            }
+            func replaceAllReturningSuccess(_ identities: [PublishedCredentialIdentity]) async -> Bool {
+                await onBeforeOSWrite?()
+                replaceAllHistory.append(identities)
+                guard !shouldFail else { return false }
+                liveStore = Set(identities)
+                return true
+            }
+            func applyIncrementalReturningSuccess(
+                add: [PublishedCredentialIdentity],
+                remove: [PublishedCredentialIdentity]
+            ) async -> Bool {
+                await onBeforeOSWrite?()
+                incrementalHistory.append((add, remove))
+                guard !shouldFail else { return false }
+                liveStore.subtract(remove)
+                liveStore.formUnion(add)
+                return true
+            }
+            func removeAllReturningSuccess() async -> Bool {
+                removeAllCount += 1
+                guard !shouldFail else { return false }
+                liveStore.removeAll()
+                return true
+            }
+        }
+
+        struct FakeDBError: Error {}
+        let dbState = OSAllocatedUnfairLock<(shouldThrow: Bool, persisted: [String: Set<PublishedCredentialIdentity>])>(
+            initialState: (false, [:])
+        )
+        let publisher = FaultyOSPublisher()
+
+        let idA1 = PublishedCredentialIdentity(recordIdentifier: "a-1", kind: .password, serviceIdentifier: "a1.example", user: "alice")
+        let idA2 = PublishedCredentialIdentity(recordIdentifier: "a-2", kind: .password, serviceIdentifier: "a2.example", user: "alice")
+        let idB1 = PublishedCredentialIdentity(recordIdentifier: "b-1", kind: .password, serviceIdentifier: "b1.example", user: "bob")
+
+        // Seed sibling account B in persisted DB before cold launch.
+        dbState.withLock { $0.persisted["acct-B"] = [idB1] }
+
+        let coordinator = MultiAccountIdentityCoordinator(
+            underlying: publisher,
+            coldLaunchSeedProvider: {
+                dbState.withLock { $0.persisted }
+            },
+            onAccountIdentitiesCommitted: { acctID, items, lease in
+                guard let lease, lease.accountID == acctID else { throw VaultCoreError.locked }
+                try dbState.withLock { s in
+                    if s.shouldThrow { throw FakeDBError() }
+                    s.persisted[acctID] = items
+                }
+            },
+            onAccountIdentitiesCleared: { acctID in
+                try dbState.withLock { s in
+                    if s.shouldThrow { throw FakeDBError() }
+                    s.persisted.removeValue(forKey: acctID)
+                }
+            },
+            onAllIdentitiesCleared: {
+                dbState.withLock { $0.persisted.removeAll() }
+            }
+        )
+
+        let leaseA = AccountSessionLease(accountID: "acct-A", sessionID: UUID(), generation: 1)
+
+        // 1. Missing/mismatched lease OR SQLite throw MUST abort BEFORE touching OS store or in-memory map!
+        #expect(await coordinator.replaceAccount("acct-A", with: [idA1], lease: nil) == false)
+        #expect(await publisher.replaceAllHistory.isEmpty)
+        #expect(await coordinator.publishedIdentities(for: "acct-A").isEmpty)
+
+        dbState.withLock { $0.shouldThrow = true }
+        #expect(await coordinator.replaceAccount("acct-A", with: [idA1], lease: leaseA) == false)
+        #expect(await publisher.replaceAllHistory.isEmpty, "OS store must NEVER be mutated when SQLite commit throws")
+        #expect(await coordinator.publishedIdentities(for: "acct-A").isEmpty)
+
+        // 2. Normal commit succeeds and preserves sibling account B from cold-launch DB hydration!
+        dbState.withLock { $0.shouldThrow = false }
+        #expect(await coordinator.replaceAccount("acct-A", with: [idA1], lease: leaseA) == true)
+        #expect(await publisher.liveStore == [idA1, idB1])
+        #expect(await coordinator.isStoreInitializedForTesting == true)
+
+        // 3. OS store incremental failure MUST reset `hasInitializedStore = false` and leave tracked state at [idA1];
+        //    next retry reconciles via full `replaceAll` preserving sibling B!
+        await publisher.setFail(true)
+        #expect(await coordinator.replaceAccount("acct-A", with: [idA1, idA2], lease: leaseA) == false)
+        #expect(await coordinator.isStoreInitializedForTesting == false)
+        #expect(await coordinator.publishedIdentities(for: "acct-A") == [idA1])
+
+        await publisher.setFail(false)
+        let replaceBeforeRetry = await publisher.replaceAllHistory.count
+        #expect(await coordinator.replaceAccount("acct-A", with: [idA1, idA2], lease: leaseA) == true)
+        #expect(await publisher.replaceAllHistory.count == replaceBeforeRetry + 1, "Retry after OS failure must reconcile with replaceAll")
+        #expect(await publisher.liveStore == [idA1, idA2, idB1])
+
+        // 4. Stale epoch rejected even if epoch advances while awaiting OS store!
+        let staleEpoch = await coordinator.beginPublishEpoch(for: "acct-A")
+        await publisher.setBeforeWriteHook {
+            _ = await coordinator.beginPublishEpoch(for: "acct-A")
+        }
+        let staleResult = await coordinator.publishAccount(
+            "acct-A",
+            identities: [idA1],
+            expectedEpoch: staleEpoch,
+            lease: leaseA,
+            isStillAllowed: { true }
+        )
+        await publisher.setBeforeWriteHook(nil)
+        #expect(staleResult == false)
+        #expect(await coordinator.isStoreInitializedForTesting == false)
+
+        // 5. removeAll() MUST clear persisted SQLite rows AND OS store!
+        await coordinator.removeAll()
+        #expect(dbState.withLock { $0.persisted.isEmpty })
+        #expect(await publisher.liveStore.isEmpty)
+        #expect(await coordinator.publishedIdentities(for: "acct-A").isEmpty)
+        #expect(await coordinator.publishedIdentities(for: "acct-B").isEmpty)
+    }
+
+    // MARK: - DST-12: Zero-Secret Identity Projection Audit & Refresher Reset
+
+    @Test("DST-12: Zero-secret decryptIdentityProjections never exposes sentinel secrets, targets are type-selective, and DerivedProjectionRefresher.reset() cancels in-flight passes")
+    func zeroSecretIdentityProjectionAuditAndRefresherResetDST() async throws {
+        let keyring = VaultKeyring()
+        let userKey = try SymmetricCryptoKey.random()
+        defer { userKey.erase() }
+        let accountID = "acct-dst12"
+        try await keyring.unlock(accountID: accountID, userKey: userKey)
+
+        let sentinelPassword = "SENTINEL_PASSWORD_9f8a7b6c!"
+        let sentinelTOTP = "JBSWY3DPEHPK3PXP"
+        let sentinelNotes = "SENTINEL_SECRET_NOTES_xyz123"
+        let sentinelHiddenField = "SENTINEL_HIDDEN_FIELD_abc789"
+        let sentinelHistoryPass = "SENTINEL_OLD_HISTORY_PASS_000"
+
+        let passkeyKey = try CredentialKey.generate(algorithm: .es256)
+        let pkcs8Base64URL = Base64URL.encode(passkeyKey.pkcs8Representation)
+        let credID = Base64URL.encode(Data([0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]))
+        let userHandle = Data("user-handle-dst12".utf8).base64EncodedString()
+
+        let plaintext = PlaintextCipher(
+            id: "cipher-secret-audit",
+            type: .login,
+            name: "Audit Login",
+            notes: sentinelNotes,
+            favorite: true,
+            login: PlaintextLogin(
+                username: "audit@example.com",
+                password: sentinelPassword,
+                totp: sentinelTOTP,
+                uris: [PlaintextUri(uri: "https://audit.example.com/login", match: .domain)],
+                passkeys: [
+                    PlaintextPasskey(
+                        credentialID: credID,
+                        keyType: "public-key",
+                        keyAlgorithm: "ECDSA",
+                        keyCurve: "P-256",
+                        keyValue: pkcs8Base64URL,
+                        rpID: "audit.example.com",
+                        rpName: "Audit Example",
+                        userHandle: userHandle,
+                        userName: "audit@example.com",
+                        userDisplayName: "Audit User",
+                        counter: "1",
+                        discoverable: "true"
+                    )
+                ]
+            ),
+            fields: [PlaintextField(type: .hidden, name: "SecretPIN", value: sentinelHiddenField)],
+            passwordHistory: [PlaintextPasswordHistory(password: sentinelHistoryPass, lastUsedDate: Date())]
+        )
+
+        let encrypted = try await keyring.encryptCipher(accountID: accountID, plaintext: plaintext, generatePerItemKey: true)
+        let record = CipherRecordInput(
+            id: "cipher-secret-audit",
+            accountID: accountID,
+            type: .login,
+            favorite: true,
+            revisionDate: Date(),
+            encName: encrypted.encName,
+            encNotes: encrypted.encNotes,
+            encBlob: try encrypted.payload.encodedJSON(),
+            encCipherKey: encrypted.encCipherKey
+        )
+
+        let projections = try await keyring.decryptIdentityProjections(accountID: accountID, records: [record])
+        #expect(projections.count == 1)
+        let projection = try #require(projections.first)
+        #expect(projection.hasPassword == true)
+        #expect(projection.hasValidTOTP == true)
+        #expect(projection.passkeys.count == 1)
+        #expect(projection.passkeys.first?.hasValidPrivateKey == true)
+
+        let published = SyncEngine.makeCredentialIdentities(accountID: accountID, from: projection)
+        #expect(published.count == 3) // password + oneTimeCode + passkey
+
+        // Audit every serialized representation of both LoginIdentityProjection and PublishedCredentialIdentity
+        // to prove ZERO sentinel secrets ever appear!
+        let projectionDump = String(reflecting: projection)
+        let publishedJSON = String(decoding: try JSONEncoder().encode(Array(published)), as: UTF8.self)
+        let combinedDump = projectionDump + "\n" + publishedJSON
+
+        for sentinel in [sentinelPassword, sentinelTOTP, sentinelNotes, sentinelHiddenField, sentinelHistoryPass, pkcs8Base64URL] {
+            #expect(!combinedDump.contains(sentinel), "Zero-secret audit failed: leaked sentinel '\(sentinel.prefix(16))...'")
+        }
+
+        // Verify target-selective classification by CipherType.
+        #expect(DerivedProjectionTarget.targets(for: [.secureNote], sshAgentEnabled: true) == [.autofillSnapshot])
+        #expect(DerivedProjectionTarget.targets(for: [.card, .identity], sshAgentEnabled: true) == [.autofillSnapshot])
+        #expect(DerivedProjectionTarget.targets(for: [.login], sshAgentEnabled: true) == [.autofillSnapshot, .osCredentialStore])
+        #expect(DerivedProjectionTarget.targets(for: [.sshKey], sshAgentEnabled: false).isEmpty)
+        #expect(DerivedProjectionTarget.targets(for: [.sshKey], sshAgentEnabled: true) == [.sshIdentities])
+
+        // Verify DerivedProjectionRefresher.reset() cancels an in-flight activePassTask and resumes all waiters immediately.
+        let refresher = DerivedProjectionRefresher(accountID: accountID)
+        let passEntered = AsyncStream<Void>.makeStream()
+        let passCancelled = OSAllocatedUnfairLock(initialState: false)
+        let blockingHandlers = DerivedProjectionRefresher.Handlers(
+            publishAutoFillSnapshot: { _ in
+                passEntered.continuation.yield()
+                do {
+                    try await Task.sleep(for: .seconds(30))
+                } catch {
+                    passCancelled.withLock { $0 = true }
+                }
+                return false
+            },
+            publishSSHIdentities: { _ in true },
+            publishOSCredentialStore: { _ in true }
+        )
+
+        let caller1 = Task { await refresher.refresh(targets: [.autofillSnapshot], handlers: blockingHandlers) }
+        for await _ in passEntered.stream { break }
+        let caller2 = Task { await refresher.refresh(targets: [.osCredentialStore], handlers: blockingHandlers) }
+        for _ in 0..<4 { await Task.yield() }
+
+        await refresher.reset()
+        await caller1.value
+        await caller2.value
+
+        for _ in 0..<20 where !passCancelled.withLock({ $0 }) {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(passCancelled.withLock { $0 } == true)
+        #expect(await refresher.pendingDirtyTargets().isEmpty)
     }
 }

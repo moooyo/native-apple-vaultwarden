@@ -38,7 +38,7 @@ extension VaultContainer {
         await snapshotStore?.deleteSnapshot(accountID: accountID)
         await eventInbox?.clearAccount(accountID: accountID)
         await sshAgentController.clearApprovals(accountID: accountID)
-        try await configGate.run { [self] in
+        try await engine.networkConfigGate.run { [self] in
             await sessionTokenStore.clearAccount(accountID: accountID)
             await clearHomelabPublicConfigOnSignOut(accountID: accountID)
         }
@@ -100,7 +100,7 @@ extension VaultContainer {
 
     // MARK: - AuthMiddleware Token Refresh Handler
 
-    nonisolated func refreshAccessGrant(
+    func refreshAccessGrant(
         accountID: String,
         lease: AccountSessionLease
     ) async throws -> AccessGrant {
@@ -369,7 +369,7 @@ extension VaultContainer {
             protectedPrivateKey = nil
         }
 
-        let parameters = try Self.makeKdfParameters(
+        let parameters = try VaultCoreHelpers.makeKdfParameters(
             kdfTypeRaw: accountRow.kdfType ?? KdfType.pbkdf2.rawValue,
             iterations: accountRow.kdfIterations ?? KDF.recommendedPBKDF2Iterations,
             memory: accountRow.kdfMemory,
@@ -511,48 +511,5 @@ extension VaultContainer {
 
     static func biometricBinding(accountID: String, sessionID: UUID) -> Data {
         Data("openvault.biometric-binding.v1:\(accountID):\(sessionID.uuidString)".utf8)
-    }
-
-    static func makeKdfParameters(
-        kdfTypeRaw: Int,
-        iterations: Int,
-        memory: Int?,
-        parallelism: Int?
-    ) throws -> KdfParameters {
-        guard let kdfType = KdfType(rawValue: kdfTypeRaw) else {
-            throw VaultCoreError.crypto("Unsupported KDF type \(kdfTypeRaw).")
-        }
-        let parameters: KdfParameters
-        switch kdfType {
-        case .pbkdf2:
-            parameters = .pbkdf2(iterations: iterations)
-        case .argon2id:
-            guard let memory, let parallelism else {
-                throw VaultCoreError.crypto("Missing Argon2id memory or parallelism parameters.")
-            }
-            parameters = .argon2id(
-                iterations: iterations,
-                memoryMiB: memory,
-                parallelism: parallelism
-            )
-        }
-        do {
-            try KDF.validate(parameters)
-        } catch {
-            throw VaultCoreError.crypto("Invalid KDF parameters: \(error)")
-        }
-        return parameters
-    }
-
-    static func extractJWTSubject(from token: String) -> String? {
-        let parts = token.split(separator: ".")
-        guard parts.count >= 2,
-              let payloadData = Base64URL.decode(String(parts[1])),
-              let json = try? JSONSerialization.jsonObject(with: payloadData) as? [String: Any],
-              let sub = json["sub"] as? String,
-              !sub.isEmpty else {
-            return nil
-        }
-        return sub
     }
 }

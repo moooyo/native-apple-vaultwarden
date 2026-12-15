@@ -139,7 +139,7 @@ extension VaultContainer {
             throw VaultCoreError.map(error)
         }
 
-        let kdfParameters = try Self.makeKdfParameters(
+        let kdfParameters = try VaultCoreHelpers.makeKdfParameters(
             kdfTypeRaw: prelogin.kdf,
             iterations: prelogin.kdfIterations,
             memory: prelogin.kdfMemory,
@@ -208,7 +208,7 @@ extension VaultContainer {
         // Resolve canonical account identity and keys via /api/accounts/profile (falling back to JWT sub).
         // Use an isolated provisional auth key so a failed re-login never clobbers or revokes an
         // already-active session's live `AuthMiddleware` grant for the same `accountID`.
-        let jwtSubject = Self.extractJWTSubject(from: tokenResponse.accessToken)
+        let jwtSubject = VaultCoreHelpers.extractJWTSubject(from: tokenResponse.accessToken)
         let provisionalAuthKey = "__signin__.\(UUID().uuidString.lowercased())"
         let provisionalLease = AccountSessionLease(
             accountID: provisionalAuthKey,
@@ -259,7 +259,7 @@ extension VaultContainer {
         let effectiveIterations = tokenResponse.kdfIterations ?? prelogin.kdfIterations
         let effectiveMemory = tokenResponse.kdfMemory ?? prelogin.kdfMemory
         let effectiveParallelism = tokenResponse.kdfParallelism ?? prelogin.kdfParallelism
-        let effectiveKdfParameters = try Self.makeKdfParameters(
+        let effectiveKdfParameters = try VaultCoreHelpers.makeKdfParameters(
             kdfTypeRaw: effectiveKdfType,
             iterations: effectiveIterations,
             memory: effectiveMemory,
@@ -573,7 +573,7 @@ extension VaultContainer {
             throw VaultCoreError.map(error)
         }
 
-        let kdfParameters = try Self.makeKdfParameters(
+        let kdfParameters = try VaultCoreHelpers.makeKdfParameters(
             kdfTypeRaw: prelogin.kdf,
             iterations: prelogin.kdfIterations,
             memory: prelogin.kdfMemory,

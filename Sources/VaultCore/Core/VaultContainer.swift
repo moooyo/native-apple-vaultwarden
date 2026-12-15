@@ -4,9 +4,8 @@ import VaultPrimitives
 import VaultAutoFillEngine
 import VaultCoreAPI
 
-/// Architecture v4 alias highlighting `VaultContainer`'s role as the lightweight cross-account
-/// router (`VaultHub`) dispatching single-account operations onto isolated `AccountEngine` actors.
-public typealias VaultHub = VaultContainer
+/// Source-compatible alias preserving `VaultContainer` naming across host apps and tests.
+public typealias VaultContainer = VaultHub
 
 /// Default SSH approval prompter that denies all requests when no interactive UI prompter is supplied.
 public struct DenyAllSSHApprovalPrompter: SSHApprovalPrompter {
@@ -29,6 +28,7 @@ public struct VaultContainerConfiguration: Sendable {
     public let autoFillLeaseLifetime: TimeInterval?
     public let maximumSendFileBytes: Int
     public let generatorHistoryLimit: Int
+    public let projectionDebounceDelay: Duration
 
     public init(
         deviceMetadata: DeviceMetadata = VaultContainerConfiguration.defaultDeviceMetadata(),
@@ -39,7 +39,8 @@ public struct VaultContainerConfiguration: Sendable {
         autoFillAccessMode: AutoFillAccessMode = .activeAppSession,
         autoFillLeaseLifetime: TimeInterval? = 3600,
         maximumSendFileBytes: Int = 100 * 1_024 * 1_024,
-        generatorHistoryLimit: Int = 100
+        generatorHistoryLimit: Int = 100,
+        projectionDebounceDelay: Duration = .zero
     ) {
         self.deviceMetadata = deviceMetadata
         self.pinnedSPKISHA256 = pinnedSPKISHA256
@@ -50,6 +51,7 @@ public struct VaultContainerConfiguration: Sendable {
         self.autoFillLeaseLifetime = autoFillLeaseLifetime
         self.maximumSendFileBytes = maximumSendFileBytes
         self.generatorHistoryLimit = max(1, generatorHistoryLimit)
+        self.projectionDebounceDelay = projectionDebounceDelay
     }
 
     public static func defaultDeviceMetadata() -> DeviceMetadata {
@@ -81,12 +83,13 @@ public typealias VaultAPIClientFactory = @Sendable (
     _ authMiddleware: AuthMiddleware
 ) -> BitwardenAPIClient
 
-/// Core domain actor composing cryptographic keyring, SQLCipher storage, security bridge,
-/// Bitwarden/Vaultwarden REST networking, synchronization, transfer, and SSH agent services.
+/// Lock-free, Sendable cross-account domain router composing cryptographic keyring, SQLCipher
+/// storage, security bridge, Bitwarden/Vaultwarden REST networking, synchronization, transfer,
+/// and SSH agent services, dispatching per-account state onto isolated `AccountRuntime` actors.
 ///
 /// Conforms to `VaultCoreServicing` for unified in-process consumption across macOS, iOS, iPadOS,
 /// and automated test suites.
-public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
+public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Sendable {
     // MARK: - Injected Dependencies
 
     let database: VaultDatabase
@@ -103,7 +106,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     let authMiddleware: AuthMiddleware
     let configuration: VaultContainerConfiguration
     let apiClientFactory: VaultAPIClientFactory
-    let configGate = VaultMutationCoordinator()
+    let policyCoordinator = CorePolicyCoordinator()
     let now: @Sendable () -> Date
 
     // MARK: - Extracted Domain Services
@@ -115,51 +118,64 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     let sendService: SendService
     let transferService: TransferService
 
-    // MARK: - Actor State
+    // MARK: - Registry & Event Stream
 
-    /// Cached decrypted folder, organization, and collection metadata per unlocked account.
-    struct SnapshotMetadataCache: Sendable {
-        let folders: [FolderSummary]
-        let organizations: [OrganizationSummary]
-        let collections: [CollectionSummary]
-    }
-
-    /// Unified per-account registry owning `AccountEngine` + `AccountSessionActor` instances,
+    /// Unified per-account registry owning `AccountRuntime` + `AccountSessionActor` instances,
     /// reference-counted safe eviction on sign-out, and the `lockAll()` barrier.
-    package nonisolated let sessionRegistry = AccountSessionRegistry()
+    package let sessionRegistry = AccountSessionRegistry()
     private let eventsLock = OSAllocatedUnfairLock<[UUID: AsyncStream<VaultSessionEvent>.Continuation]>(initialState: [:])
 
-    public nonisolated func masterPasswordUnlockGeneration(for accountID: String) async -> UInt64 {
+    public func masterPasswordUnlockGeneration(for accountID: String) async -> UInt64 {
         guard let engine = existingAccountEngine(for: accountID) else { return 0 }
         return await engine.currentMasterPasswordUnlockGeneration()
     }
 
-    /// Returns or lazily creates the isolated `AccountEngine` actor for `accountID` without
-    /// hopping onto `VaultContainer`'s actor executor.
-    public nonisolated func accountEngine(for accountID: String) -> AccountEngine {
+    /// Returns or lazily creates the isolated `AccountRuntime` actor for `accountID`.
+    public func accountEngine(for accountID: String) -> AccountRuntime {
         sessionRegistry.engine(for: accountID)
     }
 
-    nonisolated func existingAccountEngine(for accountID: String) -> AccountEngine? {
+    func existingAccountEngine(for accountID: String) -> AccountRuntime? {
         sessionRegistry.existingEngine(for: accountID)
     }
 
-    nonisolated func allAccountEngines() -> [AccountEngine] {
+    func allAccountEngines() -> [AccountRuntime] {
         sessionRegistry.allEngines()
     }
 
-    /// Returns the per-account FIFO `VaultMutationCoordinator` owned by `accountID`'s `AccountEngine`.
-    nonisolated func mutationCoordinator(for accountID: String) -> VaultMutationCoordinator {
-        accountEngine(for: accountID).mutationCoordinator
+    /// Returns the per-account FIFO `VaultMutationCoordinator` (`localCommitGate`) owned by `accountID`'s `AccountRuntime`.
+    func mutationCoordinator(for accountID: String) -> VaultMutationCoordinator {
+        accountEngine(for: accountID).localCommitGate
     }
 
-    /// Returns the per-account `DerivedProjectionRefresher` owned by `accountID`'s `AccountEngine`.
-    nonisolated func projectionRefresher(for accountID: String) -> DerivedProjectionRefresher {
+    /// Returns the per-account `DerivedProjectionRefresher` owned by `accountID`'s `AccountRuntime`.
+    func projectionRefresher(for accountID: String) -> DerivedProjectionRefresher {
         accountEngine(for: accountID).projectionRefresher
     }
 
-    /// Inspection helper verifying whether `accountID` currently has a live `AccountEngine` entry.
-    package nonisolated func hasAccountRuntime(accountID: String) -> Bool {
+    /// Builds a lease-fenced `AccountExecutionContext` for calling extracted domain services.
+    func makeExecutionContext(for accountID: String) async throws -> AccountExecutionContext {
+        try await requireUnlocked(accountID: accountID)
+        let lease = try await activeLease(for: accountID)
+        let runtime = accountEngine(for: accountID)
+        return AccountExecutionContext(
+            accountID: accountID,
+            lease: lease,
+            runtime: runtime,
+            resolveAPIClient: { [self] in
+                try await self.apiClient(for: accountID)
+            },
+            resolveAccountRow: { [self] in
+                try await self.requireAccountRow(accountID: accountID)
+            },
+            verifyUnlocked: { [self] in
+                try await self.requireUnlocked(accountID: accountID)
+            }
+        )
+    }
+
+    /// Inspection helper verifying whether `accountID` currently has a live `AccountRuntime` entry.
+    package func hasAccountRuntime(accountID: String) -> Bool {
         existingAccountEngine(for: accountID) != nil
     }
 
@@ -198,8 +214,8 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
             coldLaunchSeedProvider: { [database] in
                 try await database.loadAllPublishedCredentialIdentities()
             },
-            onAccountIdentitiesCommitted: { [database, now] accountID, identities in
-                guard let lease = IdentityPublicationContext.lease,
+            onAccountIdentitiesCommitted: { [database, now] accountID, identities, lease in
+                guard let lease,
                       lease.accountID == accountID else { throw VaultCoreError.locked }
                 try await database.inTransaction { db in
                     try db.savePublishedCredentialIdentities(accountID: accountID, identities: identities, at: now())
@@ -207,6 +223,15 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
             },
             onAccountIdentitiesCleared: { [database] accountID in
                 try await database.clearPublishedCredentialIdentities(accountID: accountID)
+            },
+            onAllIdentitiesCleared: { [database] in
+                let persisted = try await database.loadAllPublishedCredentialIdentities()
+                guard !persisted.isEmpty else { return }
+                try await database.inTransaction { db in
+                    for accountID in persisted.keys {
+                        try db.clearPublishedCredentialIdentities(accountID: accountID)
+                    }
+                }
             }
         )
         self.authMiddleware = authMiddleware
@@ -263,7 +288,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
 
     // MARK: - Event Stream
 
-    public nonisolated func events() async -> AsyncStream<VaultSessionEvent> {
+    public func events() async -> AsyncStream<VaultSessionEvent> {
         let subscriberID = UUID()
         let (stream, continuation) = AsyncStream<VaultSessionEvent>.makeStream()
         eventsLock.withLock { $0[subscriberID] = continuation }
@@ -273,11 +298,11 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         return stream
     }
 
-    private nonisolated func removeEventSubscriber(id: UUID) {
+    private func removeEventSubscriber(id: UUID) {
         _ = eventsLock.withLock { $0.removeValue(forKey: id) }
     }
 
-    nonisolated func emit(_ event: VaultSessionEvent) {
+    func emit(_ event: VaultSessionEvent) {
         let continuations = eventsLock.withLock { Array($0.values) }
         for continuation in continuations {
             continuation.yield(event)
@@ -286,41 +311,41 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
 
     // MARK: - Search Index & Metadata Cache Management
 
-    nonisolated func invalidateMetadataCache(accountID: String) async {
+    func invalidateMetadataCache(accountID: String) async {
         await accountEngine(for: accountID).invalidateMetadata()
     }
 
-    nonisolated func invalidateSummaryCache(accountID: String) async {
+    func invalidateSummaryCache(accountID: String) async {
         await accountEngine(for: accountID).invalidateSearchIndex()
     }
 
-    nonisolated func clearAllSummaryCaches() async {
+    func clearAllSummaryCaches() async {
         for engine in allAccountEngines() {
             await engine.invalidateSearchIndex()
         }
     }
 
     /// Inspection helper returning how many full `syncSearchIndex` passes ran for `accountID`.
-    package nonisolated func searchIndexFullSyncCount(accountID: String) async -> Int {
+    package func searchIndexFullSyncCount(accountID: String) async -> Int {
         guard let engine = existingAccountEngine(for: accountID) else { return 0 }
         return await engine.currentFullIndexSyncCount()
     }
 
     /// Inspection helper verifying whether `accountID` currently holds a loaded in-memory index.
-    package nonisolated func hasLoadedInMemoryIndex(accountID: String) async -> Bool {
+    package func hasLoadedInMemoryIndex(accountID: String) async -> Bool {
         guard let engine = existingAccountEngine(for: accountID) else { return false }
         return await engine.hasLoadedInMemoryIndex()
     }
 
     /// Atomically tears down all unlocked runtime resources for `engine` (in-memory
     /// summary/search index and metadata cache).
-    nonisolated func teardownRuntimeForLock(engine: AccountEngine) async {
+    func teardownRuntimeForLock(engine: AccountRuntime) async {
         await twoFactorService.clearPendingUVT(accountID: engine.accountID)
         await engine.clearResourcesForLock()
     }
 
     /// Atomically tears down unlocked runtime resources across every tracked account.
-    func teardownAllRuntimesForLock(engines: [AccountEngine]) async {
+    func teardownAllRuntimesForLock(engines: [AccountRuntime]) async {
         await deviceApprovalService.eraseAllPendingLogins()
         await twoFactorService.clearAllPendingUVTs()
 
@@ -336,10 +361,9 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
 
     /// Atomically tears down `engine`'s runtime resources on sign-out without prematurely
     /// removing it from `sessionRegistry` (safe eviction occurs on unpin once signed out and idle).
-    nonisolated func teardownRuntimeForSignOut(engine: AccountEngine) async -> SyncEngine? {
+    func teardownRuntimeForSignOut(engine: AccountRuntime) async -> SyncEngine? {
         let accountID = engine.accountID
         await twoFactorService.clearPendingUVT(accountID: accountID)
-        transferService.removeImportGate(for: accountID)
         let detached = await engine.detachResourcesForSignOut()
         return detached.syncEngine
     }
@@ -352,7 +376,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         "\(autoFillAccessModePreferenceKeyPrefix)\(accountID)"
     }
 
-    package nonisolated func sessionActor(for accountID: String) -> AccountSessionActor {
+    package func sessionActor(for accountID: String) -> AccountSessionActor {
         sessionRegistry.engine(for: accountID).sessionActor
     }
 
@@ -448,7 +472,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     /// Returns the redacted per-account Homelab networking configuration for UI display
     /// (sensitive custom HTTP header values and mTLS PKCS#12 credentials remain strictly inside
     /// Core's private Keychain).
-    public nonisolated func homelabNetworkConfig(accountID: String) async throws -> HomelabNetworkConfig {
+    public func homelabNetworkConfig(accountID: String) async throws -> HomelabNetworkConfig {
         _ = try await requireAccountRow(accountID: accountID)
         let (publicConfig, secrets) = try await activeNetworkConfig(accountID: accountID)
         return HomelabNetworkConfig(
@@ -462,18 +486,19 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     /// Validates, persists, and live-applies per-account Homelab networking settings, storing
     /// non-secret endpoints/CA certs/pins in SQLCipher and sensitive headers/mTLS PKCS#12 strictly
     /// in Core's private Keychain, then recycling the account's cached network clients.
-    public nonisolated func updateHomelabNetworkConfig(
+    public func updateHomelabNetworkConfig(
         accountID: String,
         patch: HomelabNetworkConfigPatch
     ) async throws -> HomelabNetworkConfig {
         // A patch queued behind a relocation must not inherit the new session.
         let session = try await requireSessionRow(accountID: accountID)
-        return try await configGate.run { [self] in
+        let runtime = accountEngine(for: accountID)
+        return try await runtime.networkConfigGate.run { [self] in
             try await applyNetworkPatch(accountID: accountID, session: session, patch: patch)
         }
     }
 
-    private nonisolated func applyNetworkPatch(
+    private func applyNetworkPatch(
         accountID: String, session: AccountSessionRow, patch: HomelabNetworkConfigPatch
     ) async throws -> HomelabNetworkConfig {
         guard try await database.session(accountID: accountID)?.sessionID == session.sessionID else {
@@ -572,7 +597,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         )
     }
 
-    nonisolated func clearHomelabPublicConfigOnSignOut(accountID: String) async {
+    func clearHomelabPublicConfigOnSignOut(accountID: String) async {
         let key = Self.homelabConfigPreferenceKey(for: accountID)
         let empty = StoredHomelabPublicConfig(
             pinnedSPKISHA256: [],
@@ -584,7 +609,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         }
     }
 
-    private nonisolated func activeNetworkConfig(
+    private func activeNetworkConfig(
         accountID: String
     ) async throws -> (StoredHomelabPublicConfig, HomelabSecretBundle) {
         let key = Self.homelabConfigPreferenceKey(for: accountID)
@@ -603,7 +628,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
 
     /// Two bounded Keychain slots. An interruption before the SQL pointer switch leaves
     /// the previous pair active; after it, only the newly verified version can be read.
-    private nonisolated func persistHomelabConfig(
+    private func persistHomelabConfig(
         accountID: String, sessionID: UUID, publicConfig: StoredHomelabPublicConfig, secrets: HomelabSecretBundle
     ) async throws {
         let key = Self.homelabConfigPreferenceKey(for: accountID)
@@ -632,7 +657,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
 
     // MARK: - Shared Account & Client Resolution Helpers
 
-    nonisolated func makeServerEnvironment(
+    func makeServerEnvironment(
         serverURL: String,
         identityURL: String? = nil,
         apiURL: String? = nil,
@@ -686,7 +711,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         }
     }
 
-    nonisolated func serverEnvironment(for accountRow: AccountRow) async throws -> ServerEnvironment {
+    func serverEnvironment(for accountRow: AccountRow) async throws -> ServerEnvironment {
         guard let serverURL = accountRow.serverURL, !serverURL.isEmpty else {
             throw VaultCoreError.invalidInput("Account is missing a server URL.")
         }
@@ -706,7 +731,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         )
     }
 
-    nonisolated func apiClient(for accountID: String) async throws -> BitwardenAPIClient {
+    func apiClient(for accountID: String) async throws -> BitwardenAPIClient {
         // Capture the runtime before any suspension. A delayed route lookup
         // cannot install a client into a replacement runtime after relocation.
         let engine = accountEngine(for: accountID)
@@ -722,7 +747,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         return try await engine.installClientIfAbsent(client, environment: environment)
     }
 
-    nonisolated func syncEngine(for accountID: String) async throws -> SyncEngine {
+    func syncEngine(for accountID: String) async throws -> SyncEngine {
         let acctEngine = accountEngine(for: accountID)
         let subject = try? await database.remoteUserID(for: accountID)
         let accountRow = try await requireAccountRow(accountID: accountID)
@@ -737,12 +762,14 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
             api: client,
             database: database,
             keyring: keyring,
-            mutationCoordinator: acctEngine.mutationCoordinator,
+            mutationCoordinator: acctEngine.localCommitGate,
+            mutationLedger: acctEngine.mutationLedger,
             identityCoordinator: identityCoordinator,
             publishIdentitiesOnPull: false,
             boundSubject: subject,
             accountID: accountID,
             hostGate: acctEngine.syncGate,
+            supervisor: acctEngine.syncSupervisor,
             sessionValidator: { [weak self] lease in
                 guard let self else { return false }
                 return await self.isLeaseActive(lease)
@@ -752,7 +779,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         return try await acctEngine.installSyncEngine(engine, environment: environment)
     }
 
-    nonisolated func wireRefreshHandler(on client: BitwardenAPIClient) async {
+    func wireRefreshHandler(on client: BitwardenAPIClient) async {
         await client.setRefreshHandler { [weak self] refreshedAccountID, lease in
             guard let self else {
                 throw NetworkingError.accessTokenUnavailable
@@ -761,7 +788,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         }
     }
 
-    nonisolated func requireAccountRow(accountID: String) async throws -> AccountRow {
+    func requireAccountRow(accountID: String) async throws -> AccountRow {
         do {
             guard let row = try await database.account(id: accountID) else {
                 throw VaultCoreError.accountNotFound
@@ -774,7 +801,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         }
     }
 
-    nonisolated func requireSessionRow(accountID: String) async throws -> AccountSessionRow {
+    func requireSessionRow(accountID: String) async throws -> AccountSessionRow {
         do {
             guard let row = try await database.session(accountID: accountID) else {
                 throw VaultCoreError.notAuthenticated
@@ -787,44 +814,44 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         }
     }
 
-    public nonisolated func isAccountUnlocked(accountID: String) async -> Bool {
+    public func isAccountUnlocked(accountID: String) async -> Bool {
         await keyring.isUnlocked(accountID: accountID)
     }
 
-    public nonisolated func hasAnyUnlockedAccount() async -> Bool {
+    public func hasAnyUnlockedAccount() async -> Bool {
         let unlocked = await keyring.unlockedAccountIDs()
         return !unlocked.isEmpty
     }
 
-    public nonisolated func isBiometricUnlockEnabled(accountID: String) async -> Bool {
+    public func isBiometricUnlockEnabled(accountID: String) async -> Bool {
         await keychain.isBiometricUnlockEnabled(accountID: accountID)
     }
 
-    nonisolated func requireUnlocked(accountID: String) async throws {
+    func requireUnlocked(accountID: String) async throws {
         guard await keyring.isUnlocked(accountID: accountID) else {
             throw VaultCoreError.locked
         }
     }
 
-    nonisolated func currentLeaseSync(for accountID: String) -> AccountSessionLease? {
+    func currentLeaseSync(for accountID: String) -> AccountSessionLease? {
         existingAccountEngine(for: accountID)?.sessionActor.currentLeaseSync()
     }
 
-    nonisolated func isLeaseActiveSync(_ lease: AccountSessionLease) -> Bool {
+    func isLeaseActiveSync(_ lease: AccountSessionLease) -> Bool {
         existingAccountEngine(for: lease.accountID)?.sessionActor.matchesActiveLease(lease) == true
     }
 
-    nonisolated func isLeaseActive(_ lease: AccountSessionLease) async -> Bool {
+    func isLeaseActive(_ lease: AccountSessionLease) async -> Bool {
         isLeaseActiveSync(lease)
     }
 
-    nonisolated func requireActiveLease(_ lease: AccountSessionLease) async throws {
+    func requireActiveLease(_ lease: AccountSessionLease) async throws {
         guard isLeaseActiveSync(lease) else { throw VaultCoreError.locked }
     }
 
     /// Non-mutating O(1) active lease lookup reading `AccountSessionActor`'s atomic shadow
     /// and verifying keyring generation consistency. Never lazily mints or resurrects a lease.
-    nonisolated func activeLease(for accountID: String) async throws -> AccountSessionLease {
+    func activeLease(for accountID: String) async throws -> AccountSessionLease {
         guard let engine = existingAccountEngine(for: accountID),
               let lease = engine.sessionActor.currentLeaseSync() else {
             throw VaultCoreError.locked
@@ -837,3 +864,5 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         return lease
     }
 }
+
+extension VaultHub: TransferHostDelegate, SSHAgentHostDelegate {}

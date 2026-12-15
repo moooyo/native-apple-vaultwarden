@@ -54,7 +54,7 @@ extension VaultContainer {
     }
 
     func applyCorePolicyPatch(_ patch: CorePolicyPatch) async throws -> CorePolicySnapshot {
-        try await configGate.run { [self] in try await self.commitCorePolicyPatch(patch) }
+        try await policyCoordinator.run { [self] in try await self.commitCorePolicyPatch(patch) }
     }
 
     private func commitCorePolicyPatch(_ patch: CorePolicyPatch) async throws -> CorePolicySnapshot {
@@ -126,12 +126,12 @@ extension VaultContainer {
     }
 
     func refreshProviderPolicy() async {
-        try? await configGate.run { [self] in
+        try? await policyCoordinator.run { [self] in
             do {
                 let policy = try await corePolicyPreferences()
-                try await publishProviderPolicy(policy)
+                try publishProviderPolicy(policy)
             } catch {
-                try await publishProviderPolicy(CorePolicySnapshot(), suspended: true)
+                try publishProviderPolicy(CorePolicySnapshot(), suspended: true)
             }
         }
     }

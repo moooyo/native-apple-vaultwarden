@@ -9,16 +9,14 @@ struct SendService: Sendable {
     let computePool: NonCooperativeWorkerPool
     let maximumSendFileBytes: Int
 
-    func listSends(
-        accountID: String,
-        lease: AccountSessionLease,
-        client: BitwardenAPIClient,
-        vaultBaseURL: URL?,
-        verifyLease: @Sendable () async throws -> Void
-    ) async throws -> [PlaintextSend] {
+    func listSends(context: AccountExecutionContext) async throws -> [PlaintextSend] {
+        let accountRow = try await context.accountRow()
+        let client = try await context.apiClient()
+        let vaultBaseURL = accountRow.serverURL.flatMap(URL.init(string:))
+
         let responses: [SendResponse]
         do {
-            responses = try await client.sends(accountID: accountID, lease: lease)
+            responses = try await client.sends(accountID: context.accountID, lease: context.lease)
         } catch let error as NetworkingError {
             throw VaultCoreError.mapNetworkingError(error)
         } catch {
@@ -29,7 +27,7 @@ struct SendService: Sendable {
         decrypted.reserveCapacity(responses.count)
         for response in responses {
             if let plaintext = try? await decryptSend(
-                accountID: accountID,
+                accountID: context.accountID,
                 send: response,
                 vaultBaseURL: vaultBaseURL
             ) {
@@ -37,22 +35,22 @@ struct SendService: Sendable {
             }
         }
         decrypted.sort { $0.revisionDate > $1.revisionDate }
-        try await verifyLease()
+        try context.requireActiveLease()
         return decrypted
     }
 
     func createSend(
-        accountID: String,
+        context: AccountExecutionContext,
         draft: SendDraftInput,
-        fileURL: URL?,
-        lease: AccountSessionLease,
-        client: BitwardenAPIClient,
-        vaultBaseURL: URL?,
-        verifyLease: @Sendable () async throws -> Void
+        fileURL: URL?
     ) async throws -> PlaintextSend {
         guard !draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw VaultCoreError.invalidInput("Send name is required.")
         }
+
+        let accountRow = try await context.accountRow()
+        let client = try await context.apiClient()
+        let vaultBaseURL = accountRow.serverURL.flatMap(URL.init(string:))
 
         switch draft.type {
         case .text:
@@ -73,7 +71,7 @@ struct SendService: Sendable {
             )
             let encrypted: EncryptedSendResult
             do {
-                encrypted = try await keyring.encryptSend(accountID: accountID, draft: sendDraft)
+                encrypted = try await keyring.encryptSend(accountID: context.accountID, draft: sendDraft)
             } catch {
                 throw VaultCoreError.map(error)
             }
@@ -83,8 +81,8 @@ struct SendService: Sendable {
             do {
                 created = try await client.createTextSend(
                     encrypted.request,
-                    accountID: accountID,
-                    lease: lease
+                    accountID: context.accountID,
+                    lease: context.lease
                 )
             } catch let error as NetworkingError {
                 throw VaultCoreError.mapNetworkingError(error)
@@ -92,9 +90,9 @@ struct SendService: Sendable {
                 throw VaultCoreError.map(error)
             }
 
-            try await verifyLease()
+            try context.requireActiveLease()
             return try await decryptSend(
-                accountID: accountID,
+                accountID: context.accountID,
                 send: created,
                 vaultBaseURL: vaultBaseURL
             )
@@ -126,13 +124,13 @@ struct SendService: Sendable {
 
             let encrypted: EncryptedSendResult
             do {
-                encrypted = try await keyring.encryptSend(accountID: accountID, draft: sendDraft)
+                encrypted = try await keyring.encryptSend(accountID: context.accountID, draft: sendDraft)
             } catch {
                 throw VaultCoreError.map(error)
             }
             defer { encrypted.contentKey.erase() }
 
-            let encryptedTempURL = try VaultContainer.createPrivateAttachmentTempFile(prefix: "openvault-send")
+            let encryptedTempURL = try VaultCoreHelpers.createPrivateAttachmentTempFile(prefix: "openvault-send")
             defer { try? FileManager.default.removeItem(at: encryptedTempURL) }
             let scoped = sourceURL.startAccessingSecurityScopedResource()
             defer { if scoped { sourceURL.stopAccessingSecurityScopedResource() } }
@@ -163,7 +161,11 @@ struct SendService: Sendable {
 
             let created: SendUploadResponse
             do {
-                created = try await client.createFileSend(fileRequest, accountID: accountID, lease: lease)
+                created = try await client.createFileSend(
+                    fileRequest,
+                    accountID: context.accountID,
+                    lease: context.lease
+                )
             } catch let error as NetworkingError {
                 throw VaultCoreError.mapNetworkingError(error)
             } catch {
@@ -183,8 +185,8 @@ struct SendService: Sendable {
                     encryptedFileName: send.file?.fileName.stringValue,
                     uploadURL: created.url,
                     uploadType: uploadType,
-                    accountID: accountID,
-                    lease: lease
+                    accountID: context.accountID,
+                    lease: context.lease
                 )
             } catch let error as NetworkingError {
                 throw VaultCoreError.mapNetworkingError(error)
@@ -192,9 +194,9 @@ struct SendService: Sendable {
                 throw VaultCoreError.map(error)
             }
 
-            try await verifyLease()
+            try context.requireActiveLease()
             return try await decryptSend(
-                accountID: accountID,
+                accountID: context.accountID,
                 send: send,
                 vaultBaseURL: vaultBaseURL
             )
@@ -202,22 +204,22 @@ struct SendService: Sendable {
     }
 
     func updateSend(
-        accountID: String,
+        context: AccountExecutionContext,
         sendID: String,
-        draft: SendDraftInput,
-        lease: AccountSessionLease,
-        client: BitwardenAPIClient,
-        vaultBaseURL: URL?,
-        verifyLease: @Sendable () async throws -> Void
+        draft: SendDraftInput
     ) async throws -> PlaintextSend {
         guard !draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw VaultCoreError.invalidInput("Send name is required.")
         }
 
+        let accountRow = try await context.accountRow()
+        let client = try await context.apiClient()
+        let vaultBaseURL = accountRow.serverURL.flatMap(URL.init(string:))
+
         let existing = try await fetchRemoteSend(
-            accountID: accountID,
+            accountID: context.accountID,
             sendID: sendID,
-            lease: lease,
+            lease: context.lease,
             client: client
         )
 
@@ -228,7 +230,7 @@ struct SendService: Sendable {
                 resolvedFileName = trimmedDraftName
             } else {
                 resolvedFileName = try? await keyring.decryptSend(
-                    accountID: accountID,
+                    accountID: context.accountID,
                     send: existing,
                     vaultBaseURL: nil
                 ).fileName
@@ -256,7 +258,7 @@ struct SendService: Sendable {
         let encrypted: EncryptedSendResult
         do {
             encrypted = try await keyring.encryptSend(
-                accountID: accountID,
+                accountID: context.accountID,
                 draft: sendDraft,
                 existingEncryptedKey: existing.key
             )
@@ -270,8 +272,8 @@ struct SendService: Sendable {
             updated = try await client.updateSend(
                 id: sendID,
                 request: encrypted.request,
-                accountID: accountID,
-                lease: lease
+                accountID: context.accountID,
+                lease: context.lease
             )
         } catch let error as NetworkingError {
             throw VaultCoreError.mapNetworkingError(error)
@@ -279,28 +281,28 @@ struct SendService: Sendable {
             throw VaultCoreError.map(error)
         }
 
-        try await verifyLease()
+        try context.requireActiveLease()
         return try await decryptSend(
-            accountID: accountID,
+            accountID: context.accountID,
             send: updated,
             vaultBaseURL: vaultBaseURL
         )
     }
 
     func removeSendPassword(
-        accountID: String,
-        sendID: String,
-        lease: AccountSessionLease,
-        client: BitwardenAPIClient,
-        vaultBaseURL: URL?,
-        verifyLease: @Sendable () async throws -> Void
+        context: AccountExecutionContext,
+        sendID: String
     ) async throws -> PlaintextSend {
+        let accountRow = try await context.accountRow()
+        let client = try await context.apiClient()
+        let vaultBaseURL = accountRow.serverURL.flatMap(URL.init(string:))
+
         let updated: SendResponse
         do {
             updated = try await client.removeSendPassword(
                 id: sendID,
-                accountID: accountID,
-                lease: lease
+                accountID: context.accountID,
+                lease: context.lease
             )
         } catch let error as NetworkingError {
             throw VaultCoreError.mapNetworkingError(error)
@@ -308,29 +310,27 @@ struct SendService: Sendable {
             throw VaultCoreError.map(error)
         }
 
-        try await verifyLease()
+        try context.requireActiveLease()
         return try await decryptSend(
-            accountID: accountID,
+            accountID: context.accountID,
             send: updated,
             vaultBaseURL: vaultBaseURL
         )
     }
 
     func deleteSend(
-        accountID: String,
-        sendID: String,
-        lease: AccountSessionLease,
-        client: BitwardenAPIClient,
-        verifyLease: @Sendable () async throws -> Void
+        context: AccountExecutionContext,
+        sendID: String
     ) async throws {
+        let client = try await context.apiClient()
         do {
-            try await client.deleteSend(id: sendID, accountID: accountID, lease: lease)
+            try await client.deleteSend(id: sendID, accountID: context.accountID, lease: context.lease)
         } catch let error as NetworkingError {
             throw VaultCoreError.mapNetworkingError(error)
         } catch {
             throw VaultCoreError.map(error)
         }
-        try await verifyLease()
+        try context.requireActiveLease()
     }
 
     private func decryptSend(

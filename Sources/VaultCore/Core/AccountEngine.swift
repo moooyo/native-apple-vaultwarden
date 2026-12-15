@@ -15,13 +15,40 @@ public enum DerivedProjectionTarget: String, CaseIterable, Sendable, Hashable {
         .sshIdentities,
         .osCredentialStore,
     ]
+
+    /// Classifies which external derived projections are affected by mutations to `cipherTypes`.
+    ///
+    /// - `.login` -> `[.autofillSnapshot, .osCredentialStore]`
+    /// - `.card`, `.identity`, `.secureNote` -> `[.autofillSnapshot]`
+    /// - `.sshKey` -> `[.sshIdentities]` when `sshAgentEnabled` is `true`, otherwise `[]`
+    public static func targets(
+        for cipherTypes: some Sequence<CipherType>,
+        sshAgentEnabled: Bool
+    ) -> Set<DerivedProjectionTarget> {
+        var result = Set<DerivedProjectionTarget>()
+        for type in cipherTypes {
+            switch type {
+            case .login:
+                result.insert(.autofillSnapshot)
+                result.insert(.osCredentialStore)
+            case .card, .identity, .secureNote:
+                result.insert(.autofillSnapshot)
+            case .sshKey:
+                if sshAgentEnabled {
+                    result.insert(.sshIdentities)
+                }
+            }
+        }
+        return result
+    }
 }
 
 /// Per-account single-flight coalesced refresher for derived projections
 /// (`snapshot.ovsnap`, `ASCredentialIdentityStore`, and macOS SSH public identities).
 ///
 /// Tracks failed targets in memory so subsequent syncs or unlocks retry automatically,
-/// and supports optional debouncing for rapid consecutive refreshes.
+/// supports optional debouncing for rapid consecutive refreshes, and cleanly cancels any
+/// in-flight pass while immediately resuming all waiters on `reset()`.
 public actor DerivedProjectionRefresher {
     public struct Handlers: Sendable {
         public let publishAutoFillSnapshot: @Sendable (String) async -> Bool
@@ -55,6 +82,8 @@ public actor DerivedProjectionRefresher {
     private var pendingHandlers: Handlers?
     private var waiters: [CheckedContinuation<Void, Never>] = []
     private var debounceTask: Task<Void, Never>?
+    private var activePassTask: Task<Void, Never>?
+    private var generation: UInt64 = 0
 
     public init(accountID: String) {
         self.accountID = accountID
@@ -68,13 +97,24 @@ public actor DerivedProjectionRefresher {
         dirtyTargets
     }
 
+    /// Cancels any pending debounce timer and in-flight pass task, clears all dirty/pending state,
+    /// and immediately resumes every waiting caller.
     public func reset() {
+        generation &+= 1
         debounceTask?.cancel()
         debounceTask = nil
+        activePassTask?.cancel()
+        activePassTask = nil
         dirtyTargets.removeAll()
         pendingTargets.removeAll()
         pendingHandlers = nil
         needsRerun = false
+        inFlight = false
+        let waiting = waiters
+        waiters.removeAll(keepingCapacity: false)
+        for waiter in waiting {
+            waiter.resume()
+        }
     }
 
     /// Schedules a debounced coalesced refresh after `delay` (cancels any earlier pending timer).
@@ -84,12 +124,19 @@ public actor DerivedProjectionRefresher {
         handlers: Handlers
     ) {
         dirtyTargets.formUnion(targets)
+        guard !dirtyTargets.isEmpty else { return }
         debounceTask?.cancel()
+        let scheduledGeneration = generation
         debounceTask = Task { [weak self] in
             try? await Task.sleep(for: delay)
             guard !Task.isCancelled, let self else { return }
-            await self.refresh(targets: [], handlers: handlers)
+            await self.fireDebouncedRefresh(expectedGeneration: scheduledGeneration, handlers: handlers)
         }
+    }
+
+    private func fireDebouncedRefresh(expectedGeneration: UInt64, handlers: Handlers) async {
+        guard generation == expectedGeneration else { return }
+        await refresh(targets: [], handlers: handlers)
     }
 
     /// Immediately runs a single-flight coalesced refresh for `targets` unioned with any
@@ -116,12 +163,30 @@ public actor DerivedProjectionRefresher {
         }
 
         inFlight = true
-        var activeHandlers = handlers
+        let passGeneration = generation
+        activePassTask = Task { [weak self] in
+            guard let self else { return }
+            await self.runPassLoop(initialHandlers: handlers, passGeneration: passGeneration)
+        }
+        await withCheckedContinuation { continuation in
+            if !inFlight || generation != passGeneration {
+                continuation.resume()
+            } else {
+                waiters.append(continuation)
+            }
+        }
+    }
+
+    private func runPassLoop(initialHandlers: Handlers, passGeneration: UInt64) async {
+        var activeHandlers = initialHandlers
         while true {
+            guard passGeneration == generation, !Task.isCancelled else { return }
             let passTargets = dirtyTargets
             for target in [DerivedProjectionTarget.autofillSnapshot, .sshIdentities, .osCredentialStore]
                 where passTargets.contains(target) {
+                guard passGeneration == generation, !Task.isCancelled else { return }
                 let succeeded = await activeHandlers.run(target: target, accountID: accountID)
+                guard passGeneration == generation, !Task.isCancelled else { return }
                 if succeeded {
                     dirtyTargets.remove(target)
                 }
@@ -140,9 +205,11 @@ public actor DerivedProjectionRefresher {
                 }
             }
 
+            guard passGeneration == generation else { return }
             inFlight = false
+            activePassTask = nil
             let completedWaiters = waiters
-            waiters.removeAll()
+            waiters.removeAll(keepingCapacity: false)
             for waiter in completedWaiters {
                 waiter.resume()
             }
@@ -151,38 +218,50 @@ public actor DerivedProjectionRefresher {
     }
 }
 
+/// Source-compatible alias preserving `AccountEngine` naming across internal callers and tests.
+public typealias AccountEngine = AccountRuntime
+
 /// Dedicated per-account execution actor owned by `VaultHub` (`VaultContainer`).
 ///
 /// Gives every signed-in account its own independent Swift concurrency executor, its own
-/// `AccountSessionActor` FSM, its own FIFO `VaultMutationCoordinator`, its own
-/// `DerivedProjectionRefresher`, and all per-account handles (`SyncEngine`, `BitwardenAPIClient`,
-/// `InMemoryVaultIndex`, and metadata cache).
+/// `AccountSessionActor` FSM, its own consolidated per-account FIFO gates (`localCommitGate`,
+/// `syncGate`, `importGate`, `handoffDrainGate`, `networkConfigGate`), its own
+/// `AccountMutationLedger`, `AccountSyncSupervisor`, `DerivedProjectionRefresher`, and all
+/// per-account handles (`SyncEngine`, `BitwardenAPIClient`, reference-backed `InMemoryVaultIndexStore`,
+/// and metadata cache).
 ///
 /// Per-account work is scheduled independently. The writer and compute budgets are
 /// shared, so interference must be measured under concurrent workloads.
-public actor AccountEngine {
+public actor AccountRuntime {
     public struct DetachedSignOutResources: Sendable {
         public let syncEngine: SyncEngine?
     }
 
     public nonisolated let accountID: String
     public nonisolated let sessionActor: AccountSessionActor
-    public nonisolated let mutationCoordinator: VaultMutationCoordinator
+    public nonisolated let localCommitGate: VaultMutationCoordinator
+    public nonisolated var mutationCoordinator: VaultMutationCoordinator { localCommitGate }
+    public nonisolated let mutationLedger = AccountMutationLedger()
     public nonisolated let projectionRefresher: DerivedProjectionRefresher
     nonisolated let syncGate = VaultMutationCoordinator()
+    nonisolated let importGate = VaultMutationCoordinator()
+    nonisolated let handoffDrainGate = VaultMutationCoordinator()
+    nonisolated let networkConfigGate = VaultMutationCoordinator()
+    package nonisolated let syncSupervisor = AccountSyncSupervisor()
 
     var autoFillAccessMode: AutoFillAccessMode?
     var apiClient: (environment: ServerEnvironment, client: BitwardenAPIClient)?
     var syncEngine: (environment: ServerEnvironment, engine: SyncEngine)?
 
-    var metadataCache: VaultContainer.SnapshotMetadataCache?
+    var metadataCache: SnapshotMetadataCache?
     var indexGeneration: UInt64 = 0
     var coveredVaultRevision: UInt64?
     var fullIndexSyncCount: Int = 0
     var masterPasswordUnlockGeneration: UInt64 = 0
 
-    var memoryIndex: InMemoryVaultIndex?
-    private var inFlightIndexBuild: Task<(InMemoryVaultIndex, VaultContainer.SnapshotMetadataCache), Error>?
+    /// Reference-backed in-memory index exclusively owned and mutated in place on this actor.
+    var memoryIndexStore: InMemoryVaultIndexStore?
+    private var inFlightIndexBuild: Task<(InMemoryVaultIndexStore, SnapshotMetadataCache), Error>?
 
     public init(
         accountID: String,
@@ -191,7 +270,7 @@ public actor AccountEngine {
     ) {
         self.accountID = accountID
         self.sessionActor = sessionActor ?? AccountSessionActor(accountID: accountID)
-        self.mutationCoordinator = mutationCoordinator
+        self.localCommitGate = mutationCoordinator
         self.projectionRefresher = DerivedProjectionRefresher(accountID: accountID)
     }
 
@@ -200,14 +279,14 @@ public actor AccountEngine {
     /// Executes `operation` directly on this account's dedicated actor executor so heavy
     /// single-account workflows never occupy `VaultHub` or stall other signed-in accounts.
     func run<T: Sendable>(
-        _ operation: @Sendable (isolated AccountEngine) async throws -> T
+        _ operation: @Sendable (isolated AccountRuntime) async throws -> T
     ) async throws -> T {
         try await operation(self)
     }
 
     /// Non-throwing variant of `run(_:)` executing strictly on this account's dedicated executor.
     func runNonThrowing<T: Sendable>(
-        _ operation: @Sendable (isolated AccountEngine) async -> T
+        _ operation: @Sendable (isolated AccountRuntime) async -> T
     ) async -> T {
         await operation(self)
     }
@@ -228,16 +307,16 @@ public actor AccountEngine {
     func clearInMemoryIndex() {
         inFlightIndexBuild?.cancel()
         inFlightIndexBuild = nil
-        memoryIndex?.clear()
-        memoryIndex = nil
+        memoryIndexStore?.clear()
+        memoryIndexStore = nil
         coveredVaultRevision = nil
         metadataCache = nil
         indexGeneration &+= 1
     }
 
     func runSingleFlightIndexBuild(
-        _ build: @escaping @Sendable () async throws -> (InMemoryVaultIndex, VaultContainer.SnapshotMetadataCache)
-    ) async throws -> (InMemoryVaultIndex, VaultContainer.SnapshotMetadataCache) {
+        _ build: @escaping @Sendable () async throws -> (InMemoryVaultIndexStore, SnapshotMetadataCache)
+    ) async throws -> (InMemoryVaultIndexStore, SnapshotMetadataCache) {
         if let existing = inFlightIndexBuild {
             return try await existing.value
         }
@@ -264,7 +343,7 @@ public actor AccountEngine {
     }
 
     func hasLoadedInMemoryIndex() -> Bool {
-        memoryIndex != nil
+        memoryIndexStore != nil
     }
 
     nonisolated func currentSessionLease() -> AccountSessionLease? {
@@ -279,45 +358,94 @@ public actor AccountEngine {
         autoFillAccessMode = mode
     }
 
-    func currentMetadataCache() -> VaultContainer.SnapshotMetadataCache? {
+    func currentMetadataCache() -> SnapshotMetadataCache? {
         metadataCache
     }
 
-    func freshMetadataCache(for searchRevision: UInt64) -> VaultContainer.SnapshotMetadataCache? {
+    func freshMetadataCache(for searchRevision: UInt64) -> SnapshotMetadataCache? {
         guard coveredVaultRevision == searchRevision else { return nil }
         return metadataCache
     }
 
-    func currentMemoryIndexState() -> (
+    /// Returns a read-only snapshot of existing entries and revision metadata for a background
+    /// contentHash diff build (never leaks a mutable reference to `memoryIndexStore`).
+    func snapshotForDiffBuild() -> (
         generation: UInt64,
         coveredRevision: UInt64?,
-        index: InMemoryVaultIndex?
+        hasStore: Bool,
+        cursorNamespace: String?,
+        existingEntries: [String: CipherSearchIndexEntry]
     ) {
-        (indexGeneration, coveredVaultRevision, memoryIndex)
+        (
+            indexGeneration,
+            coveredVaultRevision,
+            memoryIndexStore != nil,
+            memoryIndexStore?.cursorNamespace,
+            memoryIndexStore?.entries ?? [:]
+        )
     }
 
     func storeMetadataCacheIfGenerationMatches(
-        _ metadata: VaultContainer.SnapshotMetadataCache,
+        _ metadata: SnapshotMetadataCache,
         expectedGeneration: UInt64
     ) {
         guard indexGeneration == expectedGeneration else { return }
         metadataCache = metadata
     }
 
-    func installMemoryIndex(
-        _ index: InMemoryVaultIndex,
+    /// Applies an incremental cipher delta directly in place onto `memoryIndexStore` when
+    /// `coveredVaultRevision` is contiguous with `expectedPreviousRevision` and `lease` is active.
+    /// Returns `true` when applied in place, or `false` when the index must be invalidated.
+    @discardableResult
+    func applyIncrementalIndexDelta(
+        upserted: [CipherSearchIndexEntry],
+        deletedIDs: [String],
+        expectedPreviousRevision: UInt64,
+        committedRevision: UInt64,
+        lease: AccountSessionLease
+    ) -> Bool {
+        guard sessionActor.matchesActiveLease(lease),
+              let store = memoryIndexStore,
+              metadataCache != nil,
+              coveredVaultRevision == expectedPreviousRevision else {
+            return false
+        }
+        store.applyDelta(upserted: upserted, deletedIDs: deletedIDs)
+        coveredVaultRevision = committedRevision
+        return true
+    }
+
+    func installMemoryIndexStore(
+        _ store: InMemoryVaultIndexStore,
         sourceRevision: UInt64,
-        metadata: VaultContainer.SnapshotMetadataCache,
+        metadata: SnapshotMetadataCache,
         lease: AccountSessionLease,
         didFullBuild: Bool
     ) throws {
         guard sessionActor.matchesActiveLease(lease) else { throw VaultCoreError.locked }
-        memoryIndex = index
+        memoryIndexStore = store
         coveredVaultRevision = sourceRevision
         metadataCache = metadata
         if didFullBuild {
             fullIndexSyncCount += 1
         }
+    }
+
+    /// Convenience wrapper accepting value-type `InMemoryVaultIndex` (used by tests).
+    func installMemoryIndex(
+        _ index: InMemoryVaultIndex,
+        sourceRevision: UInt64,
+        metadata: SnapshotMetadataCache,
+        lease: AccountSessionLease,
+        didFullBuild: Bool
+    ) throws {
+        try installMemoryIndexStore(
+            index.makeIsolatedStore(),
+            sourceRevision: sourceRevision,
+            metadata: metadata,
+            lease: lease,
+            didFullBuild: didFullBuild
+        )
     }
 
     func currentAPIClient(for environment: ServerEnvironment) -> BitwardenAPIClient? {
@@ -349,17 +477,23 @@ public actor AccountEngine {
         return candidate
     }
 
-    func invalidateNetworkClients() {
+    func invalidateNetworkClients() async {
+        await syncSupervisor.cancelAll(throwing: VaultCoreError.locked)
         apiClient = nil
         syncEngine = nil
     }
 
-    func clearResourcesForLock() {
+    func clearResourcesForLock() async {
+        await syncSupervisor.cancelAll(throwing: VaultCoreError.locked)
+        await projectionRefresher.reset()
         clearInMemoryIndex()
     }
 
-    func detachResourcesForSignOut() -> DetachedSignOutResources {
-        clearResourcesForLock()
+    func detachResourcesForSignOut() async -> DetachedSignOutResources {
+        await syncSupervisor.cancelAll(throwing: VaultCoreError.locked)
+        await projectionRefresher.reset()
+        mutationLedger.reset()
+        clearInMemoryIndex()
         let detachedEngine = syncEngine?.engine
         syncEngine = nil
         apiClient = nil

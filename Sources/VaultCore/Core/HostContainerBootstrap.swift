@@ -131,7 +131,8 @@ public enum HostContainerBootstrap {
             ),
             sshAgentSocketPath: options.sshAgentSocketPath,
             sshAgentCompatSocketPath: nil,
-            autoFillAccessMode: .activeAppSession
+            autoFillAccessMode: .activeAppSession,
+            projectionDebounceDelay: .milliseconds(150)
         )
 
         let container = VaultContainer(

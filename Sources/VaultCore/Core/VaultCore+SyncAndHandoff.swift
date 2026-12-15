@@ -5,7 +5,7 @@ import VaultAutoFillEngine
 extension VaultContainer {
     // MARK: - Sync, Outbox & Passkey Handoff
 
-    public nonisolated func sync(
+    public func sync(
         accountID: String,
         forceFullSync: Bool
     ) async throws -> SyncOutcome {
@@ -15,7 +15,7 @@ extension VaultContainer {
 
     /// Scheduled work must retain the session that requested it. Never acquire
     /// a new lease on behalf of a wake-up from the previous server.
-    nonisolated func sync(lease: AccountSessionLease, forceFullSync: Bool) async throws -> SyncOutcome {
+    func sync(lease: AccountSessionLease, forceFullSync: Bool) async throws -> SyncOutcome {
         let accountID = lease.accountID
         guard let runtime = existingAccountEngine(for: accountID) else { throw VaultCoreError.locked }
         return try await runtime.run { runtime in
@@ -37,7 +37,7 @@ extension VaultContainer {
         }
     }
 
-    nonisolated func finishSync(
+    func finishSync(
         _ outcome: SyncOutcome, lease: AccountSessionLease
     ) async throws {
         let id = lease.accountID
@@ -60,18 +60,9 @@ extension VaultContainer {
     }
 
     public func drainPasskeyHandoffs(accountID: String) async throws -> Int {
-        let gateKey = PerAccountDrainGate.Key(
-            containerID: ObjectIdentifier(self),
-            accountID: accountID
-        )
-        await PerAccountDrainGate.shared.acquire(key: gateKey)
-        do {
-            let drained = try await drainPasskeyHandoffsSerialized(accountID: accountID)
-            await PerAccountDrainGate.shared.release(key: gateKey)
-            return drained
-        } catch {
-            await PerAccountDrainGate.shared.release(key: gateKey)
-            throw error
+        let runtime = accountEngine(for: accountID)
+        return try await runtime.handoffDrainGate.run { [self] in
+            try await self.drainPasskeyHandoffsSerialized(accountID: accountID)
         }
     }
 
@@ -222,10 +213,16 @@ extension VaultContainer {
         }
 
         if !changedCipherIDs.isEmpty {
-            await postVaultMutationRefresh(accountID: accountID, changedCipherIDs: changedCipherIDs)
+            await postVaultMutationRefresh(
+                accountID: accountID,
+                changedCipherIDs: changedCipherIDs,
+                mutatedCipherTypes: [.login],
+                skipIndexPatch: true,
+                lease: drainLease
+            )
         }
         if !temporaryPasskeyIdentitiesToRemove.isEmpty {
-            await identityPublisher.applyIncremental(add: [], remove: temporaryPasskeyIdentitiesToRemove)
+            await identityCoordinator.removeTemporaryIdentities(temporaryPasskeyIdentitiesToRemove)
         }
 
         // Also drain any monotonic WebAuthn `signCount` updates staged by the read-only AutoFill extension.
@@ -419,7 +416,7 @@ extension VaultContainer {
             }
         }
         if !temporaryIdentitiesToRemove.isEmpty {
-            await identityPublisher.applyIncremental(add: [], remove: temporaryIdentitiesToRemove)
+            await identityCoordinator.removeTemporaryIdentities(temporaryIdentitiesToRemove)
         }
         return importedCount
     }
@@ -919,45 +916,6 @@ extension VaultContainer {
             return try payload.encodedJSON()
         } catch {
             throw VaultCoreError.invalidInput("Failed to encode cipher payload.")
-        }
-    }
-}
-
-/// Per-container, per-account FIFO single-flight gate serializing overlapping
-/// `drainPasskeyHandoffs` invocations so concurrent drains never import duplicate
-/// staged password saves or race on inbox acknowledgements.
-private actor PerAccountDrainGate {
-    struct Key: Hashable, Sendable {
-        let containerID: ObjectIdentifier
-        let accountID: String
-    }
-
-    private struct Slot {
-        var active: Bool = false
-        var waiters: [CheckedContinuation<Void, Never>] = []
-    }
-
-    static let shared = PerAccountDrainGate()
-    private var slots: [Key: Slot] = [:]
-
-    func acquire(key: Key) async {
-        if slots[key]?.active == true {
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                slots[key]?.waiters.append(continuation)
-            }
-            return
-        }
-        slots[key] = Slot(active: true, waiters: [])
-    }
-
-    func release(key: Key) {
-        guard var slot = slots[key] else { return }
-        if !slot.waiters.isEmpty {
-            let next = slot.waiters.removeFirst()
-            slots[key] = slot
-            next.resume()
-        } else {
-            slots.removeValue(forKey: key)
         }
     }
 }

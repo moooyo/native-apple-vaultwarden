@@ -155,7 +155,7 @@ struct Phase5HomelabNetworkingTests {
         let account = try await signInAccount(in: h, email: "profile@example.test", password: "test-only",
                                              homelabConfig: HomelabNetworkConfigPatch(customHeaders: ["X-Test": "one"]))
         let id = account.id
-        let store = await h.container.sessionTokenStore
+        let store = h.container.sessionTokenStore
         let old = try #require(try await store.homelabSecrets(accountID: id))
         let inactive = id + ":network-alt"
         try await store.setHomelabSecrets(HomelabSecretBundle(version: UUID(), customHeaders: ["X-Staged": "two"]),

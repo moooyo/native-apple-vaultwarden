@@ -175,7 +175,7 @@ struct AutoFillV3CoreTests {
             coldLaunchSeedProvider: {
                 (try? await db.loadAllPublishedCredentialIdentities()) ?? [:]
             },
-            onAccountIdentitiesCommitted: { acctID, items in
+            onAccountIdentitiesCommitted: { acctID, items, _ in
                 try? await db.savePublishedCredentialIdentities(accountID: acctID, identities: items)
             },
             onAccountIdentitiesCleared: { acctID in
