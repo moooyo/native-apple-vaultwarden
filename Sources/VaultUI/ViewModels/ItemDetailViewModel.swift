@@ -31,14 +31,114 @@ public final class ItemDetailViewModel {
         (cipher?.reprompt ?? 0) != 0
     }
 
-    private let core: any VaultItemServicing
-    private var loadRequestID: UInt64 = 0
-    private var lastTOTPRefreshedAt: Date?
-    private var lastTOTPRefreshedCipherID: String?
-    private var pendingEditRepromptPassword: String?
+    @ObservationIgnored private let core: any VaultItemServicing
+    @ObservationIgnored private var loadRequestID: UInt64 = 0
+    @ObservationIgnored private var lastTOTPRefreshedAt: Date?
+    @ObservationIgnored private var lastTOTPRefreshedCipherID: String?
+    @ObservationIgnored private var pendingEditRepromptPassword: String?
+    @ObservationIgnored private var eventSubscription: VaultEventSubscription?
+    @ObservationIgnored private var silentRefreshTask: Task<Void, Never>?
 
     public init(core: any VaultItemServicing) {
         self.core = core
+    }
+
+    isolated deinit {
+        eventSubscription?.cancel()
+        silentRefreshTask?.cancel()
+    }
+
+    /// Subscribes to `dispatcher` for `accountID` so open detail panes silently refresh on
+    /// `.vaultContentInvalidated`, hide revealed secrets if `revisionDate` changed, and clear
+    /// when the cipher is deleted remotely or the session locks/signs out.
+    public func observe(accountID: String, via dispatcher: VaultEventDispatcher) {
+        eventSubscription?.cancel()
+        silentRefreshTask?.cancel()
+        silentRefreshTask = nil
+        eventSubscription = dispatcher.subscribe(accountID: accountID) { [weak self] event in
+            guard let self else { return }
+            switch event {
+            case .vaultContentInvalidated(let id, _) where id == accountID:
+                self.scheduleSilentRefresh(accountID: id)
+            case .session(.locked(let id)) where id == accountID,
+                 .session(.signedOut(let id)) where id == accountID:
+                self.clear()
+            default:
+                break
+            }
+        }
+    }
+
+    /// Cancels the active `VaultEventDispatcher` subscription and any in-flight silent refresh.
+    public func stopObserving() {
+        eventSubscription?.cancel()
+        eventSubscription = nil
+        silentRefreshTask?.cancel()
+        silentRefreshTask = nil
+    }
+
+    private func scheduleSilentRefresh(accountID: String) {
+        guard self.accountID == accountID, let activeCipherID = self.cipherID else { return }
+        silentRefreshTask?.cancel()
+        silentRefreshTask = Task { @MainActor [weak self] in
+            await self?.performSilentRefresh(accountID: accountID, cipherID: activeCipherID)
+        }
+    }
+
+    private func performSilentRefresh(accountID: String, cipherID: String) async {
+        let capturedRequestID = loadRequestID
+        let previousRevisionDate = cipher?.revisionDate
+
+        do {
+            let detail = try await core.cipherDetail(accountID: accountID, cipherID: cipherID)
+            guard !Task.isCancelled,
+                  capturedRequestID == loadRequestID,
+                  self.accountID == accountID,
+                  self.cipherID == cipherID else {
+                return
+            }
+
+            let revisionChanged = detail.revisionDate != previousRevisionDate
+            if revisionChanged {
+                hideAllSecrets()
+            }
+
+            let hasTOTP = detail.type == .login && (detail.login?.hasTOTP ?? false)
+            if hasTOTP {
+                if revisionChanged || currentTOTP == nil {
+                    let now = Date()
+                    let totpSnapshot = try? await core.totpCode(accountID: accountID, cipherID: cipherID, at: now)
+                    guard !Task.isCancelled,
+                          capturedRequestID == loadRequestID,
+                          self.accountID == accountID,
+                          self.cipherID == cipherID else {
+                        return
+                    }
+                    self.currentTOTP = totpSnapshot
+                    self.lastTOTPRefreshedAt = totpSnapshot != nil ? now : nil
+                    self.lastTOTPRefreshedCipherID = totpSnapshot != nil ? cipherID : nil
+                }
+            } else if currentTOTP != nil {
+                self.currentTOTP = nil
+                self.lastTOTPRefreshedAt = nil
+                self.lastTOTPRefreshedCipherID = nil
+            }
+
+            if self.cipher != detail {
+                self.cipher = detail
+            }
+        } catch {
+            if error is CancellationError || Task.isCancelled {
+                return
+            }
+            guard capturedRequestID == loadRequestID,
+                  self.accountID == accountID,
+                  self.cipherID == cipherID else {
+                return
+            }
+            // Cipher was deleted remotely or vault locked — purge the stale detail immediately.
+            clear()
+        }
     }
 
     /// Loads a single redacted `CipherDetailView` JIT, immediately hiding any previously revealed secrets.
@@ -48,6 +148,8 @@ public final class ItemDetailViewModel {
         cipherID: String,
         at date: Date = Date()
     ) async -> CipherDetailView? {
+        silentRefreshTask?.cancel()
+        silentRefreshTask = nil
         hideAllSecrets()
         loadRequestID &+= 1
         let currentRequestID = loadRequestID
@@ -135,8 +237,8 @@ public final class ItemDetailViewModel {
         pendingEditRepromptPassword = nil
     }
 
-    private var hideAllGeneration: UInt64 = 0
-    private var fieldHideGenerations: [SecretFieldKind: UInt64] = [:]
+    @ObservationIgnored private var hideAllGeneration: UInt64 = 0
+    @ObservationIgnored private var fieldHideGenerations: [SecretFieldKind: UInt64] = [:]
 
     /// Fetches a single secret field JIT via `core.revealSecret(...)`, marking it revealed.
     /// Throws `VaultCoreError.locked` if the view model was cleared, hidden, or switched while in flight.
@@ -454,6 +556,8 @@ public final class ItemDetailViewModel {
 
     /// Purges the loaded cipher, TOTP snapshot, and all revealed secrets.
     public func clear() {
+        silentRefreshTask?.cancel()
+        silentRefreshTask = nil
         loadRequestID &+= 1
         hideAllSecrets()
         accountID = nil

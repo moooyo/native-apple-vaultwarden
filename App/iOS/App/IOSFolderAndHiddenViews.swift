@@ -7,6 +7,7 @@ import VaultPrimitives
 
 struct IOSFolderDetailView: View {
     let core: any VaultCoreServicing
+    let dispatcher: VaultEventDispatcher?
     let account: AccountInfo
     let folderID: String
     let revisionToken: String
@@ -23,6 +24,7 @@ struct IOSFolderDetailView: View {
 
     init(
         core: any VaultCoreServicing,
+        dispatcher: VaultEventDispatcher? = nil,
         account: AccountInfo,
         folderID: String,
         revisionToken: String,
@@ -35,6 +37,7 @@ struct IOSFolderDetailView: View {
         onMutated: @escaping () -> Void
     ) {
         self.core = core
+        self.dispatcher = dispatcher
         self.account = account
         self.folderID = folderID
         self.revisionToken = revisionToken
@@ -45,7 +48,7 @@ struct IOSFolderDetailView: View {
         self.onRenameFolder = onRenameFolder
         self.onDeleteFolder = onDeleteFolder
         self.onMutated = onMutated
-        let model = VaultListViewModel(core: core)
+        let model = VaultListViewModel(core: core, dispatcher: dispatcher)
         model.sortOrder = vaultListModel.sortOrder
         model.applyFilters(scope: .active, typeFilter: nil, folderFilter: folderID)
         _folderModel = State(initialValue: model)
@@ -207,6 +210,7 @@ struct IOSFolderDetailView: View {
 struct IOSHiddenItemsView: View {
     let core: any VaultCoreServicing
     let accountID: String
+    let dispatcher: VaultEventDispatcher?
     let scope: VaultScope
     let includeArchivedSection: Bool
     let clipboardLifetime: TimeInterval?
@@ -232,6 +236,7 @@ struct IOSHiddenItemsView: View {
 
     init(
         core: any VaultCoreServicing,
+        dispatcher: VaultEventDispatcher? = nil,
         accountID: String,
         scope: VaultScope,
         includeArchivedSection: Bool = false,
@@ -243,6 +248,7 @@ struct IOSHiddenItemsView: View {
         onMutated: @escaping () -> Void
     ) {
         self.core = core
+        self.dispatcher = dispatcher
         self.accountID = accountID
         self.scope = scope
         self.includeArchivedSection = includeArchivedSection
@@ -252,11 +258,11 @@ struct IOSHiddenItemsView: View {
         self.revisionToken = revisionToken
         self.onSelectCipher = onSelectCipher
         self.onMutated = onMutated
-        let model = VaultListViewModel(core: core)
+        let model = VaultListViewModel(core: core, dispatcher: dispatcher)
         model.scope = scope
         _viewModel = State(initialValue: model)
 
-        let archModel = VaultListViewModel(core: core)
+        let archModel = VaultListViewModel(core: core, dispatcher: dispatcher)
         archModel.scope = .archived
         _archivedViewModel = State(initialValue: archModel)
     }
@@ -331,6 +337,7 @@ struct IOSHiddenItemsView: View {
             IOSDismissibleDetailWrapper(dismissTrigger: detailDismissSignal) { dismiss in
                 IOSItemDetailHost(
                     core: core,
+                    dispatcher: dispatcher,
                     accountID: accountID,
                     cipherID: cipherID,
                     clipboardLifetime: clipboardLifetime,

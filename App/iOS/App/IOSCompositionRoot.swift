@@ -24,6 +24,7 @@ final class IOSCompositionRoot {
 
     private(set) var container: VaultContainer?
     var coreService: (any VaultCoreServicing)? { container }
+    private(set) var eventDispatcher: VaultEventDispatcher?
     private(set) var hostCoordinator: HostSessionCoordinator?
     private(set) var sessionModel: AppSessionViewModel?
     private(set) var settingsModel: SettingsViewModel?
@@ -56,26 +57,28 @@ final class IOSCompositionRoot {
 
     // MARK: - Private Lifecycle State
 
-    private let logger = Logger(subsystem: "dev.moooyo.openvault", category: "IOSCompositionRoot")
-    private let clock = ContinuousClock()
+    @ObservationIgnored private let logger = Logger(subsystem: "dev.moooyo.openvault", category: "IOSCompositionRoot")
+    @ObservationIgnored private let clock = ContinuousClock()
     private static let activityThrottle: Duration = .seconds(1)
     let clipboard = IOSClipboard()
 
-    private var databaseKeyProvider: DatabaseKeyProvider?
-    private var databaseURL: URL?
-    private var backgroundEnteredAt: ContinuousClock.Instant?
-    private var lastActivityRecordedAt: ContinuousClock.Instant?
-    private var isDatabaseSuspended: Bool = false
-    private var pendingScreenLockEnforcement: Bool = false
-    private var pendingScreenLockSignOutAccountID: String?
+    @ObservationIgnored private var databaseKeyProvider: DatabaseKeyProvider?
+    @ObservationIgnored private var databaseURL: URL?
+    @ObservationIgnored private var backgroundEnteredAt: ContinuousClock.Instant?
+    @ObservationIgnored private var lastActivityRecordedAt: ContinuousClock.Instant?
+    @ObservationIgnored private var isDatabaseSuspended: Bool = false
+    @ObservationIgnored private var pendingScreenLockEnforcement: Bool = false
+    @ObservationIgnored private var pendingScreenLockSignOutAccountID: String?
     /// Per-window scene phases so multi-window iPad scenes only suspend SQLCipher or
     /// raise the shared foreground gate when ALL windows leave active/foreground state.
-    private var scenePhases: [UUID: ScenePhase] = [:]
-    private var bootstrapTask: Task<Void, Never>?
-    private var lifecycleTask: Task<Void, Never>?
-    private var foregroundTimeoutTask: Task<Void, Never>?
-    private var notificationObservers: [any NSObjectProtocol] = []
-    private var hasRegisteredBackgroundInboxTask: Bool = false
+    @ObservationIgnored private var scenePhases: [UUID: ScenePhase] = [:]
+    @ObservationIgnored private var bootstrapTask: Task<Void, Never>?
+    @ObservationIgnored private var lifecycleTask: Task<Void, Never>?
+    @ObservationIgnored private var foregroundTimeoutTask: Task<Void, Never>?
+    @ObservationIgnored private var phaseTransitionTask: Task<Void, Never>?
+    @ObservationIgnored private var eventSubscriptions: [VaultEventSubscription] = []
+    @ObservationIgnored private var notificationObservers: [any NSObjectProtocol] = []
+    @ObservationIgnored private var hasRegisteredBackgroundInboxTask: Bool = false
 
     init() {
         HostContainerBootstrap.cleanupTemporaryStagingDirectories()
@@ -112,6 +115,10 @@ final class IOSCompositionRoot {
     }
 
     isolated deinit {
+        for subscription in eventSubscriptions {
+            subscription.cancel()
+        }
+        phaseTransitionTask?.cancel()
         foregroundTimeoutTask?.cancel()
         for observer in notificationObservers {
             NotificationCenter.default.removeObserver(observer)
@@ -933,16 +940,12 @@ final class IOSCompositionRoot {
             self.container = bootstrapped.container
             self.isDatabaseSuspended = false
 
-            let session = AppSessionViewModel(core: bootstrapped.container)
-            let settings = SettingsViewModel(core: bootstrapped.container)
-            let sync = SyncStatusViewModel(core: bootstrapped.container)
-            session.onContentGenerationRotated = { [weak self] in
-                self?.clearUnlockedViewModels()
-            }
-            settings.onAutoLockPolicyChanged = { [weak self] _ in
-                self?.lastActivityRecordedAt = nil
-                self?.rescheduleForegroundTimeoutWatchdog()
-            }
+            let dispatcher = VaultEventDispatcher(core: bootstrapped.container)
+            let session = AppSessionViewModel(core: bootstrapped.container, dispatcher: dispatcher)
+            let settings = SettingsViewModel(core: bootstrapped.container, dispatcher: dispatcher)
+            let sync = SyncStatusViewModel(core: bootstrapped.container, dispatcher: dispatcher)
+
+            self.eventDispatcher = dispatcher
             self.sessionModel = session
             self.settingsModel = settings
             self.generatorModel = GeneratorViewModel(core: bootstrapped.container)
@@ -953,6 +956,26 @@ final class IOSCompositionRoot {
                 settingsModel: settings,
                 syncModel: sync
             )
+
+            self.eventSubscriptions = [
+                dispatcher.subscribe { [weak self] event in
+                    guard let self else { return }
+                    switch event {
+                    case .contentGenerationRotated:
+                        self.clearUnlockedViewModels()
+
+                    case .autoLockPolicyChanged:
+                        self.lastActivityRecordedAt = nil
+                        self.rescheduleForegroundTimeoutWatchdog()
+
+                    case .phaseChanged(let oldPhase, let newPhase):
+                        self.handleSessionPhaseChanged(from: oldPhase, to: newPhase)
+
+                    default:
+                        break
+                    }
+                }
+            ]
 
             await session.start()
             await settings.loadStatus(for: session.activeAccount)
@@ -971,6 +994,42 @@ final class IOSCompositionRoot {
                 "OpenVault iOS bootstrap failed: \(LogRedaction.redact(error.localizedDescription), privacy: .public)"
             )
             self.bootstrapError = error.localizedDescription
+        }
+    }
+
+    private func handleSessionPhaseChanged(from oldPhase: SessionPhase, to newPhase: SessionPhase) {
+        // Ignore same-account metadata refreshes (e.g. `lastSyncedAt` updated on sync).
+        if case (.unlocked(let oldAccount), .unlocked(let newAccount)) = (oldPhase, newPhase),
+           oldAccount.id == newAccount.id {
+            return
+        }
+
+        phaseTransitionTask?.cancel()
+        phaseTransitionTask = nil
+
+        switch newPhase {
+        case .unlocked(let account):
+            recordUserActivity(force: true)
+            if let dispatcher = eventDispatcher {
+                syncModel?.observe(accountID: account.id, via: dispatcher)
+            }
+            if let sessionModel {
+                autoSyncIfNeeded(for: account, generation: sessionModel.contentGeneration)
+            }
+            phaseTransitionTask = Task { @MainActor [weak self] in
+                await self?.settingsModel?.loadStatus(for: account)
+            }
+
+        case .locked(let account):
+            phaseTransitionTask = Task { @MainActor [weak self] in
+                _ = await self?.refreshPendingAutoFillStatus(
+                    for: account.id,
+                    isAccountLocked: true
+                )
+            }
+
+        case .signedOut, .loading:
+            break
         }
     }
 

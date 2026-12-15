@@ -80,10 +80,6 @@ public final class SettingsViewModel {
     private static let languageKey = "openvault.appearance.language"
     private static let appearanceKey = "openvault.appearance.mode"
 
-    /// Optional hook invoked whenever `autoLockPolicy` changes, allowing app-lifetime
-    /// timeout monitors to recompute deadlines even when the main window is closed.
-    @ObservationIgnored public var onAutoLockPolicyChanged: (@MainActor (AutoLockPolicy) -> Void)?
-
     public var autoLockPolicy: AutoLockPolicy {
         didSet {
             if oldValue != autoLockPolicy {
@@ -96,7 +92,7 @@ public final class SettingsViewModel {
                         recordActivity(for: accountID, at: now)
                     }
                 }
-                onAutoLockPolicyChanged?(autoLockPolicy)
+                dispatcher?.publish(.autoLockPolicyChanged(autoLockPolicy))
             }
         }
     }
@@ -250,24 +246,27 @@ public final class SettingsViewModel {
     public var homelabConfigErrorMessage: String?
     public var errorMessage: String?
 
-    private let core: any VaultCoreServicing
-    private let defaults: UserDefaults
-    private var timeoutDeadlines: [String: ContinuousClock.Instant] = [:]
-    private var isHydratingCorePolicy: Bool = false
+    @ObservationIgnored private let core: any VaultCoreServicing
+    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private let dispatcher: VaultEventDispatcher?
+    @ObservationIgnored private var timeoutDeadlines: [String: ContinuousClock.Instant] = [:]
+    @ObservationIgnored private var isHydratingCorePolicy: Bool = false
     @ObservationIgnored private var policyWrite: Task<Void, Never>?
     @ObservationIgnored private var committedPolicyVersion: UInt64?
     @ObservationIgnored private var policyGeneration: UInt64 = 0
-    private var deviceApprovalGeneration: UInt64 = 0
-    private var twoFactorSessionGeneration: UInt64 = 0
-    private var twoFactorLoadGeneration: UInt64 = 0
-    private var twoFactorSecretGeneration: UInt64 = 0
+    @ObservationIgnored private var deviceApprovalGeneration: UInt64 = 0
+    @ObservationIgnored private var twoFactorSessionGeneration: UInt64 = 0
+    @ObservationIgnored private var twoFactorLoadGeneration: UInt64 = 0
+    @ObservationIgnored private var twoFactorSecretGeneration: UInt64 = 0
 
     public init(
         core: any VaultCoreServicing,
-        defaults: UserDefaults = OpenVaultConstants.Preference.defaults
+        defaults: UserDefaults = OpenVaultConstants.Preference.defaults,
+        dispatcher: VaultEventDispatcher? = nil
     ) {
         self.core = core
         self.defaults = defaults
+        self.dispatcher = dispatcher
 
         self.autoLockPolicy = .minutes(15)
 

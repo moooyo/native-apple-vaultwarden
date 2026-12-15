@@ -50,29 +50,31 @@ public final class SyncStatusViewModel {
         lastOutcome?.partialPull == true || rescanRequired
     }
 
-    private let syncService: any VaultSyncServicing
-    private let eventStreamProvider: (@Sendable () async -> AsyncStream<VaultSessionEvent>)?
-    private let now: @Sendable () -> Date
+    @ObservationIgnored private let syncService: any VaultSyncServicing
+    @ObservationIgnored private let dispatcher: VaultEventDispatcher?
+    @ObservationIgnored private let now: @Sendable () -> Date
 
-    private var generation: UInt64 = 0
-    private var syncSequence: UInt64 = 0
-    private var statusSequence: UInt64 = 0
-    private var inFlightSyncCount: Int = 0
+    @ObservationIgnored private var generation: UInt64 = 0
+    @ObservationIgnored private var syncSequence: UInt64 = 0
+    @ObservationIgnored private var statusSequence: UInt64 = 0
+    @ObservationIgnored private var inFlightSyncCount: Int = 0
+    @ObservationIgnored private var eventSubscription: VaultEventSubscription?
+    @ObservationIgnored private var observedAccountID: String?
+    @ObservationIgnored private var eventRefreshTask: Task<Void, Never>?
 
     public init(
         core: any VaultSyncServicing,
-        eventStream: (@Sendable () async -> AsyncStream<VaultSessionEvent>)? = nil,
+        dispatcher: VaultEventDispatcher? = nil,
         now: @escaping @Sendable () -> Date = Date.init
     ) {
         self.syncService = core
-        if let eventStream {
-            self.eventStreamProvider = eventStream
-        } else if let session = core as? any VaultSessionServicing {
-            self.eventStreamProvider = { await session.events() }
-        } else {
-            self.eventStreamProvider = nil
-        }
+        self.dispatcher = dispatcher
         self.now = now
+    }
+
+    isolated deinit {
+        eventSubscription?.cancel()
+        eventRefreshTask?.cancel()
     }
 
     private func ensureAccountScope(_ accountID: String) {
@@ -80,6 +82,9 @@ public final class SyncStatusViewModel {
             clear()
         }
         activeAccountID = accountID
+        if let dispatcher, observedAccountID != accountID {
+            attachSubscription(accountID: accountID, dispatcher: dispatcher)
+        }
     }
 
     private func recordPullOutcome(_ outcome: SyncOutcome, at timestamp: Date) {
@@ -188,30 +193,67 @@ public final class SyncStatusViewModel {
         updateInboxFeedback(isAccountLocked: isAccountLocked, importedCount: nil)
     }
 
-    func observeSyncStatus(accountID: String) async {
-        ensureAccountScope(accountID)
-        let captured = generation
-        let events = if let eventStreamProvider { await eventStreamProvider() } else { nil as AsyncStream<VaultSessionEvent>? }
-        guard !Task.isCancelled, generation == captured else { return }
-        await loadStatus(accountID: accountID)
-        guard !Task.isCancelled, generation == captured, let events else { return }
+    /// Attaches this ViewModel to the shared `VaultEventDispatcher` for `accountID`,
+    /// reusing the single Core event stream without opening a duplicate `core.events()` subscription.
+    public func observe(accountID: String, via overrideDispatcher: VaultEventDispatcher? = nil) {
+        guard let targetDispatcher = overrideDispatcher ?? dispatcher else { return }
+        if let previous = activeAccountID, previous != accountID {
+            clear()
+        }
+        activeAccountID = accountID
+        if overrideDispatcher == nil, observedAccountID == accountID, eventSubscription != nil {
+            return
+        }
+        attachSubscription(accountID: accountID, dispatcher: targetDispatcher)
+    }
 
-        for await event in events {
-            guard !Task.isCancelled, generation == captured else { return }
-            switch event {
-            case .syncCompleted(let id, let outcome) where id == accountID:
-                if !isSyncing {
-                    if !outcome.isIncremental { recordPullOutcome(outcome, at: now()) }
-                    await refreshStatus(accountID: accountID, isAccountLocked: false, preserveExistingError: true)
-                }
-            case .vaultChanged(let id) where id == accountID:
-                await refreshStatus(accountID: accountID, isAccountLocked: false, preserveExistingError: true)
-            case .locked(let id) where id == accountID, .signedOut(let id) where id == accountID:
-                clear()
-                return
-            default:
-                continue
+    /// Detaches the active `VaultEventDispatcher` subscription and cancels pending event-driven refreshes.
+    public func stopObserving() {
+        eventSubscription?.cancel()
+        eventSubscription = nil
+        observedAccountID = nil
+        eventRefreshTask?.cancel()
+        eventRefreshTask = nil
+    }
+
+    private func attachSubscription(accountID: String, dispatcher: VaultEventDispatcher) {
+        eventSubscription?.cancel()
+        eventRefreshTask?.cancel()
+        eventRefreshTask = nil
+        observedAccountID = accountID
+        eventSubscription = dispatcher.subscribe(accountID: accountID) { [weak self] event in
+            self?.handleDispatchedEvent(event, accountID: accountID)
+        }
+    }
+
+    private func handleDispatchedEvent(_ event: VaultDispatchedEvent, accountID: String) {
+        switch event {
+        case .session(.syncCompleted(let id, let outcome)) where id == accountID:
+            if !isSyncing, !outcome.isIncremental {
+                recordPullOutcome(outcome, at: now())
             }
+        case .vaultContentInvalidated(let id, _) where id == accountID:
+            if !isSyncing {
+                scheduleStatusRefresh(accountID: accountID)
+            }
+        case .session(.locked(let id)) where id == accountID,
+             .session(.signedOut(let id)) where id == accountID:
+            clear()
+        default:
+            break
+        }
+    }
+
+    private func scheduleStatusRefresh(accountID: String) {
+        let captured = generation
+        eventRefreshTask?.cancel()
+        eventRefreshTask = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled, self.generation == captured else { return }
+            await self.refreshStatus(
+                accountID: accountID,
+                isAccountLocked: false,
+                preserveExistingError: true
+            )
         }
     }
 
@@ -279,6 +321,7 @@ public final class SyncStatusViewModel {
     }
 
     public func clear() {
+        stopObserving()
         generation &+= 1
         syncSequence &+= 1
         statusSequence &+= 1

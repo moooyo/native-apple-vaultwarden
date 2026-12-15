@@ -476,6 +476,12 @@ struct MacVaultDetailColumnView: View {
                     appState.beginCreatingNewItem()
                 }
             )
+            .onAppear {
+                appState.codesModel.observe(accountID: account.id, via: appState.eventDispatcher)
+            }
+            .onDisappear {
+                appState.codesModel.stopObserving()
+            }
 
         case .send:
             SendWorkspaceScreen(
@@ -485,6 +491,12 @@ struct MacVaultDetailColumnView: View {
                 clipboardLifetime: clipboardLifetime,
                 createTrigger: appState.createSendTrigger
             )
+            .onAppear {
+                appState.sendModel.observe(accountID: account.id, via: appState.eventDispatcher)
+            }
+            .onDisappear {
+                appState.sendModel.stopObserving()
+            }
 
         case .generator:
             GeneratorScreen(

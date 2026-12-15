@@ -91,10 +91,12 @@ struct OptionCStatusIsolationTests {
     @Test("R24: single-item incremental push never advances lastSuccessfulPullAt, certifies unverified account, or clears broader failure")
     func r24IncrementalPushDoesNotCertifyFullPull() async throws {
         let double = R20R24Double()
-        let vm = SyncStatusViewModel(core: double, eventStream: { await double.events() })
-        let watcher = Task { await vm.observeSyncStatus(accountID: "acct-1") }
-        defer { watcher.cancel() }
-        try await Task.sleep(for: .milliseconds(25))
+        let dispatcher = VaultEventDispatcher(eventStream: { await double.events() })
+        await dispatcher.start()
+        defer { dispatcher.stop() }
+        let vm = SyncStatusViewModel(core: double, dispatcher: dispatcher)
+        vm.observe(accountID: "acct-1")
+        await vm.loadStatus(accountID: "acct-1")
 
         // 1. Account has never completed a full sync -> incremental push must NOT advance lastSuccessfulPullAt or go green.
         await double.emit(.syncCompleted(

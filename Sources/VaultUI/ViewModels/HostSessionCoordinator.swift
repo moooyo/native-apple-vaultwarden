@@ -29,8 +29,8 @@ public final class HostSessionCoordinator {
     public let settingsModel: SettingsViewModel
     public let syncModel: SyncStatusViewModel
 
-    private var autoSyncTask: Task<Void, Never>?
-    private var lastAutoSyncedGeneration: UUID?
+    @ObservationIgnored private var autoSyncTask: Task<Void, Never>?
+    @ObservationIgnored private var lastAutoSyncedGeneration: UUID?
 
     public init(
         sessionModel: AppSessionViewModel,

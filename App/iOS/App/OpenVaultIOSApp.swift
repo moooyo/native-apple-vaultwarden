@@ -461,11 +461,17 @@ private struct IOSSessionRouterView: View {
             if displayedPhase == nil {
                 displayedPhase = sessionModel.phase
             }
-            if case .unlocked(let account) = sessionModel.phase {
-                root.autoSyncIfNeeded(for: account, generation: sessionModel.contentGeneration)
-            }
         }
         .onChange(of: sessionModel.phase) { oldPhase, newPhase in
+            // Metadata-only refreshes for the same unlocked account must not restart transitions.
+            if case (.unlocked(let oldAccount), .unlocked(let newAccount)) = (oldPhase, newPhase),
+               oldAccount.id == newAccount.id {
+                if displayedPhase == nil || displayedPhase?.isUnlocked == true {
+                    displayedPhase = newPhase
+                }
+                return
+            }
+
             unlockDelayTask?.cancel()
             switch (oldPhase, newPhase) {
             case (.locked, .unlocked):
@@ -484,17 +490,9 @@ private struct IOSSessionRouterView: View {
             }
 
             switch newPhase {
-            case .unlocked(let account):
-                root.recordUserActivity(force: true)
-                root.autoSyncIfNeeded(for: account, generation: sessionModel.contentGeneration)
-                Task {
-                    await settingsModel.loadStatus(for: account)
-                    await root.drainPasskeyHandoffsIfUnlocked(accountID: account.id)
-                }
             case .locked, .signedOut:
                 scenePlatformBridge.cancelPendingDocumentOperations()
-                root.clearUnlockedViewModels()
-            case .loading:
+            case .unlocked, .loading:
                 break
             }
         }

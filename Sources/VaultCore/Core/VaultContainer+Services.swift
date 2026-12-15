@@ -407,7 +407,7 @@ extension VaultContainer {
             vaultBaseURL: accountRow.serverURL.flatMap(URL.init(string:)),
             verifyLease: { try await self.requireActiveLease(lease) }
         )
-        emit(.vaultChanged(accountID: accountID))
+        emit(.sendsChanged(accountID: accountID))
         return created
     }
 
@@ -429,7 +429,7 @@ extension VaultContainer {
             vaultBaseURL: accountRow.serverURL.flatMap(URL.init(string:)),
             verifyLease: { try await self.requireActiveLease(lease) }
         )
-        emit(.vaultChanged(accountID: accountID))
+        emit(.sendsChanged(accountID: accountID))
         return updated
     }
 
@@ -449,7 +449,7 @@ extension VaultContainer {
             vaultBaseURL: accountRow.serverURL.flatMap(URL.init(string:)),
             verifyLease: { try await self.requireActiveLease(lease) }
         )
-        emit(.vaultChanged(accountID: accountID))
+        emit(.sendsChanged(accountID: accountID))
         return updated
     }
 
@@ -463,7 +463,7 @@ extension VaultContainer {
             client: client,
             verifyLease: { try await self.requireActiveLease(lease) }
         )
-        emit(.vaultChanged(accountID: accountID))
+        emit(.sendsChanged(accountID: accountID))
     }
 
     // MARK: - Single-Pass Transfer Import & Export (`TransferService`)

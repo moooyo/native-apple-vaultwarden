@@ -75,8 +75,8 @@ struct IOSUnlockedWorkspace: View {
         self.generatorModel = generatorModel
         self.transferModel = transferModel
         self.syncModel = syncModel
-        self._vaultListModel = State(initialValue: VaultListViewModel(core: core))
-        self._searchListModel = State(initialValue: VaultListViewModel(core: core))
+        self._vaultListModel = State(initialValue: VaultListViewModel(core: core, dispatcher: sessionModel.dispatcher))
+        self._searchListModel = State(initialValue: VaultListViewModel(core: core, dispatcher: sessionModel.dispatcher))
         self._codesModel = State(initialValue: CodesViewModel(core: core))
         self._sendModel = State(initialValue: SendWorkspaceViewModel(core: core))
     }
@@ -109,8 +109,11 @@ struct IOSUnlockedWorkspace: View {
                             codesEditPresentation = .create(type: .login, folderID: nil)
                         }
                     )
-                    .task(id: "\(account.id)|\(sessionModel.vaultChangeRevision)") {
-                        await codesModel.load(accountID: account.id, at: Date())
+                    .onAppear {
+                        codesModel.observe(accountID: account.id, via: sessionModel.dispatcher)
+                    }
+                    .onDisappear {
+                        codesModel.stopObserving()
                     }
                     .toolbar {
                         ToolbarItem(placement: .topBarTrailing) {
@@ -132,10 +135,11 @@ struct IOSUnlockedWorkspace: View {
                         clipboardLifetime: settingsModel.clipboardLifetime.timeInterval,
                         createTrigger: sendCreateTrigger
                     )
-                    .task(id: "\(account.id)|\(sessionModel.vaultChangeRevision)") {
-                        await sendModel.load(accountID: account.id)
+                    .onAppear {
+                        sendModel.observe(accountID: account.id, via: sessionModel.dispatcher)
                     }
                     .onDisappear {
+                        sendModel.stopObserving()
                         platformBridge.cleanupStagedSendFile(at: nil)
                     }
                     .toolbar {
@@ -266,6 +270,7 @@ struct IOSUnlockedWorkspace: View {
                     NavigationStack {
                         IOSHiddenItemsView(
                             core: core,
+                            dispatcher: sessionModel.dispatcher,
                             accountID: account.id,
                             scope: .archived,
                             includeArchivedSection: false,
@@ -297,6 +302,7 @@ struct IOSUnlockedWorkspace: View {
                     NavigationStack {
                         IOSHiddenItemsView(
                             core: core,
+                            dispatcher: sessionModel.dispatcher,
                             accountID: account.id,
                             scope: .trashed,
                             includeArchivedSection: false,

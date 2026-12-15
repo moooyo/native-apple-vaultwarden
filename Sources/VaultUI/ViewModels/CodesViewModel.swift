@@ -53,13 +53,51 @@ public final class CodesViewModel {
         }
     }
 
-    private let service: any VaultItemServicing
-    private var activeAccountID: String?
-    private var summariesByID: [String: CipherSummary] = [:]
-    private var requestID: UInt64 = 0
+    @ObservationIgnored private let service: any VaultItemServicing
+    @ObservationIgnored private var activeAccountID: String?
+    @ObservationIgnored private var summariesByID: [String: CipherSummary] = [:]
+    @ObservationIgnored private var requestID: UInt64 = 0
+    @ObservationIgnored private var eventSubscription: VaultEventSubscription?
+    @ObservationIgnored private var eventRefreshTask: Task<Void, Never>?
 
     public init(core: any VaultItemServicing) {
         self.service = core
+    }
+
+    isolated deinit {
+        eventSubscription?.cancel()
+        eventRefreshTask?.cancel()
+    }
+
+    /// Subscribes to `dispatcher` for `accountID` so TOTP codes refresh reactively on
+    /// `.vaultContentInvalidated` and clear immediately on lock or sign-out.
+    public func observe(accountID: String, via dispatcher: VaultEventDispatcher) {
+        eventSubscription?.cancel()
+        eventRefreshTask?.cancel()
+        eventRefreshTask = nil
+        eventSubscription = dispatcher.subscribe(accountID: accountID) { [weak self] event in
+            guard let self else { return }
+            switch event {
+            case .vaultContentInvalidated(let id, _) where id == accountID:
+                self.eventRefreshTask?.cancel()
+                self.eventRefreshTask = Task { @MainActor [weak self] in
+                    await self?.load(accountID: id, at: Date())
+                }
+            case .session(.locked(let id)) where id == accountID,
+                 .session(.signedOut(let id)) where id == accountID:
+                self.clear()
+            default:
+                break
+            }
+        }
+    }
+
+    /// Detaches the active `VaultEventDispatcher` subscription and cancels pending refreshes.
+    public func stopObserving() {
+        eventSubscription?.cancel()
+        eventSubscription = nil
+        eventRefreshTask?.cancel()
+        eventRefreshTask = nil
     }
 
     /// Loads active TOTP-enabled cipher summaries and generates their live TOTP snapshots at `date`.
@@ -172,6 +210,8 @@ public final class CodesViewModel {
 
     /// Clears all cached TOTP entries and invalidates any in-flight refresh.
     public func clear() {
+        eventRefreshTask?.cancel()
+        eventRefreshTask = nil
         requestID &+= 1
         activeAccountID = nil
         summariesByID = [:]

@@ -394,6 +394,7 @@ struct IOSVaultTab: View {
         case .folder(let folderID):
             IOSFolderDetailView(
                 core: core,
+                dispatcher: sessionModel.dispatcher,
                 account: account,
                 folderID: folderID,
                 revisionToken: "\(sessionModel.vaultChangeRevision)::\(detailReloadToken)",
@@ -425,6 +426,7 @@ struct IOSVaultTab: View {
         case .hidden(let scope):
             IOSHiddenItemsView(
                 core: core,
+                dispatcher: sessionModel.dispatcher,
                 accountID: account.id,
                 scope: scope,
                 includeArchivedSection: false,
@@ -449,6 +451,7 @@ struct IOSVaultTab: View {
         case .combinedHidden:
             IOSHiddenItemsView(
                 core: core,
+                dispatcher: sessionModel.dispatcher,
                 accountID: account.id,
                 scope: .trashed,
                 includeArchivedSection: true,
@@ -475,6 +478,7 @@ struct IOSVaultTab: View {
     private func itemDetailDestination(cipherID: String, popOnMutate: Bool) -> some View {
         IOSItemDetailHost(
             core: core,
+            dispatcher: sessionModel.dispatcher,
             accountID: account.id,
             cipherID: cipherID,
             clipboardLifetime: settingsModel.clipboardLifetime.timeInterval,

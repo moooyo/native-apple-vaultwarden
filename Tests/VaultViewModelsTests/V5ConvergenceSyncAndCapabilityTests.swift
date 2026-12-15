@@ -80,7 +80,7 @@ struct V5ConvergenceSyncAndCapabilityTests {
         let double = NarrowSyncStatusDouble()
         await double.setRequiresFullRefresh(true, for: "acct-1")
 
-        let relaunchedVM = SyncStatusViewModel(core: double, eventStream: { await double.events() })
+        let relaunchedVM = SyncStatusViewModel(core: double)
         await relaunchedVM.loadStatus(accountID: "acct-1")
 
         #expect(relaunchedVM.lastOutcome == nil)
@@ -121,11 +121,12 @@ struct V5ConvergenceSyncAndCapabilityTests {
     @Test("Second window updates on syncCompleted and account switch fences stale sync outcomes")
     func multiWindowObservationAndAccountSwitchFencing() async throws {
         let double = NarrowSyncStatusDouble()
-        let vmWindowB = SyncStatusViewModel(core: double, eventStream: { await double.events() })
-        let watcher = Task { await vmWindowB.observeSyncStatus(accountID: "acct-1") }
-        defer { watcher.cancel() }
-
-        try await Task.sleep(for: .milliseconds(25))
+        let dispatcher = VaultEventDispatcher(eventStream: { await double.events() })
+        await dispatcher.start()
+        defer { dispatcher.stop() }
+        let vmWindowB = SyncStatusViewModel(core: double, dispatcher: dispatcher)
+        vmWindowB.observe(accountID: "acct-1")
+        await vmWindowB.loadStatus(accountID: "acct-1")
 
         await double.emit(.syncCompleted(
             accountID: "acct-2",
@@ -149,7 +150,7 @@ struct V5ConvergenceSyncAndCapabilityTests {
             return SyncOutcome(skippedUnchanged: true)
         }
 
-        let vm = SyncStatusViewModel(core: double, eventStream: { await double.events() })
+        let vm = SyncStatusViewModel(core: double, dispatcher: dispatcher)
         let staleSync = Task { @MainActor in
             try await vm.sync(accountID: "acct-1")
         }
@@ -164,7 +165,7 @@ struct V5ConvergenceSyncAndCapabilityTests {
         #expect(vm.hasPartialPull == false)
 
         await double.emit(.locked(accountID: "acct-1"))
-        await watcher.value
+        try await Task.sleep(for: .milliseconds(40))
         #expect(vmWindowB.lastOutcome == nil)
     }
 

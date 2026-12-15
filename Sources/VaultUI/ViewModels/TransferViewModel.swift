@@ -25,12 +25,12 @@ public final class TransferViewModel {
 
     public var errorMessage: String?
 
-    private let core: any VaultTransferServicing
-    private var generation: UInt64 = 0
-    private var reviewGeneration: UInt64 = 0
-    private var activeImportTask: Task<TransferImportSummary, Error>?
-    private var fileRequestID: UUID?
-    private var activeFileExportTask: Task<TransferExportFile, Error>?
+    @ObservationIgnored private let core: any VaultTransferServicing
+    @ObservationIgnored private var generation: UInt64 = 0
+    @ObservationIgnored private var reviewGeneration: UInt64 = 0
+    @ObservationIgnored private var activeImportTask: Task<TransferImportSummary, Error>?
+    @ObservationIgnored private var fileRequestID: UUID?
+    @ObservationIgnored private var activeFileExportTask: Task<TransferExportFile, Error>?
 
     public init(core: any VaultTransferServicing) {
         self.core = core
