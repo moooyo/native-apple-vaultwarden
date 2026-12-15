@@ -5,17 +5,9 @@ import VaultPrimitives
 import VaultUI
 
 /// Lightweight proxy around `MockVaultCoreService` that also captures the `homelabConfig`
-/// parameter passed to `requestDeviceLogin`, `sendTwoFactorEmailCode`, and `requestPasswordHint`.
+/// parameter passed to `sendTwoFactorEmailCode` and `requestPasswordHint`.
 /// Intentionally does not conform to `ServerRelocationServicing`.
 actor HomelabRecordingCoreProxy: VaultCoreServicing {
-    struct DeviceLoginCall: Sendable, Equatable {
-        let serverURL: String
-        let identityURL: String?
-        let apiURL: String?
-        let email: String
-        let homelabConfig: HomelabNetworkConfigPatch?
-    }
-
     struct EmailCodeCall: Sendable, Equatable {
         let serverURL: String
         let identityURL: String?
@@ -34,7 +26,6 @@ actor HomelabRecordingCoreProxy: VaultCoreServicing {
     }
 
     let base: MockVaultCoreService
-    var deviceLoginCalls: [DeviceLoginCall] = []
     var emailCodeCalls: [EmailCodeCall] = []
     var passwordHintCalls: [PasswordHintCall] = []
 
@@ -62,67 +53,6 @@ actor HomelabRecordingCoreProxy: VaultCoreServicing {
 
     func signIn(_ request: LoginRequest) async throws -> LoginOutcome {
         try await base.signIn(request)
-    }
-
-    func requestDeviceLogin(
-        serverURL: String,
-        identityURL: String?,
-        apiURL: String?,
-        email: String,
-        homelabConfig: HomelabNetworkConfigPatch?
-    ) async throws -> PendingDeviceLoginRequest {
-        deviceLoginCalls.append(
-            DeviceLoginCall(
-                serverURL: serverURL,
-                identityURL: identityURL,
-                apiURL: apiURL,
-                email: email,
-                homelabConfig: homelabConfig
-            )
-        )
-        return try await base.requestDeviceLogin(
-            serverURL: serverURL,
-            identityURL: identityURL,
-            apiURL: apiURL,
-            email: email,
-            homelabConfig: homelabConfig
-        )
-    }
-
-    func pollDeviceLogin(
-        requestID: String,
-        twoFactorProvider: TwoFactorProvider?,
-        twoFactorToken: String?,
-        rememberTwoFactor: Bool
-    ) async throws -> DeviceLoginPollOutcome {
-        try await base.pollDeviceLogin(
-            requestID: requestID,
-            twoFactorProvider: twoFactorProvider,
-            twoFactorToken: twoFactorToken,
-            rememberTwoFactor: rememberTwoFactor
-        )
-    }
-
-    func cancelDeviceLogin(requestID: String) async {
-        await base.cancelDeviceLogin(requestID: requestID)
-    }
-
-    func pendingDeviceApprovals(accountID: String) async throws -> [PendingDeviceApproval] {
-        try await base.pendingDeviceApprovals(accountID: accountID)
-    }
-
-    func respondToDeviceApproval(
-        accountID: String,
-        requestID: String,
-        approve: Bool,
-        expectedFingerprintPhrase: String?
-    ) async throws {
-        try await base.respondToDeviceApproval(
-            accountID: accountID,
-            requestID: requestID,
-            approve: approve,
-            expectedFingerprintPhrase: expectedFingerprintPhrase
-        )
     }
 
     func sendTwoFactorEmailCode(
@@ -384,13 +314,6 @@ actor HomelabRecordingCoreProxy: VaultCoreServicing {
 
     func homelabNetworkConfig(accountID: String) async throws -> HomelabNetworkConfig { try await base.homelabNetworkConfig(accountID: accountID) }
     func updateHomelabNetworkConfig(accountID: String, patch: HomelabNetworkConfigPatch) async throws -> HomelabNetworkConfig { try await base.updateHomelabNetworkConfig(accountID: accountID, patch: patch) }
-    func twoFactorProviderStatuses(accountID: String) async throws -> [TwoFactorProviderStatus] { try await base.twoFactorProviderStatuses(accountID: accountID) }
-    func beginAuthenticatorTwoFactorSetup(accountID: String, masterPassword: String) async throws -> AuthenticatorTwoFactorSetup { try await base.beginAuthenticatorTwoFactorSetup(accountID: accountID, masterPassword: masterPassword) }
-    func enableAuthenticatorTwoFactor(accountID: String, masterPassword: String, secretKey: String, verificationCode: String) async throws { try await base.enableAuthenticatorTwoFactor(accountID: accountID, masterPassword: masterPassword, secretKey: secretKey, verificationCode: verificationCode) }
-    func disableTwoFactorProvider(accountID: String, provider: TwoFactorProvider, masterPassword: String) async throws { try await base.disableTwoFactorProvider(accountID: accountID, provider: provider, masterPassword: masterPassword) }
-    func twoFactorRecoveryCode(accountID: String, masterPassword: String) async throws -> TwoFactorRecoveryCode { try await base.twoFactorRecoveryCode(accountID: accountID, masterPassword: masterPassword) }
-    func changeMasterPassword(accountID: String, currentPassword: String, newPassword: String, hint: String?) async throws -> AccountCredentialChangeResult { try await base.changeMasterPassword(accountID: accountID, currentPassword: currentPassword, newPassword: newPassword, hint: hint) }
-    func changeKDF(accountID: String, masterPassword: String, newParameters: KdfParameters) async throws -> AccountCredentialChangeResult { try await base.changeKDF(accountID: accountID, masterPassword: masterPassword, newParameters: newParameters) }
 
     // MARK: - VaultSSHAgentServicing
 
@@ -716,8 +639,8 @@ struct LoginHomelabNetworkViewModelTests {
         #expect(vm.configuredCustomHeaderNames.isEmpty)
     }
 
-    @Test("startDeviceLogin and requestPasswordHint forward staged Homelab config and split endpoints")
-    func deviceLoginAndPasswordHintForwardHomelabConfig() async throws {
+    @Test("requestPasswordHint forwards staged Homelab config and split endpoints")
+    func passwordHintForwardsHomelabConfig() async throws {
         let baseMock = MockVaultCoreService()
         let proxy = HomelabRecordingCoreProxy(base: baseMock)
 
@@ -739,15 +662,6 @@ struct LoginHomelabNetworkViewModelTests {
         #expect(hintCall.identityURL == "https://id.homelab.example")
         #expect(hintCall.apiURL == "https://api.homelab.example")
         #expect(hintCall.homelabConfig?.customHeaders == ["CF-Access-Client-Id": "id-dev"])
-
-        // Sheet-staged Homelab config remains ready for device login immediately afterward.
-        let pending = await vm.startDeviceLogin()
-        #expect(pending != nil)
-        let devCall = try #require(await proxy.deviceLoginCalls.last)
-        #expect(devCall.serverURL == "https://vault.homelab.example")
-        #expect(devCall.identityURL == "https://id.homelab.example")
-        #expect(devCall.apiURL == "https://api.homelab.example")
-        #expect(devCall.homelabConfig?.customHeaders == ["CF-Access-Client-Id": "id-dev"])
     }
 
     @Test("Step 1 error preserves sheet-staged config for retry, while switching servers or reset wipes it")

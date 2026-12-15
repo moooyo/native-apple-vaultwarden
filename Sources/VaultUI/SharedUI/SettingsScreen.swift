@@ -29,10 +29,6 @@ public struct SettingsScreen: View {
     let onLockVault: (() -> Void)?
 
     @State var showSignOutConfirmation = false
-    @State var showDeviceApprovalsSheet = false
-    @State var showTwoFactorSheet = false
-    @State var showChangeMasterPasswordSheet = false
-    @State var showKDFSettingsSheet = false
     @State var showHomelabNetworkSheet = false
     @State var isSwitchingAccount = false
     @State var copiedSocketPath = false
@@ -122,50 +118,14 @@ public struct SettingsScreen: View {
             await settingsModel.loadStatus(for: account)
             await syncModel.loadStatus(accountID: account.id)
             if case .unlocked(let unlockedAccount) = sessionModel.phase, unlockedAccount.id == account.id {
-                settingsModel.deviceApprovals.observe(accountID: account.id, via: sessionModel.dispatcher)
-                await settingsModel.deviceApprovals.loadPendingDeviceApprovals(accountID: account.id)
-                await settingsModel.accountSecurity.loadTwoFactorProviders(accountID: account.id)
+                // Unlocked account status is hydrated above.
             } else {
                 settingsModel.clearTransientSessionState()
-                showDeviceApprovalsSheet = false
-                showTwoFactorSheet = false
-                showChangeMasterPasswordSheet = false
-                showKDFSettingsSheet = false
                 showHomelabNetworkSheet = false
             }
         }
         .onChange(of: sessionModel.contentGeneration) { _, _ in
-            showDeviceApprovalsSheet = false
-            showTwoFactorSheet = false
-            showChangeMasterPasswordSheet = false
-            showKDFSettingsSheet = false
             showHomelabNetworkSheet = false
-        }
-        .sheet(isPresented: $showDeviceApprovalsSheet) {
-            deviceApprovalsSheet
-        }
-        .sheet(isPresented: $showTwoFactorSheet) {
-            TwoFactorManagementSheet(
-                settingsModel: settingsModel,
-                account: account,
-                onDismiss: { showTwoFactorSheet = false }
-            )
-        }
-        .sheet(isPresented: $showChangeMasterPasswordSheet) {
-            ChangeMasterPasswordSheet(
-                settingsModel: settingsModel,
-                sessionModel: sessionModel,
-                account: account,
-                onDismiss: { showChangeMasterPasswordSheet = false }
-            )
-        }
-        .sheet(isPresented: $showKDFSettingsSheet) {
-            KDFSettingsSheet(
-                settingsModel: settingsModel,
-                sessionModel: sessionModel,
-                account: account,
-                onDismiss: { showKDFSettingsSheet = false }
-            )
         }
         .sheet(isPresented: $showHomelabNetworkSheet) {
             HomelabNetworkSheet(

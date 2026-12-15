@@ -97,8 +97,8 @@ final class CorePolicyCoordinator: Sendable {
 }
 
 /// Scoped per-account execution context passed from `VaultHub` to extracted domain services
-/// (`SendService`, `TwoFactorService`, `TransferService`, `DeviceApprovalService`), replacing
-/// ad-hoc multi-closure parameter lists with one cohesive, lease-fenced capability bundle.
+/// (`SendService`), replacing ad-hoc multi-closure parameter lists with one cohesive,
+/// lease-fenced capability bundle.
 struct AccountExecutionContext: Sendable {
     let accountID: String
     let lease: AccountSessionLease

@@ -1,6 +1,4 @@
-#if canImport(Darwin)
 import Darwin
-#endif
 import Foundation
 import os
 import VaultPrimitives
@@ -524,7 +522,6 @@ public final class BitwardenAPIClient: Sendable {
             }
         }
 
-        #if canImport(Darwin)
         let outFD = Darwin.open(
             tempURL.path,
             O_CREAT | O_EXCL | O_NOFOLLOW | O_WRONLY,
@@ -592,30 +589,6 @@ public final class BitwardenAPIClient: Sendable {
             throw NetworkingError.encodingFailed("Failed closing temporary multipart file (errno \(errno)).")
         }
         outClosed = true
-        #else
-        guard fm.createFile(
-            atPath: tempURL.path,
-            contents: nil,
-            attributes: [.posixPermissions: NSNumber(value: Int16(0o600))]
-        ) else {
-            throw NetworkingError.encodingFailed("Unable to create temporary multipart upload file.")
-        }
-        let output = try FileHandle(forWritingTo: tempURL)
-        defer { try? output.close() }
-        let input = try FileHandle(forReadingFrom: fileURL)
-        defer { try? input.close() }
-
-        let safeFileName = sanitizeMultipartFileName(fileName)
-        let header = "--\(boundary)\r\nContent-Disposition: form-data; name=\"data\"; filename=\"\(safeFileName)\"\r\nContent-Type: application/octet-stream\r\n\r\n"
-        try output.write(contentsOf: Data(header.utf8))
-        while true {
-            if isCancelled() { throw NetworkingError.cancelled }
-            guard let chunk = try input.read(upToCount: 64 * 1024), !chunk.isEmpty else { break }
-            try output.write(contentsOf: chunk)
-        }
-        let footer = "\r\n--\(boundary)--\r\n"
-        try output.write(contentsOf: Data(footer.utf8))
-        #endif
 
         committed = true
         return tempURL
@@ -660,7 +633,6 @@ public final class BitwardenAPIClient: Sendable {
         try? mutableURL.setResourceValues(values)
     }
 
-    #if canImport(Darwin)
     private static func writeAll(
         _ data: Data,
         toFD fd: Int32,
@@ -693,5 +665,4 @@ public final class BitwardenAPIClient: Sendable {
             offset += written
         }
     }
-    #endif
 }

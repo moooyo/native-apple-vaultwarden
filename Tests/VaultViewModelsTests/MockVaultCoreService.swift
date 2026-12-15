@@ -108,23 +108,7 @@ actor MockVaultCoreService: VaultCoreServicing {
         expectedRepromptPassword = password
     }
 
-    func setPendingDeviceLogin(_ pending: PendingDeviceLoginRequest?, pollOutcomes: [DeviceLoginPollOutcome]) {
-        pendingDeviceLoginToReturn = pending
-        deviceLoginPollOutcomes = pollOutcomes
-    }
-
-    func setPendingDeviceApprovals(_ approvals: [PendingDeviceApproval]) {
-        storedPendingDeviceApprovals = approvals
-    }
-
     var signInRequests: [LoginRequest] = []
-    var deviceLoginRequestCount = 0
-    var deviceLoginPollCount = 0
-    var pendingDeviceLoginToReturn: PendingDeviceLoginRequest?
-    var deviceLoginPollOutcomes: [DeviceLoginPollOutcome] = [.pending]
-    var cancelledDeviceLoginIDs: [String] = []
-    var storedPendingDeviceApprovals: [PendingDeviceApproval] = []
-    var respondedDeviceApprovals: [(requestID: String, approve: Bool)] = []
     var emailCodeRequests: [(serverURL: String, identityURL: String?, apiURL: String?, email: String, password: String)] = []
     var passwordHintRequests: [(serverURL: String, identityURL: String?, apiURL: String?, email: String)] = []
     var searchCalls: [(accountID: String, query: String, scope: VaultScope, typeFilter: CipherType?, folderID: String?)] = []
@@ -366,113 +350,8 @@ actor MockVaultCoreService: VaultCoreServicing {
         return .authenticated(account)
     }
 
-    func requestDeviceLogin(
-        serverURL: String,
-        identityURL: String?,
-        apiURL: String?,
-        email: String,
-        homelabConfig: HomelabNetworkConfigPatch? = nil
-    ) async throws -> PendingDeviceLoginRequest {
-        deviceLoginRequestCount += 1
-        if let configured = pendingDeviceLoginToReturn {
-            return configured
-        }
-        return PendingDeviceLoginRequest(
-            requestID: "req-\(UUID().uuidString.prefix(8))",
-            email: email,
-            fingerprintPhrase: "apple-banana-cedar-delta-eagle"
-        )
-    }
-
-    func pollDeviceLogin(
-        requestID: String,
-        twoFactorProvider: TwoFactorProvider?,
-        twoFactorToken: String?,
-        rememberTwoFactor: Bool
-    ) async throws -> DeviceLoginPollOutcome {
-        deviceLoginPollCount += 1
-        _ = (requestID, twoFactorProvider, twoFactorToken, rememberTwoFactor)
-        guard !deviceLoginPollOutcomes.isEmpty else {
-            return .pending
-        }
-        if deviceLoginPollOutcomes.count == 1 {
-            return deviceLoginPollOutcomes[0]
-        }
-        return deviceLoginPollOutcomes.removeFirst()
-    }
-
-    func cancelDeviceLogin(requestID: String) async {
-        cancelledDeviceLoginIDs.append(requestID)
-    }
-
-    func pendingDeviceApprovals(accountID: String) async throws -> [PendingDeviceApproval] {
-        _ = accountID
-        return storedPendingDeviceApprovals
-    }
-
-    func respondToDeviceApproval(
-        accountID: String,
-        requestID: String,
-        approve: Bool,
-        expectedFingerprintPhrase: String?
-    ) async throws {
-        _ = accountID
-        _ = expectedFingerprintPhrase
-        respondedDeviceApprovals.append((requestID: requestID, approve: approve))
-        storedPendingDeviceApprovals.removeAll { $0.id == requestID }
-    }
-
-    var storedTwoFactorStatuses: [TwoFactorProviderStatus] = [
-        TwoFactorProviderStatus(provider: .authenticator, enabled: false),
-        TwoFactorProviderStatus(provider: .webAuthn, enabled: false),
-    ]
-    var storedAuthenticatorSetup = AuthenticatorTwoFactorSetup(
-        enabled: false,
-        secretKey: "JBSWY3DPEHPK3PXP",
-        otpauthURI: "otpauth://totp/vault.example.com:alice@example.com?secret=JBSWY3DPEHPK3PXP&issuer=vault.example.com"
-    )
-    var storedRecoveryCode: String = "MOCK-RECOVER-1234"
-
-    func twoFactorProviderStatuses(accountID: String) async throws -> [TwoFactorProviderStatus] {
-        _ = accountID
-        return storedTwoFactorStatuses
-    }
-
-    func beginAuthenticatorTwoFactorSetup(
-        accountID: String,
-        masterPassword: String
-    ) async throws -> AuthenticatorTwoFactorSetup {
-        _ = (accountID, masterPassword)
-        return storedAuthenticatorSetup
-    }
-
-    func enableAuthenticatorTwoFactor(
-        accountID: String,
-        masterPassword: String,
-        secretKey: String,
-        verificationCode: String
-    ) async throws {
-        _ = (accountID, masterPassword, secretKey, verificationCode)
-        storedTwoFactorStatuses = storedTwoFactorStatuses.map {
-            $0.provider == .authenticator ? TwoFactorProviderStatus(provider: .authenticator, enabled: true) : $0
-        }
-    }
-
-    func disableTwoFactorProvider(
-        accountID: String,
-        provider: TwoFactorProvider,
-        masterPassword: String
-    ) async throws {
-        _ = (accountID, masterPassword)
-        storedTwoFactorStatuses = storedTwoFactorStatuses.map {
-            $0.provider == provider ? TwoFactorProviderStatus(provider: provider, enabled: false) : $0
-        }
-    }
-
     var clonedCipherIDs: [String] = []
     var deletedPasskeys: [(cipherID: String, credentialID: String)] = []
-    var changedMasterPasswords: [(accountID: String, hint: String?)] = []
-    var changedKDFs: [(accountID: String, parameters: KdfParameters)] = []
 
     func setCipher(_ cipher: PlaintextCipher) {
         if let id = cipher.id {
@@ -519,37 +398,6 @@ actor MockVaultCoreService: VaultCoreServicing {
         }
         ciphersByID[cipherID] = existing
         return try await cipherDetail(accountID: accountID, cipherID: cipherID)
-    }
-
-    func changeMasterPassword(
-        accountID: String,
-        currentPassword: String,
-        newPassword: String,
-        hint: String?
-    ) async throws -> AccountCredentialChangeResult {
-        _ = (currentPassword, newPassword)
-        changedMasterPasswords.append((accountID: accountID, hint: hint))
-        let acct = storedAccounts.first(where: { $0.id == accountID }) ?? MockFixtures.account(id: accountID)
-        return AccountCredentialChangeResult(account: acct, sessionRequiresReauth: false)
-    }
-
-    func changeKDF(
-        accountID: String,
-        masterPassword: String,
-        newParameters: KdfParameters
-    ) async throws -> AccountCredentialChangeResult {
-        _ = masterPassword
-        changedKDFs.append((accountID: accountID, parameters: newParameters))
-        let acct = storedAccounts.first(where: { $0.id == accountID }) ?? MockFixtures.account(id: accountID)
-        return AccountCredentialChangeResult(account: acct, sessionRequiresReauth: false)
-    }
-
-    func twoFactorRecoveryCode(
-        accountID: String,
-        masterPassword: String
-    ) async throws -> TwoFactorRecoveryCode {
-        _ = (accountID, masterPassword)
-        return TwoFactorRecoveryCode(code: storedRecoveryCode)
     }
 
     var storedHomelabConfig = HomelabNetworkConfig()

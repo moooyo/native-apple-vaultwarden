@@ -52,8 +52,7 @@ public enum AutoLockSystemEvent: Sendable, Equatable, Hashable {
 /// Application preferences, security/SSH agent toggles, and per-account monotonic
 /// `ContinuousClock.Instant` session timeout management.
 ///
-/// Composes focused sub-models for account credential/2FA security (`accountSecurity`),
-/// Login with Device approvals (`deviceApprovals`), and Homelab networking (`homelab`).
+/// Composes `HomelabNetworkViewModel` for custom HTTP header configuration (`homelab`).
 @MainActor
 @Observable
 public final class SettingsViewModel {
@@ -65,8 +64,6 @@ public final class SettingsViewModel {
 
     // MARK: - Composed Sub-Models
 
-    public let accountSecurity: AccountSecurityViewModel
-    public let deviceApprovals: DeviceApprovalViewModel
     public let homelab: HomelabNetworkViewModel
 
     // MARK: - Preferences & Policy State
@@ -219,8 +216,6 @@ public final class SettingsViewModel {
         self.core = core
         self.preferences = preferences
         self.dispatcher = dispatcher
-        self.accountSecurity = AccountSecurityViewModel(core: core)
-        self.deviceApprovals = DeviceApprovalViewModel(core: core, dispatcher: dispatcher)
         self.homelab = HomelabNetworkViewModel(core: core)
 
         self.autoLockPolicy = .minutes(15)
@@ -294,46 +289,6 @@ public final class SettingsViewModel {
     }
 
     // MARK: - Forwarded Sub-Model Projections
-
-    public var pendingDeviceApprovals: [PendingDeviceApproval] {
-        deviceApprovals.pendingDeviceApprovals
-    }
-    public var isLoadingDeviceApprovals: Bool {
-        deviceApprovals.isLoadingDeviceApprovals
-    }
-    public var respondingDeviceApprovalID: String? {
-        deviceApprovals.respondingDeviceApprovalID
-    }
-
-    public var twoFactorProviders: [TwoFactorProviderStatus] {
-        accountSecurity.twoFactorProviders
-    }
-    public var isLoadingTwoFactorProviders: Bool {
-        accountSecurity.isLoadingTwoFactorProviders
-    }
-    public var isMutatingTwoFactor: Bool {
-        accountSecurity.isMutatingTwoFactor
-    }
-    public var activeAuthenticatorSetup: AuthenticatorTwoFactorSetup? {
-        accountSecurity.activeAuthenticatorSetup
-    }
-    public var revealedRecoveryCode: String? {
-        accountSecurity.revealedRecoveryCode
-    }
-    public var twoFactorErrorMessage: String? {
-        get { accountSecurity.twoFactorErrorMessage }
-        set { accountSecurity.twoFactorErrorMessage = newValue }
-    }
-    public var hasEnabledTwoFactorProvider: Bool {
-        accountSecurity.hasEnabledTwoFactorProvider
-    }
-    public var isUpdatingAccountCredentials: Bool {
-        accountSecurity.isUpdatingAccountCredentials
-    }
-    public var credentialChangeErrorMessage: String? {
-        get { accountSecurity.credentialChangeErrorMessage }
-        set { accountSecurity.credentialChangeErrorMessage = newValue }
-    }
 
     public var homelabConfig: HomelabNetworkConfig {
         homelab.homelabConfig
@@ -521,99 +476,11 @@ public final class SettingsViewModel {
     /// Purges transient account-scoped session state across composed sub-models on lock,
     /// sign-out, or account switch.
     public func clearTransientSessionState() {
-        deviceApprovals.clear()
-        accountSecurity.clear()
         homelab.resetLoadedConfig()
         errorMessage = nil
     }
 
-    // MARK: - Delegated Account Security, 2FA, Homelab, and Device Approvals
-
-    @discardableResult
-    public func changeMasterPassword(
-        accountID: String,
-        currentPassword: String,
-        newPassword: String,
-        hint: String?
-    ) async throws -> AccountCredentialChangeResult {
-        try await accountSecurity.changeMasterPassword(
-            accountID: accountID,
-            currentPassword: currentPassword,
-            newPassword: newPassword,
-            hint: hint
-        )
-    }
-
-    @discardableResult
-    public func changeKDF(
-        accountID: String,
-        masterPassword: String,
-        newParameters: KdfParameters
-    ) async throws -> AccountCredentialChangeResult {
-        try await accountSecurity.changeKDF(
-            accountID: accountID,
-            masterPassword: masterPassword,
-            newParameters: newParameters
-        )
-    }
-
-    public func clearTwoFactorSecrets() {
-        accountSecurity.clearTwoFactorSecrets()
-    }
-
-    public func clearRecoveryCode() {
-        accountSecurity.clearRecoveryCode()
-    }
-
-    public func loadTwoFactorProviders(accountID: String) async {
-        await accountSecurity.loadTwoFactorProviders(accountID: accountID)
-    }
-
-    @discardableResult
-    public func beginAuthenticatorTwoFactorSetup(
-        accountID: String,
-        masterPassword: String
-    ) async throws -> AuthenticatorTwoFactorSetup {
-        try await accountSecurity.beginAuthenticatorTwoFactorSetup(
-            accountID: accountID,
-            masterPassword: masterPassword
-        )
-    }
-
-    public func enableAuthenticatorTwoFactor(
-        accountID: String,
-        masterPassword: String,
-        verificationCode: String
-    ) async throws {
-        try await accountSecurity.enableAuthenticatorTwoFactor(
-            accountID: accountID,
-            masterPassword: masterPassword,
-            verificationCode: verificationCode
-        )
-    }
-
-    public func disableTwoFactorProvider(
-        accountID: String,
-        provider: TwoFactorProvider,
-        masterPassword: String
-    ) async throws {
-        try await accountSecurity.disableTwoFactorProvider(
-            accountID: accountID,
-            provider: provider,
-            masterPassword: masterPassword
-        )
-    }
-
-    @discardableResult
-    public func loadTwoFactorRecoveryCode(
-        accountID: String,
-        masterPassword: String
-    ) async throws -> String {
-        try await accountSecurity.loadTwoFactorRecoveryCode(
-            accountID: accountID,
-            masterPassword: masterPassword
-        )
-    }
+    // MARK: - Delegated Homelab Network Configuration
 
     public func loadHomelabConfig(accountID: String) async {
         await homelab.loadHomelabConfig(accountID: accountID)
@@ -625,34 +492,6 @@ public final class SettingsViewModel {
         patch: HomelabNetworkConfigPatch
     ) async throws -> HomelabNetworkConfig {
         try await homelab.updateHomelabConfig(accountID: accountID, patch: patch)
-    }
-
-    public func loadPendingDeviceApprovals(accountID: String) async {
-        errorMessage = nil
-        await deviceApprovals.loadPendingDeviceApprovals(accountID: accountID)
-        if let approvalError = deviceApprovals.errorMessage {
-            errorMessage = approvalError
-        }
-    }
-
-    public func respondToDeviceApproval(
-        accountID: String,
-        requestID: String,
-        approve: Bool,
-        expectedFingerprintPhrase: String? = nil
-    ) async throws {
-        errorMessage = nil
-        do {
-            try await deviceApprovals.respondToDeviceApproval(
-                accountID: accountID,
-                requestID: requestID,
-                approve: approve,
-                expectedFingerprintPhrase: expectedFingerprintPhrase
-            )
-        } catch {
-            errorMessage = deviceApprovals.errorMessage ?? error.localizedDescription
-            throw error
-        }
     }
 
     // MARK: - Private Helpers

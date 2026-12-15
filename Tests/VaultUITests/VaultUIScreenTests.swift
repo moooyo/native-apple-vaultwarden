@@ -65,29 +65,6 @@ private actor UIStubCoreService: VaultCoreServicing {
     func activeAccount() async throws -> AccountInfo? { nil }
     func switchActiveAccount(accountID: String) async throws -> AccountInfo { throw VaultCoreError.accountNotFound }
     func signIn(_ request: LoginRequest) async throws -> LoginOutcome { throw VaultCoreError.invalidCredentials }
-    func requestDeviceLogin(
-        serverURL: String,
-        identityURL: String?,
-        apiURL: String?,
-        email: String,
-        homelabConfig: HomelabNetworkConfigPatch? = nil
-    ) async throws -> PendingDeviceLoginRequest {
-        throw VaultCoreError.invalidCredentials
-    }
-    func pollDeviceLogin(
-        requestID: String,
-        twoFactorProvider: TwoFactorProvider?,
-        twoFactorToken: String?,
-        rememberTwoFactor: Bool
-    ) async throws -> DeviceLoginPollOutcome { .expired }
-    func cancelDeviceLogin(requestID: String) async {}
-    func pendingDeviceApprovals(accountID: String) async throws -> [PendingDeviceApproval] { [] }
-    func respondToDeviceApproval(
-        accountID: String,
-        requestID: String,
-        approve: Bool,
-        expectedFingerprintPhrase: String?
-    ) async throws {}
     func sendTwoFactorEmailCode(
         serverURL: String,
         identityURL: String?,
@@ -285,13 +262,6 @@ private actor UIStubCoreService: VaultCoreServicing {
     func updateCorePolicyPreferences(_ patch: CorePolicyPatch) async throws -> CorePolicySnapshot { CorePolicySnapshot() }
     func homelabNetworkConfig(accountID: String) async throws -> HomelabNetworkConfig { HomelabNetworkConfig() }
     func updateHomelabNetworkConfig(accountID: String, patch: HomelabNetworkConfigPatch) async throws -> HomelabNetworkConfig { HomelabNetworkConfig() }
-    func twoFactorProviderStatuses(accountID: String) async throws -> [TwoFactorProviderStatus] { [] }
-    func beginAuthenticatorTwoFactorSetup(accountID: String, masterPassword: String) async throws -> AuthenticatorTwoFactorSetup { throw VaultCoreError.invalidInput("Unavailable") }
-    func enableAuthenticatorTwoFactor(accountID: String, masterPassword: String, secretKey: String, verificationCode: String) async throws {}
-    func disableTwoFactorProvider(accountID: String, provider: TwoFactorProvider, masterPassword: String) async throws {}
-    func twoFactorRecoveryCode(accountID: String, masterPassword: String) async throws -> TwoFactorRecoveryCode { throw VaultCoreError.invalidInput("Unavailable") }
-    func changeMasterPassword(accountID: String, currentPassword: String, newPassword: String, hint: String?) async throws -> AccountCredentialChangeResult { throw VaultCoreError.invalidInput("Unavailable") }
-    func changeKDF(accountID: String, masterPassword: String, newParameters: KdfParameters) async throws -> AccountCredentialChangeResult { throw VaultCoreError.invalidInput("Unavailable") }
 
     // MARK: VaultSSHAgentServicing
 

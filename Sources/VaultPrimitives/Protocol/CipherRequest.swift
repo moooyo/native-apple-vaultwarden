@@ -322,29 +322,6 @@ public struct AttachmentUploadRequest: Codable, Sendable, Equatable {
 
 // MARK: - Device Approval Requests
 
-/// Request body for initiating a login-with-device request (`POST /api/auth-requests`).
-public struct DeviceApprovalCreateRequest: Codable, Sendable, Equatable {
-    public var email: String
-    public var deviceIdentifier: String
-    public var publicKey: String
-    public var accessCode: String
-    public var type: Int
-
-    public init(
-        email: String,
-        deviceIdentifier: String,
-        publicKey: String,
-        accessCode: String,
-        type: Int = 0
-    ) {
-        self.email = email
-        self.deviceIdentifier = deviceIdentifier
-        self.publicKey = publicKey
-        self.accessCode = accessCode
-        self.type = type
-    }
-}
-
 /// Request body for approving or denying a login-with-device request (`PUT /api/auth-requests/{id}`).
 public struct DeviceApprovalResponseRequest: Codable, Sendable, Equatable {
     public var deviceIdentifier: String
@@ -422,17 +399,6 @@ public struct TwoFactorEmailLoginRequest: Codable, Sendable, Equatable {
     }
 }
 
-/// Request body for verifying user identity on two-factor management endpoints.
-public struct TwoFactorVerifyRequest: Codable, Sendable, Equatable {
-    public var masterPasswordHash: String?
-    public var otp: String?
-
-    public init(masterPasswordHash: String? = nil, otp: String? = nil) {
-        self.masterPasswordHash = masterPasswordHash
-        self.otp = otp
-    }
-}
-
 /// Request body for disabling a two-factor provider (`DELETE /api/two-factor/<provider>`).
 public struct TwoFactorDisableRequest: Codable, Sendable, Equatable {
     public var type: TwoFactorProvider
@@ -453,126 +419,5 @@ public struct TwoFactorDisableRequest: Codable, Sendable, Equatable {
         self.otp = otp
         self.key = key
         self.userVerificationToken = userVerificationToken
-    }
-}
-
-/// Request body for enabling/updating TOTP authenticator 2FA (`PUT /api/two-factor/authenticator`).
-public struct TwoFactorAuthenticatorRequest: Codable, Sendable, Equatable {
-    public var token: String
-    public var key: String
-    public var masterPasswordHash: String?
-    public var otp: String?
-    public var userVerificationToken: String?
-
-    public init(
-        token: String,
-        key: String,
-        masterPasswordHash: String? = nil,
-        otp: String? = nil,
-        userVerificationToken: String? = nil
-    ) {
-        self.token = token
-        self.key = key
-        self.masterPasswordHash = masterPasswordHash
-        self.otp = otp
-        self.userVerificationToken = userVerificationToken
-    }
-}
-
-/// Request body for configuring email 2FA (`PUT /api/two-factor/email`).
-public struct TwoFactorEmailUpdateRequest: Codable, Sendable, Equatable {
-    public var email: String
-    public var token: String
-    public var masterPasswordHash: String?
-    public var otp: String?
-
-    public init(
-        email: String,
-        token: String,
-        masterPasswordHash: String? = nil,
-        otp: String? = nil
-    ) {
-        self.email = email
-        self.token = token
-        self.masterPasswordHash = masterPasswordHash
-        self.otp = otp
-    }
-}
-
-/// Request body for changing the account master password (`POST /api/accounts/password`).
-public struct ChangeMasterPasswordRequest: Codable, Sendable, Equatable {
-    public var masterPasswordHash: String
-    public var newMasterPasswordHash: String
-    public var masterPasswordHint: String?
-    public var key: String
-
-    public init(
-        masterPasswordHash: String,
-        newMasterPasswordHash: String,
-        masterPasswordHint: String?,
-        key: String
-    ) {
-        self.masterPasswordHash = masterPasswordHash
-        self.newMasterPasswordHash = newMasterPasswordHash
-        self.masterPasswordHint = masterPasswordHint
-        self.key = key
-    }
-}
-
-/// Nested KDF specification used by Bitwarden/Vaultwarden 2025+ `POST /api/accounts/kdf`.
-public struct KDFSpecPayload: Codable, Sendable, Equatable {
-    public var kdfType: Int
-    public var iterations: Int
-    public var memory: Int?
-    public var parallelism: Int?
-
-    public init(kdfType: Int, iterations: Int, memory: Int?, parallelism: Int?) {
-        self.kdfType = kdfType
-        self.iterations = iterations
-        self.memory = memory
-        self.parallelism = parallelism
-    }
-}
-
-/// Authentication portion of `POST /api/accounts/kdf` (`ChangeKdfData.authenticationData`).
-public struct KDFAuthenticationDataPayload: Codable, Sendable, Equatable {
-    public var kdf: KDFSpecPayload
-    public var masterPasswordAuthenticationHash: String
-    public var salt: String
-
-    public init(kdf: KDFSpecPayload, masterPasswordAuthenticationHash: String, salt: String) {
-        self.kdf = kdf
-        self.masterPasswordAuthenticationHash = masterPasswordAuthenticationHash
-        self.salt = salt
-    }
-}
-
-/// Vault unlock portion of `POST /api/accounts/kdf` (`ChangeKdfData.unlockData`).
-public struct KDFUnlockDataPayload: Codable, Sendable, Equatable {
-    public var kdf: KDFSpecPayload
-    public var masterKeyWrappedUserKey: String
-    public var salt: String
-
-    public init(kdf: KDFSpecPayload, masterKeyWrappedUserKey: String, salt: String) {
-        self.kdf = kdf
-        self.masterKeyWrappedUserKey = masterKeyWrappedUserKey
-        self.salt = salt
-    }
-}
-
-/// Request body for changing the account KDF algorithm/parameters (`POST /api/accounts/kdf`).
-public struct ChangeKDFRequest: Codable, Sendable, Equatable {
-    public var masterPasswordHash: String
-    public var authenticationData: KDFAuthenticationDataPayload
-    public var unlockData: KDFUnlockDataPayload
-
-    public init(
-        masterPasswordHash: String,
-        authenticationData: KDFAuthenticationDataPayload,
-        unlockData: KDFUnlockDataPayload
-    ) {
-        self.masterPasswordHash = masterPasswordHash
-        self.authenticationData = authenticationData
-        self.unlockData = unlockData
     }
 }
