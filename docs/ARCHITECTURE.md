@@ -34,7 +34,7 @@ flowchart LR
 | `VaultAutoFillEngine` | Least-privilege AutoFill engine: `VaultKeyring`, `VaultReader`, single-file `AutoFillSnapshotStore`, `LockFreeAutoFillLease`, lock-free `AutoFillEventInbox`, `AutoFillWriteOnlyBox`, `ConditionalPasskeyUpgradeTicketStore`, and `KeychainBridge`. **Never imports `VaultCore` or `SQLCipher`, and never hosts `DatabaseKeyProvider`, `SessionTokenStore`, or Send/Attachment crypto.** | `VaultPrimitives` |
 | `VaultCore` | Host runtime: `HostContainerBootstrap`, `DatabaseKeyProvider`, `SessionTokenStore`, `VaultKeyring+SendsAndAttachments`, thin `VaultContainer` hub + per-account `AccountEngine` (`AccountSessionActor`, `DerivedProjectionRefresher`, single-flight `InMemoryVaultIndex`), dedicated domain services (`SSHAgentController`, `TwoFactorService`, `DeviceApprovalService`, `SendService`, `TransferService`), `SyncEngine`, single-owner `MultiAccountIdentityCoordinator`, `BitwardenAPIClient` + Homelab `HTTPTransport`, and SQLCipher `VaultDatabase`. | `VaultPrimitives`, `VaultCoreAPI`, `VaultAutoFillEngine`, `SQLCipher` |
 | `VaultDesignSystem` | Zero-dependency pure SwiftUI design tokens (`VaultTokens`, `VaultMotion`, `GlassResolution`, `MotionComponents`, `Components`, `OTPRingMath`, `PasswordStrengthStyle`) shared cleanly by both host apps and `OpenVaultAutoFill.appex`. | None |
-| `VaultUI` | Host-only shared SwiftUI views, `HostSessionCoordinator`, and `@MainActor @Observable` ViewModels consuming `VaultCoreAPI` and re-exporting `VaultDesignSystem`. Never linked into `OpenVaultAutoFill.appex`. | `VaultDesignSystem`, `VaultPrimitives`, `VaultCoreAPI` |
+| `VaultUI` | Host-only shared SwiftUI views, `HostSessionCoordinator`, single-stream `VaultEventDispatcher`, and `@MainActor @Observable` ViewModels consuming `VaultCoreAPI` and re-exporting `VaultDesignSystem`. Never linked into `OpenVaultAutoFill.appex`. | `VaultDesignSystem`, `VaultPrimitives`, `VaultCoreAPI` |
 
 ---
 
@@ -51,7 +51,7 @@ Vaultwarden is the single source of truth for all vault entities.
 
 ## 3. SQLCipher Encrypted Cache (`VaultDatabase`)
 
-Local storage (`Sources/VaultCore/Storage/`) is a rebuildable SQLCipher cache encrypted with a device-Keychain-wrapped 256-bit key (`DatabaseKeyProvider`) and `PRAGMA secure_delete = ON`.
+Local storage (`Sources/VaultCore/Storage/`) is a rebuildable SQLCipher cache encrypted with a device-Keychain-wrapped 256-bit key (`DatabaseKeyProvider`) and `PRAGMA secure_delete = ON`. `VaultDatabase` executes all write transactions on a dedicated non-cooperative `DispatchSerialQueue` writer executor (`SQLITE_OPEN_NOMUTEX`) and routes concurrent read queries through a bounded WAL read-only connection pool (`SQLiteReadPool`, 2 readers on iOS and 2–4 on macOS, draining all readers prior to `wal_checkpoint(TRUNCATE)` on background suspension). Both `cipher` and `folder` store an indexed canonical `revision_order_key` (`RevisionTimestamp.orderingKey`) so scope and folder queries satisfy `ORDER BY revision_order_key DESC, id ASC` directly from `idx_cipher_scope` / `idx_folder_order` with zero UDFs or temp B-tree sorts.
 
 `SchemaMigrations.currentVersion` is `1`, defining 17 active tables in a single baseline DDL:
 
