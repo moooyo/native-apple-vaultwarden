@@ -1,5 +1,8 @@
 import CommonCrypto
 import CryptoKit
+#if canImport(Darwin)
+import Darwin
+#endif
 import Foundation
 
 public enum SendCryptography {
@@ -48,7 +51,11 @@ public enum SendCryptography {
 
     /// Streams `input` into `output` using Bitwarden's binary type-2 format:
     /// `[0x02] || IV (16) || HMAC-SHA256(IV || ciphertext) (32) || AES-256-CBC-PKCS7(plaintext)`.
-    /// Uses key byte closures directly without copying key material to `Data`.
+    ///
+    /// Reads plaintext directly via POSIX `read(2)` into a single preallocated raw buffer
+    /// inside an `autoreleasepool`, erasing the buffer in-place with `SecureBytes.erase` on
+    /// every iteration and on exit. This eliminates `NSData` bridging Copy-on-Write traps and
+    /// maintains constant O(1) memory across multi-hundred-MiB uploads.
     public static func writeEncryptedFile(
         from input: FileHandle,
         to output: FileHandle,
@@ -90,52 +97,73 @@ public enum SendCryptography {
         header.append(Data(count: 32))
         try output.write(contentsOf: header)
 
+        let inFD = input.fileDescriptor
+        let outFD = output.fileDescriptor
+
+        let inBuffer = UnsafeMutableRawBufferPointer.allocate(
+            byteCount: chunkSize,
+            alignment: MemoryLayout<UInt64>.alignment
+        )
+        let outCapacity = chunkSize + kCCBlockSizeAES128
+        let outBuffer = UnsafeMutableRawBufferPointer.allocate(
+            byteCount: outCapacity,
+            alignment: MemoryLayout<UInt64>.alignment
+        )
+        defer {
+            SecureBytes.erase(inBuffer)
+            SecureBytes.erase(outBuffer)
+            inBuffer.deallocate()
+            outBuffer.deallocate()
+        }
+
+        guard let inBase = inBuffer.baseAddress, let outBase = outBuffer.baseAddress else {
+            throw CryptoError.encryptionFailed
+        }
+
         var totalRead = 0
-        var outBuffer = Data(count: chunkSize + kCCBlockSizeAES128)
 
         while true {
-            try Task.checkCancellation()
-            guard var chunk = try input.read(upToCount: chunkSize), !chunk.isEmpty else {
-                break
-            }
-            defer { chunk.withUnsafeMutableBytes(SecureBytes.erase) }
-            totalRead += chunk.count
-            guard totalRead <= maximumBytes else { throw CocoaError(.fileReadTooLarge) }
-
-            let requiredCapacity = chunk.count + kCCBlockSizeAES128
-            if outBuffer.count < requiredCapacity {
-                outBuffer.count = requiredCapacity
-            }
-
-            var written = 0
-            let status: CCCryptorStatus = outBuffer.withUnsafeMutableBytes { target in
-                chunk.withUnsafeBytes { source in
-                    CCCryptorUpdate(
-                        cryptor,
-                        source.baseAddress, source.count,
-                        target.baseAddress, requiredCapacity,
-                        &written
-                    )
+            let shouldBreak: Bool = try autoreleasepool {
+                try Task.checkCancellation()
+                let bytesRead = try readPOSIXChunk(fd: inFD, into: inBase, maxBytes: chunkSize)
+                guard bytesRead > 0 else {
+                    return true
                 }
+                defer {
+                    SecureBytes.erase(UnsafeMutableRawBufferPointer(start: inBase, count: bytesRead))
+                }
+
+                let (nextTotal, overflow) = totalRead.addingReportingOverflow(bytesRead)
+                guard !overflow, nextTotal <= maximumBytes else {
+                    throw CocoaError(.fileReadTooLarge)
+                }
+                totalRead = nextTotal
+
+                var written = 0
+                let status = CCCryptorUpdate(
+                    cryptor,
+                    inBase, bytesRead,
+                    outBase, outCapacity,
+                    &written
+                )
+                guard status == kCCSuccess else { throw CryptoError.encryptionFailed }
+                if written > 0 {
+                    let cipherSlice = UnsafeRawBufferPointer(start: outBase, count: written)
+                    authenticator.update(data:cipherSlice)
+                    try writeAllPOSIX(fd: outFD, from: cipherSlice)
+                }
+                return false
             }
-            guard status == kCCSuccess else { throw CryptoError.encryptionFailed }
-            if written > 0 {
-                let slice = outBuffer.prefix(written)
-                authenticator.update(data: slice)
-                try output.write(contentsOf: slice)
-            }
+            if shouldBreak { break }
         }
 
-        var finalBlock = Data(count: kCCBlockSizeAES128)
         var finalWritten = 0
-        let finalStatus: CCCryptorStatus = finalBlock.withUnsafeMutableBytes { target in
-            CCCryptorFinal(cryptor, target.baseAddress, target.count, &finalWritten)
-        }
+        let finalStatus = CCCryptorFinal(cryptor, outBase, outCapacity, &finalWritten)
         guard finalStatus == kCCSuccess else { throw CryptoError.encryptionFailed }
         if finalWritten > 0 {
-            let slice = finalBlock.prefix(finalWritten)
-            authenticator.update(data: slice)
-            try output.write(contentsOf: slice)
+            let finalSlice = UnsafeRawBufferPointer(start: outBase, count: finalWritten)
+            authenticator.update(data:finalSlice)
+            try writeAllPOSIX(fd: outFD, from: finalSlice)
         }
 
         let endOffset = try output.offset()
@@ -151,7 +179,9 @@ public enum SendCryptography {
     /// verifying HMAC-SHA256 over the full stream BEFORE writing any plaintext).
     /// Legacy unauthenticated type-0 files (`0x00 || IV(16) || ciphertext`) are rejected unless
     /// `allowLegacyUnauthenticatedType0` is explicitly set to `true`.
-    /// Uses key byte closures directly without copying key material to `Data`.
+    ///
+    /// Uses preallocated raw buffers and POSIX `read(2)`/`write(2)` inside `autoreleasepool`
+    /// with explicit in-place `SecureBytes.erase` on every plaintext output chunk and on exit.
     public static func readDecryptedFile(
         from input: FileHandle,
         to output: FileHandle,
@@ -170,6 +200,29 @@ public enum SendCryptography {
             throw CryptoError.invalidEncString
         }
         let typeByte = typeData[typeData.startIndex]
+
+        let inFD = input.fileDescriptor
+        let outFD = output.fileDescriptor
+
+        let inBuffer = UnsafeMutableRawBufferPointer.allocate(
+            byteCount: chunkSize,
+            alignment: MemoryLayout<UInt64>.alignment
+        )
+        let outCapacity = chunkSize + kCCBlockSizeAES128
+        let outBuffer = UnsafeMutableRawBufferPointer.allocate(
+            byteCount: outCapacity,
+            alignment: MemoryLayout<UInt64>.alignment
+        )
+        defer {
+            SecureBytes.erase(inBuffer)
+            SecureBytes.erase(outBuffer)
+            inBuffer.deallocate()
+            outBuffer.deallocate()
+        }
+
+        guard let inBase = inBuffer.baseAddress, let outBase = outBuffer.baseAddress else {
+            throw CryptoError.decryptionFailed
+        }
 
         let iv: Data
         let ciphertextOffset: UInt64
@@ -196,16 +249,21 @@ public enum SendCryptography {
             authenticator.update(data: iv)
 
             while true {
-                try Task.checkCancellation()
-                guard let chunk = try input.read(upToCount: chunkSize), !chunk.isEmpty else {
-                    break
+                let shouldBreak: Bool = try autoreleasepool {
+                    try Task.checkCancellation()
+                    let bytesRead = try readPOSIXChunk(fd: inFD, into: inBase, maxBytes: chunkSize)
+                    guard bytesRead > 0 else {
+                        return true
+                    }
+                    let (nextLength, lengthOverflow) = ciphertextLength.addingReportingOverflow(bytesRead)
+                    guard !lengthOverflow, nextLength <= maxCiphertextBytes else {
+                        throw CocoaError(.fileReadTooLarge)
+                    }
+                    ciphertextLength = nextLength
+                    authenticator.update(data:UnsafeRawBufferPointer(start: inBase, count: bytesRead))
+                    return false
                 }
-                let (nextLength, lengthOverflow) = ciphertextLength.addingReportingOverflow(chunk.count)
-                guard !lengthOverflow, nextLength <= maxCiphertextBytes else {
-                    throw CocoaError(.fileReadTooLarge)
-                }
-                ciphertextLength = nextLength
-                authenticator.update(data: chunk)
+                if shouldBreak { break }
             }
 
             guard ciphertextLength > 0, ciphertextLength.isMultiple(of: kCCBlockSizeAES128) else {
@@ -235,15 +293,20 @@ public enum SendCryptography {
 
             // Validate ciphertext length and block alignment before emitting plaintext.
             while true {
-                try Task.checkCancellation()
-                guard let chunk = try input.read(upToCount: chunkSize), !chunk.isEmpty else {
-                    break
+                let shouldBreak: Bool = try autoreleasepool {
+                    try Task.checkCancellation()
+                    let bytesRead = try readPOSIXChunk(fd: inFD, into: inBase, maxBytes: chunkSize)
+                    guard bytesRead > 0 else {
+                        return true
+                    }
+                    let (nextLength, lengthOverflow) = ciphertextLength.addingReportingOverflow(bytesRead)
+                    guard !lengthOverflow, nextLength <= maxCiphertextBytes else {
+                        throw CocoaError(.fileReadTooLarge)
+                    }
+                    ciphertextLength = nextLength
+                    return false
                 }
-                let (nextLength, lengthOverflow) = ciphertextLength.addingReportingOverflow(chunk.count)
-                guard !lengthOverflow, nextLength <= maxCiphertextBytes else {
-                    throw CocoaError(.fileReadTooLarge)
-                }
-                ciphertextLength = nextLength
+                if shouldBreak { break }
             }
 
             guard ciphertextLength > 0, ciphertextLength.isMultiple(of: kCCBlockSizeAES128) else {
@@ -278,9 +341,7 @@ public enum SendCryptography {
         var remaining = ciphertextLength
         var totalWritten = 0
         var didCompleteFinalization = false
-        var outBuffer = Data(count: chunkSize + kCCBlockSizeAES128)
         defer {
-            outBuffer.withUnsafeMutableBytes(SecureBytes.erase)
             if !didCompleteFinalization {
                 try? output.truncate(atOffset: outputStartOffset)
                 try? output.seek(toOffset: outputStartOffset)
@@ -288,51 +349,89 @@ public enum SendCryptography {
         }
 
         while remaining > 0 {
-            try Task.checkCancellation()
-            let toRead = min(chunkSize, remaining)
-            guard let chunk = try input.read(upToCount: toRead), !chunk.isEmpty else {
-                throw CryptoError.decryptionFailed
-            }
-            remaining -= chunk.count
+            try autoreleasepool {
+                try Task.checkCancellation()
+                let toRead = min(chunkSize, remaining)
+                let bytesRead = try readPOSIXChunk(fd: inFD, into: inBase, maxBytes: toRead)
+                guard bytesRead > 0 else {
+                    throw CryptoError.decryptionFailed
+                }
+                remaining -= bytesRead
 
-            let requiredCapacity = chunk.count + kCCBlockSizeAES128
-            if outBuffer.count < requiredCapacity {
-                outBuffer.count = requiredCapacity
-            }
-
-            var written = 0
-            let status: CCCryptorStatus = outBuffer.withUnsafeMutableBytes { target in
-                chunk.withUnsafeBytes { source in
-                    CCCryptorUpdate(
-                        cryptor,
-                        source.baseAddress, source.count,
-                        target.baseAddress, requiredCapacity,
-                        &written
-                    )
+                var written = 0
+                let status = CCCryptorUpdate(
+                    cryptor,
+                    inBase, bytesRead,
+                    outBase, outCapacity,
+                    &written
+                )
+                guard status == kCCSuccess else { throw CryptoError.decryptionFailed }
+                if written > 0 {
+                    defer {
+                        SecureBytes.erase(UnsafeMutableRawBufferPointer(start: outBase, count: written))
+                    }
+                    let (nextWritten, writeOverflow) = totalWritten.addingReportingOverflow(written)
+                    guard !writeOverflow, nextWritten <= maximumBytes else {
+                        throw CocoaError(.fileReadTooLarge)
+                    }
+                    totalWritten = nextWritten
+                    try writeAllPOSIX(fd: outFD, from: UnsafeRawBufferPointer(start: outBase, count: written))
                 }
             }
-            guard status == kCCSuccess else { throw CryptoError.decryptionFailed }
-            if written > 0 {
-                totalWritten += written
-                guard totalWritten <= maximumBytes else { throw CocoaError(.fileReadTooLarge) }
-                try output.write(contentsOf: outBuffer.prefix(written))
-            }
         }
 
-        var finalBlock = Data(count: kCCBlockSizeAES128)
-        defer { finalBlock.withUnsafeMutableBytes(SecureBytes.erase) }
         var finalWritten = 0
-        let finalStatus: CCCryptorStatus = finalBlock.withUnsafeMutableBytes { target in
-            CCCryptorFinal(cryptor, target.baseAddress, target.count, &finalWritten)
-        }
+        let finalStatus = CCCryptorFinal(cryptor, outBase, outCapacity, &finalWritten)
         guard finalStatus == kCCSuccess else { throw CryptoError.decryptionFailed }
         if finalWritten > 0 {
-            totalWritten += finalWritten
-            guard totalWritten <= maximumBytes else { throw CocoaError(.fileReadTooLarge) }
-            try output.write(contentsOf: finalBlock.prefix(finalWritten))
+            defer {
+                SecureBytes.erase(UnsafeMutableRawBufferPointer(start: outBase, count: finalWritten))
+            }
+            let (nextWritten, writeOverflow) = totalWritten.addingReportingOverflow(finalWritten)
+            guard !writeOverflow, nextWritten <= maximumBytes else {
+                throw CocoaError(.fileReadTooLarge)
+            }
+            totalWritten = nextWritten
+            try writeAllPOSIX(fd: outFD, from: UnsafeRawBufferPointer(start: outBase, count: finalWritten))
         }
         didCompleteFinalization = true
 
         return totalWritten
+    }
+
+    // MARK: - POSIX Streaming Helpers
+
+    private static func readPOSIXChunk(
+        fd: Int32,
+        into base: UnsafeMutableRawPointer,
+        maxBytes: Int
+    ) throws -> Int {
+        while true {
+            let n = Darwin.read(fd, base, maxBytes)
+            if n < 0 {
+                if errno == EINTR { continue }
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            return n
+        }
+    }
+
+    private static func writeAllPOSIX(
+        fd: Int32,
+        from buffer: UnsafeRawBufferPointer
+    ) throws {
+        guard let base = buffer.baseAddress, !buffer.isEmpty else { return }
+        var offset = 0
+        while offset < buffer.count {
+            let written = Darwin.write(fd, base.advanced(by: offset), buffer.count - offset)
+            if written < 0 {
+                if errno == EINTR { continue }
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            guard written > 0 else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            offset += written
+        }
     }
 }

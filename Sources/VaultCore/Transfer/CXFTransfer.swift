@@ -48,10 +48,12 @@ public enum CXFTransfer {
                 guard let title = TransferHelpers.nonEmptyTrimmed(collection.title ?? collection.name) else {
                     continue
                 }
-                let folderID = TransferHelpers.nonEmptyTrimmed(collection.id) ?? UUID().uuidString.lowercased()
-                if seenFolderIDs.insert(folderID).inserted {
-                    folders.append(PlaintextFolder(id: folderID, name: title))
-                }
+                let folderID = TransferHelpers.appendUniqueFolder(
+                    id: collection.id,
+                    name: title,
+                    into: &folders,
+                    seenIDs: &seenFolderIDs
+                )
                 for linked in collection.items ?? [] {
                     if let linkedItemID = TransferHelpers.nonEmptyTrimmed(linked.itemID),
                        itemToFolderID[linkedItemID] == nil {
@@ -61,6 +63,7 @@ public enum CXFTransfer {
             }
 
             for (itemIndex, item) in (account.items ?? []).enumerated() {
+                try TransferHelpers.enforceItemLimit(currentCount: ciphers.count)
                 let itemID = TransferHelpers.nonEmptyTrimmed(item.id)
                 let resolvedFolderID =
                     TransferHelpers.nonEmptyTrimmed(item.collectionId)
@@ -192,7 +195,7 @@ public enum CXFTransfer {
                     cardholderName: TransferHelpers.nonEmptyTrimmed(
                         credential.fullName?.text ?? credential.cardholderName?.text
                     ),
-                    brand: brandRaw.map(normalizeCardBrand),
+                    brand: brandRaw.map(TransferHelpers.normalizeCardBrand),
                     number: TransferHelpers.nonEmptyTrimmed(credential.number?.text),
                     expMonth: parsedMonth,
                     expYear: parsedYear,
@@ -238,33 +241,32 @@ public enum CXFTransfer {
         }
 
         let title = TransferHelpers.nonEmptyTrimmed(item.title)
-            ?? fallbackTitle(urls: allURLs, username: username, rpID: passkeys.first?.rpID)
+            ?? TransferHelpers.fallbackItemTitle(urls: allURLs, username: username, rpID: passkeys.first?.rpID)
         let combinedNotes = noteParts.isEmpty ? nil : noteParts.joined(separator: "\n\n")
 
         // Prioritize the primary credential class represented by this CXF item.
         if let sshKey {
-            guard sshKey.isComplete else {
-                skippedCount += 1
-                warnings.append(
-                    "Skipped incomplete SSH key item '\(title)' (missing private key, public key, or fingerprint)."
-                )
+            let candidate = PlaintextCipher(
+                id: itemID,
+                type: .sshKey,
+                name: title,
+                notes: combinedNotes,
+                folderID: folderID,
+                favorite: favorite,
+                sshKey: sshKey,
+                fields: customFields,
+                revisionDate: revisionDate,
+                creationDate: creationDate,
+                archivedDate: archivedDate
+            )
+            guard TransferHelpers.acceptOrSkipIncompleteSSHKey(
+                candidate,
+                skippedCount: &skippedCount,
+                warnings: &warnings
+            ) else {
                 return []
             }
-            return [
-                PlaintextCipher(
-                    id: itemID,
-                    type: .sshKey,
-                    name: title,
-                    notes: combinedNotes,
-                    folderID: folderID,
-                    favorite: favorite,
-                    sshKey: sshKey,
-                    fields: customFields,
-                    revisionDate: revisionDate,
-                    creationDate: creationDate,
-                    archivedDate: archivedDate
-                ),
-            ]
+            return [candidate]
         }
 
         if let card, !hasLoginCredential {
@@ -437,39 +439,6 @@ public enum CXFTransfer {
             return intVal < 100 ? String(2000 + intVal) : String(intVal)
         }
         return raw
-    }
-
-    private static func normalizeCardBrand(_ raw: String) -> String {
-        switch raw.lowercased() {
-        case "visa": return "Visa"
-        case "mc", "mastercard": return "Mastercard"
-        case "amex", "american express", "american-express": return "Amex"
-        case "discover": return "Discover"
-        case "diners", "diners club", "diners-club": return "Diners Club"
-        case "jcb": return "JCB"
-        case "maestro": return "Maestro"
-        case "unionpay": return "UnionPay"
-        default: return raw
-        }
-    }
-
-    private static func fallbackTitle(urls: [String], username: String?, rpID: String?) -> String {
-        if let firstURL = urls.first {
-            if let host = URL(string: firstURL)?.host, !host.isEmpty {
-                return host
-            }
-            if let host = URL(string: "https://\(firstURL)")?.host, !host.isEmpty {
-                return host
-            }
-            return firstURL
-        }
-        if let rpID, !rpID.isEmpty {
-            return rpID
-        }
-        if let username = TransferHelpers.nonEmptyTrimmed(username) {
-            return username
-        }
-        return "Untitled"
     }
 
     // MARK: - CXF JSON DTOs

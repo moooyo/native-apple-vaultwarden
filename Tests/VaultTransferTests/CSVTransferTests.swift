@@ -251,4 +251,42 @@ struct CSVTransferTests {
         #expect(csv.contains("\"'\r\n=CMD('calc')\""))
         #expect(csv.contains("\"'\n+1+1\""))
     }
+
+    @Test("UTF-8 byte-stream CSV parser handles multibyte UTF-8, BOM, CRLF, escaped quotes, and rejects invalid UTF-8")
+    func utf8ByteStreamCSVParserParityAndValidation() throws {
+        // UTF-8 BOM + CRLF + CJK + emoji + escaped quotes + multiline quoted field + trailing empty cell
+        var raw = Data([0xEF, 0xBB, 0xBF])
+        raw.append(Data("title,notes,user,extra\r\n".utf8))
+        raw.append(Data("\"密码管理 🔐\",\"Line 1 \"\"quoted\"\"\r\nLine 2 日本語\",alice,\r\n".utf8))
+        raw.append(Data("\r\n".utf8)) // blank line skipped
+        raw.append(Data("plain,café résumé,\"bob,jr\",end".utf8))
+
+        let parsedFromData = try CSVTransfer.parseCSV(raw)
+        let asString = try #require(String(data: raw, encoding: .utf8))
+        let parsedFromString = try CSVTransfer.parseCSVString(asString)
+
+        let expected: [[String]] = [
+            ["title", "notes", "user", "extra"],
+            ["密码管理 🔐", "Line 1 \"quoted\"\r\nLine 2 日本語", "alice", ""],
+            ["plain", "café résumé", "bob,jr", "end"],
+        ]
+        #expect(parsedFromData == expected)
+        #expect(parsedFromString == expected)
+
+        // Invalid UTF-8 byte sequence must be rejected cleanly.
+        let invalidUTF8 = Data([0x61, 0x2C, 0xFF, 0xFE, 0x0A])
+        #expect(throws: TransferError.invalidFormat("CSV file is not valid UTF-8.")) {
+            _ = try CSVTransfer.parseCSV(invalidUTF8)
+        }
+
+        // Unexpected character after closing quote must fail.
+        #expect(throws: TransferError.invalidFormat("Unexpected character after closing quote in CSV.")) {
+            _ = try CSVTransfer.parseCSVString("\"abc\"x,def\n")
+        }
+
+        // Unterminated quoted field must fail.
+        #expect(throws: TransferError.invalidFormat("Unterminated quoted field in CSV.")) {
+            _ = try CSVTransfer.parseCSVString("\"unterminated")
+        }
+    }
 }

@@ -327,6 +327,49 @@ struct BlindIndexSendExportTests {
                 maximumBytes: 200_000
             )
         }
+
+        // Multi-chunk 1 MiB + unaligned tail streaming round-trip (exercises POSIX raw-buffer
+        // zero-CoW loop across 17+ 64 KiB iterations).
+        let largeSize = 1_048_576 + 37
+        let largePlaintext = Data((0..<largeSize).map { UInt8(($0 &* 131 &+ 17) & 0xFF) })
+        let largeInURL = tempDir.appendingPathComponent("large-in.bin")
+        let largeEncURL = tempDir.appendingPathComponent("large-enc.bin")
+        let largeOutURL = tempDir.appendingPathComponent("large-out.bin")
+        try largePlaintext.write(to: largeInURL)
+        FileManager.default.createFile(atPath: largeEncURL.path, contents: nil)
+        FileManager.default.createFile(atPath: largeOutURL.path, contents: nil)
+
+        do {
+            let inH = try FileHandle(forReadingFrom: largeInURL)
+            let encH = try FileHandle(forUpdating: largeEncURL)
+            defer {
+                try? inH.close()
+                try? encH.close()
+            }
+            let encBytes = try SendCryptography.writeEncryptedFile(
+                from: inH,
+                to: encH,
+                using: key,
+                maximumBytes: largeSize
+            )
+            #expect(encBytes == 1 + 16 + 32 + ((largeSize / 16) + 1) * 16)
+        }
+        do {
+            let encH = try FileHandle(forReadingFrom: largeEncURL)
+            let outH = try FileHandle(forUpdating: largeOutURL)
+            defer {
+                try? encH.close()
+                try? outH.close()
+            }
+            let decBytes = try SendCryptography.readDecryptedFile(
+                from: encH,
+                to: outH,
+                using: key,
+                maximumBytes: largeSize
+            )
+            #expect(decBytes == largeSize)
+        }
+        #expect(try Data(contentsOf: largeOutURL) == largePlaintext)
         #expect(throws: CryptoError.keyErased) {
             _ = try SendCryptography.readDecryptedFile(
                 from: validEncHandle,

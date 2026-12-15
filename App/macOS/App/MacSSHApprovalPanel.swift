@@ -47,22 +47,16 @@ private final class SSHApprovalNSPanel: NSPanel {
 /// master-password fallback without shifting layout, and enforcing an uncancelled idle deadline (§7.14).
 @MainActor
 final class MacSSHApprovalPresenter {
-    /// Shared presenter instance. All live instances also register weakly so cancellation
-    /// hooks always dismiss the active or queued panel.
+    /// Shared presenter instance used by the in-process macOS SSH prompter.
     static let shared = MacSSHApprovalPresenter()
-
-    private struct WeakPresenterBox {
-        weak var value: MacSSHApprovalPresenter?
-    }
 
     private struct PendingWaiter {
         let requestID: UUID
         let continuation: CheckedContinuation<Bool, Never>
     }
 
-    private static var livePresenters: [WeakPresenterBox] = []
     private static let panelSize = NSSize(width: 420, height: 504)
-    private static let defaultTimeoutSeconds: TimeInterval = 30
+    private static let defaultTimeoutSeconds: TimeInterval = 60
 
     private var activePanel: NSPanel?
     private var dwellingPanels: [NSPanel] = []
@@ -80,21 +74,10 @@ final class MacSSHApprovalPresenter {
     var onUnlockWithBiometrics: ((_ accountID: String, _ reason: String) async throws -> Void)?
     var localeProvider: (() -> Locale?)?
 
-    init() {
-        Self.livePresenters.removeAll { $0.value == nil }
-        Self.livePresenters.append(WeakPresenterBox(value: self))
-    }
-
-    /// Cancels an active or queued SSH approval matching `requestID` across all live presenters.
-    static func cancelActive(requestID: String) {
-        livePresenters.removeAll { $0.value == nil }
-        for box in livePresenters {
-            box.value?.cancel(requestID: requestID)
-        }
-    }
+    init() {}
 
     /// Immediately dismisses the active panel or cancels a queued waiter matching `requestID`
-    /// with `.denied` when notified by `OpenVaultCore.xpc`.
+    /// with `.denied`.
     func cancel(requestID: String) {
         guard let uuid = UUID(uuidString: requestID) else { return }
 
@@ -671,7 +654,7 @@ private struct SSHApprovalPanelView: View {
         .onAppear {
             // M-10: Start the 450 ms anti-clickjacking cooldown on actual presentation.
             presentedAt = .now
-            if !request.peer.isCodeSigned {
+            if !request.peer.canCacheApproval {
                 selectedDuration = .once
             }
             // When Core wakes UI for a locked-vault SSH request (biometrics disabled or user
@@ -860,7 +843,7 @@ private struct SSHApprovalPanelView: View {
 
             Spacer()
 
-            if request.peer.isCodeSigned {
+            if request.peer.canCacheApproval {
                 Menu {
                     ForEach(SSHDurationChoice.allCases) { choice in
                         Button {
@@ -1050,7 +1033,7 @@ private struct SSHApprovalPanelView: View {
         if !request.isVaultLocked {
             onApprovalCommitted()
             passwordDraft = ""
-            let chosen = request.peer.isCodeSigned ? selectedDuration.approvalDuration : .once
+            let chosen = request.peer.canCacheApproval ? selectedDuration.approvalDuration : .once
             phase = .verifying
             onApprove(chosen)
             return

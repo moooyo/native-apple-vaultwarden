@@ -1,6 +1,9 @@
 import Compression
 import Foundation
 import VaultPrimitives
+#if canImport(zlib)
+import zlib
+#endif
 
 /// Importer for 1Password `.1pux` unencrypted ZIP archives containing `export.data`.
 public enum OnePasswordTransfer {
@@ -60,11 +63,12 @@ public enum OnePasswordTransfer {
                 let vaultName = TransferHelpers.nonEmptyTrimmed(vault.attrs?.name)
                 let vaultID: String?
                 if let vaultName {
-                    let id = TransferHelpers.nonEmptyTrimmed(vault.attrs?.uuid) ?? UUID().uuidString.lowercased()
-                    if seenFolderIDs.insert(id).inserted {
-                        folders.append(PlaintextFolder(id: id, name: vaultName))
-                    }
-                    vaultID = id
+                    vaultID = TransferHelpers.appendUniqueFolder(
+                        id: vault.attrs?.uuid,
+                        name: vaultName,
+                        into: &folders,
+                        seenIDs: &seenFolderIDs
+                    )
                 } else {
                     vaultID = nil
                 }
@@ -78,13 +82,14 @@ public enum OnePasswordTransfer {
                         continue
                     }
 
+                    try TransferHelpers.enforceItemLimit(currentCount: ciphers.count)
                     let isArchived = (state == "archived")
                     let cipher = mapItemToCipher(item, folderID: vaultID, isArchived: isArchived)
-                    if cipher.type == .sshKey && !(cipher.sshKey?.isComplete ?? false) {
-                        skippedCount += 1
-                        warnings.append(
-                            "Skipped incomplete SSH key item '\(cipher.name)' (missing private key, public key, or fingerprint)."
-                        )
+                    guard TransferHelpers.acceptOrSkipIncompleteSSHKey(
+                        cipher,
+                        skippedCount: &skippedCount,
+                        warnings: &warnings
+                    ) else {
                         continue
                     }
                     ciphers.append(cipher)
@@ -397,7 +402,7 @@ public enum OnePasswordTransfer {
                 card.cardholderName = TransferHelpers.nonEmptyTrimmed(value.bestScalarString)
             case "type", "cctype":
                 if let rawBrand = TransferHelpers.nonEmptyTrimmed(value.creditCardType ?? value.bestScalarString) {
-                    card.brand = normalizeCardBrand(rawBrand)
+                    card.brand = TransferHelpers.normalizeCardBrand(rawBrand)
                 }
             case "ccnum":
                 card.number = TransferHelpers.nonEmptyTrimmed(value.creditCardNumber ?? value.bestScalarString)
@@ -639,20 +644,6 @@ public enum OnePasswordTransfer {
             return PlaintextField(type: .text, name: name, value: scalar)
         }
         return nil
-    }
-
-    private static func normalizeCardBrand(_ raw: String) -> String {
-        switch raw.lowercased() {
-        case "visa": return "Visa"
-        case "mc", "mastercard": return "Mastercard"
-        case "amex", "american express": return "Amex"
-        case "discover": return "Discover"
-        case "diners", "diners club": return "Diners Club"
-        case "jcb": return "JCB"
-        case "maestro": return "Maestro"
-        case "unionpay": return "UnionPay"
-        default: return raw
-        }
     }
 
     private static func splitMonthYear(_ value: Int) -> (month: String?, year: String?) {
@@ -955,7 +946,7 @@ enum ZipArchiveReader {
     private static let centralDirectorySignature: UInt32 = 0x0201_4B50
     private static let localFileHeaderSignature: UInt32 = 0x0403_4B50
     private static let zip64ExtraFieldHeaderID: UInt16 = 0x0001
-    private static let maxCentralDirectoryEntries: UInt64 = 1_000_000
+    static let maxCentralDirectoryEntries: UInt64 = 10_000
 
     struct CentralDirectoryEntry: Sendable {
         let name: String
@@ -968,13 +959,25 @@ enum ZipArchiveReader {
     }
 
     /// Extracts and verifies a single named entry from a ZIP or ZIP64 archive via its Central Directory.
+    /// Scans the Central Directory lazily without materializing all entries and rejects archives
+    /// containing duplicate entries matching `targetName`.
     static func extractEntry(
         named targetName: String,
         from archive: Data,
         maxUncompressedBytes: Int
     ) throws -> Data {
-        let entries = try parseCentralDirectory(from: archive)
-        guard let entry = entries.first(where: { normalizePath($0.name) == targetName }) else {
+        var matchedEntry: CentralDirectoryEntry?
+        try scanCentralDirectory(from: archive) { entry in
+            if normalizePath(entry.name) == targetName {
+                if matchedEntry != nil {
+                    throw TransferError.unsupportedArchive(
+                        "Archive contains duplicate '\(targetName)' entries."
+                    )
+                }
+                matchedEntry = entry
+            }
+        }
+        guard let entry = matchedEntry else {
             throw TransferError.unsupportedArchive("Archive does not contain '\(targetName)'.")
         }
 
@@ -1032,6 +1035,17 @@ enum ZipArchiveReader {
     }
 
     static func parseCentralDirectory(from archive: Data) throws -> [CentralDirectoryEntry] {
+        var entries: [CentralDirectoryEntry] = []
+        try scanCentralDirectory(from: archive) { entry in
+            entries.append(entry)
+        }
+        return entries
+    }
+
+    private static func scanCentralDirectory(
+        from archive: Data,
+        visitor: (CentralDirectoryEntry) throws -> Void
+    ) throws {
         guard archive.count >= 22 else {
             throw TransferError.unsupportedArchive("Data is too small to be a valid ZIP archive.")
         }
@@ -1114,6 +1128,9 @@ enum ZipArchiveReader {
                 throw TransferError.unsupportedArchive("Multi-disk ZIP archives are not supported.")
             }
             totalEntries = UInt64(totalEntries16)
+            guard totalEntries <= maxCentralDirectoryEntries else {
+                throw TransferError.unsupportedArchive("ZIP archive exceeds maximum supported entry count.")
+            }
             cdStart = Int(cdOffset32)
             cdLength = Int(cdSize32)
             cdUpperBound = eocdOffset
@@ -1123,8 +1140,6 @@ enum ZipArchiveReader {
             throw TransferError.unsupportedArchive("ZIP Central Directory bounds are invalid.")
         }
 
-        var entries: [CentralDirectoryEntry] = []
-        entries.reserveCapacity(min(Int(totalEntries), 4096))
         var cursor = cdStart
         let cdEnd = cdStart + cdLength
 
@@ -1187,7 +1202,7 @@ enum ZipArchiveReader {
                 throw TransferError.unsupportedArchive("ZIP entry name is not valid UTF-8.")
             }
 
-            entries.append(
+            try visitor(
                 CentralDirectoryEntry(
                     name: name,
                     generalPurposeFlags: flags,
@@ -1200,8 +1215,6 @@ enum ZipArchiveReader {
             )
             cursor = nextCursor
         }
-
-        return entries
     }
 
     private struct Zip64ExtraValues {
@@ -1417,8 +1430,27 @@ enum ZipArchiveReader {
     }
 }
 
-/// IEEE 802.3 CRC-32 checksum implementation (polynomial `0xEDB88320`).
+/// Hardware-accelerated IEEE 802.3 CRC-32 checksum backed by Darwin `zlib.crc32`.
 enum CRC32 {
+    #if canImport(zlib)
+    static func checksum(_ data: Data) -> UInt32 {
+        guard !data.isEmpty else { return 0 }
+        return data.withUnsafeBytes { rawBuffer in
+            guard let base = rawBuffer.bindMemory(to: Bytef.self).baseAddress else {
+                return 0
+            }
+            let maxChunk = Int(Int32.max)
+            var crc: uLong = zlib.crc32(0, nil, 0)
+            var offset = 0
+            while offset < rawBuffer.count {
+                let len = min(maxChunk, rawBuffer.count - offset)
+                crc = zlib.crc32(crc, base.advanced(by: offset), uInt(len))
+                offset += len
+            }
+            return UInt32(truncatingIfNeeded: crc)
+        }
+    }
+    #else
     private static let table: [UInt32] = (0..<256).map { index in
         var crc = UInt32(index)
         for _ in 0..<8 {
@@ -1439,4 +1471,5 @@ enum CRC32 {
         }
         return crc ^ 0xFFFF_FFFF
     }
+    #endif
 }

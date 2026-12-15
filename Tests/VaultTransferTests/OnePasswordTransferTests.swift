@@ -554,4 +554,42 @@ struct OnePasswordTransferTests {
         #expect(result.warnings.count == 1)
         #expect(result.warnings[0].contains("Broken 1P SSH Key"))
     }
+
+    @Test("1PUX ZIP reader rejects duplicate export.data entries and enforces 10,000-entry Central Directory cap")
+    func rejectsDuplicateExportDataAndExcessiveEntryCount() throws {
+        // 1. Hardware-accelerated zlib CRC32 matches IEEE 802.3 standard vector ("123456789" -> 0xCBF43926).
+        #expect(CRC32.checksum(Data("123456789".utf8)) == 0xCBF4_3926)
+        #expect(CRC32.checksum(Data()) == 0)
+
+        // 2. Duplicate export.data entries (including ./export.data alias) must be rejected.
+        let validJSON = Data(#"{"accounts":[{"vaults":[]}]}"#.utf8)
+        let dupArchive = Self.buildZipArchive(entries: [
+            try SyntheticZipEntry(name: "export.data", payload: validJSON, deflate: true),
+            try SyntheticZipEntry(name: "./export.data", payload: validJSON, deflate: false),
+        ])
+        do {
+            _ = try OnePasswordTransfer.import1PUX(dupArchive)
+            Issue.record("Expected unsupportedArchive error for duplicate export.data")
+        } catch TransferError.unsupportedArchive(let detail) {
+            #expect(detail.contains("duplicate"))
+        }
+
+        // 3. Central directory claiming > 10,000 entries must be rejected upfront.
+        var excessiveEOCD = Data()
+        Self.appendUInt32LE(&excessiveEOCD, 0x0605_4B50) // EOCD signature
+        Self.appendUInt16LE(&excessiveEOCD, 0)           // disk number
+        Self.appendUInt16LE(&excessiveEOCD, 0)           // CD start disk
+        Self.appendUInt16LE(&excessiveEOCD, 10_001)      // entries on disk
+        Self.appendUInt16LE(&excessiveEOCD, 10_001)      // total entries (> 10,000 cap)
+        Self.appendUInt32LE(&excessiveEOCD, 0)           // CD size
+        Self.appendUInt32LE(&excessiveEOCD, 0)           // CD offset
+        Self.appendUInt16LE(&excessiveEOCD, 0)           // comment length
+
+        do {
+            _ = try OnePasswordTransfer.import1PUX(excessiveEOCD)
+            Issue.record("Expected unsupportedArchive error for > 10,000 entries")
+        } catch TransferError.unsupportedArchive(let detail) {
+            #expect(detail.contains("maximum supported entry count"))
+        }
+    }
 }

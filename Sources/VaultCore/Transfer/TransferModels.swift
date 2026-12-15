@@ -59,6 +59,9 @@ public struct TransferImportResult: Sendable, Equatable {
 enum TransferLimits {
     /// Maximum accepted input or uncompressed archive payload size (32 MiB).
     static let maxPayloadBytes = 32 * 1_024 * 1_024
+
+    /// Maximum number of vault items accepted in a single import payload.
+    static let maxItemCount = 50_000
 }
 
 enum TransferHelpers {
@@ -86,6 +89,69 @@ enum TransferHelpers {
         return value
     }
 
+    /// Enforces `TransferLimits.maxItemCount` while importing items.
+    static func enforceItemLimit(currentCount: Int) throws {
+        guard currentCount < TransferLimits.maxItemCount else {
+            throw TransferError.invalidFormat(
+                "Import exceeds maximum supported item count (\(TransferLimits.maxItemCount))."
+            )
+        }
+    }
+
+    /// Appends a deduplicated `PlaintextFolder` by ID and returns the resolved folder ID.
+    @discardableResult
+    static func appendUniqueFolder(
+        id rawID: String?,
+        name: String,
+        into folders: inout [PlaintextFolder],
+        seenIDs: inout Set<String>
+    ) -> String {
+        let folderID = nonEmptyTrimmed(rawID) ?? UUID().uuidString.lowercased()
+        if seenIDs.insert(folderID).inserted {
+            folders.append(PlaintextFolder(id: folderID, name: name))
+        }
+        return folderID
+    }
+
+    /// Normalizes common payment card brand aliases across import formats.
+    static func normalizeCardBrand(_ raw: String) -> String {
+        switch raw.lowercased() {
+        case "visa": return "Visa"
+        case "mc", "mastercard": return "Mastercard"
+        case "amex", "american express", "american-express": return "Amex"
+        case "discover": return "Discover"
+        case "diners", "diners club", "diners-club": return "Diners Club"
+        case "jcb": return "JCB"
+        case "maestro": return "Maestro"
+        case "unionpay": return "UnionPay"
+        default: return raw
+        }
+    }
+
+    /// Derives a fallback item title from candidate URLs, passkey RP ID, or username.
+    static func fallbackItemTitle(
+        urls: [String] = [],
+        username: String? = nil,
+        rpID: String? = nil
+    ) -> String {
+        if let firstURL = urls.first {
+            if let host = URL(string: firstURL)?.host, !host.isEmpty {
+                return host
+            }
+            if let host = URL(string: "https://\(firstURL)")?.host, !host.isEmpty {
+                return host
+            }
+            return firstURL
+        }
+        if let rpID = nonEmptyTrimmed(rpID) {
+            return rpID
+        }
+        if let username = nonEmptyTrimmed(username) {
+            return username
+        }
+        return "Untitled"
+    }
+
     /// Validates that every SSH key cipher carries a complete private key, public key, and fingerprint.
     static func validateSSHKeys(in ciphers: [PlaintextCipher]) throws {
         for cipher in ciphers where cipher.type == .sshKey {
@@ -93,6 +159,23 @@ enum TransferHelpers {
                 throw TransferError.incompleteSSHKey(itemName: cipher.name)
             }
         }
+    }
+
+    /// Returns `true` if `cipher` is not an incomplete SSH key; otherwise records a warning,
+    /// increments `skippedCount`, and returns `false`.
+    static func acceptOrSkipIncompleteSSHKey(
+        _ cipher: PlaintextCipher,
+        skippedCount: inout Int,
+        warnings: inout [String]
+    ) -> Bool {
+        if cipher.type == .sshKey, !(cipher.sshKey?.isComplete ?? false) {
+            skippedCount += 1
+            warnings.append(
+                "Skipped incomplete SSH key item '\(cipher.name)' (missing private key, public key, or fingerprint)."
+            )
+            return false
+        }
+        return true
     }
 
     /// Isolates malformed or incomplete SSH key items by skipping them with a human-readable
@@ -105,16 +188,9 @@ enum TransferHelpers {
         var valid: [PlaintextCipher] = []
         valid.reserveCapacity(ciphers.count)
         for cipher in ciphers {
-            if cipher.type == .sshKey {
-                guard let sshKey = cipher.sshKey, sshKey.isComplete else {
-                    skippedCount += 1
-                    warnings.append(
-                        "Skipped incomplete SSH key item '\(cipher.name)' (missing private key, public key, or fingerprint)."
-                    )
-                    continue
-                }
+            if acceptOrSkipIncompleteSSHKey(cipher, skippedCount: &skippedCount, warnings: &warnings) {
+                valid.append(cipher)
             }
-            valid.append(cipher)
         }
         ciphers = valid
     }
