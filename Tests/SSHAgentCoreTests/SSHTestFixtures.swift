@@ -153,9 +153,12 @@ enum SSHTestKeyFixtures {
             kSecAttrKeySizeInBits as String: bits,
             kSecAttrIsPermanent as String: false,
         ]
-        var error: Unmanaged<CFError>?
-        guard let privateKey = SecKeyCreateRandomKey(attributes as CFDictionary, &error),
-              let pkcs1CF = SecKeyCopyExternalRepresentation(privateKey, &error) else {
+        var createError: Unmanaged<CFError>?
+        defer { createError?.release() }
+        var exportError: Unmanaged<CFError>?
+        defer { exportError?.release() }
+        guard let privateKey = SecKeyCreateRandomKey(attributes as CFDictionary, &createError),
+              let pkcs1CF = SecKeyCopyExternalRepresentation(privateKey, &exportError) else {
             throw SSHAgentError.invalidPrivateKey
         }
         let pkcs1 = pkcs1CF as Data

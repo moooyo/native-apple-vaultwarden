@@ -161,17 +161,6 @@ public struct DomainsResponse: Codable, Sendable, Equatable {
         self.equivalentDomains = equivalentDomains
         self.globalEquivalentDomains = globalEquivalentDomains
     }
-
-    enum CodingKeys: String, CodingKey {
-        case equivalentDomains
-        case globalEquivalentDomains
-    }
-
-    public init(from decoder: any Decoder) throws {
-        let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
-        self.equivalentDomains = try container.decodeIfPresent([[String]].self, forKey: CodingKeys.equivalentDomains)
-        self.globalEquivalentDomains = try container.decodeIfPresent([GlobalEquivalentDomain].self, forKey: CodingKeys.globalEquivalentDomains)
-    }
 }
 
 /// Arbitrary JSON value carried inside `PolicyResponse.data`.
@@ -419,13 +408,6 @@ public struct FolderResponse: Codable, Sendable, Equatable {
         case name
         case revision = "revisionDate"
     }
-
-    public init(from decoder: any Decoder) throws {
-        let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
-        self.id = try container.decode(String.self, forKey: CodingKeys.id)
-        self.name = try container.decode(EncString.self, forKey: CodingKeys.name)
-        self.revision = try container.decode(RevisionTimestamp.self, forKey: CodingKeys.revision)
-    }
 }
 
 /// Organization collection returned by `/api/sync`.
@@ -451,25 +433,6 @@ public struct CollectionResponse: Codable, Sendable, Equatable {
         self.readOnly = readOnly
         self.hidePasswords = hidePasswords
         self.externalId = externalId
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case id
-        case organizationId
-        case name
-        case readOnly
-        case hidePasswords
-        case externalId
-    }
-
-    public init(from decoder: any Decoder) throws {
-        let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
-        self.id = try container.decode(String.self, forKey: CodingKeys.id)
-        self.organizationId = try container.decode(String.self, forKey: CodingKeys.organizationId)
-        self.name = try container.decode(EncString.self, forKey: CodingKeys.name)
-        self.readOnly = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.readOnly)
-        self.hidePasswords = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.hidePasswords)
-        self.externalId = try container.decodeIfPresent(String.self, forKey: CodingKeys.externalId)
     }
 }
 
@@ -675,19 +638,6 @@ public struct SendUploadResponse: Decodable, Sendable, Equatable {
         self.url = url
         self.sendResponse = sendResponse
     }
-
-    enum CodingKeys: String, CodingKey {
-        case fileUploadType
-        case url
-        case sendResponse
-    }
-
-    public init(from decoder: any Decoder) throws {
-        let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
-        self.fileUploadType = try container.decode(Int.self, forKey: CodingKeys.fileUploadType)
-        self.url = try container.decodeIfPresent(URL.self, forKey: CodingKeys.url)
-        self.sendResponse = try container.decode(SendResponse.self, forKey: CodingKeys.sendResponse)
-    }
 }
 
 /// Response from attachment upload step 1 (`POST /api/ciphers/{id}/attachment/v2`).
@@ -701,19 +651,6 @@ public struct AttachmentUploadResponse: Codable, Sendable, Equatable {
         self.url = url
         self.fileUploadType = fileUploadType
     }
-
-    enum CodingKeys: String, CodingKey {
-        case attachmentId
-        case url
-        case fileUploadType
-    }
-
-    public init(from decoder: any Decoder) throws {
-        let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
-        self.attachmentId = try container.decode(String.self, forKey: CodingKeys.attachmentId)
-        self.url = try container.decode(URL.self, forKey: CodingKeys.url)
-        self.fileUploadType = try container.decode(Int.self, forKey: CodingKeys.fileUploadType)
-    }
 }
 
 // MARK: - Auth & Metadata Responses
@@ -724,15 +661,6 @@ public struct KeyConnectorOption: Codable, Sendable, Equatable {
 
     public init(keyConnectorUrl: String) {
         self.keyConnectorUrl = keyConnectorUrl
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case keyConnectorUrl
-    }
-
-    public init(from decoder: any Decoder) throws {
-        let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
-        self.keyConnectorUrl = try container.decode(String.self, forKey: CodingKeys.keyConnectorUrl)
     }
 }
 
@@ -757,23 +685,6 @@ public struct TrustedDeviceOption: Codable, Sendable, Equatable {
         self.encryptedPrivateKey = encryptedPrivateKey
         self.encryptedUserKey = encryptedUserKey
     }
-
-    enum CodingKeys: String, CodingKey {
-        case hasAdminApproval
-        case hasLoginApprovingDevice
-        case hasManageResetPasswordPermission
-        case encryptedPrivateKey
-        case encryptedUserKey
-    }
-
-    public init(from decoder: any Decoder) throws {
-        let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
-        self.hasAdminApproval = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.hasAdminApproval)
-        self.hasLoginApprovingDevice = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.hasLoginApprovingDevice)
-        self.hasManageResetPasswordPermission = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.hasManageResetPasswordPermission)
-        self.encryptedPrivateKey = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.encryptedPrivateKey)
-        self.encryptedUserKey = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.encryptedUserKey)
-    }
 }
 
 /// KDF parameters nested inside `MasterPasswordUnlockOption`.
@@ -794,21 +705,6 @@ public struct MasterPasswordUnlockKdf: Codable, Sendable, Equatable {
         self.memory = memory
         self.parallelism = parallelism
     }
-
-    enum CodingKeys: String, CodingKey {
-        case kdfType
-        case iterations
-        case memory
-        case parallelism
-    }
-
-    public init(from decoder: any Decoder) throws {
-        let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
-        self.kdfType = try container.decodeIfPresent(Int.self, forKey: CodingKeys.kdfType)
-        self.iterations = try container.decodeIfPresent(Int.self, forKey: CodingKeys.iterations)
-        self.memory = try container.decodeIfPresent(Int.self, forKey: CodingKeys.memory)
-        self.parallelism = try container.decodeIfPresent(Int.self, forKey: CodingKeys.parallelism)
-    }
 }
 
 /// Master-password unlock metadata nested inside `UserDecryptionOptions`.
@@ -825,19 +721,6 @@ public struct MasterPasswordUnlockOption: Codable, Sendable, Equatable {
         self.kdf = kdf
         self.masterKeyEncryptedUserKey = masterKeyEncryptedUserKey
         self.salt = salt
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case kdf
-        case masterKeyEncryptedUserKey
-        case salt
-    }
-
-    public init(from decoder: any Decoder) throws {
-        let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
-        self.kdf = try container.decodeIfPresent(MasterPasswordUnlockKdf.self, forKey: CodingKeys.kdf)
-        self.masterKeyEncryptedUserKey = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.masterKeyEncryptedUserKey)
-        self.salt = try container.decodeIfPresent(String.self, forKey: CodingKeys.salt)
     }
 }
 
@@ -858,21 +741,6 @@ public struct UserDecryptionOptions: Codable, Sendable, Equatable {
         self.keyConnectorOption = keyConnectorOption
         self.trustedDeviceOption = trustedDeviceOption
         self.masterPasswordUnlock = masterPasswordUnlock
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case hasMasterPassword
-        case keyConnectorOption
-        case trustedDeviceOption
-        case masterPasswordUnlock
-    }
-
-    public init(from decoder: any Decoder) throws {
-        let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
-        self.hasMasterPassword = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.hasMasterPassword)
-        self.keyConnectorOption = try container.decodeIfPresent(KeyConnectorOption.self, forKey: CodingKeys.keyConnectorOption)
-        self.trustedDeviceOption = try container.decodeIfPresent(TrustedDeviceOption.self, forKey: CodingKeys.trustedDeviceOption)
-        self.masterPasswordUnlock = try container.decodeIfPresent(MasterPasswordUnlockOption.self, forKey: CodingKeys.masterPasswordUnlock)
     }
 }
 
@@ -1074,23 +942,6 @@ public struct ServerConfigResponse: Codable, Sendable, Equatable {
             self.identity = identity
             self.notifications = notifications
             self.sso = sso
-        }
-
-        enum CodingKeys: String, CodingKey {
-            case vault
-            case api
-            case identity
-            case notifications
-            case sso
-        }
-
-        public init(from decoder: any Decoder) throws {
-            let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
-            self.vault = try container.decodeIfPresent(String.self, forKey: CodingKeys.vault)
-            self.api = try container.decodeIfPresent(String.self, forKey: CodingKeys.api)
-            self.identity = try container.decodeIfPresent(String.self, forKey: CodingKeys.identity)
-            self.notifications = try container.decodeIfPresent(String.self, forKey: CodingKeys.notifications)
-            self.sso = try container.decodeIfPresent(String.self, forKey: CodingKeys.sso)
         }
     }
 

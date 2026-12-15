@@ -400,19 +400,22 @@ struct SSHRSAKey: ~Copyable, Sendable {
                 kSecAttrKeyClass as String: kSecAttrKeyClassPrivate,
                 kSecAttrKeySizeInBits as String: modulusBitLength,
             ]
-            var error: Unmanaged<CFError>?
-            guard let privateKey = SecKeyCreateWithData(cfKeyData, attributes as CFDictionary, &error),
+            var createError: Unmanaged<CFError>?
+            defer { createError?.release() }
+            guard let privateKey = SecKeyCreateWithData(cfKeyData, attributes as CFDictionary, &createError),
                   SecKeyGetBlockSize(privateKey) == expectedBlockSize else {
                 throw SSHAgentError.invalidPrivateKey
             }
             guard SecKeyIsAlgorithmSupported(privateKey, .sign, secAlgorithm) else {
                 throw SSHAgentError.signatureFailed
             }
+            var signError: Unmanaged<CFError>?
+            defer { signError?.release() }
             guard let signature = SecKeyCreateSignature(
                 privateKey,
                 secAlgorithm,
                 data as CFData,
-                &error
+                &signError
             ) as Data? else {
                 throw SSHAgentError.signatureFailed
             }
@@ -512,8 +515,9 @@ struct SSHRSAKey: ~Copyable, Sendable {
                 kSecAttrKeyClass as String: kSecAttrKeyClassPrivate,
                 kSecAttrKeySizeInBits as String: modulusBitLength,
             ]
-            var error: Unmanaged<CFError>?
-            guard let privKey = SecKeyCreateWithData(cfKeyData, privAttrs as CFDictionary, &error),
+            var privError: Unmanaged<CFError>?
+            defer { privError?.release() }
+            guard let privKey = SecKeyCreateWithData(cfKeyData, privAttrs as CFDictionary, &privError),
                   SecKeyGetBlockSize(privKey) == expectedBlockSize else {
                 throw SSHAgentError.invalidPrivateKey
             }
@@ -524,8 +528,9 @@ struct SSHRSAKey: ~Copyable, Sendable {
             kSecAttrKeyClass as String: kSecAttrKeyClassPublic,
             kSecAttrKeySizeInBits as String: modulusBitLength,
         ]
-        var error: Unmanaged<CFError>?
-        guard let pubKey = SecKeyCreateWithData(pkcs1PublicKey as CFData, pubAttrs as CFDictionary, &error),
+        var pubError: Unmanaged<CFError>?
+        defer { pubError?.release() }
+        guard let pubKey = SecKeyCreateWithData(pkcs1PublicKey as CFData, pubAttrs as CFDictionary, &pubError),
               SecKeyGetBlockSize(pubKey) == expectedBlockSize else {
             throw SSHAgentError.invalidPublicKey
         }
@@ -554,31 +559,34 @@ struct SSHRSAKey: ~Copyable, Sendable {
             kSecAttrKeyClass as String: kSecAttrKeyClassPublic,
             kSecAttrKeySizeInBits as String: modulusBitLength,
         ]
-        var error: Unmanaged<CFError>?
+        var createError: Unmanaged<CFError>?
+        defer { createError?.release() }
         guard let publicKey = SecKeyCreateWithData(
             pkcs1PublicKey as CFData,
             attributes as CFDictionary,
-            &error
+            &createError
         ) else {
             throw SSHAgentError.invalidPublicKey
         }
         guard SecKeyIsAlgorithmSupported(publicKey, .verify, algorithm) else {
             return false
         }
+        var verifyError: Unmanaged<CFError>?
+        defer { verifyError?.release() }
         return SecKeyVerifySignature(
             publicKey,
             algorithm,
             data as CFData,
             rawSignature as CFData,
-            &error
+            &verifyError
         )
     }
 
     private static func encodePKCS1PublicKey(n: Data, e: Data) -> Data {
         var content = Data()
-        content.append(DERWriter.encodeUnsignedInteger(n))
-        content.append(DERWriter.encodeUnsignedInteger(e))
-        return DERWriter.encodeSequence(content)
+        content.append(ASN1DERWriter.encodeUnsignedInteger(n))
+        content.append(ASN1DERWriter.encodeUnsignedInteger(e))
+        return ASN1DERWriter.encodeSequence(content)
     }
 
     private static func encodePKCS1PrivateKeyIntoSecretBox(
@@ -593,40 +601,40 @@ struct SSHRSAKey: ~Copyable, Sendable {
     ) -> SecretBox {
         let versionLen = 3 // 0x02 0x01 0x00
         let contentLen = versionLen
-            + DERWriter.unsignedIntegerEncodedLength(n)
-            + DERWriter.unsignedIntegerEncodedLength(e)
-            + DERWriter.unsignedIntegerEncodedLength(d)
-            + DERWriter.unsignedIntegerEncodedLength(p)
-            + DERWriter.unsignedIntegerEncodedLength(q)
-            + DERWriter.unsignedIntegerEncodedLength(dp)
-            + DERWriter.unsignedIntegerEncodedLength(dq)
-            + DERWriter.unsignedIntegerEncodedLength(iqmp)
-        let seqLenBytes = DERWriter.lengthBytes(contentLen)
+            + ASN1DERWriter.unsignedIntegerEncodedLength(n)
+            + ASN1DERWriter.unsignedIntegerEncodedLength(e)
+            + ASN1DERWriter.unsignedIntegerEncodedLength(d)
+            + ASN1DERWriter.unsignedIntegerEncodedLength(p)
+            + ASN1DERWriter.unsignedIntegerEncodedLength(q)
+            + ASN1DERWriter.unsignedIntegerEncodedLength(dp)
+            + ASN1DERWriter.unsignedIntegerEncodedLength(dq)
+            + ASN1DERWriter.unsignedIntegerEncodedLength(iqmp)
+        let seqLenBytes = ASN1DERWriter.lengthBytes(contentLen)
         let totalLen = 1 + seqLenBytes.count + contentLen
 
         var box = SecretBox(count: totalLen)
         box.withUnsafeMutableBytes { dest in
             var offset = 0
-            dest[offset] = 0x30
+            dest[offset] = ASN1DERConstants.tagSequence
             offset += 1
             for b in seqLenBytes {
                 dest[offset] = b
                 offset += 1
             }
             // version = 0
-            dest[offset] = 0x02
+            dest[offset] = ASN1DERConstants.tagInteger
             dest[offset + 1] = 0x01
             dest[offset + 2] = 0x00
             offset += 3
 
-            DERWriter.writeUnsignedInteger(n, into: dest, at: &offset)
-            DERWriter.writeUnsignedInteger(e, into: dest, at: &offset)
-            DERWriter.writeUnsignedInteger(d, into: dest, at: &offset)
-            DERWriter.writeUnsignedInteger(p, into: dest, at: &offset)
-            DERWriter.writeUnsignedInteger(q, into: dest, at: &offset)
-            DERWriter.writeUnsignedInteger(dp, into: dest, at: &offset)
-            DERWriter.writeUnsignedInteger(dq, into: dest, at: &offset)
-            DERWriter.writeUnsignedInteger(iqmp, into: dest, at: &offset)
+            ASN1DERWriter.writeUnsignedInteger(n, into: dest, at: &offset)
+            ASN1DERWriter.writeUnsignedInteger(e, into: dest, at: &offset)
+            ASN1DERWriter.writeUnsignedInteger(d, into: dest, at: &offset)
+            ASN1DERWriter.writeUnsignedInteger(p, into: dest, at: &offset)
+            ASN1DERWriter.writeUnsignedInteger(q, into: dest, at: &offset)
+            ASN1DERWriter.writeUnsignedInteger(dp, into: dest, at: &offset)
+            ASN1DERWriter.writeUnsignedInteger(dq, into: dest, at: &offset)
+            ASN1DERWriter.writeUnsignedInteger(iqmp, into: dest, at: &offset)
         }
         return box
     }
