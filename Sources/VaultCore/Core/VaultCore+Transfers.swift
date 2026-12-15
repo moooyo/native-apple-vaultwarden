@@ -204,22 +204,6 @@ extension VaultContainer {
         )
     }
 
-    public nonisolated func exportVault(
-        accountID: String,
-        masterPassword: String,
-        format: TransferExportFormat,
-        exportPassword: String?
-    ) async throws -> TransferExportPayload {
-        try await accountEngine(for: accountID).run { _ in
-            try await self.runPersonalExportPayload(
-                accountID: accountID,
-                masterPassword: masterPassword,
-                format: format,
-                exportPassword: exportPassword
-            )
-        }
-    }
-
     /// Exports the personal vault into a private `0600` temporary file using a single-pass read,
     /// decrypt, encode, and atomic write, removing partial output automatically on error, lock,
     /// or cancellation.

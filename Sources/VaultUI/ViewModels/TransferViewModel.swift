@@ -21,7 +21,6 @@ public final class TransferViewModel {
     public var exportMasterPassword: String = ""
     public var exportEncryptionPassword: String = ""
     public private(set) var isExporting: Bool = false
-    public private(set) var lastExportPayload: TransferExportPayload?
     public private(set) var activeExportFile: TransferExportFile?
 
     public var errorMessage: String?
@@ -30,7 +29,6 @@ public final class TransferViewModel {
     private var generation: UInt64 = 0
     private var reviewGeneration: UInt64 = 0
     private var activeImportTask: Task<TransferImportSummary, Error>?
-    private var activeExportTask: Task<TransferExportPayload, Error>?
     private var fileRequestID: UUID?
     private var activeFileExportTask: Task<TransferExportFile, Error>?
 
@@ -144,76 +142,8 @@ public final class TransferViewModel {
         activeImportTask = nil
     }
 
-    /// Exports the vault after verifying the master password.
-    /// Clears both `exportMasterPassword` and `exportEncryptionPassword` before suspension
-    /// and supports cooperative cancellation with immediate plaintext release.
-    @discardableResult
-    public func exportVault(accountID: String) async throws -> TransferExportPayload {
-        let capturedMasterPassword = exportMasterPassword
-        let capturedExportPassword = exportEncryptionPassword
-        exportMasterPassword = ""
-        exportEncryptionPassword = ""
-        errorMessage = nil
-
-        let format = selectedExportFormat
-
-        guard !capturedMasterPassword.isEmpty else {
-            let error = VaultCoreError.invalidInput("Master password is required to export the vault.")
-            errorMessage = error.localizedDescription
-            throw error
-        }
-        if format == .bitwardenEncryptedJSON && capturedExportPassword.isEmpty {
-            let error = VaultCoreError.transfer("A non-empty password is required for encrypted transfers.")
-            errorMessage = error.localizedDescription
-            throw error
-        }
-
-        let opGeneration = generation
-        isExporting = true
-        let core = self.core
-        let task = Task<TransferExportPayload, Error> {
-            try await core.exportVault(
-                accountID: accountID,
-                masterPassword: capturedMasterPassword,
-                format: format,
-                exportPassword: capturedExportPassword.isEmpty ? nil : capturedExportPassword
-            )
-        }
-        activeExportTask?.cancel()
-        activeExportTask = task
-
-        defer {
-            if generation == opGeneration {
-                isExporting = false
-                activeExportTask = nil
-            }
-        }
-
-        do {
-            let payload = try await withTaskCancellationHandler {
-                try await task.value
-            } onCancel: {
-                task.cancel()
-            }
-            guard generation == opGeneration else {
-                throw VaultCoreError.locked
-            }
-            lastExportPayload = payload
-            return payload
-        } catch is CancellationError {
-            clearExportPayload()
-            throw CancellationError()
-        } catch {
-            if generation == opGeneration {
-                errorMessage = error.localizedDescription
-            }
-            throw error
-        }
-    }
-
-    /// Streams a personal vault export into a protected temporary file without materializing
-    /// unencrypted exports in UI memory. Enforces single-owner file lifetime and scrubs secrets
-    /// before suspension.
+    /// Exports the personal vault into a protected `0600` temporary file without materializing
+    /// unencrypted exports in UI memory. Scrubs entered credentials before suspension.
     @discardableResult
     public func exportVaultToFile(accountID: String) async throws -> TransferExportFile {
         let capturedMasterPassword = exportMasterPassword
@@ -235,21 +165,15 @@ public final class TransferViewModel {
             throw error
         }
 
-        guard let fileService = core as? any TransferExportServicing else {
-            let error = VaultCoreError.invalidInput("File export is unavailable.")
-            errorMessage = error.localizedDescription
-            throw error
-        }
-
         releaseExportFile()
-        clearExportPayload()
 
         let requestID = UUID()
         fileRequestID = requestID
         let opGeneration = generation
         isExporting = true
+        let core = self.core
         let task = Task<TransferExportFile, Error> {
-            try await fileService.exportVaultToFile(
+            try await core.exportVaultToFile(
                 accountID: accountID,
                 masterPassword: capturedMasterPassword,
                 format: format,
@@ -301,31 +225,23 @@ public final class TransferViewModel {
         TransferFileHandoff.secureDelete(at: target.fileURL)
     }
 
-    /// Cooperatively cancels any in-flight export and releases buffered export bytes or staged files immediately.
+    /// Cooperatively cancels any in-flight export and releases staged files immediately.
     public func cancelExport() {
-        activeExportTask?.cancel()
-        activeExportTask = nil
         activeFileExportTask?.cancel()
         activeFileExportTask = nil
         fileRequestID = nil
         isExporting = false
-        clearExportPayload()
         releaseExportFile()
     }
 
-    /// Scrubs entered credentials, cancels any in-flight export, and releases buffered export bytes
-    /// and staged temporary files when the scene leaves the foreground.
+    /// Scrubs entered credentials, cancels any in-flight export, and releases staged temporary
+    /// files when the scene leaves the foreground.
     public func handleSceneDeactivation() {
         cancelReview()
         importPassword = ""
         exportMasterPassword = ""
         exportEncryptionPassword = ""
         cancelExport()
-    }
-
-    /// Releases the in-memory export payload bytes once saved to disk.
-    public func clearExportPayload() {
-        lastExportPayload = nil
     }
 
     public func clear() {
@@ -341,7 +257,6 @@ public final class TransferViewModel {
         isImporting = false
         isExporting = false
         lastImportResult = nil
-        lastExportPayload = nil
         errorMessage = nil
     }
 }

@@ -53,17 +53,13 @@ public final class CodesViewModel {
         }
     }
 
-    private let service: any CodesServicing
+    private let service: any VaultItemServicing
     private var activeAccountID: String?
     private var summariesByID: [String: CipherSummary] = [:]
     private var requestID: UInt64 = 0
 
-    public init(service: any CodesServicing) {
-        self.service = service
-    }
-
-    public convenience init(core: any VaultItemServicing) {
-        self.init(service: core)
+    public init(core: any VaultItemServicing) {
+        self.service = core
     }
 
     /// Loads active TOTP-enabled cipher summaries and generates their live TOTP snapshots at `date`.

@@ -998,21 +998,35 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
         )
     }
 
-    public func exportVault(
+    public func exportVaultToFile(
         accountID: String,
         masterPassword: String,
         format: TransferExportFormat,
         exportPassword: String?
-    ) async throws -> TransferExportPayload {
+    ) async throws -> TransferExportFile {
         guard masterPassword != "wrong" else {
             throw VaultCoreError.invalidCredentials
         }
         let plainFolders = folders.map { PlaintextFolder(id: $0.id, name: $0.name, revisionDate: $0.revisionDate) }
-        return try TransferEngine.exportVault(
+        let payload = try TransferEngine.exportVault(
             ciphers: ciphers.values.filter { $0.accountID == accountID }.map(\.cipher),
             folders: plainFolders,
             format: format,
             password: exportPassword
+        )
+        let id = UUID()
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fixture-export-\(id.uuidString.lowercased()).\(payload.suggestedFileExtension)")
+        try payload.data.write(to: url)
+        return TransferExportFile(
+            id: id,
+            fileURL: url,
+            suggestedFileExtension: payload.suggestedFileExtension,
+            isEncrypted: payload.isEncrypted,
+            excludedAttachmentsCount: payload.excludedAttachmentsCount,
+            excludedTrashCount: payload.excludedTrashCount,
+            excludedUnsupportedTypesCount: payload.excludedUnsupportedTypesCount,
+            byteCount: payload.data.count
         )
     }
 

@@ -56,19 +56,11 @@ public final class GeneratorViewModel {
     public private(set) var isLoadingHistory: Bool = false
     public var errorMessage: String?
 
-    private let historyService: (any GeneratorHistoryServicing)?
+    private let historyService: (any VaultToolsServicing)?
     private let random: any RandomSource
     private var lastPlusTag: String?
     private var lastCatchAllLocalPart: String?
     private var requestID: UInt64 = 0
-
-    public init(
-        historyService: any GeneratorHistoryServicing,
-        random: any RandomSource = SystemRandomSource()
-    ) {
-        self.historyService = historyService
-        self.random = random
-    }
 
     public init(
         core: (any VaultToolsServicing)? = nil,

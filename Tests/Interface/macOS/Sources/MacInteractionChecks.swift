@@ -274,7 +274,7 @@ final class MacInteractionChecks {
         transferModel.selectedExportFormat = .bitwardenJSON
         transferModel.exportMasterPassword = ""
         do {
-            _ = try await transferModel.exportVault(accountID: accountID)
+            _ = try await transferModel.exportVaultToFile(accountID: accountID)
             throw CheckAssertionFailure(message: "Export with empty master password must throw.")
         } catch is CheckAssertionFailure {
             throw CheckAssertionFailure(message: "Export with empty master password must throw.")
@@ -284,7 +284,7 @@ final class MacInteractionChecks {
 
         transferModel.exportMasterPassword = "wrong"
         do {
-            _ = try await transferModel.exportVault(accountID: accountID)
+            _ = try await transferModel.exportVaultToFile(accountID: accountID)
             throw CheckAssertionFailure(message: "Export with wrong master password must throw.")
         } catch let coreError as VaultCoreError {
             try require(coreError == .invalidCredentials, "Expected invalidCredentials on wrong export master password.")
@@ -292,11 +292,12 @@ final class MacInteractionChecks {
         try require(transferModel.exportMasterPassword.isEmpty, "exportMasterPassword must clear after failed export.")
 
         transferModel.exportMasterPassword = InterfaceFixtureCore.demoPassword
-        let exported = try await transferModel.exportVault(accountID: accountID)
-        try require(!exported.data.isEmpty, "Expected non-empty JSON export payload.")
+        let exported = try await transferModel.exportVaultToFile(accountID: accountID)
+        defer { transferModel.releaseExportFile(exported) }
+        try require(exported.byteCount > 0, "Expected non-empty JSON export file.")
         try require(transferModel.exportMasterPassword.isEmpty, "exportMasterPassword must clear after export.")
 
-        return "Verified session/login/unlock/list/detail/edit/sync/audit/transfer flows (\(exported.data.count) B export)."
+        return "Verified session/login/unlock/list/detail/edit/sync/transfer flows (\(exported.byteCount) B export)."
     }
 
     // MARK: - Check 3: Localization Bundles

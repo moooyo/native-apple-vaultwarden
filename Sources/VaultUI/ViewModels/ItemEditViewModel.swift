@@ -141,7 +141,7 @@ public final class ItemEditViewModel {
     public private(set) var isTOTPRedacted: Bool = false
     public private(set) var isCardCodeRedacted: Bool = false
 
-    private let service: any ItemEditorServicing
+    private let service: any VaultItemServicing
     private let originalLoginTOTP: String?
     private var originalCollectionIDs: Set<String>
     private var patchAlreadyCommittedForCurrentEdit: Bool = false
@@ -185,13 +185,13 @@ public final class ItemEditViewModel {
 
     /// Creates a draft editor for a new cipher of `type`.
     public init(
-        service: any ItemEditorServicing,
+        core: any VaultItemServicing,
         type: CipherType = .login,
         folderID: String? = nil,
         organizationID: String? = nil,
         collectionIDs: [String] = []
     ) {
-        self.service = service
+        self.service = core
         self.isEditing = false
         self.existingCipherID = nil
         self.type = type
@@ -208,29 +208,13 @@ public final class ItemEditViewModel {
         self.repromptPassword = nil
     }
 
-    public convenience init(
-        core: any VaultItemServicing,
-        type: CipherType = .login,
-        folderID: String? = nil,
-        organizationID: String? = nil,
-        collectionIDs: [String] = []
-    ) {
-        self.init(
-            service: core,
-            type: type,
-            folderID: folderID,
-            organizationID: organizationID,
-            collectionIDs: collectionIDs
-        )
-    }
-
     /// Creates an editor pre-populated with a redacted `CipherEditDraft` returned by Core.
     public init(
-        service: any ItemEditorServicing,
+        core: any VaultItemServicing,
         existing: CipherEditDraft,
         repromptPassword: String? = nil
     ) {
-        self.service = service
+        self.service = core
         self.isEditing = true
         self.existingCipherID = existing.cipherID
         self.baseVersion = existing.baseVersion
@@ -301,18 +285,6 @@ public final class ItemEditViewModel {
         self.preservedViewPassword = existing.viewPassword
         self.existingReprompt = existing.reprompt
         self.repromptPassword = existing.reprompt != 0 ? repromptPassword : nil
-    }
-
-    public convenience init(
-        core: any VaultItemServicing,
-        existing: CipherEditDraft,
-        repromptPassword: String? = nil
-    ) {
-        self.init(
-            service: core,
-            existing: existing,
-            repromptPassword: repromptPassword
-        )
     }
 
     /// Supplies a freshly entered master password for saving a reprompt-protected cipher.

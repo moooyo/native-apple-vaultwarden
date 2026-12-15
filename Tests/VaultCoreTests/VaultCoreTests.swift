@@ -622,7 +622,7 @@ struct VaultCoreTests {
 
         // Wrong master password MUST be rejected with `.invalidCredentials`.
         await #expect(throws: VaultCoreError.invalidCredentials) {
-            _ = try await harness.container.exportVault(
+            _ = try await harness.container.exportVaultToFile(
                 accountID: info.id,
                 masterPassword: "WrongPassword!",
                 format: .bitwardenJSON,
@@ -630,16 +630,18 @@ struct VaultCoreTests {
             )
         }
 
-        // Correct master password produces encrypted Bitwarden JSON export.
-        let encryptedExport = try await harness.container.exportVault(
+        // Correct master password produces encrypted Bitwarden JSON export file.
+        let encryptedExport = try await harness.container.exportVaultToFile(
             accountID: info.id,
             masterPassword: account.password,
             format: .bitwardenEncryptedJSON,
             exportPassword: "ExportFilePassword!77"
         )
+        defer { TransferFileHandoff.secureDelete(at: encryptedExport.fileURL) }
         #expect(encryptedExport.isEncrypted == true)
         #expect(encryptedExport.suggestedFileExtension == "json")
-        #expect(!encryptedExport.data.isEmpty)
+        let encryptedExportData = try Data(contentsOf: encryptedExport.fileURL)
+        #expect(!encryptedExportData.isEmpty)
 
         // Import into a second account and verify folders & ciphers are encrypted and persisted.
         let targetAccount = try harness.server.addAccount(
@@ -659,7 +661,7 @@ struct VaultCoreTests {
 
         let importResult = try await harness.container.importVault(
             accountID: targetInfo.id,
-            data: encryptedExport.data,
+            data: encryptedExportData,
             format: .bitwardenEncryptedJSON,
             password: "ExportFilePassword!77",
             destinationFolderID: nil

@@ -37,26 +37,18 @@ public final class UnlockViewModel {
         account.biometricEnabled && !biometricUnavailable && biometricRetryCount < maxBiometricRetries
     }
 
-    private let service: any VaultUnlockServicing
+    private let service: any VaultSessionServicing
     private var activeAttemptID: UInt64 = 0
 
     public init(
-        service: any VaultUnlockServicing,
-        account: AccountInfo,
-        maxBiometricRetries: Int = 2
-    ) {
-        self.service = service
-        self.account = account
-        self.maxBiometricRetries = max(maxBiometricRetries, 1)
-        self.showPasswordInput = !account.biometricEnabled
-    }
-
-    public convenience init(
         core: any VaultSessionServicing,
         account: AccountInfo,
         maxBiometricRetries: Int = 2
     ) {
-        self.init(service: core, account: account, maxBiometricRetries: maxBiometricRetries)
+        self.service = core
+        self.account = account
+        self.maxBiometricRetries = max(maxBiometricRetries, 1)
+        self.showPasswordInput = !account.biometricEnabled
     }
 
     /// Attempts to unlock the account using the current `password`.

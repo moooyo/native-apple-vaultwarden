@@ -3,7 +3,7 @@ import VaultAutoFillEngine
 import VaultCoreAPI
 import VaultPrimitives
 
-extension VaultContainer: TransferExportServicing {
+extension VaultContainer {
     /// Private staging directory for finalized and in-progress protected export files.
     package nonisolated func exportStagingDirectory() -> URL {
         let dbURL = database.databaseURL
@@ -99,56 +99,6 @@ extension VaultContainer: TransferExportServicing {
             } catch {
                 throw VaultCoreError.map(error)
             }
-        }
-    }
-
-    /// Single-pass personal vault export returning an in-memory `TransferExportPayload`.
-    package nonisolated func runPersonalExportPayload(
-        accountID: String,
-        masterPassword: String,
-        format: TransferExportFormat,
-        exportPassword: String?
-    ) async throws -> TransferExportPayload {
-        do {
-            let lease = try await authorizeExportRequest(
-                accountID: accountID,
-                masterPassword: masterPassword,
-                format: format,
-                exportPassword: exportPassword
-            )
-
-            var prepared = try await preparePersonalExport(
-                accountID: accountID,
-                lease: lease,
-                format: format,
-                exportPassword: exportPassword
-            )
-            var completed = false
-            defer {
-                if !completed {
-                    prepared.data.withUnsafeMutableBytes(SecureBytes.erase)
-                }
-            }
-
-            try Task.checkCancellation()
-            try await requireUnlocked(accountID: accountID)
-            try await requireActiveLease(lease)
-
-            completed = true
-            return TransferExportPayload(
-                data: prepared.data,
-                suggestedFileExtension: prepared.metadata.suggestedFileExtension,
-                isEncrypted: prepared.metadata.isEncrypted,
-                excludedAttachmentsCount: prepared.metadata.excludedAttachmentsCount,
-                excludedTrashCount: prepared.metadata.excludedTrashCount,
-                excludedUnsupportedTypesCount: prepared.metadata.excludedUnsupportedTypesCount
-            )
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch let error as VaultCoreError {
-            throw error
-        } catch {
-            throw VaultCoreError.map(error)
         }
     }
 

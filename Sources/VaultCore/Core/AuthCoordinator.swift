@@ -496,7 +496,6 @@ extension VaultContainer {
             await acctEngine.installAPIClient(client, environment: environment)
             await acctEngine.invalidateSearchIndex()
 
-            try await eventInbox?.reopenRetainedInbox(accountID: accountID)
             _ = try? await writeOnlyBox.ensureKeyPair(accountID: accountID, keyring: keyring)
 
             guard await sessionActor.isCurrent(epoch: epoch) else {

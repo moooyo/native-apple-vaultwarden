@@ -215,7 +215,7 @@ public final class VaultListViewModel {
         }
     }
 
-    private let listService: any VaultListServicing
+    private let listService: any VaultItemServicing
     private var rawSummaries: [CipherSummary] = []
     private var nextCursor: SummaryPageCursor?
     private var loadedAccountID: String?
@@ -229,16 +229,8 @@ public final class VaultListViewModel {
     private var sessionGeneration: UInt64 = 0
     private var activeFilterReloadTask: Task<Void, Never>?
 
-    public init(capabilities: VaultListCapabilities) {
-        self.listService = capabilities.list
-    }
-
-    public convenience init(service: any VaultListServicing) {
-        self.init(capabilities: VaultListCapabilities(list: service))
-    }
-
-    public convenience init(core: any VaultItemServicing) {
-        self.init(capabilities: VaultListCapabilities(items: core))
+    public init(core: any VaultItemServicing) {
+        self.listService = core
     }
 
     isolated deinit {

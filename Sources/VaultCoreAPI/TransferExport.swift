@@ -101,16 +101,6 @@ public extension TransferExportFormat {
     }
 }
 
-/// Narrow capability protocol for protected-file vault export handoff.
-public protocol TransferExportServicing: Sendable {
-    func exportVaultToFile(
-        accountID: String,
-        masterPassword: String,
-        format: TransferExportFormat,
-        exportPassword: String?
-    ) async throws -> TransferExportFile
-}
-
 /// Bounded-buffer private file handoff and secure deletion utilities shared by Core and platform bridges.
 public enum TransferFileHandoff {
     /// Reusable chunk size (64 KiB) used when streaming a staged export file to a user-selected destination.

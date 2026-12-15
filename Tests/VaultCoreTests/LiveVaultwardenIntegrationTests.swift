@@ -193,14 +193,15 @@ struct LiveVaultwardenIntegrationTests {
         #expect(try await harness.container.listSends(accountID: account.id).isEmpty)
 
         // 7. Password-protected encrypted export.
-        let exportPayload = try await harness.container.exportVault(
+        let exportFile = try await harness.container.exportVaultToFile(
             accountID: account.id,
             masterPassword: masterPassword,
             format: .bitwardenEncryptedJSON,
             exportPassword: "ExportPassphrase!42"
         )
-        #expect(exportPayload.isEncrypted)
-        #expect(!exportPayload.data.isEmpty)
+        defer { TransferFileHandoff.secureDelete(at: exportFile.fileURL) }
+        #expect(exportFile.isEncrypted)
+        #expect(exportFile.byteCount > 0)
 
         // 8. Delete folder, lock, unlock with master password, and force re-sync from server.
         try await harness.container.deleteFolder(accountID: account.id, folderID: renamedFolder.id)

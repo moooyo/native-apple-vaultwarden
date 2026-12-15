@@ -435,7 +435,6 @@ public struct TransferScreen: View {
         Task {
             defer {
                 confirmExportPassword = ""
-                viewModel.clearExportPayload()
             }
             do {
                 let staged = try await viewModel.exportVaultToFile(accountID: accountID)

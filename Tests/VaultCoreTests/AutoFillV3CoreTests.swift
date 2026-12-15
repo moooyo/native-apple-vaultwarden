@@ -190,7 +190,7 @@ struct AutoFillV3CoreTests {
             user: "alice"
         )
 
-        let succeeded = await coordinator.publisher(for: "acct-A").replaceAllReturningSuccess([idA, idA2])
+        let succeeded = await coordinator.replaceAccount("acct-A", with: [idA, idA2])
         #expect(succeeded == true)
 
         let replaceCalls = await publisher.replaceAllCalls

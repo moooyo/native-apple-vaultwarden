@@ -764,7 +764,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
             database: database,
             keyring: keyring,
             mutationCoordinator: acctEngine.mutationCoordinator,
-            identityPublisher: identityCoordinator.publisher(for: accountID),
+            identityCoordinator: identityCoordinator,
             publishIdentitiesOnPull: false,
             boundSubject: subject,
             accountID: accountID,

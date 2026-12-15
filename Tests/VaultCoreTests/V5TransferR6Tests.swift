@@ -211,15 +211,16 @@ struct V5TransferR6Tests {
         try await harness.container.trashCipher(accountID: account.id, cipherID: trashed.id)
 
         // 1. CSV export excludes trash and card without decrypting them.
-        let csvExport = try await harness.container.exportVault(
+        let csvExport = try await harness.container.exportVaultToFile(
             accountID: account.id,
             masterPassword: password,
             format: .bitwardenCSV,
             exportPassword: nil
         )
+        defer { TransferFileHandoff.secureDelete(at: csvExport.fileURL) }
         #expect(csvExport.excludedTrashCount == 1)
         #expect(csvExport.excludedUnsupportedTypesCount == 1)
-        let csvImported = try TransferEngine.importData(csvExport.data, format: .bitwardenCSV)
+        let csvImported = try TransferEngine.importData(try Data(contentsOf: csvExport.fileURL), format: .bitwardenCSV)
         #expect(csvImported.ciphers.count == 1)
         #expect(csvImported.ciphers[0].name == "Primary Login")
         #expect(csvImported.ciphers[0].login?.password == "ExportSecret!1")
