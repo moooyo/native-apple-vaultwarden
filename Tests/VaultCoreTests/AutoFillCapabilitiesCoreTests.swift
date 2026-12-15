@@ -29,9 +29,6 @@ struct AutoFillCapabilitiesCoreTests {
             return
         }
 
-        // Write-only public key is provisioned automatically on sign-in.
-        #expect(await harness.writeOnlyBox.hasPublicKey(accountID: account.id) == true)
-
         // Enabling independent biometric AutoFill before enabling biometric unlock must fail.
         await #expect(throws: VaultCoreError.biometricUnavailable) {
             try await harness.container.setAutoFillIndependentBiometric(true, accountID: account.id)
@@ -41,31 +38,33 @@ struct AutoFillCapabilitiesCoreTests {
         try await harness.container.enableBiometricUnlock(accountID: account.id)
         try await harness.container.setAutoFillIndependentBiometric(true, accountID: account.id)
 
-        let leaseBeforeLock = try #require(try await harness.autoFillLease.activeLease(expectedAccountID: account.id))
-        #expect(leaseBeforeLock.mode == .independentBiometric)
-        #expect(leaseBeforeLock.expiresAtMonotonicUptime == nil)
+        let stateBeforeLock = try await harness.autoFillAccessState.requireFillAuthorized(expectedAccountID: account.id)
+        #expect(stateBeforeLock.mode == .independentBiometric)
+        #expect(stateBeforeLock.hostUnlocked == true)
 
-        // Locking single account OR lockAll preserves the independent biometric AutoFill lease.
+        // Locking single account OR lockAll preserves independent biometric AutoFill authorization.
         await harness.container.lock(accountID: account.id)
-        let leaseAfterLock = try #require(try await harness.autoFillLease.activeLease(expectedAccountID: account.id))
-        #expect(leaseAfterLock.mode == .independentBiometric)
+        let stateAfterLock = try await harness.autoFillAccessState.requireFillAuthorized(expectedAccountID: account.id)
+        #expect(stateAfterLock.mode == .independentBiometric)
+        #expect(stateAfterLock.hostUnlocked == false)
 
         await harness.container.lockAll()
-        let leaseAfterLockAll = try #require(try await harness.autoFillLease.activeLease(expectedAccountID: account.id))
-        #expect(leaseAfterLockAll.mode == .independentBiometric)
+        let stateAfterLockAll = try await harness.autoFillAccessState.requireFillAuthorized(expectedAccountID: account.id)
+        #expect(stateAfterLockAll.mode == .independentBiometric)
 
-        // Disabling independent biometric AutoFill while locked immediately revokes the lease.
+        // Disabling independent biometric AutoFill while locked immediately blocks AutoFill.
         try await harness.container.setAutoFillIndependentBiometric(false, accountID: account.id)
-        #expect(try await harness.autoFillLease.activeLease() == nil)
+        await #expect(throws: SecurityBridgeError.authenticationFailed) {
+            _ = try await harness.autoFillAccessState.requireFillAuthorized(expectedAccountID: account.id)
+        }
 
-        // Unlock, re-enable independent mode, then verify signOut cleans up lease & write-only keypair.
+        // Unlock, re-enable independent mode, then verify signOut clears AutoFill state.
         _ = try await harness.container.unlockWithMasterPassword(accountID: account.id, password: fixture.password)
         try await harness.container.setAutoFillIndependentBiometric(true, accountID: account.id)
-        #expect(try await harness.autoFillLease.activeLease(expectedAccountID: account.id)?.mode == .independentBiometric)
+        #expect(try await harness.autoFillAccessState.currentState()?.mode == .independentBiometric)
 
         try await harness.container.signOut(accountID: account.id)
-        #expect(try await harness.autoFillLease.activeLease() == nil)
-        #expect(await harness.writeOnlyBox.hasPublicKey(accountID: account.id) == false)
+        #expect(try await harness.autoFillAccessState.currentState() == nil)
     }
 
     @Test("drainPasskeyHandoffs imports write-only conditional passkeys onto existing login and applies SupportsCredentialUpdate reports safely")
@@ -158,10 +157,9 @@ struct AutoFillCapabilitiesCoreTests {
             )
         )
 
-        // Stage a write-only conditional passkey attached to `createdSummary.id` (no keyring access).
+        // Stage a conditional passkey attached to `createdSummary.id` (no keyring access).
         let condKey = try CredentialKey.generate(algorithm: .edDSA)
         let condCredID = Data("cred-cond-0004".utf8)
-        let leaseRecord = try #require(try await harness.autoFillLease.activeLease(expectedAccountID: account.id))
         try await harness.eventInbox.append(
             .passkeyRegistered(StagedPasskeyRegistration(
                 accountID: account.id,
@@ -174,9 +172,7 @@ struct AutoFillCapabilitiesCoreTests {
                 algorithm: COSEAlgorithm.edDSA.rawValue,
                 pkcs8PrivateKeyBase64URL: Base64URL.encode(condKey.pkcs8Representation),
                 creationDate: Date(timeIntervalSince1970: 1_700_000_950)
-            )),
-            lease: harness.autoFillLease,
-            expectedSessionID: leaseRecord.sessionID
+            ))
         )
 
         // Enqueue credential update reports via write-only public key.
@@ -255,8 +251,7 @@ struct AutoFillCapabilitiesCoreTests {
 
         // Inbox is cleanly acknowledged & empty.
         let remaining = try await harness.eventInbox.inspectPendingSnapshot(
-            accountID: account.id,
-            keyring: harness.keyring
+            accountID: account.id
         )
         #expect(remaining.credentialUpdates.isEmpty)
     }
@@ -296,8 +291,6 @@ struct AutoFillCapabilitiesCoreTests {
             )
         )
 
-        let leaseRecord = try #require(try await harness.autoFillLease.activeLease(expectedAccountID: account.id))
-
         // 1. Confirmed update of existing login -> should update password AND modified username and keep old password in passwordHistory.
         try await harness.eventInbox.append(
             .passwordSaved(StagedPasswordSave(
@@ -309,9 +302,7 @@ struct AutoFillCapabilitiesCoreTests {
                 serviceIdentifier: "existing.example",
                 username: "alice-updated@existing.example",
                 password: "RotatedPassword!222"
-            )),
-            lease: harness.autoFillLease,
-            expectedSessionID: leaseRecord.sessionID
+            ))
         )
 
         // 2. Confirmed creation of a brand-new login.
@@ -325,9 +316,7 @@ struct AutoFillCapabilitiesCoreTests {
                 serviceIdentifier: "brandnew.example",
                 username: "alice@brandnew.example",
                 password: "CreatedPassword!333"
-            )),
-            lease: harness.autoFillLease,
-            expectedSessionID: leaseRecord.sessionID
+            ))
         )
 
         // 3. Aged unconfirmed draft (10 min old) -> promoted on drain so generated password isn't lost.
@@ -342,9 +331,7 @@ struct AutoFillCapabilitiesCoreTests {
                 password: "AgedDraftPassword!444",
                 createdAt: Date().addingTimeInterval(-600),
                 updatedAt: Date().addingTimeInterval(-600)
-            )),
-            lease: harness.autoFillLease,
-            expectedSessionID: leaseRecord.sessionID
+            ))
         )
 
         // 4. Fresh unconfirmed draft (just now) -> NOT promoted yet so imminent confirmation can supersede it.
@@ -357,9 +344,7 @@ struct AutoFillCapabilitiesCoreTests {
                 serviceIdentifier: "fresh.example",
                 username: "alice@fresh.example",
                 password: "FreshDraftPassword!555"
-            )),
-            lease: harness.autoFillLease,
-            expectedSessionID: leaseRecord.sessionID
+            ))
         )
 
         let drained = try await harness.container.drainPasskeyHandoffs(accountID: account.id)
@@ -378,8 +363,7 @@ struct AutoFillCapabilitiesCoreTests {
         #expect(!snapshot.summaries.contains { $0.name == "Fresh Draft Site" })
 
         let remaining = try await harness.eventInbox.inspectPendingSnapshot(
-            accountID: account.id,
-            keyring: harness.keyring
+            accountID: account.id
         )
         #expect(remaining.confirmedPasswordSaves.isEmpty)
         #expect(remaining.draftPasswordSaves.count == 1)
@@ -429,7 +413,6 @@ struct AutoFillCapabilitiesCoreTests {
         try await signedHarness.container.trashCipher(accountID: signedInfo.id, cipherID: target.id)
 
         let condKey = try CredentialKey.generate(algorithm: .es256)
-        let leaseRecord = try #require(try await signedHarness.autoFillLease.activeLease(expectedAccountID: signedInfo.id))
         try await signedHarness.eventInbox.append(
             .passkeyRegistered(StagedPasskeyRegistration(
                 accountID: signedInfo.id,
@@ -441,9 +424,7 @@ struct AutoFillCapabilitiesCoreTests {
                 credentialID: Data("cred-trashed-fallback".utf8),
                 algorithm: COSEAlgorithm.es256.rawValue,
                 pkcs8PrivateKeyBase64URL: Base64URL.encode(condKey.pkcs8Representation)
-            )),
-            lease: signedHarness.autoFillLease,
-            expectedSessionID: leaseRecord.sessionID
+            ))
         )
 
         let drained = try await signedHarness.container.drainPasskeyHandoffs(accountID: signedInfo.id)

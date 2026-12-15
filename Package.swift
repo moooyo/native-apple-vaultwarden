@@ -61,16 +61,10 @@ let package = Package(
             ]
         ),
 
-        // MARK: - 3b. CDarwinIO (Tiny non-variadic wrapper for Darwin open_dprotected_np)
-        .target(
-            name: "CDarwinIO",
-            publicHeadersPath: "include"
-        ),
-
         // MARK: - 4. VaultAutoFillEngine (Least-Privilege Keyring, SecurityBridge, Reader — zero SQLite / Network)
         .target(
             name: "VaultAutoFillEngine",
-            dependencies: ["VaultPrimitives", "CDarwinIO"]
+            dependencies: ["VaultPrimitives"]
         ),
         .testTarget(
             name: "VaultKeyringTests",

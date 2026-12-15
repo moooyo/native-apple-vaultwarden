@@ -77,7 +77,7 @@ struct V5AccountTests {
         #expect(try await h.database.account(id: id) == nil)
         #expect(try await h.database.session(accountID: id) == nil)
         #expect(try await h.database.ciphers(accountID: id).isEmpty)
-        #expect(try await h.eventInbox.pendingEventFileCount(accountID: id) == 0)
+        #expect(try await h.eventInbox.pendingCount(accountID: id) == 0)
         #expect(h.server.ciphers(forEmail: f.email).count == 1)
 
         // Signing back in rebuilds the local cache cleanly from the server.

@@ -47,10 +47,7 @@ struct Phase7PendingHandoffStatusCoreTests {
             return
         }
 
-        // Ensure write-only keypair exists for account A before locking and suspending SQLCipher.
-        _ = try await harness.writeOnlyBox.ensureKeyPair(accountID: accountA.id, keyring: harness.keyring)
-
-        // Lock all accounts and suspend SQLCipher (simulating iOS background / cold locked state).
+        // Lock all accounts and suspend SQLite (simulating iOS background / cold locked state).
         _ = await harness.container.lockAll()
         try await harness.container.suspendForBackground()
 

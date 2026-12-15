@@ -670,19 +670,15 @@ struct Phase2FTS5SearchAndRelevanceTests {
         )
 
         _ = try await container.sync(accountID: info.id, forceFullSync: true)
-        let snapKey1 = try await keyring.deriveAutoFillSnapshotKey(accountID: info.id)
-        defer { snapKey1.erase() }
-        let reader1 = try await snapshotStore.openSnapshot(accountID: info.id, snapshotKey: snapKey1)
-        let genBeforeUse = reader1.generation
-        #expect(reader1.cipherCount == 1)
-        reader1.close()
+        let reader1 = try await snapshotStore.openSnapshot(accountID: info.id, keyring: keyring)
+        #expect(await reader1.allRecords().count == 1)
+        await reader1.close()
 
-        // 1. `recordUse` atomically republishes the single-file snapshot with updated `recentCipherIDs`.
+        // 1. `recordUse` atomically republishes the OVS1 snapshot with updated `recentLoginRecords`.
         try await container.recordUse(accountID: info.id, cipherID: created.id, context: "test")
-        let readerAfterUse = try await snapshotStore.openSnapshot(accountID: info.id, snapshotKey: snapKey1)
-        #expect(readerAfterUse.generation == genBeforeUse + 1)
-        #expect(readerAfterUse.metadata.recentCipherIDs == [created.id])
-        readerAfterUse.close()
+        let readerAfterUse = try await snapshotStore.openSnapshot(accountID: info.id, keyring: keyring)
+        #expect(await readerAfterUse.recentLoginRecords(limit: 10).map(\.id) == [created.id])
+        await readerAfterUse.close()
 
         // 2. If the snapshot file was deleted while locked, unlocking automatically rebuilds it.
         _ = await container.lock(accountID: info.id)
@@ -690,11 +686,9 @@ struct Phase2FTS5SearchAndRelevanceTests {
         #expect(await snapshotStore.hasSnapshot(accountID: info.id) == false)
 
         _ = try await container.unlockWithMasterPassword(accountID: info.id, password: fixture.password)
-        let snapKey2 = try await keyring.deriveAutoFillSnapshotKey(accountID: info.id)
-        defer { snapKey2.erase() }
-        let healedReader = try await snapshotStore.openSnapshot(accountID: info.id, snapshotKey: snapKey2)
-        #expect(healedReader.cipherCount == 1)
-        healedReader.close()
+        let healedReader = try await snapshotStore.openSnapshot(accountID: info.id, keyring: keyring)
+        #expect(await healedReader.allRecords().count == 1)
+        await healedReader.close()
 
         // 3. Deferred failure retry: if a handler returns `false`, target stays dirty and retries cleanly.
         let refresher = DerivedProjectionRefresher(accountID: info.id)

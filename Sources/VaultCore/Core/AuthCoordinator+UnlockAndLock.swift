@@ -189,15 +189,7 @@ extension VaultContainer {
                 await keyring.lock(accountID: accountID)
                 await teardownRuntimeForLock(engine: engine)
                 await authMiddleware.revoke(accountID: accountID)
-                let keepIndependentLease: Bool
-                if await autoFillAccessMode(for: accountID) == .independentBiometric {
-                    keepIndependentLease = await hasSharedKeychainBiometricUnlock(accountID: accountID)
-                } else {
-                    keepIndependentLease = false
-                }
-                if !keepIndependentLease {
-                    try? await autoFillLease.revokeIfMatching(accountID: accountID)
-                }
+                await autoFillAccessState.markHostLocked(accountID: accountID)
                 _ = await engine.setState(.locked)
             } else if engine.currentLeaseSync() == nil {
                 await keyring.lock(accountID: accountID)
@@ -235,7 +227,7 @@ extension VaultContainer {
         }
 
         if session.isActive, await autoFillAccessMode(for: accountID) == .independentBiometric {
-            try? await publishAutoFillLeaseIfAvailable(accountID: accountID, sessionID: session.sessionID)
+            try? await publishAutoFillAccessState(accountID: accountID, hostUnlocked: true)
         }
     }
 
@@ -258,16 +250,10 @@ extension VaultContainer {
             try await setAutoFillAccessMode(.activeAppSession, for: accountID)
             if session.isActive {
                 _ = try? await applyCorePolicyPatch(CorePolicyPatch(autoFillIndependentBiometric: false))
-                if await keyring.isUnlocked(accountID: accountID) {
-                    try? await publishAutoFillLeaseIfAvailable(
-                        accountID: accountID,
-                        sessionID: session.sessionID
-                    )
-                } else {
-                    try? await autoFillLease.revokeIfMatching(accountID: accountID)
-                }
+                let isUnlocked = await keyring.isUnlocked(accountID: accountID)
+                try? await publishAutoFillAccessState(accountID: accountID, hostUnlocked: isUnlocked)
             } else {
-                try? await autoFillLease.revokeIfMatching(accountID: accountID)
+                await autoFillAccessState.markHostLocked(accountID: accountID)
             }
         }
     }
@@ -293,7 +279,7 @@ extension VaultContainer {
             if enabled {
                 try await requireAnyUnlockedAccount()
             } else {
-                try? await autoFillLease.revoke()
+                await autoFillAccessState.clear()
             }
             _ = try? await applyCorePolicyPatch(
                 CorePolicyPatch(autoFillIndependentBiometric: enabled)
@@ -315,23 +301,16 @@ extension VaultContainer {
                 throw VaultCoreError.biometricUnavailable
             }
             try await setAutoFillAccessMode(.independentBiometric, for: targetAccountID)
-            if let session, isActive {
-                _ = try? await writeOnlyBox.ensureKeyPair(accountID: targetAccountID, keyring: keyring)
-                try? await publishAutoFillLeaseIfAvailable(
-                    accountID: targetAccountID,
-                    sessionID: session.sessionID
-                )
+            if isActive {
+                try? await publishAutoFillAccessState(accountID: targetAccountID, hostUnlocked: true)
             }
         } else {
-            try await autoFillLease.revokeIfMatching(accountID: targetAccountID)
             try await setAutoFillAccessMode(.activeAppSession, for: targetAccountID)
-            if let session, isActive, await keyring.isUnlocked(accountID: targetAccountID) {
-                try? await publishAutoFillLeaseIfAvailable(
-                    accountID: targetAccountID,
-                    sessionID: session.sessionID
-                )
+            if isActive {
+                let isUnlocked = await keyring.isUnlocked(accountID: targetAccountID)
+                try? await publishAutoFillAccessState(accountID: targetAccountID, hostUnlocked: isUnlocked)
             } else {
-                try? await autoFillLease.revokeIfMatching(accountID: targetAccountID)
+                await autoFillAccessState.markHostLocked(accountID: targetAccountID)
             }
         }
 
@@ -376,15 +355,7 @@ extension VaultContainer {
         await teardownRuntimeForLock(engine: engine)
         await authMiddleware.revoke(accountID: accountID)
         await conditionalTicketStore.clear(accountID: accountID)
-        let keepIndependentLease: Bool
-        if await autoFillAccessMode(for: accountID) == .independentBiometric {
-            keepIndependentLease = await hasSharedKeychainBiometricUnlock(accountID: accountID)
-        } else {
-            keepIndependentLease = false
-        }
-        if !keepIndependentLease {
-            try? await autoFillLease.revokeIfMatching(accountID: accountID)
-        }
+        await autoFillAccessState.markHostLocked(accountID: accountID)
         let hasPersistedSession = (try? await database.session(accountID: accountID)) != nil
         if wasSignedOut && !hasPersistedSession {
             _ = await engine.setState(.signedOut)
@@ -446,24 +417,7 @@ extension VaultContainer {
         await keyring.lockAll()
         await authMiddleware.revokeAll()
         await conditionalTicketStore.clear()
-
-        let storedLeases = (try? await autoFillLease.allCurrentRecords()) ?? []
-        if storedLeases.isEmpty {
-            try? await autoFillLease.revoke()
-        } else {
-            for record in storedLeases {
-                let keepIndependent: Bool
-                if record.mode == .independentBiometric,
-                   await autoFillAccessMode(for: record.accountID) == .independentBiometric {
-                    keepIndependent = await hasSharedKeychainBiometricUnlock(accountID: record.accountID)
-                } else {
-                    keepIndependent = false
-                }
-                if !keepIndependent {
-                    try? await autoFillLease.revokeIfMatching(accountID: record.accountID)
-                }
-            }
-        }
+        await autoFillAccessState.markHostLocked()
 
         let liveSessionIDs = Set(((try? await database.allSessions()) ?? []).map(\.accountID))
         for (idx, engine) in engines.enumerated() {

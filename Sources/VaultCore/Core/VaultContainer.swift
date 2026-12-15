@@ -177,10 +177,9 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
     let keyring: VaultKeyring
     let keychain: KeychainBridge
     let sessionTokenStore: any SessionTokenStoring
-    let autoFillLease: LockFreeAutoFillLease
+    let autoFillAccessState: AutoFillAccessStateStore
     let snapshotStore: AutoFillSnapshotStore?
     let eventInbox: AutoFillEventInbox?
-    let writeOnlyBox: AutoFillWriteOnlyBox
     let conditionalTicketStore: ConditionalPasskeyUpgradeTicketStore
     let identityPublisher: any CredentialIdentityPublishing
     let identityCoordinator: MultiAccountIdentityCoordinator
@@ -250,10 +249,9 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
         keyring: VaultKeyring = VaultKeyring(),
         keychain: KeychainBridge,
         sessionTokenStore: (any SessionTokenStoring)? = nil,
-        autoFillLease: LockFreeAutoFillLease? = nil,
+        autoFillAccessState: AutoFillAccessStateStore? = nil,
         snapshotStore: AutoFillSnapshotStore? = nil,
         eventInbox: AutoFillEventInbox? = nil,
-        writeOnlyBox: AutoFillWriteOnlyBox? = nil,
         conditionalTicketStore: ConditionalPasskeyUpgradeTicketStore? = nil,
         identityPublisher: any CredentialIdentityPublishing = NoopCredentialIdentityPublisher(),
         sshApprovalPrompter: any SSHApprovalPrompter = DenyAllSSHApprovalPrompter(),
@@ -266,10 +264,9 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
         self.keyring = keyring
         self.keychain = keychain
         self.sessionTokenStore = sessionTokenStore ?? KeychainSessionTokenStore(keychain: keychain)
-        self.autoFillLease = autoFillLease ?? LockFreeAutoFillLease(keychain: keychain)
+        self.autoFillAccessState = autoFillAccessState ?? AutoFillAccessStateStore(keychain: keychain)
         self.snapshotStore = snapshotStore
         self.eventInbox = eventInbox
-        self.writeOnlyBox = writeOnlyBox ?? AutoFillWriteOnlyBox(keychain: keychain)
         self.conditionalTicketStore = conditionalTicketStore
             ?? ConditionalPasskeyUpgradeTicketStore(keychain: keychain)
         self.identityPublisher = identityPublisher

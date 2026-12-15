@@ -93,17 +93,15 @@ struct AutoFillV3CoreTests {
         defer { harness.cleanup() }
 
         let account = try await signInAccount(in: harness)
-        let snapKey = try await harness.keyring.deriveAutoFillSnapshotKey(accountID: account.id)
-        defer { snapKey.erase() }
 
         let initialReader = try await harness.snapshotStore.openSnapshot(
             accountID: account.id,
-            snapshotKey: snapKey
+            keyring: harness.keyring
         )
-        let initialGen = initialReader.generation
-        initialReader.close()
+        #expect(await initialReader.allRecords().isEmpty)
+        await initialReader.close()
 
-        // Create a single login -> publishes a fresh atomic snapshot advancing generation.
+        // Create a single login -> publishes a fresh atomic OVS1 snapshot containing the item.
         let created = try await harness.container.createCipher(
             accountID: account.id,
             draft: CipherCreateInput(
@@ -119,21 +117,19 @@ struct AutoFillV3CoreTests {
 
         let afterCreate = try await harness.snapshotStore.openSnapshot(
             accountID: account.id,
-            snapshotKey: snapKey
+            keyring: harness.keyring
         )
-        #expect(afterCreate.generation == initialGen + 1)
-        #expect(try afterCreate.cipher(id: created.id) != nil)
-        afterCreate.close()
+        #expect(try await afterCreate.loadCipher(id: created.id) != nil)
+        await afterCreate.close()
 
         // Delete (trash) the login -> publishes a fresh atomic snapshot omitting the trashed item.
         try await harness.container.trashCipher(accountID: account.id, cipherID: created.id)
         let afterDelete = try await harness.snapshotStore.openSnapshot(
             accountID: account.id,
-            snapshotKey: snapKey
+            keyring: harness.keyring
         )
-        #expect(afterDelete.generation == initialGen + 2)
-        #expect(try afterDelete.cipher(id: created.id) == nil)
-        afterDelete.close()
+        #expect(try await afterDelete.loadCipher(id: created.id) == nil)
+        await afterDelete.close()
     }
 
     @Test("Cold-launch DB-hydrated MultiAccountIdentityCoordinator preserves locked Account B identities during Account A replaceAll")

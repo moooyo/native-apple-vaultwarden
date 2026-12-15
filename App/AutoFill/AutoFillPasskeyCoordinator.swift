@@ -170,25 +170,22 @@ final class AutoFillPasskeyCoordinator {
     ) async -> ConditionalPasskeyOutcome {
         do {
             guard !Task.isCancelled else { return .cancelled(.failed) }
-            let lease = await environment.makeLease()
-            let activeLeases = try await lease.allActiveLeases()
-            guard !activeLeases.isEmpty, !Task.isCancelled else {
+            let accessState = await environment.makeAccessState()
+            let activeState = try await accessState.requireFillAuthorized()
+            guard !Task.isCancelled else {
                 return .cancelled(.failed)
             }
 
             let ticketStore = await environment.makeConditionalTicketStore()
-            guard let matched = await ticketStore.claimMatchingAcrossLeases(
-                leases: activeLeases,
+            let consumption = await ticketStore.claimMatching(
+                accountID: activeState.accountID,
                 rpID: input.normalizedRPID,
                 userName: input.userName,
                 excludedCredentialIDs: input.excludedCredentialIDs
-            ) else {
-                return .cancelled(.failed)
-            }
+            )
 
-            let activeLease = matched.lease
             let ticket: ConditionalPasskeyUpgradeTicket
-            switch matched.consumption {
+            switch consumption {
             case .matched(let matchedTicket):
                 ticket = matchedTicket
             case .matchedExcludedCredential:
@@ -203,7 +200,7 @@ final class AutoFillPasskeyCoordinator {
                     .compactMap { COSEAlgorithm(rawValue: $0) }
                     .filter { supportedByAuthenticator.contains($0) }
                 if !input.supportedAlgorithmRawValues.isEmpty && requestedAlgorithms.isEmpty {
-                    await ticketStore.releaseClaim(ticketID: ticket.id)
+                    await ticketStore.restore(ticket)
                     return .cancelled(.failed)
                 }
                 let selectedAlgorithm = requestedAlgorithms.first ?? .es256
@@ -227,7 +224,7 @@ final class AutoFillPasskeyCoordinator {
 
                 let staged = StagedPasskeyRegistration(
                     id: UUID().uuidString.lowercased(),
-                    accountID: activeLease.accountID,
+                    accountID: activeState.accountID,
                     cipherID: ticket.cipherID,
                     rpId: input.normalizedRPID,
                     rpName: input.normalizedRPID,
@@ -241,22 +238,16 @@ final class AutoFillPasskeyCoordinator {
                 )
 
                 guard !Task.isCancelled else {
-                    await ticketStore.releaseClaim(ticketID: ticket.id)
+                    await ticketStore.restore(ticket)
                     return .cancelled(.failed)
                 }
 
-                // Durably stage via write-only ECIES public key BEFORE finalizing the atomic
-                // claim or returning attestationObject; release the claim on transient failure.
-                let inbox = try await environment.makeEventInbox()
-                try await inbox.append(
-                    .passkeyRegistered(staged),
-                    lease: lease,
-                    expectedSessionID: activeLease.sessionID
-                )
-                await ticketStore.finalizeClaim(ticket: ticket)
+                // Durably stage in shared Keychain BEFORE returning attestationObject.
+                let inbox = await environment.makeEventInbox()
+                try await inbox.append(.passkeyRegistered(staged))
 
                 let passkeyRecordID = CredentialRecordIdentifier.encode(
-                    accountID: activeLease.accountID,
+                    accountID: activeState.accountID,
                     cipherID: ticket.cipherID,
                     kind: .passkey,
                     serviceIdentifier: input.normalizedRPID,
@@ -270,7 +261,7 @@ final class AutoFillPasskeyCoordinator {
                     )
                 )
             } catch {
-                await ticketStore.releaseClaim(ticketID: ticket.id)
+                await ticketStore.restore(ticket)
                 return .cancelled(.failed)
             }
         } catch {

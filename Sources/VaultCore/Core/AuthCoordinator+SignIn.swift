@@ -50,7 +50,7 @@ extension VaultContainer {
 
     public func switchActiveAccount(accountID: String) async throws -> AccountInfo {
         let accountRow = try await requireAccountRow(accountID: accountID)
-        let session = try await requireSessionRow(accountID: accountID)
+        _ = try await requireSessionRow(accountID: accountID)
 
         do {
             try await database.setActiveAccount(accountID: accountID)
@@ -63,33 +63,22 @@ extension VaultContainer {
         // Clear any cached SSH approvals for the previously active account before switching.
         await sshAgentController.clearAllApprovals()
 
-        // Update AutoFill lease and SSH public identity index to reflect the newly active account.
+        // Update AutoFill state and SSH public identity index to reflect the newly active account.
         let isUnlocked = await keyring.isUnlocked(accountID: accountID)
         let accountMode = await autoFillAccessMode(for: accountID)
         if isUnlocked {
-            try? await publishAutoFillLeaseIfAvailable(
-                accountID: accountID,
-                sessionID: session.sessionID,
-                setAsActive: true
-            )
+            try? await publishAutoFillAccessState(accountID: accountID, hostUnlocked: true)
             if await sshAgentController.isEnabled {
                 await refreshSSHPublicIdentitiesBestEffort(accountID: accountID)
             }
         } else {
-            if accountMode == .independentBiometric,
-               await hasSharedKeychainBiometricUnlock(accountID: accountID) {
-                try? await publishAutoFillLeaseIfAvailable(
-                    accountID: accountID,
-                    sessionID: session.sessionID,
-                    setAsActive: true
-                )
-            } else {
-                // Revoke only the locked target account's lease and point `activeAccountID`
-                // to it so untargeted picker calls fail closed without erasing other accounts'
-                // valid QuickType leases.
-                try? await autoFillLease.revokeIfMatching(accountID: accountID)
-                try? await autoFillLease.setActiveAccount(accountID)
-            }
+            let hasBio = await hasSharedKeychainBiometricUnlock(accountID: accountID)
+            let canBiometric = accountMode == .independentBiometric && hasBio
+            _ = try? await autoFillAccessState.publish(
+                accountID: accountID,
+                mode: canBiometric ? .independentBiometric : .activeAppSession,
+                hostUnlocked: false
+            )
         }
 
         emit(.activeAccountChanged(accountID: accountID))
@@ -491,23 +480,21 @@ extension VaultContainer {
             await engine.installAPIClient(client, environment: environment)
             await engine.invalidateSearchIndex()
 
-            _ = try? await writeOnlyBox.ensureKeyPair(accountID: accountID, keyring: keyring)
-
             guard await engine.isCurrent(epoch: epoch) else {
                 throw VaultCoreError.locked
             }
 
-            try? await publishAutoFillLeaseIfAvailable(accountID: accountID, sessionID: sessionID)
+            try? await publishAutoFillAccessState(accountID: accountID, hostUnlocked: true)
 
             guard await engine.isCurrent(epoch: epoch) else {
-                try? await autoFillLease.revokeIfMatching(accountID: accountID, sessionID: sessionID)
+                await autoFillAccessState.markHostLocked(accountID: accountID)
                 throw VaultCoreError.locked
             }
 
             let info = try await buildAccountInfo(accountRow: accountRow, sessionRow: sessionRow)
 
             guard await engine.isCurrent(epoch: epoch) else {
-                try? await autoFillLease.revokeIfMatching(accountID: accountID, sessionID: sessionID)
+                await autoFillAccessState.markHostLocked(accountID: accountID)
                 throw VaultCoreError.locked
             }
 

@@ -595,30 +595,7 @@ public actor KeychainBridge {
             }
 
             try secureEnclave.createBiometricKey(tag: tag, accessGroup: scope)
-            // Bridge via a zero-copy CFData view inside an inner autoreleasepool so
-            // Swift `Data` refcount never exceeds 1 and `defer` erases `rawKey` in place.
-            return try autoreleasepool {
-                try rawKey.withUnsafeBytes { rawBuffer -> Data in
-                    guard let base = rawBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                          let cfPlaintext = CFDataCreateWithBytesNoCopy(
-                              kCFAllocatorDefault,
-                              base,
-                              rawBuffer.count,
-                              kCFAllocatorNull
-                          ),
-                          let bytePtr = CFDataGetBytePtr(cfPlaintext) else {
-                        throw SecurityBridgeError.unavailable
-                    }
-                    let nonOwning = Data(
-                        bytesNoCopy: UnsafeMutableRawPointer(mutating: bytePtr),
-                        count: CFDataGetLength(cfPlaintext),
-                        deallocator: .none
-                    )
-                    return try withExtendedLifetime(cfPlaintext) {
-                        try secureEnclave.wrap(nonOwning, tag: tag, accessGroup: scope)
-                    }
-                }
-            }
+            return try secureEnclave.wrap(rawKey, tag: tag, accessGroup: scope)
         }
         // The ciphertext is protected by the SE biometric key; no second Keychain ACL needed.
         try itemStore.set(ciphertext, account: account, accessGroup: scope, biometryGated: false)
@@ -704,11 +681,6 @@ public actor KeychainBridge {
     /// Lists all generic-password account keys in this bridge's scope beginning with `prefix`, sorted lexicographically.
     public func listAccounts(prefix: String) throws -> [String] {
         try itemStore.listAccounts(prefix: prefix, accessGroup: scope)
-    }
-
-    /// Lists all generic-password account keys in `accessGroup` beginning with `prefix`, sorted lexicographically.
-    public func listAccounts(prefix: String, accessGroup: String) throws -> [String] {
-        try itemStore.listAccounts(prefix: prefix, accessGroup: accessGroup)
     }
 
     // MARK: - Naming Helpers

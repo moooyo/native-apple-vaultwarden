@@ -135,7 +135,7 @@ extension VaultCoreError {
             return .biometricFailed
         case .unavailable, .notFound:
             return .biometricUnavailable
-        case .duplicate, .existingDatabaseKeyMissing, .invalidHandoffEnvelope, .unsupportedSnapshotVersion, .storageUnavailable, .unexpected:
+        case .duplicate, .invalidHandoffEnvelope, .unsupportedSnapshotVersion, .storageUnavailable, .unexpected:
             return .storage(LogRedaction.redact(error.errorDescription ?? String(describing: error)))
         }
     }

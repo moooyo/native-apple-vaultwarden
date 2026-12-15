@@ -569,109 +569,36 @@ struct AppConstantsAndSecurityTests {
             user: "alice@example.com"
         )
 
-        #expect(encoded.hasPrefix("v4."))
+        #expect(encoded.hasPrefix("ov1|"))
         #expect(!encoded.contains("acct-1"))
         #expect(!encoded.contains("alice@example.com"))
 
         // Valid decode succeeds.
         let decoded = CredentialRecordIdentifier.decode(
             encoded,
-            expectedAccountID: "acct-1",
-            expectedKind: .password,
-            expectedServiceIdentifier: "example.com",
-            expectedUser: "alice@example.com"
+            expectedAccountID: "acct-1"
         )
         #expect(decoded == "cipher-uuid-42")
 
-        // Mismatched bindings all fail.
+        // Cross-account decode fails.
         #expect(CredentialRecordIdentifier.decode(
             encoded,
-            expectedAccountID: "acct-2",
-            expectedKind: .password,
-            expectedServiceIdentifier: "example.com",
-            expectedUser: "alice@example.com"
-        ) == nil)
-        #expect(CredentialRecordIdentifier.decode(
-            encoded,
-            expectedAccountID: "acct-1",
-            expectedKind: .oneTimeCode,
-            expectedServiceIdentifier: "example.com",
-            expectedUser: "alice@example.com"
-        ) == nil)
-        #expect(CredentialRecordIdentifier.decode(
-            encoded,
-            expectedAccountID: "acct-1",
-            expectedKind: .password,
-            expectedServiceIdentifier: "evil.com",
-            expectedUser: "alice@example.com"
-        ) == nil)
-        #expect(CredentialRecordIdentifier.decode(
-            encoded,
-            expectedAccountID: "acct-1",
-            expectedKind: .password,
-            expectedServiceIdentifier: "example.com",
-            expectedUser: "bob@example.com"
+            expectedAccountID: "acct-2"
         ) == nil)
 
-        // Tampered version, tag, or cipherID fail.
-        let parts = encoded.split(separator: ".").map(String.init)
+        // Tampered version, account tag, or extra segment fail.
+        let parts = encoded.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
         #expect(parts.count == 3)
 
-        let badVersion = "v3.\(parts[1]).\(parts[2])"
-        #expect(CredentialRecordIdentifier.decode(
-            badVersion,
-            expectedAccountID: "acct-1",
-            expectedKind: .password,
-            expectedServiceIdentifier: "example.com",
-            expectedUser: "alice@example.com"
-        ) == nil)
+        let badVersion = "v3|\(parts[1])|\(parts[2])"
+        #expect(CredentialRecordIdentifier.decode(badVersion, expectedAccountID: "acct-1") == nil)
 
-        let flippedTagChar: Character = parts[1].first == "A" ? "B" : "A"
-        let tamperedTag = "v4.\(flippedTagChar)\(parts[1].dropFirst()).\(parts[2])"
-        #expect(CredentialRecordIdentifier.decode(
-            tamperedTag,
-            expectedAccountID: "acct-1",
-            expectedKind: .password,
-            expectedServiceIdentifier: "example.com",
-            expectedUser: "alice@example.com"
-        ) == nil)
+        let flippedTagChar: Character = parts[1].first == "0" ? "1" : "0"
+        let tamperedTag = "ov1|\(flippedTagChar)\(parts[1].dropFirst())|\(parts[2])"
+        #expect(CredentialRecordIdentifier.decode(tamperedTag, expectedAccountID: "acct-1") == nil)
 
-        // Swapping the 3rd segment (`cipherID`) with another valid base64url cipher ID must fail
-        // because `bindingTag` binds `cipherID` as well as account/kind/service/user.
-        let swappedCipherPart = Base64URL.encode(Data("cipher-uuid-999".utf8))
-        let tamperedCipherID = "v4.\(parts[1]).\(swappedCipherPart)"
-        #expect(CredentialRecordIdentifier.decode(
-            tamperedCipherID,
-            expectedAccountID: "acct-1",
-            expectedKind: .password,
-            expectedServiceIdentifier: "example.com",
-            expectedUser: "alice@example.com"
-        ) == nil)
-
-        let extraSegment = "\(encoded).extra"
-        #expect(CredentialRecordIdentifier.decode(
-            extraSegment,
-            expectedAccountID: "acct-1",
-            expectedKind: .password,
-            expectedServiceIdentifier: "example.com",
-            expectedUser: "alice@example.com"
-        ) == nil)
-
-        // Length-prefixing prevents concatenation collisions ("ab"+"c" != "a"+"bc").
-        let splitA = CredentialRecordIdentifier.encode(
-            accountID: "acct",
-            cipherID: "c1",
-            kind: .passkey,
-            serviceIdentifier: "ab",
-            user: "c"
-        )
-        #expect(CredentialRecordIdentifier.decode(
-            splitA,
-            expectedAccountID: "acct",
-            expectedKind: .passkey,
-            expectedServiceIdentifier: "a",
-            expectedUser: "bc"
-        ) == nil)
+        let extraSegment = "\(encoded)|extra"
+        #expect(CredentialRecordIdentifier.decode(extraSegment, expectedAccountID: "acct-1") == nil)
     }
 
     @Test("LogRedaction strips EncStrings, Bearer tokens, JWTs, and long key blobs")

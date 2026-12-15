@@ -146,7 +146,6 @@ final class AutoFillDirectFillCoordinator {
         let store = await host.environment.makeConditionalTicketStore()
         _ = try? await store.issue(
             accountID: context.accountID,
-            sessionID: context.sessionID,
             cipherID: context.cipherID,
             domain: context.domain,
             username: context.username,
@@ -157,49 +156,10 @@ final class AutoFillDirectFillCoordinator {
     // MARK: - Target Account Resolution
 
     private func resolveTargetAccountID(
-        for credentialRequest: any ASCredentialRequest
+        for _: any ASCredentialRequest
     ) async -> String? {
-        let lease = await host.environment.makeLease()
-        switch credentialRequest {
-        case let passwordRequest as ASPasswordCredentialRequest:
-            guard let identity = passwordRequest.credentialIdentity as? ASPasswordCredentialIdentity,
-                  let recordID = identity.recordIdentifier else {
-                return nil
-            }
-            return await lease.resolveTargetLease(
-                recordIdentifier: recordID,
-                kind: .password,
-                serviceIdentifier: identity.serviceIdentifier.identifier,
-                user: identity.user
-            )?.accountID
-
-        case let passkeyRequest as ASPasskeyCredentialRequest:
-            guard let identity = passkeyRequest.credentialIdentity as? ASPasskeyCredentialIdentity,
-                  let recordID = identity.recordIdentifier else {
-                return nil
-            }
-            return await lease.resolveTargetLease(
-                recordIdentifier: recordID,
-                kind: .passkey,
-                serviceIdentifier: identity.relyingPartyIdentifier,
-                user: identity.userName
-            )?.accountID
-
-        case let otpRequest as ASOneTimeCodeCredentialRequest:
-            guard let identity = otpRequest.credentialIdentity as? ASOneTimeCodeCredentialIdentity,
-                  let recordID = identity.recordIdentifier else {
-                return nil
-            }
-            return await lease.resolveTargetLease(
-                recordIdentifier: recordID,
-                kind: .oneTimeCode,
-                serviceIdentifier: identity.serviceIdentifier.identifier,
-                user: identity.label
-            )?.accountID
-
-        default:
-            return nil
-        }
+        let accessState = await host.environment.makeAccessState()
+        return (try? await accessState.currentState())?.accountID
     }
 
     // MARK: - Credential Identity Store Publishing & Cleanup

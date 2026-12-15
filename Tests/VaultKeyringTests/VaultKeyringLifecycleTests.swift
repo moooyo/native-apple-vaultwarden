@@ -377,10 +377,10 @@ struct VaultKeyringLifecycleTests {
         }
     }
 
-    // MARK: - Passkey Handoff Seal / Open
+    // MARK: - AutoFill Snapshot HKDF Key Derivation
 
-    @Test("Handoff seal/open round-trip, HKDF domain separation from userKey, and cross-account isolation")
-    func passkeyHandoffSealOpen() async throws {
+    @Test("AutoFill snapshot key derivation isolates accounts and requires unlocked keyring")
+    func autoFillSnapshotKeyDerivation() async throws {
         let keyring = VaultKeyring()
         let keyA = try SymmetricCryptoKey.random()
         let keyB = try SymmetricCryptoKey.random()
@@ -392,41 +392,20 @@ struct VaultKeyringLifecycleTests {
         try await keyring.unlock(accountID: "acct-a", userKey: keyA)
         try await keyring.unlock(accountID: "acct-b", userKey: keyB)
 
-        let payload = Data("{\"rpId\":\"example.com\",\"credentialId\":\"cred-123\"}".utf8)
-        let writeOnlyBoxEnvelope = try await keyring.sealPasskeyHandoff(
-            payload,
-            accountID: "acct-a",
-            purpose: .writeOnlyBoxKey
-        )
-
-        // Envelope cannot be decrypted directly with userKey (HKDF domain separation).
-        #expect(throws: CryptoError.macMismatch) {
-            _ = try SymmetricCrypto.decrypt(writeOnlyBoxEnvelope, using: keyA)
+        let derivedA = try await keyring.deriveAutoFillSnapshotKey(accountID: "acct-a")
+        let derivedB = try await keyring.deriveAutoFillSnapshotKey(accountID: "acct-b")
+        defer {
+            derivedA.erase()
+            derivedB.erase()
         }
-
-        // Opens cleanly under acct-a, fails under acct-b.
-        #expect(
-            try await keyring.openPasskeyHandoff(
-                writeOnlyBoxEnvelope,
-                accountID: "acct-a",
-                purpose: .writeOnlyBoxKey
-            ) == payload
-        )
-        await #expect(throws: VaultKeyringError.decryptionFailed) {
-            _ = try await keyring.openPasskeyHandoff(
-                writeOnlyBoxEnvelope,
-                accountID: "acct-b",
-                purpose: .writeOnlyBoxKey
-            )
-        }
+        let bytesA = try derivedA.withLiveBytes { Data($0) }
+        let bytesB = try derivedB.withLiveBytes { Data($0) }
+        #expect(bytesA.count == 32)
+        #expect(bytesA != bytesB)
 
         await keyring.lock(accountID: "acct-a")
         await #expect(throws: VaultKeyringError.locked) {
-            _ = try await keyring.openPasskeyHandoff(
-                writeOnlyBoxEnvelope,
-                accountID: "acct-a",
-                purpose: .writeOnlyBoxKey
-            )
+            _ = try await keyring.deriveAutoFillSnapshotKey(accountID: "acct-a")
         }
     }
 

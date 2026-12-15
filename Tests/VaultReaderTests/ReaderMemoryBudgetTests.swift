@@ -42,7 +42,6 @@ struct Phase3StreamingReaderMemoryTests {
                 rows.append(
                     AutoFillSnapshotCipher(
                         id: id,
-                        accountID: fixture.accountID,
                         type: CipherType.login.rawValue,
                         revisionDate: rev,
                         encName: encName.stringValue,
@@ -53,7 +52,6 @@ struct Phase3StreamingReaderMemoryTests {
                 rows.append(
                     AutoFillSnapshotCipher(
                         id: id,
-                        accountID: fixture.accountID,
                         type: CipherType.login.rawValue,
                         revisionDate: rev,
                         encName: fillerName,
@@ -88,7 +86,6 @@ struct Phase3StreamingReaderMemoryTests {
             rows.append(
                 AutoFillSnapshotCipher(
                     id: card.id,
-                    accountID: fixture.accountID,
                     type: CipherType.card.rawValue,
                     revisionDate: BitwardenJSON.formatISO8601Date(baseTime.addingTimeInterval(TimeInterval(3_000 + offset))),
                     encName: encCardName.stringValue,
@@ -101,21 +98,14 @@ struct Phase3StreamingReaderMemoryTests {
         try await fixture.snapshotBuilder.upsertCiphers(rows, republishNow: false)
         try await fixture.snapshotBuilder.recordUse(of: "login-2490")
 
-        // Verify direct snapshot reader properties for 2,500 items.
-        let derived = try fixture.userKey.deriveScopedKey(info: VaultKeyring.autoFillSnapshotHKDFInfo)
-        defer { derived.erase() }
-        let snapKey = ErasableBuffer(count: 32)
-        defer { snapKey.erase() }
-        try derived.withLiveCombinedBytes { bytes in
-            snapKey.withUnsafeMutableBytes { $0.copyMemory(from: UnsafeRawBufferPointer(rebasing: bytes.prefix(32))) }
-        }
+        let verifyKeyring = VaultKeyring()
+        _ = try await verifyKeyring.unlock(accountID: fixture.accountID, userKey: fixture.userKey)
         let rawReader = try await fixture.snapshotStore.openSnapshot(
             accountID: fixture.accountID,
-            snapshotKey: snapKey
+            keyring: verifyKeyring
         )
-        defer { rawReader.close() }
-        #expect(rawReader.cipherCount == 2_500)
-        #expect(try rawReader.allCiphers().count == 2_500)
+        #expect(await rawReader.allRecords().count == 2_500)
+        await rawReader.close()
 
         // Unlock `VaultReader` and verify bounded Top-K streaming `searchCandidates` and `textInsertableItems`.
         _ = try await fixture.reader.unlockWithBiometrics(reason: "Test 2,500-item streaming reader")

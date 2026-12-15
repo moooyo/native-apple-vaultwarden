@@ -74,10 +74,7 @@ extension VaultContainer {
 
         let snapshot: AutoFillInboxSnapshot
         do {
-            snapshot = try await inbox.drainAndCompact(
-                accountID: accountID,
-                keyring: keyring
-            )
+            snapshot = try await inbox.drainSnapshot(accountID: accountID)
         } catch {
             throw VaultCoreError.map(error)
         }

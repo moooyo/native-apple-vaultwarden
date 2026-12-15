@@ -34,14 +34,13 @@ extension VaultContainer {
 
         await keychain.disableBiometricUnlock(accountID: accountID)
         await conditionalTicketStore.clear(accountID: accountID)
-        await writeOnlyBox.deleteKeyPair(accountID: accountID)
         await snapshotStore?.deleteSnapshot(accountID: accountID)
         await eventInbox?.clearAccount(accountID: accountID)
         await sshAgentController.clearApprovals(accountID: accountID)
         try await commitGate.run { [self] in
             await sessionTokenStore.clearAccount(accountID: accountID)
         }
-        try? await autoFillLease.revokeIfMatching(accountID: accountID)
+        await autoFillAccessState.clear(accountID: accountID)
         await resetAutoFillAccessModeOnSignOut(for: accountID)
 
         do {
@@ -73,21 +72,18 @@ extension VaultContainer {
                 let nextUnlocked = await keyring.isUnlocked(accountID: next.accountID)
                 let nextMode = await autoFillAccessMode(for: next.accountID)
                 if nextUnlocked {
-                    try? await publishAutoFillLeaseIfAvailable(
-                        accountID: next.accountID,
-                        sessionID: next.sessionID
-                    )
+                    try? await publishAutoFillAccessState(accountID: next.accountID, hostUnlocked: true)
                     if await sshAgentController.isEnabled {
                         await refreshSSHPublicIdentitiesBestEffort(accountID: next.accountID)
                     }
                 } else {
-                    if nextMode == .independentBiometric,
-                       await hasSharedKeychainBiometricUnlock(accountID: next.accountID) {
-                        try? await publishAutoFillLeaseIfAvailable(
-                            accountID: next.accountID,
-                            sessionID: next.sessionID
-                        )
-                    }
+                    let hasBio = await hasSharedKeychainBiometricUnlock(accountID: next.accountID)
+                    let canBio = nextMode == .independentBiometric && hasBio
+                    _ = try? await autoFillAccessState.publish(
+                        accountID: next.accountID,
+                        mode: canBio ? .independentBiometric : .activeAppSession,
+                        hostUnlocked: false
+                    )
                 }
                 emit(.activeAccountChanged(accountID: next.accountID))
             } else {
@@ -290,14 +286,13 @@ extension VaultContainer {
         }
 
         await invalidateSummaryCache(accountID: accountRow.id)
-        _ = try? await writeOnlyBox.ensureKeyPair(accountID: accountRow.id, keyring: keyring)
 
         guard !Task.isCancelled, await engine.isCurrent(epoch: epoch) else {
             throw Task.isCancelled ? CancellationError() : VaultCoreError.locked
         }
 
         var unlockTargets: Set<DerivedProjectionTarget> = [.osCredentialStore]
-        if let snapshotStore, !(await snapshotStore.hasCurrentVersionSnapshot(accountID: accountRow.id)) {
+        if let snapshotStore, !(await snapshotStore.hasSnapshot(accountID: accountRow.id)) {
             unlockTargets.insert(.autofillSnapshot)
         }
         if session.isActive, await sshAgentController.isEnabled {
@@ -312,26 +307,18 @@ extension VaultContainer {
             throw Task.isCancelled ? CancellationError() : VaultCoreError.locked
         }
 
-        try? await publishAutoFillLeaseIfAvailable(
-            accountID: accountRow.id,
-            sessionID: session.sessionID,
-            setAsActive: session.isActive
-        )
+        if session.isActive {
+            try? await publishAutoFillAccessState(accountID: accountRow.id, hostUnlocked: true)
+        }
         guard !Task.isCancelled, await engine.isCurrent(epoch: epoch) else {
-            try? await autoFillLease.revokeIfMatching(
-                accountID: accountRow.id,
-                sessionID: session.sessionID
-            )
+            await autoFillAccessState.markHostLocked(accountID: accountRow.id)
             throw Task.isCancelled ? CancellationError() : VaultCoreError.locked
         }
 
         let info = try await buildAccountInfo(accountRow: accountRow, sessionRow: session)
 
         guard !Task.isCancelled, await engine.isCurrent(epoch: epoch) else {
-            try? await autoFillLease.revokeIfMatching(
-                accountID: accountRow.id,
-                sessionID: session.sessionID
-            )
+            await autoFillAccessState.markHostLocked(accountID: accountRow.id)
             throw Task.isCancelled ? CancellationError() : VaultCoreError.locked
         }
 
@@ -342,10 +329,7 @@ extension VaultContainer {
                 await keyring.lock(accountID: accountRow.id)
                 await teardownRuntimeForLock(engine: engine)
                 await authMiddleware.revoke(accountID: accountRow.id)
-                try? await autoFillLease.revokeIfMatching(
-                    accountID: accountRow.id,
-                    sessionID: session.sessionID
-                )
+                await autoFillAccessState.markHostLocked(accountID: accountRow.id)
                 _ = await engine.setState(.locked)
             }
             throw Task.isCancelled ? CancellationError() : VaultCoreError.locked
@@ -425,54 +409,21 @@ extension VaultContainer {
         await keychain.isBiometricUnlockEnabled(accountID: accountID)
     }
 
-    private func resolvedActiveAppSessionLeaseLifetime() async -> TimeInterval? {
-        let configuredMax = configuration.autoFillLeaseLifetime
-        let policy: AutoLockPolicy
-        do {
-            if let json = try await corePolicyPreferences().autoLockPolicyJSON {
-                policy = try JSONDecoder().decode(AutoLockPolicy.self, from: Data(json.utf8))
-            } else {
-                policy = .minutes(15)
-            }
-        } catch { return 0 }
-        switch policy {
-        case .minutes(let minutes), .onSystemIdle(let minutes):
-            let policySeconds = TimeInterval(max(minutes, 1)) * 60
-            return configuredMax.map { min($0, policySeconds) } ?? policySeconds
-        case .immediately:
-            let shortTTL: TimeInterval = 60
-            return configuredMax.map { min($0, shortTTL) } ?? shortTTL
-        case .onSleep, .onScreenLock, .onRestart, .never:
-            return configuredMax
-        }
-    }
-
-    func publishAutoFillLeaseIfAvailable(
+    func publishAutoFillAccessState(
         accountID: String,
-        sessionID: UUID,
-        setAsActive: Bool = true
+        hostUnlocked: Bool
     ) async throws {
         let effectiveMode: AutoFillAccessMode
-        let effectiveLifetime: TimeInterval?
         if await autoFillAccessMode(for: accountID) == .independentBiometric,
            await hasSharedKeychainBiometricUnlock(accountID: accountID) {
             effectiveMode = .independentBiometric
-            effectiveLifetime = nil
         } else {
             effectiveMode = .activeAppSession
-            effectiveLifetime = await resolvedActiveAppSessionLeaseLifetime()
-            if let effectiveLifetime, effectiveLifetime <= 0 {
-                try await autoFillLease.revokeIfMatching(accountID: accountID)
-                throw VaultCoreError.locked
-            }
         }
-
-        _ = try await autoFillLease.publish(
+        _ = try await autoFillAccessState.publish(
             accountID: accountID,
-            sessionID: sessionID,
             mode: effectiveMode,
-            lifetime: effectiveLifetime,
-            setAsActive: setAsActive
+            hostUnlocked: hostUnlocked
         )
     }
 

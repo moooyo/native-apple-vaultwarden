@@ -1,29 +1,16 @@
 import Foundation
 import VaultPrimitives
 
-/// Cryptographic domain-separation purpose for HKDF-derived handoff subkeys in `VaultKeyring`.
-public enum HandoffKeyPurpose: Sendable, Equatable, Hashable {
-    case writeOnlyBoxKey
-}
-
 /// Single multi-account key-hierarchy actor owning all in-memory decrypted key material,
 /// lifecycle lock/unlock events, and high-throughput cipher/folder/Send cryptography.
 public actor VaultKeyring {
-    public static let writeOnlyBoxKeyHKDFInfo = "OpenVault.WriteOnlyBoxKey.v1"
-    public static let autoFillSnapshotHKDFInfo = "OpenVault.AutoFillSnapshot.v1"
+    public static let autoFillSnapshotHKDFInfo = "OpenVault.AutoFill.v1"
 
     package struct AccountKeyContext {
         package let userKey: SymmetricCryptoKey
         package var privateKeyPKCS8: ErasableBuffer?
         package var organizationKeys: [String: SymmetricCryptoKey]
-        let writeOnlyBoxKey: SymmetricCryptoKey
         package var generation: UInt64
-
-        func handoffKey(for purpose: HandoffKeyPurpose) -> SymmetricCryptoKey {
-            switch purpose {
-            case .writeOnlyBoxKey: return writeOnlyBoxKey
-            }
-        }
 
         func erase() {
             userKey.erase()
@@ -31,7 +18,6 @@ public actor VaultKeyring {
             for key in organizationKeys.values {
                 key.erase()
             }
-            writeOnlyBoxKey.erase()
         }
     }
 
@@ -349,26 +335,8 @@ public actor VaultKeyring {
         return try Self.decryptRSAWithBuffer(encString, privateKeyBuffer: privateKeyBuffer)
     }
 
-    public func sealPasskeyHandoff(
-        _ bytes: Data,
-        accountID: String,
-        purpose: HandoffKeyPurpose = .writeOnlyBoxKey
-    ) throws -> EncString {
-        let context = try requireContext(for: accountID)
-        return try Self.encryptData(bytes, using: context.handoffKey(for: purpose))
-    }
-
-    public func openPasskeyHandoff(
-        _ envelope: EncString,
-        accountID: String,
-        purpose: HandoffKeyPurpose = .writeOnlyBoxKey
-    ) throws -> Data {
-        let context = try requireContext(for: accountID)
-        return try Self.decryptData(envelope, using: context.handoffKey(for: purpose))
-    }
-
     /// Derives a dedicated 32-byte HKDF-SHA256 encryption key from `accountID`'s `UserKey`
-    /// for encrypting and decrypting `.ovsnap` AutoFill snapshots. Caller MUST erase when done.
+    /// for encrypting and decrypting `OVS1` AutoFill snapshots. Caller MUST erase when done.
     public func deriveAutoFillSnapshotKey(accountID: String) throws -> ErasableBuffer {
         let context = try requireContext(for: accountID)
         let derived = try context.userKey.deriveScopedKey(info: Self.autoFillSnapshotHKDFInfo)
@@ -392,7 +360,6 @@ public actor VaultKeyring {
     ) throws -> UInt64 {
         var privateKeyBuffer: ErasableBuffer?
         var organizationKeys: [String: SymmetricCryptoKey] = [:]
-        var writeOnlyBoxKey: SymmetricCryptoKey?
 
         do {
             if let protectedPrivateKey {
@@ -410,20 +377,11 @@ public actor VaultKeyring {
                     )
                 }
             }
-            writeOnlyBoxKey = try ownedUserKey.deriveScopedKey(info: Self.writeOnlyBoxKeyHKDFInfo)
         } catch {
             ownedUserKey.erase()
             privateKeyBuffer?.erase()
             for key in organizationKeys.values { key.erase() }
-            writeOnlyBoxKey?.erase()
             if error is VaultKeyringError { throw error }
-            throw VaultKeyringError.invalidUserKey
-        }
-
-        guard let writeOnlyBoxKey else {
-            ownedUserKey.erase()
-            privateKeyBuffer?.erase()
-            for key in organizationKeys.values { key.erase() }
             throw VaultKeyringError.invalidUserKey
         }
 
@@ -434,7 +392,6 @@ public actor VaultKeyring {
             userKey: ownedUserKey,
             privateKeyPKCS8: privateKeyBuffer,
             organizationKeys: organizationKeys,
-            writeOnlyBoxKey: writeOnlyBoxKey,
             generation: generation
         )
 
