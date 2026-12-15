@@ -291,6 +291,16 @@ actor HomelabRecordingCoreProxy: VaultCoreServicing {
         try await base.createFolder(accountID: accountID, name: name)
     }
 
+    func updateCipherCollections(accountID: String, cipherID: String, collectionIDs: [String], repromptPassword: String?) async throws -> CipherSummary {
+        try await base.updateCipherCollections(accountID: accountID, cipherID: cipherID, collectionIDs: collectionIDs, repromptPassword: repromptPassword)
+    }
+    func cloneCipher(accountID: String, cipherID: String, repromptPassword: String?) async throws -> CipherSummary {
+        try await base.cloneCipher(accountID: accountID, cipherID: cipherID, repromptPassword: repromptPassword)
+    }
+    func deletePasskey(accountID: String, cipherID: String, credentialID: String, repromptPassword: String?) async throws -> CipherDetailView {
+        try await base.deletePasskey(accountID: accountID, cipherID: cipherID, credentialID: credentialID, repromptPassword: repromptPassword)
+    }
+
     func renameFolder(accountID: String, folderID: String, name: String) async throws -> FolderSummary {
         try await base.renameFolder(accountID: accountID, folderID: folderID, name: name)
     }
@@ -333,6 +343,10 @@ actor HomelabRecordingCoreProxy: VaultCoreServicing {
 
     // MARK: - VaultToolsServicing
 
+    func previewImport(accountID: String, data: Data, format: TransferImportFormat, password: String?, destinationFolderID: String?) async throws -> TransferImportPreview {
+        try await base.previewImport(accountID: accountID, data: data, format: format, password: password, destinationFolderID: destinationFolderID)
+    }
+
     func importVault(accountID: String, data: Data, format: TransferImportFormat, password: String?, destinationFolderID: String?) async throws -> TransferImportSummary {
         try await base.importVault(accountID: accountID, data: data, format: format, password: password, destinationFolderID: destinationFolderID)
     }
@@ -368,6 +382,16 @@ actor HomelabRecordingCoreProxy: VaultCoreServicing {
     func updateCorePolicyPreferences(_ patch: CorePolicyPatch) async throws -> CorePolicySnapshot {
         try await base.updateCorePolicyPreferences(patch)
     }
+
+    func homelabNetworkConfig(accountID: String) async throws -> HomelabNetworkConfig { try await base.homelabNetworkConfig(accountID: accountID) }
+    func updateHomelabNetworkConfig(accountID: String, patch: HomelabNetworkConfigPatch) async throws -> HomelabNetworkConfig { try await base.updateHomelabNetworkConfig(accountID: accountID, patch: patch) }
+    func twoFactorProviderStatuses(accountID: String) async throws -> [TwoFactorProviderStatus] { try await base.twoFactorProviderStatuses(accountID: accountID) }
+    func beginAuthenticatorTwoFactorSetup(accountID: String, masterPassword: String) async throws -> AuthenticatorTwoFactorSetup { try await base.beginAuthenticatorTwoFactorSetup(accountID: accountID, masterPassword: masterPassword) }
+    func enableAuthenticatorTwoFactor(accountID: String, masterPassword: String, secretKey: String, verificationCode: String) async throws { try await base.enableAuthenticatorTwoFactor(accountID: accountID, masterPassword: masterPassword, secretKey: secretKey, verificationCode: verificationCode) }
+    func disableTwoFactorProvider(accountID: String, provider: TwoFactorProvider, masterPassword: String) async throws { try await base.disableTwoFactorProvider(accountID: accountID, provider: provider, masterPassword: masterPassword) }
+    func twoFactorRecoveryCode(accountID: String, masterPassword: String) async throws -> TwoFactorRecoveryCode { try await base.twoFactorRecoveryCode(accountID: accountID, masterPassword: masterPassword) }
+    func changeMasterPassword(accountID: String, currentPassword: String, newPassword: String, hint: String?) async throws -> AccountCredentialChangeResult { try await base.changeMasterPassword(accountID: accountID, currentPassword: currentPassword, newPassword: newPassword, hint: hint) }
+    func changeKDF(accountID: String, masterPassword: String, newParameters: KdfParameters) async throws -> AccountCredentialChangeResult { try await base.changeKDF(accountID: accountID, masterPassword: masterPassword, newParameters: newParameters) }
 
     // MARK: - VaultSSHAgentServicing
 

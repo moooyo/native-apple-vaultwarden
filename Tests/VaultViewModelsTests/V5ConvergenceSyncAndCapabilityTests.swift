@@ -112,6 +112,10 @@ private actor NarrowVaultListDouble: VaultListServicing {
         )
     }
 
+    func cloneCipher(accountID: String, cipherID: String, repromptPassword: String?) async throws -> CipherSummary {
+        _ = (accountID, cipherID, repromptPassword)
+        throw VaultCoreError.invalidInput("Not needed in narrow list test.")
+    }
     func trashCipher(accountID: String, cipherID: String) async throws { _ = (accountID, cipherID) }
     func restoreCipher(accountID: String, cipherID: String) async throws { _ = (accountID, cipherID) }
     func archiveCipher(accountID: String, cipherID: String) async throws {

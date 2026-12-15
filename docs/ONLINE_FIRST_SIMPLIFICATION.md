@@ -1,7 +1,7 @@
 # OpenVault Personal Online-First Simplification Plan
 
 **Date:** 2026-12-15
-**Status:** Approved — Executing in phases
+**Status:** Completed (Phases 1–5 merged to `main`)
 
 OpenVault is a personal self-hosted Vaultwarden client for macOS, iOS, and iPadOS. Following the completed Option C simplification ([V5_SIMPLIFICATION.md](V5_SIMPLIFICATION.md)), this plan removes remaining enterprise/distributed-systems reliability machinery and low-value edge modules while preserving every core personal-vault feature and security boundary.
 

@@ -298,11 +298,7 @@ extension VaultContainer {
 
             var decryptedUserKey: Data
             do {
-                if protectedUserKey.type == .coseEncrypt0_B64 {
-                    decryptedUserKey = try COSEEncrypt0.decrypt(protectedUserKey, using: stretchedKey)
-                } else {
-                    decryptedUserKey = try SymmetricCrypto.decrypt(protectedUserKey, using: stretchedKey)
-                }
+                decryptedUserKey = try SymmetricCrypto.decrypt(protectedUserKey, using: stretchedKey)
             } catch {
                 throw VaultCoreError.invalidCredentials
             }

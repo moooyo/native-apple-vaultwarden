@@ -94,23 +94,13 @@ struct Phase3ProtocolInteropAndLinearRegexTests {
             _ = try CipherEnvelope.decrypt(type2, usingRawKey: legacyKey32)
         }
 
-        // Type 7: COSE_Encrypt0 encrypts/decrypts via CipherEnvelope, and rejects unknown COSE algorithms.
-        let type7 = try COSEEncrypt0.encrypt(plaintext, using: combined64, algorithm: .a256GCM)
+        // Type 7: COSE_Encrypt0 parses on wire but throws unsupportedEncStringType(7) on decrypt.
+        let type7 = EncString(type: .coseEncrypt0_B64, iv: nil, ciphertext: Data([0xD0, 0x01]), mac: nil)
         let parsedType7 = try EncString(parsing: type7.stringValue)
         #expect(parsedType7.type == .coseEncrypt0_B64)
         #expect(CipherEnvelope(type: .coseEncrypt0_B64) == .coseEncrypt0)
-        #expect(try CipherEnvelope.decrypt(parsedType7, using: combined64) == plaintext)
-
-        // Unknown COSE algorithm ID (-999) throws unsupportedEncStringType(7).
-        let unknownAlgProtected = CBOR.map([.int(1): .int(-999)]).encoded()
-        let unknownAlgEnvelope = CBOR.tagged(16, .array([
-            .bytes(unknownAlgProtected),
-            .map([.int(5): .bytes(Data(repeating: 0x01, count: 12))]),
-            .bytes(Data(repeating: 0x02, count: 24)),
-        ])).encoded()
-        let badAlgType7 = EncString(type: .coseEncrypt0_B64, iv: nil, ciphertext: unknownAlgEnvelope, mac: nil)
         #expect(throws: CryptoError.unsupportedEncStringType(7)) {
-            _ = try CipherEnvelope.decrypt(badAlgType7, using: combined64)
+            _ = try CipherEnvelope.decrypt(parsedType7, using: combined64)
         }
     }
 
@@ -311,66 +301,5 @@ struct Phase3ProtocolInteropAndLinearRegexTests {
 
         // Bracketed non-IP hostnames must never be accepted.
         #expect(BlindIndex.normalizeDomain("http://[not-an-ip]/") == nil)
-    }
-
-    // MARK: - LinearRegex Thompson NFA & ReDoS Immunity
-
-    @Test("LinearRegex supports case-insensitive URI regex syntax and rejects invalid/unsupported constructs")
-    func linearRegexURISyntaxAndCaseInsensitivity() throws {
-        // Default case-insensitive matching (Bitwarden parity).
-        let uriRegex = try LinearRegex(pattern: #"^https://(?:sso|auth)\d{1,2}\.corp\.[a-z0-9._-]+\.com(?:/login|/oauth\?id=\w+)?$"#)
-        #expect(uriRegex.caseInsensitive == true)
-        #expect(uriRegex.matches("https://SSO12.CORP.example-1.COM/LOGIN") == true)
-        #expect(uriRegex.matches("https://auth1.corp.dev_ops.com/oauth?id=abc_42") == true)
-        #expect(uriRegex.matches("https://sso123.corp.example.com/login") == false)
-        #expect(uriRegex.matches("http://sso1.corp.example.com/login") == false)
-
-        // Case-sensitive mode.
-        let sensitive = try LinearRegex(pattern: "^https://Example\\.com$", caseInsensitive: false)
-        #expect(sensitive.matches("https://Example.com") == true)
-        #expect(sensitive.matches("https://example.com") == false)
-
-        // Negated character classes, escaped punctuation, and bounded quantifiers.
-        let negClass = try LinearRegex(pattern: #"^[^/]+://[^/\s]+/v[0-9]{2,3}/items$"#)
-        #expect(negClass.matches("https://api.example.com/v12/items") == true)
-        #expect(negClass.matches("https://api.example.com/v1/items") == false)
-        #expect(negClass.matches("https://api example.com/v12/items") == false)
-
-        // Unsupported features (backreferences & lookarounds) and excessive state blowup fail cleanly.
-        #expect(throws: LinearRegexError.unsupportedFeature("backreference")) {
-            _ = try LinearRegex(pattern: #"([a-z]+)\1"#)
-        }
-        #expect(throws: LinearRegexError.unsupportedFeature("extended group syntax '(?...'")) {
-            _ = try LinearRegex(pattern: #"(?=https://)https://example\.com"#)
-        }
-        #expect(throws: LinearRegexError.stateLimitExceeded) {
-            _ = try LinearRegex(pattern: #"a{1000}"#)
-        }
-        #expect(throws: LinearRegexError.emptyPattern) {
-            _ = try LinearRegex(pattern: "")
-        }
-    }
-
-    @Test("LinearRegex is immune to exponential and polynomial ReDoS (< 5 ms on 200-char adversarial inputs)")
-    func linearRegexReDoSImmunity() throws {
-        let adversarialA = String(repeating: "a", count: 200) + "b"
-        let adversarialB = String(repeating: "a", count: 200)
-
-        let expRegex = try LinearRegex(pattern: #"(a|aa)+$"#)
-        let polyRegex = try LinearRegex(pattern: #".*.*.*.*.*X"#)
-        let nestedRegex = try LinearRegex(pattern: #"((a+)+)+$"#)
-
-        let clock = ContinuousClock()
-        let start = clock.now
-        #expect(expRegex.matches(adversarialA) == false)
-        #expect(polyRegex.matches(adversarialB) == false)
-        #expect(nestedRegex.matches(adversarialA) == false)
-        let elapsed = start.duration(to: clock.now)
-
-        #expect(elapsed < .milliseconds(5))
-
-        // Positive matches still succeed accurately on the same patterns.
-        #expect(expRegex.matches(String(repeating: "a", count: 200)) == true)
-        #expect(polyRegex.matches(adversarialB + "x") == true) // case-insensitive by default
     }
 }

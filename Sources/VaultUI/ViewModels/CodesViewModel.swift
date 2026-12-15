@@ -63,11 +63,7 @@ public final class CodesViewModel {
     }
 
     public convenience init(core: any VaultItemServicing) {
-        if let direct = core as? any CodesServicing {
-            self.init(service: direct)
-        } else {
-            self.init(service: VaultCodesServiceAdapter(items: core))
-        }
+        self.init(service: core)
     }
 
     /// Loads active TOTP-enabled cipher summaries and generates their live TOTP snapshots at `date`.

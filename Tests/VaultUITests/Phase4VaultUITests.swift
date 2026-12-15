@@ -206,6 +206,11 @@ private actor UIStubCoreService: VaultCoreServicing {
         )
     }
 
+    func updateCipherCollections(accountID: String, cipherID: String, collectionIDs: [String], repromptPassword: String?) async throws -> CipherSummary { lastSavedSummary }
+    func cloneCipher(accountID: String, cipherID: String, repromptPassword: String?) async throws -> CipherSummary { lastSavedSummary }
+    func deletePasskey(accountID: String, cipherID: String, credentialID: String, repromptPassword: String?) async throws -> CipherDetailView {
+        throw VaultCoreError.storage("Not implemented in UIStubCoreService")
+    }
     func trashCipher(accountID: String, cipherID: String) async throws {}
     func restoreCipher(accountID: String, cipherID: String) async throws {}
     func archiveCipher(accountID: String, cipherID: String) async throws {}
@@ -272,6 +277,16 @@ private actor UIStubCoreService: VaultCoreServicing {
 
     // MARK: VaultToolsServicing
 
+    func previewImport(
+        accountID: String,
+        data: Data,
+        format: TransferImportFormat,
+        password: String?,
+        destinationFolderID: String?
+    ) async throws -> TransferImportPreview {
+        TransferImportPreview(itemCount: importSummary.importedCipherCount, folderCount: importSummary.importedFolderCount, skippedCount: importSummary.skippedCount)
+    }
+
     func importVault(
         accountID: String,
         data: Data,
@@ -317,6 +332,15 @@ private actor UIStubCoreService: VaultCoreServicing {
     func setAutoFillIndependentBiometric(_ enabled: Bool, accountID: String?) async throws {}
     func corePolicyPreferences() async throws -> CorePolicySnapshot { CorePolicySnapshot() }
     func updateCorePolicyPreferences(_ patch: CorePolicyPatch) async throws -> CorePolicySnapshot { CorePolicySnapshot() }
+    func homelabNetworkConfig(accountID: String) async throws -> HomelabNetworkConfig { HomelabNetworkConfig() }
+    func updateHomelabNetworkConfig(accountID: String, patch: HomelabNetworkConfigPatch) async throws -> HomelabNetworkConfig { HomelabNetworkConfig() }
+    func twoFactorProviderStatuses(accountID: String) async throws -> [TwoFactorProviderStatus] { [] }
+    func beginAuthenticatorTwoFactorSetup(accountID: String, masterPassword: String) async throws -> AuthenticatorTwoFactorSetup { throw VaultCoreError.invalidInput("Unavailable") }
+    func enableAuthenticatorTwoFactor(accountID: String, masterPassword: String, secretKey: String, verificationCode: String) async throws {}
+    func disableTwoFactorProvider(accountID: String, provider: TwoFactorProvider, masterPassword: String) async throws {}
+    func twoFactorRecoveryCode(accountID: String, masterPassword: String) async throws -> TwoFactorRecoveryCode { throw VaultCoreError.invalidInput("Unavailable") }
+    func changeMasterPassword(accountID: String, currentPassword: String, newPassword: String, hint: String?) async throws -> AccountCredentialChangeResult { throw VaultCoreError.invalidInput("Unavailable") }
+    func changeKDF(accountID: String, masterPassword: String, newParameters: KdfParameters) async throws -> AccountCredentialChangeResult { throw VaultCoreError.invalidInput("Unavailable") }
 
     // MARK: VaultSSHAgentServicing
 

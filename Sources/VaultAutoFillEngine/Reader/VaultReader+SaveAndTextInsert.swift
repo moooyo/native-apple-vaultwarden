@@ -848,14 +848,15 @@ extension VaultReader {
 
             case .regex:
                 guard queryRaw.count <= 2048,
-                      let regex = try? LinearRegex(pattern: entry.rawURI, caseInsensitive: true) else {
+                      Self.isSafeURIRegex(entry.rawURI),
+                      let regex = try? Regex(entry.rawURI).ignoresCase() else {
                     continue
                 }
                 let candidates: [String] = queryHasScheme
                     ? [queryRaw]
                     : [queryNormalized.host, "https://\(queryNormalized.host)"]
                 for target in candidates {
-                    if regex.matches(target) {
+                    if target.firstMatch(of: regex) != nil {
                         let host = entry.normalized?.host ?? queryNormalized.host
                         return URIMatchResult(host: host, isExactHost: host == queryNormalized.host)
                     }
@@ -864,6 +865,73 @@ extension VaultReader {
         }
 
         return registrableMatch
+    }
+
+    /// Rejects oversized URI regexes, backreferences, lookarounds, and nested quantifiers
+    /// before delegating to Swift's native `Regex` engine.
+    private static func isSafeURIRegex(_ pattern: String) -> Bool {
+        guard !pattern.isEmpty, pattern.count <= 256 else { return false }
+        let chars = Array(pattern)
+        var inCharClass = false
+        var escaped = false
+        var groupHasQuantifierStack: [Bool] = []
+
+        var i = 0
+        while i < chars.count {
+            let c = chars[i]
+            if escaped {
+                if !inCharClass, c >= "1", c <= "9" {
+                    return false // backreference
+                }
+                escaped = false
+                i += 1
+                continue
+            }
+            if c == "\\" {
+                escaped = true
+                i += 1
+                continue
+            }
+            if inCharClass {
+                if c == "]" { inCharClass = false }
+                i += 1
+                continue
+            }
+            if c == "[" {
+                inCharClass = true
+                i += 1
+                continue
+            }
+            if c == "(" {
+                if i + 1 < chars.count, chars[i + 1] == "?" {
+                    // Only permit plain non-capturing `(?:` groups; reject lookarounds/conditionals.
+                    guard i + 2 < chars.count, chars[i + 2] == ":" else { return false }
+                }
+                groupHasQuantifierStack.append(false)
+                i += 1
+                continue
+            }
+            if c == ")" {
+                let hadInnerQuantifier = groupHasQuantifierStack.popLast() ?? false
+                if hadInnerQuantifier {
+                    if i + 1 < chars.count, (chars[i + 1] == "+" || chars[i + 1] == "*" || chars[i + 1] == "{") {
+                        return false // nested quantifier such as (a+)+
+                    }
+                    if !groupHasQuantifierStack.isEmpty {
+                        groupHasQuantifierStack[groupHasQuantifierStack.count - 1] = true
+                    }
+                }
+                i += 1
+                continue
+            }
+            if c == "+" || c == "*" || c == "{" {
+                if !groupHasQuantifierStack.isEmpty {
+                    groupHasQuantifierStack[groupHasQuantifierStack.count - 1] = true
+                }
+            }
+            i += 1
+        }
+        return !escaped && !inCharClass
     }
 
     private static func explicitScheme(of rawURI: String) -> String? {

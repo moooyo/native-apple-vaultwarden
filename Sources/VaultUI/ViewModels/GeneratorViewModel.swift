@@ -74,13 +74,7 @@ public final class GeneratorViewModel {
         core: (any VaultToolsServicing)? = nil,
         random: any RandomSource = SystemRandomSource()
     ) {
-        if let direct = core as? any GeneratorHistoryServicing {
-            self.historyService = direct
-        } else if let core {
-            self.historyService = VaultGeneratorHistoryServiceAdapter(tools: core)
-        } else {
-            self.historyService = nil
-        }
+        self.historyService = core
         self.random = random
     }
 

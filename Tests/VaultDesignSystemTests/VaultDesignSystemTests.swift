@@ -151,7 +151,7 @@ struct VaultDesignSystemTests {
 
     // MARK: - VaultMotion & Tokens & Component Helpers
 
-    @Test("VaultMotion adapts to Reduce Motion and encodes 2026-12-09 handoff timing constants")
+    @Test("VaultMotion adapts to Reduce Motion and exposes standard timing constants")
     func vaultMotionReducedMotionBehavior() {
         #expect(VaultMotion.mode(reduceMotion: false) == .standard)
         #expect(VaultMotion.mode(reduceMotion: true) == .reducedOpacity)
@@ -162,10 +162,6 @@ struct VaultDesignSystemTests {
         #expect(VaultMotion.resultToastDuration == .milliseconds(2400))
         #expect(VaultMotion.unlockExitDelay == .milliseconds(140))
         #expect(VaultMotion.unlockExitDuration == 0.30)
-        #expect(VaultMotion.unlockExitScale == 1.05)
-        #expect(VaultMotion.unlockExitBlurRadius == 8)
-        #expect(VaultMotion.shakeDuration == 0.50)
-        #expect(VaultMotion.shakeMaxOffset == 11)
         #expect(VaultMotion.reducedFadeDuration == 0.20)
         #expect(VaultMotion.largeTypeHoverDelay == .milliseconds(450))
         #expect(VaultMotion.macColumnStaggerStep == 0.04)
