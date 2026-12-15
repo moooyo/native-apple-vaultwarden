@@ -91,6 +91,13 @@ public enum SendCryptography {
         authenticator.update(data: iv)
 
         let startOffset = try output.offset()
+        var didComplete = false
+        defer {
+            if !didComplete {
+                try? output.truncate(atOffset: startOffset)
+                try? output.seek(toOffset: startOffset)
+            }
+        }
         var header = Data(capacity: fileHeaderSize)
         header.append(UInt8(EncryptionType.aesCbc256_HmacSha256_B64.rawValue))
         header.append(iv)
@@ -170,6 +177,7 @@ public enum SendCryptography {
         try output.seek(toOffset: startOffset + 1 + UInt64(kCCBlockSizeAES128))
         try output.write(contentsOf: Data(authenticator.finalize()))
         try output.seek(toOffset: endOffset)
+        didComplete = true
 
         return Int(endOffset - startOffset)
     }
@@ -188,6 +196,24 @@ public enum SendCryptography {
         using key: SymmetricCryptoKey,
         maximumBytes: Int,
         allowLegacyUnauthenticatedType0: Bool = false
+    ) throws -> Int {
+        try readDecryptedFile(
+            from: input,
+            to: output,
+            using: key,
+            maximumBytes: maximumBytes,
+            allowLegacyUnauthenticatedType0: allowLegacyUnauthenticatedType0,
+            beforePass2: nil
+        )
+    }
+
+    package static func readDecryptedFile(
+        from input: FileHandle,
+        to output: FileHandle,
+        using key: SymmetricCryptoKey,
+        maximumBytes: Int,
+        allowLegacyUnauthenticatedType0: Bool = false,
+        beforePass2: (() throws -> Void)?
     ) throws -> Int {
         guard maximumBytes >= 0 else { throw CocoaError(.fileReadTooLarge) }
 
@@ -225,6 +251,7 @@ public enum SendCryptography {
         }
 
         let iv: Data
+        let expectedMAC: Data?
         let ciphertextOffset: UInt64
         var ciphertextLength = 0
 
@@ -238,7 +265,8 @@ public enum SendCryptography {
             let ivStart = headerBody.startIndex
             let macStart = headerBody.index(ivStart, offsetBy: kCCBlockSizeAES128)
             iv = Data(headerBody[ivStart..<macStart])
-            let expectedMAC = Data(headerBody[macStart..<headerBody.endIndex])
+            let mac = Data(headerBody[macStart..<headerBody.endIndex])
+            expectedMAC = mac
             ciphertextOffset = startOffset + UInt64(fileHeaderSize)
 
             // Pass 1: Verify HMAC-SHA256 across the entire ciphertext before emitting any plaintext.
@@ -272,7 +300,7 @@ public enum SendCryptography {
 
             let computedMAC = authenticator.finalize()
             let macValid: Bool = computedMAC.withUnsafeBytes { computedPtr in
-                expectedMAC.withUnsafeBytes { expectedPtr in
+                mac.withUnsafeBytes { expectedPtr in
                     SecureBytes.constantTimeEqual(computedPtr, expectedPtr)
                 }
             }
@@ -289,6 +317,7 @@ public enum SendCryptography {
                 throw CryptoError.invalidEncString
             }
             iv = ivData
+            expectedMAC = nil
             ciphertextOffset = startOffset + UInt64(legacyFileHeaderSize)
 
             // Validate ciphertext length and block alignment before emitting plaintext.
@@ -316,12 +345,19 @@ public enum SendCryptography {
             throw CryptoError.unsupportedEncStringType(Int(typeByte))
         }
 
-        // Pass 2: Seek back to ciphertext start and stream AES-256-CBC decryption.
+        // Pass 2: Seek back to ciphertext start, stream AES-256-CBC decryption, and recompute
+        // HMAC-SHA256 over the exact Pass-2 ciphertext chunks to close Pass-1 -> Pass-2 TOCTOU.
+        try beforePass2?()
         try input.seek(toOffset: ciphertextOffset)
 
         var cryptor: CCCryptorRef?
+        var pass2Authenticator: HMAC<SHA256>?
         let createStatus: CCCryptorStatus = try key.withLiveCombinedBytes { bytes in
             let encBytes = UnsafeRawBufferPointer(rebasing: bytes[..<32])
+            if expectedMAC != nil {
+                let macBytes = UnsafeRawBufferPointer(rebasing: bytes[32...])
+                pass2Authenticator = HMAC<SHA256>(key: SymmetricKey(data: macBytes))
+            }
             return iv.withUnsafeBytes { ivBytes in
                 CCCryptorCreate(
                     CCOperation(kCCDecrypt),
@@ -337,6 +373,7 @@ public enum SendCryptography {
             throw CryptoError.decryptionFailed
         }
         defer { CCCryptorRelease(cryptor) }
+        pass2Authenticator?.update(data: iv)
 
         var remaining = ciphertextLength
         var totalWritten = 0
@@ -357,6 +394,7 @@ public enum SendCryptography {
                     throw CryptoError.decryptionFailed
                 }
                 remaining -= bytesRead
+                pass2Authenticator?.update(data: UnsafeRawBufferPointer(start: inBase, count: bytesRead))
 
                 var written = 0
                 let status = CCCryptorUpdate(
@@ -377,6 +415,18 @@ public enum SendCryptography {
                     totalWritten = nextWritten
                     try writeAllPOSIX(fd: outFD, from: UnsafeRawBufferPointer(start: outBase, count: written))
                 }
+            }
+        }
+
+        if let expectedMAC, let pass2Authenticator {
+            let pass2MAC = pass2Authenticator.finalize()
+            let pass2Valid: Bool = pass2MAC.withUnsafeBytes { computedPtr in
+                expectedMAC.withUnsafeBytes { expectedPtr in
+                    SecureBytes.constantTimeEqual(computedPtr, expectedPtr)
+                }
+            }
+            guard pass2Valid else {
+                throw CryptoError.macMismatch
             }
         }
 

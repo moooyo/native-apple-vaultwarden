@@ -169,9 +169,21 @@ public actor ConditionalPasskeyUpgradeTicketStore {
             accountID: accountID,
             registrableDomain: normalizedDomain.registrableDomain
         )
+        let priorTicketID: UUID?
+        if let existingRaw = try? await keychain.getSecret(account: targetKey),
+           let existingTicket = Self.decodeTicket(existingRaw) {
+            priorTicketID = existingTicket.id
+        } else {
+            priorTicketID = nil
+        }
+
         let stored = StoredConditionalTicket(version: StoredConditionalTicket.currentVersion, ticket: ticket)
         let encoded = try JSONEncoder().encode(stored)
         try await keychain.setSecret(encoded, account: targetKey, biometryGated: false)
+
+        if let priorTicketID, priorTicketID != ticket.id {
+            try? await keychain.removeSecret(account: Self.claimAccountKey(for: priorTicketID))
+        }
 
         // Best-effort prune expired & excess tickets for this account without touching other accounts.
         await pruneExcessTickets(for: accountID, currentBoot: currentBoot, now: now, keepTicketID: ticket.id)
@@ -324,17 +336,40 @@ public actor ConditionalPasskeyUpgradeTicketStore {
     }
 
     /// Completes single-use consumption of a claimed ticket by deleting its ticket Keychain item
-    /// first (only if it still matches `ticket.id`) and then releasing its claim key.
+    /// first (only if it still matches `ticket.id`) and releasing its claim key ONLY once the
+    /// ticket key is confirmed deleted, absent (`.notFound`), or replaced by a different ticket ID.
     public func finalizeClaim(ticket: ConditionalPasskeyUpgradeTicket) async {
         let key = Self.ticketAccountKey(
             accountID: ticket.accountID,
             registrableDomain: ticket.registrableDomain
         )
-        if let raw = try? await keychain.getSecret(account: key),
-           let current = Self.decodeTicket(raw),
-           current.id == ticket.id {
-            try? await keychain.removeSecret(account: key)
+        let canRemoveClaim: Bool
+        do {
+            if let raw = try await keychain.getSecret(account: key) {
+                if let current = Self.decodeTicket(raw), current.id == ticket.id {
+                    do {
+                        try await keychain.removeSecret(account: key)
+                        canRemoveClaim = true
+                    } catch SecurityBridgeError.notFound {
+                        canRemoveClaim = true
+                    } catch {
+                        canRemoveClaim = false
+                    }
+                } else {
+                    canRemoveClaim = true
+                }
+            } else {
+                canRemoveClaim = true
+            }
+        } catch SecurityBridgeError.notFound {
+            canRemoveClaim = true
+        } catch {
+            // Preserve the claim key across transient Keychain errors so the ticket cannot
+            // be re-claimed and double-spent.
+            canRemoveClaim = false
         }
+
+        guard canRemoveClaim else { return }
         try? await keychain.removeSecret(account: Self.claimAccountKey(for: ticket.id))
     }
 
@@ -400,7 +435,6 @@ public actor ConditionalPasskeyUpgradeTicketStore {
             }
             let existingSet = Set(ticket.existingCredentialIDs)
             if !existingSet.isDisjoint(with: requestedExcluded) {
-                await finalizeClaim(ticket: ticket)
                 return .matchedExcludedCredential
             }
             return .matched(ticket)

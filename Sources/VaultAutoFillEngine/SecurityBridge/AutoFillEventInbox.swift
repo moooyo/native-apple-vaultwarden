@@ -900,7 +900,7 @@ public actor AutoFillEventInbox {
     }
 
     private func enforceAdmissionQuota(for event: AutoFillInboxEvent, in accountDir: URL) throws {
-        let activeFiles = listActiveEventFiles(in: accountDir)
+        let activeFiles = try listActiveEventFiles(in: accountDir)
         let totalCount = activeFiles.count
         guard totalCount < maximumPendingEntries else {
             throw SecurityBridgeError.storageUnavailable
@@ -933,19 +933,24 @@ public actor AutoFillEventInbox {
         }
     }
 
-    private func listActiveEventFiles(in accountDir: URL) -> [URL] {
-        let existing = (try? FileManager.default.contentsOfDirectory(
-            at: accountDir,
-            includingPropertiesForKeys: nil,
-            options: [.skipsSubdirectoryDescendants]
-        )) ?? []
+    private func listActiveEventFiles(in accountDir: URL) throws -> [URL] {
+        let existing: [URL]
+        do {
+            existing = try FileManager.default.contentsOfDirectory(
+                at: accountDir,
+                includingPropertiesForKeys: nil,
+                options: [.skipsSubdirectoryDescendants]
+            )
+        } catch {
+            throw SecurityBridgeError.storageUnavailable
+        }
         return existing.filter {
             !$0.lastPathComponent.hasPrefix(".") && $0.pathExtension == Self.fileExtension
         }
     }
 
     private static func readRegularFileNoFollow(at url: URL, maxBytes: Int) throws -> Data {
-        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else {
             throw SecurityBridgeError.storageUnavailable
         }
@@ -999,7 +1004,7 @@ public actor AutoFillEventInbox {
 
     func prepareAccountDirectory(accountTag: String) throws -> URL {
         let fm = FileManager.default
-        if fm.fileExists(atPath: directoryURL.path), DurableAtomicFileIO.isSymlink(directoryURL) {
+        if DurableAtomicFileIO.isSymlink(directoryURL) {
             throw SecurityBridgeError.storageUnavailable
         }
         try fm.createDirectory(
@@ -1009,7 +1014,7 @@ public actor AutoFillEventInbox {
         )
         Self.applyBackupExclusionAndProtection(to: directoryURL)
         let accountDir = directoryURL.appendingPathComponent(accountTag, isDirectory: true)
-        if fm.fileExists(atPath: accountDir.path), DurableAtomicFileIO.isSymlink(accountDir) {
+        if DurableAtomicFileIO.isSymlink(accountDir) {
             throw SecurityBridgeError.storageUnavailable
         }
         try fm.createDirectory(

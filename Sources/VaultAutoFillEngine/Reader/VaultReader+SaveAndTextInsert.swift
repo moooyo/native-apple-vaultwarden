@@ -767,14 +767,21 @@ extension VaultReader {
         return registrableMatch
     }
 
-    /// Rejects oversized URI regexes, backreferences, lookarounds, and nested quantifiers
-    /// before delegating to Swift's native `Regex` engine.
-    private static func isSafeURIRegex(_ pattern: String) -> Bool {
+    /// Rejects oversized URI regexes, backreferences, lookarounds, nested quantifiers,
+    /// quantified alternations, and excessive unbounded quantifiers before delegating to
+    /// Swift's native `Regex` engine.
+    static func isSafeURIRegex(_ pattern: String) -> Bool {
         guard !pattern.isEmpty, pattern.count <= 256 else { return false }
+        struct GroupState {
+            var hasInnerQuantifier = false
+            var hasAlternation = false
+        }
+
         let chars = Array(pattern)
         var inCharClass = false
         var escaped = false
-        var groupHasQuantifierStack: [Bool] = []
+        var groupStack: [GroupState] = []
+        var unboundedQuantifiers = 0
 
         var i = 0
         while i < chars.count {
@@ -806,28 +813,93 @@ extension VaultReader {
                 if i + 1 < chars.count, chars[i + 1] == "?" {
                     // Only permit plain non-capturing `(?:` groups; reject lookarounds/conditionals.
                     guard i + 2 < chars.count, chars[i + 2] == ":" else { return false }
+                    groupStack.append(GroupState())
+                    i += 3
+                    continue
                 }
-                groupHasQuantifierStack.append(false)
+                groupStack.append(GroupState())
+                i += 1
+                continue
+            }
+            if c == "|" {
+                if !groupStack.isEmpty {
+                    groupStack[groupStack.count - 1].hasAlternation = true
+                }
                 i += 1
                 continue
             }
             if c == ")" {
-                let hadInnerQuantifier = groupHasQuantifierStack.popLast() ?? false
-                if hadInnerQuantifier {
-                    if i + 1 < chars.count, (chars[i + 1] == "+" || chars[i + 1] == "*" || chars[i + 1] == "{") {
-                        return false // nested quantifier such as (a+)+
+                let popped = groupStack.popLast() ?? GroupState()
+                let nextIsRepetition = (i + 1 < chars.count)
+                    && (chars[i + 1] == "+" || chars[i + 1] == "*" || chars[i + 1] == "{")
+                if nextIsRepetition && (popped.hasInnerQuantifier || popped.hasAlternation) {
+                    return false // nested quantifier (a+)+ / (a?)+ or quantified alternation (a|a)+
+                }
+                let nextIsOptional = (i + 1 < chars.count) && chars[i + 1] == "?"
+                if !groupStack.isEmpty {
+                    if popped.hasInnerQuantifier || nextIsRepetition || nextIsOptional {
+                        groupStack[groupStack.count - 1].hasInnerQuantifier = true
                     }
-                    if !groupHasQuantifierStack.isEmpty {
-                        groupHasQuantifierStack[groupHasQuantifierStack.count - 1] = true
+                    if popped.hasAlternation {
+                        groupStack[groupStack.count - 1].hasAlternation = true
                     }
                 }
                 i += 1
                 continue
             }
-            if c == "+" || c == "*" || c == "{" {
-                if !groupHasQuantifierStack.isEmpty {
-                    groupHasQuantifierStack[groupHasQuantifierStack.count - 1] = true
+            if c == "+" || c == "*" {
+                unboundedQuantifiers += 1
+                if unboundedQuantifiers > 2 {
+                    return false
                 }
+                if !groupStack.isEmpty {
+                    groupStack[groupStack.count - 1].hasInnerQuantifier = true
+                }
+                i += 1
+                continue
+            }
+            if c == "?" {
+                if !groupStack.isEmpty {
+                    groupStack[groupStack.count - 1].hasInnerQuantifier = true
+                }
+                i += 1
+                continue
+            }
+            if c == "{" {
+                if !groupStack.isEmpty {
+                    groupStack[groupStack.count - 1].hasInnerQuantifier = true
+                }
+                var j = i + 1
+                var sawDigitBeforeComma = false
+                var sawComma = false
+                var sawDigitAfterComma = false
+                var closed = false
+                while j < chars.count {
+                    let ch = chars[j]
+                    if ch == "}" {
+                        closed = true
+                        break
+                    } else if ch == "," && !sawComma {
+                        sawComma = true
+                    } else if ch >= "0" && ch <= "9" {
+                        if sawComma {
+                            sawDigitAfterComma = true
+                        } else {
+                            sawDigitBeforeComma = true
+                        }
+                    } else {
+                        break
+                    }
+                    j += 1
+                }
+                if closed && sawDigitBeforeComma && sawComma && !sawDigitAfterComma {
+                    unboundedQuantifiers += 1
+                    if unboundedQuantifiers > 2 {
+                        return false
+                    }
+                }
+                i += 1
+                continue
             }
             i += 1
         }

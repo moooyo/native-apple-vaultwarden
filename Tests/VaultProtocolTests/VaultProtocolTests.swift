@@ -650,6 +650,18 @@ struct AppConstantsAndSecurityTests {
             expectedUser: "alice@example.com"
         ) == nil)
 
+        // Swapping the 3rd segment (`cipherID`) with another valid base64url cipher ID must fail
+        // because `bindingTag` binds `cipherID` as well as account/kind/service/user.
+        let swappedCipherPart = Base64URL.encode(Data("cipher-uuid-999".utf8))
+        let tamperedCipherID = "v4.\(parts[1]).\(swappedCipherPart)"
+        #expect(CredentialRecordIdentifier.decode(
+            tamperedCipherID,
+            expectedAccountID: "acct-1",
+            expectedKind: .password,
+            expectedServiceIdentifier: "example.com",
+            expectedUser: "alice@example.com"
+        ) == nil)
+
         let extraSegment = "\(encoded).extra"
         #expect(CredentialRecordIdentifier.decode(
             extraSegment,

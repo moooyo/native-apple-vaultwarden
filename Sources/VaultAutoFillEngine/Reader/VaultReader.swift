@@ -31,6 +31,7 @@ public actor VaultReader {
         let id: UUID
         let targetAccountID: String?
         let task: Task<String, Error>
+        var waiterIDs: Set<UUID>
     }
 
     private var unlockedLease: AutoFillLeaseRecord?
@@ -39,6 +40,7 @@ public actor VaultReader {
     private var cachedInboxSnapshot: AutoFillInboxSnapshot?
     private var cachedInboxAccountID: String?
     private var inFlightUnlock: InFlightUnlock?
+    private var unlockGeneration: UInt64 = 0
 
     /// Creates a `VaultReader` backed by an immutable `.ovsnap` `AutoFillSnapshotStore`.
     public init(
@@ -64,7 +66,8 @@ public actor VaultReader {
     public var isUnlocked: Bool {
         get async {
             guard let activeLease = unlockedLease, activeSnapshot != nil else { return false }
-            return await keyring.isUnlocked(accountID: activeLease.accountID)
+            guard await keyring.isUnlocked(accountID: activeLease.accountID) else { return false }
+            return unlockedLease?.accountID == activeLease.accountID && activeSnapshot != nil
         }
     }
 
@@ -84,40 +87,107 @@ public actor VaultReader {
         reason: String,
         targetAccountID: String? = nil
     ) async throws -> String {
+        try Task.checkCancellation()
+
         if let activeLease = unlockedLease,
            activeSnapshot != nil,
-           await keyring.isUnlocked(accountID: activeLease.accountID) {
+           await keyring.isUnlocked(accountID: activeLease.accountID),
+           unlockedLease?.accountID == activeLease.accountID,
+           activeSnapshot != nil {
             if targetAccountID == nil || activeLease.accountID == targetAccountID {
                 return activeLease.accountID
             }
         }
 
-        if let existing = inFlightUnlock {
+        try Task.checkCancellation()
+
+        let unlockID: UUID
+        let waiterID = UUID()
+        let task: Task<String, Error>
+
+        if var existing = inFlightUnlock {
             if existing.targetAccountID == targetAccountID {
-                return try await existing.task.value
+                existing.waiterIDs.insert(waiterID)
+                inFlightUnlock = existing
+                unlockID = existing.id
+                task = existing.task
+            } else {
+                existing.task.cancel()
+                inFlightUnlock = nil
+                unlockID = UUID()
+                let created = Task<String, Error> {
+                    defer { self.clearCompletedInFlightUnlock(id: unlockID) }
+                    return try await self.unlockWithBiometrics(
+                        reason: reason,
+                        targetAccountID: targetAccountID
+                    )
+                }
+                inFlightUnlock = InFlightUnlock(
+                    id: unlockID,
+                    targetAccountID: targetAccountID,
+                    task: created,
+                    waiterIDs: [waiterID]
+                )
+                task = created
             }
-            existing.task.cancel()
-            inFlightUnlock = nil
+        } else {
+            unlockID = UUID()
+            let created = Task<String, Error> {
+                defer { self.clearCompletedInFlightUnlock(id: unlockID) }
+                return try await self.unlockWithBiometrics(
+                    reason: reason,
+                    targetAccountID: targetAccountID
+                )
+            }
+            inFlightUnlock = InFlightUnlock(
+                id: unlockID,
+                targetAccountID: targetAccountID,
+                task: created,
+                waiterIDs: [waiterID]
+            )
+            task = created
         }
 
-        let unlockID = UUID()
-        let task = Task<String, Error> {
-            try await self.unlockWithBiometrics(
-                reason: reason,
-                targetAccountID: targetAccountID
-            )
-        }
-        inFlightUnlock = InFlightUnlock(
-            id: unlockID,
-            targetAccountID: targetAccountID,
-            task: task
-        )
         defer {
-            if inFlightUnlock?.id == unlockID {
-                inFlightUnlock = nil
+            unregisterUnlockWaiter(unlockID: unlockID, waiterID: waiterID, cancelIfEmpty: false)
+        }
+
+        let result = try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            Task {
+                await self.unregisterUnlockWaiter(
+                    unlockID: unlockID,
+                    waiterID: waiterID,
+                    cancelIfEmpty: true
+                )
             }
         }
-        return try await task.value
+        try Task.checkCancellation()
+        return result
+    }
+
+    private func unregisterUnlockWaiter(
+        unlockID: UUID,
+        waiterID: UUID,
+        cancelIfEmpty: Bool
+    ) {
+        guard var current = inFlightUnlock, current.id == unlockID else { return }
+        current.waiterIDs.remove(waiterID)
+        if current.waiterIDs.isEmpty {
+            inFlightUnlock = nil
+            if cancelIfEmpty {
+                current.task.cancel()
+            }
+        } else {
+            inFlightUnlock = current
+        }
+    }
+
+    private func clearCompletedInFlightUnlock(id: UUID) {
+        if inFlightUnlock?.id == id {
+            inFlightUnlock = nil
+        }
     }
 
     /// Validates the cross-process AutoFill lease for `targetAccountID` (or the default active
@@ -131,11 +201,17 @@ public actor VaultReader {
         targetAccountID: String? = nil
     ) async throws -> String {
         try Task.checkCancellation()
-        let initialLease = try await validateLeaseOrFail(
+        unlockGeneration &+= 1
+        let gen = unlockGeneration
+
+        let initialLease = try await validateLeaseForUnlock(
+            generation: gen,
             expectedAccountID: targetAccountID,
             expectedSessionID: nil
         )
-        try Task.checkCancellation()
+        guard unlockGeneration == gen, !Task.isCancelled else {
+            throw CancellationError()
+        }
 
         let userKey: SymmetricCryptoKey
         do {
@@ -146,34 +222,51 @@ public actor VaultReader {
         } catch is CancellationError {
             throw CancellationError()
         } catch let bridgeError as SecurityBridgeError {
+            guard unlockGeneration == gen, !Task.isCancelled else {
+                throw CancellationError()
+            }
             throw Self.mapBiometricError(bridgeError)
         } catch {
+            guard unlockGeneration == gen, !Task.isCancelled else {
+                throw CancellationError()
+            }
             throw VaultReaderError.biometricUnavailable
         }
         defer { userKey.erase() }
 
-        try Task.checkCancellation()
+        guard unlockGeneration == gen, !Task.isCancelled else {
+            throw CancellationError()
+        }
 
         // Re-validate lease after the interactive biometric prompt to fence against
         // cross-process lock, sign-out, expiry, or (for untargeted active-account unlock)
         // an active-account switch during user interaction.
-        let confirmedLease = try await validateLeaseOrFail(
+        let confirmedLease = try await validateLeaseForUnlock(
+            generation: gen,
             expectedAccountID: targetAccountID,
             expectedSessionID: initialLease.sessionID
         )
+        guard unlockGeneration == gen, !Task.isCancelled else {
+            throw CancellationError()
+        }
         guard confirmedLease.accountID == initialLease.accountID else {
-            await lock()
+            if unlockGeneration == gen {
+                await lock()
+            }
             throw VaultReaderError.leaseRevoked
         }
-        try Task.checkCancellation()
 
         activeSnapshot?.close()
         activeSnapshot = nil
         activeEquivalentDomains = EquivalentDomainMatcher(equivalentDomains: [])
         cachedInboxSnapshot = nil
         cachedInboxAccountID = nil
-        await keyring.lockAll()
         unlockedLease = nil
+        await keyring.lockAll()
+
+        guard unlockGeneration == gen, !Task.isCancelled else {
+            throw CancellationError()
+        }
 
         do {
             _ = try await keyring.unlock(
@@ -181,7 +274,17 @@ public actor VaultReader {
                 userKey: userKey
             )
         } catch {
+            guard unlockGeneration == gen, !Task.isCancelled else {
+                throw CancellationError()
+            }
             throw VaultReaderError.invalidCredentialMaterial
+        }
+
+        guard unlockGeneration == gen, !Task.isCancelled else {
+            if unlockGeneration == gen {
+                await keyring.lockAll()
+            }
+            throw CancellationError()
         }
 
         let snapshot: AutoFillSnapshotReader
@@ -190,19 +293,33 @@ public actor VaultReader {
                 accountID: confirmedLease.accountID
             )
             defer { snapshotKey.erase() }
+            guard unlockGeneration == gen, !Task.isCancelled else {
+                if unlockGeneration == gen {
+                    await keyring.lockAll()
+                }
+                throw CancellationError()
+            }
             snapshot = try await snapshotStore.openSnapshot(
                 accountID: confirmedLease.accountID,
                 snapshotKey: snapshotKey
             )
+        } catch is CancellationError {
+            if unlockGeneration == gen {
+                await keyring.lockAll()
+            }
+            throw CancellationError()
         } catch {
+            guard unlockGeneration == gen else {
+                throw CancellationError()
+            }
             await keyring.lockAll()
             throw Self.mapStorageError(error)
         }
 
-        if Task.isCancelled {
+        guard unlockGeneration == gen, !Task.isCancelled else {
             snapshot.close()
-            if unlockedLease?.accountID != confirmedLease.accountID {
-                await keyring.lock(accountID: confirmedLease.accountID)
+            if unlockGeneration == gen {
+                await keyring.lockAll()
             }
             throw CancellationError()
         }
@@ -212,10 +329,10 @@ public actor VaultReader {
             metadata: snapshot.metadata
         )
 
-        if Task.isCancelled {
+        guard unlockGeneration == gen, !Task.isCancelled else {
             snapshot.close()
-            if unlockedLease?.accountID != confirmedLease.accountID {
-                await keyring.lock(accountID: confirmedLease.accountID)
+            if unlockGeneration == gen {
+                await keyring.lockAll()
             }
             throw CancellationError()
         }
@@ -231,6 +348,7 @@ public actor VaultReader {
     /// Immediately closes the snapshot file descriptor, erases cached pages & all in-memory
     /// key material in `VaultKeyring`, and clears active session state.
     public func lock() async {
+        unlockGeneration &+= 1
         inFlightUnlock?.task.cancel()
         inFlightUnlock = nil
         activeSnapshot?.close()
@@ -255,7 +373,7 @@ public actor VaultReader {
 
     /// Returns the decrypted `AutoFillEventInbox` snapshot for `accountID` via zero-side-effect
     /// `inspectPendingSnapshot`, reusing the per-session cache until invalidated by a write,
-    /// memory warning, or lock/unlock transition.
+    /// memory warning, or lock/unlock transition. Never caches snapshots with `unreadableCount > 0`.
     func cachedPendingInboxSnapshot(
         accountID: String,
         forceRefresh: Bool = false
@@ -276,8 +394,13 @@ public actor VaultReader {
         } catch {
             throw VaultReaderError.storageError(LogRedaction.redact(String(describing: error)))
         }
-        cachedInboxSnapshot = fresh
-        cachedInboxAccountID = accountID
+        if fresh.unreadableCount == 0 {
+            cachedInboxSnapshot = fresh
+            cachedInboxAccountID = accountID
+        } else {
+            cachedInboxSnapshot = nil
+            cachedInboxAccountID = nil
+        }
         return fresh
     }
 
@@ -288,7 +411,8 @@ public actor VaultReader {
 
     // MARK: - Internal Session & Lease Helpers
 
-    private func validateLeaseOrFail(
+    private func validateLeaseForUnlock(
+        generation gen: UInt64,
         expectedAccountID: String?,
         expectedSessionID: UUID?
     ) async throws -> AutoFillLeaseRecord {
@@ -299,8 +423,15 @@ public actor VaultReader {
                 expectedSessionID: expectedSessionID
             )
         } catch {
+            guard unlockGeneration == gen, !Task.isCancelled else {
+                throw CancellationError()
+            }
             await lock()
             throw VaultReaderError.leaseRevoked
+        }
+
+        guard unlockGeneration == gen, !Task.isCancelled else {
+            throw CancellationError()
         }
 
         guard case .valid(let record) = validation else {
@@ -310,17 +441,57 @@ public actor VaultReader {
         return record
     }
 
+    private func validateLeaseOrFail(
+        expectedAccountID: String?,
+        expectedSessionID: UUID?,
+        expectedGeneration: UInt64? = nil
+    ) async throws -> AutoFillLeaseRecord {
+        let validation: LockFreeAutoFillLease.ValidationResult
+        do {
+            validation = try await lease.validate(
+                expectedAccountID: expectedAccountID,
+                expectedSessionID: expectedSessionID
+            )
+        } catch {
+            if expectedGeneration == nil || unlockGeneration == expectedGeneration {
+                await lock()
+            }
+            throw VaultReaderError.leaseRevoked
+        }
+
+        if let expectedGeneration, unlockGeneration != expectedGeneration {
+            throw VaultReaderError.locked
+        }
+
+        guard case .valid(let record) = validation else {
+            if expectedGeneration == nil || unlockGeneration == expectedGeneration {
+                await lock()
+            }
+            throw VaultReaderError.leaseRevoked
+        }
+        return record
+    }
+
     func requireActiveSession() async throws -> AutoFillLeaseRecord {
+        let gen = unlockGeneration
         guard let activeLease = unlockedLease, activeSnapshot != nil else {
             throw VaultReaderError.locked
         }
         guard await keyring.isUnlocked(accountID: activeLease.accountID) else {
-            await lock()
+            if unlockGeneration == gen {
+                await lock()
+            }
+            throw VaultReaderError.locked
+        }
+        guard unlockGeneration == gen,
+              unlockedLease?.accountID == activeLease.accountID,
+              activeSnapshot != nil else {
             throw VaultReaderError.locked
         }
         return try await validateLeaseOrFail(
             expectedAccountID: activeLease.accountID,
-            expectedSessionID: activeLease.sessionID
+            expectedSessionID: activeLease.sessionID,
+            expectedGeneration: gen
         )
     }
 

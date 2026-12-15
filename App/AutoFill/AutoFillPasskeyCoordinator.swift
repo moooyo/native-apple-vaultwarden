@@ -196,9 +196,10 @@ final class AutoFillPasskeyCoordinator {
             }
 
             do {
-                let requestedAlgorithms = input.supportedAlgorithmRawValues.compactMap {
-                    COSEAlgorithm(rawValue: $0)
-                }
+                let supportedByAuthenticator: Set<COSEAlgorithm> = [.es256, .edDSA, .rs256]
+                let requestedAlgorithms = input.supportedAlgorithmRawValues
+                    .compactMap { COSEAlgorithm(rawValue: $0) }
+                    .filter { supportedByAuthenticator.contains($0) }
                 if !input.supportedAlgorithmRawValues.isEmpty && requestedAlgorithms.isEmpty {
                     await ticketStore.releaseClaim(ticketID: ticket.id)
                     return .cancelled(.failed)

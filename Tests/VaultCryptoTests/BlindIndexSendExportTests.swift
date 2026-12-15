@@ -298,6 +298,68 @@ struct BlindIndexSendExportTests {
         }
         #expect(try Data(contentsOf: emptyOutURL).isEmpty)
 
+        // Pass-2 TOCTOU tamper detection: modifying ciphertext between Pass 1 (verified MAC)
+        // and Pass 2 must throw `CryptoError.macMismatch` and truncate `output` back to start.
+        let toctouEncURL = tempDir.appendingPathComponent("toctou-enc.bin")
+        let toctouOutURL = tempDir.appendingPathComponent("toctou-out.bin")
+        try Data(contentsOf: encURL).write(to: toctouEncURL)
+        let sentinelPrefix = Data("PREFIX:".utf8)
+        try sentinelPrefix.write(to: toctouOutURL)
+
+        let toctouRead = try FileHandle(forReadingFrom: toctouEncURL)
+        let toctouOut = try FileHandle(forUpdating: toctouOutURL)
+        try toctouOut.seekToEnd()
+        defer {
+            try? toctouRead.close()
+            try? toctouOut.close()
+        }
+
+        #expect(throws: CryptoError.macMismatch) {
+            _ = try SendCryptography.readDecryptedFile(
+                from: toctouRead,
+                to: toctouOut,
+                using: key,
+                maximumBytes: 200_000,
+                beforePass2: {
+                    let mutator = try FileHandle(forUpdating: toctouEncURL)
+                    defer { try? mutator.close() }
+                    try mutator.seek(toOffset: 49 + 10)
+                    guard let byte = try mutator.read(upToCount: 1), let first = byte.first else {
+                        return
+                    }
+                    try mutator.seek(toOffset: 49 + 10)
+                    try mutator.write(contentsOf: Data([first ^ 0xAA]))
+                }
+            )
+        }
+        #expect(try Data(contentsOf: toctouOutURL) == sentinelPrefix)
+        #expect(try toctouOut.offset() == UInt64(sentinelPrefix.count))
+
+        // `writeEncryptedFile` rollback: failing mid-stream (e.g. exceeding `maximumBytes`)
+        // must truncate `output` back to `startOffset` and rewind the file offset.
+        let rollbackInURL = tempDir.appendingPathComponent("in-4097.bin")
+        let rollbackOutURL = tempDir.appendingPathComponent("rollback-out.bin")
+        try sentinelPrefix.write(to: rollbackOutURL)
+
+        let rollbackIn = try FileHandle(forReadingFrom: rollbackInURL)
+        let rollbackOut = try FileHandle(forUpdating: rollbackOutURL)
+        try rollbackOut.seekToEnd()
+        defer {
+            try? rollbackIn.close()
+            try? rollbackOut.close()
+        }
+
+        #expect(throws: CocoaError(.fileReadTooLarge)) {
+            _ = try SendCryptography.writeEncryptedFile(
+                from: rollbackIn,
+                to: rollbackOut,
+                using: key,
+                maximumBytes: 128
+            )
+        }
+        #expect(try Data(contentsOf: rollbackOutURL) == sentinelPrefix)
+        #expect(try rollbackOut.offset() == UInt64(sentinelPrefix.count))
+
         // Erased keys must be rejected by both writeEncryptedFile and readDecryptedFile.
         let erasedKey = key.isolatedCopy()
         erasedKey.erase()

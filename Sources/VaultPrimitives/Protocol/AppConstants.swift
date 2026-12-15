@@ -219,10 +219,10 @@ public struct AccountSessionLease: Codable, Sendable, Equatable, Hashable {
 
 /// Opaque, account-bound `ASCredentialIdentity.recordIdentifier` v4 codec.
 ///
-/// Binds `accountID`, credential `kind`, `serviceIdentifier`, and `user` via a
+/// Binds `accountID`, `cipherID`, credential `kind`, `serviceIdentifier`, and `user` via a
 /// length-prefixed SHA-256 tag paired with the base64url-encoded `cipherID`.
-/// Prevents cross-account or cross-domain replay without leaking account identifiers
-/// in plaintext to the OS credential store.
+/// Prevents cross-account, cross-cipher, or cross-domain replay without leaking account
+/// identifiers in plaintext to the OS credential store.
 public enum CredentialRecordIdentifier {
     public enum Kind: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
         case password
@@ -241,6 +241,7 @@ public enum CredentialRecordIdentifier {
     ) -> String {
         let tag = bindingTag(
             accountID: accountID,
+            cipherID: cipherID,
             kind: kind,
             serviceIdentifier: serviceIdentifier,
             user: user
@@ -265,12 +266,17 @@ public enum CredentialRecordIdentifier {
         let cipherPart = String(parts[2])
 
         guard !tagPart.isEmpty,
-              let tag = Base64URL.decode(tagPart) else {
+              let tag = Base64URL.decode(tagPart),
+              !cipherPart.isEmpty,
+              let cipherData = Base64URL.decode(cipherPart),
+              let cipherID = String(data: cipherData, encoding: .utf8),
+              !cipherID.isEmpty else {
             return nil
         }
 
         let expectedTag = bindingTag(
             accountID: expectedAccountID,
+            cipherID: cipherID,
             kind: expectedKind,
             serviceIdentifier: expectedServiceIdentifier,
             user: expectedUser
@@ -284,24 +290,18 @@ public enum CredentialRecordIdentifier {
             return nil
         }
 
-        guard !cipherPart.isEmpty,
-              let cipherData = Base64URL.decode(cipherPart),
-              let cipherID = String(data: cipherData, encoding: .utf8),
-              !cipherID.isEmpty else {
-            return nil
-        }
-
         return cipherID
     }
 
     private static func bindingTag(
         accountID: String,
+        cipherID: String,
         kind: Kind,
         serviceIdentifier: String,
         user: String
     ) -> Data {
         var hasher = SHA256()
-        for field in [accountID, kind.rawValue, serviceIdentifier, user] {
+        for field in [accountID, cipherID, kind.rawValue, serviceIdentifier, user] {
             var length = UInt64(field.utf8.count).bigEndian
             withUnsafeBytes(of: &length) { hasher.update(bufferPointer: $0) }
             hasher.update(data: Data(field.utf8))

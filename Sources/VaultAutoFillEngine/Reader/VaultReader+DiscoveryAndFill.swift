@@ -479,14 +479,21 @@ extension VaultReader {
             serviceIdentifier: serviceIdentifier,
             user: user
         ) {
-            if let targetID = staged.targetCipherID,
-               let snapshot = try? requireSnapshot(),
-               let existingDisplay = try? snapshot.displayRecord(cipherID: targetID) {
-                guard existingDisplay.reprompt == 0 else {
-                    throw VaultReaderError.repromptRequired
+            if let targetID = staged.targetCipherID {
+                let snapshot = try requireSnapshot()
+                let existingDisplay: OVSnapDisplayRecord?
+                do {
+                    existingDisplay = try snapshot.displayRecord(cipherID: targetID)
+                } catch {
+                    throw Self.mapStorageError(error)
                 }
-                guard existingDisplay.edit else {
-                    throw VaultReaderError.invalidCredentialMaterial
+                if let existingDisplay {
+                    guard existingDisplay.reprompt == 0 else {
+                        throw VaultReaderError.repromptRequired
+                    }
+                    guard existingDisplay.edit else {
+                        throw VaultReaderError.invalidCredentialMaterial
+                    }
                 }
             }
             let otp = await computeStagedPasswordTOTP(
@@ -558,14 +565,21 @@ extension VaultReader {
             serviceIdentifier: nil,
             user: nil
         ) {
-            if let targetID = staged.targetCipherID,
-               let snapshot = try? requireSnapshot(),
-               let existingDisplay = try? snapshot.displayRecord(cipherID: targetID) {
-                guard existingDisplay.reprompt == 0 else {
-                    throw VaultReaderError.repromptRequired
+            if let targetID = staged.targetCipherID {
+                let snapshot = try requireSnapshot()
+                let existingDisplay: OVSnapDisplayRecord?
+                do {
+                    existingDisplay = try snapshot.displayRecord(cipherID: targetID)
+                } catch {
+                    throw Self.mapStorageError(error)
                 }
-                guard existingDisplay.edit else {
-                    throw VaultReaderError.invalidCredentialMaterial
+                if let existingDisplay {
+                    guard existingDisplay.reprompt == 0 else {
+                        throw VaultReaderError.repromptRequired
+                    }
+                    guard existingDisplay.edit else {
+                        throw VaultReaderError.invalidCredentialMaterial
+                    }
                 }
             }
             let otp = await computeStagedPasswordTOTP(

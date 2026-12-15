@@ -76,13 +76,13 @@ final class AutoFillCredentialUpdateCoordinator {
 
     private func enqueueCredentialUpdateReport(_ event: AutoFillCredentialUpdateEvent) {
         // `report*` callbacks are synchronous void hooks with no `extensionContext.complete*`
-        // counterpart. Track them as background work so they never cancel interactive UI tasks,
-        // and race the write against a strict 2500ms deadline so the OS activity token is never
-        // held past the bound.
+        // counterpart, and the OS may deallocate the view controller immediately after return.
+        // Run in a self-bounded detached task guarded strictly by the 2500ms deadline and
+        // `ProcessInfo` activity token so VC deallocation does not abort the inbox write.
         let env = host.environment
         let timeout = Self.writeTimeout
 
-        host.taskTracker.runBackground(priority: .userInitiated) {
+        Task.detached(priority: .userInitiated) {
             let token = ProcessInfo.processInfo.beginActivity(
                 options: .userInitiated,
                 reason: "Enqueue OpenVault AutoFill credential update report"

@@ -21,6 +21,7 @@ struct AutoFillTextInsertView: View {
     @State private var isLoading: Bool = true
     @State private var errorMessage: String?
     @State private var categoryHapticTrigger: Int = 0
+    @State private var reloadTrigger: Int = 0
 
     var body: some View {
         NavigationStack {
@@ -44,7 +45,7 @@ struct AutoFillTextInsertView: View {
                         Text(errorMessage)
                     } actions: {
                         Button("Try Again") {
-                            Task { await reloadItems() }
+                            reloadTrigger &+= 1
                         }
                         .buttonStyle(.borderedProminent)
                     }
@@ -95,7 +96,7 @@ struct AutoFillTextInsertView: View {
                     Button(role: .close, action: onCancel)
                 }
             }
-            .task(id: "\(searchText)|\(selectedCategory?.rawValue ?? "all")") {
+            .task(id: "\(searchText)|\(selectedCategory?.rawValue ?? "all")|\(reloadTrigger)") {
                 let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {
                     do {
@@ -210,6 +211,7 @@ private struct AutoFillTextInsertFieldListView: View {
     @State private var isLoading = true
     @State private var errorMessage: String?
     @State private var insertHapticTrigger = 0
+    @State private var reloadTrigger = 0
 
     var body: some View {
         List {
@@ -222,7 +224,7 @@ private struct AutoFillTextInsertFieldListView: View {
                     Text(errorMessage)
                 } actions: {
                     Button("Try Again") {
-                        Task { await loadFields() }
+                        reloadTrigger &+= 1
                     }
                     .buttonStyle(.borderedProminent)
                 }
@@ -266,7 +268,7 @@ private struct AutoFillTextInsertFieldListView: View {
         .vaultHaptic(.lightImpact, trigger: insertHapticTrigger)
         .navigationTitle(item.title)
         .navigationBarTitleDisplayMode(.inline)
-        .task {
+        .task(id: reloadTrigger) {
             await loadFields()
         }
     }
@@ -274,9 +276,14 @@ private struct AutoFillTextInsertFieldListView: View {
     private func loadFields() async {
         isLoading = true
         do {
-            fields = try await onLoadFields(item.cipherID)
+            let loaded = try await onLoadFields(item.cipherID)
+            guard !Task.isCancelled else { return }
+            fields = loaded
             errorMessage = nil
+        } catch is CancellationError {
+            return
         } catch {
+            guard !Task.isCancelled else { return }
             errorMessage = error.localizedDescription
         }
         isLoading = false

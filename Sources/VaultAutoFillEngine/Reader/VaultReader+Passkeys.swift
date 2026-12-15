@@ -170,6 +170,9 @@ extension VaultReader {
                 let stagedSignCount: UInt32
                 if dbSignCount > 0 {
                     let inboxSnapshot = try await cachedPendingInboxSnapshot(accountID: accountID)
+                    guard inboxSnapshot.unreadableCount == 0 else {
+                        throw VaultReaderError.storageError("Pending AutoFill inbox contains unreadable entries.")
+                    }
                     stagedSignCount = inboxSnapshot.passkeySignCounts[signCountKey] ?? 0
                 } else {
                     stagedSignCount = (try? await cachedPendingInboxSnapshot(accountID: accountID))?
@@ -237,6 +240,10 @@ extension VaultReader {
                 throw VaultReaderError.invalidCredentialMaterial
             }
             defer { keyDER.withUnsafeMutableBytes(SecureBytes.erase) }
+
+            guard pendingSnapshot.unreadableCount == 0 else {
+                throw VaultReaderError.storageError("Pending AutoFill inbox contains unreadable entries.")
+            }
 
             let backingCipherID = staged.cipherID ?? staged.id
             var stagedSignCount: UInt32 = 0
@@ -412,7 +419,13 @@ extension VaultReader {
         }
 
         let snapshot = try requireSnapshot()
-        guard let targetDisplay = try? snapshot.displayRecord(cipherID: cipherID),
+        let targetDisplay: OVSnapDisplayRecord?
+        do {
+            targetDisplay = try snapshot.displayRecord(cipherID: cipherID)
+        } catch {
+            return nil
+        }
+        guard let targetDisplay,
               targetDisplay.type == CipherType.login.rawValue,
               targetDisplay.edit,
               targetDisplay.reprompt == 0 else {
@@ -454,33 +467,39 @@ extension VaultReader {
         }
 
         // Gather all existing credential IDs across active vault items (via O(log N) `idx_rp_id`)
-        // and pending handoffs for this RP hierarchy.
+        // and pending handoffs for this RP hierarchy. Fail closed (return nil) on any storage error
+        // or unreadable inbox entry so incomplete exclusion sets never authorize an upgrade ticket.
         var existingCredIDs = Set<Data>()
-        var rpLocators: [OVSnapRecordLocator] = []
-        for rp in queriedRPIDs {
-            if let hits = try? snapshot.lookupBlindIndex(.rpID, key: rp) {
+        do {
+            var rpLocators: [OVSnapRecordLocator] = []
+            for rp in queriedRPIDs {
+                let hits = try snapshot.lookupBlindIndex(.rpID, key: rp)
                 rpLocators.append(contentsOf: hits)
             }
-        }
-        for locator in Self.deduplicateAndOrderByMetaPage(rpLocators) {
-            if let display = try? snapshot.displayRecord(at: locator) {
+            for locator in Self.deduplicateAndOrderByMetaPage(rpLocators) {
+                let display = try snapshot.displayRecord(at: locator)
                 for pk in display.passkeys where queriedRPIDSet.contains(pk.rpID) {
                     existingCredIDs.insert(pk.credentialID)
                 }
             }
-        }
 
-        let pending = (try? await loadPendingPasskeys(accountID: accountID)) ?? []
-        for staged in pending {
-            guard let stagedRPID = BlindIndex.normalizeRPID(staged.rpId),
-                  queriedRPIDSet.contains(stagedRPID) else {
-                continue
-            }
-            if staged.cipherID == cipherID
-                || staged.userName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == trimmedUser.lowercased() {
+            let inboxSnapshot = try await cachedPendingInboxSnapshot(accountID: accountID)
+            guard inboxSnapshot.unreadableCount == 0 else {
                 return nil
             }
-            existingCredIDs.insert(staged.credentialID)
+            for staged in inboxSnapshot.passkeyRegistrations {
+                guard let stagedRPID = BlindIndex.normalizeRPID(staged.rpId),
+                      queriedRPIDSet.contains(stagedRPID) else {
+                    continue
+                }
+                if staged.cipherID == cipherID
+                    || staged.userName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == trimmedUser.lowercased() {
+                    return nil
+                }
+                existingCredIDs.insert(staged.credentialID)
+            }
+        } catch {
+            return nil
         }
 
         return ConditionalPasskeyUpgradeContext(
@@ -556,8 +575,11 @@ extension VaultReader {
         }
 
         // 2. Check all un-drained pending passkeys in AutoFillEventInbox.
-        let pending = try await loadPendingPasskeys(accountID: accountID)
-        for staged in pending {
+        let inboxSnapshot = try await cachedPendingInboxSnapshot(accountID: accountID)
+        guard inboxSnapshot.unreadableCount == 0 else {
+            throw VaultReaderError.storageError("Pending AutoFill inbox contains unreadable entries.")
+        }
+        for staged in inboxSnapshot.passkeyRegistrations {
             guard let stagedRPID = BlindIndex.normalizeRPID(staged.rpId),
                   stagedRPID == normalizedRPID else {
                 continue
