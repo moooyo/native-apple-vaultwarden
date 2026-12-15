@@ -40,6 +40,15 @@ final class TestKeychainItemStore: KeychainItemStore, @unchecked Sendable {
             storage.removeValue(forKey: Key(accessGroup: accessGroup, account: account))
         }
     }
+
+    func listAccounts(prefix: String, accessGroup: String) throws -> [String] {
+        lock.withLock {
+            storage.keys
+                .filter { $0.accessGroup == accessGroup && $0.account.hasPrefix(prefix) }
+                .map(\.account)
+                .sorted()
+        }
+    }
 }
 
 /// Thread-safe in-memory `SecureEnclaveKeyStore` with optional async hook during biometric unwrap
@@ -150,7 +159,7 @@ final class TestClock: @unchecked Sendable {
 actor SnapshotFixtureBuilder {
     let accountID: String
     let snapshotStore: AutoFillSnapshotStore
-    private let snapshotKey: ErasableBuffer
+    private let writerKeyring: VaultKeyring
     private var encPrivateKey: String?
     private var organizations: [String: AutoFillSnapshotOrganization] = [:]
     private var equivalentDomains: [[String]] = []
@@ -161,24 +170,17 @@ actor SnapshotFixtureBuilder {
         accountID: String,
         userKey: SymmetricCryptoKey,
         snapshotStore: AutoFillSnapshotStore
-    ) throws {
+    ) async throws {
         self.accountID = accountID
         self.snapshotStore = snapshotStore
-        let derived = try userKey.deriveScopedKey(info: VaultKeyring.autoFillSnapshotHKDFInfo)
-        defer { derived.erase() }
-        let buf = ErasableBuffer(count: 32)
-        try derived.withLiveCombinedBytes { bytes in
-            buf.withUnsafeMutableBytes { $0.copyMemory(from: UnsafeRawBufferPointer(rebasing: bytes.prefix(32))) }
-        }
-        self.snapshotKey = buf
-    }
-
-    deinit {
-        snapshotKey.erase()
+        let writer = VaultKeyring()
+        _ = try await writer.unlock(accountID: accountID, userKey: userKey)
+        self.writerKeyring = writer
     }
 
     func setEncPrivateKey(_ value: String?) async throws {
         encPrivateKey = value
+        try await installOrgKeysIntoWriter()
         try await republish()
     }
 
@@ -191,7 +193,25 @@ actor SnapshotFixtureBuilder {
         for org in orgs {
             organizations[org.id] = org
         }
+        try await installOrgKeysIntoWriter()
         try await republish()
+    }
+
+    private func installOrgKeysIntoWriter() async throws {
+        let protectedPriv = encPrivateKey.flatMap { try? EncString(parsing: $0) }
+        var protectedOrgs: [String: EncString] = [:]
+        for org in organizations.values {
+            if let enc = try? EncString(parsing: org.encOrgKey) {
+                protectedOrgs[org.id] = enc
+            }
+        }
+        guard protectedPriv != nil || !protectedOrgs.isEmpty else { return }
+        try? await writerKeyring.installOrganizationKeys(
+            accountID: accountID,
+            protectedPrivateKey: protectedPriv,
+            protectedOrgKeys: protectedOrgs,
+            replaceExisting: true
+        )
     }
 
     func upsertCiphers(_ rows: [AutoFillSnapshotCipher], republishNow: Bool = true) async throws {
@@ -222,7 +242,7 @@ actor SnapshotFixtureBuilder {
             recentCipherIDs: recentCipherIDs,
             ciphers: Array(ciphers.values)
         )
-        _ = try await snapshotStore.publish(input, snapshotKey: snapshotKey)
+        _ = try await snapshotStore.publish(input, keyring: writerKeyring)
     }
 }
 
@@ -256,7 +276,7 @@ struct VaultReaderTestFixture {
         let userKey = try SymmetricCryptoKey.random()
 
         let snapshotStore = AutoFillSnapshotStore(directoryURL: snapshotsDir)
-        let snapshotBuilder = try SnapshotFixtureBuilder(
+        let snapshotBuilder = try await SnapshotFixtureBuilder(
             accountID: accountID,
             userKey: userKey,
             snapshotStore: snapshotStore
@@ -275,6 +295,13 @@ struct VaultReaderTestFixture {
             secureEnclave: seStore
         )
         try await keychain.enableBiometricUnlock(userKey: userKey, accountID: accountID)
+
+        // Provision write-only ECIES keypair from the host side (unidirectional provisioning).
+        let hostProvisioningKeyring = VaultKeyring()
+        _ = try await hostProvisioningKeyring.unlock(accountID: accountID, userKey: userKey)
+        let writeOnlyBox = AutoFillWriteOnlyBox(keychain: keychain)
+        _ = try await writeOnlyBox.ensureKeyPair(accountID: accountID, keyring: hostProvisioningKeyring)
+        await hostProvisioningKeyring.lockAll()
 
         let clock = TestClock()
         let lease = LockFreeAutoFillLease(

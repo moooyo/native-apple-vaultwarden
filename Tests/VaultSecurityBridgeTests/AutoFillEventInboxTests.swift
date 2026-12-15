@@ -141,9 +141,9 @@ struct AutoFillEventInboxTests {
             #expect(raw.range(of: Data("DraftPassword!1".utf8)) == nil)
         }
 
-        // Unlock keyring and read unified snapshot (which coalesces signCount to max=7 and compacts the lower file).
+        // Unlock keyring and run host drainAndCompact (coalesces signCount to max=7 and compacts superseded files).
         _ = try await keyring.unlock(accountID: "acct-1", userKey: userKey)
-        let snap = try await inbox.pendingSnapshot(accountID: "acct-1", keyring: keyring)
+        let snap = try await inbox.drainAndCompact(accountID: "acct-1", keyring: keyring)
         #expect(snap.passkeyRegistrations == [passkey])
         let scKey = AutoFillInboxSnapshot.signCountKey(cipherID: "cipher-1", credentialID: Data("cred-1".utf8))
         #expect(snap.passkeySignCounts[scKey] == 7)
@@ -160,7 +160,7 @@ struct AutoFillEventInboxTests {
         // Acknowledge and verify idempotence.
         try await inbox.acknowledge(id: passkey.id, accountID: "acct-1")
         try await inbox.acknowledge(id: passkey.id, accountID: "acct-1")
-        let afterAck = try await inbox.pendingSnapshot(accountID: "acct-1", keyring: keyring)
+        let afterAck = try await inbox.inspectPendingSnapshot(accountID: "acct-1", keyring: keyring)
         #expect(afterAck.passkeyRegistrations.isEmpty)
     }
 
@@ -212,7 +212,7 @@ struct AutoFillEventInboxTests {
         let corruptURL = accountDir.appendingPathComponent("corrupt-entry-1.ovevt")
         try Data("not-valid-json".utf8).write(to: corruptURL)
 
-        let snap = try await inbox.pendingSnapshot(accountID: "acct-q", keyring: keyring)
+        let snap = try await inbox.drainAndCompact(accountID: "acct-q", keyring: keyring)
         #expect(snap.credentialUpdates == [valid])
         #expect(snap.quarantinedCount == 1)
         #expect(!FileManager.default.fileExists(atPath: corruptURL.path))

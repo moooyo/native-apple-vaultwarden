@@ -20,6 +20,7 @@ final class InMemoryKeychainItemStore: KeychainItemStore, @unchecked Sendable {
     private var nextSetError: SecurityBridgeError?
     private var nextGetError: SecurityBridgeError?
     private var nextRemoveError: SecurityBridgeError?
+    private var nextListError: SecurityBridgeError?
     private var onDuplicateAddInsert: Data?
 
     func set(_ data: Data, account: String, accessGroup: String, biometryGated: Bool) throws {
@@ -74,6 +75,19 @@ final class InMemoryKeychainItemStore: KeychainItemStore, @unchecked Sendable {
         }
     }
 
+    func listAccounts(prefix: String, accessGroup: String) throws -> [String] {
+        try lock.withLock {
+            if let error = nextListError {
+                nextListError = nil
+                throw error
+            }
+            return storage.keys
+                .filter { $0.accessGroup == accessGroup && $0.account.hasPrefix(prefix) }
+                .map(\.account)
+                .sorted()
+        }
+    }
+
     // MARK: - Test Inspection & Fault Injection
 
     func rawValue(account: String, accessGroup: String) -> Data? {
@@ -84,6 +98,15 @@ final class InMemoryKeychainItemStore: KeychainItemStore, @unchecked Sendable {
 
     func itemCount() -> Int {
         lock.withLock { storage.count }
+    }
+
+    func allAccounts(prefix: String, accessGroup: String) -> [String] {
+        lock.withLock {
+            storage.keys
+                .filter { $0.accessGroup == accessGroup && $0.account.hasPrefix(prefix) }
+                .map(\.account)
+                .sorted()
+        }
     }
 
     func injectNextAddError(_ error: SecurityBridgeError?) {
@@ -100,6 +123,10 @@ final class InMemoryKeychainItemStore: KeychainItemStore, @unchecked Sendable {
 
     func injectNextRemoveError(_ error: SecurityBridgeError?) {
         lock.withLock { nextRemoveError = error }
+    }
+
+    func injectNextListError(_ error: SecurityBridgeError?) {
+        lock.withLock { nextListError = error }
     }
 
     func simulateConcurrentInsertOnNextAdd(winnerValue: Data) {

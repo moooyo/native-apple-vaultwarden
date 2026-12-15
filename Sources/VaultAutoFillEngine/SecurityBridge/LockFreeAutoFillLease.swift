@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import VaultPrimitives
@@ -69,23 +70,38 @@ public enum SystemBootSession {
     }
 }
 
-/// Multi-account Keychain envelope persisted atomically by `LockFreeAutoFillLease`.
-private struct AutoFillLeaseEnvelope: Sendable, Codable, Equatable {
-    static let currentVersion = 2
+/// Per-account Keychain payload persisted by `LockFreeAutoFillLease` (v3).
+private struct StoredLeaseEntry: Sendable, Codable, Equatable {
+    static let currentVersion = 3
 
     let version: Int
-    var activeAccountID: String?
-    var leasesByAccountID: [String: AutoFillLeaseRecord]
+    let record: AutoFillLeaseRecord
 }
 
-/// Lock-free cross-process multi-account AutoFill session lease backed exclusively by shared Keychain.
+/// Active-account pointer payload persisted at `openvault.autofill.active-account.v3`.
+private struct ActiveAccountPointer: Sendable, Codable, Equatable {
+    static let currentVersion = 3
+
+    let version: Int
+    let accountID: String
+}
+
+/// Race-free, lock-free cross-process multi-account AutoFill session lease backed by
+/// independent per-account Keychain items (`openvault.autofill.lease.v3|<accountTag>`)
+/// plus a dedicated active-account pointer (`openvault.autofill.active-account.v3`).
 ///
-/// Replaces `flock`-based App Group gates (which risk iOS `0xdead10cc` termination on suspend)
-/// with an atomic Keychain JSON map keyed by `accountID` (plus an `activeAccountID` pointer)
-/// validated against `kern.bootsessionuuid` and monotonic system uptime, making expiry immune to
-/// wall-clock rollback and background `Task.sleep` freezing while allowing multiple signed-in
-/// accounts to serve AutoFill QuickType suggestions simultaneously without overwriting each other.
+/// Architectural guarantees:
+/// - **Zero shared read-modify-write JSON blob**: publishing or revoking account A's lease
+///   touches ONLY account A's Keychain item, eliminating lost updates between concurrent
+///   account transitions and preventing transient Keychain errors from wiping unrelated accounts.
+/// - **Zero `try?` wipeouts**: transient Keychain errors propagate cleanly instead of being
+///   treated as empty/missing state.
+/// - **Monotonic & boot-session fenced**: validates `kern.bootsessionuuid` and sleep-advancing
+///   `CLOCK_MONOTONIC_RAW` uptime against wall-clock rollback and reboot persistence.
 public actor LockFreeAutoFillLease {
+    public static let leaseKeyPrefix = "openvault.autofill.lease.v3|"
+    public static let activeAccountKey = "openvault.autofill.active-account.v3"
+
     public enum ValidationResult: Sendable, Equatable {
         case valid(AutoFillLeaseRecord)
         case missing
@@ -97,33 +113,33 @@ public actor LockFreeAutoFillLease {
     }
 
     private let keychain: KeychainBridge
-    private let keychainAccount: String
     private let monotonicUptime: @Sendable () -> TimeInterval
     private let bootSessionID: @Sendable () -> String
 
     public init(
         keychain: KeychainBridge,
-        keychainAccount: String = OpenVaultConstants.KeychainAccount.activeSessionID,
         monotonicUptime: @escaping @Sendable () -> TimeInterval = { SystemMonotonicClock.continuousSeconds() },
         bootSessionID: @escaping @Sendable () -> String = { SystemBootSession.currentID() }
     ) {
         self.keychain = keychain
-        self.keychainAccount = keychainAccount
         self.monotonicUptime = monotonicUptime
         self.bootSessionID = bootSessionID
     }
 
-    /// Publishes or updates the AutoFill lease for `accountID` in shared Keychain while
-    /// preserving other accounts' leases.
-    ///
-    /// - Parameters:
-    ///   - accountID: Account authorized for AutoFill access.
-    ///   - sessionID: Incarnation UUID for ABA fencing.
-    ///   - mode: `.independentBiometric` or `.activeAppSession`.
-    ///   - lifetime: Optional monotonic validity duration in seconds. Typically `nil` for
-    ///     `.independentBiometric` (valid until explicit lock/signout) and positive for
-    ///     `.activeAppSession` (matching the user's auto-lock timeout).
-    ///   - setAsActive: When `true` (default), updates `activeAccountID` to `accountID`.
+    /// Deterministic 128-bit hex account tag for Keychain key namespacing without exposing
+    /// plaintext account identifiers in Keychain attributes.
+    public static func accountTag(for accountID: String) -> String {
+        let digest = SHA256.hash(data: Data("OpenVault.AutoFillLease.AccountTag.v1:\(accountID)".utf8))
+        return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Keychain generic-password account key for `accountID`'s isolated lease item.
+    public static func leaseAccountKey(for accountID: String) -> String {
+        "\(leaseKeyPrefix)\(accountTag(for: accountID))"
+    }
+
+    /// Publishes or updates the AutoFill lease for `accountID` in its dedicated Keychain item
+    /// without reading or overwriting any other account's lease.
     @discardableResult
     public func publish(
         accountID: String,
@@ -153,87 +169,101 @@ public actor LockFreeAutoFillLease {
             mode: mode
         )
 
-        var envelope = (try? await loadEnvelope()) ?? AutoFillLeaseEnvelope(
-            version: AutoFillLeaseEnvelope.currentVersion,
-            activeAccountID: nil,
-            leasesByAccountID: [:]
-        )
-        envelope.leasesByAccountID[accountID] = record
-        if setAsActive || envelope.activeAccountID == nil {
-            envelope.activeAccountID = accountID
-        }
+        try await saveLeaseEntry(record)
 
-        try await saveEnvelope(envelope)
+        if setAsActive {
+            try await saveActiveAccountPointer(accountID)
+        } else {
+            let existingActive = try await loadActiveAccountPointer()
+            if existingActive == nil {
+                try await saveActiveAccountPointer(accountID)
+            }
+        }
         return record
     }
 
     /// Updates the default active account pointer (may point to a locked/unleased account so
     /// untargeted `activeLease()` returns `nil` while preserving other accounts' targeted leases).
     public func setActiveAccount(_ accountID: String?) async throws {
-        guard var envelope = try await loadEnvelope() else {
-            return
+        if let accountID, !accountID.isEmpty {
+            try await saveActiveAccountPointer(accountID)
+        } else {
+            try await keychain.removeSecret(account: Self.activeAccountKey)
         }
-        envelope.activeAccountID = accountID
-        try await saveEnvelope(envelope)
     }
 
     /// Immediately revokes ALL stored AutoFill leases across every account.
     public func revoke() async throws {
-        try await keychain.removeSecret(account: keychainAccount)
+        let keys = try await keychain.listAccounts(prefix: Self.leaseKeyPrefix)
+        for key in keys {
+            try await keychain.removeSecret(account: key)
+        }
+        try await keychain.removeSecret(account: Self.activeAccountKey)
     }
 
     /// Revokes ONLY `accountID`'s stored lease (if present and matching optional `sessionID`),
     /// preserving leases belonging to other signed-in accounts.
     public func revokeIfMatching(accountID: String, sessionID: UUID? = nil) async throws {
-        guard var envelope = try await loadEnvelope(),
-              let existing = envelope.leasesByAccountID[accountID] else {
+        guard !accountID.isEmpty else { return }
+        let key = Self.leaseAccountKey(for: accountID)
+        guard let raw = try await readSecretPropagatingErrors(account: key) else {
             return
         }
-        if let sessionID, existing.sessionID != sessionID {
-            return
+        if let sessionID {
+            guard let decoded = decodeLeaseEntry(raw),
+                  decoded.accountID == accountID else {
+                // Corrupt entry cannot match a specific sessionID.
+                return
+            }
+            if decoded.sessionID != sessionID {
+                return
+            }
         }
-        envelope.leasesByAccountID.removeValue(forKey: accountID)
-        if envelope.leasesByAccountID.isEmpty {
-            try await keychain.removeSecret(account: keychainAccount)
-            return
+
+        try await keychain.removeSecret(account: key)
+
+        if let activeID = try await loadActiveAccountPointer(), activeID == accountID {
+            let remaining = try await loadAllLeaseRecords()
+            if let next = remaining.sorted(by: { $0.accountID < $1.accountID }).first {
+                try await saveActiveAccountPointer(next.accountID)
+            } else {
+                try await keychain.removeSecret(account: Self.activeAccountKey)
+            }
         }
-        if envelope.activeAccountID == accountID {
-            envelope.activeAccountID = envelope.leasesByAccountID.keys.sorted().first
-        }
-        try await saveEnvelope(envelope)
     }
 
     /// Returns the raw stored lease record for `accountID` (or the active account when `nil`)
     /// without evaluating expiry or boot-session status.
     public func currentRecord(accountID: String? = nil) async throws -> AutoFillLeaseRecord? {
-        guard let envelope = try await loadEnvelope() else {
-            return nil
-        }
         if let accountID {
-            return envelope.leasesByAccountID[accountID]
+            guard !accountID.isEmpty else { return nil }
+            guard let raw = try await readSecretPropagatingErrors(account: Self.leaseAccountKey(for: accountID)) else {
+                return nil
+            }
+            return decodeLeaseEntry(raw)
         }
-        if let activeID = envelope.activeAccountID, let record = envelope.leasesByAccountID[activeID] {
+
+        if let activeID = try await loadActiveAccountPointer(),
+           let raw = try await readSecretPropagatingErrors(account: Self.leaseAccountKey(for: activeID)),
+           let record = decodeLeaseEntry(raw) {
             return record
         }
-        return envelope.leasesByAccountID.keys.sorted().first.flatMap { envelope.leasesByAccountID[$0] }
+        let all = try await loadAllLeaseRecords()
+        return all.sorted(by: { $0.accountID < $1.accountID }).first
     }
 
     /// Returns all raw stored lease records ordered with `activeAccountID` first, then sorted by `accountID`.
     public func allCurrentRecords() async throws -> [AutoFillLeaseRecord] {
-        guard let envelope = try await loadEnvelope() else {
-            return []
+        let all = try await loadAllLeaseRecords()
+        guard !all.isEmpty else { return [] }
+        let activeID = try await loadActiveAccountPointer()
+
+        var sorted = all.sorted { $0.accountID < $1.accountID }
+        if let activeID, let idx = sorted.firstIndex(where: { $0.accountID == activeID }), idx != 0 {
+            let active = sorted.remove(at: idx)
+            sorted.insert(active, at: 0)
         }
-        var result: [AutoFillLeaseRecord] = []
-        result.reserveCapacity(envelope.leasesByAccountID.count)
-        if let activeID = envelope.activeAccountID, let active = envelope.leasesByAccountID[activeID] {
-            result.append(active)
-        }
-        for key in envelope.leasesByAccountID.keys.sorted() where key != envelope.activeAccountID {
-            if let rec = envelope.leasesByAccountID[key] {
-                result.append(rec)
-            }
-        }
-        return result
+        return sorted
     }
 
     /// Returns all currently valid (unexpired, boot-session-valid) leases across all accounts,
@@ -282,37 +312,61 @@ public actor LockFreeAutoFillLease {
         expectedAccountID: String? = nil,
         expectedSessionID: UUID? = nil
     ) async throws -> ValidationResult {
-        guard let data = try await keychain.getSecret(account: keychainAccount) else {
-            return .missing
-        }
-        guard let envelope = try? JSONDecoder().decode(AutoFillLeaseEnvelope.self, from: data),
-              envelope.version == AutoFillLeaseEnvelope.currentVersion else {
-            return .invalid
-        }
-        guard !envelope.leasesByAccountID.isEmpty else {
-            return .missing
-        }
-
         let record: AutoFillLeaseRecord
-        if let expectedAccountID {
-            guard let target = envelope.leasesByAccountID[expectedAccountID] else {
-                return .accountMismatch
-            }
-            record = target
-        } else if let activeID = envelope.activeAccountID {
-            guard let active = envelope.leasesByAccountID[activeID] else {
-                return .missing
-            }
-            record = active
-        } else if let firstKey = envelope.leasesByAccountID.keys.sorted().first,
-                  let first = envelope.leasesByAccountID[firstKey] {
-            record = first
-        } else {
-            return .missing
-        }
 
-        guard !record.accountID.isEmpty, !record.bootSessionID.isEmpty else {
-            return .invalid
+        if let expectedAccountID {
+            guard !expectedAccountID.isEmpty else { return .invalid }
+            let key = Self.leaseAccountKey(for: expectedAccountID)
+            guard let data = try await readSecretPropagatingErrors(account: key) else {
+                let anyKeys = try await keychain.listAccounts(prefix: Self.leaseKeyPrefix)
+                return anyKeys.isEmpty ? .missing : .accountMismatch
+            }
+            guard let decoded = decodeLeaseEntry(data),
+                  decoded.accountID == expectedAccountID,
+                  !decoded.bootSessionID.isEmpty else {
+                return .invalid
+            }
+            record = decoded
+        } else {
+            if let pointerData = try await readSecretPropagatingErrors(account: Self.activeAccountKey) {
+                guard let pointer = decodeActiveAccountPointer(pointerData) else {
+                    return .invalid
+                }
+                guard let leaseData = try await readSecretPropagatingErrors(
+                    account: Self.leaseAccountKey(for: pointer.accountID)
+                ) else {
+                    return .missing
+                }
+                guard let decoded = decodeLeaseEntry(leaseData),
+                      decoded.accountID == pointer.accountID,
+                      !decoded.bootSessionID.isEmpty else {
+                    return .invalid
+                }
+                record = decoded
+            } else {
+                let keys = try await keychain.listAccounts(prefix: Self.leaseKeyPrefix)
+                guard !keys.isEmpty else {
+                    return .missing
+                }
+                var decodedRecords: [AutoFillLeaseRecord] = []
+                decodedRecords.reserveCapacity(keys.count)
+                var sawCorrupt = false
+                for key in keys {
+                    guard let data = try await readSecretPropagatingErrors(account: key) else {
+                        continue
+                    }
+                    if let decoded = decodeLeaseEntry(data), !decoded.bootSessionID.isEmpty {
+                        decodedRecords.append(decoded)
+                    } else {
+                        sawCorrupt = true
+                    }
+                }
+                if let first = decodedRecords.sorted(by: { $0.accountID < $1.accountID }).first {
+                    record = first
+                } else {
+                    return sawCorrupt ? .invalid : .missing
+                }
+            }
         }
 
         return evaluateRecord(
@@ -346,25 +400,81 @@ public actor LockFreeAutoFillLease {
 
     // MARK: - Private Helpers
 
-    private func loadEnvelope() async throws -> AutoFillLeaseEnvelope? {
-        guard let data = try await keychain.getSecret(account: keychainAccount) else {
+    private func readSecretPropagatingErrors(account: String) async throws -> Data? {
+        do {
+            return try await keychain.getSecret(account: account)
+        } catch SecurityBridgeError.notFound {
             return nil
         }
-        guard let decoded = try? JSONDecoder().decode(AutoFillLeaseEnvelope.self, from: data),
-              decoded.version == AutoFillLeaseEnvelope.currentVersion else {
-            return nil
-        }
-        return decoded
     }
 
-    private func saveEnvelope(_ envelope: AutoFillLeaseEnvelope) async throws {
+    private func saveLeaseEntry(_ record: AutoFillLeaseRecord) async throws {
+        let entry = StoredLeaseEntry(version: StoredLeaseEntry.currentVersion, record: record)
         let data: Data
         do {
-            data = try JSONEncoder().encode(envelope)
+            data = try JSONEncoder().encode(entry)
         } catch {
             throw SecurityBridgeError.invalidHandoffEnvelope
         }
-        try await keychain.setSecret(data, account: keychainAccount, biometryGated: false)
+        try await keychain.setSecret(
+            data,
+            account: Self.leaseAccountKey(for: record.accountID),
+            biometryGated: false
+        )
+    }
+
+    private func decodeLeaseEntry(_ data: Data) -> AutoFillLeaseRecord? {
+        guard let decoded = try? JSONDecoder().decode(StoredLeaseEntry.self, from: data),
+              decoded.version == StoredLeaseEntry.currentVersion,
+              !decoded.record.accountID.isEmpty else {
+            return nil
+        }
+        return decoded.record
+    }
+
+    private func saveActiveAccountPointer(_ accountID: String) async throws {
+        let pointer = ActiveAccountPointer(
+            version: ActiveAccountPointer.currentVersion,
+            accountID: accountID
+        )
+        let data: Data
+        do {
+            data = try JSONEncoder().encode(pointer)
+        } catch {
+            throw SecurityBridgeError.invalidHandoffEnvelope
+        }
+        try await keychain.setSecret(data, account: Self.activeAccountKey, biometryGated: false)
+    }
+
+    private func loadActiveAccountPointer() async throws -> String? {
+        guard let data = try await readSecretPropagatingErrors(account: Self.activeAccountKey) else {
+            return nil
+        }
+        return decodeActiveAccountPointer(data)?.accountID
+    }
+
+    private func decodeActiveAccountPointer(_ data: Data) -> ActiveAccountPointer? {
+        guard let pointer = try? JSONDecoder().decode(ActiveAccountPointer.self, from: data),
+              pointer.version == ActiveAccountPointer.currentVersion,
+              !pointer.accountID.isEmpty else {
+            return nil
+        }
+        return pointer
+    }
+
+    private func loadAllLeaseRecords() async throws -> [AutoFillLeaseRecord] {
+        let keys = try await keychain.listAccounts(prefix: Self.leaseKeyPrefix)
+        guard !keys.isEmpty else { return [] }
+        var records: [AutoFillLeaseRecord] = []
+        records.reserveCapacity(keys.count)
+        for key in keys {
+            guard let data = try await readSecretPropagatingErrors(account: key),
+                  let record = decodeLeaseEntry(data) else {
+                continue
+            }
+            records.append(record)
+        }
+        return records
     }
 
     private func evaluateRecord(

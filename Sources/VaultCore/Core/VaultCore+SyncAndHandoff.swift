@@ -81,7 +81,7 @@ extension VaultContainer {
 
         let snapshot: AutoFillInboxSnapshot
         do {
-            snapshot = try await inbox.pendingSnapshot(
+            snapshot = try await inbox.drainAndCompact(
                 accountID: accountID,
                 keyring: keyring
             )

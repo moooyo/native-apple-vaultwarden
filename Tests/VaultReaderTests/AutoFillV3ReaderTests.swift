@@ -83,7 +83,7 @@ struct AutoFillV3ReaderTests {
         let userKeyB = try SymmetricCryptoKey.random()
         defer { userKeyB.erase() }
         try await fixture.keychain.enableBiometricUnlock(userKey: userKeyB, accountID: "acct-B")
-        let builderB = try SnapshotFixtureBuilder(
+        let builderB = try await SnapshotFixtureBuilder(
             accountID: "acct-B",
             userKey: userKeyB,
             snapshotStore: fixture.snapshotStore

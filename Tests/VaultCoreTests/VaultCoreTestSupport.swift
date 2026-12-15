@@ -62,6 +62,15 @@ final class InMemoryKeychainItemStore: KeychainItemStore, Sendable {
     func remove(account: String, accessGroup: String) throws {
         _ = storage.withLock { $0.removeValue(forKey: Key(account: account, accessGroup: accessGroup)) }
     }
+
+    func listAccounts(prefix: String, accessGroup: String) throws -> [String] {
+        storage.withLock { state in
+            state.keys
+                .filter { $0.accessGroup == accessGroup && $0.account.hasPrefix(prefix) }
+                .map(\.account)
+                .sorted()
+        }
+    }
 }
 
 final class InMemorySecureEnclaveKeyStore: SecureEnclaveKeyStore, Sendable {

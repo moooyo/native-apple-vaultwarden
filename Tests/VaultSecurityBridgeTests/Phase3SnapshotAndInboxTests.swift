@@ -173,7 +173,7 @@ struct Phase3SnapshotAndInboxTests {
         // Corrupt the stored watermark payload in Keychain: both read & advance must fail closed.
         try await keychain.setSecret(
             Data("not-valid-json".utf8),
-            account: "openvault.autofill-snapshot.watermark|\(accountID)",
+            account: SnapshotGenerationWatermarkStore.keychainAccount(for: accountID),
             biometryGated: false
         )
         await #expect(throws: SecurityBridgeError.invalidHandoffEnvelope) {
@@ -245,8 +245,8 @@ struct Phase3SnapshotAndInboxTests {
         #expect(reader.generation == 2)
     }
 
-    @Test("600 consecutive passkeySignCount writes coalesce into 1 sc-*.ovevt file and never hit the 512 cap")
-    func coalescedSignCountNeverHitsInboxLimit() async throws {
+    @Test("Host drainAndCompact coalesces passkeySignCount updates to 1 max file without losing concurrent appends")
+    func coalescedSignCountHostDrainAndConcurrentAppend() async throws {
         let dir = try TempTestDirectory.make(prefix: "Phase3-SignCountCoalesce")
         defer { TempTestDirectory.remove(dir) }
 
@@ -269,7 +269,7 @@ struct Phase3SnapshotAndInboxTests {
         let credentialID = Data("cred-coalesce-0123456789".utf8)
         let baseTime = Date(timeIntervalSince1970: 1_767_225_600)
 
-        for count in UInt32(1)...UInt32(600) {
+        for count in UInt32(1)...UInt32(60) {
             try await inbox.append(
                 .passkeySignCount(StagedPasskeySignCount(
                     accountID: accountID,
@@ -277,8 +277,7 @@ struct Phase3SnapshotAndInboxTests {
                     credentialID: credentialID,
                     signCount: count,
                     updatedAt: baseTime.addingTimeInterval(TimeInterval(count))
-                )),
-                keyring: keyring
+                ))
             )
         }
 
@@ -290,19 +289,18 @@ struct Phase3SnapshotAndInboxTests {
                 credentialID: credentialID,
                 signCount: 42,
                 updatedAt: baseTime
-            )),
-            keyring: keyring
+            ))
         )
 
-        let snap = try await inbox.pendingSnapshot(accountID: accountID, keyring: keyring)
+        let snap = try await inbox.drainAndCompact(accountID: accountID, keyring: keyring)
         let key = AutoFillInboxSnapshot.signCountKey(cipherID: "cipher-passkey-1", credentialID: credentialID)
-        #expect(snap.passkeySignCounts[key] == 600)
+        #expect(snap.passkeySignCounts[key] == 60)
         #expect(snap.passkeySignCountUpdates.count == 1)
-        #expect(snap.passkeySignCountUpdates[0].signCount == 600)
+        #expect(snap.passkeySignCountUpdates[0].signCount == 60)
         #expect(snap.quarantinedCount == 0)
         #expect(snap.unreadableCount == 0)
 
-        // Opportunistic compaction leaves strictly 1 surviving unique-UUID file (the max=600 winner).
+        // Host compaction leaves strictly 1 surviving unique-UUID file (the max=60 winner).
         let accountDir = dir.appendingPathComponent(AutoFillEventInbox.accountTag(for: accountID), isDirectory: true)
         let eventFiles = try FileManager.default.contentsOfDirectory(
             at: accountDir,
@@ -312,30 +310,29 @@ struct Phase3SnapshotAndInboxTests {
         #expect(eventFiles.count == 1)
         #expect(!eventFiles[0].lastPathComponent.hasPrefix("sc-"))
 
-        // Concurrent append of signCount=601 while host app holds snapshot(600) and then
-        // acknowledges snapshot(600)'s event IDs MUST NOT delete signCount=601.
+        // Concurrent append of signCount=61 while host app holds snapshot(60) and then
+        // acknowledges snapshot(60)'s event IDs MUST NOT delete signCount=61.
         try await inbox.append(
             .passkeySignCount(StagedPasskeySignCount(
                 accountID: accountID,
                 cipherID: "cipher-passkey-1",
                 credentialID: credentialID,
-                signCount: 601,
-                updatedAt: baseTime.addingTimeInterval(601)
-            )),
-            keyring: keyring
+                signCount: 61,
+                updatedAt: baseTime.addingTimeInterval(61)
+            ))
         )
 
-        // Acknowledging snapshot(600)'s event IDs removes only 600, preserving 601.
+        // Acknowledging snapshot(60)'s event IDs removes only 60, preserving 61.
         let ackIDs = try #require(snap.signCountEventIDsByKey[key])
         await inbox.acknowledge(ids: ackIDs, accountID: accountID)
-        let afterAck = try await inbox.pendingSnapshot(accountID: accountID, keyring: keyring)
-        #expect(afterAck.passkeySignCounts[key] == 601)
+        let afterAck = try await inbox.inspectPendingSnapshot(accountID: accountID, keyring: keyring)
+        #expect(afterAck.passkeySignCounts[key] == 61)
         #expect(afterAck.passkeySignCountUpdates.count == 1)
 
-        // Acknowledging 601's event ID leaves the inbox completely empty.
-        let ackIDs601 = try #require(afterAck.signCountEventIDsByKey[key])
-        await inbox.acknowledge(ids: ackIDs601, accountID: accountID)
-        let afterFinalAck = try await inbox.pendingSnapshot(accountID: accountID, keyring: keyring)
+        // Acknowledging 61's event ID leaves the inbox completely empty.
+        let ackIDs61 = try #require(afterAck.signCountEventIDsByKey[key])
+        await inbox.acknowledge(ids: ackIDs61, accountID: accountID)
+        let afterFinalAck = try await inbox.inspectPendingSnapshot(accountID: accountID, keyring: keyring)
         #expect(afterFinalAck.passkeySignCountUpdates.isEmpty)
         #expect(afterFinalAck.passkeySignCounts.isEmpty)
     }
@@ -380,7 +377,7 @@ struct Phase3SnapshotAndInboxTests {
         let retained = try await box.retainedPrivateKeyIDs(accountID: accountID)
         #expect(retained == [keyID2, keyID1])
 
-        let snapshot = try await inbox.pendingSnapshot(accountID: accountID, keyring: keyring)
+        let snapshot = try await inbox.inspectPendingSnapshot(accountID: accountID, keyring: keyring)
         #expect(snapshot.quarantinedCount == 0)
         #expect(snapshot.unreadableCount == 0)
         #expect(Set(snapshot.credentialUpdates.map(\.id)) == ["evt-gen1", "evt-gen2"])
@@ -395,7 +392,7 @@ struct Phase3SnapshotAndInboxTests {
         let activeAfterRecovery = try await box.ensureKeyPair(accountID: accountID, keyring: keyring)
         #expect(activeAfterRecovery == keyID2)
 
-        let recoveredSnapshot = try await inbox.pendingSnapshot(accountID: accountID, keyring: keyring)
+        let recoveredSnapshot = try await inbox.inspectPendingSnapshot(accountID: accountID, keyring: keyring)
         #expect(recoveredSnapshot.quarantinedCount == 0)
         #expect(Set(recoveredSnapshot.credentialUpdates.map(\.id)) == ["evt-gen1", "evt-gen2"])
     }

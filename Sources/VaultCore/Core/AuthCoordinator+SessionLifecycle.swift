@@ -295,7 +295,7 @@ extension VaultContainer {
         }
 
         var unlockTargets: Set<DerivedProjectionTarget> = [.osCredentialStore]
-        if let snapshotStore, !(await snapshotStore.hasSnapshot(accountID: accountRow.id)) {
+        if let snapshotStore, !(await snapshotStore.hasCurrentVersionSnapshot(accountID: accountRow.id)) {
             unlockTargets.insert(.autofillSnapshot)
         }
         if session.isActive, await sshAgentController.isEnabled {

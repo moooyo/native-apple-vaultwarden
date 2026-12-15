@@ -214,7 +214,6 @@ struct AutoFillBatch2BridgeTests {
         )
         try await inbox.append(
             .passkeyRegistered(interactiveReg),
-            keyring: keyring,
             lease: lease,
             expectedSessionID: leaseRecord.sessionID
         )
@@ -239,7 +238,7 @@ struct AutoFillBatch2BridgeTests {
 
         // 3. Unlock keyring and verify BOTH entries decrypt in chronological order.
         _ = try await keyring.unlock(accountID: "acct-1", userKey: userKey)
-        let snapshot = try await inbox.pendingSnapshot(accountID: "acct-1", keyring: keyring)
+        let snapshot = try await inbox.inspectPendingSnapshot(accountID: "acct-1", keyring: keyring)
         #expect(snapshot.passkeyRegistrations.count == 2)
         #expect(snapshot.quarantinedCount == 0)
         #expect(snapshot.passkeyRegistrations[0].credentialID == Data("cred-sym".utf8))
@@ -427,20 +426,20 @@ struct AutoFillBatch2BridgeTests {
         _ = try await keyring.unlock(accountID: "acct-a", userKey: keyA)
         _ = try await keyring.unlock(accountID: "acct-b", userKey: keyB)
 
-        let snapA = try await inbox.pendingSnapshot(accountID: "acct-a", keyring: keyring)
+        let snapA = try await inbox.inspectPendingSnapshot(accountID: "acct-a", keyring: keyring)
         #expect(snapA.credentialUpdates.count == 3)
         #expect(Set(snapA.credentialUpdates.map(\.id)) == Set([u1.id, u2.id, u3.id]))
 
-        let snapB = try await inbox.pendingSnapshot(accountID: "acct-b", keyring: keyring)
+        let snapB = try await inbox.inspectPendingSnapshot(accountID: "acct-b", keyring: keyring)
         #expect(snapB.credentialUpdates.count == 1)
 
         try await inbox.acknowledge(id: u1.id, accountID: "acct-a")
-        let snapAAfterAck = try await inbox.pendingSnapshot(accountID: "acct-a", keyring: keyring)
+        let snapAAfterAck = try await inbox.inspectPendingSnapshot(accountID: "acct-a", keyring: keyring)
         #expect(snapAAfterAck.credentialUpdates.count == 2)
 
         await inbox.clearAccount(accountID: "acct-a")
-        #expect((try await inbox.pendingSnapshot(accountID: "acct-a", keyring: keyring)).credentialUpdates.isEmpty)
-        #expect((try await inbox.pendingSnapshot(accountID: "acct-b", keyring: keyring)).credentialUpdates.count == 1)
+        #expect((try await inbox.inspectPendingSnapshot(accountID: "acct-a", keyring: keyring)).credentialUpdates.isEmpty)
+        #expect((try await inbox.inspectPendingSnapshot(accountID: "acct-b", keyring: keyring)).credentialUpdates.count == 1)
     }
 
     @Test("Transient Keychain errors during writeOnlyBox.open never quarantine or delete staged passkeys, passwords, or updates")
@@ -498,7 +497,7 @@ struct AutoFillBatch2BridgeTests {
         // Simulate transient locked-device Keychain error when reading the write-only private key!
         store.failAccount = OpenVaultConstants.KeychainAccount.autoFillWriteOnlyPrivateKey(accountID: "acct-1")
 
-        let duringOutage = try await inbox.pendingSnapshot(accountID: "acct-1", keyring: keyring)
+        let duringOutage = try await inbox.drainAndCompact(accountID: "acct-1", keyring: keyring)
         #expect(duringOutage.passkeyRegistrations.isEmpty)
         #expect(duringOutage.draftPasswordSaves.isEmpty)
         #expect(duringOutage.credentialUpdates.isEmpty)
@@ -508,7 +507,7 @@ struct AutoFillBatch2BridgeTests {
         // Once Keychain recovers, ALL THREE staged items must decrypt intact!
         store.failAccount = nil
 
-        let recovered = try await inbox.pendingSnapshot(accountID: "acct-1", keyring: keyring)
+        let recovered = try await inbox.drainAndCompact(accountID: "acct-1", keyring: keyring)
         #expect(recovered.passkeyRegistrations.count == 1)
         #expect(recovered.draftPasswordSaves.count == 1)
         #expect(recovered.credentialUpdates.count == 1)
@@ -543,6 +542,10 @@ private final class FlakyKeychainItemStore: KeychainItemStore, @unchecked Sendab
 
     func remove(account: String, accessGroup: String) throws {
         try inner.remove(account: account, accessGroup: accessGroup)
+    }
+
+    func listAccounts(prefix: String, accessGroup: String) throws -> [String] {
+        try inner.listAccounts(prefix: prefix, accessGroup: accessGroup)
     }
 }
 

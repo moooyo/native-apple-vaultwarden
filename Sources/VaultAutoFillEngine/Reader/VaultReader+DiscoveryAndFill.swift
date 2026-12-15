@@ -2,7 +2,7 @@ import Foundation
 import VaultPrimitives
 
 extension VaultReader {
-    // MARK: - O(1) Blind-Indexed Discovery & Manual Picker Search
+    // MARK: - O(log N) Blind-Indexed Discovery & Streaming Picker Search
 
     /// Discovers AutoFill credential candidates across an ordered list of service identifiers
     /// (lower index = more specific, e.g. `["m.example.com", "example.com"]`), deduplicating
@@ -45,17 +45,16 @@ extension VaultReader {
         return merged
     }
 
-    /// Discovers AutoFill credential candidates for `domain` using O(1) blind-indexed SQLCipher
-    /// lookups (no 200-item cap) and merges un-drained passkeys from `PasskeyRegistrationHandoff`.
-    ///
-    /// Only display metadata is decrypted; passwords, TOTP seeds, and FIDO2 private keys are
-    /// never decrypted during listing.
+    /// Discovers AutoFill credential candidates for `domain` using O(log N) `.ovsnap` v5
+    /// fence-pointer blind-index `pread` lookups (zero full-vault scan, zero `0x0030` blob I/O,
+    /// zero secret decryption) and merges un-drained entries from `AutoFillEventInbox`.
     public func candidates(
         forDomain domain: String,
         kind: CredentialCandidateKind? = nil
     ) async throws -> [CredentialCandidate] {
         let session = try await requireActiveSession()
         let accountID = session.accountID
+        let snapshot = try requireSnapshot()
 
         let recentRanks = await recentCipherRanks(accountID: accountID)
         let wantPassword = (kind == nil || kind == .password)
@@ -63,18 +62,32 @@ extension VaultReader {
         let wantPasskey = (kind == nil || kind == .passkey)
 
         var ranked: [RankedCandidate] = []
-
-        // 1. Password and one-time code discovery over decrypted display metadata (including
-        //    equivalent domains and `.regex` URI rules).
         let equivalentMatcher = equivalentDomainMatcher()
-        let loginEntries = try await allActiveLoginMetadata(accountID: accountID)
 
+        // 1. Password and one-time code discovery via `idx_host` (0x0012), `idx_base_domain`
+        //    (0x0011 across equivalent domains), and optional `sec_special_uri_rules` (0x0015).
         if (wantPassword || wantOTP), let normalized = BlindIndex.normalizeDomain(domain) {
+            let candidateLocators = try collectDomainCandidateLocators(
+                snapshot: snapshot,
+                queryRaw: domain,
+                normalized: normalized,
+                equivalentMatcher: equivalentMatcher
+            )
+
             var emittedPasswordCipherIDs = Set<String>()
 
-            for (row, metadata) in loginEntries {
+            for locator in candidateLocators {
+                let display: OVSnapDisplayRecord
+                do {
+                    display = try snapshot.displayRecord(at: locator)
+                } catch {
+                    throw Self.mapStorageError(error)
+                }
+                guard display.type == CipherType.login.rawValue else { continue }
+
+                let uriMetadata = Self.decryptedURIs(from: display)
                 guard let uriMatch = Self.bestMatchingURI(
-                    in: metadata.uris,
+                    in: uriMetadata,
                     queryRaw: domain,
                     queryNormalized: normalized,
                     equivalentDomains: equivalentMatcher
@@ -82,15 +95,15 @@ extension VaultReader {
                     continue
                 }
 
-                let recentRank = recentRanks[row.id]
+                let recentRank = recentRanks[display.id]
                 let isRecent = recentRank != nil
-                let fallbackUser = Self.effectiveUser(username: metadata.username, title: metadata.title)
+                let fallbackUser = Self.effectiveUser(username: display.username, title: display.title)
 
-                if wantPassword && metadata.hasPassword {
-                    emittedPasswordCipherIDs.insert(row.id)
+                if wantPassword && display.hasPassword {
+                    emittedPasswordCipherIDs.insert(display.id)
                     let recordID = CredentialRecordIdentifier.encode(
                         accountID: accountID,
-                        cipherID: row.id,
+                        cipherID: display.id,
                         kind: .password,
                         serviceIdentifier: uriMatch.host,
                         user: fallbackUser
@@ -99,15 +112,15 @@ extension VaultReader {
                         RankedCandidate(
                             candidate: CredentialCandidate(
                                 id: recordID,
-                                cipherID: row.id,
+                                cipherID: display.id,
                                 accountID: accountID,
                                 kind: .password,
-                                title: metadata.title,
-                                username: metadata.username,
+                                title: display.title,
+                                username: display.username,
                                 domain: uriMatch.host,
                                 rpID: nil,
                                 credentialID: nil,
-                                hasTOTP: metadata.hasTOTP,
+                                hasTOTP: display.hasTOTP,
                                 isPendingHandoff: false,
                                 recentlyUsed: isRecent,
                                 isExactDomainMatch: uriMatch.isExactHost
@@ -118,10 +131,10 @@ extension VaultReader {
                     )
                 }
 
-                if wantOTP && metadata.hasTOTP {
+                if wantOTP && display.hasTOTP {
                     let recordID = CredentialRecordIdentifier.encode(
                         accountID: accountID,
-                        cipherID: row.id,
+                        cipherID: display.id,
                         kind: .oneTimeCode,
                         serviceIdentifier: uriMatch.host,
                         user: fallbackUser
@@ -130,11 +143,11 @@ extension VaultReader {
                         RankedCandidate(
                             candidate: CredentialCandidate(
                                 id: recordID,
-                                cipherID: row.id,
+                                cipherID: display.id,
                                 accountID: accountID,
                                 kind: .oneTimeCode,
-                                title: metadata.title,
-                                username: metadata.username,
+                                title: display.title,
+                                username: display.username,
                                 domain: uriMatch.host,
                                 rpID: nil,
                                 credentialID: nil,
@@ -164,7 +177,6 @@ extension VaultReader {
                     }
                     let backingID = staged.targetCipherID ?? staged.id
                     if staged.targetCipherID != nil && emittedPasswordCipherIDs.contains(backingID) {
-                        // Already represented by an emitted DB password row; fillPassword serves the newer staged password.
                         continue
                     }
                     let dedupKey = "\(backingID)|\(staged.username)"
@@ -203,16 +215,31 @@ extension VaultReader {
             }
         }
 
-        // 2. Passkey discovery + un-drained handoff merge.
+        // 2. Passkey discovery via `idx_rp_id` (0x0013) + un-drained handoff merge.
         // WebAuthn requires strict exact `rpId` matching (never walk up parent domains).
         if wantPasskey, let normalizedRPID = BlindIndex.normalizeRPID(domain) {
             var seenCredentialIDs = Set<Data>()
+            let rpLocators: [OVSnapRecordLocator]
+            do {
+                rpLocators = Self.deduplicateAndOrderByMetaPage(
+                    try snapshot.lookupBlindIndex(.rpID, key: normalizedRPID)
+                )
+            } catch {
+                throw Self.mapStorageError(error)
+            }
 
-            for (row, metadata) in loginEntries {
-                let recentRank = recentRanks[row.id]
+            for locator in rpLocators {
+                let display: OVSnapDisplayRecord
+                do {
+                    display = try snapshot.displayRecord(at: locator)
+                } catch {
+                    throw Self.mapStorageError(error)
+                }
+                guard display.type == CipherType.login.rawValue else { continue }
+                let recentRank = recentRanks[display.id]
                 let isRecent = recentRank != nil
 
-                for passkey in metadata.passkeys {
+                for passkey in display.passkeys {
                     guard passkey.isDiscoverable,
                           passkey.rpID == normalizedRPID else {
                         continue
@@ -223,22 +250,22 @@ extension VaultReader {
                     let passkeyUser = Self.effectivePasskeyUser(
                         passkeyUserName: passkey.userName,
                         passkeyDisplayName: passkey.userDisplayName,
-                        loginUsername: metadata.username,
-                        title: metadata.title
+                        loginUsername: display.username,
+                        title: display.title
                     )
                     let recordID = CredentialRecordIdentifier.encode(
                         accountID: accountID,
-                        cipherID: row.id,
+                        cipherID: display.id,
                         kind: .passkey,
                         serviceIdentifier: passkey.rpID,
                         user: passkeyUser
                     )
-                    let displayTitle = passkey.rpName.flatMap { $0.isEmpty ? nil : $0 } ?? metadata.title
+                    let displayTitle = passkey.rpName.flatMap { $0.isEmpty ? nil : $0 } ?? display.title
                     ranked.append(
                         RankedCandidate(
                             candidate: CredentialCandidate(
                                 id: recordID,
-                                cipherID: row.id,
+                                cipherID: display.id,
                                 accountID: accountID,
                                 kind: .passkey,
                                 title: displayTitle,
@@ -246,7 +273,7 @@ extension VaultReader {
                                 domain: passkey.rpID,
                                 rpID: passkey.rpID,
                                 credentialID: passkey.credentialID,
-                                hasTOTP: metadata.hasTOTP,
+                                hasTOTP: display.hasTOTP,
                                 isPendingHandoff: false,
                                 recentlyUsed: isRecent,
                                 isExactDomainMatch: true
@@ -258,8 +285,7 @@ extension VaultReader {
                 }
             }
 
-            // Merge un-drained passkeys staged by the AutoFill extension so newly registered
-            // passkeys appear immediately in the manual picker before main-app drain.
+            // Merge un-drained passkeys staged by the AutoFill extension.
             let pendingRegistrations = try await loadPendingPasskeys(accountID: accountID)
             for staged in pendingRegistrations {
                 guard let stagedRPID = BlindIndex.normalizeRPID(staged.rpId),
@@ -289,10 +315,10 @@ extension VaultReader {
         return Self.sortRankedCandidates(ranked)
     }
 
-    /// Bounded display-metadata search for the AutoFill manual credential picker.
+    /// Bounded O(1)-RAM streaming display-metadata search for the AutoFill manual credential picker.
     ///
-    /// Never decrypts passwords, TOTP seeds, or FIDO2 private keys, and merges un-drained
-    /// `PasskeyRegistrationHandoff` entries so newly registered passkeys are immediately pickable.
+    /// Streams strictly section `0x0020` `.login` zero-secret display pages — never touches
+    /// `0x0030` encrypted blobs and never decrypts passwords, TOTP seeds, or FIDO2 private keys.
     public func searchCandidates(
         query: String,
         limit: Int = 50
@@ -312,22 +338,16 @@ extension VaultReader {
         let snapshot = try requireSnapshot()
 
         if trimmedQuery.isEmpty {
-            let recentRows: [AutoFillSnapshotCipher]
+            let recentRecords: [OVSnapDisplayRecord]
             do {
-                recentRows = try snapshot.recentLoginCiphers(
-                    limit: boundedLimit
-                )
+                recentRecords = try snapshot.recentLoginDisplayRecords(limit: boundedLimit)
             } catch {
                 throw Self.mapStorageError(error)
             }
 
-            for row in recentRows {
-                guard let metadata = await extractLoginDisplayMetadata(row: row, accountID: accountID) else {
-                    continue
-                }
+            for record in recentRecords {
                 appendSearchCandidates(
-                    from: metadata,
-                    row: row,
+                    from: record,
                     accountID: accountID,
                     recentRanks: recentRanks,
                     isExactMatch: false,
@@ -366,27 +386,32 @@ extension VaultReader {
             return Array(Self.sortRankedCandidates(ranked).prefix(boundedLimit))
         }
 
-        // Scan decrypted display metadata for title/username/domain/RP ID matches.
-        let loginEntries = try await allActiveLoginMetadata(accountID: accountID)
+        // Stream strictly `.login` zero-secret display pages (`0x0020`) with bounded Top-K retention.
         let retainedCap = max(boundedLimit * 4, boundedLimit)
-        for (row, metadata) in loginEntries {
-            guard Self.metadataMatchesSearch(metadata, loweredQuery: loweredQuery) else {
-                continue
+        do {
+            try snapshot.streamDisplayPages(category: .login) { pageRecords in
+                for record in pageRecords {
+                    guard Self.displayRecordMatchesSearch(record, loweredQuery: loweredQuery) else {
+                        continue
+                    }
+                    let exact = record.title.lowercased() == loweredQuery
+                        || record.domains.contains(loweredQuery)
+                    appendSearchCandidates(
+                        from: record,
+                        accountID: accountID,
+                        recentRanks: recentRanks,
+                        isExactMatch: exact,
+                        seenPasskeyCredIDs: &seenDBPasskeyCredIDs,
+                        into: &ranked
+                    )
+                    if ranked.count > retainedCap {
+                        ranked = Array(Self.sortedRankedEntries(ranked).prefix(boundedLimit))
+                    }
+                }
+                return true
             }
-            let exact = metadata.title.lowercased() == loweredQuery
-                || metadata.domains.contains(loweredQuery)
-            appendSearchCandidates(
-                from: metadata,
-                row: row,
-                accountID: accountID,
-                recentRanks: recentRanks,
-                isExactMatch: exact,
-                seenPasskeyCredIDs: &seenDBPasskeyCredIDs,
-                into: &ranked
-            )
-            if ranked.count > retainedCap {
-                ranked = Array(Self.sortedRankedEntries(ranked).prefix(boundedLimit))
-            }
+        } catch {
+            throw Self.mapStorageError(error)
         }
 
         // Merge matching pending handoff passkeys.
@@ -448,9 +473,6 @@ extension VaultReader {
             throw VaultReaderError.invalidRecordIdentifier
         }
 
-        // Check un-drained confirmed password saves first so freshly saved/updated credentials
-        // work immediately before host-app drain — unless the target cipher is reprompt-protected
-        // or read-only in the latest snapshot.
         if let staged = await matchingConfirmedPasswordSave(
             accountID: session.accountID,
             cipherOrEntryID: rawCipherID,
@@ -459,11 +481,11 @@ extension VaultReader {
         ) {
             if let targetID = staged.targetCipherID,
                let snapshot = try? requireSnapshot(),
-               let existingRow = try? snapshot.cipher(id: targetID) {
-                guard existingRow.reprompt == 0 else {
+               let existingDisplay = try? snapshot.displayRecord(cipherID: targetID) {
+                guard existingDisplay.reprompt == 0 else {
                     throw VaultReaderError.repromptRequired
                 }
-                guard existingRow.edit else {
+                guard existingDisplay.edit else {
                     throw VaultReaderError.invalidCredentialMaterial
                 }
             }
@@ -516,8 +538,8 @@ extension VaultReader {
         let snapshot = try requireSnapshot()
         return allMatches.filter { candidate in
             if candidate.isPendingHandoff { return false }
-            guard let row = try? snapshot.cipher(id: candidate.cipherID) else { return false }
-            return row.edit && row.reprompt == 0
+            guard let display = try? snapshot.displayRecord(cipherID: candidate.cipherID) else { return false }
+            return display.edit && display.reprompt == 0
         }
     }
 
@@ -538,11 +560,11 @@ extension VaultReader {
         ) {
             if let targetID = staged.targetCipherID,
                let snapshot = try? requireSnapshot(),
-               let existingRow = try? snapshot.cipher(id: targetID) {
-                guard existingRow.reprompt == 0 else {
+               let existingDisplay = try? snapshot.displayRecord(cipherID: targetID) {
+                guard existingDisplay.reprompt == 0 else {
                     throw VaultReaderError.repromptRequired
                 }
-                guard existingRow.edit else {
+                guard existingDisplay.edit else {
                     throw VaultReaderError.invalidCredentialMaterial
                 }
             }
@@ -631,31 +653,12 @@ extension VaultReader {
         return try makeFilledOneTimeCode(cipherID: row.id, login: login, at: date)
     }
 
-    // MARK: - Display-Metadata-Only Extraction (Listing / Search)
+    // MARK: - v5 Blind Index Candidate Collection & Display Helpers
 
     struct DecryptedURIMetadata {
         let rawURI: String
         let normalized: NormalizedDomain?
         let match: UriMatchType?
-    }
-
-    struct PasskeyDisplayMetadata {
-        let credentialID: Data
-        let rpID: String
-        let rpName: String?
-        let userName: String?
-        let userDisplayName: String?
-        let isDiscoverable: Bool
-    }
-
-    struct LoginDisplayMetadata {
-        let title: String
-        let username: String?
-        let uris: [DecryptedURIMetadata]
-        let domains: [String]
-        let hasPassword: Bool
-        let hasTOTP: Bool
-        let passkeys: [PasskeyDisplayMetadata]
     }
 
     struct URIMatchResult {
@@ -669,229 +672,127 @@ extension VaultReader {
         let recentRank: Int?
     }
 
-    /// Decrypts ONLY display metadata (`name`, `username`, `uris`, and non-secret passkey
-    /// descriptors) for a login cipher row. Strictly NEVER decrypts `password`, `totp`, `notes`,
-    /// or FIDO2 `keyValue` private keys.
-    func extractLoginDisplayMetadata(
-        row: AutoFillSnapshotCipher,
-        accountID: String
-    ) async -> LoginDisplayMetadata? {
-        guard row.type == CipherType.login.rawValue,
-              let rawName = row.encName,
-              let encName = try? EncString(parsing: rawName) else {
-            return nil
-        }
-
-        let cipherKey: SymmetricCryptoKey?
-        if let rawCipherKey = row.encCipherKey, !rawCipherKey.isEmpty {
-            guard let encKey = try? EncString(parsing: rawCipherKey),
-                  let unwrapped = try? await keyring.unwrapCipherKey(
-                    encKey,
-                    accountID: accountID,
-                    organizationID: row.organizationID
-                  ) else {
-                return nil
+    static func decryptedURIs(from record: OVSnapDisplayRecord) -> [DecryptedURIMetadata] {
+        record.uris.map { uri in
+            let normalized: NormalizedDomain?
+            if let host = uri.host, let reg = uri.registrableDomain {
+                normalized = NormalizedDomain(host: host, registrableDomain: reg)
+            } else {
+                normalized = nil
             }
-            cipherKey = unwrapped
-        } else {
-            cipherKey = nil
-        }
-        defer { cipherKey?.erase() }
-
-        guard let title = try? await keyring.decryptString(
-            encName,
-            accountID: accountID,
-            organizationID: row.organizationID,
-            cipherKey: cipherKey
-        ) else {
-            return nil
-        }
-
-        let payload: CipherPayload?
-        if let blob = row.encBlob, !blob.isEmpty {
-            payload = try? CipherPayload.decode(from: blob)
-        } else {
-            payload = nil
-        }
-
-        guard let login = payload?.login else {
-            return LoginDisplayMetadata(
-                title: title,
-                username: nil,
-                uris: [],
-                domains: [],
-                hasPassword: false,
-                hasTOTP: false,
-                passkeys: []
+            return DecryptedURIMetadata(
+                rawURI: uri.rawURI,
+                normalized: normalized,
+                match: uri.matchType.flatMap(UriMatchType.init(rawValue:))
             )
         }
+    }
 
-        let username: String?
-        if let encUsername = login.username,
-           let decrypted = try? await keyring.decryptString(
-                encUsername,
-                accountID: accountID,
-                organizationID: row.organizationID,
-                cipherKey: cipherKey
-           ),
-           !decrypted.isEmpty {
-            username = decrypted
-        } else {
-            username = nil
-        }
-
-        // Presence checks only: never decrypt password or TOTP seed during listing.
-        let hasPassword = login.password != nil
-        let hasTOTP = login.totp != nil
-
-        var uris: [DecryptedURIMetadata] = []
-        var domains: [String] = []
-        var seenDomains = Set<String>()
-        if let rawURIs = login.uris {
-            uris.reserveCapacity(rawURIs.count)
-            for uriModel in rawURIs {
-                guard let encURI = uriModel.uri,
-                      let rawURI = try? await keyring.decryptString(
-                        encURI,
-                        accountID: accountID,
-                        organizationID: row.organizationID,
-                        cipherKey: cipherKey
-                      ) else {
-                    continue
-                }
-                let normalized = BlindIndex.normalizeDomain(rawURI)
-                uris.append(
-                    DecryptedURIMetadata(
-                        rawURI: rawURI,
-                        normalized: normalized,
-                        match: uriModel.match
-                    )
-                )
-                if uriModel.match != .never,
-                   let host = normalized?.host,
-                   seenDomains.insert(host).inserted {
-                    domains.append(host)
-                }
+    static func deduplicateAndOrderByMetaPage(_ locators: [OVSnapRecordLocator]) -> [OVSnapRecordLocator] {
+        var seen = Set<UInt32>()
+        seen.reserveCapacity(locators.count)
+        var unique: [OVSnapRecordLocator] = []
+        unique.reserveCapacity(locators.count)
+        for loc in locators {
+            if seen.insert(loc.recordIndex).inserted {
+                unique.append(loc)
             }
         }
+        unique.sort { lhs, rhs in
+            if lhs.metaPage != rhs.metaPage { return lhs.metaPage < rhs.metaPage }
+            return lhs.metaSlot < rhs.metaSlot
+        }
+        return unique
+    }
 
-        var passkeys: [PasskeyDisplayMetadata] = []
-        if let rawPasskeys = login.fido2Credentials {
-            passkeys.reserveCapacity(rawPasskeys.count)
-            for pk in rawPasskeys {
-                // Strictly never decrypt pk.keyValue (private key) during listing.
-                guard let encRPID = pk.rpId,
-                      let rawRPID = try? await keyring.decryptString(
-                        encRPID,
-                        accountID: accountID,
-                        organizationID: row.organizationID,
-                        cipherKey: cipherKey
-                      ),
-                      let normalizedRPID = BlindIndex.normalizeRPID(rawRPID),
-                      let encCredID = pk.credentialId,
-                      let rawCredID = try? await keyring.decryptString(
-                        encCredID,
-                        accountID: accountID,
-                        organizationID: row.organizationID,
-                        cipherKey: cipherKey
-                      ),
-                      let credID = Self.decodeCredentialIDBytes(rawCredID),
-                      !credID.isEmpty else {
-                    continue
-                }
+    private func collectDomainCandidateLocators(
+        snapshot: AutoFillSnapshotReader,
+        queryRaw: String,
+        normalized: NormalizedDomain,
+        equivalentMatcher: EquivalentDomainMatcher
+    ) throws -> [OVSnapRecordLocator] {
+        var allLocators: [OVSnapRecordLocator] = []
 
-                let rpName = await decryptOptionalString(
-                    pk.rpName,
-                    accountID: accountID,
-                    organizationID: row.organizationID,
-                    cipherKey: cipherKey
-                )
-                let pkUserName = await decryptOptionalString(
-                    pk.userName,
-                    accountID: accountID,
-                    organizationID: row.organizationID,
-                    cipherKey: cipherKey
-                )
-                let pkDisplayName = await decryptOptionalString(
-                    pk.userDisplayName,
-                    accountID: accountID,
-                    organizationID: row.organizationID,
-                    cipherKey: cipherKey
-                )
-                let discoverableRaw = await decryptOptionalString(
-                    pk.discoverable,
-                    accountID: accountID,
-                    organizationID: row.organizationID,
-                    cipherKey: cipherKey
-                )
-                let isDiscoverable = discoverableRaw?
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .lowercased() != "false"
+        do {
+            // Exact host lookup (`0x0012`) covers `.host`, `.domain`, normalizable `.startsWith` & `.exact`.
+            let hostHits = try snapshot.lookupBlindIndex(.host, key: normalized.host)
+            allLocators.append(contentsOf: hostHits)
 
-                passkeys.append(
-                    PasskeyDisplayMetadata(
-                        credentialID: credID,
-                        rpID: normalizedRPID,
-                        rpName: rpName,
-                        userName: pkUserName,
-                        userDisplayName: pkDisplayName,
-                        isDiscoverable: isDiscoverable
-                    )
-                )
+            // Base domain lookup (`0x0011`) across the target domain and all equivalent domains.
+            let equivalentBases = equivalentMatcher.equivalentDomains(for: normalized.registrableDomain)
+            for baseDomain in equivalentBases.sorted() {
+                let baseHits = try snapshot.lookupBlindIndex(.baseDomain, key: baseDomain)
+                allLocators.append(contentsOf: baseHits)
             }
+
+            // Optional special URI rules (`0x0015`: `.regex` + unnormalizable `.startsWith`/`.exact`).
+            // Zero I/O when `hasSpecialURIRules == false`.
+            if snapshot.hasSpecialURIRules {
+                try snapshot.streamSpecialURIRules { rules in
+                    for rule in rules {
+                        let singleURI = DecryptedURIMetadata(
+                            rawURI: rule.rawURI,
+                            normalized: BlindIndex.normalizeDomain(rule.rawURI),
+                            match: UriMatchType(rawValue: rule.matchType)
+                        )
+                        if Self.bestMatchingURI(
+                            in: [singleURI],
+                            queryRaw: queryRaw,
+                            queryNormalized: normalized,
+                            equivalentDomains: equivalentMatcher
+                        ) != nil {
+                            allLocators.append(rule.locator)
+                        }
+                    }
+                    return true
+                }
+            }
+        } catch {
+            throw Self.mapStorageError(error)
         }
 
-        return LoginDisplayMetadata(
-            title: title,
-            username: username,
-            uris: uris,
-            domains: domains,
-            hasPassword: hasPassword,
-            hasTOTP: hasTOTP,
-            passkeys: passkeys
-        )
+        return Self.deduplicateAndOrderByMetaPage(allLocators)
     }
 
     private func appendSearchCandidates(
-        from metadata: LoginDisplayMetadata,
-        row: AutoFillSnapshotCipher,
+        from record: OVSnapDisplayRecord,
         accountID: String,
         recentRanks: [String: Int],
         isExactMatch: Bool,
         seenPasskeyCredIDs: inout Set<Data>,
         into ranked: inout [RankedCandidate]
     ) {
-        let recentRank = recentRanks[row.id]
+        let recentRank = recentRanks[record.id]
         let isRecent = recentRank != nil
-        let primaryDomain = metadata.domains.first
-        let fallbackUser = Self.effectiveUser(username: metadata.username, title: metadata.title)
+        let primaryDomain = record.domains.first
+        let fallbackUser = Self.effectiveUser(username: record.username, title: record.title)
 
-        if metadata.hasPassword {
+        if record.hasPassword {
             let candidateID: String
             if let primaryDomain {
                 candidateID = CredentialRecordIdentifier.encode(
                     accountID: accountID,
-                    cipherID: row.id,
+                    cipherID: record.id,
                     kind: .password,
                     serviceIdentifier: primaryDomain,
                     user: fallbackUser
                 )
             } else {
-                candidateID = "\(row.id):\(CredentialCandidateKind.password.rawValue)"
+                candidateID = "\(record.id):\(CredentialCandidateKind.password.rawValue)"
             }
             ranked.append(
                 RankedCandidate(
                     candidate: CredentialCandidate(
                         id: candidateID,
-                        cipherID: row.id,
+                        cipherID: record.id,
                         accountID: accountID,
                         kind: .password,
-                        title: metadata.title,
-                        username: metadata.username,
+                        title: record.title,
+                        username: record.username,
                         domain: primaryDomain,
                         rpID: nil,
                         credentialID: nil,
-                        hasTOTP: metadata.hasTOTP,
+                        hasTOTP: record.hasTOTP,
                         isPendingHandoff: false,
                         recentlyUsed: isRecent
                     ),
@@ -901,28 +802,28 @@ extension VaultReader {
             )
         }
 
-        if metadata.hasTOTP {
+        if record.hasTOTP {
             let candidateID: String
             if let primaryDomain {
                 candidateID = CredentialRecordIdentifier.encode(
                     accountID: accountID,
-                    cipherID: row.id,
+                    cipherID: record.id,
                     kind: .oneTimeCode,
                     serviceIdentifier: primaryDomain,
                     user: fallbackUser
                 )
             } else {
-                candidateID = "\(row.id):\(CredentialCandidateKind.oneTimeCode.rawValue)"
+                candidateID = "\(record.id):\(CredentialCandidateKind.oneTimeCode.rawValue)"
             }
             ranked.append(
                 RankedCandidate(
                     candidate: CredentialCandidate(
                         id: candidateID,
-                        cipherID: row.id,
+                        cipherID: record.id,
                         accountID: accountID,
                         kind: .oneTimeCode,
-                        title: metadata.title,
-                        username: metadata.username,
+                        title: record.title,
+                        username: record.username,
                         domain: primaryDomain,
                         rpID: nil,
                         credentialID: nil,
@@ -936,27 +837,27 @@ extension VaultReader {
             )
         }
 
-        for passkey in metadata.passkeys where passkey.isDiscoverable {
+        for passkey in record.passkeys where passkey.isDiscoverable {
             guard seenPasskeyCredIDs.insert(passkey.credentialID).inserted else { continue }
             let passkeyUser = Self.effectivePasskeyUser(
                 passkeyUserName: passkey.userName,
                 passkeyDisplayName: passkey.userDisplayName,
-                loginUsername: metadata.username,
-                title: metadata.title
+                loginUsername: record.username,
+                title: record.title
             )
             let recordID = CredentialRecordIdentifier.encode(
                 accountID: accountID,
-                cipherID: row.id,
+                cipherID: record.id,
                 kind: .passkey,
                 serviceIdentifier: passkey.rpID,
                 user: passkeyUser
             )
-            let displayTitle = passkey.rpName.flatMap { $0.isEmpty ? nil : $0 } ?? metadata.title
+            let displayTitle = passkey.rpName.flatMap { $0.isEmpty ? nil : $0 } ?? record.title
             ranked.append(
                 RankedCandidate(
                     candidate: CredentialCandidate(
                         id: recordID,
-                        cipherID: row.id,
+                        cipherID: record.id,
                         accountID: accountID,
                         kind: .passkey,
                         title: displayTitle,
@@ -964,7 +865,7 @@ extension VaultReader {
                         domain: passkey.rpID,
                         rpID: passkey.rpID,
                         credentialID: passkey.credentialID,
-                        hasTOTP: metadata.hasTOTP,
+                        hasTOTP: record.hasTOTP,
                         isPendingHandoff: false,
                         recentlyUsed: isRecent
                     ),

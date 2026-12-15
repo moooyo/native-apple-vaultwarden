@@ -45,6 +45,18 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         let env = environment
         Task { await env.lockAndReset() }
     }
+
+    override func didReceiveMemoryWarning() {
+        super.didReceiveMemoryWarning()
+        let env = environment
+        if viewIfLoaded?.window != nil {
+            Task { await env.handleMemoryWarning() }
+        } else {
+            activeTask?.cancel()
+            searchTask?.cancel()
+            Task { await env.lockAndReset() }
+        }
+    }
     #elseif canImport(AppKit)
     override func loadView() {
         let preferred = NSSize(width: 420, height: 480)
@@ -257,7 +269,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
 
                 let excluded = (registrationRequest.excludedCredentials ?? []).map(\.credentialID)
                 let ticketStore = await environment.makeConditionalTicketStore()
-                guard let matched = await ticketStore.validateMatchingAcrossLeases(
+                guard let matched = await ticketStore.claimMatchingAcrossLeases(
                     leases: activeLeases,
                     rpID: normalizedRPID,
                     userName: identity.userName,
@@ -280,78 +292,84 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                     return
                 }
 
-                let requestedAlgorithms = registrationRequest.supportedAlgorithms.compactMap {
-                    COSEAlgorithm(rawValue: $0.rawValue)
-                }
-                if !registrationRequest.supportedAlgorithms.isEmpty && requestedAlgorithms.isEmpty {
-                    cancelSilently(code: .failed)
-                    return
-                }
-                let selectedAlgorithm = requestedAlgorithms.first ?? .es256
+                do {
+                    let requestedAlgorithms = registrationRequest.supportedAlgorithms.compactMap {
+                        COSEAlgorithm(rawValue: $0.rawValue)
+                    }
+                    if !registrationRequest.supportedAlgorithms.isEmpty && requestedAlgorithms.isEmpty {
+                        await ticketStore.releaseClaim(ticketID: ticket.id)
+                        cancelSilently(code: .failed)
+                        return
+                    }
+                    let selectedAlgorithm = requestedAlgorithms.first ?? .es256
 
-                let credentialID = try SecureRandom.bytes(32)
-                let regResult = try Fido2Authenticator.register(
-                    RegistrationRequest(
-                        rpId: normalizedRPID,
-                        clientDataHash: registrationRequest.clientDataHash,
-                        credentialId: credentialID,
-                        algorithm: selectedAlgorithm,
-                        userVerified: false,
-                        backupEligible: true,
-                        backupState: true,
-                        signCount: 0
+                    let credentialID = try SecureRandom.bytes(32)
+                    let regResult = try Fido2Authenticator.register(
+                        RegistrationRequest(
+                            rpId: normalizedRPID,
+                            clientDataHash: registrationRequest.clientDataHash,
+                            credentialId: credentialID,
+                            algorithm: selectedAlgorithm,
+                            userVerified: false,
+                            backupEligible: true,
+                            backupState: true,
+                            signCount: 0
+                        )
                     )
-                )
 
-                var pkcs8Bytes = regResult.credentialKey.pkcs8Representation
-                defer { pkcs8Bytes.withUnsafeMutableBytes(SecureBytes.erase) }
-                let staged = StagedPasskeyRegistration(
-                    id: UUID().uuidString.lowercased(),
-                    accountID: activeLease.accountID,
-                    cipherID: ticket.cipherID,
-                    rpId: normalizedRPID,
-                    rpName: normalizedRPID,
-                    userName: identity.userName,
-                    userHandle: identity.userHandle,
-                    userDisplayName: identity.userName,
-                    credentialID: regResult.credentialId,
-                    algorithm: selectedAlgorithm.rawValue,
-                    pkcs8PrivateKeyBase64URL: Base64URL.encode(pkcs8Bytes),
-                    creationDate: Date()
-                )
+                    var pkcs8Bytes = regResult.credentialKey.pkcs8Representation
+                    defer { pkcs8Bytes.withUnsafeMutableBytes(SecureBytes.erase) }
+                    let staged = StagedPasskeyRegistration(
+                        id: UUID().uuidString.lowercased(),
+                        accountID: activeLease.accountID,
+                        cipherID: ticket.cipherID,
+                        rpId: normalizedRPID,
+                        rpName: normalizedRPID,
+                        userName: identity.userName,
+                        userHandle: identity.userHandle,
+                        userDisplayName: identity.userName,
+                        credentialID: regResult.credentialId,
+                        algorithm: selectedAlgorithm.rawValue,
+                        pkcs8PrivateKeyBase64URL: Base64URL.encode(pkcs8Bytes),
+                        creationDate: Date()
+                    )
 
-                // Durably stage via write-only ECIES public key BEFORE consuming the ticket or
-                // returning attestationObject so transient staging errors never burn the ticket.
-                let inbox = try await environment.makeEventInbox()
-                try await inbox.append(
-                    .passkeyRegistered(staged),
-                    lease: lease,
-                    expectedSessionID: activeLease.sessionID
-                )
-                await ticketStore.consume(ticketID: ticket.id)
+                    // Durably stage via write-only ECIES public key BEFORE finalizing the atomic
+                    // claim or returning attestationObject; release the claim on transient failure.
+                    let inbox = try await environment.makeEventInbox()
+                    try await inbox.append(
+                        .passkeyRegistered(staged),
+                        lease: lease,
+                        expectedSessionID: activeLease.sessionID
+                    )
+                    await ticketStore.finalizeClaim(ticket: ticket)
 
-                let passkeyRecordID = CredentialRecordIdentifier.encode(
-                    accountID: activeLease.accountID,
-                    cipherID: ticket.cipherID,
-                    kind: .passkey,
-                    serviceIdentifier: normalizedRPID,
-                    user: identity.userName
-                )
-                await Self.publishSavedPasskeyIdentityBestEffort(
-                    relyingParty: normalizedRPID,
-                    userName: identity.userName,
-                    userHandle: identity.userHandle,
-                    credentialID: regResult.credentialId,
-                    recordIdentifier: passkeyRecordID
-                )
+                    let passkeyRecordID = CredentialRecordIdentifier.encode(
+                        accountID: activeLease.accountID,
+                        cipherID: ticket.cipherID,
+                        kind: .passkey,
+                        serviceIdentifier: normalizedRPID,
+                        user: identity.userName
+                    )
+                    await Self.publishSavedPasskeyIdentityBestEffort(
+                        relyingParty: normalizedRPID,
+                        userName: identity.userName,
+                        userHandle: identity.userHandle,
+                        credentialID: regResult.credentialId,
+                        recordIdentifier: passkeyRecordID
+                    )
 
-                let credential = ASPasskeyRegistrationCredential(
-                    relyingParty: identity.relyingPartyIdentifier,
-                    clientDataHash: registrationRequest.clientDataHash,
-                    credentialID: regResult.credentialId,
-                    attestationObject: regResult.attestationObject
-                )
-                await extensionContext.completeRegistrationRequest(using: credential)
+                    let credential = ASPasskeyRegistrationCredential(
+                        relyingParty: identity.relyingPartyIdentifier,
+                        clientDataHash: registrationRequest.clientDataHash,
+                        credentialID: regResult.credentialId,
+                        attestationObject: regResult.attestationObject
+                    )
+                    await extensionContext.completeRegistrationRequest(using: credential)
+                } catch {
+                    await ticketStore.releaseClaim(ticketID: ticket.id)
+                    cancelSilently(code: .failed)
+                }
             } catch {
                 cancelSilently(code: .failed)
             }
@@ -759,11 +777,15 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
             onSelect: { [weak self] candidate in self?.handleSelection(candidate) },
             onCancel: { [weak self] in
                 guard let self else { return }
-                Task { await self.environment.lockAndReset() }
-                self.extensionContext.cancelRequest(withError: NSError(
-                    domain: ASExtensionErrorDomain,
-                    code: ASExtensionError.userCanceled.rawValue
-                ))
+                self.searchTask?.cancel()
+                self.activeTask?.cancel()
+                Task { @MainActor in
+                    await self.environment.lockAndReset()
+                    self.extensionContext.cancelRequest(withError: NSError(
+                        domain: ASExtensionErrorDomain,
+                        code: ASExtensionError.userCanceled.rawValue
+                    ))
+                }
             }
         )
         let rootView = AutoFillPickerContainerView(
@@ -815,7 +837,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         let code: ASExtensionError.Code
         if let readerError = error as? VaultReaderError {
             switch readerError {
-            case .biometricUnavailable, .leaseRevoked, .locked:
+            case .biometricUnavailable, .leaseRevoked, .locked, .snapshotUpgradeRequired:
                 code = .userInteractionRequired
             case .notFound, .invalidRecordIdentifier:
                 code = .credentialIdentityNotFound

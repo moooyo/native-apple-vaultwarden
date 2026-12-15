@@ -254,7 +254,7 @@ struct AutoFillCapabilitiesCoreTests {
         #expect(preservedNewer.discoverable == "true")
 
         // Inbox is cleanly acknowledged & empty.
-        let remaining = try await harness.eventInbox.pendingSnapshot(
+        let remaining = try await harness.eventInbox.inspectPendingSnapshot(
             accountID: account.id,
             keyring: harness.keyring
         )
@@ -310,7 +310,6 @@ struct AutoFillCapabilitiesCoreTests {
                 username: "alice-updated@existing.example",
                 password: "RotatedPassword!222"
             )),
-            keyring: harness.keyring,
             lease: harness.autoFillLease,
             expectedSessionID: leaseRecord.sessionID
         )
@@ -327,7 +326,6 @@ struct AutoFillCapabilitiesCoreTests {
                 username: "alice@brandnew.example",
                 password: "CreatedPassword!333"
             )),
-            keyring: harness.keyring,
             lease: harness.autoFillLease,
             expectedSessionID: leaseRecord.sessionID
         )
@@ -379,7 +377,7 @@ struct AutoFillCapabilitiesCoreTests {
         #expect(snapshot.summaries.contains { $0.name == "Aged Draft Site" })
         #expect(!snapshot.summaries.contains { $0.name == "Fresh Draft Site" })
 
-        let remaining = try await harness.eventInbox.pendingSnapshot(
+        let remaining = try await harness.eventInbox.inspectPendingSnapshot(
             accountID: account.id,
             keyring: harness.keyring
         )

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Shared ABA session, kernel boot-session (`kern.bootsessionuuid`), and sleep-advancing
@@ -66,14 +67,17 @@ public struct MonotonicSessionFence: Codable, Sendable, Equatable {
 
 /// Monotonic per-account anti-rollback watermark store for immutable `.ovsnap` AutoFill
 /// snapshots. Backed by shared Data Protection Keychain (`KeychainBridge`) in production
+/// (using isolated per-account key `openvault.autofill-snapshot.watermark.v2|<accountTag>`)
 /// or an in-memory map for isolated unit tests.
 ///
-/// Guarantees that deleting the `<AppGroup>/snapshots/<accountTag>/current` pointer file
-/// or rewriting it to a prior `snap-<G>.ovsnap` file can never reset the generation counter
-/// or trick `AutoFillSnapshotStore.openSnapshot` into accepting a rolled-back snapshot.
+/// Guarantees that deleting `<AppGroup>/snapshots/<accountTag>/snapshot.ovsnap` or replacing it
+/// with an older authentic snapshot file can never reset the generation counter or trick
+/// `AutoFillSnapshotStore.openSnapshot` into accepting a rolled-back snapshot.
 public actor SnapshotGenerationWatermarkStore {
+    public static let keyPrefix = "openvault.autofill-snapshot.watermark.v2|"
+
     private struct StoredWatermark: Codable, Sendable {
-        static let currentVersion = 1
+        static let currentVersion = 2
         let version: Int
         let minimumGeneration: UInt64
     }
@@ -91,11 +95,18 @@ public actor SnapshotGenerationWatermarkStore {
         self.keychain = nil
     }
 
+    /// Deterministic Keychain generic-password account key for `accountID`'s anti-rollback watermark.
+    public static func keychainAccount(for accountID: String) -> String {
+        let digest = SHA256.hash(data: Data("OpenVault.AutoFillSnapshot.AccountTag.v1:\(accountID)".utf8))
+        let tagHex = digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+        return "\(keyPrefix)\(tagHex)"
+    }
+
     /// Returns the highest published snapshot generation recorded for `accountID`, or `0` if no
     /// watermark has ever been persisted.
     ///
-    /// Fails closed by throwing on Keychain read errors or corrupt/tampered watermark payloads
-    /// so rollback enforcement can never silently degrade to `0` on a cold AutoFill extension.
+    /// Fails closed by propagating all non-`.notFound` Keychain errors and throwing on corrupt
+    /// payloads so rollback enforcement can never silently degrade to `0` on a cold AutoFill extension.
     public func minimumGeneration(for accountID: String) async throws -> UInt64 {
         guard !accountID.isEmpty else {
             throw SecurityBridgeError.invalidHandoffEnvelope
@@ -121,8 +132,8 @@ public actor SnapshotGenerationWatermarkStore {
         return best
     }
 
-    /// Monotonically advances the minimum accepted snapshot generation for `accountID`
-    /// to `max(existing, generation)`.
+    /// Authoritatively reads Keychain and monotonically advances the minimum accepted snapshot
+    /// generation for `accountID` to `max(storedKeychain, inMemory, generation)`.
     public func advanceMinimumGeneration(_ generation: UInt64, for accountID: String) async throws {
         guard !accountID.isEmpty else {
             throw SecurityBridgeError.invalidHandoffEnvelope
@@ -169,10 +180,6 @@ public actor SnapshotGenerationWatermarkStore {
         if let keychain {
             try? await keychain.removeSecret(account: Self.keychainAccount(for: accountID))
         }
-    }
-
-    private static func keychainAccount(for accountID: String) -> String {
-        "openvault.autofill-snapshot.watermark|\(accountID)"
     }
 
     private static func decode(_ data: Data) -> StoredWatermark? {

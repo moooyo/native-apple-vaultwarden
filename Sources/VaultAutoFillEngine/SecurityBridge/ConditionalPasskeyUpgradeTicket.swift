@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import VaultPrimitives
 
@@ -44,55 +45,87 @@ public struct ConditionalPasskeyUpgradeTicket: Codable, Sendable, Equatable {
     }
 }
 
-/// Result of attempting to consume a `ConditionalPasskeyUpgradeTicket` for an incoming
-/// background conditional passkey registration request.
+/// Result of attempting to validate, claim, or consume a `ConditionalPasskeyUpgradeTicket`
+/// for an incoming background conditional passkey registration request.
 public enum ConditionalPasskeyTicketConsumption: Sendable, Equatable {
-    /// Ticket matched every security invariant and was atomically consumed.
+    /// Ticket matched every security invariant (and was atomically claimed/consumed).
     case matched(ConditionalPasskeyUpgradeTicket)
     /// Request's `excludedCredentials` intersected a known credential on this relying party.
     case matchedExcludedCredential
-    /// No valid matching ticket existed (missing, expired, rebooted, wrong account/session/RP/user).
+    /// No valid unclaimed matching ticket existed (missing, claimed, expired, rebooted, wrong account/session/RP/user).
     case rejected
 }
 
-private struct ConditionalPasskeyTicketEnvelope: Codable, Sendable, Equatable {
-    static let currentVersion = 2
+private struct StoredConditionalTicket: Codable, Sendable, Equatable {
+    static let currentVersion = 3
 
     let version: Int
-    var tickets: [ConditionalPasskeyUpgradeTicket]
+    let ticket: ConditionalPasskeyUpgradeTicket
 }
 
-/// Shared-Keychain store managing up to `maximumActiveTickets` concurrent
-/// `ConditionalPasskeyUpgradeTicket` records keyed by `(accountID, registrableDomain)`.
+private struct StoredTicketClaim: Codable, Sendable, Equatable {
+    static let currentVersion = 3
+
+    let version: Int
+    let ticketID: UUID
+    let claimedAtMonotonicUptime: TimeInterval
+}
+
+/// Race-free shared-Keychain store managing per-`(accountID, registrableDomain)`
+/// `ConditionalPasskeyUpgradeTicket` records using isolated Keychain keys
+/// (`openvault.autofill.cond-ticket.v3|<accountTag>|<domainTag>`) and an atomic `SecItemAdd`
+/// claim key (`openvault.autofill.cond-ticket-claim.v3|<ticketUUID>`) preventing concurrent
+/// double-spend across processes or tasks.
 ///
 /// Enforces monotonic uptime TTL (immune to wall-clock rollback), kernel boot-session
-/// binding (`kern.bootsessionuuid`), single-use consumption (deferred until durable inbox
-/// staging succeeds when using `validateMatching` + `consume(ticketID:)`), and WebAuthn
-/// RP ID hierarchy validation. Stores strictly non-secret metadata.
+/// binding (`kern.bootsessionuuid`), single-use linearizable claim (`claimMatching` ->
+/// `finalizeClaim` / `releaseClaim`), and WebAuthn RP ID hierarchy validation.
 public actor ConditionalPasskeyUpgradeTicketStore {
     public static let defaultLifetime: TimeInterval = 180
     public static let maximumActiveTickets: Int = 4
+    public static let ticketKeyPrefix = "openvault.autofill.cond-ticket.v3|"
+    public static let claimKeyPrefix = "openvault.autofill.cond-ticket-claim.v3|"
 
     private let keychain: KeychainBridge
-    private let keychainAccount: String
     private let monotonicUptime: @Sendable () -> TimeInterval
     private let bootSessionID: @Sendable () -> String
 
     public init(
         keychain: KeychainBridge,
-        keychainAccount: String = OpenVaultConstants.KeychainAccount.conditionalPasskeyUpgradeTicket,
         monotonicUptime: @escaping @Sendable () -> TimeInterval = { SystemMonotonicClock.continuousSeconds() },
         bootSessionID: @escaping @Sendable () -> String = { SystemBootSession.currentID() }
     ) {
         self.keychain = keychain
-        self.keychainAccount = keychainAccount
         self.monotonicUptime = monotonicUptime
         self.bootSessionID = bootSessionID
     }
 
+    public static func accountTag(for accountID: String) -> String {
+        let digest = SHA256.hash(data: Data("OpenVault.ConditionalTicket.AccountTag.v1:\(accountID)".utf8))
+        return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
+    public static func domainTag(for registrableDomain: String) -> String {
+        let normalized = registrableDomain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let digest = SHA256.hash(data: Data("OpenVault.ConditionalTicket.DomainTag.v1:\(normalized)".utf8))
+        return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
+    public static func ticketAccountKey(accountID: String, registrableDomain: String) -> String {
+        "\(ticketKeyPrefix)\(accountTag(for: accountID))|\(domainTag(for: registrableDomain))"
+    }
+
+    public static func claimAccountKey(for ticketID: UUID) -> String {
+        "\(claimKeyPrefix)\(ticketID.uuidString.lowercased())"
+    }
+
+    private static func accountKeyPrefix(for accountID: String) -> String {
+        "\(ticketKeyPrefix)\(accountTag(for: accountID))|"
+    }
+
     /// Issues (or replaces for the same `(accountID, registrableDomain)`) a conditional passkey
-    /// upgrade ticket while retaining up to `maximumActiveTickets` active tickets across
-    /// concurrent tabs and accounts.
+    /// upgrade ticket in its isolated Keychain item while retaining up to `maximumActiveTickets`
+    /// active tickets per account across concurrent tabs.
     @discardableResult
     public func issue(
         accountID: String,
@@ -132,61 +165,204 @@ public actor ConditionalPasskeyUpgradeTicketStore {
             expiresAtMonotonicUptime: now + lifetime
         )
 
-        var active = pruneExpiredTickets(
-            await loadTickets(),
-            currentBoot: currentBoot,
-            now: now
+        let targetKey = Self.ticketAccountKey(
+            accountID: accountID,
+            registrableDomain: normalizedDomain.registrableDomain
         )
-        // Replace any existing ticket for the same (accountID, registrableDomain).
-        active.removeAll {
-            $0.accountID == ticket.accountID
-                && $0.registrableDomain.lowercased() == ticket.registrableDomain.lowercased()
-        }
-        active.append(ticket)
-        if active.count > Self.maximumActiveTickets {
-            active.sort { $0.issuedAtMonotonicUptime < $1.issuedAtMonotonicUptime }
-            active.removeFirst(active.count - Self.maximumActiveTickets)
-        }
+        let stored = StoredConditionalTicket(version: StoredConditionalTicket.currentVersion, ticket: ticket)
+        let encoded = try JSONEncoder().encode(stored)
+        try await keychain.setSecret(encoded, account: targetKey, biometryGated: false)
 
-        try await saveTickets(active)
+        // Best-effort prune expired & excess tickets for this account without touching other accounts.
+        await pruneExcessTickets(for: accountID, currentBoot: currentBoot, now: now, keepTicketID: ticket.id)
+
         return ticket
     }
 
-    /// Clears all stored conditional upgrade tickets (called on global `lockAll()` or full teardown).
+    /// Clears all stored conditional upgrade tickets and claims across every account.
     public func clear() async {
-        try? await keychain.removeSecret(account: keychainAccount)
+        if let ticketKeys = try? await keychain.listAccounts(prefix: Self.ticketKeyPrefix) {
+            for key in ticketKeys {
+                try? await keychain.removeSecret(account: key)
+            }
+        }
+        if let claimKeys = try? await keychain.listAccounts(prefix: Self.claimKeyPrefix) {
+            for key in claimKeys {
+                try? await keychain.removeSecret(account: key)
+            }
+        }
     }
 
-    /// Clears ONLY conditional upgrade tickets belonging to `accountID`, leaving other accounts'
-    /// pending upgrade tickets untouched.
+    /// Clears ONLY conditional upgrade tickets (and any active claims) belonging to `accountID`,
+    /// leaving other accounts' pending upgrade tickets untouched.
     public func clear(accountID: String) async {
         guard !accountID.isEmpty else { return }
-        let existing = await loadTickets()
-        let remaining = existing.filter { $0.accountID != accountID }
-        guard remaining.count != existing.count else { return }
-        if remaining.isEmpty {
-            try? await keychain.removeSecret(account: keychainAccount)
-        } else {
-            try? await saveTickets(remaining)
+        guard let keys = try? await keychain.listAccounts(prefix: Self.accountKeyPrefix(for: accountID)) else {
+            return
+        }
+        for key in keys {
+            if let raw = try? await keychain.getSecret(account: key),
+               let decoded = Self.decodeTicket(raw) {
+                try? await keychain.removeSecret(account: Self.claimAccountKey(for: decoded.id))
+            }
+            try? await keychain.removeSecret(account: key)
         }
     }
 
-    /// Removes a specific consumed ticket by its `ticketID` (typically invoked only AFTER
-    /// `AutoFillEventInbox.append` succeeds so transient staging failures do not burn the ticket).
+    // MARK: - Atomic Single-Spend Claim Protocol
+
+    /// Atomically claims a matching valid ticket via `SecItemAdd` on
+    /// `openvault.autofill.cond-ticket-claim.v3|<ticketUUID>`, guaranteeing at most ONE
+    /// concurrent caller can win a given ticket.
+    ///
+    /// On `.matched(ticket)`, the caller MUST call `finalizeClaim(ticket:)` after durable inbox
+    /// staging succeeds, or `releaseClaim(ticketID:)` if staging fails transiently.
+    public func claimMatching(
+        accountID: String,
+        sessionID: UUID,
+        rpID: String,
+        userName: String,
+        excludedCredentialIDs: [Data]
+    ) async -> ConditionalPasskeyTicketConsumption {
+        guard !accountID.isEmpty,
+              let normalizedRequestedRP = BlindIndex.normalizeRPID(rpID) else {
+            return .rejected
+        }
+        let normalizedUser = userName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalizedUser.isEmpty else {
+            return .rejected
+        }
+
+        let currentBoot = bootSessionID()
+        let now = monotonicUptime()
+        let candidates = await loadValidTickets(for: accountID, currentBoot: currentBoot, now: now)
+        guard !candidates.isEmpty else { return .rejected }
+
+        // Prefer the most recently issued matching ticket.
+        let matching = candidates
+            .filter { entry in
+                entry.ticket.accountID == accountID
+                    && entry.ticket.sessionID == sessionID
+                    && Self.isRequestedRPID(normalizedRequestedRP, compatibleWith: entry.ticket)
+                    && entry.ticket.username.lowercased() == normalizedUser
+            }
+            .sorted { $0.ticket.issuedAtMonotonicUptime > $1.ticket.issuedAtMonotonicUptime }
+
+        let requestedExcluded = Set(excludedCredentialIDs.filter { !$0.isEmpty })
+
+        for entry in matching {
+            let ticket = entry.ticket
+            let claimKey = Self.claimAccountKey(for: ticket.id)
+            let claimRecord = StoredTicketClaim(
+                version: StoredTicketClaim.currentVersion,
+                ticketID: ticket.id,
+                claimedAtMonotonicUptime: now
+            )
+            guard let claimData = try? JSONEncoder().encode(claimRecord) else {
+                continue
+            }
+
+            // Kernel-atomic SecItemAdd (`addSecret`): throws `.duplicate` if any other process or task
+            // already claimed this ticket.
+            do {
+                try await keychain.addSecret(claimData, account: claimKey, biometryGated: false)
+            } catch SecurityBridgeError.duplicate {
+                continue
+            } catch {
+                return .rejected
+            }
+
+            // Re-verify the ticket key still holds the exact same ticket UUID so a late reader
+            // racing with `finalizeClaim` cannot claim a ticket whose deletion already finished.
+            let stillPresent: Bool
+            if let currentRaw = try? await keychain.getSecret(account: entry.key),
+               let currentTicket = Self.decodeTicket(currentRaw),
+               currentTicket.id == ticket.id {
+                stillPresent = true
+            } else {
+                stillPresent = false
+            }
+            guard stillPresent else {
+                try? await keychain.removeSecret(account: claimKey)
+                continue
+            }
+
+            let existingSet = Set(ticket.existingCredentialIDs)
+            if !existingSet.isDisjoint(with: requestedExcluded) {
+                await finalizeClaim(ticket: ticket)
+                return .matchedExcludedCredential
+            }
+            return .matched(ticket)
+        }
+
+        return .rejected
+    }
+
+    /// Atomically claims a matching valid ticket across all currently active leased accounts.
+    public func claimMatchingAcrossLeases(
+        leases: [AutoFillLeaseRecord],
+        rpID: String,
+        userName: String,
+        excludedCredentialIDs: [Data]
+    ) async -> (lease: AutoFillLeaseRecord, consumption: ConditionalPasskeyTicketConsumption)? {
+        for lease in leases {
+            let result = await claimMatching(
+                accountID: lease.accountID,
+                sessionID: lease.sessionID,
+                rpID: rpID,
+                userName: userName,
+                excludedCredentialIDs: excludedCredentialIDs
+            )
+            switch result {
+            case .matched, .matchedExcludedCredential:
+                return (lease, result)
+            case .rejected:
+                continue
+            }
+        }
+        return nil
+    }
+
+    /// Completes single-use consumption of a claimed ticket by deleting its ticket Keychain item
+    /// first (only if it still matches `ticket.id`) and then releasing its claim key.
+    public func finalizeClaim(ticket: ConditionalPasskeyUpgradeTicket) async {
+        let key = Self.ticketAccountKey(
+            accountID: ticket.accountID,
+            registrableDomain: ticket.registrableDomain
+        )
+        if let raw = try? await keychain.getSecret(account: key),
+           let current = Self.decodeTicket(raw),
+           current.id == ticket.id {
+            try? await keychain.removeSecret(account: key)
+        }
+        try? await keychain.removeSecret(account: Self.claimAccountKey(for: ticket.id))
+    }
+
+    /// Releases an in-flight claim without deleting the underlying ticket (called when
+    /// `AutoFillEventInbox.append` or FIDO2 registration fails transiently before completion).
+    public func releaseClaim(ticketID: UUID) async {
+        try? await keychain.removeSecret(account: Self.claimAccountKey(for: ticketID))
+    }
+
+    // MARK: - Validation & Convenience Consumption
+
+    /// Removes a specific ticket by its `ticketID`.
     public func consume(ticketID: UUID) async {
-        let existing = await loadTickets()
-        let remaining = existing.filter { $0.id != ticketID }
-        guard remaining.count != existing.count else { return }
-        if remaining.isEmpty {
-            try? await keychain.removeSecret(account: keychainAccount)
-        } else {
-            try? await saveTickets(remaining)
+        if let keys = try? await keychain.listAccounts(prefix: Self.ticketKeyPrefix) {
+            for key in keys {
+                if let raw = try? await keychain.getSecret(account: key),
+                   let decoded = Self.decodeTicket(raw),
+                   decoded.id == ticketID {
+                    try? await keychain.removeSecret(account: key)
+                    break
+                }
+            }
         }
+        try? await keychain.removeSecret(account: Self.claimAccountKey(for: ticketID))
     }
 
-    /// Validates whether a stored ticket authorizes a conditional passkey registration for
-    /// `(accountID, sessionID, rpID, userName)` WITHOUT removing a matched ticket yet.
-    /// Evicts expired/reboot-invalidated tickets immediately.
+    /// Validates whether an unclaimed valid ticket authorizes a conditional passkey registration
+    /// WITHOUT removing a matched ticket yet. Evicts expired/reboot-invalidated tickets immediately.
     public func validateMatching(
         accountID: String,
         sessionID: UUID,
@@ -194,18 +370,45 @@ public actor ConditionalPasskeyUpgradeTicketStore {
         userName: String,
         excludedCredentialIDs: [Data]
     ) async -> ConditionalPasskeyTicketConsumption {
-        await evaluateMatching(
-            accountID: accountID,
-            sessionID: sessionID,
-            rpID: rpID,
-            userName: userName,
-            excludedCredentialIDs: excludedCredentialIDs,
-            consumeImmediately: false
-        )
+        guard !accountID.isEmpty,
+              let normalizedRequestedRP = BlindIndex.normalizeRPID(rpID) else {
+            return .rejected
+        }
+        let normalizedUser = userName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalizedUser.isEmpty else {
+            return .rejected
+        }
+
+        let currentBoot = bootSessionID()
+        let now = monotonicUptime()
+        let candidates = await loadValidTickets(for: accountID, currentBoot: currentBoot, now: now)
+        let matching = candidates
+            .filter { entry in
+                entry.ticket.accountID == accountID
+                    && entry.ticket.sessionID == sessionID
+                    && Self.isRequestedRPID(normalizedRequestedRP, compatibleWith: entry.ticket)
+                    && entry.ticket.username.lowercased() == normalizedUser
+            }
+            .sorted { $0.ticket.issuedAtMonotonicUptime > $1.ticket.issuedAtMonotonicUptime }
+
+        let requestedExcluded = Set(excludedCredentialIDs.filter { !$0.isEmpty })
+
+        for entry in matching {
+            let ticket = entry.ticket
+            if (try? await keychain.getSecret(account: Self.claimAccountKey(for: ticket.id))) != nil {
+                continue
+            }
+            let existingSet = Set(ticket.existingCredentialIDs)
+            if !existingSet.isDisjoint(with: requestedExcluded) {
+                await finalizeClaim(ticket: ticket)
+                return .matchedExcludedCredential
+            }
+            return .matched(ticket)
+        }
+        return .rejected
     }
 
-    /// Validates across all currently active leased accounts so background conditional passkey
-    /// upgrades succeed even when the user filled a password from a secondary signed-in account.
+    /// Validates across all currently active leased accounts.
     public func validateMatchingAcrossLeases(
         leases: [AutoFillLeaseRecord],
         rpID: String,
@@ -230,7 +433,7 @@ public actor ConditionalPasskeyUpgradeTicketStore {
         return nil
     }
 
-    /// Validates and atomically consumes the matching ticket in a single step.
+    /// Atomically claims and finalizes the matching ticket in a single step.
     public func consumeMatching(
         accountID: String,
         sessionID: UUID,
@@ -238,14 +441,17 @@ public actor ConditionalPasskeyUpgradeTicketStore {
         userName: String,
         excludedCredentialIDs: [Data]
     ) async -> ConditionalPasskeyTicketConsumption {
-        await evaluateMatching(
+        let claimed = await claimMatching(
             accountID: accountID,
             sessionID: sessionID,
             rpID: rpID,
             userName: userName,
-            excludedCredentialIDs: excludedCredentialIDs,
-            consumeImmediately: true
+            excludedCredentialIDs: excludedCredentialIDs
         )
+        if case .matched(let ticket) = claimed {
+            await finalizeClaim(ticket: ticket)
+        }
+        return claimed
     }
 
     /// Verifies that the requested WebAuthn `rpID` is a valid relying party for the host
@@ -275,67 +481,25 @@ public actor ConditionalPasskeyUpgradeTicketStore {
 
     // MARK: - Private Helpers
 
-    private func evaluateMatching(
-        accountID: String,
-        sessionID: UUID,
-        rpID: String,
-        userName: String,
-        excludedCredentialIDs: [Data],
-        consumeImmediately: Bool
-    ) async -> ConditionalPasskeyTicketConsumption {
-        let loaded = await loadTickets()
-        guard !loaded.isEmpty else { return .rejected }
-
-        let currentBoot = bootSessionID()
-        let now = monotonicUptime()
-        var validTickets = pruneExpiredTickets(loaded, currentBoot: currentBoot, now: now)
-        let didPrune = validTickets.count != loaded.count
-
-        guard let normalizedRequestedRP = BlindIndex.normalizeRPID(rpID) else {
-            if didPrune { await persistPruned(validTickets) }
-            return .rejected
-        }
-        let normalizedUser = userName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !normalizedUser.isEmpty else {
-            if didPrune { await persistPruned(validTickets) }
-            return .rejected
-        }
-
-        // Prefer the most recently issued matching ticket.
-        guard let matchedIndex = validTickets.lastIndex(where: { ticket in
-            ticket.accountID == accountID
-                && ticket.sessionID == sessionID
-                && Self.isRequestedRPID(normalizedRequestedRP, compatibleWith: ticket)
-                && ticket.username.lowercased() == normalizedUser
-        }) else {
-            if didPrune { await persistPruned(validTickets) }
-            return .rejected
-        }
-
-        let ticket = validTickets[matchedIndex]
-        let existingSet = Set(ticket.existingCredentialIDs)
-        let requestedExcluded = Set(excludedCredentialIDs.filter { !$0.isEmpty })
-        let isExcluded = !existingSet.isDisjoint(with: requestedExcluded)
-
-        if consumeImmediately || isExcluded {
-            validTickets.remove(at: matchedIndex)
-            await persistPruned(validTickets)
-        } else if didPrune {
-            await persistPruned(validTickets)
-        }
-
-        if isExcluded {
-            return .matchedExcludedCredential
-        }
-        return .matched(ticket)
-    }
-
-    private func pruneExpiredTickets(
-        _ tickets: [ConditionalPasskeyUpgradeTicket],
+    private func loadValidTickets(
+        for accountID: String,
         currentBoot: String,
         now: TimeInterval
-    ) -> [ConditionalPasskeyUpgradeTicket] {
-        tickets.filter { ticket in
+    ) async -> [(key: String, ticket: ConditionalPasskeyUpgradeTicket)] {
+        guard let keys = try? await keychain.listAccounts(prefix: Self.accountKeyPrefix(for: accountID)) else {
+            return []
+        }
+        var valid: [(key: String, ticket: ConditionalPasskeyUpgradeTicket)] = []
+        valid.reserveCapacity(keys.count)
+
+        for key in keys {
+            guard let raw = try? await keychain.getSecret(account: key) else {
+                continue
+            }
+            guard let ticket = Self.decodeTicket(raw) else {
+                try? await keychain.removeSecret(account: key)
+                continue
+            }
             let fence = MonotonicSessionFence(
                 accountID: ticket.accountID,
                 sessionID: ticket.sessionID,
@@ -343,39 +507,46 @@ public actor ConditionalPasskeyUpgradeTicketStore {
                 issuedAtMonotonicUptime: ticket.issuedAtMonotonicUptime,
                 expiresAtMonotonicUptime: ticket.expiresAtMonotonicUptime
             )
-            return fence.evaluate(
+            if fence.evaluate(
                 expectedAccountID: ticket.accountID,
                 expectedSessionID: ticket.sessionID,
                 currentBootSessionID: currentBoot,
                 nowMonotonicUptime: now,
                 enforceBootAndUptime: true
-            ) == .valid
+            ) == .valid {
+                valid.append((key: key, ticket: ticket))
+            } else {
+                try? await keychain.removeSecret(account: key)
+                try? await keychain.removeSecret(account: Self.claimAccountKey(for: ticket.id))
+            }
+        }
+        return valid
+    }
+
+    private func pruneExcessTickets(
+        for accountID: String,
+        currentBoot: String,
+        now: TimeInterval,
+        keepTicketID: UUID
+    ) async {
+        var valid = await loadValidTickets(for: accountID, currentBoot: currentBoot, now: now)
+        guard valid.count > Self.maximumActiveTickets else { return }
+        valid.sort { $0.ticket.issuedAtMonotonicUptime < $1.ticket.issuedAtMonotonicUptime }
+        let excess = valid.count - Self.maximumActiveTickets
+        var removed = 0
+        for entry in valid where entry.ticket.id != keepTicketID {
+            if removed >= excess { break }
+            try? await keychain.removeSecret(account: entry.key)
+            try? await keychain.removeSecret(account: Self.claimAccountKey(for: entry.ticket.id))
+            removed += 1
         }
     }
 
-    private func loadTickets() async -> [ConditionalPasskeyUpgradeTicket] {
-        guard let data = try? await keychain.getSecret(account: keychainAccount),
-              let envelope = try? JSONDecoder().decode(ConditionalPasskeyTicketEnvelope.self, from: data),
-              envelope.version == ConditionalPasskeyTicketEnvelope.currentVersion else {
-            return []
+    private static func decodeTicket(_ data: Data) -> ConditionalPasskeyUpgradeTicket? {
+        guard let stored = try? JSONDecoder().decode(StoredConditionalTicket.self, from: data),
+              stored.version == StoredConditionalTicket.currentVersion else {
+            return nil
         }
-        return envelope.tickets
-    }
-
-    private func saveTickets(_ tickets: [ConditionalPasskeyUpgradeTicket]) async throws {
-        let envelope = ConditionalPasskeyTicketEnvelope(
-            version: ConditionalPasskeyTicketEnvelope.currentVersion,
-            tickets: tickets
-        )
-        let data = try JSONEncoder().encode(envelope)
-        try await keychain.setSecret(data, account: keychainAccount, biometryGated: false)
-    }
-
-    private func persistPruned(_ tickets: [ConditionalPasskeyUpgradeTicket]) async {
-        if tickets.isEmpty {
-            try? await keychain.removeSecret(account: keychainAccount)
-        } else {
-            try? await saveTickets(tickets)
-        }
+        return stored.ticket
     }
 }

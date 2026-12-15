@@ -4,9 +4,13 @@ import VaultPrimitives
 extension VaultReader {
     // MARK: - WebAuthn Passkey Assertion & Registration
 
-    /// Signs a WebAuthn assertion for `(rpID, credentialID, recordIdentifier)`, checking
-    /// blind-indexed SQLCipher rows first and seamlessly falling back to un-drained
-    /// `PasskeyRegistrationHandoff` entries.
+    /// Signs a WebAuthn assertion for `(rpID, credentialID, recordIdentifier)` using O(log N)
+    /// `.ovsnap` v5 blind-index lookups (`idx_cred_id` 0x0014 / `idx_rp_id` 0x0013), decrypting
+    /// strictly the single matched cipher blob (`0x0030`), and seamlessly falling back to
+    /// un-drained `AutoFillEventInbox` registrations.
+    ///
+    /// Fails closed on pending `signCount` reads (when `dbSignCount > 0`) and on staging
+    /// `nextSignCount > 0` so a monotonic WebAuthn counter can never silently regress.
     public func assertPasskey(
         recordIdentifier: String?,
         rpID: String,
@@ -16,6 +20,7 @@ extension VaultReader {
     ) async throws -> FilledPasskeyAssertion {
         let session = try await requireActiveSession()
         let accountID = session.accountID
+        let snapshot = try requireSnapshot()
 
         guard let normalizedRPID = BlindIndex.normalizeRPID(rpID),
               clientDataHash.count == 32 else {
@@ -28,48 +33,78 @@ extension VaultReader {
 
         var sawCandidateRejectedByRecordID = false
 
-        // 1. Lookup via blind-indexed SQLCipher rows (.credentialID first when provided, else .rpID).
-        let dbRows = try await fetchPasskeyCandidateRows(
-            accountID: accountID,
-            normalizedRPID: normalizedRPID,
-            credentialID: credentialID
-        )
+        // 1. O(log N) blind-index lookup (.credentialID first when provided, else .rpID).
+        let candidateLocators: [OVSnapRecordLocator]
+        do {
+            let rawLocators: [OVSnapRecordLocator]
+            if let credentialID, !credentialID.isEmpty {
+                rawLocators = try snapshot.lookupBlindIndex(.credentialID, key: credentialID)
+            } else {
+                rawLocators = try snapshot.lookupBlindIndex(.rpID, key: normalizedRPID)
+            }
+            candidateLocators = Self.deduplicateAndOrderByMetaPage(rawLocators)
+        } catch {
+            throw Self.mapStorageError(error)
+        }
 
-        for row in dbRows where row.type == CipherType.login.rawValue {
-            if row.reprompt != 0 {
-                if let metadata = await extractLoginDisplayMetadata(row: row, accountID: accountID) {
-                    var repromptMatched = false
-                    for pk in metadata.passkeys where pk.rpID == normalizedRPID {
-                        if let expectedCredID = credentialID, pk.credentialID != expectedCredID {
+        for locator in candidateLocators {
+            let display: OVSnapDisplayRecord
+            do {
+                display = try snapshot.displayRecord(at: locator)
+            } catch {
+                throw Self.mapStorageError(error)
+            }
+            guard display.type == CipherType.login.rawValue else { continue }
+
+            // Pre-filter against zero-secret display metadata before touching `0x0030` blob.
+            let displayHasMatch = display.passkeys.contains { pk in
+                guard pk.rpID == normalizedRPID else { return false }
+                if let expectedCredID = credentialID, !expectedCredID.isEmpty {
+                    return pk.credentialID == expectedCredID
+                }
+                return true
+            }
+            guard displayHasMatch else { continue }
+
+            if display.reprompt != 0 {
+                var repromptMatched = false
+                for pk in display.passkeys where pk.rpID == normalizedRPID {
+                    if let expectedCredID = credentialID, !expectedCredID.isEmpty, pk.credentialID != expectedCredID {
+                        continue
+                    }
+                    if let recordIdentifier {
+                        let candidateUsers = Self.candidatePasskeyUsers(
+                            passkeyUserName: pk.userName,
+                            passkeyDisplayName: pk.userDisplayName,
+                            loginUsername: display.username,
+                            title: display.title
+                        )
+                        let matchesRecord = Self.verifyPasskeyRecordIdentifier(
+                            recordIdentifier,
+                            accountID: accountID,
+                            expectedCipherID: display.id,
+                            normalizedRPID: normalizedRPID,
+                            candidateUsers: candidateUsers
+                        )
+                        if !matchesRecord {
+                            sawCandidateRejectedByRecordID = true
                             continue
                         }
-                        if let recordIdentifier {
-                            let candidateUsers = Self.candidatePasskeyUsers(
-                                passkeyUserName: pk.userName,
-                                passkeyDisplayName: pk.userDisplayName,
-                                loginUsername: metadata.username,
-                                title: metadata.title
-                            )
-                            let matchesRecord = Self.verifyPasskeyRecordIdentifier(
-                                recordIdentifier,
-                                accountID: accountID,
-                                expectedCipherID: row.id,
-                                normalizedRPID: normalizedRPID,
-                                candidateUsers: candidateUsers
-                            )
-                            if !matchesRecord {
-                                sawCandidateRejectedByRecordID = true
-                                continue
-                            }
-                        }
-                        repromptMatched = true
-                        break
                     }
-                    if repromptMatched {
-                        throw VaultReaderError.repromptRequired
-                    }
+                    repromptMatched = true
+                    break
+                }
+                if repromptMatched {
+                    throw VaultReaderError.repromptRequired
                 }
                 continue
+            }
+
+            let row: AutoFillSnapshotCipher
+            do {
+                row = try snapshot.blobRecord(at: locator)
+            } catch {
+                throw Self.mapStorageError(error)
             }
 
             guard let recordInput = Self.makeCipherRecordInput(from: row) else { continue }
@@ -94,7 +129,7 @@ extension VaultReader {
                       !passkeyCredID.isEmpty else {
                     continue
                 }
-                if let expectedCredID = credentialID, passkeyCredID != expectedCredID {
+                if let expectedCredID = credentialID, !expectedCredID.isEmpty, passkeyCredID != expectedCredID {
                     continue
                 }
 
@@ -131,8 +166,15 @@ extension VaultReader {
                     cipherID: row.id,
                     credentialID: passkeyCredID
                 )
-                let stagedSignCount = (try? await cachedPendingInboxSnapshot(accountID: accountID))?
-                    .passkeySignCounts[signCountKey] ?? 0
+                // Fail closed when `dbSignCount > 0` so an unreadable inbox can never cause counter reuse.
+                let stagedSignCount: UInt32
+                if dbSignCount > 0 {
+                    let inboxSnapshot = try await cachedPendingInboxSnapshot(accountID: accountID)
+                    stagedSignCount = inboxSnapshot.passkeySignCounts[signCountKey] ?? 0
+                } else {
+                    stagedSignCount = (try? await cachedPendingInboxSnapshot(accountID: accountID))?
+                        .passkeySignCounts[signCountKey] ?? 0
+                }
                 let effectiveSignCount = max(dbSignCount, stagedSignCount)
                 let assertion = try Self.signPasskeyAssertion(
                     rpID: normalizedRPID,
@@ -144,17 +186,13 @@ extension VaultReader {
                     userVerified: userVerified
                 )
                 if assertion.nextSignCount > 0 {
-                    let signCountEvent = StagedPasskeySignCount(
+                    try await stageSignCountOrFailClosed(
                         accountID: accountID,
                         cipherID: row.id,
                         credentialID: passkeyCredID,
-                        signCount: assertion.nextSignCount
+                        nextSignCount: assertion.nextSignCount,
+                        sessionID: session.sessionID
                     )
-                    try? await eventInbox.append(
-                        .passkeySignCount(signCountEvent),
-                        keyring: keyring
-                    )
-                    invalidateInboxCache()
                 }
                 return assertion
             }
@@ -168,7 +206,7 @@ extension VaultReader {
                   stagedRPID == normalizedRPID else {
                 continue
             }
-            if let expectedCredID = credentialID, staged.credentialID != expectedCredID {
+            if let expectedCredID = credentialID, !expectedCredID.isEmpty, staged.credentialID != expectedCredID {
                 continue
             }
 
@@ -222,17 +260,13 @@ extension VaultReader {
                 userVerified: userVerified
             )
             if assertion.nextSignCount > 0 {
-                let signCountEvent = StagedPasskeySignCount(
+                try await stageSignCountOrFailClosed(
                     accountID: accountID,
                     cipherID: backingCipherID,
                     credentialID: staged.credentialID,
-                    signCount: assertion.nextSignCount
+                    nextSignCount: assertion.nextSignCount,
+                    sessionID: session.sessionID
                 )
-                try? await eventInbox.append(
-                    .passkeySignCount(signCountEvent),
-                    keyring: keyring
-                )
-                invalidateInboxCache()
             }
             return assertion
         }
@@ -244,7 +278,7 @@ extension VaultReader {
     }
 
     /// Registers a new synced WebAuthn passkey, enforcing a complete `excludeCredentials` check
-    /// across ALL active vault items (via O(1) `.credentialID` blind index) AND pending handoff
+    /// across ALL active vault items (via O(log N) `.credentialID` blind index) AND pending handoff
     /// entries, and durably staging the encrypted credential BEFORE returning `attestationObject`.
     public func registerPasskey(
         rpID: String,
@@ -270,7 +304,6 @@ extension VaultReader {
             throw VaultReaderError.unsupportedAlgorithm
         }
 
-        // Complete excludeCredentials check across the entire SQLCipher DB and pending handoff queue.
         let excludedSet = Set(excludedCredentialIDs.filter { !$0.isEmpty })
         if !excludedSet.isEmpty {
             try await enforceExcludeCredentials(
@@ -326,11 +359,10 @@ extension VaultReader {
             creationDate: Date()
         )
 
-        // Stage durably BEFORE returning attestationObject to the Relying Party.
+        // Stage durably via host-provisioned write-only public key BEFORE returning attestationObject.
         do {
             try await eventInbox.append(
                 .passkeyRegistered(staged),
-                keyring: keyring,
                 lease: lease,
                 expectedSessionID: session.sessionID
             )
@@ -362,12 +394,8 @@ extension VaultReader {
     }
 
     /// Evaluates whether a login cipher that was just filled via biometrics is eligible for a
-    /// background conditional passkey upgrade (`SupportsConditionalPasskeyRegistration`).
-    ///
-    /// Returns `nil` when the login already has a passkey for this relying party (in SQLCipher
-    /// or pending handoff) or lacks a valid domain/username. Otherwise returns the non-secret
-    /// context (including all existing `credentialID`s for the RP hierarchy so background
-    /// registration can enforce complete `excludeCredentials` without opening SQLCipher).
+    /// background conditional passkey upgrade (`SupportsConditionalPasskeyRegistration`),
+    /// using O(log N) `.ovsnap` v5 blind-index lookups (`idx_cipher_id` & `idx_rp_id`).
     public func conditionalPasskeyUpgradeContext(
         cipherID: String,
         domain: String,
@@ -384,10 +412,10 @@ extension VaultReader {
         }
 
         let snapshot = try requireSnapshot()
-        guard let targetRow = try? snapshot.cipher(id: cipherID),
-              targetRow.type == CipherType.login.rawValue,
-              targetRow.edit,
-              targetRow.reprompt == 0 else {
+        guard let targetDisplay = try? snapshot.displayRecord(cipherID: cipherID),
+              targetDisplay.type == CipherType.login.rawValue,
+              targetDisplay.edit,
+              targetDisplay.reprompt == 0 else {
             return nil
         }
 
@@ -409,32 +437,36 @@ extension VaultReader {
         }
         let queriedRPIDSet = Set(queriedRPIDs)
 
-        // Require that the filled login actually owns a matching URI for `domain` (preventing
-        // cross-domain manual-search fills from attaching a passkey to an unrelated login) and
-        // does not already carry a passkey for this RP hierarchy.
-        guard let targetMeta = await extractLoginDisplayMetadata(row: targetRow, accountID: accountID),
-              Self.bestMatchingURI(
-                in: targetMeta.uris,
-                queryRaw: domain,
-                queryNormalized: normalizedDomain
-              ) != nil else {
+        // Require that the filled login owns a matching URI for `domain` and does not already
+        // carry a discoverable passkey for this RP hierarchy.
+        guard Self.bestMatchingURI(
+            in: Self.decryptedURIs(from: targetDisplay),
+            queryRaw: domain,
+            queryNormalized: normalizedDomain
+        ) != nil else {
             return nil
         }
-        let alreadyHasPasskey = targetMeta.passkeys.contains { pk in
+        let alreadyHasPasskey = targetDisplay.passkeys.contains { pk in
             pk.isDiscoverable && queriedRPIDSet.contains(pk.rpID)
         }
         if alreadyHasPasskey {
             return nil
         }
 
-        // Gather all existing credential IDs across active vault items and pending handoffs
-        // for this RP hierarchy so the background callback enforces complete excludeCredentials.
+        // Gather all existing credential IDs across active vault items (via O(log N) `idx_rp_id`)
+        // and pending handoffs for this RP hierarchy.
         var existingCredIDs = Set<Data>()
-
-        let loginEntries = (try? await allActiveLoginMetadata(accountID: accountID)) ?? []
-        for (_, metadata) in loginEntries {
-            for pk in metadata.passkeys where queriedRPIDSet.contains(pk.rpID) {
-                existingCredIDs.insert(pk.credentialID)
+        var rpLocators: [OVSnapRecordLocator] = []
+        for rp in queriedRPIDs {
+            if let hits = try? snapshot.lookupBlindIndex(.rpID, key: rp) {
+                rpLocators.append(contentsOf: hits)
+            }
+        }
+        for locator in Self.deduplicateAndOrderByMetaPage(rpLocators) {
+            if let display = try? snapshot.displayRecord(at: locator) {
+                for pk in display.passkeys where queriedRPIDSet.contains(pk.rpID) {
+                    existingCredIDs.insert(pk.credentialID)
+                }
             }
         }
 
@@ -446,7 +478,6 @@ extension VaultReader {
             }
             if staged.cipherID == cipherID
                 || staged.userName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == trimmedUser.lowercased() {
-                // Already has a staged passkey awaiting drain for this account/user.
                 return nil
             }
             existingCredIDs.insert(staged.credentialID)
@@ -462,31 +493,34 @@ extension VaultReader {
         )
     }
 
-    // MARK: - Passkey Lookup & ExcludeCredentials Helpers
+    // MARK: - Fail-Closed SignCount & ExcludeCredentials Helpers
 
-    private func fetchPasskeyCandidateRows(
+    private func stageSignCountOrFailClosed(
         accountID: String,
-        normalizedRPID: String,
-        credentialID: Data?
-    ) async throws -> [AutoFillSnapshotCipher] {
-        let loginEntries = try await allActiveLoginMetadata(accountID: accountID)
-        var rows: [AutoFillSnapshotCipher] = []
-        var seenIDs = Set<String>()
-
-        for (row, metadata) in loginEntries {
-            let matched = metadata.passkeys.contains { pk in
-                guard pk.rpID == normalizedRPID else { return false }
-                if let credentialID, !credentialID.isEmpty {
-                    return pk.credentialID == credentialID
-                }
-                return true
-            }
-            if matched, seenIDs.insert(row.id).inserted {
-                rows.append(row)
-            }
+        cipherID: String,
+        credentialID: Data,
+        nextSignCount: UInt32,
+        sessionID: UUID
+    ) async throws {
+        let signCountEvent = StagedPasskeySignCount(
+            accountID: accountID,
+            cipherID: cipherID,
+            credentialID: credentialID,
+            signCount: nextSignCount
+        )
+        do {
+            try await eventInbox.append(
+                .passkeySignCount(signCountEvent),
+                lease: lease,
+                expectedSessionID: sessionID
+            )
+            invalidateInboxCache()
+        } catch SecurityBridgeError.authenticationFailed {
+            await lock()
+            throw VaultReaderError.leaseRevoked
+        } catch {
+            throw VaultReaderError.storageError(LogRedaction.redact(String(describing: error)))
         }
-
-        return rows
     }
 
     private func enforceExcludeCredentials(
@@ -494,17 +528,34 @@ extension VaultReader {
         normalizedRPID: String,
         accountID: String
     ) async throws {
-        // 1. Check all active login passkeys in the unlocked snapshot.
-        let loginEntries = try await allActiveLoginMetadata(accountID: accountID)
-        for (_, metadata) in loginEntries {
-            for passkey in metadata.passkeys {
+        let snapshot = try requireSnapshot()
+
+        // 1. O(K log N) check via `idx_cred_id` (0x0014) -> `0x0020` display record (zero blob I/O).
+        var candidateLocators: [OVSnapRecordLocator] = []
+        do {
+            for credID in excludedSet {
+                let hits = try snapshot.lookupBlindIndex(.credentialID, key: credID)
+                candidateLocators.append(contentsOf: hits)
+            }
+        } catch {
+            throw Self.mapStorageError(error)
+        }
+
+        for locator in Self.deduplicateAndOrderByMetaPage(candidateLocators) {
+            let display: OVSnapDisplayRecord
+            do {
+                display = try snapshot.displayRecord(at: locator)
+            } catch {
+                throw Self.mapStorageError(error)
+            }
+            for passkey in display.passkeys {
                 if passkey.rpID == normalizedRPID && excludedSet.contains(passkey.credentialID) {
                     throw VaultReaderError.excludedCredentialExists
                 }
             }
         }
 
-        // 2. Check all un-drained pending passkeys in PasskeyRegistrationHandoff.
+        // 2. Check all un-drained pending passkeys in AutoFillEventInbox.
         let pending = try await loadPendingPasskeys(accountID: accountID)
         for staged in pending {
             guard let stagedRPID = BlindIndex.normalizeRPID(staged.rpId),

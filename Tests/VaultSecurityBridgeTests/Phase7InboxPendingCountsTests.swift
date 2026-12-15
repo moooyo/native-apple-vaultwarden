@@ -94,7 +94,7 @@ struct Phase7InboxPendingCountsTests {
         #expect(try await inbox.pendingEventFileCount(accountID: "acct-a") == 3)
 
         _ = try await keyring.unlock(accountID: "acct-a", userKey: keyA)
-        let snapshot = try await inbox.pendingSnapshot(accountID: "acct-a", keyring: keyring)
+        let snapshot = try await inbox.drainAndCompact(accountID: "acct-a", keyring: keyring)
         #expect(snapshot.quarantinedCount == 1)
         await keyring.lockAll()
 

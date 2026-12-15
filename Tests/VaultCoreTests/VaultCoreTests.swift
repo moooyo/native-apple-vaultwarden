@@ -538,7 +538,6 @@ struct VaultCoreTests {
 
         try await harness.eventInbox.append(
             .passkeyRegistered(staged),
-            keyring: harness.keyring,
             lease: harness.autoFillLease
         )
 
@@ -1034,8 +1033,7 @@ struct VaultCoreTests {
                 cipherID: createdSummary.id,
                 credentialID: credID,
                 signCount: 8
-            )),
-            keyring: harness.keyring
+            ))
         )
 
         let drained = try await harness.container.drainPasskeyHandoffs(accountID: info.id)

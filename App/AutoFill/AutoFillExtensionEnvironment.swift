@@ -91,6 +91,12 @@ actor AutoFillExtensionEnvironment {
         return try await task.value
     }
 
+    func handleMemoryWarning() async {
+        if let reader {
+            await reader.handleMemoryWarning()
+        }
+    }
+
     func lockAndReset() async {
         inFlightUnlock?.cancel()
         inFlightUnlock = nil
