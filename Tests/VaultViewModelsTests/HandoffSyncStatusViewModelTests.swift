@@ -57,17 +57,6 @@ private actor Phase7SyncMockCore: VaultCoreServicing {
     func activeAccount() async throws -> AccountInfo? { try await base.activeAccount() }
     func switchActiveAccount(accountID: String) async throws -> AccountInfo { try await base.switchActiveAccount(accountID: accountID) }
     func signIn(_ request: LoginRequest) async throws -> LoginOutcome { try await base.signIn(request) }
-    func requestDeviceLogin(serverURL: String, identityURL: String?, apiURL: String?, email: String, homelabConfig: HomelabNetworkConfigPatch?) async throws -> PendingDeviceLoginRequest {
-        try await base.requestDeviceLogin(serverURL: serverURL, identityURL: identityURL, apiURL: apiURL, email: email, homelabConfig: homelabConfig)
-    }
-    func pollDeviceLogin(requestID: String, twoFactorProvider: TwoFactorProvider?, twoFactorToken: String?, rememberTwoFactor: Bool) async throws -> DeviceLoginPollOutcome {
-        try await base.pollDeviceLogin(requestID: requestID, twoFactorProvider: twoFactorProvider, twoFactorToken: twoFactorToken, rememberTwoFactor: rememberTwoFactor)
-    }
-    func cancelDeviceLogin(requestID: String) async { await base.cancelDeviceLogin(requestID: requestID) }
-    func pendingDeviceApprovals(accountID: String) async throws -> [PendingDeviceApproval] { try await base.pendingDeviceApprovals(accountID: accountID) }
-    func respondToDeviceApproval(accountID: String, requestID: String, approve: Bool, expectedFingerprintPhrase: String?) async throws {
-        try await base.respondToDeviceApproval(accountID: accountID, requestID: requestID, approve: approve, expectedFingerprintPhrase: expectedFingerprintPhrase)
-    }
     func sendTwoFactorEmailCode(serverURL: String, identityURL: String?, apiURL: String?, email: String, password: String, homelabConfig: HomelabNetworkConfigPatch?) async throws {
         try await base.sendTwoFactorEmailCode(serverURL: serverURL, identityURL: identityURL, apiURL: apiURL, email: email, password: password, homelabConfig: homelabConfig)
     }
@@ -175,13 +164,6 @@ private actor Phase7SyncMockCore: VaultCoreServicing {
     }
     func homelabNetworkConfig(accountID: String) async throws -> HomelabNetworkConfig { try await base.homelabNetworkConfig(accountID: accountID) }
     func updateHomelabNetworkConfig(accountID: String, patch: HomelabNetworkConfigPatch) async throws -> HomelabNetworkConfig { try await base.updateHomelabNetworkConfig(accountID: accountID, patch: patch) }
-    func twoFactorProviderStatuses(accountID: String) async throws -> [TwoFactorProviderStatus] { try await base.twoFactorProviderStatuses(accountID: accountID) }
-    func beginAuthenticatorTwoFactorSetup(accountID: String, masterPassword: String) async throws -> AuthenticatorTwoFactorSetup { try await base.beginAuthenticatorTwoFactorSetup(accountID: accountID, masterPassword: masterPassword) }
-    func enableAuthenticatorTwoFactor(accountID: String, masterPassword: String, secretKey: String, verificationCode: String) async throws { try await base.enableAuthenticatorTwoFactor(accountID: accountID, masterPassword: masterPassword, secretKey: secretKey, verificationCode: verificationCode) }
-    func disableTwoFactorProvider(accountID: String, provider: TwoFactorProvider, masterPassword: String) async throws { try await base.disableTwoFactorProvider(accountID: accountID, provider: provider, masterPassword: masterPassword) }
-    func twoFactorRecoveryCode(accountID: String, masterPassword: String) async throws -> TwoFactorRecoveryCode { try await base.twoFactorRecoveryCode(accountID: accountID, masterPassword: masterPassword) }
-    func changeMasterPassword(accountID: String, currentPassword: String, newPassword: String, hint: String?) async throws -> AccountCredentialChangeResult { try await base.changeMasterPassword(accountID: accountID, currentPassword: currentPassword, newPassword: newPassword, hint: hint) }
-    func changeKDF(accountID: String, masterPassword: String, newParameters: KdfParameters) async throws -> AccountCredentialChangeResult { try await base.changeKDF(accountID: accountID, masterPassword: masterPassword, newParameters: newParameters) }
     func sshAgentStatus() async -> SSHAgentStatus { await base.sshAgentStatus() }
     func setSSHAgentEnabled(_ enabled: Bool, useBitwardenCompatPath: Bool) async throws -> SSHAgentStatus {
         try await base.setSSHAgentEnabled(enabled, useBitwardenCompatPath: useBitwardenCompatPath)

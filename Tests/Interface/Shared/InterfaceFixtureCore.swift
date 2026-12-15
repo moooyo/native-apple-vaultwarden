@@ -378,42 +378,6 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
         return .authenticated(account)
     }
 
-    public func requestDeviceLogin(
-        serverURL: String,
-        identityURL: String?,
-        apiURL: String?,
-        email: String,
-        homelabConfig: HomelabNetworkConfigPatch? = nil
-    ) async throws -> PendingDeviceLoginRequest {
-        PendingDeviceLoginRequest(
-            requestID: "fixture-req-1",
-            email: email,
-            fingerprintPhrase: "amber-cedar-delta-ember-frost"
-        )
-    }
-
-    public func pollDeviceLogin(
-        requestID: String,
-        twoFactorProvider: TwoFactorProvider?,
-        twoFactorToken: String?,
-        rememberTwoFactor: Bool
-    ) async throws -> DeviceLoginPollOutcome {
-        .pending
-    }
-
-    public func cancelDeviceLogin(requestID: String) async {}
-
-    public func pendingDeviceApprovals(accountID: String) async throws -> [PendingDeviceApproval] {
-        []
-    }
-
-    public func respondToDeviceApproval(
-        accountID: String,
-        requestID: String,
-        approve: Bool,
-        expectedFingerprintPhrase: String?
-    ) async throws {}
-
     public func sendTwoFactorEmailCode(
         serverURL: String,
         identityURL: String?,
@@ -1121,54 +1085,6 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
         }
         homelabConfigs[accountID] = config
         return config
-    }
-
-    public func twoFactorProviderStatuses(accountID: String) async throws -> [TwoFactorProviderStatus] {
-        []
-    }
-
-    public func beginAuthenticatorTwoFactorSetup(
-        accountID: String,
-        masterPassword: String
-    ) async throws -> AuthenticatorTwoFactorSetup {
-        throw VaultCoreError.invalidInput("Unavailable in fixture.")
-    }
-
-    public func enableAuthenticatorTwoFactor(
-        accountID: String,
-        masterPassword: String,
-        secretKey: String,
-        verificationCode: String
-    ) async throws {}
-
-    public func disableTwoFactorProvider(
-        accountID: String,
-        provider: TwoFactorProvider,
-        masterPassword: String
-    ) async throws {}
-
-    public func twoFactorRecoveryCode(
-        accountID: String,
-        masterPassword: String
-    ) async throws -> TwoFactorRecoveryCode {
-        throw VaultCoreError.invalidInput("Unavailable in fixture.")
-    }
-
-    public func changeMasterPassword(
-        accountID: String,
-        currentPassword: String,
-        newPassword: String,
-        hint: String?
-    ) async throws -> AccountCredentialChangeResult {
-        throw VaultCoreError.invalidInput("Unavailable in fixture.")
-    }
-
-    public func changeKDF(
-        accountID: String,
-        masterPassword: String,
-        newParameters: KdfParameters
-    ) async throws -> AccountCredentialChangeResult {
-        throw VaultCoreError.invalidInput("Unavailable in fixture.")
     }
 
     public func sshAgentStatus() async -> SSHAgentStatus { sshStatus }

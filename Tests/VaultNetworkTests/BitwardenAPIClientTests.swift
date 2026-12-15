@@ -40,7 +40,7 @@ struct BitwardenAPIClientTests {
         return (client, lease)
     }
 
-    @Test("Unauthenticated endpoints: alive, config, prelogin, passwordToken, 2FA challenge, refreshToken, deviceLoginToken, email 2FA, passwordHint")
+    @Test("Unauthenticated endpoints: alive, config, prelogin, passwordToken, 2FA challenge, refreshToken, email 2FA, passwordHint")
     func unauthenticatedEndpoints() async throws {
         let host = TestFixtures.uniqueHost()
         defer { StubURLProtocol.unregister(host: host) }
@@ -78,12 +78,6 @@ struct BitwardenAPIClientTests {
                     return .response(
                         statusCode: 200,
                         body: Data(#"{"access_token":"refreshed-tok","expires_in":3600,"refresh_token":"new-rt","token_type":"Bearer"}"#.utf8)
-                    )
-                }
-                if bodyStr.contains("authRequest=req-99") {
-                    return .response(
-                        statusCode: 200,
-                        body: Data(#"{"access_token":"device-tok","expires_in":3600,"token_type":"Bearer"}"#.utf8)
                     )
                 }
                 if !bodyStr.contains("twoFactorToken=") {
@@ -167,15 +161,6 @@ struct BitwardenAPIClientTests {
         await #expect(throws: NetworkingError.unauthorized(message: "Refresh token revoked")) {
             _ = try await client.refreshToken("revoked-refresh", device: device)
         }
-
-        // Device login token
-        let deviceTok = try await client.deviceLoginToken(
-            email: "User@Example.com",
-            requestID: "req-99",
-            accessCode: "code-xyz",
-            device: device
-        )
-        #expect(deviceTok.accessToken == "device-tok")
 
         // Email 2FA & password hint
         try await client.sendTwoFactorEmailLogin(email: "User@Example.com", masterPasswordHash: "hash")
@@ -505,8 +490,8 @@ struct BitwardenAPIClientTests {
         try await client.deleteAttachment(cipherID: "c-1", attachmentID: "att-1", accountID: "acct-1", lease: lease)
     }
 
-    @Test("Account security endpoints (2FA, Device Approval) and 429 Retry-After")
-    func accountSecurityAndRetryAfter() async throws {
+    @Test("429 Retry-After header parsing")
+    func retryAfterHeaderParsing() async throws {
         let host = TestFixtures.uniqueHost()
         defer { StubURLProtocol.unregister(host: host) }
 
@@ -515,18 +500,6 @@ struct BitwardenAPIClientTests {
             let path = request.url?.path ?? ""
 
             switch (method, path) {
-            case ("GET", "/api/two-factor"):
-                return .response(statusCode: 200, body: Data(#"{"data":[{"enabled":true,"type":0},{"enabled":false,"type":1}]}"#.utf8))
-            case ("POST", "/api/two-factor/get-authenticator"):
-                return .response(statusCode: 200, body: Data(#"{"enabled":false,"key":"BASE32SECRET"}"#.utf8))
-            case ("PUT", "/api/two-factor/authenticator"):
-                return .response(statusCode: 200, body: Data(#"{"enabled":true,"key":"BASE32SECRET"}"#.utf8))
-            case ("DELETE", "/api/two-factor/authenticator"):
-                return .response(statusCode: 200, body: Data(#"{"enabled":false,"type":0}"#.utf8))
-            case ("GET", "/api/auth-requests/pending"):
-                return .response(statusCode: 200, body: Data(#"{"data":[{"id":"ar-1","publicKey":"pk-b64","requestDeviceType":7}]}"#.utf8))
-            case ("PUT", "/api/auth-requests/ar-1"):
-                return .response(statusCode: 200, body: Data(#"{"id":"ar-1","publicKey":"pk-b64","requestApproved":true}"#.utf8))
             case ("GET", "/api/alive"):
                 return .response(
                     statusCode: 429,
@@ -538,46 +511,7 @@ struct BitwardenAPIClientTests {
             }
         }
 
-        let (client, lease) = try await makeClient(host: host)
-
-        let providers = try await client.twoFactorProviders(accountID: "acct-1", lease: lease)
-        #expect(providers.count == 2)
-        #expect(providers[0] == TwoFactorProviderResponse(enabled: true, type: .authenticator))
-
-        let setup = try await client.verifyTwoFactor(
-            provider: .authenticator,
-            request: TwoFactorVerifyRequest(masterPasswordHash: "hash"),
-            accountID: "acct-1",
-            lease: lease
-        )
-        #expect(setup.key == "BASE32SECRET")
-
-        let enabled = try await client.enableAuthenticator(
-            TwoFactorAuthenticatorRequest(token: "123456", key: "BASE32SECRET", masterPasswordHash: "hash"),
-            accountID: "acct-1",
-            lease: lease
-        )
-        #expect(enabled.enabled == true)
-
-        let disabled = try await client.disableTwoFactor(
-            TwoFactorDisableRequest(type: .authenticator, masterPasswordHash: "hash"),
-            accountID: "acct-1",
-            lease: lease
-        )
-        #expect(disabled.enabled == false)
-
-        let pending = try await client.deviceApprovalPending(accountID: "acct-1", lease: lease)
-        #expect(pending.count == 1)
-        #expect(pending[0].id == "ar-1")
-        #expect(pending[0].requestDeviceType == "7")
-
-        let responded = try await client.respondDeviceApproval(
-            id: "ar-1",
-            request: .deny(deviceIdentifier: "dev-1"),
-            accountID: "acct-1",
-            lease: lease
-        )
-        #expect(responded.requestApproved == true)
+        let (client, _) = try await makeClient(host: host)
 
         // 429 Retry-After parsing
         await #expect(throws: NetworkingError.httpStatus(429, message: "Slow down", retryAfter: 45)) {
@@ -692,45 +626,6 @@ struct BitwardenAPIClientTests {
                 lease: lease
             )
         }
-        await #expect(throws: NetworkingError.unauthorized(message: "Token rejected")) {
-            try await client.changeMasterPassword(
-                ChangeMasterPasswordRequest(
-                    masterPasswordHash: "old-hash",
-                    newMasterPasswordHash: "new-hash",
-                    masterPasswordHint: nil,
-                    key: enc.stringValue
-                ),
-                accountID: "acct-1",
-                lease: lease
-            )
-        }
-        let kdfSpec = KDFSpecPayload(kdfType: KdfType.argon2id.rawValue, iterations: 3, memory: 64, parallelism: 4)
-        await #expect(throws: NetworkingError.unauthorized(message: "Token rejected")) {
-            try await client.changeKDF(
-                ChangeKDFRequest(
-                    masterPasswordHash: "old-hash",
-                    authenticationData: KDFAuthenticationDataPayload(
-                        kdf: kdfSpec,
-                        masterPasswordAuthenticationHash: "new-hash",
-                        salt: "user@example.com"
-                    ),
-                    unlockData: KDFUnlockDataPayload(
-                        kdf: kdfSpec,
-                        masterKeyWrappedUserKey: enc.stringValue,
-                        salt: "user@example.com"
-                    )
-                ),
-                accountID: "acct-1",
-                lease: lease
-            )
-        }
-        await #expect(throws: NetworkingError.unauthorized(message: "Token rejected")) {
-            _ = try await client.enableAuthenticator(
-                TwoFactorAuthenticatorRequest(token: "123456", key: "BASE32", masterPasswordHash: "hash"),
-                accountID: "acct-1",
-                lease: lease
-            )
-        }
 
         let recorded = attempts.withLock { $0 }
         #expect(recorded["POST /api/folders"] == 1)
@@ -738,9 +633,6 @@ struct BitwardenAPIClientTests {
         #expect(recorded["POST /api/sends/file/v2"] == 1)
         #expect(recorded["POST /api/ciphers/c-1/attachment/v2"] == 1)
         #expect(recorded["POST /api/ciphers/c-1/attachment/att-1"] == 1)
-        #expect(recorded["POST /api/accounts/password"] == 1)
-        #expect(recorded["POST /api/accounts/kdf"] == 1)
-        #expect(recorded["PUT /api/two-factor/authenticator"] == 1)
         #expect(refreshCalls.withLock { $0 } == 0)
     }
 

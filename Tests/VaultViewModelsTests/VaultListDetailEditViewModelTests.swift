@@ -605,25 +605,6 @@ struct ItemEditViewModelTests {
 
         let afterPKDelete = try await detailVM.deletePasskey(credentialID: "pk-99")
         #expect(afterPKDelete.login?.passkeys.isEmpty == true)
-
-        // SettingsViewModel master password & KDF change
-        let suiteName = "dev.moooyo.openvault.tests.cred.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        let settingsVM = SettingsViewModel(core: mock, defaults: defaults)
-        _ = try await settingsVM.changeMasterPassword(
-            accountID: "acct-1",
-            currentPassword: "OldPassword!1",
-            newPassword: "NewPassword!2",
-            hint: "hint"
-        )
-        _ = try await settingsVM.changeKDF(
-            accountID: "acct-1",
-            masterPassword: "NewPassword!2",
-            newParameters: .argon2id(iterations: 3, memoryMiB: 64, parallelism: 4)
-        )
-        #expect(!settingsVM.isUpdatingAccountCredentials)
-        let recordedKDFs = await mock.changedKDFs
-        #expect(recordedKDFs.count == 1)
     }
 
     @Test("applyScannedTOTP populates loginTOTP, auto-fills empty name/username, preserves existing values, and enforces policy")

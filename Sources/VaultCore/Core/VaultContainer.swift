@@ -110,8 +110,6 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
 
     internal let computePool = NonCooperativeWorkerPool()
     let sshAgentController: SSHAgentController
-    let twoFactorService: TwoFactorService
-    let deviceApprovalService: DeviceApprovalService
     let sendService: SendService
 
     // MARK: - Registry & Event Stream
@@ -265,16 +263,6 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
             socketPath: configuration.sshAgentSocketPath,
             compatSocketPath: configuration.sshAgentCompatSocketPath
         )
-        self.twoFactorService = TwoFactorService(now: now)
-        self.deviceApprovalService = DeviceApprovalService(
-            database: database,
-            keyring: keyring,
-            authMiddleware: authMiddleware,
-            computePool: self.computePool,
-            deviceMetadata: configuration.deviceMetadata,
-            apiClientFactory: resolvedFactory,
-            now: now
-        )
         self.sendService = SendService(
             keyring: keyring,
             computePool: self.computePool,
@@ -348,15 +336,12 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
     /// Atomically tears down all unlocked runtime resources for `engine` (in-memory
     /// summary/search index, Send ciphertext cache, and metadata cache).
     func teardownRuntimeForLock(engine: AccountRuntime) async {
-        await twoFactorService.clearPendingUVT(accountID: engine.accountID)
         await sendService.clearCache(accountID: engine.accountID)
         await engine.clearResourcesForLock()
     }
 
     /// Atomically tears down unlocked runtime resources across every tracked account.
     func teardownAllRuntimesForLock(engines: [AccountRuntime]) async {
-        await deviceApprovalService.eraseAllPendingLogins()
-        await twoFactorService.clearAllPendingUVTs()
         await sendService.clearAllCaches()
 
         var seen = Set<String>()
@@ -373,7 +358,6 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
     /// removing it from `sessionRegistry` (safe eviction occurs on unpin once signed out and idle).
     func teardownRuntimeForSignOut(engine: AccountRuntime) async -> SyncEngine? {
         let accountID = engine.accountID
-        await twoFactorService.clearPendingUVT(accountID: accountID)
         await sendService.clearCache(accountID: accountID)
         let detached = await engine.detachResourcesForSignOut()
         return detached.syncEngine

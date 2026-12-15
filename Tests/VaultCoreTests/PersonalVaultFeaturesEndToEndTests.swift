@@ -4,10 +4,10 @@ import Testing
 import VaultCoreAPI
 import VaultPrimitives
 
-@Suite("Personal Vault Power Features End-to-End (KDF, Clone, Passkey Delete)")
+@Suite("Personal Vault Power Features End-to-End (KDF Storage, Clone, Passkey Delete)")
 struct PersonalVaultFeaturesEndToEndTests {
-    @Test("Argon2id combined work factor guard and Argon2id -> PBKDF2 credential switch")
-    func kdfValidationAndCredentialSwitch() async throws {
+    @Test("Argon2id -> PBKDF2 credential storage switch clears nullable kdf_memory & kdf_parallelism")
+    func kdfCredentialStorageSwitch() async throws {
         let harness = try VaultCoreTestHarness()
         defer { harness.cleanup() }
 
@@ -23,15 +23,6 @@ struct PersonalVaultFeaturesEndToEndTests {
         )) else {
             Issue.record("Sign-in failed")
             return
-        }
-
-        // Regression test: Argon2id combined work factor (iterations * memoryMiB > 4096) fails fast with invalidInput.
-        await #expect(throws: VaultCoreError.self) {
-            _ = try await harness.container.changeKDF(
-                accountID: account.id,
-                masterPassword: fixture.password,
-                newParameters: .argon2id(iterations: 8, memoryMiB: 1024, parallelism: 4)
-            )
         }
 
         // Regression test: updateAccountCredentials clears nullable kdf_memory & kdf_parallelism on Argon2id -> PBKDF2 switch.

@@ -11,27 +11,6 @@ public protocol VaultSessionServicing: Sendable {
     func signIn(_ request: LoginRequest) async throws -> LoginOutcome
     func unlockWithMasterPassword(accountID: String, password: String) async throws -> AccountInfo
     func unlockWithBiometrics(accountID: String, reason: String) async throws -> AccountInfo
-    func requestDeviceLogin(
-        serverURL: String,
-        identityURL: String?,
-        apiURL: String?,
-        email: String,
-        homelabConfig: HomelabNetworkConfigPatch?
-    ) async throws -> PendingDeviceLoginRequest
-    func pollDeviceLogin(
-        requestID: String,
-        twoFactorProvider: TwoFactorProvider?,
-        twoFactorToken: String?,
-        rememberTwoFactor: Bool
-    ) async throws -> DeviceLoginPollOutcome
-    func cancelDeviceLogin(requestID: String) async
-    func pendingDeviceApprovals(accountID: String) async throws -> [PendingDeviceApproval]
-    func respondToDeviceApproval(
-        accountID: String,
-        requestID: String,
-        approve: Bool,
-        expectedFingerprintPhrase: String?
-    ) async throws
     func sendTwoFactorEmailCode(
         serverURL: String,
         identityURL: String?,
@@ -169,7 +148,7 @@ public protocol VaultSendServicing: Sendable {
     func deleteSend(accountID: String, sendID: String) async throws
 }
 
-/// Generator history, account security management, custom headers, and AutoFill policy tools.
+/// Generator history, custom headers, and AutoFill policy tools.
 public protocol VaultToolsServicing: Sendable {
     func generatorHistory(accountID: String) async throws -> [GeneratorHistoryItem]
     func recordGeneratedSecret(accountID: String, value: String) async throws
@@ -182,37 +161,6 @@ public protocol VaultToolsServicing: Sendable {
         accountID: String,
         patch: HomelabNetworkConfigPatch
     ) async throws -> HomelabNetworkConfig
-    func twoFactorProviderStatuses(accountID: String) async throws -> [TwoFactorProviderStatus]
-    func beginAuthenticatorTwoFactorSetup(
-        accountID: String,
-        masterPassword: String
-    ) async throws -> AuthenticatorTwoFactorSetup
-    func enableAuthenticatorTwoFactor(
-        accountID: String,
-        masterPassword: String,
-        secretKey: String,
-        verificationCode: String
-    ) async throws
-    func disableTwoFactorProvider(
-        accountID: String,
-        provider: TwoFactorProvider,
-        masterPassword: String
-    ) async throws
-    func twoFactorRecoveryCode(
-        accountID: String,
-        masterPassword: String
-    ) async throws -> TwoFactorRecoveryCode
-    func changeMasterPassword(
-        accountID: String,
-        currentPassword: String,
-        newPassword: String,
-        hint: String?
-    ) async throws -> AccountCredentialChangeResult
-    func changeKDF(
-        accountID: String,
-        masterPassword: String,
-        newParameters: KdfParameters
-    ) async throws -> AccountCredentialChangeResult
 }
 
 /// In-process OpenSSH agent control operations.

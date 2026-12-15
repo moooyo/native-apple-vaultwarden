@@ -28,8 +28,7 @@ public struct TwoFactorChallenge: Equatable, Sendable {
 /// Single-page sign-in ViewModel supporting self-hosted servers, optional split
 /// identity/API endpoints, recent servers, and two-factor authentication flows.
 ///
-/// Composes `DeviceLoginController` for passwordless Login with Device flows and
-/// `HomelabNetworkViewModel` for pre-login split-endpoint & Homelab TLS/header/mTLS overrides.
+/// Composes `HomelabNetworkViewModel` for pre-login split-endpoint & custom HTTP header overrides.
 @MainActor
 @Observable
 public final class LoginViewModel {
@@ -39,7 +38,6 @@ public final class LoginViewModel {
     // MARK: - Composed Sub-Models
 
     public let homelab: HomelabNetworkViewModel
-    public let deviceLogin: DeviceLoginController
 
     // MARK: - Form & Session State
 
@@ -70,7 +68,6 @@ public final class LoginViewModel {
         if twoFactorChallenge != nil {
             let hasPassword = !password.isEmpty
                 || hasPendingTwoFactorPassword
-                || deviceLogin.pendingDeviceLogin != nil
             let hasProvider = twoFactorProvider != nil
             let normalizedCode = Self.normalizedTwoFactorCode(twoFactorCode, provider: twoFactorProvider)
             let hasValidCode: Bool
@@ -107,7 +104,6 @@ public final class LoginViewModel {
         self.core = core
         self.preferences = preferences
         self.homelab = HomelabNetworkViewModel(core: nil)
-        self.deviceLogin = DeviceLoginController(core: core)
         let stored = preferences?.stringArray(forKey: Self.recentServersKey) ?? []
         self.recentServers = stored
         self.serverURL = initialServerURL.isEmpty ? (stored.first ?? "") : initialServerURL
@@ -125,7 +121,7 @@ public final class LoginViewModel {
         )
     }
 
-    // MARK: - Forwarded Homelab & Device Login Projections
+    // MARK: - Forwarded Homelab Projections
 
     public var identityURL: String {
         get { homelab.identityURL }
@@ -147,13 +143,6 @@ public final class LoginViewModel {
     }
     public var hasCustomNetworkConfiguration: Bool {
         homelab.hasCustomNetworkConfiguration
-    }
-
-    public var pendingDeviceLogin: PendingDeviceLoginRequest? {
-        deviceLogin.pendingDeviceLogin
-    }
-    public var isRequestingDeviceLogin: Bool {
-        deviceLogin.isRequestingDeviceLogin
     }
 
     public var isWebAuthnTwoFactorActive: Bool {
@@ -195,70 +184,6 @@ public final class LoginViewModel {
         // Never leave raw WebAuthn JSON in the observable code field if user switches methods.
         twoFactorCode = ""
         return outcome
-    }
-
-    // MARK: - Device Login Delegation
-
-    @discardableResult
-    public func startDeviceLogin() async -> PendingDeviceLoginRequest? {
-        guard !deviceLogin.isRequestingDeviceLogin, !isSubmitting else { return nil }
-        let effectiveIdentity = homelab.resolvedIdentityURL(fallbackPreferences: preferences)
-        let effectiveAPI = homelab.resolvedAPIURL(fallbackPreferences: preferences)
-        let capturedHomelabConfig = homelab.effectiveHomelabConfigPatch(forTwoFactorContinuation: false)
-        password = ""
-        homelab.customHeadersText = ""
-        errorMessage = nil
-        emailCodeSentMessage = nil
-        passwordHintMessage = nil
-
-        let pending = await deviceLogin.startDeviceLogin(
-            serverURL: serverURL,
-            identityURL: effectiveIdentity,
-            apiURL: effectiveAPI,
-            email: email,
-            homelabConfig: capturedHomelabConfig
-        )
-        if pending == nil {
-            errorMessage = deviceLogin.errorMessage
-        }
-        return pending
-    }
-
-    @discardableResult
-    public func pollPendingDeviceLogin() async -> DeviceLoginPollOutcome? {
-        let outcome = await deviceLogin.pollPendingDeviceLogin(rememberTwoFactor: rememberTwoFactor)
-        guard let outcome else {
-            if let deviceError = deviceLogin.errorMessage {
-                errorMessage = deviceError
-            }
-            return nil
-        }
-        switch outcome {
-        case .pending:
-            return .pending
-        case .denied, .expired:
-            errorMessage = deviceLogin.errorMessage
-            return outcome
-        case .authenticated(let account):
-            recordRecentServer(serverURL.trimmingCharacters(in: .whitespacesAndNewlines))
-            pendingTwoFactorPassword = nil
-            homelab.clearPendingTwoFactorConfig()
-            homelab.wipeStagedHomelabSecrets()
-            authenticatedAccount = account
-            errorMessage = nil
-            return .authenticated(account)
-        case .twoFactorRequired(let providers, let details):
-            let challenge = TwoFactorChallenge(providers: providers, details: details)
-            twoFactorChallenge = challenge
-            twoFactorProvider = Self.preferredProvider(from: providers)
-            twoFactorCode = ""
-            errorMessage = nil
-            return .twoFactorRequired(providers: providers, details: details)
-        }
-    }
-
-    public func cancelDeviceLogin() async {
-        await deviceLogin.cancelDeviceLogin()
     }
 
     // MARK: - Primary Sign-In & Two-Factor Submission
@@ -304,12 +229,9 @@ public final class LoginViewModel {
             errorMessage = VaultCoreError.invalidInput("Email address is required.").localizedDescription
             return nil
         }
-        let isCompletingDeviceLogin2FA = isTwoFactorStep && deviceLogin.pendingDeviceLogin != nil
-        if !isCompletingDeviceLogin2FA {
-            guard !capturedPassword.isEmpty else {
-                errorMessage = VaultCoreError.invalidInput("Master password is required.").localizedDescription
-                return nil
-            }
+        guard !capturedPassword.isEmpty else {
+            errorMessage = VaultCoreError.invalidInput("Master password is required.").localizedDescription
+            return nil
         }
 
         let trimmedCode = Self.normalizedTwoFactorCode(twoFactorCode, provider: twoFactorProvider)
@@ -325,43 +247,6 @@ public final class LoginViewModel {
             if (twoFactorProvider == .authenticator || twoFactorProvider == .email)
                 && (trimmedCode.count != 6 || !trimmedCode.allSatisfy(\.isASCII) || !trimmedCode.allSatisfy(\.isNumber)) {
                 errorMessage = VaultCoreError.invalidInput("Enter a 6-digit verification code.").localizedDescription
-                return nil
-            }
-        }
-
-        if isCompletingDeviceLogin2FA {
-            isSubmitting = true
-            defer { isSubmitting = false }
-            let pollOutcome = await deviceLogin.submitTwoFactor(
-                provider: twoFactorProvider,
-                token: trimmedCode,
-                rememberTwoFactor: rememberTwoFactor
-            )
-            guard let pollOutcome else {
-                errorMessage = deviceLogin.errorMessage
-                return nil
-            }
-            switch pollOutcome {
-            case .authenticated(let account):
-                recordRecentServer(trimmedServer)
-                pendingTwoFactorPassword = nil
-                homelab.clearPendingTwoFactorConfig()
-                homelab.wipeStagedHomelabSecrets()
-                twoFactorChallenge = nil
-                twoFactorProvider = nil
-                twoFactorCode = ""
-                authenticatedAccount = account
-                errorMessage = nil
-                return .authenticated(account)
-            case .twoFactorRequired(let providers, let details):
-                twoFactorChallenge = TwoFactorChallenge(providers: providers, details: details)
-                twoFactorCode = ""
-                return .twoFactorRequired(providers: providers, details: details)
-            case .denied, .expired:
-                twoFactorChallenge = nil
-                errorMessage = deviceLogin.errorMessage
-                return nil
-            case .pending:
                 return nil
             }
         }
@@ -513,9 +398,8 @@ public final class LoginViewModel {
         }
     }
 
-    /// Exits the two-factor step and wipes any ephemeral password or pending device-login state.
+    /// Exits the two-factor step and wipes any ephemeral password state.
     public func cancelTwoFactor() {
-        deviceLogin.cancelDeviceLoginInBackground()
         pendingTwoFactorPassword = nil
         homelab.clearPendingTwoFactorConfig()
         twoFactorChallenge = nil
@@ -546,7 +430,6 @@ public final class LoginViewModel {
 
     /// Resets transient form credentials, staged Homelab overrides, and error state.
     public func reset() {
-        deviceLogin.cancelDeviceLoginInBackground()
         password = ""
         pendingTwoFactorPassword = nil
         clearHomelabNetworkConfiguration()

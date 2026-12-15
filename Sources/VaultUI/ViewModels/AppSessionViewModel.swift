@@ -229,9 +229,9 @@ public final class AppSessionViewModel {
         case .syncCompleted:
             await refreshAccounts()
 
-        case .vaultChanged, .sendsChanged, .deviceApprovalRequested:
+        case .vaultChanged, .sendsChanged:
             // Coalesced vault invalidation is applied via `.vaultContentInvalidated`;
-            // Send writes and device approval requests are handled by their dedicated ViewModels.
+            // Send writes are handled by their dedicated ViewModel.
             break
         }
     }

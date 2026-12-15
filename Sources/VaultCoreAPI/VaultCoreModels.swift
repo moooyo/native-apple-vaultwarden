@@ -111,116 +111,6 @@ public enum LoginOutcome: Sendable, Equatable {
     case twoFactorRequired(providers: [TwoFactorProvider], details: [String: String])
 }
 
-/// Redacted handle returned when initiating Login with Device (`POST /api/auth-requests`).
-/// The ephemeral RSA-2048 private key and access code remain strictly inside `VaultContainer`.
-public struct PendingDeviceLoginRequest: Sendable, Equatable {
-    public let requestID: String
-    public let email: String
-    public let fingerprintPhrase: String
-    public let createdAt: Date
-
-    public init(
-        requestID: String,
-        email: String,
-        fingerprintPhrase: String,
-        createdAt: Date = Date()
-    ) {
-        self.requestID = requestID
-        self.email = email
-        self.fingerprintPhrase = fingerprintPhrase
-        self.createdAt = createdAt
-    }
-}
-
-/// Result of polling an active Login with Device request.
-public enum DeviceLoginPollOutcome: Sendable, Equatable {
-    case pending
-    case denied
-    case expired
-    case authenticated(AccountInfo)
-    case twoFactorRequired(providers: [TwoFactorProvider], details: [String: String])
-}
-
-/// UI-safe summary of a pending Login with Device approval request for an unlocked account.
-public struct PendingDeviceApproval: Identifiable, Sendable, Equatable {
-    public let id: String
-    public let fingerprintPhrase: String
-    public let requestDeviceType: String?
-    public let requestIPAddress: String?
-    public let origin: String?
-    public let creationDate: Date?
-
-    public init(
-        id: String,
-        fingerprintPhrase: String,
-        requestDeviceType: String? = nil,
-        requestIPAddress: String? = nil,
-        origin: String? = nil,
-        creationDate: Date? = nil
-    ) {
-        self.id = id
-        self.fingerprintPhrase = fingerprintPhrase
-        self.requestDeviceType = requestDeviceType
-        self.requestIPAddress = requestIPAddress
-        self.origin = origin
-        self.creationDate = creationDate
-    }
-}
-
-/// Configured two-factor authentication provider status for an unlocked account.
-public struct TwoFactorProviderStatus: Identifiable, Sendable, Equatable {
-    public let provider: TwoFactorProvider
-    public let enabled: Bool
-
-    public var id: Int { provider.rawValue }
-
-    public init(provider: TwoFactorProvider, enabled: Bool) {
-        self.provider = provider
-        self.enabled = enabled
-    }
-}
-
-/// Ephemeral TOTP authenticator setup payload returned by Core after verifying master password.
-/// Note: server `userVerificationToken` JWTs remain strictly inside `VaultCore` and are never exposed to UI.
-public struct AuthenticatorTwoFactorSetup: Sendable, Equatable {
-    public let enabled: Bool
-    public let secretKey: String
-    public let otpauthURI: String
-
-    public init(
-        enabled: Bool,
-        secretKey: String,
-        otpauthURI: String
-    ) {
-        self.enabled = enabled
-        self.secretKey = secretKey
-        self.otpauthURI = otpauthURI
-    }
-}
-
-/// Ephemeral two-factor recovery code returned by Core after verifying master password.
-public struct TwoFactorRecoveryCode: Sendable, Equatable {
-    public let code: String
-
-    public init(code: String) {
-        self.code = code
-    }
-}
-
-/// Result returned after changing master password or KDF parameters on the server.
-public struct AccountCredentialChangeResult: Sendable, Equatable {
-    public let account: AccountInfo
-    /// `true` when the server rotated the security stamp and silent token refresh could not
-    /// re-establish OAuth tokens (e.g. account has 2FA enabled without a remembered device token),
-    /// meaning the user should sign in again on the next sync.
-    public let sessionRequiresReauth: Bool
-
-    public init(account: AccountInfo, sessionRequiresReauth: Bool) {
-        self.account = account
-        self.sessionRequiresReauth = sessionRequiresReauth
-    }
-}
-
 /// Multicast session and vault lifecycle events broadcast by `VaultCoreServicing.events()`.
 public enum VaultSessionEvent: Sendable, Equatable {
     case signedIn(AccountInfo)
@@ -231,7 +121,6 @@ public enum VaultSessionEvent: Sendable, Equatable {
     case syncCompleted(accountID: String, outcome: SyncOutcome)
     case vaultChanged(accountID: String)
     case sendsChanged(accountID: String)
-    case deviceApprovalRequested(accountID: String, requestID: String)
 }
 
 /// Post-lock account snapshot returned atomically by `lock(accountID:)` and `lockAll()`.

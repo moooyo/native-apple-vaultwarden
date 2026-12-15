@@ -291,8 +291,7 @@ extension VaultContainer {
                     effectiveMemory: effectiveMemory,
                     effectiveParallelism: effectiveParallelism,
                     effectiveKdfParameters: effectiveKdfParameters,
-                    engine: engine,
-                    preUnwrappedUserKey: nil
+                    engine: engine
                 )
             }
         }
@@ -315,8 +314,7 @@ extension VaultContainer {
         effectiveMemory: Int?,
         effectiveParallelism: Int?,
         effectiveKdfParameters: KdfParameters,
-        engine: AccountEngine,
-        preUnwrappedUserKey: SymmetricCryptoKey? = nil
+        engine: AccountEngine
     ) async throws -> LoginOutcome {
         let sessionActor = engine.sessionActor
         let epoch = await sessionActor.setState(.unlocking)
@@ -325,25 +323,21 @@ extension VaultContainer {
             let password = request.password
 
             // Offload master key derivation + user key unwrap onto the non-cooperative worker pool
-            // before installing into VaultKeyring (or reuse the RSA-unwrapped user key for Login with Device).
+            // before installing into VaultKeyring.
             let userKey: SymmetricCryptoKey
-            if let preUnwrappedUserKey {
-                userKey = preUnwrappedUserKey.isolatedCopy()
-            } else {
-                do {
-                    userKey = try await computePool.run {
-                        try Self.deriveAndUnwrapUserKey(
-                            password: password,
-                            email: effectiveEmail,
-                            parameters: effectiveKdfParameters,
-                            protectedUserKey: protectedUserKey
-                        )
-                    }
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch {
-                    throw VaultCoreError.map(error)
+            do {
+                userKey = try await computePool.run {
+                    try Self.deriveAndUnwrapUserKey(
+                        password: password,
+                        email: effectiveEmail,
+                        parameters: effectiveKdfParameters,
+                        protectedUserKey: protectedUserKey
+                    )
                 }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                throw VaultCoreError.map(error)
             }
             defer { userKey.erase() }
 

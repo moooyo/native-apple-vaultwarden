@@ -46,8 +46,7 @@ public enum VaultDispatchedEvent: Sendable, Equatable {
                  .signedOut(let accountID),
                  .syncCompleted(let accountID, _),
                  .vaultChanged(let accountID),
-                 .sendsChanged(let accountID),
-                 .deviceApprovalRequested(let accountID, _):
+                 .sendsChanged(let accountID):
                 return accountID
             case .activeAccountChanged(let accountID):
                 return accountID
@@ -240,7 +239,7 @@ public final class VaultEventDispatcher {
             publish(.session(event))
             scheduleSendsInvalidationFlush(for: accountID)
 
-        case .signedIn, .unlocked, .activeAccountChanged, .deviceApprovalRequested:
+        case .signedIn, .unlocked, .activeAccountChanged:
             publish(.session(event))
         }
     }
