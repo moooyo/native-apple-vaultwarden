@@ -56,15 +56,7 @@ public final class UnlockViewModel {
         account: AccountInfo,
         maxBiometricRetries: Int = 2
     ) {
-        if let direct = core as? any VaultUnlockServicing {
-            self.init(service: direct, account: account, maxBiometricRetries: maxBiometricRetries)
-        } else {
-            self.init(
-                service: VaultSessionUnlockServiceAdapter(session: core),
-                account: account,
-                maxBiometricRetries: maxBiometricRetries
-            )
-        }
+        self.init(service: core, account: account, maxBiometricRetries: maxBiometricRetries)
     }
 
     /// Attempts to unlock the account using the current `password`.

@@ -9,7 +9,7 @@ import Foundation
 /// - Type `2` (`aesCbc256_HmacSha256_B64`): Standard AES-256-CBC + HMAC-SHA256 (delegating to `SymmetricCrypto`).
 /// - Type `3` / `4` (`rsa2048_OaepSha256_B64`, `rsa2048_OaepSha1_B64`): RSA-2048 OAEP unwrap.
 /// - Type `5` / `6` (`rsa2048_OaepSha256_HmacSha256_B64`, `rsa2048_OaepSha1_HmacSha256_B64`): RSA-2048 OAEP unwrap with optional HMAC-SHA256 verification.
-/// - Type `7` (`coseEncrypt0_B64`): RFC 9052 COSE_Encrypt0 AEAD envelope (`A256GCM`, `A128GCM`, `ChaCha20-Poly1305`).
+/// - Type `7` (`coseEncrypt0_B64`): Unsupported read-only fallback (throws `CryptoError.unsupportedEncStringType(7)`).
 public enum CipherEnvelope: Sendable, Equatable, Hashable {
     case aesCbc256
     case aesCbc128HmacSha256
@@ -153,7 +153,7 @@ public enum CipherEnvelope: Sendable, Equatable, Hashable {
             throw CryptoError.unsupportedEncStringType(encString.type.rawValue)
 
         case .coseEncrypt0:
-            return try COSEEncrypt0.decrypt(encString, using: key)
+            throw CryptoError.unsupportedEncStringType(EncryptionType.coseEncrypt0_B64.rawValue)
         }
     }
 
@@ -192,7 +192,7 @@ public enum CipherEnvelope: Sendable, Equatable, Hashable {
             throw CryptoError.unsupportedEncStringType(encString.type.rawValue)
 
         case .coseEncrypt0:
-            return try COSEEncrypt0.decrypt(encString, usingRawKey: keyBytes)
+            throw CryptoError.unsupportedEncStringType(EncryptionType.coseEncrypt0_B64.rawValue)
         }
     }
 

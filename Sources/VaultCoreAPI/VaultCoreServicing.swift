@@ -2,8 +2,7 @@ import Foundation
 import VaultPrimitives
 
 /// Session, account, and authentication operations.
-public protocol VaultSessionServicing: Sendable {
-    func events() async -> AsyncStream<VaultSessionEvent>
+public protocol VaultSessionServicing: VaultEventServicing, VaultUnlockServicing {
     func accounts() async throws -> [AccountInfo]
     func activeAccount() async throws -> AccountInfo?
     func switchActiveAccount(accountID: String) async throws -> AccountInfo
@@ -45,8 +44,6 @@ public protocol VaultSessionServicing: Sendable {
         email: String,
         homelabConfig: HomelabNetworkConfigPatch?
     ) async throws
-    func unlockWithMasterPassword(accountID: String, password: String) async throws -> AccountInfo
-    func unlockWithBiometrics(accountID: String, reason: String) async throws -> AccountInfo
     func enableBiometricUnlock(accountID: String) async throws
     func disableBiometricUnlock(accountID: String) async throws
     @discardableResult
@@ -57,14 +54,7 @@ public protocol VaultSessionServicing: Sendable {
 }
 
 /// Summary-first vault browsing, redacted JIT item inspection, and cipher/folder mutations.
-public protocol VaultItemServicing: Sendable {
-    func vaultOverview(accountID: String) async throws -> VaultOverview
-    func querySummaries(
-        accountID: String,
-        request: SummaryQueryRequest
-    ) async throws -> SummaryPageResponse
-
-    func cipherDetail(accountID: String, cipherID: String) async throws -> CipherDetailView
+public protocol VaultItemServicing: VaultListServicing, ItemEditorServicing, CodesServicing {
     func cipherEditDraft(
         accountID: String,
         cipherID: String,
@@ -77,32 +67,12 @@ public protocol VaultItemServicing: Sendable {
         repromptPassword: String?
     ) async throws -> String
     func totpCode(accountID: String, cipherID: String, at: Date) async throws -> TOTPCodeSnapshot
-    func activeTOTPCodes(accountID: String, at: Date) async throws -> [TOTPCodeSnapshot]
-    func createCipher(accountID: String, draft: CipherCreateInput) async throws -> CipherSummary
-    func patchCipher(accountID: String, patch: CipherPatch) async throws -> CipherSummary
-    func updateCipherCollections(
-        accountID: String,
-        cipherID: String,
-        collectionIDs: [String],
-        repromptPassword: String?
-    ) async throws -> CipherSummary
-    func cloneCipher(
-        accountID: String,
-        cipherID: String,
-        repromptPassword: String?
-    ) async throws -> CipherSummary
     func deletePasskey(
         accountID: String,
         cipherID: String,
         credentialID: String,
         repromptPassword: String?
     ) async throws -> CipherDetailView
-    func trashCipher(accountID: String, cipherID: String) async throws
-    func restoreCipher(accountID: String, cipherID: String) async throws
-    func archiveCipher(accountID: String, cipherID: String) async throws
-    func unarchiveCipher(accountID: String, cipherID: String) async throws
-    func permanentlyDeleteCipher(accountID: String, cipherID: String) async throws
-    func emptyTrash(accountID: String) async throws -> Int
     func recordUse(accountID: String, cipherID: String, context: String) async throws
 
     func uploadAttachment(
@@ -124,10 +94,6 @@ public protocol VaultItemServicing: Sendable {
         attachmentID: String,
         repromptPassword: String?
     ) async throws -> CipherDetailView
-
-    func createFolder(accountID: String, name: String) async throws -> FolderSummary
-    func renameFolder(accountID: String, folderID: String, name: String) async throws -> FolderSummary
-    func deleteFolder(accountID: String, folderID: String) async throws
 }
 
 /// Non-sensitive account-level counts of staged AutoFill inbox files awaiting host import.
@@ -166,7 +132,7 @@ public protocol VaultSendServicing: Sendable {
     func deleteSend(accountID: String, sendID: String) async throws
 }
 
-/// Transfer screens cannot access account credentials, audit data or generator history.
+/// Transfer screens cannot access account credentials or generator history.
 public protocol VaultTransferServicing: Sendable {
     func previewImport(
         accountID: String,
@@ -190,25 +156,9 @@ public protocol VaultTransferServicing: Sendable {
     ) async throws -> TransferExportPayload
 }
 
-public extension VaultTransferServicing {
-    func previewImport(
-        accountID: String,
-        data: Data,
-        format: TransferImportFormat,
-        password: String?,
-        destinationFolderID: String?
-    ) async throws -> TransferImportPreview {
-        _ = (accountID, data, format, password, destinationFolderID)
-        throw VaultCoreError.invalidInput("Import preview is unavailable.")
-    }
-}
-
-/// Import/export, generator history, and AutoFill policy tools.
-public protocol VaultToolsServicing: VaultTransferServicing {
+/// Import/export, generator history, account security management, and AutoFill policy tools.
+public protocol VaultToolsServicing: VaultTransferServicing, GeneratorHistoryServicing {
     func upgradeLegacyCipherKeys(accountID: String) async throws -> CipherKeyUpgradeSummary
-    func generatorHistory(accountID: String) async throws -> [GeneratorHistoryItem]
-    func recordGeneratedSecret(accountID: String, value: String) async throws
-    func clearGeneratorHistory(accountID: String) async throws
     func setAutoFillIndependentBiometric(_ enabled: Bool, accountID: String?) async throws
     func corePolicyPreferences() async throws -> CorePolicySnapshot
     func updateCorePolicyPreferences(_ patch: CorePolicyPatch) async throws -> CorePolicySnapshot
@@ -250,111 +200,6 @@ public protocol VaultToolsServicing: VaultTransferServicing {
     ) async throws -> AccountCredentialChangeResult
 }
 
-public extension VaultItemServicing {
-    func updateCipherCollections(
-        accountID: String,
-        cipherID: String,
-        collectionIDs: [String],
-        repromptPassword: String? = nil
-    ) async throws -> CipherSummary {
-        _ = (accountID, cipherID, collectionIDs, repromptPassword)
-        throw VaultCoreError.invalidInput("Updating organization collections is unavailable.")
-    }
-
-    func cloneCipher(
-        accountID: String,
-        cipherID: String,
-        repromptPassword: String? = nil
-    ) async throws -> CipherSummary {
-        _ = (accountID, cipherID, repromptPassword)
-        throw VaultCoreError.invalidInput("Cloning items is unavailable.")
-    }
-
-    func deletePasskey(
-        accountID: String,
-        cipherID: String,
-        credentialID: String,
-        repromptPassword: String? = nil
-    ) async throws -> CipherDetailView {
-        _ = (accountID, cipherID, credentialID, repromptPassword)
-        throw VaultCoreError.invalidInput("Deleting passkeys is unavailable.")
-    }
-}
-
-public extension VaultToolsServicing {
-    func twoFactorProviderStatuses(accountID: String) async throws -> [TwoFactorProviderStatus] {
-        _ = accountID
-        return []
-    }
-
-    func beginAuthenticatorTwoFactorSetup(
-        accountID: String,
-        masterPassword: String
-    ) async throws -> AuthenticatorTwoFactorSetup {
-        _ = (accountID, masterPassword)
-        throw VaultCoreError.invalidInput("Two-factor setup is unavailable.")
-    }
-
-    func enableAuthenticatorTwoFactor(
-        accountID: String,
-        masterPassword: String,
-        secretKey: String,
-        verificationCode: String
-    ) async throws {
-        _ = (accountID, masterPassword, secretKey, verificationCode)
-        throw VaultCoreError.invalidInput("Two-factor setup is unavailable.")
-    }
-
-    func disableTwoFactorProvider(
-        accountID: String,
-        provider: TwoFactorProvider,
-        masterPassword: String
-    ) async throws {
-        _ = (accountID, provider, masterPassword)
-        throw VaultCoreError.invalidInput("Two-factor management is unavailable.")
-    }
-
-    func twoFactorRecoveryCode(
-        accountID: String,
-        masterPassword: String
-    ) async throws -> TwoFactorRecoveryCode {
-        _ = (accountID, masterPassword)
-        throw VaultCoreError.invalidInput("Two-factor recovery code is unavailable.")
-    }
-
-    func changeMasterPassword(
-        accountID: String,
-        currentPassword: String,
-        newPassword: String,
-        hint: String?
-    ) async throws -> AccountCredentialChangeResult {
-        _ = (accountID, currentPassword, newPassword, hint)
-        throw VaultCoreError.invalidInput("Changing master password is unavailable.")
-    }
-
-    func changeKDF(
-        accountID: String,
-        masterPassword: String,
-        newParameters: KdfParameters
-    ) async throws -> AccountCredentialChangeResult {
-        _ = (accountID, masterPassword, newParameters)
-        throw VaultCoreError.invalidInput("Changing KDF settings is unavailable.")
-    }
-
-    func homelabNetworkConfig(accountID: String) async throws -> HomelabNetworkConfig {
-        _ = accountID
-        return HomelabNetworkConfig()
-    }
-
-    func updateHomelabNetworkConfig(
-        accountID: String,
-        patch: HomelabNetworkConfigPatch
-    ) async throws -> HomelabNetworkConfig {
-        _ = (accountID, patch)
-        throw VaultCoreError.invalidInput("Updating Homelab network settings is unavailable.")
-    }
-}
-
 /// In-process OpenSSH agent control operations.
 public protocol VaultSSHAgentServicing: Sendable {
     func sshAgentStatus() async -> SSHAgentStatus
@@ -380,7 +225,6 @@ public typealias VaultCoreServicing =
 
 extension VaultItemServicing {
     /// Convenience full-scope snapshot assembled via bounded `vaultOverview` + `querySummaries` pages.
-    /// Production UI should call `vaultOverview` and paginated `querySummaries` directly.
     public func vaultSnapshot(accountID: String, scope: VaultScope = .active) async throws -> VaultSnapshot {
         let overview = try await vaultOverview(accountID: accountID)
         var allItems: [CipherSummary] = []

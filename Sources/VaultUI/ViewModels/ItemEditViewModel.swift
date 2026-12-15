@@ -215,10 +215,8 @@ public final class ItemEditViewModel {
         organizationID: String? = nil,
         collectionIDs: [String] = []
     ) {
-        let editorService: any ItemEditorServicing = (core as? any ItemEditorServicing)
-            ?? VaultItemEditorServiceAdapter(items: core)
         self.init(
-            service: editorService,
+            service: core,
             type: type,
             folderID: folderID,
             organizationID: organizationID,
@@ -310,10 +308,8 @@ public final class ItemEditViewModel {
         existing: CipherEditDraft,
         repromptPassword: String? = nil
     ) {
-        let editorService: any ItemEditorServicing = (core as? any ItemEditorServicing)
-            ?? VaultItemEditorServiceAdapter(items: core)
         self.init(
-            service: editorService,
+            service: core,
             existing: existing,
             repromptPassword: repromptPassword
         )

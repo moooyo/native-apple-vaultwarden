@@ -189,8 +189,6 @@ public actor VaultKeyring {
                     masterKey: masterKey,
                     stretchedKey: stretchedKey
                 )
-            } else if protectedUserKey.type == .coseEncrypt0_B64 {
-                userKeyData = try COSEEncrypt0.decrypt(protectedUserKey, using: stretchedKey)
             } else {
                 userKeyData = try SymmetricCrypto.decrypt(protectedUserKey, using: stretchedKey)
             }
@@ -2149,7 +2147,7 @@ public actor VaultKeyring {
             } catch CryptoError.decryptionFailed {
                 return try CipherEnvelope.decrypt(protectedUserKey, using: stretchedKey)
             }
-        case .aesCbc128_HmacSha256_B64, .aesCbc256_HmacSha256_B64, .coseEncrypt0_B64:
+        case .aesCbc128_HmacSha256_B64, .aesCbc256_HmacSha256_B64:
             return try CipherEnvelope.decrypt(protectedUserKey, using: stretchedKey)
         default:
             throw CryptoError.unsupportedEncStringType(protectedUserKey.type.rawValue)
@@ -2214,13 +2212,11 @@ public actor VaultKeyring {
         using key: SymmetricCryptoKey,
         allowLegacyEnvelope: Bool = false
     ) throws -> Data {
-        let isAuthenticatedModern = encString.type == .aesCbc256_HmacSha256_B64
-            || encString.type == .coseEncrypt0_B64
-        if !allowLegacyEnvelope, !isAuthenticatedModern {
+        if !allowLegacyEnvelope, encString.type != .aesCbc256_HmacSha256_B64 {
             throw VaultKeyringError.unsupportedEncryptionType(encString.type.rawValue)
         }
         do {
-            if allowLegacyEnvelope || encString.type == .coseEncrypt0_B64 {
+            if allowLegacyEnvelope {
                 return try CipherEnvelope.decrypt(encString, using: key)
             }
             return try SymmetricCrypto.decrypt(encString, using: key)
@@ -2243,13 +2239,11 @@ public actor VaultKeyring {
         using key: SymmetricCryptoKey,
         allowLegacyEnvelope: Bool = false
     ) throws -> String {
-        let isAuthenticatedModern = encString.type == .aesCbc256_HmacSha256_B64
-            || encString.type == .coseEncrypt0_B64
-        if !allowLegacyEnvelope, !isAuthenticatedModern {
+        if !allowLegacyEnvelope, encString.type != .aesCbc256_HmacSha256_B64 {
             throw VaultKeyringError.unsupportedEncryptionType(encString.type.rawValue)
         }
         do {
-            if allowLegacyEnvelope || encString.type == .coseEncrypt0_B64 {
+            if allowLegacyEnvelope {
                 return try CipherEnvelope.decryptString(encString, using: key)
             }
             return try SymmetricCrypto.decryptString(encString, using: key)

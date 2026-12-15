@@ -523,6 +523,30 @@ actor MockVaultCoreService: VaultCoreServicing {
         return TwoFactorRecoveryCode(code: storedRecoveryCode)
     }
 
+    func previewImport(
+        accountID: String,
+        data: Data,
+        format: TransferImportFormat,
+        password: String?,
+        destinationFolderID: String?
+    ) async throws -> TransferImportPreview {
+        _ = (accountID, data, format, password, destinationFolderID)
+        return TransferImportPreview(itemCount: 0, folderCount: 0, skippedCount: 0)
+    }
+
+    func homelabNetworkConfig(accountID: String) async throws -> HomelabNetworkConfig {
+        _ = accountID
+        return HomelabNetworkConfig()
+    }
+
+    func updateHomelabNetworkConfig(
+        accountID: String,
+        patch: HomelabNetworkConfigPatch
+    ) async throws -> HomelabNetworkConfig {
+        _ = (accountID, patch)
+        return HomelabNetworkConfig()
+    }
+
     func sendTwoFactorEmailCode(
         serverURL: String,
         identityURL: String?,
