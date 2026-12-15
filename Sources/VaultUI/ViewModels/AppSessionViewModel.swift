@@ -44,48 +44,58 @@ public final class AppSessionViewModel {
     public private(set) var vaultChangeRevision: UInt64 = 0
     public private(set) var deviceApprovalRevision: UInt64 = 0
 
-    /// Optional hook invoked synchronously whenever `contentGeneration` rotates, allowing
-    /// app-lifetime coordinators (e.g. macOS when the main window is closed) to clear
-    /// decrypted ViewModels and clipboard state reliably.
-    @ObservationIgnored public var onContentGenerationRotated: (@MainActor () -> Void)?
-
     /// Optional hook invoked synchronously whenever `phase` changes, allowing app-lifetime
     /// coordinators to react to lock/unlock/sign-out transitions even when no main scene is mounted.
     @ObservationIgnored public var onPhaseChanged: (@MainActor (_ oldPhase: SessionPhase, _ newPhase: SessionPhase) -> Void)?
 
-    /// Optional hook invoked synchronously whenever `vaultChangeRevision` increments.
-    @ObservationIgnored public var onVaultChanged: (@MainActor () -> Void)?
+    /// Shared reactive event dispatcher driving session and vault invalidation updates.
+    @ObservationIgnored public let dispatcher: VaultEventDispatcher
 
-    private let core: any VaultSessionServicing
-    private var eventTask: Task<Void, Never>?
+    @ObservationIgnored private let core: any VaultSessionServicing
+    @ObservationIgnored private let ownsDispatcher: Bool
+    @ObservationIgnored private var eventSubscription: VaultEventSubscription?
+    @ObservationIgnored private var eventQueueTask: Task<Void, Never>?
 
-    public init(core: any VaultSessionServicing) {
+    public init(
+        core: any VaultSessionServicing,
+        dispatcher: VaultEventDispatcher? = nil
+    ) {
         self.core = core
+        if let dispatcher {
+            self.dispatcher = dispatcher
+            self.ownsDispatcher = false
+        } else {
+            self.dispatcher = VaultEventDispatcher(core: core)
+            self.ownsDispatcher = true
+        }
     }
 
     isolated deinit {
-        eventTask?.cancel()
+        eventSubscription?.cancel()
+        eventQueueTask?.cancel()
+        if ownsDispatcher {
+            dispatcher.stop()
+        }
     }
 
-    /// Subscribes to `core.events()` and performs the initial account snapshot load.
+    /// Subscribes to `dispatcher` (backed by a single `core.events()` stream) and performs the initial account snapshot load.
     public func start() async {
-        if eventTask == nil {
-            let stream = await core.events()
-            eventTask = Task { [weak self] in
-                for await event in stream {
-                    guard !Task.isCancelled else { break }
-                    guard let self else { break }
-                    await self.handleEvent(event)
-                }
+        if eventSubscription == nil {
+            eventSubscription = dispatcher.subscribe { [weak self] event in
+                self?.enqueueDispatchedEvent(event)
             }
         }
+        await dispatcher.start()
         await refreshAccounts()
     }
 
     /// Cancels the active event stream subscription.
     public func stop() {
-        eventTask?.cancel()
-        eventTask = nil
+        eventSubscription?.cancel()
+        eventSubscription = nil
+        eventQueueTask?.cancel()
+        eventQueueTask = nil
+        dispatcher.stop()
     }
 
     /// Refreshes all accounts and recomputes the active account and `phase`.
@@ -160,7 +170,36 @@ public final class AppSessionViewModel {
 
     // MARK: - Event Handling
 
-    private func handleEvent(_ event: VaultSessionEvent) async {
+    private func enqueueDispatchedEvent(_ event: VaultDispatchedEvent) {
+        switch event {
+        case .session, .vaultContentInvalidated:
+            let previous = eventQueueTask
+            eventQueueTask = Task { @MainActor [weak self] in
+                await previous?.value
+                guard !Task.isCancelled, let self else { return }
+                await self.handleDispatchedEvent(event)
+            }
+        case .sendsInvalidated, .phaseChanged, .contentGenerationRotated, .autoLockPolicyChanged:
+            break
+        }
+    }
+
+    private func handleDispatchedEvent(_ event: VaultDispatchedEvent) async {
+        switch event {
+        case .vaultContentInvalidated(let accountID, _):
+            if activeAccount?.id == accountID {
+                vaultChangeRevision &+= 1
+            }
+
+        case .session(let sessionEvent):
+            await handleSessionEvent(sessionEvent)
+
+        case .sendsInvalidated, .phaseChanged, .contentGenerationRotated, .autoLockPolicyChanged:
+            break
+        }
+    }
+
+    private func handleSessionEvent(_ event: VaultSessionEvent) async {
         switch event {
         case .signedIn(let account):
             upsertAccount(account)
@@ -192,18 +231,13 @@ public final class AppSessionViewModel {
             rotateContentGeneration()
             await refreshAccounts()
 
-        case .syncCompleted(let accountID, _):
-            if activeAccount?.id == accountID {
-                vaultChangeRevision &+= 1
-                onVaultChanged?()
-            }
+        case .syncCompleted:
             await refreshAccounts()
 
-        case .vaultChanged(let accountID):
-            if activeAccount?.id == accountID {
-                vaultChangeRevision &+= 1
-                onVaultChanged?()
-            }
+        case .vaultChanged, .sendsChanged:
+            // Coalesced vault invalidation is applied via `.vaultContentInvalidated`;
+            // Send writes do not invalidate the vault cipher list.
+            break
 
         case .deviceApprovalRequested(let accountID, _):
             if activeAccount?.id == accountID {
@@ -236,6 +270,7 @@ public final class AppSessionViewModel {
         }
         self.phase = nextPhase
         onPhaseChanged?(previousPhase, nextPhase)
+        dispatcher.publish(.phaseChanged(old: previousPhase, new: nextPhase))
     }
 
     private func shouldRotateGeneration(from oldPhase: SessionPhase, to newPhase: SessionPhase) -> Bool {
@@ -257,8 +292,9 @@ public final class AppSessionViewModel {
     }
 
     private func rotateContentGeneration() {
-        contentGeneration = UUID()
-        onContentGenerationRotated?()
+        let next = UUID()
+        contentGeneration = next
+        dispatcher.publish(.contentGenerationRotated(next))
     }
 
     private func upsertAccount(_ account: AccountInfo) {

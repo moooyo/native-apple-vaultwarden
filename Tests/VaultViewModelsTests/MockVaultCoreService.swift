@@ -59,6 +59,14 @@ actor MockVaultCoreService: VaultCoreServicing {
         }
     }
 
+    func emitBurst(_ events: [VaultSessionEvent]) {
+        for event in events {
+            for continuation in continuations.values {
+                continuation.yield(event)
+            }
+        }
+    }
+
     var activeSubscriberCount: Int {
         continuations.count
     }
@@ -1138,8 +1146,11 @@ actor MockVaultCoreService: VaultCoreServicing {
 
     // MARK: - VaultCoreServicing: Sends
 
+    var listSendsCallCount = 0
+
     func listSends(accountID: String) async throws -> [PlaintextSend] {
-        sends
+        listSendsCallCount += 1
+        return sends
     }
 
     func createSend(accountID: String, draft: SendDraftInput, fileURL: URL?) async throws -> PlaintextSend {

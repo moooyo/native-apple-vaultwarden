@@ -37,8 +37,8 @@ public final class UnlockViewModel {
         account.biometricEnabled && !biometricUnavailable && biometricRetryCount < maxBiometricRetries
     }
 
-    private let service: any VaultSessionServicing
-    private var activeAttemptID: UInt64 = 0
+    @ObservationIgnored private let service: any VaultSessionServicing
+    @ObservationIgnored private var activeAttemptID: UInt64 = 0
 
     public init(
         core: any VaultSessionServicing,

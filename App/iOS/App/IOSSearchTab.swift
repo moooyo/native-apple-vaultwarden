@@ -53,6 +53,7 @@ struct IOSSearchTab: View {
             .navigationDestination(for: String.self) { cipherID in
                 IOSItemDetailHost(
                     core: core,
+                    dispatcher: sessionModel.dispatcher,
                     accountID: account.id,
                     cipherID: cipherID,
                     clipboardLifetime: settingsModel.clipboardLifetime.timeInterval,

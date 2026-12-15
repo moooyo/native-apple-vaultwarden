@@ -69,7 +69,7 @@ public final class LoginViewModel {
 
         if twoFactorChallenge != nil {
             let hasPassword = !password.isEmpty
-                || pendingTwoFactorPassword != nil
+                || hasPendingTwoFactorPassword
                 || pendingDeviceLogin != nil
             let hasProvider = twoFactorProvider != nil
             let normalizedCode = Self.normalizedTwoFactorCode(twoFactorCode, provider: twoFactorProvider)
@@ -84,11 +84,20 @@ public final class LoginViewModel {
         return !password.isEmpty
     }
 
-    private let core: any VaultSessionServicing
-    private let defaults: UserDefaults?
+    public private(set) var hasPendingTwoFactorPassword: Bool = false
+
+    @ObservationIgnored private let core: any VaultSessionServicing
+    @ObservationIgnored private let defaults: UserDefaults?
     /// Ephemeral password retained privately only while completing an active 2FA challenge
     /// so the observable `password` text field remains cleared immediately on submit.
-    private var pendingTwoFactorPassword: String?
+    @ObservationIgnored private var pendingTwoFactorPassword: String? {
+        didSet {
+            let next = pendingTwoFactorPassword != nil
+            if hasPendingTwoFactorPassword != next {
+                hasPendingTwoFactorPassword = next
+            }
+        }
+    }
     /// Ephemeral Homelab patch retained privately while completing an active 2FA challenge
     /// so sensitive custom header values and mTLS credentials do not remain in observable text state.
     @ObservationIgnored private var pendingTwoFactorHomelabConfig: HomelabNetworkConfigPatch?
@@ -100,7 +109,7 @@ public final class LoginViewModel {
     @ObservationIgnored private var stagedClientCertificatePassword: String?
     /// Monotonic token incremented whenever device-login flow is started, cancelled, or reset
     /// so late `requestDeviceLogin()` / `pollDeviceLogin()` completions cannot resurrect stale state.
-    private var deviceLoginGeneration: UInt64 = 0
+    @ObservationIgnored private var deviceLoginGeneration: UInt64 = 0
 
     public init(
         core: any VaultSessionServicing,

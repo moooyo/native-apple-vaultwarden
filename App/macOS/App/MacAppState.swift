@@ -127,6 +127,7 @@ enum MacPendingRepromptAction: Identifiable {
 final class MacAppState {
     let compositionRoot: MacCompositionRoot
     let core: any VaultCoreServicing
+    let eventDispatcher: VaultEventDispatcher
     let clipboard: MacClipboard
     let platformBridge: MacPlatformBridge
     let sshApprovalPresenter: MacSSHApprovalPresenter
@@ -148,11 +149,12 @@ final class MacAppState {
     let toastCoordinator = VaultToastCoordinator()
     var pendingRepromptAction: MacPendingRepromptAction?
 
-    private var cachedUnlockModel: UnlockViewModel?
-    private var hasStarted: Bool = false
-    private var lastActiveAccountID: String?
-    private var phaseTransitionTask: Task<Void, Never>?
-    private var vaultChangeTask: Task<Void, Never>?
+    @ObservationIgnored private var cachedUnlockModel: UnlockViewModel?
+    @ObservationIgnored private var hasStarted: Bool = false
+    @ObservationIgnored private var lastActiveAccountID: String?
+    @ObservationIgnored private var phaseTransitionTask: Task<Void, Never>?
+    @ObservationIgnored private var vaultChangeTask: Task<Void, Never>?
+    @ObservationIgnored private var eventSubscriptions: [VaultEventSubscription] = []
 
     // Shared UI command & sheet state driven from menu bar shortcuts and main workspace.
     var sidebarSelection: MacSidebarDestination? = .allItems
@@ -177,8 +179,8 @@ final class MacAppState {
     var createSendTrigger: Int = 0
     var recentActiveSummaries: [CipherSummary] = []
 
-    private var resultToastTask: Task<Void, Never>?
-    private var activeObserver: (any NSObjectProtocol)?
+    @ObservationIgnored private var resultToastTask: Task<Void, Never>?
+    @ObservationIgnored private var activeObserver: (any NSObjectProtocol)?
 
     init(
         compositionRoot: MacCompositionRoot,
@@ -186,6 +188,7 @@ final class MacAppState {
     ) {
         let clipboard = MacClipboard()
         let core: any VaultCoreServicing = compositionRoot.container
+        let eventDispatcher = VaultEventDispatcher(core: core)
         sshPresenter.onUnlockWithMasterPassword = { accountID, password in
             _ = try await core.unlockWithMasterPassword(accountID: accountID, password: password)
         }
@@ -194,11 +197,12 @@ final class MacAppState {
         }
         let bridge = MacPlatformBridge(clipboard: clipboard)
 
-        let sessionModel = AppSessionViewModel(core: core)
-        let settingsModel = SettingsViewModel(core: core)
+        let sessionModel = AppSessionViewModel(core: core, dispatcher: eventDispatcher)
+        let settingsModel = SettingsViewModel(core: core, dispatcher: eventDispatcher)
 
         self.compositionRoot = compositionRoot
         self.core = core
+        self.eventDispatcher = eventDispatcher
         self.clipboard = clipboard
         self.platformBridge = bridge
         self.sshApprovalPresenter = sshPresenter
@@ -206,12 +210,12 @@ final class MacAppState {
 
         self.sessionModel = sessionModel
         self.loginModel = LoginViewModel(core: core)
-        self.vaultListModel = VaultListViewModel(core: core)
+        self.vaultListModel = VaultListViewModel(core: core, dispatcher: eventDispatcher)
         self.itemDetailModel = ItemDetailViewModel(core: core)
         self.codesModel = CodesViewModel(core: core)
         self.generatorModel = GeneratorViewModel(core: core)
         self.sendModel = SendWorkspaceViewModel(core: core)
-        let syncModel = SyncStatusViewModel(core: core)
+        let syncModel = SyncStatusViewModel(core: core, dispatcher: eventDispatcher)
         self.transferModel = TransferViewModel(core: core)
         self.syncModel = syncModel
         self.settingsModel = settingsModel
@@ -234,38 +238,45 @@ final class MacAppState {
         bridge.contentGenerationProvider = { [weak self] in
             self?.sessionModel.contentGeneration ?? UUID()
         }
-        sessionModel.onContentGenerationRotated = { [weak self] in
-            self?.handleContentGenerationChanged()
-        }
-        sessionModel.onPhaseChanged = { [weak self] oldPhase, newPhase in
-            guard let self else { return }
-            // Skip metadata-only refreshes (e.g. `lastSyncedAt` updates) for the same unlocked account.
-            if case (.unlocked(let oldAccount), .unlocked(let newAccount)) = (oldPhase, newPhase),
-               oldAccount.id == newAccount.id {
-                return
-            }
-            self.phaseTransitionTask?.cancel()
-            self.phaseTransitionTask = Task { @MainActor [weak self] in
-                await self?.handlePhaseChanged()
-            }
-        }
-        sessionModel.onVaultChanged = { [weak self] in
-            guard let self, case .unlocked(let account) = self.sessionModel.phase else { return }
-            self.vaultChangeTask?.cancel()
-            self.vaultChangeTask = Task { @MainActor [weak self] in
+        self.eventSubscriptions = [
+            eventDispatcher.subscribe { [weak self] event in
                 guard let self else { return }
-                await self.vaultListModel.load(accountID: account.id)
-                self.reconcileSidebarSelectionAfterVaultReload()
-                await self.refreshRecentActiveSummaries(accountID: account.id)
-                if self.sidebarSelection == .codes {
-                    await self.codesModel.load(accountID: account.id)
+                switch event {
+                case .contentGenerationRotated:
+                    self.handleContentGenerationChanged()
+
+                case .phaseChanged(let oldPhase, let newPhase):
+                    // Skip metadata-only refreshes (e.g. `lastSyncedAt` updates) for the same unlocked account.
+                    if case (.unlocked(let oldAccount), .unlocked(let newAccount)) = (oldPhase, newPhase),
+                       oldAccount.id == newAccount.id {
+                        return
+                    }
+                    self.phaseTransitionTask?.cancel()
+                    self.phaseTransitionTask = Task { @MainActor [weak self] in
+                        await self?.handlePhaseChanged()
+                    }
+
+                case .vaultContentInvalidated(let accountID, _):
+                    guard case .unlocked(let account) = self.sessionModel.phase,
+                          account.id == accountID else {
+                        return
+                    }
+                    self.vaultChangeTask?.cancel()
+                    self.vaultChangeTask = Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        await self.vaultListModel.load(accountID: account.id)
+                        self.reconcileSidebarSelectionAfterVaultReload()
+                        await self.refreshRecentActiveSummaries(accountID: account.id)
+                    }
+
+                case .autoLockPolicyChanged:
+                    self.timeoutMonitor.notePolicyChanged()
+
+                case .session, .sendsInvalidated:
+                    break
                 }
-                await self.syncModel.loadStatus(accountID: account.id)
             }
-        }
-        settingsModel.onAutoLockPolicyChanged = { [weak self] _ in
-            self?.timeoutMonitor.notePolicyChanged()
-        }
+        ]
         self.activeObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
             object: nil,
@@ -274,6 +285,18 @@ final class MacAppState {
             Task { @MainActor [weak self] in
                 await self?.drainAutoFillHandoffsOnForeground()
             }
+        }
+    }
+
+    isolated deinit {
+        for subscription in eventSubscriptions {
+            subscription.cancel()
+        }
+        phaseTransitionTask?.cancel()
+        vaultChangeTask?.cancel()
+        resultToastTask?.cancel()
+        if let activeObserver {
+            NotificationCenter.default.removeObserver(activeObserver)
         }
     }
 
@@ -437,9 +460,12 @@ final class MacAppState {
 
         vaultListModel.searchQuery = ""
         vaultListModel.clear()
+        itemDetailModel.stopObserving()
         itemDetailModel.clear()
+        codesModel.stopObserving()
         codesModel.clear()
         generatorModel.clear()
+        sendModel.stopObserving()
         sendModel.clear()
         transferModel.clear()
         syncModel.clear()
@@ -454,6 +480,8 @@ final class MacAppState {
             }
             lastActiveAccountID = account.id
             timeoutMonitor.noteUnlocked(accountID: account.id)
+            itemDetailModel.observe(accountID: account.id, via: eventDispatcher)
+            syncModel.observe(accountID: account.id, via: eventDispatcher)
             globalHotKeyManager.registerLockVaultHotKey { [weak self] in
                 guard let self, self.sessionModel.phase.isUnlocked else { return }
                 self.lockVault()
@@ -527,12 +555,6 @@ final class MacAppState {
                   current.id == accountID else {
                 return
             }
-            await self.applySidebarSelection(
-                self.sidebarSelection ?? .allItems,
-                accountID: accountID,
-                forceReload: true
-            )
-            await self.refreshRecentActiveSummaries(accountID: accountID)
             await self.drainAutoFillHandoffsIfUnlocked(
                 accountID: accountID,
                 queueSyncAfterImport: true,
@@ -857,11 +879,6 @@ final class MacAppState {
                     queueSyncAfterImport: false
                 )
                 _ = try await syncModel.sync(accountID: account.id, forceFullSync: false)
-                await vaultListModel.load(accountID: account.id)
-                await refreshRecentActiveSummaries(accountID: account.id)
-                if sidebarSelection == .codes {
-                    await codesModel.load(accountID: account.id)
-                }
                 if syncModel.statusReport.needsAttention {
                     showResultToast(localized("Sync needs attention"))
                 } else {

@@ -24,6 +24,7 @@ struct IOSDismissibleDetailWrapper<Content: View>: View {
 
 struct IOSItemDetailHost: View {
     @State private var viewModel: ItemDetailViewModel
+    let dispatcher: VaultEventDispatcher?
     let accountID: String
     let cipherID: String
     let clipboardLifetime: TimeInterval?
@@ -43,6 +44,7 @@ struct IOSItemDetailHost: View {
 
     init(
         core: any VaultCoreServicing,
+        dispatcher: VaultEventDispatcher? = nil,
         accountID: String,
         cipherID: String,
         clipboardLifetime: TimeInterval?,
@@ -59,6 +61,7 @@ struct IOSItemDetailHost: View {
         onPasskeyDeleted: (() -> Void)? = nil
     ) {
         _viewModel = State(initialValue: ItemDetailViewModel(core: core))
+        self.dispatcher = dispatcher
         self.accountID = accountID
         self.cipherID = cipherID
         self.clipboardLifetime = clipboardLifetime
@@ -95,6 +98,19 @@ struct IOSItemDetailHost: View {
             onCloned: onCloned,
             onPasskeyDeleted: onPasskeyDeleted
         )
+        .onAppear {
+            if let dispatcher {
+                viewModel.observe(accountID: accountID, via: dispatcher)
+            }
+        }
+        .onChange(of: accountID) { _, newAccountID in
+            if let dispatcher {
+                viewModel.observe(accountID: newAccountID, via: dispatcher)
+            }
+        }
+        .onDisappear {
+            viewModel.stopObserving()
+        }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase != .active {
                 viewModel.hideAllSecrets()

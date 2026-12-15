@@ -42,7 +42,7 @@ final class OpenVaultAppDelegate: NSObject, NSApplicationDelegate {
 final class MacBootstrapController {
     var appState: MacAppState?
     var bootstrapError: String?
-    private var isBootstrapping: Bool = false
+    @ObservationIgnored private var isBootstrapping: Bool = false
 
     func bootstrapIfNeeded(appDelegate: OpenVaultAppDelegate) async {
         guard appState == nil, !isBootstrapping else { return }

@@ -215,22 +215,43 @@ public final class VaultListViewModel {
         }
     }
 
-    private let listService: any VaultItemServicing
-    private var rawSummaries: [CipherSummary] = []
-    private var nextCursor: SummaryPageCursor?
-    private var loadedAccountID: String?
-    private var loadedScope: VaultScope?
-    private var loadedFilterSnapshot: LoadedFilterSnapshot?
-    private var isSearchResult: Bool = false
-    private var searchAppliedTypeFilter: CipherType?
-    private var searchAppliedFolderFilter: String?
-    private var isBatchUpdatingFilters: Bool = false
-    private var requestID: UInt64 = 0
-    private var sessionGeneration: UInt64 = 0
-    private var activeFilterReloadTask: Task<Void, Never>?
+    @ObservationIgnored private let listService: any VaultItemServicing
+    @ObservationIgnored private let dispatcher: VaultEventDispatcher?
+    @ObservationIgnored private var rawSummaries: [CipherSummary] = []
+    @ObservationIgnored private var nextCursor: SummaryPageCursor?
+    @ObservationIgnored private var loadedAccountID: String?
+    @ObservationIgnored private var loadedScope: VaultScope?
+    @ObservationIgnored private var loadedFilterSnapshot: LoadedFilterSnapshot?
+    @ObservationIgnored private var isSearchResult: Bool = false
+    @ObservationIgnored private var searchAppliedTypeFilter: CipherType?
+    @ObservationIgnored private var searchAppliedFolderFilter: String?
+    @ObservationIgnored private var isBatchUpdatingFilters: Bool = false
+    @ObservationIgnored private var requestID: UInt64 = 0
+    @ObservationIgnored private var sessionGeneration: UInt64 = 0
+    @ObservationIgnored private var activeFilterReloadTask: Task<Void, Never>?
 
-    public init(core: any VaultItemServicing) {
+    public init(
+        core: any VaultItemServicing,
+        dispatcher: VaultEventDispatcher? = nil
+    ) {
         self.listService = core
+        self.dispatcher = dispatcher
+    }
+
+    private func withBatchIfAttached<T>(
+        accountID: String,
+        body: () async throws -> T
+    ) async rethrows -> T {
+        if let dispatcher {
+            return try await dispatcher.withMutationBatch(accountID: accountID, body: body)
+        }
+        return try await body()
+    }
+
+    private func reloadDirectlyIfUnattached(accountID: String) async {
+        if dispatcher == nil {
+            await load(accountID: accountID)
+        }
     }
 
     isolated deinit {
@@ -559,18 +580,20 @@ public final class VaultListViewModel {
     public func toggleFavorite(accountID: String, cipherID: String) async throws {
         errorMessage = nil
         do {
-            let currentFavorite: Bool
-            if let summary = rawSummaries.first(where: { $0.id == cipherID })
-                ?? pinnedSummaries.first(where: { $0.id == cipherID }) {
-                currentFavorite = summary.favorite
-            } else {
-                currentFavorite = try await listService.cipherDetail(accountID: accountID, cipherID: cipherID).favorite
+            try await withBatchIfAttached(accountID: accountID) {
+                let currentFavorite: Bool
+                if let summary = rawSummaries.first(where: { $0.id == cipherID })
+                    ?? pinnedSummaries.first(where: { $0.id == cipherID }) {
+                    currentFavorite = summary.favorite
+                } else {
+                    currentFavorite = try await listService.cipherDetail(accountID: accountID, cipherID: cipherID).favorite
+                }
+                _ = try await listService.patchCipher(
+                    accountID: accountID,
+                    patch: CipherPatch(cipherID: cipherID, favorite: !currentFavorite)
+                )
             }
-            _ = try await listService.patchCipher(
-                accountID: accountID,
-                patch: CipherPatch(cipherID: cipherID, favorite: !currentFavorite)
-            )
-            await load(accountID: accountID)
+            await reloadDirectlyIfUnattached(accountID: accountID)
         } catch {
             errorMessage = error.localizedDescription
             throw error
@@ -589,8 +612,10 @@ public final class VaultListViewModel {
         }
         errorMessage = nil
         do {
-            let created = try await listService.createFolder(accountID: accountID, name: trimmed)
-            await load(accountID: accountID)
+            let created = try await withBatchIfAttached(accountID: accountID) {
+                try await listService.createFolder(accountID: accountID, name: trimmed)
+            }
+            await reloadDirectlyIfUnattached(accountID: accountID)
             return created
         } catch {
             errorMessage = error.localizedDescription
@@ -608,8 +633,10 @@ public final class VaultListViewModel {
         }
         errorMessage = nil
         do {
-            let renamed = try await listService.renameFolder(accountID: accountID, folderID: folderID, name: trimmed)
-            await load(accountID: accountID)
+            let renamed = try await withBatchIfAttached(accountID: accountID) {
+                try await listService.renameFolder(accountID: accountID, folderID: folderID, name: trimmed)
+            }
+            await reloadDirectlyIfUnattached(accountID: accountID)
             return renamed
         } catch {
             errorMessage = error.localizedDescription
@@ -620,11 +647,13 @@ public final class VaultListViewModel {
     public func deleteFolder(accountID: String, folderID: String) async throws {
         errorMessage = nil
         do {
-            try await listService.deleteFolder(accountID: accountID, folderID: folderID)
+            try await withBatchIfAttached(accountID: accountID) {
+                try await listService.deleteFolder(accountID: accountID, folderID: folderID)
+            }
             if folderFilter == folderID {
                 folderFilter = nil
             }
-            await load(accountID: accountID)
+            await reloadDirectlyIfUnattached(accountID: accountID)
         } catch {
             errorMessage = error.localizedDescription
             throw error
@@ -637,7 +666,9 @@ public final class VaultListViewModel {
         let name = cipherName(for: cipherID)
         errorMessage = nil
         do {
-            try await listService.archiveCipher(accountID: accountID, cipherID: cipherID)
+            try await withBatchIfAttached(accountID: accountID) {
+                try await listService.archiveCipher(accountID: accountID, cipherID: cipherID)
+            }
             selectedCipherIDs.remove(cipherID)
             if selectedCipherID == cipherID && scope == .active {
                 selectedCipherID = nil
@@ -646,7 +677,7 @@ public final class VaultListViewModel {
                 kind: .archived(cipherID: cipherID, cipherName: name),
                 message: "Archived \"\(name)\""
             )
-            await load(accountID: accountID)
+            await reloadDirectlyIfUnattached(accountID: accountID)
         } catch {
             errorMessage = error.localizedDescription
             throw error
@@ -657,7 +688,9 @@ public final class VaultListViewModel {
         let name = cipherName(for: cipherID)
         errorMessage = nil
         do {
-            try await listService.unarchiveCipher(accountID: accountID, cipherID: cipherID)
+            try await withBatchIfAttached(accountID: accountID) {
+                try await listService.unarchiveCipher(accountID: accountID, cipherID: cipherID)
+            }
             selectedCipherIDs.remove(cipherID)
             if selectedCipherID == cipherID && scope == .archived {
                 selectedCipherID = nil
@@ -666,7 +699,7 @@ public final class VaultListViewModel {
                 kind: .unarchived(cipherID: cipherID, cipherName: name),
                 message: "Unarchived \"\(name)\""
             )
-            await load(accountID: accountID)
+            await reloadDirectlyIfUnattached(accountID: accountID)
         } catch {
             errorMessage = error.localizedDescription
             throw error
@@ -677,7 +710,9 @@ public final class VaultListViewModel {
         let name = cipherName(for: cipherID)
         errorMessage = nil
         do {
-            try await listService.trashCipher(accountID: accountID, cipherID: cipherID)
+            try await withBatchIfAttached(accountID: accountID) {
+                try await listService.trashCipher(accountID: accountID, cipherID: cipherID)
+            }
             selectedCipherIDs.remove(cipherID)
             if selectedCipherID == cipherID && scope != .trashed {
                 selectedCipherID = nil
@@ -686,7 +721,7 @@ public final class VaultListViewModel {
                 kind: .trashed(cipherID: cipherID, cipherName: name),
                 message: "Moved \"\(name)\" to Trash"
             )
-            await load(accountID: accountID)
+            await reloadDirectlyIfUnattached(accountID: accountID)
         } catch {
             errorMessage = error.localizedDescription
             throw error
@@ -697,7 +732,9 @@ public final class VaultListViewModel {
         let name = cipherName(for: cipherID)
         errorMessage = nil
         do {
-            try await listService.restoreCipher(accountID: accountID, cipherID: cipherID)
+            try await withBatchIfAttached(accountID: accountID) {
+                try await listService.restoreCipher(accountID: accountID, cipherID: cipherID)
+            }
             selectedCipherIDs.remove(cipherID)
             if selectedCipherID == cipherID && scope == .trashed {
                 selectedCipherID = nil
@@ -706,7 +743,7 @@ public final class VaultListViewModel {
                 kind: .restored(cipherID: cipherID, cipherName: name),
                 message: "Restored \"\(name)\""
             )
-            await load(accountID: accountID)
+            await reloadDirectlyIfUnattached(accountID: accountID)
         } catch {
             errorMessage = error.localizedDescription
             throw error
@@ -716,7 +753,9 @@ public final class VaultListViewModel {
     public func permanentlyDeleteCipher(accountID: String, cipherID: String) async throws {
         errorMessage = nil
         do {
-            try await listService.permanentlyDeleteCipher(accountID: accountID, cipherID: cipherID)
+            try await withBatchIfAttached(accountID: accountID) {
+                try await listService.permanentlyDeleteCipher(accountID: accountID, cipherID: cipherID)
+            }
             selectedCipherIDs.remove(cipherID)
             if selectedCipherID == cipherID {
                 selectedCipherID = nil
@@ -724,7 +763,7 @@ public final class VaultListViewModel {
             if undoBanner?.kind.cipherID == cipherID {
                 undoBanner = nil
             }
-            await load(accountID: accountID)
+            await reloadDirectlyIfUnattached(accountID: accountID)
         } catch {
             errorMessage = error.localizedDescription
             throw error
@@ -735,13 +774,15 @@ public final class VaultListViewModel {
     public func emptyTrash(accountID: String) async throws -> Int {
         errorMessage = nil
         do {
-            let deletedCount = try await listService.emptyTrash(accountID: accountID)
+            let deletedCount = try await withBatchIfAttached(accountID: accountID) {
+                try await listService.emptyTrash(accountID: accountID)
+            }
             if scope == .trashed {
                 selectedCipherID = nil
                 exitMultiSelectMode()
             }
             undoBanner = nil
-            await load(accountID: accountID)
+            await reloadDirectlyIfUnattached(accountID: accountID)
             return deletedCount
         } catch {
             errorMessage = error.localizedDescription
@@ -756,17 +797,19 @@ public final class VaultListViewModel {
         errorMessage = nil
 
         do {
-            switch banner.kind {
-            case .trashed(let cipherID, _):
-                try await listService.restoreCipher(accountID: accountID, cipherID: cipherID)
-            case .restored(let cipherID, _):
-                try await listService.trashCipher(accountID: accountID, cipherID: cipherID)
-            case .archived(let cipherID, _):
-                try await listService.unarchiveCipher(accountID: accountID, cipherID: cipherID)
-            case .unarchived(let cipherID, _):
-                try await listService.archiveCipher(accountID: accountID, cipherID: cipherID)
+            try await withBatchIfAttached(accountID: accountID) {
+                switch banner.kind {
+                case .trashed(let cipherID, _):
+                    try await listService.restoreCipher(accountID: accountID, cipherID: cipherID)
+                case .restored(let cipherID, _):
+                    try await listService.trashCipher(accountID: accountID, cipherID: cipherID)
+                case .archived(let cipherID, _):
+                    try await listService.unarchiveCipher(accountID: accountID, cipherID: cipherID)
+                case .unarchived(let cipherID, _):
+                    try await listService.archiveCipher(accountID: accountID, cipherID: cipherID)
+                }
             }
-            await load(accountID: accountID)
+            await reloadDirectlyIfUnattached(accountID: accountID)
         } catch {
             errorMessage = error.localizedDescription
             throw error
@@ -795,11 +838,13 @@ public final class VaultListViewModel {
         let capturedSession = sessionGeneration
         errorMessage = nil
         do {
-            let cloned = try await listService.cloneCipher(
-                accountID: accountID,
-                cipherID: cipherID,
-                repromptPassword: repromptPassword
-            )
+            let cloned = try await withBatchIfAttached(accountID: accountID) {
+                try await listService.cloneCipher(
+                    accountID: accountID,
+                    cipherID: cipherID,
+                    repromptPassword: repromptPassword
+                )
+            }
             guard sessionGeneration == capturedSession else {
                 throw VaultCoreError.locked
             }
@@ -813,11 +858,16 @@ public final class VaultListViewModel {
                     folderFilter: cloned.folderID
                 )
             }
-            await load(accountID: accountID)
-            guard sessionGeneration == capturedSession else {
-                throw VaultCoreError.locked
-            }
-            if summaries.contains(where: { $0.id == cloned.id }) {
+            if dispatcher == nil {
+                await load(accountID: accountID)
+                guard sessionGeneration == capturedSession else {
+                    throw VaultCoreError.locked
+                }
+                if summaries.contains(where: { $0.id == cloned.id }) {
+                    selectedCipherID = cloned.id
+                    selectedCipherIDs = [cloned.id]
+                }
+            } else {
                 selectedCipherID = cloned.id
                 selectedCipherIDs = [cloned.id]
             }
@@ -940,17 +990,19 @@ public final class VaultListViewModel {
         var succeeded = 0
         var failed = 0
         var firstError: String?
-        for id in cipherIDs.sorted() {
-            guard sessionGeneration == capturedSession else {
-                return BulkOperationResult(succeededCount: succeeded, failedCount: failed)
-            }
-            do {
-                try await operation(id)
-                succeeded += 1
-            } catch {
-                failed += 1
-                if firstError == nil {
-                    firstError = error.localizedDescription
+        await withBatchIfAttached(accountID: accountID) {
+            for id in cipherIDs.sorted() {
+                guard sessionGeneration == capturedSession else {
+                    return
+                }
+                do {
+                    try await operation(id)
+                    succeeded += 1
+                } catch {
+                    failed += 1
+                    if firstError == nil {
+                        firstError = error.localizedDescription
+                    }
                 }
             }
         }
@@ -962,7 +1014,7 @@ public final class VaultListViewModel {
         }
         selectedCipherIDs.subtract(cipherIDs)
         isMultiSelectMode = false
-        await load(accountID: accountID)
+        await reloadDirectlyIfUnattached(accountID: accountID)
         guard sessionGeneration == capturedSession else {
             return BulkOperationResult(succeededCount: succeeded, failedCount: failed)
         }

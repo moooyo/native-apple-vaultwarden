@@ -72,7 +72,7 @@ public final class ItemEditViewModel {
 
     public let isEditing: Bool
     public let existingCipherID: String?
-    private var baseVersion: Data?
+    @ObservationIgnored private var baseVersion: Data?
 
     public var type: CipherType
     public var name: String = ""
@@ -141,18 +141,27 @@ public final class ItemEditViewModel {
     public private(set) var isTOTPRedacted: Bool = false
     public private(set) var isCardCodeRedacted: Bool = false
 
-    private let service: any VaultItemServicing
-    private let originalLoginTOTP: String?
-    private var originalCollectionIDs: Set<String>
-    private var patchAlreadyCommittedForCurrentEdit: Bool = false
-    private let preservedViewPassword: Bool
-    private let existingReprompt: Int
-    private var repromptPassword: String?
-    private var generation: UInt64 = 0
+    public private(set) var hasRepromptPassword: Bool = false
+
+    @ObservationIgnored private let service: any VaultItemServicing
+    @ObservationIgnored private let originalLoginTOTP: String?
+    @ObservationIgnored private var originalCollectionIDs: Set<String>
+    @ObservationIgnored private var patchAlreadyCommittedForCurrentEdit: Bool = false
+    @ObservationIgnored private let preservedViewPassword: Bool
+    @ObservationIgnored private let existingReprompt: Int
+    @ObservationIgnored private var repromptPassword: String? {
+        didSet {
+            let next = !(repromptPassword?.isEmpty ?? true)
+            if hasRepromptPassword != next {
+                hasRepromptPassword = next
+            }
+        }
+    }
+    @ObservationIgnored private var generation: UInt64 = 0
 
     /// Whether saving edits to this cipher requires a master-password reprompt that has not yet been provided.
     public var requiresRepromptForSave: Bool {
-        isEditing && existingReprompt != 0 && (repromptPassword?.isEmpty ?? true)
+        isEditing && existingReprompt != 0 && !hasRepromptPassword
     }
 
     /// Applies a scanned `otpauth://` or `steam://` QR code payload to `loginTOTP`,
@@ -206,6 +215,7 @@ public final class ItemEditViewModel {
         self.preservedViewPassword = true
         self.existingReprompt = 0
         self.repromptPassword = nil
+        self.hasRepromptPassword = false
     }
 
     /// Creates an editor pre-populated with a redacted `CipherEditDraft` returned by Core.
@@ -284,7 +294,9 @@ public final class ItemEditViewModel {
 
         self.preservedViewPassword = existing.viewPassword
         self.existingReprompt = existing.reprompt
-        self.repromptPassword = existing.reprompt != 0 ? repromptPassword : nil
+        let initialRepromptPassword = existing.reprompt != 0 ? repromptPassword : nil
+        self.repromptPassword = initialRepromptPassword
+        self.hasRepromptPassword = !(initialRepromptPassword?.isEmpty ?? true)
     }
 
     /// Supplies a freshly entered master password for saving a reprompt-protected cipher.

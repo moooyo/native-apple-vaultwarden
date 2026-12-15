@@ -43,11 +43,58 @@ public final class SendWorkspaceViewModel {
         }
     }
 
-    private let core: any VaultSendServicing
-    private var requestID: UInt64 = 0
+    @ObservationIgnored private let core: any VaultSendServicing
+    @ObservationIgnored private var requestID: UInt64 = 0
+    @ObservationIgnored private var eventSubscription: VaultEventSubscription?
+    @ObservationIgnored private var eventRefreshTask: Task<Void, Never>?
 
     public init(core: any VaultSendServicing) {
         self.core = core
+    }
+
+    isolated deinit {
+        eventSubscription?.cancel()
+        eventRefreshTask?.cancel()
+    }
+
+    /// Subscribes to `dispatcher` for `accountID` so Sends refresh strictly on
+    /// `.sendsInvalidated` or remote sync `.vaultContentInvalidated(accountID, syncOutcome: .some(_))`,
+    /// ignoring local cipher edits (`syncOutcome == nil`) and clearing on lock/sign-out.
+    public func observe(accountID: String, via dispatcher: VaultEventDispatcher) {
+        eventSubscription?.cancel()
+        eventRefreshTask?.cancel()
+        eventRefreshTask = nil
+        eventSubscription = dispatcher.subscribe(accountID: accountID) { [weak self] event in
+            guard let self else { return }
+            switch event {
+            case .sendsInvalidated(let id) where id == accountID:
+                guard !self.isSubmitting else { return }
+                self.scheduleEventRefresh(accountID: id)
+            case .vaultContentInvalidated(let id, let syncOutcome) where id == accountID:
+                guard let syncOutcome, !syncOutcome.isIncremental, !self.isSubmitting else { return }
+                self.scheduleEventRefresh(accountID: id)
+            case .session(.locked(let id)) where id == accountID,
+                 .session(.signedOut(let id)) where id == accountID:
+                self.clear()
+            default:
+                break
+            }
+        }
+    }
+
+    /// Detaches the active `VaultEventDispatcher` subscription and cancels pending refreshes.
+    public func stopObserving() {
+        eventSubscription?.cancel()
+        eventSubscription = nil
+        eventRefreshTask?.cancel()
+        eventRefreshTask = nil
+    }
+
+    private func scheduleEventRefresh(accountID: String) {
+        eventRefreshTask?.cancel()
+        eventRefreshTask = Task { @MainActor [weak self] in
+            await self?.load(accountID: accountID)
+        }
     }
 
     /// Loads all Sends for `accountID`.
@@ -222,6 +269,8 @@ public final class SendWorkspaceViewModel {
 
     /// Clears cached Sends and invalidates any in-flight load.
     public func clear() {
+        eventRefreshTask?.cancel()
+        eventRefreshTask = nil
         requestID &+= 1
         sends = []
         isLoading = false

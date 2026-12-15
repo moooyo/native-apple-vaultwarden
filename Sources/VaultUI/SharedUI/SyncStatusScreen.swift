@@ -45,7 +45,8 @@ public struct SyncStatusScreen: View {
         .background(VaultTokens.Colors.groupedBackground)
         .modifier(ConditionalNavigationTitleModifier(title: "Sync Status", enabled: showsNavigationTitle))
         .task(id: accountID) {
-            await viewModel.observeSyncStatus(accountID: accountID)
+            viewModel.observe(accountID: accountID)
+            await viewModel.loadStatus(accountID: accountID)
         }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .active {

@@ -258,6 +258,7 @@ public enum VaultSessionEvent: Codable, Sendable, Equatable {
     case activeAccountChanged(accountID: String?)
     case syncCompleted(accountID: String, outcome: SyncOutcome)
     case vaultChanged(accountID: String)
+    case sendsChanged(accountID: String)
     case deviceApprovalRequested(accountID: String, requestID: String)
 }
 
