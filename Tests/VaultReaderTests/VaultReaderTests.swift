@@ -843,9 +843,9 @@ struct VaultReaderTests {
             accountID: fixture.accountID,
             keyring: fixture.keyring
         ).passkeySignCountUpdates
-        #expect(staged.count == 1)
-        #expect(staged[0].cipherID == "cipher-pk-counter")
-        #expect(staged[0].signCount == 7)
+        #expect(staged.count == 2)
+        #expect(staged.last?.cipherID == "cipher-pk-counter")
+        #expect(staged.last?.signCount == 7)
         await fixture.cleanup()
     }
 

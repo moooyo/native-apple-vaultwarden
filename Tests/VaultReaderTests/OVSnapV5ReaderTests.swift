@@ -93,26 +93,30 @@ struct OVSnapV5ReaderTests {
         #expect(neverHits.isEmpty)
     }
 
-    @Test("VaultReader maps legacy v4 snapshot to VaultReaderError.snapshotUpgradeRequired")
+    @Test("VaultReader maps legacy v4 and v5 snapshots to VaultReaderError.snapshotUpgradeRequired")
     func legacyV4MapsToSnapshotUpgradeRequired() async throws {
         let fixture = try await VaultReaderTestFixture(accountID: "acct-v4-reader")
         defer { Task { await fixture.cleanup() } }
         try await fixture.publishLease()
 
-        // Overwrite snapshot.ovsnap with a synthetic v4 header.
+        // Overwrite snapshot.ovsnap with synthetic v4 and v5 headers.
         let subdirs = try FileManager.default.contentsOfDirectory(
             at: fixture.snapshotsDir,
             includingPropertiesForKeys: nil,
             options: [.skipsHiddenFiles]
         )
         let snapURL = try #require(subdirs.first).appendingPathComponent(AutoFillSnapshotStore.snapshotFileName)
-        var v4Bytes = try Data(contentsOf: snapURL)
-        v4Bytes[4] = 4 // version = 4
-        v4Bytes[5] = 0
-        try v4Bytes.write(to: snapURL, options: .atomic)
+        let originalBytes = try Data(contentsOf: snapURL)
 
-        await #expect(throws: VaultReaderError.snapshotUpgradeRequired) {
-            _ = try await fixture.reader.unlockWithBiometrics(reason: "Test v4 rejection")
+        for legacyVersion: UInt8 in [4, 5] {
+            var legacyBytes = originalBytes
+            legacyBytes[4] = legacyVersion
+            legacyBytes[5] = 0
+            try legacyBytes.write(to: snapURL, options: .atomic)
+
+            await #expect(throws: VaultReaderError.snapshotUpgradeRequired) {
+                _ = try await fixture.reader.unlockWithBiometrics(reason: "Test v\(legacyVersion) rejection")
+            }
         }
     }
 
@@ -163,10 +167,10 @@ struct OVSnapV5ReaderTests {
 
         _ = try await fixture.reader.unlockWithBiometrics(reason: "Test fail-closed signCount")
 
-        // 1. Delete write-only public key so staging `nextSignCount = 6` fails with `.notFound`:
+        // 1. Delete write-only keypair so staging `nextSignCount = 6` fails with `.notFound`:
         //    assertPasskey MUST throw instead of returning an assertion whose counter wasn't persisted!
         let box = AutoFillWriteOnlyBox(keychain: fixture.keychain)
-        await box.retirePublicKey(accountID: fixture.accountID)
+        await box.deleteKeyPair(accountID: fixture.accountID)
 
         let challenge = Data(repeating: 0x42, count: 32)
         await #expect(throws: (any Error).self) {

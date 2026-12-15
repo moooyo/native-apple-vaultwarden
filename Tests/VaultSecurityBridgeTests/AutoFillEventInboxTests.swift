@@ -20,7 +20,7 @@ struct AutoFillEventInboxTests {
         )
     }
 
-    @Test("Unified ECIES inbox stages and reads all 4 event kinds, coalesces signCount, and supersedes drafts")
+    @Test("Unified ECIES inbox stages and reads all 4 event kinds, preserves signCount order, and supersedes drafts")
     func unifiedEventRoundTripAndCoalescing() async throws {
         let dir = try TempTestDirectory.make(prefix: "AutoFillEventInbox-All")
         defer { TempTestDirectory.remove(dir) }
@@ -141,15 +141,13 @@ struct AutoFillEventInboxTests {
             #expect(raw.range(of: Data("DraftPassword!1".utf8)) == nil)
         }
 
-        // Unlock keyring and run host drainAndCompact (coalesces signCount to max=7 and compacts superseded files).
+        // Unlock keyring and run host drainAndCompact (drains signCount events in timestamp order and supersedes drafts).
         _ = try await keyring.unlock(accountID: "acct-1", userKey: userKey)
         let snap = try await inbox.drainAndCompact(accountID: "acct-1", keyring: keyring)
         #expect(snap.passkeyRegistrations == [passkey])
         let scKey = AutoFillInboxSnapshot.signCountKey(cipherID: "cipher-1", credentialID: Data("cred-1".utf8))
         #expect(snap.passkeySignCounts[scKey] == 7)
-        #expect(snap.passkeySignCountUpdates.count == 1)
-        #expect(snap.passkeySignCountUpdates[0].signCount == 7)
-        #expect(snap.signCountEventIDsByKey[scKey]?.count == 1)
+        #expect(snap.passkeySignCountUpdates.map(\.signCount) == [3, 7])
         #expect(snap.confirmedPasswordSaves == [confirmedSave])
         #expect(snap.draftPasswordSaves == [standaloneDraft])
         #expect(snap.supersededDraftEventIDs == [draftSave.id])
@@ -216,6 +214,50 @@ struct AutoFillEventInboxTests {
         #expect(snap.credentialUpdates == [valid])
         #expect(snap.quarantinedCount == 1)
         #expect(!FileManager.default.fileExists(atPath: corruptURL.path))
+        #expect(!FileManager.default.fileExists(atPath: accountDir.appendingPathComponent(".quarantine").path))
+    }
+
+    @Test("B9: inspectPendingSnapshot and drainAndCompact perform strictly 1 Keychain read for write-only private key across N events")
+    func singleKeychainReadPerScanAndDrainPass() async throws {
+        let dir = try TempTestDirectory.make(prefix: "AutoFillEventInbox-B9")
+        defer { TempTestDirectory.remove(dir) }
+
+        let countingStore = CountingKeychainItemStore()
+        let keychain = KeychainBridge(
+            configuration: .dataProtection(accessGroup: "test.group", service: "test.openvault"),
+            itemStore: countingStore,
+            secureEnclave: InMemorySecureEnclaveKeyStore()
+        )
+        let box = AutoFillWriteOnlyBox(keychain: keychain)
+        let inbox = AutoFillEventInbox(directoryURL: dir, keychain: keychain, writeOnlyBox: box)
+
+        let accountID = "acct-b9"
+        let keyring = VaultKeyring()
+        let userKey = try SymmetricCryptoKey.random()
+        defer { userKey.erase() }
+        _ = try await keyring.unlock(accountID: accountID, userKey: userKey)
+        try await box.ensureKeyPair(accountID: accountID, keyring: keyring)
+
+        let baseTime = Date(timeIntervalSince1970: 1_760_000_000)
+        for i in 1...10 {
+            try await inbox.append(.credentialUpdated(StagedCredentialUpdate(
+                accountID: accountID,
+                event: .unusedPassword(domain: "site-\(i).example", userName: "u\(i)", reportedAt: baseTime),
+                createdAt: baseTime.addingTimeInterval(TimeInterval(i))
+            )))
+        }
+
+        let privateKeyAccount = OpenVaultConstants.KeychainAccount.autoFillWriteOnlyPrivateKey(accountID: accountID)
+
+        countingStore.resetCounts()
+        let inspected = try await inbox.inspectPendingSnapshot(accountID: accountID, keyring: keyring)
+        #expect(inspected.credentialUpdates.count == 10)
+        #expect(countingStore.getCount(for: privateKeyAccount) == 1)
+
+        countingStore.resetCounts()
+        let drained = try await inbox.drainAndCompact(accountID: accountID, keyring: keyring)
+        #expect(drained.credentialUpdates.count == 10)
+        #expect(countingStore.getCount(for: privateKeyAccount) == 1)
     }
 
     @Test("MonotonicSessionFence validates account, session, boot session, and monotonic expiry")
@@ -235,5 +277,40 @@ struct AutoFillEventInboxTests {
         #expect(fence.evaluate(expectedAccountID: "acct-1", expectedSessionID: sid, currentBootSessionID: "boot-B", nowMonotonicUptime: 150) == .bootSessionChanged)
         #expect(fence.evaluate(expectedAccountID: "acct-1", expectedSessionID: sid, currentBootSessionID: "boot-A", nowMonotonicUptime: 200) == .expired)
         #expect(fence.evaluate(expectedAccountID: "acct-1", expectedSessionID: sid, currentBootSessionID: "boot-A", nowMonotonicUptime: 99) == .expired)
+    }
+}
+
+private final class CountingKeychainItemStore: KeychainItemStore, @unchecked Sendable {
+    private let inner = InMemoryKeychainItemStore()
+    private let lock = NSLock()
+    private var getCounts: [String: Int] = [:]
+
+    func resetCounts() {
+        lock.withLock { getCounts.removeAll() }
+    }
+
+    func getCount(for account: String) -> Int {
+        lock.withLock { getCounts[account, default: 0] }
+    }
+
+    func set(_ data: Data, account: String, accessGroup: String, biometryGated: Bool) throws {
+        try inner.set(data, account: account, accessGroup: accessGroup, biometryGated: biometryGated)
+    }
+
+    func add(_ data: Data, account: String, accessGroup: String, biometryGated: Bool) throws {
+        try inner.add(data, account: account, accessGroup: accessGroup, biometryGated: biometryGated)
+    }
+
+    func get(account: String, accessGroup: String) async throws -> Data? {
+        lock.withLock { getCounts[account, default: 0] += 1 }
+        return try await inner.get(account: account, accessGroup: accessGroup)
+    }
+
+    func remove(account: String, accessGroup: String) throws {
+        try inner.remove(account: account, accessGroup: accessGroup)
+    }
+
+    func listAccounts(prefix: String, accessGroup: String) throws -> [String] {
+        try inner.listAccounts(prefix: prefix, accessGroup: accessGroup)
     }
 }

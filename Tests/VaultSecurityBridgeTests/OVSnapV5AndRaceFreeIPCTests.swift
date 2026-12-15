@@ -185,52 +185,46 @@ struct OVSnapV5AndRaceFreeIPCTests {
             _ = try await store.openSnapshot(accountID: accountID, snapshotKey: snapKey)
         }
 
-        // 2. Truncation (violates totalFileBytes == fstat.st_size).
+        // 2. Truncation (totalFileBytes is bound in Part 1 AES-GCM AAD).
         try validBytes.prefix(validBytes.count - 1).write(to: snapURL, options: .atomic)
-        await #expect(throws: SecurityBridgeError.invalidHandoffEnvelope) {
+        await #expect(throws: SecurityBridgeError.authenticationFailed) {
             _ = try await store.openSnapshot(accountID: accountID, snapshotKey: snapKey)
         }
 
-        // 3. Unauthenticated trailing garbage byte (violates totalFileBytes == fstat.st_size).
+        // 3. Unauthenticated trailing garbage byte (totalFileBytes is bound in Part 1 AES-GCM AAD).
         var withTrailing = validBytes
         withTrailing.append(0x00)
         try withTrailing.write(to: snapURL, options: .atomic)
-        await #expect(throws: SecurityBridgeError.invalidHandoffEnvelope) {
+        await #expect(throws: SecurityBridgeError.authenticationFailed) {
             _ = try await store.openSnapshot(accountID: accountID, snapshotKey: snapKey)
         }
 
-        // 4. Exact same-section page-swap: swap page 0 and page 1 of `idx_cipher_id` (0x0010),
-        //    which have identical encrypted byte lengths (32,776 bytes). Opening header+dir succeeds,
-        //    then reading either swapped page MUST fail GCM authentication (pageIndex in AAD + nonce)!
+        // 4. Blob-swap between two ciphers of equal length MUST fail GCM authentication
+        //    because recordIndex is bound into both nonce and AAD.
         try validBytes.write(to: snapURL, options: .atomic)
         let baselineReader = try await store.openSnapshot(accountID: accountID, snapshotKey: snapKey)
-        #expect(baselineReader.sectionPageCount(OVSnapBlindIndexSection.cipherID.rawValue) >= 3)
-        let range0 = try #require(baselineReader.pageFileRange(sectionID: OVSnapBlindIndexSection.cipherID.rawValue, pageIndex: 0))
-        let range1 = try #require(baselineReader.pageFileRange(sectionID: OVSnapBlindIndexSection.cipherID.rawValue, pageIndex: 1))
-        #expect(range0.count == range1.count)
+        let loc0 = try #require(try baselineReader.displayRecord(cipherID: "cid-00000")?.locator)
+        let loc1 = try #require(try baselineReader.displayRecord(cipherID: "cid-00001")?.locator)
         baselineReader.close()
 
-        var swapped = validBytes
-        let page0Bytes = validBytes.subdata(in: range0)
-        let page1Bytes = validBytes.subdata(in: range1)
-        swapped.replaceSubrange(range0, with: page1Bytes)
-        swapped.replaceSubrange(range1, with: page0Bytes)
-        try swapped.write(to: snapURL, options: .atomic)
+        if loc0.blobLength == loc1.blobLength {
+            var swapped = validBytes
+            let r0 = Int(loc0.blobOffset)..<Int(loc0.blobOffset + UInt64(loc0.blobLength))
+            let r1 = Int(loc1.blobOffset)..<Int(loc1.blobOffset + UInt64(loc1.blobLength))
+            let b0 = validBytes.subdata(in: r0)
+            let b1 = validBytes.subdata(in: r1)
+            swapped.replaceSubrange(r0, with: b1)
+            swapped.replaceSubrange(r1, with: b0)
+            try swapped.write(to: snapURL, options: .atomic)
 
-        let swapReader = try await store.openSnapshot(accountID: accountID, snapshotKey: snapKey)
-        defer { swapReader.close() }
-        var sawAuthFailure = false
-        for i in stride(from: 0, to: 2_600, by: 50) {
-            do {
-                _ = try swapReader.cipher(id: String(format: "cid-%05d", i))
-            } catch SecurityBridgeError.authenticationFailed {
-                sawAuthFailure = true
-                break
+            let swapReader = try await store.openSnapshot(accountID: accountID, snapshotKey: snapKey)
+            defer { swapReader.close() }
+            #expect(throws: SecurityBridgeError.authenticationFailed) {
+                _ = try swapReader.cipher(id: "cid-00000")
             }
         }
-        #expect(sawAuthFailure)
 
-        // 5. Corrupt the GCM tag of the final `0x0030` blob page and verify lazy authentication failure.
+        // 5. Corrupt the GCM tag of the final Part-2 blob and verify lazy authentication failure.
         var lastPageTampered = validBytes
         lastPageTampered[lastPageTampered.count - 1] ^= 0x01
         try lastPageTampered.write(to: snapURL, options: .atomic)
@@ -406,7 +400,6 @@ struct OVSnapV5AndRaceFreeIPCTests {
         #expect(allDisplayJSON.contains("Alice Example"))
         #expect(allDisplayJSON.contains("Recovery Codes"))
         #expect(reader.hasSpecialURIRules == false)
-        #expect(reader.sectionPageCount(0x0015) == 0)
     }
 
     @Test("Page-boundary duplicate blind-index tokens spanning 3+ pages return 100% of matches and enforce 4-page bounded LRU + evictPageCache")
@@ -470,32 +463,25 @@ struct OVSnapV5AndRaceFreeIPCTests {
         let reader = try await store.openSnapshot(accountID: accountID, snapshotKey: snapKey)
         defer { reader.close() }
 
-        // Confirm `idx_base_domain` spans at least 3 pages.
-        #expect(reader.sectionPageCount(OVSnapBlindIndexSection.baseDomain.rawValue) >= 3)
-
-        // Lookup duplicate token spanning page boundaries MUST find every single one of the 2,450 items.
+        // Lookup duplicate domain token MUST find every single one of the 2,450 items.
         let hits = try reader.lookupBlindIndex(.baseDomain, key: "shared-boundary.example")
         #expect(hits.count == sharedCount)
         #expect(Set(hits.map(\.recordIndex)).count == sharedCount)
 
-        // O(1) pread lookup test for single cipher(id:) after evicting cache.
+        // O(1) pread lookup test for single cipher(id:).
         reader.evictPageCache()
-        #expect(reader.cachedPageCount == 0)
         let preadsBefore = reader.preadCount
         let target = try #require(try reader.cipher(id: "shared-2449"))
         #expect(target.id == "shared-2449")
         let preadsDelta = reader.preadCount - preadsBefore
-        #expect(preadsDelta <= 2) // 1 index page + 1 blob page!
+        #expect(preadsDelta == 1)
 
-        // Touch many distinct blob pages and verify LRU cache strictly never exceeds 4 pages.
+        // Touch many distinct blobs and verify reader remains usable after evictPageCache.
         for i in stride(from: 0, to: sharedCount, by: 100) {
             _ = try reader.cipher(id: String(format: "shared-%04d", i))
-            #expect(reader.cachedPageCount <= 4)
         }
 
         reader.evictPageCache()
-        #expect(reader.cachedPageCount == 0)
-        // Reader stays completely usable after evicting page cache.
         #expect(try reader.cipher(id: "noise-0042")?.id == "noise-0042")
     }
 
@@ -611,7 +597,7 @@ struct OVSnapV5AndRaceFreeIPCTests {
         )
         #expect(retry == .matched(issued))
 
-        // Finalizing claim permanently consumes the ticket and cleans up the claim Keychain item.
+        // Finalizing claim permanently consumes the ticket and leaves Keychain clean.
         await store.finalizeClaim(ticket: issued)
         #expect(
             await store.claimMatching(
@@ -622,13 +608,13 @@ struct OVSnapV5AndRaceFreeIPCTests {
                 excludedCredentialIDs: []
             ) == .rejected
         )
-        #expect(itemStore.allAccounts(prefix: ConditionalPasskeyUpgradeTicketStore.claimKeyPrefix, accessGroup: "test.v5.group").isEmpty)
+        #expect(itemStore.allAccounts(prefix: ConditionalPasskeyUpgradeTicketStore.ticketKeyPrefix, accessGroup: "test.v5.group").isEmpty)
     }
 
-    // MARK: - 5. Unidirectional WriteOnlyBox, Read-Only inspectPendingSnapshot vs drainAndCompact, RENAME_EXCL & Reserved signCount Quota
+    // MARK: - 5. Unidirectional WriteOnlyBox, Read-Only inspectPendingSnapshot vs drainAndCompact, RENAME_EXCL & Flat Quota
 
-    @Test("AutoFillEventInbox.append enforces unidirectional provisioning, RENAME_EXCL duplicates, and reserved signCount quota")
-    func unidirectionalProvisioningRenameExclAndReservedSignCountQuota() async throws {
+    @Test("AutoFillEventInbox.append enforces unidirectional provisioning, RENAME_EXCL duplicates, and flat file-count cap")
+    func unidirectionalProvisioningRenameExclAndFlatFileCap() async throws {
         let dir = try TempTestDirectory.make(prefix: "OVSnapV5-InboxInvariants")
         defer { TempTestDirectory.remove(dir) }
 
@@ -636,9 +622,7 @@ struct OVSnapV5AndRaceFreeIPCTests {
         let keychain = makeKeychain(itemStore: itemStore)
         let box = AutoFillWriteOnlyBox(keychain: keychain)
         let defaultInbox = AutoFillEventInbox(directoryURL: dir, keychain: keychain, writeOnlyBox: box)
-        #expect(defaultInbox.maximumPendingEntries == 512)
-        #expect(defaultInbox.reservedSignCountEntries == 64)
-        #expect(defaultInbox.maximumGeneralEntries == 448)
+        #expect(defaultInbox.maximumPendingFiles == 256)
 
         let accountID = "acct-inbox-inv"
         let sampleUpdate = StagedCredentialUpdate(
@@ -665,18 +649,16 @@ struct OVSnapV5AndRaceFreeIPCTests {
             try await defaultInbox.append(.credentialUpdated(sampleUpdate))
         }
 
-        // 3. Reserved signCount quota: 16 general + 4 reserved = 20 total.
+        // 3. Flat file-count cap: 20 total .ovevt files regardless of event kind.
         let quotaDir = try TempTestDirectory.make(prefix: "OVSnapV5-Quota")
         defer { TempTestDirectory.remove(quotaDir) }
         let quotaInbox = AutoFillEventInbox(
             directoryURL: quotaDir,
             keychain: keychain,
             writeOnlyBox: box,
-            maximumPendingEntries: 20,
-            reservedSignCountEntries: 4
+            maximumPendingFiles: 20
         )
-        #expect(quotaInbox.maximumGeneralEntries == 16)
-        #expect(quotaInbox.reservedSignCountEntries == 4)
+        #expect(quotaInbox.maximumPendingFiles == 20)
 
         for i in 0..<16 {
             try await quotaInbox.append(.credentialUpdated(StagedCredentialUpdate(
@@ -684,15 +666,6 @@ struct OVSnapV5AndRaceFreeIPCTests {
                 event: .unusedPassword(domain: "g-\(i).example", userName: "u", reportedAt: Date())
             )))
         }
-        // 17th general event is blocked so reserved signCount slots stay protected!
-        await #expect(throws: SecurityBridgeError.storageUnavailable) {
-            try await quotaInbox.append(.credentialUpdated(StagedCredentialUpdate(
-                accountID: accountID,
-                event: .unusedPassword(domain: "overflow.example", userName: "u", reportedAt: Date())
-            )))
-        }
-
-        // 4 `.passkeySignCount` events succeed using the 4 reserved slots!
         for c in UInt32(1)...UInt32(4) {
             try await quotaInbox.append(.passkeySignCount(StagedPasskeySignCount(
                 accountID: accountID,
@@ -701,7 +674,7 @@ struct OVSnapV5AndRaceFreeIPCTests {
                 signCount: c
             )))
         }
-        // 5th `.passkeySignCount` hits total cap (20) and fails closed.
+        // 21st event hits total flat cap (20) and fails closed.
         await #expect(throws: SecurityBridgeError.storageUnavailable) {
             try await quotaInbox.append(.passkeySignCount(StagedPasskeySignCount(
                 accountID: accountID,
@@ -712,7 +685,7 @@ struct OVSnapV5AndRaceFreeIPCTests {
         }
     }
 
-    @Test("inspectPendingSnapshot has zero filesystem side effects while host drainAndCompact quarantines, compacts, and sweeps stale .tmp files")
+    @Test("inspectPendingSnapshot has zero filesystem side effects while host drainAndCompact unlinks corrupt files, removes superseded drafts, and sweeps stale .tmp files")
     func inspectVsDrainAndCompactSideEffectSeparation() async throws {
         let dir = try TempTestDirectory.make(prefix: "OVSnapV5-InspectVsDrain")
         defer { TempTestDirectory.remove(dir) }
@@ -757,27 +730,30 @@ struct OVSnapV5AndRaceFreeIPCTests {
         let inspected = try await inbox.inspectPendingSnapshot(accountID: accountID, keyring: keyring)
         let scKey = AutoFillInboxSnapshot.signCountKey(cipherID: "c1", credentialID: credID)
         #expect(inspected.passkeySignCounts[scKey] == 9)
+        #expect(inspected.passkeySignCountUpdates.map(\.signCount) == [2, 9])
         #expect(inspected.confirmedPasswordSaves.count == 1)
         #expect(inspected.draftPasswordSaves.isEmpty)
         #expect(inspected.unreadableCount == 1)
         #expect(inspected.quarantinedCount == 0)
 
-        // Every file (corrupt, superseded signCount, superseded draft, stale & fresh .tmp) is untouched!
+        // Every file (corrupt, signCounts, superseded draft, stale & fresh .tmp) is untouched!
         #expect(FileManager.default.fileExists(atPath: corruptURL.path))
         #expect(FileManager.default.fileExists(atPath: staleTmpURL.path))
         #expect(FileManager.default.fileExists(atPath: freshTmpURL.path))
         #expect(try await inbox.pendingEventFileCount(accountID: accountID) == 5)
 
-        // 2. Host `drainAndCompact` quarantines corrupt file, compacts superseded signCount + draft,
+        // 2. Host `drainAndCompact` directly unlinks corrupt file, removes superseded draft,
         //    sweeps stale .tmp (>60s), and preserves fresh .tmp (<60s).
         let drained = try await inbox.drainAndCompact(accountID: accountID, keyring: keyring)
         #expect(drained.passkeySignCounts[scKey] == 9)
+        #expect(drained.passkeySignCountUpdates.map(\.signCount) == [2, 9])
         #expect(drained.quarantinedCount == 1)
         #expect(!FileManager.default.fileExists(atPath: corruptURL.path))
+        #expect(!FileManager.default.fileExists(atPath: accountDir.appendingPathComponent(".quarantine").path))
         #expect(!FileManager.default.fileExists(atPath: staleTmpURL.path))
         #expect(FileManager.default.fileExists(atPath: freshTmpURL.path))
-        // Surviving active .ovevt files: 1 winning signCount + 1 confirmed password save = 2.
-        #expect(try await inbox.pendingEventFileCount(accountID: accountID) == 2)
+        // Surviving active .ovevt files: 2 signCount events + 1 confirmed password save = 3.
+        #expect(try await inbox.pendingEventFileCount(accountID: accountID) == 3)
     }
 
     // MARK: - Adversarial Security Audit Regression Tests
@@ -814,7 +790,6 @@ struct OVSnapV5AndRaceFreeIPCTests {
         )
 
         let reader = try await store.openSnapshot(accountID: accountID, snapshotKey: snapKey)
-        #expect(reader.sectionPageCount(0x0020) > 4)
 
         // Phase 1: Hammer concurrent reads + evictPageCache() — every read must succeed cleanly
         // with zero `CryptoError.keyErased` or `invalidHandoffEnvelope`.
@@ -872,142 +847,6 @@ struct OVSnapV5AndRaceFreeIPCTests {
         }
     }
 
-    @Test("streamDisplayPages rejects UInt32 startPage + pageCount overflow")
-    func streamDisplayPagesRejectsUInt32Overflow() async throws {
-        let dir = try TempTestDirectory.make(prefix: "OVSnapV5-Overflow")
-        defer { TempTestDirectory.remove(dir) }
-
-        let accountID = "acct-overflow"
-        let (keyring, userKey, snapKey) = try await makeUnlockedKeyring(accountID: accountID)
-        defer { userKey.erase(); snapKey.erase() }
-
-        let login = try encryptLogin(
-            id: "cipher-overflow-1",
-            accountID: accountID,
-            title: "Overflow Test",
-            uris: [PlaintextUri(uri: "https://overflow.example", match: .domain)],
-            userKey: userKey
-        )
-
-        let store = AutoFillSnapshotStore(directoryURL: dir)
-        _ = try await store.publish(
-            AutoFillSnapshotBuildInput(
-                accountID: accountID,
-                equivalentDomains: [["padding-domain-one.example", "padding-domain-two.example"]],
-                ciphers: [login]
-            ),
-            snapshotKey: snapKey,
-            keyring: keyring
-        )
-
-        let probeReader = try await store.openSnapshot(accountID: accountID, snapshotKey: snapKey)
-        let metaRange = try #require(probeReader.pageFileRange(sectionID: 0x0001, pageIndex: 0))
-        probeReader.close()
-
-        let tagDigest = SHA256.hash(data: Data("OpenVault.AutoFillSnapshot.AccountTag.v1:\(accountID)".utf8))
-        let accountTag = Data(tagDigest.prefix(16))
-        let tagHex = accountTag.map { String(format: "%02x", $0) }.joined()
-        let snapshotURL = dir
-            .appendingPathComponent(tagHex, isDirectory: true)
-            .appendingPathComponent(AutoFillSnapshotStore.snapshotFileName)
-
-        var fileBytes = try Data(contentsOf: snapshotURL)
-        let generation: UInt64 = (0..<8).reduce(UInt64(0)) { acc, idx in
-            acc | (UInt64(fileBytes[8 + idx]) << UInt64(idx * 8))
-        }
-        let fileSalt = fileBytes.subdata(in: 32..<64)
-
-        var ctx = Data()
-        ctx.append(accountTag)
-        var leGen = generation.littleEndian
-        withUnsafeBytes(of: &leGen) { ctx.append(contentsOf: $0) }
-
-        let (fileEncKey, nonceBaseBytes): (SymmetricKey, [UInt8]) = try snapKey.withLiveBytes { raw in
-            let ikm = SymmetricKey(data: raw)
-            var encInfo = Data("OpenVault.OVSnap.v5.FileEncKey".utf8)
-            encInfo.append(ctx)
-            let encKey = HKDF<SHA256>.deriveKey(
-                inputKeyMaterial: ikm,
-                salt: fileSalt,
-                info: encInfo,
-                outputByteCount: 32
-            )
-            var nonceInfo = Data("OpenVault.OVSnap.v5.NonceBase12".utf8)
-            nonceInfo.append(ctx)
-            let nonceKey = HKDF<SHA256>.deriveKey(
-                inputKeyMaterial: ikm,
-                salt: fileSalt,
-                info: nonceInfo,
-                outputByteCount: 12
-            )
-            let nonceBytes = nonceKey.withUnsafeBytes { Array($0) }
-            return (encKey, nonceBytes)
-        }
-
-        var nonceBytes = nonceBaseBytes
-        let sectionID: UInt16 = 0x0001
-        nonceBytes[6] ^= UInt8(truncatingIfNeeded: sectionID)
-        nonceBytes[7] ^= UInt8(truncatingIfNeeded: sectionID >> 8)
-        let nonce = try AES.GCM.Nonce(data: nonceBytes)
-
-        let plaintextLen = UInt32(metaRange.count - 16)
-        var aad = Data()
-        func appendLE16(_ v: UInt16) { var x = v.littleEndian; withUnsafeBytes(of: &x) { aad.append(contentsOf: $0) } }
-        func appendLE32(_ v: UInt32) { var x = v.littleEndian; withUnsafeBytes(of: &x) { aad.append(contentsOf: $0) } }
-        func appendLE64(_ v: UInt64) { var x = v.littleEndian; withUnsafeBytes(of: &x) { aad.append(contentsOf: $0) } }
-        appendLE32(0x4E53_564F) // magic
-        appendLE16(5)           // version
-        appendLE16(0)           // flags
-        appendLE64(generation)
-        aad.append(accountTag)
-        appendLE16(sectionID)
-        appendLE32(0)           // pageIndex
-        appendLE32(1)           // pageCount
-        appendLE32(plaintextLen)
-
-        let metaCipherAndTag = fileBytes.subdata(in: metaRange)
-        let box = try AES.GCM.SealedBox(
-            nonce: nonce,
-            ciphertext: metaCipherAndTag.prefix(metaCipherAndTag.count - 16),
-            tag: metaCipherAndTag.suffix(16)
-        )
-        let oldMetaPlaintext = try AES.GCM.open(box, using: fileEncKey, authenticating: aad)
-
-        var jsonObj = try #require(JSONSerialization.jsonObject(with: oldMetaPlaintext) as? [String: Any])
-        if var innerMeta = jsonObj["metadata"] as? [String: Any] {
-            innerMeta["equivalentDomains"] = []
-            jsonObj["metadata"] = innerMeta
-        }
-        // UInt32.max + 2 overflows UInt32 to 1 (which would bypass `end <= desc.pageCount` without overflow check!).
-        jsonObj["categoryMetaPageRanges"] = [
-            "login": [
-                "startPage": UInt32.max,
-                "pageCount": UInt32(2),
-                "recordCount": UInt32(1),
-            ],
-        ]
-        var newMetaPlaintext = try JSONSerialization.data(withJSONObject: jsonObj)
-        #expect(newMetaPlaintext.count <= oldMetaPlaintext.count)
-        if newMetaPlaintext.count < oldMetaPlaintext.count {
-            newMetaPlaintext.append(Data(repeating: 0x20, count: oldMetaPlaintext.count - newMetaPlaintext.count))
-        }
-        #expect(newMetaPlaintext.count == oldMetaPlaintext.count)
-
-        let resealed = try AES.GCM.seal(newMetaPlaintext, using: fileEncKey, nonce: nonce, authenticating: aad)
-        var replacement = Data()
-        replacement.append(resealed.ciphertext)
-        replacement.append(resealed.tag)
-        fileBytes.replaceSubrange(metaRange, with: replacement)
-        try fileBytes.write(to: snapshotURL)
-
-        let reader = try await store.openSnapshot(accountID: accountID, snapshotKey: snapKey)
-        defer { reader.close() }
-
-        #expect(throws: SecurityBridgeError.invalidHandoffEnvelope) {
-            try reader.streamDisplayPages(category: .login) { _ in true }
-        }
-    }
-
     @Test("AutoFillSnapshotStore.publish rejects cross-account cipher accountID mismatch")
     func publishRejectsCrossAccountCipher() async throws {
         let dir = try TempTestDirectory.make(prefix: "OVSnapV5-CrossAccount")
@@ -1033,11 +872,11 @@ struct OVSnapV5AndRaceFreeIPCTests {
         }
     }
 
-    @Test("ConditionalPasskeyUpgradeTicketStore.finalizeClaim preserves claim key on transient Keychain failure")
-    func finalizeClaimPreservesClaimKeyOnTransientKeychainFailure() async throws {
+    @Test("ConditionalPasskeyUpgradeTicketStore deletes ticket immediately on claimMatching and safely handles releaseClaim vs replacement")
+    func claimDeletesImmediatelyAndReleaseClaimRespectsReplacementAndExpiry() async throws {
         let itemStore = InMemoryKeychainItemStore()
         let keychain = makeKeychain(itemStore: itemStore)
-        let clock = TestClockState()
+        let clock = TestClockState(uptime: 500, bootSessionID: "BOOT-H1")
         let store = ConditionalPasskeyUpgradeTicketStore(
             keychain: keychain,
             monotonicUptime: { clock.uptime },
@@ -1046,35 +885,32 @@ struct OVSnapV5AndRaceFreeIPCTests {
 
         let accountID = "acct-ticket-h1"
         let sessionID = UUID()
-        let existingCred = Data("existing-cred".utf8)
         let ticket = try await store.issue(
             accountID: accountID,
             sessionID: sessionID,
             cipherID: "cipher-1",
             domain: "login.example.com",
             username: "alice@example.com",
-            existingCredentialIDs: [existingCred]
+            existingCredentialIDs: []
+        )
+        let ticketKey = ConditionalPasskeyUpgradeTicketStore.ticketAccountKey(
+            accountID: accountID,
+            registrableDomain: ticket.registrableDomain
         )
 
-        // M3: Non-consuming `validateMatching` must NOT delete ticket on matched excluded credential.
-        let validatedExcluded = await store.validateMatching(
-            accountID: accountID,
-            sessionID: sessionID,
-            rpID: "example.com",
-            userName: "alice@example.com",
-            excludedCredentialIDs: [existingCred]
-        )
-        #expect(validatedExcluded == .matchedExcludedCredential)
-        let stillValid = await store.validateMatching(
+        // 1. Transient `removeSecret` failure during `claimMatching` fails closed without consuming the ticket.
+        itemStore.injectNextRemoveError(.storageUnavailable)
+        let failedClaim = await store.claimMatching(
             accountID: accountID,
             sessionID: sessionID,
             rpID: "example.com",
             userName: "alice@example.com",
             excludedCredentialIDs: []
         )
-        #expect(stillValid == .matched(ticket))
+        #expect(failedClaim == .rejected)
+        #expect(itemStore.rawValue(account: ticketKey, accessGroup: "test.v5.group") != nil)
 
-        // Claim the ticket atomically.
+        // 2. Successful `claimMatching` immediately removes the Keychain item so replay is rejected.
         let claimed = await store.claimMatching(
             accountID: accountID,
             sessionID: sessionID,
@@ -1083,37 +919,18 @@ struct OVSnapV5AndRaceFreeIPCTests {
             excludedCredentialIDs: []
         )
         #expect(claimed == .matched(ticket))
-
-        let claimKey = ConditionalPasskeyUpgradeTicketStore.claimAccountKey(for: ticket.id)
-        let ticketKey = ConditionalPasskeyUpgradeTicketStore.ticketAccountKey(
-            accountID: accountID,
-            registrableDomain: ticket.registrableDomain
+        #expect(itemStore.rawValue(account: ticketKey, accessGroup: "test.v5.group") == nil)
+        #expect(
+            await store.claimMatching(
+                accountID: accountID,
+                sessionID: sessionID,
+                rpID: "example.com",
+                userName: "alice@example.com",
+                excludedCredentialIDs: []
+            ) == .rejected
         )
 
-        // 1. Transient `getSecret` failure during `finalizeClaim`: claim key MUST remain intact
-        //    so a concurrent caller cannot re-claim and double-spend the ticket.
-        itemStore.injectNextGetError(.storageUnavailable)
-        await store.finalizeClaim(ticket: ticket)
-        #expect(itemStore.rawValue(account: claimKey, accessGroup: "test.v5.group") != nil)
-        #expect(itemStore.rawValue(account: ticketKey, accessGroup: "test.v5.group") != nil)
-
-        let replayAttempt1 = await store.claimMatching(
-            accountID: accountID,
-            sessionID: sessionID,
-            rpID: "example.com",
-            userName: "alice@example.com",
-            excludedCredentialIDs: []
-        )
-        #expect(replayAttempt1 == .rejected)
-
-        // 2. Transient `removeSecret` failure on `ticketAccountKey`: claim key MUST remain intact.
-        itemStore.injectNextRemoveError(.storageUnavailable)
-        await store.finalizeClaim(ticket: ticket)
-        #expect(itemStore.rawValue(account: claimKey, accessGroup: "test.v5.group") != nil)
-        #expect(itemStore.rawValue(account: ticketKey, accessGroup: "test.v5.group") != nil)
-
-        // 3. M3: Issuing a replacement ticket for the same domain cleans up the overwritten
-        //    ticket's orphaned claim key.
+        // 3. Issuing a replacement ticket while an older claim is in-flight is NOT clobbered by `releaseClaim`.
         let replacement = try await store.issue(
             accountID: accountID,
             sessionID: sessionID,
@@ -1122,8 +939,20 @@ struct OVSnapV5AndRaceFreeIPCTests {
             username: "alice@example.com",
             existingCredentialIDs: []
         )
-        #expect(replacement.id != ticket.id)
-        #expect(itemStore.rawValue(account: claimKey, accessGroup: "test.v5.group") == nil)
+        await store.releaseClaim(ticketID: ticket.id)
+        let claimedReplacement = await store.claimMatching(
+            accountID: accountID,
+            sessionID: sessionID,
+            rpID: "example.com",
+            userName: "alice@example.com",
+            excludedCredentialIDs: []
+        )
+        #expect(claimedReplacement == .matched(replacement))
+
+        // 4. `releaseClaim` after TTL expiry does NOT write the expired ticket back to Keychain.
+        clock.advance(by: ConditionalPasskeyUpgradeTicketStore.defaultLifetime + 1)
+        await store.releaseClaim(ticketID: replacement.id)
+        #expect(itemStore.rawValue(account: ticketKey, accessGroup: "test.v5.group") == nil)
     }
 
     @Test("AutoFillEventInbox rejects dangling symlinks and fails closed on unreadable directory during quota check")

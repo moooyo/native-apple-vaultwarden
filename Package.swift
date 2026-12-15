@@ -76,7 +76,7 @@ let package = Package(
         ),
         .testTarget(
             name: "VaultKeyringTests",
-            dependencies: ["VaultAutoFillEngine", "VaultPrimitives"]
+            dependencies: ["VaultAutoFillEngine", "VaultCore", "VaultPrimitives"]
         ),
         .testTarget(
             name: "VaultSecurityBridgeTests",
@@ -84,7 +84,7 @@ let package = Package(
         ),
         .testTarget(
             name: "VaultReaderTests",
-            dependencies: ["VaultAutoFillEngine", "VaultPrimitives"]
+            dependencies: ["VaultAutoFillEngine", "VaultCore", "VaultPrimitives"]
         ),
 
         // MARK: - 5. VaultCore (Privileged Domain Engine: Storage, Network, Sync, SSHAgent, Core)

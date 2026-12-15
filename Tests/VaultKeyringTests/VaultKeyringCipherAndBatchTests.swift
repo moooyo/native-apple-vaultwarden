@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import VaultCore
 import VaultPrimitives
 @testable import VaultAutoFillEngine
 

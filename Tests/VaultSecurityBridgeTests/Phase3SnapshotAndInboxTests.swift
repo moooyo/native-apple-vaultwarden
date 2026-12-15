@@ -245,9 +245,9 @@ struct Phase3SnapshotAndInboxTests {
         #expect(reader.generation == 2)
     }
 
-    @Test("Host drainAndCompact coalesces passkeySignCount updates to 1 max file without losing concurrent appends")
-    func coalescedSignCountHostDrainAndConcurrentAppend() async throws {
-        let dir = try TempTestDirectory.make(prefix: "Phase3-SignCountCoalesce")
+    @Test("Host drainAndCompact preserves passkeySignCount events in timestamp order without losing concurrent appends")
+    func signCountHostDrainAndConcurrentAppend() async throws {
+        let dir = try TempTestDirectory.make(prefix: "Phase3-SignCountDrain")
         defer { TempTestDirectory.remove(dir) }
 
         let accountID = "acct-sc-600"
@@ -257,7 +257,7 @@ struct Phase3SnapshotAndInboxTests {
             directoryURL: dir,
             keychain: keychain,
             writeOnlyBox: box,
-            maximumPendingEntries: 512
+            maximumPendingFiles: 256
         )
 
         let keyring = VaultKeyring()
@@ -281,7 +281,7 @@ struct Phase3SnapshotAndInboxTests {
             )
         }
 
-        // An out-of-order lower write must not regress the coalesced max counter.
+        // An out-of-order lower write must not regress the max counter in `passkeySignCounts`.
         try await inbox.append(
             .passkeySignCount(StagedPasskeySignCount(
                 accountID: accountID,
@@ -295,23 +295,22 @@ struct Phase3SnapshotAndInboxTests {
         let snap = try await inbox.drainAndCompact(accountID: accountID, keyring: keyring)
         let key = AutoFillInboxSnapshot.signCountKey(cipherID: "cipher-passkey-1", credentialID: credentialID)
         #expect(snap.passkeySignCounts[key] == 60)
-        #expect(snap.passkeySignCountUpdates.count == 1)
-        #expect(snap.passkeySignCountUpdates[0].signCount == 60)
+        #expect(snap.passkeySignCountUpdates.count == 61)
+        #expect(snap.passkeySignCountUpdates.first?.signCount == 42)
+        #expect(snap.passkeySignCountUpdates.last?.signCount == 60)
         #expect(snap.quarantinedCount == 0)
         #expect(snap.unreadableCount == 0)
 
-        // Host compaction leaves strictly 1 surviving unique-UUID file (the max=60 winner).
         let accountDir = dir.appendingPathComponent(AutoFillEventInbox.accountTag(for: accountID), isDirectory: true)
         let eventFiles = try FileManager.default.contentsOfDirectory(
             at: accountDir,
             includingPropertiesForKeys: nil,
             options: [.skipsHiddenFiles]
         ).filter { $0.pathExtension == AutoFillEventInbox.fileExtension }
-        #expect(eventFiles.count == 1)
-        #expect(!eventFiles[0].lastPathComponent.hasPrefix("sc-"))
+        #expect(eventFiles.count == 61)
 
-        // Concurrent append of signCount=61 while host app holds snapshot(60) and then
-        // acknowledges snapshot(60)'s event IDs MUST NOT delete signCount=61.
+        // Concurrent append of signCount=61 while host app holds snapshot(1..60) and then
+        // acknowledges snapshot's event IDs MUST NOT delete signCount=61.
         try await inbox.append(
             .passkeySignCount(StagedPasskeySignCount(
                 accountID: accountID,
@@ -322,27 +321,23 @@ struct Phase3SnapshotAndInboxTests {
             ))
         )
 
-        // Acknowledging snapshot(60)'s event IDs removes only 60, preserving 61.
-        let ackIDs = try #require(snap.signCountEventIDsByKey[key])
-        await inbox.acknowledge(ids: ackIDs, accountID: accountID)
+        await inbox.acknowledge(ids: snap.passkeySignCountUpdates.map(\.id), accountID: accountID)
         let afterAck = try await inbox.inspectPendingSnapshot(accountID: accountID, keyring: keyring)
         #expect(afterAck.passkeySignCounts[key] == 61)
         #expect(afterAck.passkeySignCountUpdates.count == 1)
 
-        // Acknowledging 61's event ID leaves the inbox completely empty.
-        let ackIDs61 = try #require(afterAck.signCountEventIDsByKey[key])
-        await inbox.acknowledge(ids: ackIDs61, accountID: accountID)
+        await inbox.acknowledge(ids: afterAck.passkeySignCountUpdates.map(\.id), accountID: accountID)
         let afterFinalAck = try await inbox.inspectPendingSnapshot(accountID: accountID, keyring: keyring)
         #expect(afterFinalAck.passkeySignCountUpdates.isEmpty)
         #expect(afterFinalAck.passkeySignCounts.isEmpty)
     }
 
-    @Test("Multi-generation AutoFillWriteOnlyBox retains prior private keys across rotations and rejects transient overwrite")
-    func multiGenerationWriteOnlyBoxRotationAndTransientProtection() async throws {
-        let dir = try TempTestDirectory.make(prefix: "Phase3-WriteOnlyMultiGen")
+    @Test("AutoFillWriteOnlyBox preserves active keypair across transient Keychain errors and reuses OpenedWriteOnlyPrivateKey")
+    func writeOnlyBoxTransientProtectionAndOpenedKeyReuse() async throws {
+        let dir = try TempTestDirectory.make(prefix: "Phase3-WriteOnlySingleKey")
         defer { TempTestDirectory.remove(dir) }
 
-        let accountID = "acct-multigen-1"
+        let accountID = "acct-singlekey-1"
         let itemStore = InMemoryKeychainItemStore()
         let keychain = makeKeychain(itemStore: itemStore)
         let box = AutoFillWriteOnlyBox(keychain: keychain)
@@ -353,34 +348,19 @@ struct Phase3SnapshotAndInboxTests {
         defer { userKey.erase() }
         _ = try await keyring.unlock(accountID: accountID, userKey: userKey)
 
-        // Provision keygen 1 and seal event #1 under keygen 1.
-        let keyID1 = try await box.ensureKeyPair(accountID: accountID, keyring: keyring)
+        let keyID = try await box.ensureKeyPair(accountID: accountID, keyring: keyring)
         let event1 = StagedCredentialUpdate(
-            id: "evt-gen1",
+            id: "evt-1",
             accountID: accountID,
-            event: .unknownPasskey(rpID: "example.com", credentialID: Data("c-gen1".utf8), reportedAt: Date())
+            event: .unknownPasskey(rpID: "example.com", credentialID: Data("c-1".utf8), reportedAt: Date())
+        )
+        let event2 = StagedCredentialUpdate(
+            id: "evt-2",
+            accountID: accountID,
+            event: .unknownPasskey(rpID: "example.org", credentialID: Data("c-2".utf8), reportedAt: Date())
         )
         try await inbox.append(.credentialUpdated(event1))
-
-        // Rotate to keygen 2 and seal event #2 under keygen 2.
-        let keyID2 = try await box.rotateKeyPair(accountID: accountID, keyring: keyring)
-        #expect(keyID2 != keyID1)
-
-        let event2 = StagedCredentialUpdate(
-            id: "evt-gen2",
-            accountID: accountID,
-            event: .unknownPasskey(rpID: "example.org", credentialID: Data("c-gen2".utf8), reportedAt: Date())
-        )
         try await inbox.append(.credentialUpdated(event2))
-
-        // Both keygen 1 and keygen 2 private keys are retained, so both events open cleanly without quarantine.
-        let retained = try await box.retainedPrivateKeyIDs(accountID: accountID)
-        #expect(retained == [keyID2, keyID1])
-
-        let snapshot = try await inbox.inspectPendingSnapshot(accountID: accountID, keyring: keyring)
-        #expect(snapshot.quarantinedCount == 0)
-        #expect(snapshot.unreadableCount == 0)
-        #expect(Set(snapshot.credentialUpdates.map(\.id)) == ["evt-gen1", "evt-gen2"])
 
         // Transient Keychain error during ensureKeyPair must NEVER overwrite the existing keypair.
         itemStore.injectNextGetError(.unexpected(-25308))
@@ -388,12 +368,18 @@ struct Phase3SnapshotAndInboxTests {
             _ = try await box.ensureKeyPair(accountID: accountID, keyring: keyring)
         }
 
-        // After transient error clears, keyID2 remains active and both events still open cleanly.
+        // After transient error clears, the original keypair remains active and both events open cleanly.
         let activeAfterRecovery = try await box.ensureKeyPair(accountID: accountID, keyring: keyring)
-        #expect(activeAfterRecovery == keyID2)
+        #expect(activeAfterRecovery == keyID)
+
+        let openedKey = try #require(try await box.loadOpenedPrivateKey(accountID: accountID, keyring: keyring))
+        #expect(openedKey.keyID == keyID)
+        let sealed = try await box.seal(Data("reused-key-payload".utf8), accountID: accountID, purpose: "test", entryID: "e1")
+        #expect(try box.open(sealed, purpose: "test", entryID: "e1", using: openedKey) == Data("reused-key-payload".utf8))
 
         let recoveredSnapshot = try await inbox.inspectPendingSnapshot(accountID: accountID, keyring: keyring)
         #expect(recoveredSnapshot.quarantinedCount == 0)
-        #expect(Set(recoveredSnapshot.credentialUpdates.map(\.id)) == ["evt-gen1", "evt-gen2"])
+        #expect(recoveredSnapshot.unreadableCount == 0)
+        #expect(Set(recoveredSnapshot.credentialUpdates.map(\.id)) == ["evt-1", "evt-2"])
     }
 }

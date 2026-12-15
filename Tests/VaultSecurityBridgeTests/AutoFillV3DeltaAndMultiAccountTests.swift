@@ -170,22 +170,26 @@ struct AutoFillV3DeltaAndMultiAccountTests {
         let t3 = try await store.issue(accountID: "acct-B", sessionID: sidB, cipherID: "c3", domain: "three.example", username: "u3", existingCredentialIDs: [])
         let t4 = try await store.issue(accountID: "acct-B", sessionID: sidB, cipherID: "c4", domain: "four.example", username: "u4", existingCredentialIDs: [])
 
-        // validateMatching does NOT consume the ticket prematurely (preserving it if inbox.append fails).
-        let firstCheck = await store.validateMatching(accountID: "acct-A", sessionID: sidA, rpID: "one.example", userName: "u1", excludedCredentialIDs: [])
-        #expect(firstCheck == .matched(t1))
-        let secondCheck = await store.validateMatching(accountID: "acct-A", sessionID: sidA, rpID: "one.example", userName: "u1", excludedCredentialIDs: [])
-        #expect(secondCheck == .matched(t1))
+        // Claiming and releasing preserves t1 if inbox staging transiently fails.
+        let firstClaim = await store.claimMatching(accountID: "acct-A", sessionID: sidA, rpID: "one.example", userName: "u1", excludedCredentialIDs: [])
+        #expect(firstClaim == .matched(t1))
+        await store.releaseClaim(ticketID: t1.id)
+        let secondClaim = await store.claimMatching(accountID: "acct-A", sessionID: sidA, rpID: "one.example", userName: "u1", excludedCredentialIDs: [])
+        #expect(secondClaim == .matched(t1))
 
-        // Explicit consume(ticketID:) burns only t1 while t2, t3, t4 remain active.
-        await store.consume(ticketID: t1.id)
-        #expect(await store.validateMatching(accountID: "acct-A", sessionID: sidA, rpID: "one.example", userName: "u1", excludedCredentialIDs: []) == .rejected)
-        #expect(await store.validateMatching(accountID: "acct-A", sessionID: sidA, rpID: "two.example", userName: "u2", excludedCredentialIDs: []) == .matched(t2))
-        #expect(await store.validateMatching(accountID: "acct-B", sessionID: sidB, rpID: "three.example", userName: "u3", excludedCredentialIDs: []) == .matched(t3))
-        #expect(await store.validateMatching(accountID: "acct-B", sessionID: sidB, rpID: "four.example", userName: "u4", excludedCredentialIDs: []) == .matched(t4))
+        // Finalizing t1 burns only t1 while t2, t3, t4 remain active.
+        await store.finalizeClaim(ticket: t1)
+        #expect(await store.claimMatching(accountID: "acct-A", sessionID: sidA, rpID: "one.example", userName: "u1", excludedCredentialIDs: []) == .rejected)
+        #expect(await store.claimMatching(accountID: "acct-A", sessionID: sidA, rpID: "two.example", userName: "u2", excludedCredentialIDs: []) == .matched(t2))
+        await store.releaseClaim(ticketID: t2.id)
+        #expect(await store.claimMatching(accountID: "acct-B", sessionID: sidB, rpID: "three.example", userName: "u3", excludedCredentialIDs: []) == .matched(t3))
+        await store.releaseClaim(ticketID: t3.id)
+        #expect(await store.claimMatching(accountID: "acct-B", sessionID: sidB, rpID: "four.example", userName: "u4", excludedCredentialIDs: []) == .matched(t4))
+        await store.releaseClaim(ticketID: t4.id)
 
         // Clearing account B removes t3 & t4 without touching account A's t2.
         await store.clear(accountID: "acct-B")
-        #expect(await store.validateMatching(accountID: "acct-B", sessionID: sidB, rpID: "three.example", userName: "u3", excludedCredentialIDs: []) == .rejected)
-        #expect(await store.validateMatching(accountID: "acct-A", sessionID: sidA, rpID: "two.example", userName: "u2", excludedCredentialIDs: []) == .matched(t2))
+        #expect(await store.claimMatching(accountID: "acct-B", sessionID: sidB, rpID: "three.example", userName: "u3", excludedCredentialIDs: []) == .rejected)
+        #expect(await store.claimMatching(accountID: "acct-A", sessionID: sidA, rpID: "two.example", userName: "u2", excludedCredentialIDs: []) == .matched(t2))
     }
 }
