@@ -83,6 +83,10 @@ actor AutoFillExtensionEnvironment {
             reason: reason,
             targetAccountID: targetAccountID
         )
+        guard self.reader === currentReader else {
+            await currentReader.lock()
+            throw CancellationError()
+        }
         return currentReader
     }
 
@@ -93,9 +97,10 @@ actor AutoFillExtensionEnvironment {
     }
 
     func lockAndReset() async {
-        if let reader {
-            await reader.lock()
+        let existing = self.reader
+        self.reader = nil
+        if let existing {
+            await existing.lock()
         }
-        reader = nil
     }
 }

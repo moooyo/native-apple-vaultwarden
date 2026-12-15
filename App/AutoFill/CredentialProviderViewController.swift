@@ -48,6 +48,45 @@ final class AutoFillTaskTracker: Sendable {
         }
     }
 
+    func runAwaitedInteractive<T: Sendable>(
+        _ operation: @escaping @MainActor () async throws -> T
+    ) async throws -> T {
+        try Task.checkCancellation()
+        let id = UUID()
+        let workTask = Task<T, Error> { @MainActor in
+            try await operation()
+        }
+        let wrapper = Task<Void, Never> { [weak self] in
+            defer { self?.clearInteractive(id: id) }
+            await withTaskCancellationHandler {
+                _ = try? await workTask.value
+            } onCancel: {
+                workTask.cancel()
+            }
+        }
+        let cancelled: [Task<Void, Never>] = state.withLock { state in
+            var toCancel: [Task<Void, Never>] = []
+            if let priorSearch = state.search {
+                toCancel.append(priorSearch.task)
+                state.search = nil
+            }
+            if let priorInteractive = state.interactive {
+                toCancel.append(priorInteractive.task)
+            }
+            state.interactive = (id: id, task: wrapper)
+            return toCancel
+        }
+        for task in cancelled {
+            task.cancel()
+        }
+        return try await withTaskCancellationHandler {
+            try await workTask.value
+        } onCancel: {
+            wrapper.cancel()
+            workTask.cancel()
+        }
+    }
+
     func runSearch(_ operation: @escaping @MainActor () async -> Void) {
         let id = UUID()
         let priorSearch: Task<Void, Never>? = state.withLock { state in
@@ -167,10 +206,18 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         directFillCoordinator: directFillCoordinator
     )
     #if os(iOS)
-    private lazy var saveAndTextInsertCoordinator = AutoFillSaveAndTextInsertCoordinator(
-        host: self,
-        pickerCoordinator: pickerCoordinator
-    )
+    private var createdSaveAndTextInsertCoordinator: AutoFillSaveAndTextInsertCoordinator?
+    private var saveAndTextInsertCoordinator: AutoFillSaveAndTextInsertCoordinator {
+        if let createdSaveAndTextInsertCoordinator {
+            return createdSaveAndTextInsertCoordinator
+        }
+        let coordinator = AutoFillSaveAndTextInsertCoordinator(
+            host: self,
+            pickerCoordinator: pickerCoordinator
+        )
+        createdSaveAndTextInsertCoordinator = coordinator
+        return coordinator
+    }
     #endif
 
     deinit {
@@ -182,6 +229,9 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
     #if canImport(UIKit)
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
+        #if os(iOS)
+        createdSaveAndTextInsertCoordinator?.invalidateTextInsert()
+        #endif
         taskTracker.cancelAll()
         let env = environment
         Task { await env.lockAndReset() }
@@ -193,6 +243,9 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         if viewIfLoaded?.window != nil {
             Task { await env.handleMemoryWarning() }
         } else {
+            #if os(iOS)
+            createdSaveAndTextInsertCoordinator?.invalidateTextInsert()
+            #endif
             taskTracker.cancelAll()
             Task { await env.lockAndReset() }
         }
@@ -400,6 +453,9 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
     }
 
     func cancelRequest(withCode code: ASExtensionError.Code) async {
+        #if os(iOS)
+        createdSaveAndTextInsertCoordinator?.invalidateTextInsert()
+        #endif
         await environment.lockAndReset()
         extensionContext.cancelRequest(withError: NSError(
             domain: ASExtensionErrorDomain,
@@ -451,6 +507,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
     }
 
     func completeTextInsertRequest(with text: String) async {
+        createdSaveAndTextInsertCoordinator?.invalidateTextInsert()
         await environment.lockAndReset()
         extensionContext.completeRequest(withTextToInsert: text, completionHandler: nil)
     }

@@ -272,7 +272,6 @@ final class AutoFillPickerCoordinator {
                         clientDataHash: clientDataHash,
                         userVerified: true
                     )
-                    guard !Task.isCancelled else { return }
                     let cred = ASPasskeyAssertionCredential(
                         userHandle: assertion.userHandle,
                         relyingParty: relyingParty,
@@ -281,13 +280,6 @@ final class AutoFillPickerCoordinator {
                         authenticatorData: assertion.authenticatorData,
                         credentialID: assertion.credentialID
                     )
-                    self.presentPicker(
-                        candidates: self.currentCandidates,
-                        status: String(localized: "Signed in with passkey"),
-                        statusKind: .success
-                    )
-                    try? await Task.sleep(for: .milliseconds(450))
-                    guard !Task.isCancelled else { return }
                     await self.host.completePasskeyAssertionRequest(with: cred)
                 }
             } catch {

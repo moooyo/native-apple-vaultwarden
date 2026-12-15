@@ -955,7 +955,9 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
 
     private struct MutableState {
         var isClosed: Bool = false
+        var didEraseKeys: Bool = false
         var fd: Int32
+        var activeReads: Int = 0
         var lruPages: [(key: PageCacheKey, buffer: ErasableBuffer)] = []
         var physicalPreadCount: Int = 0
     }
@@ -995,31 +997,57 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
         close()
     }
 
-    /// Erases all cached decrypted pages without closing the snapshot handle.
+    /// Evicts all cached decrypted pages without closing the snapshot handle.
+    /// Does not explicitly call `.erase()` while concurrent readers may still hold a page
+    /// reference; `ErasableBuffer.deinit` wipes each evicted page as soon as its last reader drops.
     public func evictPageCache() {
-        state.withLock { s in
-            for entry in s.lruPages {
-                entry.buffer.erase()
-            }
+        let evicted: [(key: PageCacheKey, buffer: ErasableBuffer)] = state.withLock { s in
+            let old = s.lruPages
             s.lruPages.removeAll(keepingCapacity: false)
+            return old
         }
+        _ = evicted
     }
 
-    /// Erases all cached pages and derived keys, and closes the read-only file descriptor.
+    /// Marks the snapshot closed and erases cached pages, derived keys, and the file descriptor
+    /// immediately if no reads are active — or automatically when the last in-flight read exits.
     public func close() {
-        state.withLock { s in
-            guard !s.isClosed else { return }
+        let cleanup: (
+            fdToClose: Int32,
+            shouldEraseKeys: Bool,
+            buffersToErase: [ErasableBuffer],
+            droppedWhileBusy: [(key: PageCacheKey, buffer: ErasableBuffer)]
+        ) = state.withLock { s in
             s.isClosed = true
-            for entry in s.lruPages {
-                entry.buffer.erase()
-            }
-            s.lruPages.removeAll(keepingCapacity: false)
-            if s.fd >= 0 {
-                _ = Darwin.close(s.fd)
+            if s.activeReads == 0 {
+                let toErase = s.lruPages.map(\.buffer)
+                s.lruPages.removeAll(keepingCapacity: false)
+                let fdToClose = s.fd
                 s.fd = -1
+                let shouldEraseKeys: Bool
+                if !s.didEraseKeys {
+                    s.didEraseKeys = true
+                    shouldEraseKeys = true
+                } else {
+                    shouldEraseKeys = false
+                }
+                return (fdToClose, shouldEraseKeys, toErase, [])
+            } else {
+                let dropped = s.lruPages
+                s.lruPages.removeAll(keepingCapacity: false)
+                return (-1, false, [], dropped)
             }
         }
-        keys.erase()
+        _ = cleanup.droppedWhileBusy
+        for buffer in cleanup.buffersToErase {
+            buffer.erase()
+        }
+        if cleanup.fdToClose >= 0 {
+            _ = Darwin.close(cleanup.fdToClose)
+        }
+        if cleanup.shouldEraseKeys {
+            keys.erase()
+        }
     }
 
     package var cachedPageCount: Int {
@@ -1061,7 +1089,9 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
         _ section: OVSnapBlindIndexSection,
         key: Data
     ) throws -> [OVSnapRecordLocator] {
-        try requireOpen()
+        _ = try beginActiveRead()
+        defer { finishActiveRead() }
+
         guard let desc = directory.sections[section.rawValue], desc.pageCount > 0 else {
             return []
         }
@@ -1102,56 +1132,57 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
                 break
             }
 
-            let pageBuffer = try loadPage(sectionID: section.rawValue, pageIndex: UInt32(pageIdx))
-            let reachedGreater: Bool = try pageBuffer.withLiveBytes { raw in
-                guard raw.count % OVSnapFormat.blindIndexEntryBytes == 0 else {
-                    throw SecurityBridgeError.invalidHandoffEnvelope
-                }
-                let count = raw.count / OVSnapFormat.blindIndexEntryBytes
-                guard count > 0 else { return false }
-
-                func tokenAt(_ idx: Int) -> Data {
-                    let base = idx * OVSnapFormat.blindIndexEntryBytes
-                    return Data(raw[base..<(base + OVSnapFormat.blindTokenBytes)])
-                }
-
-                // Binary search lowerBound for targetToken within this page.
-                var pLo = 0
-                var pHi = count
-                while pLo < pHi {
-                    let mid = pLo + (pHi - pLo) / 2
-                    if OVSnapFormat.compareTokens(tokenAt(mid), targetToken) < 0 {
-                        pLo = mid + 1
-                    } else {
-                        pHi = mid
+            let reachedGreater: Bool = try withPage(sectionID: section.rawValue, pageIndex: UInt32(pageIdx)) { pageBuffer in
+                try pageBuffer.withLiveBytes { raw in
+                    guard raw.count % OVSnapFormat.blindIndexEntryBytes == 0 else {
+                        throw SecurityBridgeError.invalidHandoffEnvelope
                     }
-                }
+                    let count = raw.count / OVSnapFormat.blindIndexEntryBytes
+                    guard count > 0 else { return false }
 
-                var scan = pLo
-                while scan < count {
-                    let cmp = OVSnapFormat.compareTokens(tokenAt(scan), targetToken)
-                    if cmp == 0 {
-                        let base = scan * OVSnapFormat.blindIndexEntryBytes
-                        let recordIndex = OVSnapFormat.readUInt32(raw, at: base + 16)
-                        let metaPage = OVSnapFormat.readUInt16(raw, at: base + 20)
-                        let metaSlot = OVSnapFormat.readUInt16(raw, at: base + 22)
-                        let blobPage = OVSnapFormat.readUInt16(raw, at: base + 24)
-                        let blobSlot = OVSnapFormat.readUInt16(raw, at: base + 26)
-                        matches.append(
-                            OVSnapRecordLocator(
-                                recordIndex: recordIndex,
-                                metaPage: metaPage,
-                                metaSlot: metaSlot,
-                                blobPage: blobPage,
-                                blobSlot: blobSlot
+                    func tokenAt(_ idx: Int) -> Data {
+                        let base = idx * OVSnapFormat.blindIndexEntryBytes
+                        return Data(raw[base..<(base + OVSnapFormat.blindTokenBytes)])
+                    }
+
+                    // Binary search lowerBound for targetToken within this page.
+                    var pLo = 0
+                    var pHi = count
+                    while pLo < pHi {
+                        let mid = pLo + (pHi - pLo) / 2
+                        if OVSnapFormat.compareTokens(tokenAt(mid), targetToken) < 0 {
+                            pLo = mid + 1
+                        } else {
+                            pHi = mid
+                        }
+                    }
+
+                    var scan = pLo
+                    while scan < count {
+                        let cmp = OVSnapFormat.compareTokens(tokenAt(scan), targetToken)
+                        if cmp == 0 {
+                            let base = scan * OVSnapFormat.blindIndexEntryBytes
+                            let recordIndex = OVSnapFormat.readUInt32(raw, at: base + 16)
+                            let metaPage = OVSnapFormat.readUInt16(raw, at: base + 20)
+                            let metaSlot = OVSnapFormat.readUInt16(raw, at: base + 22)
+                            let blobPage = OVSnapFormat.readUInt16(raw, at: base + 24)
+                            let blobSlot = OVSnapFormat.readUInt16(raw, at: base + 26)
+                            matches.append(
+                                OVSnapRecordLocator(
+                                    recordIndex: recordIndex,
+                                    metaPage: metaPage,
+                                    metaSlot: metaSlot,
+                                    blobPage: blobPage,
+                                    blobSlot: blobSlot
+                                )
                             )
-                        )
-                        scan += 1
-                    } else {
-                        return true // encountered token > targetToken
+                            scan += 1
+                        } else {
+                            return true // encountered token > targetToken
+                        }
                     }
+                    return false
                 }
-                return false
             }
 
             if reachedGreater {
@@ -1166,11 +1197,12 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
 
     /// Reads a single zero-secret display record from section `0x0020` using `locator`.
     public func displayRecord(at locator: OVSnapRecordLocator) throws -> OVSnapDisplayRecord {
-        let pageBuffer = try loadPage(
+        let slotData = try withPage(
             sectionID: OVSnapSectionID.displayMeta.rawValue,
             pageIndex: UInt32(locator.metaPage)
-        )
-        let slotData = try OVSnapFormat.extractSlot(at: locator.metaSlot, from: pageBuffer)
+        ) { pageBuffer in
+            try OVSnapFormat.extractSlot(at: locator.metaSlot, from: pageBuffer)
+        }
         do {
             return try JSONDecoder().decode(OVSnapDisplayRecord.self, from: slotData)
         } catch {
@@ -1192,11 +1224,12 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
 
     /// Reads a single encrypted cipher blob from section `0x0030` using `locator`.
     public func blobRecord(at locator: OVSnapRecordLocator) throws -> AutoFillSnapshotCipher {
-        let pageBuffer = try loadPage(
+        let slotData = try withPage(
             sectionID: OVSnapSectionID.encryptedBlobs.rawValue,
             pageIndex: UInt32(locator.blobPage)
-        )
-        let slotData = try OVSnapFormat.extractSlot(at: locator.blobSlot, from: pageBuffer)
+        ) { pageBuffer in
+            try OVSnapFormat.extractSlot(at: locator.blobSlot, from: pageBuffer)
+        }
         do {
             return try JSONDecoder().decode(AutoFillSnapshotCipher.self, from: slotData)
         } catch {
@@ -1234,8 +1267,8 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
                   range.pageCount > 0 else {
                 return
             }
-            let end = range.startPage + range.pageCount
-            guard end <= desc.pageCount else {
+            let (end, overflow) = range.startPage.addingReportingOverflow(range.pageCount)
+            guard !overflow, end <= desc.pageCount else {
                 throw SecurityBridgeError.invalidHandoffEnvelope
             }
             pageRanges = [range.startPage..<end]
@@ -1246,11 +1279,12 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
         let decoder = JSONDecoder()
         for range in pageRanges {
             for pageIndex in range {
-                let pageBuffer = try loadPage(
+                let slots = try withPage(
                     sectionID: OVSnapSectionID.displayMeta.rawValue,
                     pageIndex: pageIndex
-                )
-                let slots = try OVSnapFormat.extractAllSlots(from: pageBuffer)
+                ) { pageBuffer in
+                    try OVSnapFormat.extractAllSlots(from: pageBuffer)
+                }
                 var records: [OVSnapDisplayRecord] = []
                 records.reserveCapacity(slots.count)
                 for slot in slots {
@@ -1281,15 +1315,16 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
 
         let decoder = JSONDecoder()
         for pageIndex in 0..<desc.pageCount {
-            let pageBuffer = try loadPage(
+            let rules: [OVSnapSpecialURIRule] = try withPage(
                 sectionID: OVSnapSectionID.specialURIRules.rawValue,
                 pageIndex: pageIndex
-            )
-            let rules: [OVSnapSpecialURIRule] = try pageBuffer.withLiveBytes { raw in
-                do {
-                    return try decoder.decode([OVSnapSpecialURIRule].self, from: Data(raw))
-                } catch {
-                    throw SecurityBridgeError.invalidHandoffEnvelope
+            ) { pageBuffer in
+                try pageBuffer.withLiveBytes { raw in
+                    do {
+                        return try decoder.decode([OVSnapSpecialURIRule].self, from: Data(raw))
+                    } catch {
+                        throw SecurityBridgeError.invalidHandoffEnvelope
+                    }
                 }
             }
             let shouldContinue = try body(rules)
@@ -1356,11 +1391,12 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
         var results: [AutoFillSnapshotCipher] = []
         results.reserveCapacity(cipherCount)
         for pageIndex in 0..<desc.pageCount {
-            let pageBuffer = try loadPage(
+            let slots = try withPage(
                 sectionID: OVSnapSectionID.encryptedBlobs.rawValue,
                 pageIndex: pageIndex
-            )
-            let slots = try OVSnapFormat.extractAllSlots(from: pageBuffer)
+            ) { pageBuffer in
+                try OVSnapFormat.extractAllSlots(from: pageBuffer)
+            }
             for slot in slots {
                 do {
                     results.append(try decoder.decode(AutoFillSnapshotCipher.self, from: slot))
@@ -1382,7 +1418,56 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
         }
     }
 
-    private func loadPage(sectionID: UInt16, pageIndex: UInt32) throws -> ErasableBuffer {
+    private func beginActiveRead() throws -> Int32 {
+        try state.withLock { s in
+            guard !s.isClosed, s.fd >= 0 else {
+                throw SecurityBridgeError.storageUnavailable
+            }
+            s.activeReads += 1
+            return s.fd
+        }
+    }
+
+    private func finishActiveRead() {
+        let cleanup: (
+            fdToClose: Int32,
+            shouldEraseKeys: Bool,
+            buffersToErase: [ErasableBuffer]
+        ) = state.withLock { s in
+            precondition(s.activeReads > 0)
+            s.activeReads -= 1
+            if s.isClosed && s.activeReads == 0 {
+                let toErase = s.lruPages.map(\.buffer)
+                s.lruPages.removeAll(keepingCapacity: false)
+                let fdToClose = s.fd
+                s.fd = -1
+                let shouldEraseKeys: Bool
+                if !s.didEraseKeys {
+                    s.didEraseKeys = true
+                    shouldEraseKeys = true
+                } else {
+                    shouldEraseKeys = false
+                }
+                return (fdToClose, shouldEraseKeys, toErase)
+            }
+            return (-1, false, [])
+        }
+        for buffer in cleanup.buffersToErase {
+            buffer.erase()
+        }
+        if cleanup.fdToClose >= 0 {
+            _ = Darwin.close(cleanup.fdToClose)
+        }
+        if cleanup.shouldEraseKeys {
+            keys.erase()
+        }
+    }
+
+    private func withPage<R>(
+        sectionID: UInt16,
+        pageIndex: UInt32,
+        _ body: (ErasableBuffer) throws -> R
+    ) throws -> R {
         guard let desc = directory.sections[sectionID],
               pageIndex < desc.pageCount else {
             throw SecurityBridgeError.invalidHandoffEnvelope
@@ -1390,11 +1475,12 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
 
         let cacheKey = PageCacheKey(sectionID: sectionID, pageIndex: pageIndex)
 
-        // Fast-path LRU cache hit (under lock).
+        // Atomically check open state, increment `activeReads`, and probe the LRU cache.
         let (cachedBuffer, fd): (ErasableBuffer?, Int32) = try state.withLock { s in
             guard !s.isClosed, s.fd >= 0 else {
                 throw SecurityBridgeError.storageUnavailable
             }
+            s.activeReads += 1
             if let hitIdx = s.lruPages.firstIndex(where: { $0.key == cacheKey }) {
                 let hit = s.lruPages.remove(at: hitIdx)
                 s.lruPages.append(hit)
@@ -1402,8 +1488,10 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
             }
             return (nil, s.fd)
         }
+        defer { finishActiveRead() }
+
         if let cachedBuffer {
-            return cachedBuffer
+            return try body(cachedBuffer)
         }
 
         let startRel = UInt64(desc.relativePageOffsets[Int(pageIndex)])
@@ -1436,7 +1524,9 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
 
         let pageBuffer = ErasableBuffer(copying: plaintext)
 
-        return try state.withLock { s in
+        // Evicted LRU entries are returned and released outside the lock without calling `.erase()`
+        // so concurrent readers holding a reference finish safely; `ErasableBuffer.deinit` wipes them.
+        let (resolvedBuffer, evicted): (ErasableBuffer, [(key: PageCacheKey, buffer: ErasableBuffer)]) = try state.withLock { s in
             guard !s.isClosed, s.fd >= 0 else {
                 pageBuffer.erase()
                 throw SecurityBridgeError.storageUnavailable
@@ -1446,15 +1536,17 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
                 let existing = s.lruPages.remove(at: existingIdx)
                 s.lruPages.append(existing)
                 pageBuffer.erase()
-                return existing.buffer
+                return (existing.buffer, [])
             }
+            var popped: [(key: PageCacheKey, buffer: ErasableBuffer)] = []
             while s.lruPages.count >= OVSnapFormat.maxCachedPages {
-                let evicted = s.lruPages.removeFirst()
-                evicted.buffer.erase()
+                popped.append(s.lruPages.removeFirst())
             }
             s.lruPages.append((key: cacheKey, buffer: pageBuffer))
-            return pageBuffer
+            return (pageBuffer, popped)
         }
+        _ = evicted
+        return try body(resolvedBuffer)
     }
 }
 
@@ -1552,6 +1644,9 @@ public actor AutoFillSnapshotStore {
 
         guard sortedCiphers.count <= Int(UInt32.max) else {
             throw SecurityBridgeError.storageUnavailable
+        }
+        guard sortedCiphers.allSatisfy({ $0.accountID == input.accountID }) else {
+            throw SecurityBridgeError.invalidHandoffEnvelope
         }
 
         let encoder = JSONEncoder()
@@ -1660,6 +1755,7 @@ public actor AutoFillSnapshotStore {
             let blobLoc = blobLocations[idx]
             let extracted = await Self.extractDisplayRecord(
                 from: cipher,
+                accountID: input.accountID,
                 recordIndex: recordIndex,
                 blobPage: blobLoc.page,
                 blobSlot: blobLoc.slot,
@@ -1812,15 +1908,15 @@ public actor AutoFillSnapshotStore {
             recentLoginLocators: recentLoginLocators,
             categoryMetaPageRanges: categoryRanges
         )
-        let encodedMetadataPage = try encoder.encode(metadataPage)
+        var metadataPages = [try encoder.encode(metadataPage)]
 
         // 5. Pack blind index pages (`0x0010`..`0x0014`) and special URI rules (`0x0015`).
-        let packedCipherID = Self.packBlindIndexPages(cipherIDEntries)
-        let packedBaseDomain = Self.packBlindIndexPages(baseDomainEntries)
-        let packedHost = Self.packBlindIndexPages(hostEntries)
-        let packedRPID = Self.packBlindIndexPages(rpIDEntries)
-        let packedCredID = Self.packBlindIndexPages(credIDEntries)
-        let packedSpecialRules = try Self.packSpecialURIRulePages(specialURIRules, encoder: encoder)
+        var packedCipherID = Self.packBlindIndexPages(cipherIDEntries)
+        var packedBaseDomain = Self.packBlindIndexPages(baseDomainEntries)
+        var packedHost = Self.packBlindIndexPages(hostEntries)
+        var packedRPID = Self.packBlindIndexPages(rpIDEntries)
+        var packedCredID = Self.packBlindIndexPages(credIDEntries)
+        var packedSpecialRules = try Self.packSpecialURIRulePages(specialURIRules, encoder: encoder)
 
         // 6. Encrypt all non-directory sections and record their encrypted pages + relative offsets.
         struct BuiltSection {
@@ -1833,33 +1929,40 @@ public actor AutoFillSnapshotStore {
 
         func encryptSection(
             _ sectionID: OVSnapSectionID,
-            plainPages: [Data],
+            plainPages: inout [Data],
             entryCount: UInt32,
             fenceKeys: [Data] = []
         ) throws -> BuiltSection {
+            defer {
+                for idx in plainPages.indices {
+                    plainPages[idx].withUnsafeMutableBytes(SecureBytes.erase)
+                }
+                plainPages.removeAll(keepingCapacity: false)
+            }
+
             let pageCount = UInt32(plainPages.count)
             var encryptedData = Data()
             var relOffsets: [UInt32] = [0]
             relOffsets.reserveCapacity(plainPages.count + 1)
 
-            for (idx, var plainPage) in plainPages.enumerated() {
-                defer { plainPage.withUnsafeMutableBytes(SecureBytes.erase) }
+            for idx in plainPages.indices {
                 let aad = OVSnapFormat.makePageAAD(
                     generation: nextGeneration,
                     accountTag: tagBytes,
                     sectionID: sectionID.rawValue,
                     pageIndex: UInt32(idx),
                     pageCount: pageCount,
-                    plaintextLen: UInt32(plainPage.count)
+                    plaintextLen: UInt32(plainPages[idx].count)
                 )
                 let sealed = try OVSnapFormat.sealPage(
-                    plainPage,
+                    plainPages[idx],
                     fileEncKey: derivedKeys.fileEncKey,
                     nonceBase12: derivedKeys.nonceBase12,
                     sectionID: sectionID.rawValue,
                     pageIndex: UInt32(idx),
                     aad: aad
                 )
+                plainPages[idx].withUnsafeMutableBytes(SecureBytes.erase)
                 encryptedData.append(sealed)
                 guard encryptedData.count <= Int(UInt32.max) else {
                     throw SecurityBridgeError.storageUnavailable
@@ -1877,15 +1980,15 @@ public actor AutoFillSnapshotStore {
         }
 
         let builtSections: [BuiltSection] = [
-            try encryptSection(.metadata, plainPages: [encodedMetadataPage], entryCount: 1),
-            try encryptSection(.idxCipherID, plainPages: packedCipherID.pages, entryCount: packedCipherID.entryCount, fenceKeys: packedCipherID.fenceKeys),
-            try encryptSection(.idxBaseDomain, plainPages: packedBaseDomain.pages, entryCount: packedBaseDomain.entryCount, fenceKeys: packedBaseDomain.fenceKeys),
-            try encryptSection(.idxHost, plainPages: packedHost.pages, entryCount: packedHost.entryCount, fenceKeys: packedHost.fenceKeys),
-            try encryptSection(.idxRPID, plainPages: packedRPID.pages, entryCount: packedRPID.entryCount, fenceKeys: packedRPID.fenceKeys),
-            try encryptSection(.idxCredID, plainPages: packedCredID.pages, entryCount: packedCredID.entryCount, fenceKeys: packedCredID.fenceKeys),
-            try encryptSection(.specialURIRules, plainPages: packedSpecialRules, entryCount: UInt32(specialURIRules.count)),
-            try encryptSection(.displayMeta, plainPages: metaPagePayloads, entryCount: UInt32(sortedCiphers.count)),
-            try encryptSection(.encryptedBlobs, plainPages: blobPagePayloads, entryCount: UInt32(sortedCiphers.count)),
+            try encryptSection(.metadata, plainPages: &metadataPages, entryCount: 1),
+            try encryptSection(.idxCipherID, plainPages: &packedCipherID.pages, entryCount: packedCipherID.entryCount, fenceKeys: packedCipherID.fenceKeys),
+            try encryptSection(.idxBaseDomain, plainPages: &packedBaseDomain.pages, entryCount: packedBaseDomain.entryCount, fenceKeys: packedBaseDomain.fenceKeys),
+            try encryptSection(.idxHost, plainPages: &packedHost.pages, entryCount: packedHost.entryCount, fenceKeys: packedHost.fenceKeys),
+            try encryptSection(.idxRPID, plainPages: &packedRPID.pages, entryCount: packedRPID.entryCount, fenceKeys: packedRPID.fenceKeys),
+            try encryptSection(.idxCredID, plainPages: &packedCredID.pages, entryCount: packedCredID.entryCount, fenceKeys: packedCredID.fenceKeys),
+            try encryptSection(.specialURIRules, plainPages: &packedSpecialRules, entryCount: UInt32(specialURIRules.count)),
+            try encryptSection(.displayMeta, plainPages: &metaPagePayloads, entryCount: UInt32(sortedCiphers.count)),
+            try encryptSection(.encryptedBlobs, plainPages: &blobPagePayloads, entryCount: UInt32(sortedCiphers.count)),
         ]
 
         // 7. Compute exact fixed-width directory plaintext size, section offsets, and totalFileBytes.
@@ -2014,7 +2117,7 @@ public actor AutoFillSnapshotStore {
             throw SecurityBridgeError.notFound
         }
 
-        let fd = Darwin.open(snapshotURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        let fd = Darwin.open(snapshotURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         if fd < 0 {
             if errno == ENOENT || errno == ELOOP {
                 throw SecurityBridgeError.notFound
@@ -2182,7 +2285,7 @@ public actor AutoFillSnapshotStore {
               !DurableAtomicFileIO.isSymlink(snapshotURL) else {
             return false
         }
-        let fd = Darwin.open(snapshotURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        let fd = Darwin.open(snapshotURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else { return false }
         defer { _ = Darwin.close(fd) }
 
@@ -2220,9 +2323,16 @@ public actor AutoFillSnapshotStore {
     /// Reads prior `generation` from a v4 or v5 header so the first v5 publish advances monotonically.
     private func readExistingGeneration(at snapshotURL: URL, expectedAccountTag: Data) -> UInt64 {
         guard !DurableAtomicFileIO.isSymlink(snapshotURL) else { return 0 }
-        let fd = Darwin.open(snapshotURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        let fd = Darwin.open(snapshotURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else { return 0 }
         defer { _ = Darwin.close(fd) }
+
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size >= 32 else {
+            return 0
+        }
 
         guard let header = try? OVSnapFormat.preadExact(fd: fd, offset: 0, length: 32) else {
             return 0
@@ -2352,6 +2462,7 @@ public actor AutoFillSnapshotStore {
     /// or FIDO2 passkey private keys.
     private static func extractDisplayRecord(
         from row: AutoFillSnapshotCipher,
+        accountID: String,
         recordIndex: UInt32,
         blobPage: UInt16,
         blobSlot: UInt16,
@@ -2386,7 +2497,6 @@ public actor AutoFillSnapshotStore {
             return fallbackRecord()
         }
 
-        let accountID = row.accountID
         let cipherKey: SymmetricCryptoKey?
         if let rawCipherKey = row.encCipherKey, !rawCipherKey.isEmpty {
             guard let encKey = try? EncString(parsing: rawCipherKey),

@@ -12,6 +12,7 @@ import VaultAutoFillEngine
 final class AutoFillSaveAndTextInsertCoordinator {
     private unowned let host: any AutoFillExtensionHost
     private unowned let pickerCoordinator: AutoFillPickerCoordinator
+    private var isTextInsertInvalidated = false
 
     init(
         host: any AutoFillExtensionHost,
@@ -21,37 +22,64 @@ final class AutoFillSaveAndTextInsertCoordinator {
         self.pickerCoordinator = pickerCoordinator
     }
 
+    func invalidateTextInsert() {
+        isTextInsertInvalidated = true
+    }
+
     // MARK: - Text-to-Insert
 
     func prepareInterfaceForUserChoosingTextToInsert() {
+        isTextInsertInvalidated = false
         let view = AutoFillTextInsertView(
             onLoadItems: { [weak self] query, category in
-                guard let self else { return [] }
-                let reader = try await self.host.environment.ensureUnlocked(
-                    reason: String(localized: "Unlock OpenVault to insert text from your vault.")
-                )
-                return try await reader.textInsertableItems(
-                    query: query,
-                    category: category,
-                    limit: 100
-                )
+                guard let self, !self.isTextInsertInvalidated else {
+                    throw CancellationError()
+                }
+                return try await self.host.taskTracker.runAwaitedInteractive { [weak self] in
+                    guard let self, !self.isTextInsertInvalidated, !Task.isCancelled else {
+                        throw CancellationError()
+                    }
+                    let reader = try await self.host.environment.ensureUnlocked(
+                        reason: String(localized: "Unlock OpenVault to insert text from your vault.")
+                    )
+                    guard !self.isTextInsertInvalidated, !Task.isCancelled else {
+                        throw CancellationError()
+                    }
+                    return try await reader.textInsertableItems(
+                        query: query,
+                        category: category,
+                        limit: 100
+                    )
+                }
             },
             onLoadFields: { [weak self] cipherID in
-                guard let self else { return [] }
-                let reader = try await self.host.environment.ensureUnlocked(
-                    reason: String(localized: "Unlock OpenVault to insert text from your vault.")
-                )
-                return try await reader.textInsertableFields(cipherID: cipherID)
+                guard let self, !self.isTextInsertInvalidated else {
+                    throw CancellationError()
+                }
+                return try await self.host.taskTracker.runAwaitedInteractive { [weak self] in
+                    guard let self, !self.isTextInsertInvalidated, !Task.isCancelled else {
+                        throw CancellationError()
+                    }
+                    let reader = try await self.host.environment.ensureUnlocked(
+                        reason: String(localized: "Unlock OpenVault to insert text from your vault.")
+                    )
+                    guard !self.isTextInsertInvalidated, !Task.isCancelled else {
+                        throw CancellationError()
+                    }
+                    return try await reader.textInsertableFields(cipherID: cipherID)
+                }
             },
             onInsertText: { [weak self] text in
-                guard let self else { return }
+                guard let self, !self.isTextInsertInvalidated else { return }
+                self.isTextInsertInvalidated = true
                 self.host.taskTracker.runInteractive { [weak self] in
                     guard let self else { return }
                     await self.host.completeTextInsertRequest(with: text)
                 }
             },
             onCancel: { [weak self] in
-                guard let self else { return }
+                guard let self, !self.isTextInsertInvalidated else { return }
+                self.isTextInsertInvalidated = true
                 self.host.taskTracker.runInteractive { [weak self] in
                     guard let self else { return }
                     await self.host.cancelRequest(withCode: .userCanceled)

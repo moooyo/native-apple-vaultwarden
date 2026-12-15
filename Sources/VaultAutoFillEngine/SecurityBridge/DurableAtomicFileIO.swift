@@ -81,16 +81,14 @@ package enum DurableAtomicFileIO {
                 }
             }
 
-            guard Darwin.fsync(fd) == 0 else {
-                throw SecurityBridgeError.storageUnavailable
-            }
-            _ = Darwin.close(fd)
-            closed = true
-
             var values = URLResourceValues()
             values.isExcludedFromBackup = true
             var mutableTemp = tempURL
             try? mutableTemp.setResourceValues(values)
+
+            try fsyncFD(fd, allowUnsupported: false)
+            _ = Darwin.close(fd)
+            closed = true
 
             if exclusive {
                 if Darwin.renamex_np(tempURL.path, destinationURL.path, UInt32(RENAME_EXCL)) != 0 {
@@ -179,14 +177,28 @@ package enum DurableAtomicFileIO {
         #endif
     }
 
+    private static func fsyncFD(_ fd: Int32, allowUnsupported: Bool) throws {
+        while true {
+            if Darwin.fsync(fd) == 0 {
+                return
+            }
+            let err = errno
+            if err == EINTR {
+                continue
+            }
+            if allowUnsupported && (err == EINVAL || err == ENOTSUP) {
+                return
+            }
+            throw SecurityBridgeError.storageUnavailable
+        }
+    }
+
     private static func fsyncDirectory(_ directory: URL) throws {
-        let dirFD = Darwin.open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        let dirFD = Darwin.open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard dirFD >= 0 else {
             throw SecurityBridgeError.storageUnavailable
         }
         defer { _ = Darwin.close(dirFD) }
-        if Darwin.fsync(dirFD) != 0 && errno != EINVAL && errno != ENOTSUP {
-            throw SecurityBridgeError.storageUnavailable
-        }
+        try fsyncFD(dirFD, allowUnsupported: true)
     }
 }
