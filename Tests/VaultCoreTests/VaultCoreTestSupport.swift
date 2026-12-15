@@ -381,7 +381,7 @@ final class MockBitwardenServer: Sendable {
         defer { stretched.erase() }
 
         let userKey = try SymmetricCryptoKey.random()
-        let rawUserKey = userKey.withCombinedBytes { Data($0) }
+        let rawUserKey = try userKey.withLiveCombinedBytes { Data($0) }
         let protectedUserKey = try SymmetricCrypto.encrypt(rawUserKey, using: stretched)
 
         let accessToken = "access-\(id)-\(UUID().uuidString.prefix(8))"
@@ -558,7 +558,7 @@ final class MockBitwardenServer: Sendable {
         let effectiveKey: SymmetricCryptoKey
         if usePerItemKey {
             let itemKey = try SymmetricCryptoKey.random()
-            let rawItem = itemKey.withCombinedBytes { Data($0) }
+            let rawItem = try itemKey.withLiveCombinedBytes { Data($0) }
             encKey = try SymmetricCrypto.encrypt(rawItem, using: userKey)
             effectiveKey = itemKey
         } else {

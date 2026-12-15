@@ -80,7 +80,7 @@ struct SyncEngineCoreTests {
 
         let orgKey = try SymmetricCryptoKey.random()
         defer { orgKey.erase() }
-        let rawOrgKey = orgKey.withCombinedBytes { Data($0) }
+        let rawOrgKey = try orgKey.withLiveCombinedBytes { Data($0) }
         let wrappedOrgKey = try RSACrypto.encrypt(
             rawOrgKey,
             publicKeySPKI: rsaPair.publicKeySPKI,

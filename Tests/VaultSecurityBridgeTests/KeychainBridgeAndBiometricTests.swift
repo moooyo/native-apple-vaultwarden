@@ -42,7 +42,7 @@ struct KeychainBridgeAndBiometricTests {
         #expect(await bridge.isBiometricUnlockEnabled(accountID: "acct-b") == true)
 
         // Verify stored ciphertext is not raw plaintext key bytes.
-        let rawKeyA = keyA.withCombinedBytes { Data($0) }
+        let rawKeyA = try keyA.withLiveCombinedBytes { Data($0) }
         let storedCiphertextA = itemStore.rawValue(
             account: "dev.moooyo.openvault.biometric-userkey.acct-a",
             accessGroup: "TEAM.dev.moooyo.openvault.shared"
@@ -131,16 +131,16 @@ struct KeychainBridgeAndBiometricTests {
         #expect(buffer.allSatisfy { $0 == 0 })
 
         let key = try SymmetricCryptoKey.random()
-        let nonZeroBefore = key.withCombinedBytes { bytes in
+        let nonZeroBefore = try key.withLiveCombinedBytes { bytes in
             bytes.contains(where: { $0 != 0 })
         }
         #expect(nonZeroBefore)
 
         key.erase()
-        let allZeroAfter = key.withCombinedBytes { bytes in
-            bytes.allSatisfy { $0 == 0 }
+        #expect(throws: CryptoError.keyErased) {
+            _ = try key.withLiveCombinedBytes { Data($0) }
         }
-        #expect(allZeroAfter)
+        #expect(key.isZeroizedForTesting())
     }
 
     @Test("KeychainBridge generic secret operations and unavailable / localMac profiles")

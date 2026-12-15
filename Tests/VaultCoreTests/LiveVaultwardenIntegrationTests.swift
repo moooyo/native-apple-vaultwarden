@@ -411,7 +411,7 @@ struct LiveVaultwardenIntegrationTests {
         }
         defer { itemKey?.erase() }
 
-        var rawAttachmentKey = attachmentKey.withCombinedBytes { Data($0) }
+        var rawAttachmentKey = try attachmentKey.withLiveCombinedBytes { Data($0) }
         defer { rawAttachmentKey.withUnsafeMutableBytes(SecureBytes.erase) }
         let wrappedAttachmentKey = try await harness.keyring.encrypt(
             rawAttachmentKey,
@@ -960,7 +960,7 @@ struct LiveVaultwardenIntegrationTests {
         let stretched = KeyStretch.stretchMasterKey(masterKey)
         let userKey = try SymmetricCryptoKey.random()
         defer { userKey.erase() }
-        let protectedUserKey = try userKey.withCombinedBytes { bytes in
+        let protectedUserKey = try userKey.withLiveCombinedBytes { bytes in
             try SymmetricCrypto.encrypt(Data(bytes), using: stretched).stringValue
         }
 

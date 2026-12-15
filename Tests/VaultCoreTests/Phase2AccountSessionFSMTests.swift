@@ -781,7 +781,7 @@ struct Phase2AccountSessionFSMTests {
         defer { stretched.erase() }
         let userKey = try SymmetricCryptoKey.random()
         defer { userKey.erase() }
-        let rawUserKey = userKey.withCombinedBytes { Data($0) }
+        let rawUserKey = try userKey.withLiveCombinedBytes { Data($0) }
         let protectedUserKey = try SymmetricCrypto.encrypt(rawUserKey, using: stretched)
 
         let host = "rotate-\(UUID().uuidString.lowercased()).mock.test"

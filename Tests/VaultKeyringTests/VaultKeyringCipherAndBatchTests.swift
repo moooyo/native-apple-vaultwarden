@@ -484,7 +484,7 @@ struct VaultKeyringCipherAndBatchTests {
         for i in 0..<1_000 {
             let itemKey = try SymmetricCryptoKey.random()
             defer { itemKey.erase() }
-            let rawItemKey = itemKey.withCombinedBytes { Data($0) }
+            let rawItemKey = try itemKey.withLiveCombinedBytes { Data($0) }
             let encCipherKey = try SymmetricCrypto.encrypt(rawItemKey, using: userKey)
 
             let payload = CipherPayload(
@@ -569,7 +569,7 @@ struct VaultKeyringCipherAndBatchTests {
         let attKey = try SymmetricCryptoKey.random()
         defer { attKey.erase() }
         let wrappedAttKey = try SymmetricCrypto.encrypt(
-            attKey.withCombinedBytes { Data($0) },
+            try attKey.withLiveCombinedBytes { Data($0) },
             using: userKey
         )
 
@@ -625,7 +625,7 @@ struct VaultKeyringCipherAndBatchTests {
         defer { pkcs8.withUnsafeMutableBytes(SecureBytes.erase) }
         let protectedPriv = try SymmetricCrypto.encrypt(pkcs8, using: userKey)
         let encOrgKey = try RSACrypto.encrypt(
-            orgKey.withCombinedBytes { Data($0) },
+            try orgKey.withLiveCombinedBytes { Data($0) },
             publicKeySPKI: rsaPair.publicKeySPKI,
             type: .rsa2048_OaepSha1_B64
         )
@@ -791,12 +791,12 @@ struct VaultKeyringCipherAndBatchTests {
         defer { pkcs8.withUnsafeMutableBytes(SecureBytes.erase) }
         let protectedPrivKey = try SymmetricCrypto.encrypt(pkcs8, using: userKey)
         let encOrgA = try RSACrypto.encrypt(
-            orgKeyA.withCombinedBytes { Data($0) },
+            try orgKeyA.withLiveCombinedBytes { Data($0) },
             publicKeySPKI: keyPair.publicKeySPKI,
             type: .rsa2048_OaepSha256_B64
         )
         let encOrgB = try RSACrypto.encrypt(
-            orgKeyB.withCombinedBytes { Data($0) },
+            try orgKeyB.withLiveCombinedBytes { Data($0) },
             publicKeySPKI: keyPair.publicKeySPKI,
             type: .rsa2048_OaepSha1_B64
         )
@@ -835,7 +835,7 @@ struct VaultKeyringCipherAndBatchTests {
             let itemKey: SymmetricCryptoKey? = usePerItemKey ? try SymmetricCryptoKey.random() : nil
             defer { itemKey?.erase() }
             let encCipherKey: EncString? = try itemKey.map { key in
-                try SymmetricCrypto.encrypt(key.withCombinedBytes { Data($0) }, using: baseKey)
+                try SymmetricCrypto.encrypt(try key.withLiveCombinedBytes { Data($0) }, using: baseKey)
             }
             let effectiveKey = itemKey ?? baseKey
 
