@@ -1,6 +1,71 @@
 import Foundation
 import VaultPrimitives
 
+/// Zero-secret projection of an active login cipher used strictly for OS AutoFill credential
+/// identity publishing (`ASCredentialIdentityStore`).
+///
+/// Security boundary: NEVER contains plaintext passwords, TOTP seeds, notes, custom fields,
+/// password history, or FIDO2 private keys. Secret fields are validated strictly inside
+/// zeroized `ErasableBuffer`s and reduced to boolean presence/validity flags.
+public struct LoginIdentityProjection: Sendable, Equatable {
+    public struct Passkey: Sendable, Equatable {
+        public let rpID: String?
+        public let credentialID: String?
+        public let userHandle: String?
+        public let userName: String?
+        public let userDisplayName: String?
+        public let discoverable: String?
+        public let hasValidPrivateKey: Bool
+
+        public init(
+            rpID: String?,
+            credentialID: String?,
+            userHandle: String?,
+            userName: String?,
+            userDisplayName: String?,
+            discoverable: String?,
+            hasValidPrivateKey: Bool
+        ) {
+            self.rpID = rpID
+            self.credentialID = credentialID
+            self.userHandle = userHandle
+            self.userName = userName
+            self.userDisplayName = userDisplayName
+            self.discoverable = discoverable
+            self.hasValidPrivateKey = hasValidPrivateKey
+        }
+    }
+
+    public let cipherID: String
+    public let name: String
+    public let favorite: Bool
+    public let username: String?
+    public let uris: [PlaintextUri]
+    public let hasPassword: Bool
+    public let hasValidTOTP: Bool
+    public let passkeys: [Passkey]
+
+    public init(
+        cipherID: String,
+        name: String,
+        favorite: Bool,
+        username: String?,
+        uris: [PlaintextUri],
+        hasPassword: Bool,
+        hasValidTOTP: Bool,
+        passkeys: [Passkey]
+    ) {
+        self.cipherID = cipherID
+        self.name = name
+        self.favorite = favorite
+        self.username = username
+        self.uris = uris
+        self.hasPassword = hasPassword
+        self.hasValidTOTP = hasValidTOTP
+        self.passkeys = passkeys
+    }
+}
+
 extension VaultKeyring {
     // MARK: - High-Performance Batch Summary & Search Operations
 
@@ -893,5 +958,288 @@ extension VaultKeyring {
             if !trimmed.isEmpty { return trimmed }
         }
         return nil
+    }
+
+    // MARK: - Zero-Secret Login Identity Projections (OS AutoFill Credential Store)
+
+    /// Decrypts ONLY non-secret AutoFill identity projection metadata for active login records
+    /// in a single actor hop + concurrent chunked worker pass.
+    ///
+    /// Checks `password`, `totp`, and `passkey.keyValue` strictly inside zeroized `ErasableBuffer`s,
+    /// returning only boolean flags and NEVER returning secrets or touching notes, custom fields,
+    /// or password history.
+    public func decryptIdentityProjections(
+        accountID: String,
+        records: [CipherRecordInput]
+    ) async throws -> [LoginIdentityProjection] {
+        let context = try requireContext(for: accountID)
+        let snapshot = SummaryKeySnapshot(
+            userKey: context.userKey,
+            organizationKeys: context.organizationKeys,
+            generation: context.generation
+        )
+
+        if records.count < Self.concurrentSummaryBatchThreshold {
+            return try Self.decryptIdentityProjectionRange(
+                records,
+                range: 0..<records.count,
+                snapshot: snapshot
+            )
+        }
+
+        let projections = try await Self.decryptIdentityProjectionsConcurrently(
+            records: records,
+            snapshot: snapshot
+        )
+
+        guard contexts[accountID]?.generation == snapshot.generation else {
+            throw VaultKeyringError.locked
+        }
+
+        return projections
+    }
+
+    nonisolated private static func decryptIdentityProjectionsConcurrently(
+        records: [CipherRecordInput],
+        snapshot: SummaryKeySnapshot
+    ) async throws -> [LoginIdentityProjection] {
+        let total = records.count
+        let workerCount = max(1, min(ProcessInfo.processInfo.activeProcessorCount, maxSummaryConcurrency))
+        let chunkCount = min(workerCount, total)
+        let baseChunkSize = total / chunkCount
+        let remainder = total % chunkCount
+
+        return try await withThrowingTaskGroup(of: (Int, [LoginIdentityProjection]).self) { group in
+            var start = 0
+            for chunkIndex in 0..<chunkCount {
+                let length = baseChunkSize + (chunkIndex < remainder ? 1 : 0)
+                let end = start + length
+                let range = start..<end
+                start = end
+
+                group.addTask {
+                    let chunk = try Self.decryptIdentityProjectionRange(
+                        records,
+                        range: range,
+                        snapshot: snapshot
+                    )
+                    return (chunkIndex, chunk)
+                }
+            }
+
+            var orderedChunks = Array(repeating: [LoginIdentityProjection](), count: chunkCount)
+            var totalCount = 0
+            for try await (chunkIndex, chunk) in group {
+                orderedChunks[chunkIndex] = chunk
+                totalCount += chunk.count
+            }
+
+            var combined: [LoginIdentityProjection] = []
+            combined.reserveCapacity(totalCount)
+            for chunk in orderedChunks {
+                combined.append(contentsOf: chunk)
+            }
+            return combined
+        }
+    }
+
+    nonisolated private static func decryptIdentityProjectionRange(
+        _ records: [CipherRecordInput],
+        range: Range<Int>,
+        snapshot: SummaryKeySnapshot
+    ) throws -> [LoginIdentityProjection] {
+        let decoder = BitwardenJSON.decoder()
+        var projections: [LoginIdentityProjection] = []
+        projections.reserveCapacity(range.count)
+
+        for index in range {
+            if snapshot.userKey.isErased { throw VaultKeyringError.locked }
+
+            let record = records[index]
+            guard record.type == .login,
+                  record.deletedDate == nil,
+                  record.archivedDate == nil,
+                  let blob = record.encBlob,
+                  !blob.isEmpty,
+                  let payload = try? decoder.decode(CipherPayload.self, from: Data(blob.utf8)),
+                  let login = payload.login else {
+                continue
+            }
+
+            let baseKey: SymmetricCryptoKey
+            if let orgID = record.organizationID {
+                guard let orgKey = snapshot.organizationKeys[orgID] else { continue }
+                baseKey = orgKey
+            } else {
+                baseKey = snapshot.userKey
+            }
+            if baseKey.isErased { throw VaultKeyringError.locked }
+
+            let itemKey: SymmetricCryptoKey?
+            if let encCipherKey = record.encCipherKey {
+                do {
+                    itemKey = try Self.unwrapSymmetricKey(encCipherKey, using: baseKey)
+                } catch VaultKeyringError.locked {
+                    throw VaultKeyringError.locked
+                } catch {
+                    continue
+                }
+            } else {
+                itemKey = nil
+            }
+            defer { itemKey?.erase() }
+            let effectiveKey = itemKey ?? baseKey
+
+            let name: String
+            do {
+                name = try Self.decryptText(record.encName, using: effectiveKey)
+            } catch VaultKeyringError.locked {
+                throw VaultKeyringError.locked
+            } catch {
+                continue
+            }
+
+            let username: String?
+            do {
+                username = try login.username.map { try Self.decryptText($0, using: effectiveKey) }
+            } catch VaultKeyringError.locked {
+                throw VaultKeyringError.locked
+            } catch {
+                continue
+            }
+
+            var uris: [PlaintextUri] = []
+            if let rawURIs = login.uris, !rawURIs.isEmpty {
+                uris.reserveCapacity(rawURIs.count)
+                var failedURI = false
+                for entry in rawURIs {
+                    guard let encURI = entry.uri else { continue }
+                    do {
+                        let decryptedURI = try Self.decryptText(encURI, using: effectiveKey)
+                        uris.append(PlaintextUri(uri: decryptedURI, match: entry.match))
+                    } catch VaultKeyringError.locked {
+                        throw VaultKeyringError.locked
+                    } catch {
+                        failedURI = true
+                        break
+                    }
+                }
+                if failedURI { continue }
+            }
+
+            // Strictly check password presence inside a zeroized ErasableBuffer; never emit secret text.
+            let hasPassword: Bool
+            if let encPassword = login.password {
+                do {
+                    var raw = try Self.decryptData(encPassword, using: effectiveKey)
+                    let buffer = ErasableBuffer(copying: raw)
+                    raw.withUnsafeMutableBytes(SecureBytes.erase)
+                    defer { buffer.erase() }
+                    hasPassword = buffer.count > 0
+                } catch VaultKeyringError.locked {
+                    throw VaultKeyringError.locked
+                } catch {
+                    continue
+                }
+            } else {
+                hasPassword = false
+            }
+
+            // Strictly validate TOTP inside a zeroized ErasableBuffer; never emit seed text.
+            let hasValidTOTP: Bool
+            if let encTOTP = login.totp {
+                do {
+                    var raw = try Self.decryptData(encTOTP, using: effectiveKey)
+                    let buffer = ErasableBuffer(copying: raw)
+                    raw.withUnsafeMutableBytes(SecureBytes.erase)
+                    defer { buffer.erase() }
+                    hasValidTOTP = try buffer.withLiveBytes { bytes -> Bool in
+                        guard !bytes.isEmpty,
+                              let text = String(bytes: bytes, encoding: .utf8)?
+                                  .trimmingCharacters(in: .whitespacesAndNewlines),
+                              !text.isEmpty else {
+                            return false
+                        }
+                        return (try? TOTP.parse(text)) != nil
+                    }
+                } catch VaultKeyringError.locked {
+                    throw VaultKeyringError.locked
+                } catch {
+                    continue
+                }
+            } else {
+                hasValidTOTP = false
+            }
+
+            var passkeyProjections: [LoginIdentityProjection.Passkey] = []
+            if let creds = login.fido2Credentials, !creds.isEmpty {
+                passkeyProjections.reserveCapacity(creds.count)
+                var failedPasskey = false
+                for cred in creds {
+                    do {
+                        let rpID = try cred.rpId.map { try Self.decryptText($0, using: effectiveKey) }
+                        let credID = try cred.credentialId.map { try Self.decryptText($0, using: effectiveKey) }
+                        let userHandle = try cred.userHandle.map { try Self.decryptText($0, using: effectiveKey) }
+                        let userName = try cred.userName.map { try Self.decryptText($0, using: effectiveKey) }
+                        let userDisplayName = try cred.userDisplayName.map { try Self.decryptText($0, using: effectiveKey) }
+                        let discoverable = try cred.discoverable.map { try Self.decryptText($0, using: effectiveKey) }
+
+                        let hasValidPrivateKey: Bool
+                        if let encKeyValue = cred.keyValue {
+                            var raw = try Self.decryptData(encKeyValue, using: effectiveKey)
+                            let buffer = ErasableBuffer(copying: raw)
+                            raw.withUnsafeMutableBytes(SecureBytes.erase)
+                            defer { buffer.erase() }
+                            hasValidPrivateKey = try buffer.withLiveBytes { bytes -> Bool in
+                                guard !bytes.isEmpty,
+                                      let text = String(bytes: bytes, encoding: .utf8)?
+                                          .trimmingCharacters(in: .whitespacesAndNewlines),
+                                      !text.isEmpty,
+                                      var keyDER = Base64URL.decode(text) ?? Data(base64Encoded: text) else {
+                                    return false
+                                }
+                                defer { keyDER.withUnsafeMutableBytes(SecureBytes.erase) }
+                                return (try? CredentialKey(pkcs8Representation: keyDER)) != nil
+                            }
+                        } else {
+                            hasValidPrivateKey = false
+                        }
+
+                        passkeyProjections.append(
+                            LoginIdentityProjection.Passkey(
+                                rpID: rpID,
+                                credentialID: credID,
+                                userHandle: userHandle,
+                                userName: userName,
+                                userDisplayName: userDisplayName,
+                                discoverable: discoverable,
+                                hasValidPrivateKey: hasValidPrivateKey
+                            )
+                        )
+                    } catch VaultKeyringError.locked {
+                        throw VaultKeyringError.locked
+                    } catch {
+                        failedPasskey = true
+                        break
+                    }
+                }
+                if failedPasskey { continue }
+            }
+
+            projections.append(
+                LoginIdentityProjection(
+                    cipherID: record.id,
+                    name: name,
+                    favorite: record.favorite,
+                    username: username,
+                    uris: uris,
+                    hasPassword: hasPassword,
+                    hasValidTOTP: hasValidTOTP,
+                    passkeys: passkeyProjections
+                )
+            )
+        }
+
+        return projections
     }
 }

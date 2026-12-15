@@ -158,7 +158,14 @@ protocol TransferHostDelegate: Sendable {
         expectedLease: AccountSessionLease?,
         refreshAfterCommit: Bool
     ) async throws -> [String]
-    func postVaultMutationRefresh(accountID: String, changedCipherIDs: [String]) async
+    func postVaultMutationRefresh(
+        accountID: String,
+        changedCipherIDs: [String],
+        mutatedCipherTypes: [CipherType]?,
+        delta: CommittedCipherDelta?,
+        skipIndexPatch: Bool,
+        lease: AccountSessionLease?
+    ) async
     func decryptSingleRow(accountID: String, row: CipherRow) async throws -> PlaintextCipher
 }
 

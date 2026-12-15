@@ -28,6 +28,7 @@ public struct VaultContainerConfiguration: Sendable {
     public let autoFillLeaseLifetime: TimeInterval?
     public let maximumSendFileBytes: Int
     public let generatorHistoryLimit: Int
+    public let projectionDebounceDelay: Duration
 
     public init(
         deviceMetadata: DeviceMetadata = VaultContainerConfiguration.defaultDeviceMetadata(),
@@ -38,7 +39,8 @@ public struct VaultContainerConfiguration: Sendable {
         autoFillAccessMode: AutoFillAccessMode = .activeAppSession,
         autoFillLeaseLifetime: TimeInterval? = 3600,
         maximumSendFileBytes: Int = 100 * 1_024 * 1_024,
-        generatorHistoryLimit: Int = 100
+        generatorHistoryLimit: Int = 100,
+        projectionDebounceDelay: Duration = .zero
     ) {
         self.deviceMetadata = deviceMetadata
         self.pinnedSPKISHA256 = pinnedSPKISHA256
@@ -49,6 +51,7 @@ public struct VaultContainerConfiguration: Sendable {
         self.autoFillLeaseLifetime = autoFillLeaseLifetime
         self.maximumSendFileBytes = maximumSendFileBytes
         self.generatorHistoryLimit = max(1, generatorHistoryLimit)
+        self.projectionDebounceDelay = projectionDebounceDelay
     }
 
     public static func defaultDeviceMetadata() -> DeviceMetadata {
@@ -211,8 +214,8 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
             coldLaunchSeedProvider: { [database] in
                 try await database.loadAllPublishedCredentialIdentities()
             },
-            onAccountIdentitiesCommitted: { [database, now] accountID, identities in
-                guard let lease = IdentityPublicationContext.lease,
+            onAccountIdentitiesCommitted: { [database, now] accountID, identities, lease in
+                guard let lease,
                       lease.accountID == accountID else { throw VaultCoreError.locked }
                 try await database.inTransaction { db in
                     try db.savePublishedCredentialIdentities(accountID: accountID, identities: identities, at: now())
@@ -220,6 +223,15 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
             },
             onAccountIdentitiesCleared: { [database] accountID in
                 try await database.clearPublishedCredentialIdentities(accountID: accountID)
+            },
+            onAllIdentitiesCleared: { [database] in
+                let persisted = try await database.loadAllPublishedCredentialIdentities()
+                guard !persisted.isEmpty else { return }
+                try await database.inTransaction { db in
+                    for accountID in persisted.keys {
+                        try db.clearPublishedCredentialIdentities(accountID: accountID)
+                    }
+                }
             }
         )
         self.authMiddleware = authMiddleware

@@ -181,8 +181,14 @@ extension VaultContainer {
         } catch {
             throw VaultCoreError.map(error)
         }
-        try await persistAuthoritativeAttachmentCipher(serverCipher, expected: existingRow, lease: lease)
-        await postVaultMutationRefresh(accountID: accountID, changedCipherIDs: [existingRow.id])
+        let delta = try await persistAuthoritativeAttachmentCipher(serverCipher, expected: existingRow, lease: lease)
+        await postVaultMutationRefresh(
+            accountID: accountID,
+            changedCipherIDs: [existingRow.id],
+            mutatedCipherTypes: CipherType(rawValue: existingRow.type).map { [$0] },
+            delta: delta,
+            lease: lease
+        )
         return try await cipherDetail(accountID: accountID, cipherID: existingRow.id)
     }
 
@@ -407,17 +413,24 @@ extension VaultContainer {
             fetchedCipher = nil
         }
 
+        let delta: CommittedCipherDelta
         if let serverCipher = fetchedCipher {
-            try await persistAuthoritativeAttachmentCipher(serverCipher, expected: existingRow, lease: lease)
+            delta = try await persistAuthoritativeAttachmentCipher(serverCipher, expected: existingRow, lease: lease)
         } else {
-            try await applyLocalAttachmentDeletion(
+            delta = try await applyLocalAttachmentDeletion(
                 existingRow: existingRow,
                 attachmentID: attachmentID,
                 lease: lease
             )
         }
 
-        await postVaultMutationRefresh(accountID: accountID, changedCipherIDs: [existingRow.id])
+        await postVaultMutationRefresh(
+            accountID: accountID,
+            changedCipherIDs: [existingRow.id],
+            mutatedCipherTypes: CipherType(rawValue: existingRow.type).map { [$0] },
+            delta: delta,
+            lease: lease
+        )
         return try await cipherDetail(accountID: accountID, cipherID: existingRow.id)
     }
 
@@ -454,11 +467,12 @@ extension VaultContainer {
         }
     }
 
+    @discardableResult
     func persistAuthoritativeAttachmentCipher(
         _ serverCipher: CipherResponse, expected: CipherRow, lease: AccountSessionLease
-    ) async throws {
+    ) async throws -> CommittedCipherDelta {
         let accountID = lease.accountID
-        try await commitAttachment(lease: lease, expected: expected) { db, latest in
+        return try await commitAttachment(lease: lease, expected: expected) { db, latest in
             guard serverCipher.id == latest.id,
                   serverCipher.key?.stringValue == expected.encCipherKey,
                   serverCipher.organizationId == expected.organizationID else {
@@ -485,26 +499,35 @@ extension VaultContainer {
     private func commitAttachment(
         lease: AccountSessionLease, expected: CipherRow,
         mutation: @escaping @Sendable (isolated VaultDatabase, CipherRow) throws -> CipherRow?
-    ) async throws {
+    ) async throws -> CommittedCipherDelta {
         do {
             guard let runtime = existingAccountEngine(for: lease.accountID) else { throw VaultCoreError.locked }
-            try await runtime.mutationCoordinator.run { [database] in
+            return try await runtime.mutationCoordinator.run { [database] () async throws -> CommittedCipherDelta in
                 try await self.requireActiveLease(lease)
-                let applied = try await database.inTransaction { db -> CipherRow? in
+                let result = try await database.inTransaction { db -> (UInt64, CipherRow?, UInt64) in
+                    let prevRev = db.searchRequiredRevision(accountID: lease.accountID)
                     guard let latest = try db.cipher(id: expected.id, accountID: lease.accountID),
                           latest.id == expected.id,
                           latest.encCipherKey == expected.encCipherKey,
                           latest.organizationID == expected.organizationID else {
                         throw VaultCoreError.conflict("Attachment target changed. Sync to refresh the item.")
                     }
-                    return try mutation(db, latest)
+                    let applied = try mutation(db, latest)
+                    let nextRev = db.searchRequiredRevision(accountID: lease.accountID)
+                    return (prevRev, applied, nextRev)
                 }
-                if let applied {
+                if let applied = result.1 {
                     runtime.mutationLedger.recordCipherUpsert(
                         id: applied.id,
                         revisionOrderKey: RevisionTimestamp.orderingKey(applied.revisionDate)
                     )
                 }
+                return CommittedCipherDelta(
+                    previousSearchRevision: result.0,
+                    committedSearchRevision: result.2,
+                    upsertedRows: result.1.map { [$0] } ?? [],
+                    deletedCipherIDs: []
+                )
             }
         } catch let error as VaultCoreError {
             throw error
@@ -515,7 +538,7 @@ extension VaultContainer {
 
     private func applyLocalAttachmentDeletion(
         existingRow: CipherRow, attachmentID: String, lease: AccountSessionLease
-    ) async throws {
+    ) async throws -> CommittedCipherDelta {
         try await commitAttachment(lease: lease, expected: existingRow) { db, latest in
             var payload = try latest.encBlob.map(CipherPayload.decode(from:)) ?? CipherPayload()
             if var attachments = payload.attachments {

@@ -5,10 +5,14 @@ import VaultAutoFillEngine
 extension SyncEngine {
     // MARK: - AutoFill Identity Publishing
 
-    /// Extracts active login credential identities for `accountID` and commits them via the
-    /// single-owner `MultiAccountIdentityCoordinator`.
+    /// Extracts active login credential identities for `accountID` using zero-secret
+    /// `VaultKeyring.decryptIdentityProjections` (single actor hop, zero plaintext secret exposure)
+    /// and commits them via the single-owner `MultiAccountIdentityCoordinator`.
     @discardableResult
-    public func publishAllIdentities(accountID: String) async -> Bool {
+    public func publishAllIdentities(
+        accountID: String,
+        lease: AccountSessionLease? = nil
+    ) async -> Bool {
         guard await keyring.isUnlocked(accountID: accountID) else { return false }
 
         let capturedEpoch = await identityCoordinator.beginPublishEpoch(for: accountID)
@@ -16,10 +20,67 @@ extension SyncEngine {
             return false
         }
 
-        var extracted = Set<PublishedCredentialIdentity>()
+        var loginRecords: [CipherRecordInput] = []
+        loginRecords.reserveCapacity(activeCiphers.count)
         for row in activeCiphers where row.type == CipherType.login.rawValue {
-            let identities = await extractCredentialIdentities(accountID: accountID, row: row)
-            extracted.formUnion(identities)
+            guard row.deletedDate == nil,
+                  row.archivedDate == nil,
+                  let cipherType = CipherType(rawValue: row.type),
+                  cipherType == .login,
+                  let rawEncName = row.encName,
+                  let encName = try? EncString(parsing: rawEncName) else {
+                continue
+            }
+
+            let encCipherKey: EncString?
+            if let rawKey = row.encCipherKey {
+                guard let parsed = try? EncString(parsing: rawKey) else { continue }
+                encCipherKey = parsed
+            } else {
+                encCipherKey = nil
+            }
+
+            // Strictly omit `encNotes` — zero-secret identity projection never touches notes.
+            loginRecords.append(
+                CipherRecordInput(
+                    id: row.id,
+                    accountID: row.accountID,
+                    type: cipherType,
+                    folderID: row.folderID,
+                    organizationID: row.organizationID,
+                    favorite: row.favorite,
+                    reprompt: row.reprompt,
+                    edit: row.edit,
+                    viewPassword: row.viewPassword,
+                    revisionDate: BitwardenJSON.parseISO8601Date(row.revisionDate) ?? Date(timeIntervalSince1970: 0),
+                    creationDate: BitwardenJSON.parseISO8601Date(row.creationDate),
+                    deletedDate: nil,
+                    archivedDate: nil,
+                    encName: encName,
+                    encNotes: nil,
+                    encBlob: row.encBlob,
+                    encCipherKey: encCipherKey
+                )
+            )
+        }
+
+        let projections: [LoginIdentityProjection]
+        if loginRecords.isEmpty {
+            projections = []
+        } else {
+            do {
+                projections = try await keyring.decryptIdentityProjections(
+                    accountID: accountID,
+                    records: loginRecords
+                )
+            } catch {
+                return false
+            }
+        }
+
+        var extracted = Set<PublishedCredentialIdentity>()
+        for projection in projections {
+            extracted.formUnion(Self.makeCredentialIdentities(accountID: accountID, from: projection))
         }
 
         let keyring = self.keyring
@@ -27,6 +88,7 @@ extension SyncEngine {
             accountID,
             identities: extracted,
             expectedEpoch: capturedEpoch,
+            lease: lease,
             isStillAllowed: {
                 await keyring.isUnlocked(accountID: accountID)
             }
@@ -43,71 +105,19 @@ extension SyncEngine {
         await identityCoordinator.removeAll()
     }
 
-    // MARK: - Credential Identity Extraction
+    // MARK: - Zero-Secret Credential Identity Extraction
 
-    private func extractCredentialIdentities(
+    static func makeCredentialIdentities(
         accountID: String,
-        row: CipherRow
-    ) async -> Set<PublishedCredentialIdentity> {
-        // Strictly exclude trashed, archived, or non-login items from AutoFill suggestions.
-        guard row.deletedDate == nil,
-              row.archivedDate == nil,
-              let cipherType = CipherType(rawValue: row.type),
-              cipherType == .login,
-              let rawEncName = row.encName,
-              let encName = try? EncString(parsing: rawEncName) else {
-            return []
-        }
-
-        let encNotes: EncString?
-        if let rawNotes = row.encNotes {
-            guard let parsed = try? EncString(parsing: rawNotes) else { return [] }
-            encNotes = parsed
-        } else {
-            encNotes = nil
-        }
-
-        let encCipherKey: EncString?
-        if let rawKey = row.encCipherKey {
-            guard let parsed = try? EncString(parsing: rawKey) else { return [] }
-            encCipherKey = parsed
-        } else {
-            encCipherKey = nil
-        }
-
-        let record = CipherRecordInput(
-            id: row.id,
-            accountID: row.accountID,
-            type: cipherType,
-            folderID: row.folderID,
-            organizationID: row.organizationID,
-            favorite: row.favorite,
-            reprompt: row.reprompt,
-            edit: row.edit,
-            viewPassword: row.viewPassword,
-            revisionDate: BitwardenJSON.parseISO8601Date(row.revisionDate) ?? Date(timeIntervalSince1970: 0),
-            creationDate: BitwardenJSON.parseISO8601Date(row.creationDate),
-            deletedDate: nil,
-            archivedDate: nil,
-            encName: encName,
-            encNotes: encNotes,
-            encBlob: row.encBlob,
-            encCipherKey: encCipherKey
-        )
-
-        // Excludes organization ciphers whose org key is not unlocked or ciphers that fail decryption.
-        guard let detail = try? await keyring.decryptDetail(accountID: accountID, record: record),
-              let login = detail.login else {
-            return []
-        }
-
-        let rank = row.favorite ? 10 : 0
+        from projection: LoginIdentityProjection
+    ) -> Set<PublishedCredentialIdentity> {
+        let rank = projection.favorite ? 10 : 0
         let fallbackUser: String = {
-            if let username = login.username?.trimmingCharacters(in: .whitespacesAndNewlines),
+            if let username = projection.username?.trimmingCharacters(in: .whitespacesAndNewlines),
                !username.isEmpty {
                 return username
             }
-            return detail.name
+            return projection.name
         }()
 
         var identities = Set<PublishedCredentialIdentity>()
@@ -117,19 +127,18 @@ extension SyncEngine {
         // for `.exact`, `.startsWith`, and `.host` entries specifying an explicit non-default port.
         var serviceIdentifiers: [String] = []
         var seenIdentifiers = Set<String>()
-        for uriEntry in login.uris {
+        for uriEntry in projection.uris {
             guard let serviceID = Self.publishedServiceIdentifier(for: uriEntry) else { continue }
             if seenIdentifiers.insert(serviceID).inserted {
                 serviceIdentifiers.append(serviceID)
             }
         }
 
-        let hasPassword = !(login.password?.isEmpty ?? true)
-        if hasPassword {
+        if projection.hasPassword {
             for serviceID in serviceIdentifiers {
                 let recordID = CredentialRecordIdentifier.encode(
                     accountID: accountID,
-                    cipherID: row.id,
+                    cipherID: projection.cipherID,
                     kind: .password,
                     serviceIdentifier: serviceID,
                     user: fallbackUser
@@ -146,14 +155,11 @@ extension SyncEngine {
             }
         }
 
-        // Publish one-time code identities when the TOTP configuration parses cleanly.
-        if let rawTOTP = login.totp,
-           !rawTOTP.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           (try? TOTP.parse(rawTOTP)) != nil {
+        if projection.hasValidTOTP {
             for serviceID in serviceIdentifiers {
                 let recordID = CredentialRecordIdentifier.encode(
                     accountID: accountID,
-                    cipherID: row.id,
+                    cipherID: projection.cipherID,
                     kind: .oneTimeCode,
                     serviceIdentifier: serviceID,
                     user: fallbackUser
@@ -171,36 +177,34 @@ extension SyncEngine {
         }
 
         // Publish discoverable FIDO2 passkey identities with valid private keys.
-        for passkey in login.passkeys {
+        for passkey in projection.passkeys {
             if passkey.discoverable?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "false" {
                 continue
             }
-            guard let rawRPID = passkey.rpID,
+            guard passkey.hasValidPrivateKey,
+                  let rawRPID = passkey.rpID,
                   let normalizedRPID = BlindIndex.normalizeRPID(rawRPID),
                   let rawCredID = passkey.credentialID,
                   let credentialIDData = Self.decodeCredentialIDBytes(rawCredID),
                   !credentialIDData.isEmpty,
                   let rawUserHandle = passkey.userHandle,
-                  let userHandleData = Self.decodeBinaryField(rawUserHandle),
-                  let rawKeyValue = passkey.keyValue,
-                  let keyDER = Self.decodeBinaryField(rawKeyValue),
-                  (try? CredentialKey(pkcs8Representation: keyDER)) != nil else {
+                  let userHandleData = Self.decodeBinaryField(rawUserHandle) else {
                 continue
             }
 
             let passkeyUser: String = {
-                for candidate in [passkey.userName, passkey.userDisplayName, login.username] {
+                for candidate in [passkey.userName, passkey.userDisplayName, projection.username] {
                     if let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),
                        !trimmed.isEmpty {
                         return trimmed
                     }
                 }
-                return detail.name
+                return projection.name
             }()
 
             let recordID = CredentialRecordIdentifier.encode(
                 accountID: accountID,
-                cipherID: row.id,
+                cipherID: projection.cipherID,
                 kind: .passkey,
                 serviceIdentifier: normalizedRPID,
                 user: passkeyUser

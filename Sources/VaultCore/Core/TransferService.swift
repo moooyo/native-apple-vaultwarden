@@ -130,7 +130,15 @@ final class TransferService: Sendable {
             }
 
             if !createdIDs.isEmpty {
-                await host.postVaultMutationRefresh(accountID: context.accountID, changedCipherIDs: createdIDs)
+                let importedTypes = resolvedCiphers.map(\.type)
+                await host.postVaultMutationRefresh(
+                    accountID: context.accountID,
+                    changedCipherIDs: createdIDs,
+                    mutatedCipherTypes: importedTypes.isEmpty ? nil : importedTypes,
+                    delta: nil,
+                    skipIndexPatch: true,
+                    lease: context.lease
+                )
             }
 
             return TransferImportSummary(

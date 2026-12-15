@@ -213,10 +213,16 @@ extension VaultContainer {
         }
 
         if !changedCipherIDs.isEmpty {
-            await postVaultMutationRefresh(accountID: accountID, changedCipherIDs: changedCipherIDs)
+            await postVaultMutationRefresh(
+                accountID: accountID,
+                changedCipherIDs: changedCipherIDs,
+                mutatedCipherTypes: [.login],
+                skipIndexPatch: true,
+                lease: drainLease
+            )
         }
         if !temporaryPasskeyIdentitiesToRemove.isEmpty {
-            await identityPublisher.applyIncremental(add: [], remove: temporaryPasskeyIdentitiesToRemove)
+            await identityCoordinator.removeTemporaryIdentities(temporaryPasskeyIdentitiesToRemove)
         }
 
         // Also drain any monotonic WebAuthn `signCount` updates staged by the read-only AutoFill extension.
@@ -410,7 +416,7 @@ extension VaultContainer {
             }
         }
         if !temporaryIdentitiesToRemove.isEmpty {
-            await identityPublisher.applyIncremental(add: [], remove: temporaryIdentitiesToRemove)
+            await identityCoordinator.removeTemporaryIdentities(temporaryIdentitiesToRemove)
         }
         return importedCount
     }

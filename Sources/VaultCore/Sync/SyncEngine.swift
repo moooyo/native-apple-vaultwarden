@@ -118,7 +118,7 @@ public actor SyncEngine {
         guard !report.skippedUnchanged, !report.accountKeyChanged else { return report }
         try await requireActiveSession(lease)
         if publishIdentitiesOnPull {
-            await publishAllIdentities(accountID: accountID)
+            await publishAllIdentities(accountID: accountID, lease: lease)
         }
         return report
     }

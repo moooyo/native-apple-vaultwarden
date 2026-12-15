@@ -95,24 +95,29 @@ public struct NoopCredentialIdentityPublisher: CredentialIdentityPublishing {
     public func removeAll() async {}
 }
 
-/// Propagate the initiating host session through the system publisher's
-/// account-only callback. A missing value never authorizes host persistence.
-enum IdentityPublicationContext {
-    @TaskLocal static var lease: AccountSessionLease?
-}
-
 /// Coordinates AutoFill credential identity publishing across multiple accounts sharing
 /// one underlying `CredentialIdentityPublishing` store (such as `ASCredentialIdentityStore`).
 ///
 /// Single owner of per-account published identity state, epoch fencing, cold-launch seeding,
 /// and multi-account union diffing so one account's first sync (`replaceAll`) or sign-out
 /// (`removeAll`) never wipes another signed-in account's published identities.
+///
+/// Consistency invariants:
+/// - Explicit `lease` propagation (never implicit `@TaskLocal`).
+/// - Per-account `expectedEpoch` re-checked after every async suspension (cold-launch hydration,
+///   SQLite persistence, and OS store writes).
+/// - SQLite persistence commits BEFORE mutating the OS credential store and in-memory map, so
+///   a DB or lease error never creates split-brain between SQLite and `ASCredentialIdentityStore`.
+/// - OS store write failures reset `hasInitializedStore = false` so the next retry performs a
+///   full reconciling `replaceAll`.
+/// - `removeAll()` clears persisted rows across every account in addition to the OS store.
 public actor MultiAccountIdentityCoordinator {
     private let publicationGate = VaultMutationCoordinator()
     private let underlying: any CredentialIdentityPublishing
     private let coldLaunchSeedProvider: (@Sendable () async throws -> [String: Set<PublishedCredentialIdentity>])?
-    private let onAccountIdentitiesCommitted: (@Sendable (String, Set<PublishedCredentialIdentity>) async throws -> Void)?
+    private let onAccountIdentitiesCommitted: (@Sendable (String, Set<PublishedCredentialIdentity>, AccountSessionLease?) async throws -> Void)?
     private let onAccountIdentitiesCleared: (@Sendable (String) async throws -> Void)?
+    private let onAllIdentitiesCleared: (@Sendable () async throws -> Void)?
     private var identitiesByAccount: [String: Set<PublishedCredentialIdentity>] = [:]
     private var accountEpochs: [String: UInt64] = [:]
     private var hasInitializedStore: Bool = false
@@ -121,13 +126,15 @@ public actor MultiAccountIdentityCoordinator {
     public init(
         underlying: any CredentialIdentityPublishing,
         coldLaunchSeedProvider: (@Sendable () async throws -> [String: Set<PublishedCredentialIdentity>])? = nil,
-        onAccountIdentitiesCommitted: (@Sendable (String, Set<PublishedCredentialIdentity>) async throws -> Void)? = nil,
-        onAccountIdentitiesCleared: (@Sendable (String) async throws -> Void)? = nil
+        onAccountIdentitiesCommitted: (@Sendable (String, Set<PublishedCredentialIdentity>, AccountSessionLease?) async throws -> Void)? = nil,
+        onAccountIdentitiesCleared: (@Sendable (String) async throws -> Void)? = nil,
+        onAllIdentitiesCleared: (@Sendable () async throws -> Void)? = nil
     ) {
         self.underlying = underlying
         self.coldLaunchSeedProvider = coldLaunchSeedProvider
         self.onAccountIdentitiesCommitted = onAccountIdentitiesCommitted
         self.onAccountIdentitiesCleared = onAccountIdentitiesCleared
+        self.onAllIdentitiesCleared = onAllIdentitiesCleared
     }
 
     private func hydrateColdLaunchSeedIfNeeded() async throws {
@@ -155,19 +162,20 @@ public actor MultiAccountIdentityCoordinator {
     }
 
     /// Advances and returns the per-account fencing epoch before an asynchronous identity extraction.
-    func beginPublishEpoch(for accountID: String) -> UInt64 {
+    package func beginPublishEpoch(for accountID: String) -> UInt64 {
         let next = (accountEpochs[accountID] ?? 0) &+ 1
         accountEpochs[accountID] = next
         return next
     }
 
-    /// Publishes `identities` for `accountID`, fenced by `expectedEpoch` and `isStillAllowed`
-    /// so stale async extractions never resurrect cleared or locked accounts.
+    /// Publishes `identities` for `accountID`, fenced by `expectedEpoch`, explicit `lease`, and
+    /// `isStillAllowed` so stale async extractions never resurrect cleared or locked accounts.
     @discardableResult
-    func publishAccount(
+    package func publishAccount(
         _ accountID: String,
         identities: Set<PublishedCredentialIdentity>,
         expectedEpoch: UInt64,
+        lease: AccountSessionLease? = nil,
         isStillAllowed: @escaping @Sendable () async -> Bool
     ) async -> Bool {
         (try? await publicationGate.run { [self] in
@@ -175,6 +183,7 @@ public actor MultiAccountIdentityCoordinator {
                 accountID,
                 identities: identities,
                 expectedEpoch: expectedEpoch,
+                lease: lease,
                 isStillAllowed: isStillAllowed
             )
         }) ?? false
@@ -182,34 +191,31 @@ public actor MultiAccountIdentityCoordinator {
 
     private func performPublishAccount(
         _ accountID: String,
-        identities: Set<PublishedCredentialIdentity>,
+        identities newSet: Set<PublishedCredentialIdentity>,
         expectedEpoch: UInt64,
+        lease: AccountSessionLease?,
         isStillAllowed: @escaping @Sendable () async -> Bool
     ) async throws -> Bool {
         guard (accountEpochs[accountID] ?? 0) == expectedEpoch,
               await isStillAllowed() else {
             return false
         }
-        return try await performReplaceAccount(accountID, with: identities)
-    }
 
-    /// Replaces `accountID`'s published identity set directly (for tests and immediate callers).
-    @discardableResult
-    public func replaceAccount(_ accountID: String, with identities: [PublishedCredentialIdentity]) async -> Bool {
-        let epoch = beginPublishEpoch(for: accountID)
-        return await publishAccount(
-            accountID,
-            identities: Set(identities),
-            expectedEpoch: epoch,
-            isStillAllowed: { true }
-        )
-    }
-
-    private func performReplaceAccount(
-        _ accountID: String,
-        with newSet: Set<PublishedCredentialIdentity>
-    ) async throws -> Bool {
+        // 1. Hydrate cold-launch seed if needed, then re-verify epoch and allowance.
         try await hydrateColdLaunchSeedIfNeeded()
+        guard (accountEpochs[accountID] ?? 0) == expectedEpoch,
+              await isStillAllowed() else {
+            return false
+        }
+
+        // 2. Persist SQLite BEFORE mutating the OS credential store or in-memory map.
+        // Any SQLite or lease error throws here, leaving both OS store and in-memory state untouched.
+        try await onAccountIdentitiesCommitted?(accountID, newSet, lease)
+        guard (accountEpochs[accountID] ?? 0) == expectedEpoch,
+              await isStillAllowed() else {
+            return false
+        }
+
         let oldSet = identitiesByAccount[accountID] ?? []
 
         if !hasInitializedStore {
@@ -217,10 +223,16 @@ public actor MultiAccountIdentityCoordinator {
             candidateMap[accountID] = newSet
             let all = Self.sortedUnion(of: candidateMap)
             let succeeded = await underlying.replaceAllReturningSuccess(all)
-            guard succeeded else { return false }
+            guard succeeded else {
+                hasInitializedStore = false
+                return false
+            }
+            guard (accountEpochs[accountID] ?? 0) == expectedEpoch else {
+                hasInitializedStore = false
+                return false
+            }
             identitiesByAccount[accountID] = newSet
             hasInitializedStore = true
-            try await onAccountIdentitiesCommitted?(accountID, newSet)
             return true
         }
 
@@ -229,17 +241,65 @@ public actor MultiAccountIdentityCoordinator {
         let removed = oldSet.subtracting(newSet).subtracting(otherUnion)
         if added.isEmpty && removed.isEmpty {
             identitiesByAccount[accountID] = newSet
-            try await onAccountIdentitiesCommitted?(accountID, newSet)
             return true
         }
+
         let succeeded = await underlying.applyIncrementalReturningSuccess(
             add: Self.sorted(added),
             remove: Self.sorted(removed)
         )
-        guard succeeded else { return false }
+        guard succeeded else {
+            // Force a full reconciling replaceAll on the next retry.
+            hasInitializedStore = false
+            return false
+        }
+        guard (accountEpochs[accountID] ?? 0) == expectedEpoch else {
+            hasInitializedStore = false
+            return false
+        }
         identitiesByAccount[accountID] = newSet
-        try await onAccountIdentitiesCommitted?(accountID, newSet)
         return true
+    }
+
+    /// Replaces `accountID`'s published identity set directly (for tests and immediate callers).
+    @discardableResult
+    public func replaceAccount(
+        _ accountID: String,
+        with identities: [PublishedCredentialIdentity],
+        lease: AccountSessionLease? = nil
+    ) async -> Bool {
+        let epoch = beginPublishEpoch(for: accountID)
+        return await publishAccount(
+            accountID,
+            identities: Set(identities),
+            expectedEpoch: epoch,
+            lease: lease,
+            isStillAllowed: { true }
+        )
+    }
+
+    /// Removes temporary extension-staged credential identities (e.g., provisional passkey or
+    /// password-save identities written prior to host drain) through the single-owner publication
+    /// gate without touching identities currently tracked for any signed-in account.
+    public func removeTemporaryIdentities(_ identities: [PublishedCredentialIdentity]) async {
+        guard !identities.isEmpty else { return }
+        try? await publicationGate.run { [self] in
+            await self.performRemoveTemporaryIdentities(identities)
+        }
+    }
+
+    private func performRemoveTemporaryIdentities(_ identities: [PublishedCredentialIdentity]) async {
+        try? await hydrateColdLaunchSeedIfNeeded()
+        let allTracked = Set(Self.sortedUnion(of: identitiesByAccount))
+        let removable = Set(identities).subtracting(allTracked)
+        guard !removable.isEmpty else { return }
+        let succeeded = await underlying.applyIncrementalReturningSuccess(
+            add: [],
+            remove: Self.sorted(removable)
+        )
+        if !succeeded {
+            hasInitializedStore = false
+        }
     }
 
     /// Removes only `accountID`'s published identities, calling `removeAll()` only when no
@@ -263,10 +323,59 @@ public actor MultiAccountIdentityCoordinator {
         guard (accountEpochs[accountID] ?? 0) == expectedEpoch else {
             return false
         }
-        return try await performClearAccountReturningSuccess(accountID)
+        try await hydrateColdLaunchSeedIfNeeded()
+        guard (accountEpochs[accountID] ?? 0) == expectedEpoch else {
+            return false
+        }
+
+        // Persist clear in SQLite BEFORE mutating the OS store or in-memory map.
+        try await onAccountIdentitiesCleared?(accountID)
+        guard (accountEpochs[accountID] ?? 0) == expectedEpoch else {
+            return false
+        }
+
+        let removedForAccount = identitiesByAccount[accountID] ?? []
+        let hasOtherAccounts = identitiesByAccount.keys.contains { $0 != accountID }
+
+        if !hasOtherAccounts {
+            let succeeded = await underlying.removeAllReturningSuccess()
+            guard succeeded else {
+                hasInitializedStore = false
+                return false
+            }
+            guard (accountEpochs[accountID] ?? 0) == expectedEpoch else {
+                hasInitializedStore = false
+                return false
+            }
+            identitiesByAccount.removeValue(forKey: accountID)
+            hasInitializedStore = false
+            return true
+        }
+
+        let remainingUnion = Self.unionExcluding(accountID, from: identitiesByAccount)
+        let effectiveRemoved = removedForAccount.subtracting(remainingUnion)
+        if effectiveRemoved.isEmpty {
+            identitiesByAccount.removeValue(forKey: accountID)
+            return true
+        }
+        let succeeded = await underlying.applyIncrementalReturningSuccess(
+            add: [],
+            remove: Self.sorted(effectiveRemoved)
+        )
+        guard succeeded else {
+            hasInitializedStore = false
+            return false
+        }
+        guard (accountEpochs[accountID] ?? 0) == expectedEpoch else {
+            hasInitializedStore = false
+            return false
+        }
+        identitiesByAccount.removeValue(forKey: accountID)
+        return true
     }
 
-    /// Removes all published identities across every account and fences all in-flight publishes.
+    /// Removes all published identities across every account (including persisted SQLite rows)
+    /// and fences all in-flight publishes.
     public func removeAll() async {
         for accountID in Set(identitiesByAccount.keys).union(accountEpochs.keys) {
             _ = beginPublishEpoch(for: accountID)
@@ -277,40 +386,18 @@ public actor MultiAccountIdentityCoordinator {
     }
 
     private func performRemoveAll() async {
+        if let onAllIdentitiesCleared {
+            try? await onAllIdentitiesCleared()
+        } else {
+            try? await hydrateColdLaunchSeedIfNeeded()
+            for accountID in Array(identitiesByAccount.keys) {
+                try? await onAccountIdentitiesCleared?(accountID)
+            }
+        }
+        hasHydratedColdLaunchSeed = true
         identitiesByAccount.removeAll()
         hasInitializedStore = false
         await underlying.removeAll()
-    }
-
-    private func performClearAccountReturningSuccess(_ accountID: String) async throws -> Bool {
-        try await hydrateColdLaunchSeedIfNeeded()
-        let removedForAccount = identitiesByAccount[accountID] ?? []
-        let hasOtherAccounts = identitiesByAccount.keys.contains { $0 != accountID }
-
-        if !hasOtherAccounts {
-            let succeeded = await underlying.removeAllReturningSuccess()
-            guard succeeded else { return false }
-            identitiesByAccount.removeValue(forKey: accountID)
-            hasInitializedStore = false
-            try await onAccountIdentitiesCleared?(accountID)
-            return true
-        }
-
-        let remainingUnion = Self.unionExcluding(accountID, from: identitiesByAccount)
-        let effectiveRemoved = removedForAccount.subtracting(remainingUnion)
-        if effectiveRemoved.isEmpty {
-            identitiesByAccount.removeValue(forKey: accountID)
-            try await onAccountIdentitiesCleared?(accountID)
-            return true
-        }
-        let succeeded = await underlying.applyIncrementalReturningSuccess(
-            add: [],
-            remove: Self.sorted(effectiveRemoved)
-        )
-        guard succeeded else { return false }
-        identitiesByAccount.removeValue(forKey: accountID)
-        try await onAccountIdentitiesCleared?(accountID)
-        return true
     }
 
     private static func unionExcluding(

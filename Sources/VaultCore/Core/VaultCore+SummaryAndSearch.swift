@@ -548,17 +548,26 @@ public enum SearchIndexDocumentBuilder {
     }
 }
 
+/// Contiguous SQLCipher search-revision delta produced by a committed local cipher mutation,
+/// enabling `AccountRuntime` to update `InMemoryVaultIndexStore` in place with zero full-vault scan.
+struct CommittedCipherDelta: Sendable {
+    let previousSearchRevision: UInt64
+    let committedSearchRevision: UInt64
+    let upsertedRows: [CipherRow]
+    let deletedCipherIDs: [String]
+}
+
 extension VaultContainer {
     // MARK: - In-Memory Overview & Paginated Queries
 
     /// Returns a compact overview of sidebar badge counts, decrypted folders/organizations/collections,
-    /// outbox status, and top pinned/recent active items from `accountID`'s in-memory index.
+    /// and top pinned/recent active items from `accountID`'s reference-backed `InMemoryVaultIndexStore`.
     public func vaultOverview(accountID: String) async throws -> VaultOverview {
         let engine = accountEngine(for: accountID)
-        return try await engine.run { _ in
+        return try await engine.run { runtime in
             let lease = try await self.activeLease(for: accountID)
-            let (index, metadata) = try await self.ensureInMemoryIndexSynced(engine: engine, lease: lease)
-            let stats = index.overviewStats(previewLimit: 20)
+            let (store, metadata) = try await self.ensureInMemoryIndexSynced(engine: runtime, lease: lease)
+            let stats = store.overviewStats(previewLimit: 20)
             return try await self.makeOverview(accountID: accountID, stats: stats, metadata: metadata)
         }
     }
@@ -595,17 +604,17 @@ extension VaultContainer {
         )
     }
 
-    /// Executes a bounded filter/sort/search query against `accountID`'s unlocked `InMemoryVaultIndex`.
+    /// Executes a bounded filter/sort/search query against `accountID`'s unlocked `InMemoryVaultIndexStore`.
     public func querySummaries(
         accountID: String,
         request: SummaryQueryRequest
     ) async throws -> SummaryPageResponse {
         let engine = accountEngine(for: accountID)
-        return try await engine.run { _ in
+        return try await engine.run { runtime in
             let lease = try await self.activeLease(for: accountID)
-            let (index, _) = try await self.ensureInMemoryIndexSynced(engine: engine, lease: lease)
+            let (store, _) = try await self.ensureInMemoryIndexSynced(engine: runtime, lease: lease)
             do {
-                return try index.querySummaries(accountID: accountID, request: request)
+                return try store.querySummaries(accountID: accountID, request: request)
             } catch {
                 throw VaultCoreError.map(error)
             }
@@ -620,44 +629,137 @@ extension VaultContainer {
         _ = try await ensureInMemoryIndexSynced(engine: engine, lease: lease)
     }
 
-    /// Marks `accountID`'s in-memory index dirty after a local mutation.
-    /// Does not eagerly rebuild per batch; the next query refreshes incrementally via `contentHash`.
+    /// Applies a committed local cipher delta directly in place onto `accountID`'s
+    /// `InMemoryVaultIndexStore` when `coveredVaultRevision` is contiguous (zero `database.allCiphers()`,
+    /// zero full-vault SHA-256 scan), falling back to marking the index dirty when not contiguous.
     func patchSummaryCache(
         accountID: String,
-        changedCipherIDs _: [String]
+        changedCipherIDs _: [String],
+        delta: CommittedCipherDelta? = nil,
+        lease: AccountSessionLease? = nil
     ) async {
         guard let engine = existingAccountEngine(for: accountID) else { return }
-        await engine.invalidateSearchIndex()
+
+        guard let delta,
+              let activeLease = lease ?? engine.currentSessionLease(),
+              engine.sessionActor.matchesActiveLease(activeLease) else {
+            await engine.invalidateSearchIndex()
+            return
+        }
+
+        // Fast check: only attempt in-place delta when the index is already warm at the exact prior revision.
+        guard let metadata = await engine.freshMetadataCache(for: delta.previousSearchRevision),
+              await engine.hasLoadedInMemoryIndex() else {
+            await engine.invalidateSearchIndex()
+            return
+        }
+
+        let folderNameByID = Dictionary(uniqueKeysWithValues: metadata.folders.map { ($0.id, $0.name) })
+        // If any upserted row points at a folder missing from the cached metadata, fall back to diff rebuild.
+        for row in delta.upsertedRows {
+            if let folderID = row.folderID, !folderID.isEmpty, folderNameByID[folderID] == nil {
+                await engine.invalidateSearchIndex()
+                return
+            }
+        }
+
+        let organizationsByID: [String: OrganizationRow]
+        if delta.upsertedRows.contains(where: { $0.organizationID != nil }) {
+            let orgRows = (try? await database.organizations(accountID: accountID)) ?? []
+            organizationsByID = Dictionary(uniqueKeysWithValues: orgRows.map { ($0.id, $0) })
+        } else {
+            organizationsByID = [:]
+        }
+
+        var upsertedEntries: [CipherSearchIndexEntry] = []
+        upsertedEntries.reserveCapacity(delta.upsertedRows.count)
+        for row in delta.upsertedRows {
+            let folderName = row.folderID.flatMap { folderNameByID[$0] }
+            let orgState = SearchIndexDocumentBuilder.organizationAccessState(
+                for: row.organizationID,
+                organizationsByID: organizationsByID
+            )
+            let hash = SearchIndexDocumentBuilder.contentHash(
+                for: row,
+                folderName: folderName,
+                organizationAccessState: orgState
+            )
+            if let entry = await buildSearchIndexEntryBestEffort(
+                accountID: accountID,
+                row: row,
+                folderName: folderName,
+                contentHash: hash
+            ) {
+                upsertedEntries.append(entry)
+            } else if let type = CipherType(rawValue: row.type) {
+                let unreadable = CipherSummary(
+                    id: row.id,
+                    accountID: accountID,
+                    type: type,
+                    name: "[Unreadable Item]",
+                    folderID: row.folderID,
+                    organizationID: row.organizationID,
+                    favorite: row.favorite,
+                    reprompt: row.reprompt,
+                    revisionDate: BitwardenJSON.parseISO8601Date(row.revisionDate) ?? .distantPast,
+                    deletedDate: row.deletedDate.flatMap(BitwardenJSON.parseISO8601Date),
+                    archivedDate: row.archivedDate.flatMap(BitwardenJSON.parseISO8601Date)
+                )
+                upsertedEntries.append(SearchIndexDocumentBuilder.buildPlaceholder(from: unreadable, contentHash: hash))
+            }
+        }
+
+        let applied = await engine.applyIncrementalIndexDelta(
+            upserted: upsertedEntries,
+            deletedIDs: delta.deletedCipherIDs,
+            expectedPreviousRevision: delta.previousSearchRevision,
+            committedRevision: delta.committedSearchRevision,
+            lease: activeLease
+        )
+        if !applied {
+            await engine.invalidateSearchIndex()
+        }
     }
 
     private func ensureInMemoryIndexSynced(
-        engine: AccountEngine,
+        engine: AccountRuntime,
         lease: AccountSessionLease
-    ) async throws -> (InMemoryVaultIndex, SnapshotMetadataCache) {
+    ) async throws -> (InMemoryVaultIndexStore, SnapshotMetadataCache) {
         let accountID = lease.accountID
 
         // Fast path: already synced to the latest committed search revision.
         let fastRevision = try await database.committedSearchRevision(accountID: accountID)
-        let fastState = await engine.currentMemoryIndexState()
-        if let index = fastState.index,
-           fastState.coveredRevision == fastRevision,
-           let metadata = await engine.freshMetadataCache(for: fastRevision) {
-            return (index, metadata)
+        if let fastHit = await engine.runNonThrowing({ runtime -> (InMemoryVaultIndexStore, SnapshotMetadataCache)? in
+            guard let store = runtime.memoryIndexStore,
+                  runtime.coveredVaultRevision == fastRevision,
+                  let metadata = runtime.metadataCache else {
+                return nil
+            }
+            return (store, metadata)
+        }) {
+            return fastHit
         }
 
-        // Single-flight incremental refresh (or initial load on first unlocked read).
+        // Single-flight incremental diff refresh (or initial load on first unlocked read).
         return try await engine.runSingleFlightIndexBuild { [self] in
             for _ in 0..<5 {
                 try Task.checkCancellation()
                 try await requireActiveLease(lease)
 
                 let revision = await database.searchRequiredRevision(accountID: accountID)
-                let currentState = await engine.currentMemoryIndexState()
-                if let existing = currentState.index,
-                   currentState.coveredRevision == revision,
-                   let cachedMeta = await engine.freshMetadataCache(for: revision) {
-                    return (existing, cachedMeta)
+                if let hit = await engine.runNonThrowing({ runtime -> (InMemoryVaultIndexStore, SnapshotMetadataCache)? in
+                    guard let store = runtime.memoryIndexStore,
+                          runtime.coveredVaultRevision == revision,
+                          let cachedMeta = runtime.metadataCache else {
+                        return nil
+                    }
+                    return (store, cachedMeta)
+                }) {
+                    return hit
                 }
+
+                let snapshot = await engine.snapshotForDiffBuild()
+                let isInitialBuild = !snapshot.hasStore
 
                 let metadata = try await loadSnapshotMetadata(accountID: accountID)
                 let folderNameByID = Dictionary(uniqueKeysWithValues: metadata.folders.map { ($0.id, $0.name) })
@@ -665,8 +767,6 @@ extension VaultContainer {
                 let organizationsByID = Dictionary(uniqueKeysWithValues: orgRows.map { ($0.id, $0) })
                 let rows = try await database.allCiphers(accountID: accountID)
 
-                let isInitialBuild = currentState.index == nil
-                var index = currentState.index ?? InMemoryVaultIndex()
                 var seenIDs = Set<String>(minimumCapacity: rows.count)
                 var upserts: [CipherSearchIndexEntry] = []
 
@@ -683,7 +783,7 @@ extension VaultContainer {
                         folderName: folderName,
                         organizationAccessState: orgState
                     )
-                    if index.contentHash(for: row.id) == hash {
+                    if snapshot.existingEntries[row.id]?.contentHash == hash {
                         continue
                     }
                     if let entry = await buildSearchIndexEntryBestEffort(
@@ -711,8 +811,7 @@ extension VaultContainer {
                     }
                 }
 
-                let removedIDs = index.entries.keys.filter { !seenIDs.contains($0) }
-                index.apply(upserts: upserts, removingCipherIDs: removedIDs)
+                let removedIDs = snapshot.existingEntries.keys.filter { !seenIDs.contains($0) }
 
                 try Task.checkCancellation()
                 try await requireActiveLease(lease)
@@ -720,14 +819,39 @@ extension VaultContainer {
                     continue
                 }
 
-                try await engine.installMemoryIndex(
-                    index,
-                    sourceRevision: revision,
-                    metadata: metadata,
-                    lease: lease,
-                    didFullBuild: isInitialBuild
-                )
-                return (index, metadata)
+                let finalUpserts = upserts
+                // If the live store's generation is unchanged and it already exists, apply the diff
+                // directly in place on `AccountRuntime` (zero CoW copy!). Otherwise install a fresh store.
+                let installed: InMemoryVaultIndexStore = try await engine.run { runtime in
+                    guard runtime.sessionActor.matchesActiveLease(lease) else { throw VaultCoreError.locked }
+                    if let existingStore = runtime.memoryIndexStore,
+                       runtime.indexGeneration == snapshot.generation {
+                        existingStore.applyDelta(upserted: finalUpserts, deletedIDs: removedIDs)
+                        runtime.coveredVaultRevision = revision
+                        runtime.metadataCache = metadata
+                        return existingStore
+                    }
+                    let freshStore = InMemoryVaultIndexStore(
+                        cursorNamespace: snapshot.cursorNamespace ?? UUID().uuidString
+                    )
+                    var mergedEntries = snapshot.existingEntries
+                    for id in removedIDs {
+                        mergedEntries.removeValue(forKey: id)
+                    }
+                    for entry in finalUpserts {
+                        mergedEntries[entry.cipherID] = entry
+                    }
+                    freshStore.applyDelta(upserted: Array(mergedEntries.values))
+                    try runtime.installMemoryIndexStore(
+                        freshStore,
+                        sourceRevision: revision,
+                        metadata: metadata,
+                        lease: lease,
+                        didFullBuild: isInitialBuild
+                    )
+                    return freshStore
+                }
+                return (installed, metadata)
             }
             throw VaultCoreError.conflict("The vault changed while refreshing summaries. Retry when changes settle.")
         }
