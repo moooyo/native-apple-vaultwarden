@@ -10,8 +10,7 @@ struct BlindIndexAndSyncCommitTests {
         let dir = try TestDBFactory.makeTempDirectory()
         defer { TestDBFactory.removeTempDirectory(dir) }
         let db = try VaultDatabase(
-            databaseURL: dir.appendingPathComponent("sync-batch.sqlite"),
-            passphrase: TestDBFactory.makePassphrase(0x32)
+            databaseURL: dir.appendingPathComponent("sync-batch.sqlite")
         )
 
         try await db.upsertAccount(TestDBFactory.makeAccount(id: "acct-1"))

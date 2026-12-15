@@ -3,7 +3,7 @@ import VaultPrimitives
 import VaultAutoFillEngine
 
 extension SyncEngine {
-    /// Pulls server inventory and commits it atomically into the local SQLCipher cache.
+    /// Pulls server inventory and commits it atomically into the local SQLite cache.
     func pull(accountID: String, lease: AccountSessionLease, forceFullSync: Bool) async throws -> SyncOutcome {
         try validateLease(lease, for: accountID)
         try Task.checkCancellation()

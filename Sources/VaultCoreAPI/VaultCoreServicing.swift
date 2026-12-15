@@ -221,11 +221,11 @@ public protocol VaultSSHAgentServicing: Sendable {
     func setSSHAgentEnabled(_ enabled: Bool, useBitwardenCompatPath: Bool) async throws -> SSHAgentStatus
 }
 
-/// Platform-local SQLCipher background suspension lifecycle (used exclusively by composition roots,
+/// Platform-local SQLite background suspension lifecycle (used exclusively by composition roots,
 /// never exposed to UI ViewModels).
 public protocol VaultBackgroundLifecycle: Sendable {
     func suspendForBackground() async throws
-    func resumeFromBackground(passphrase: Data) async throws
+    func resumeFromBackground() async throws
 }
 
 /// Full-surface asynchronous vault domain service consumed by `VaultUI` view models and

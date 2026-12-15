@@ -1,5 +1,4 @@
 import Foundation
-import SQLCipher
 import Testing
 import VaultCoreAPI
 import VaultPrimitives
@@ -92,51 +91,47 @@ struct OptionCSimplificationTests {
         #expect(updated.publicationState == .published)
     }
 
-    @Test("Lightweight open guard rejects future versions on readWrite/readOnly and never creates missing file on reopen")
+    @Test("Lightweight open guard rejects future versions, rejects uninitialized reopen, and never creates missing file on reopen")
     func lightweightOpenGuardChecksVersionAndReopen() async throws {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("openvault-guard-\(UUID().uuidString.lowercased())", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let key = Data(repeating: 0x44, count: 32)
         let dbURL = dir.appendingPathComponent("guard.sqlite")
 
-        let db = try VaultDatabase(databaseURL: dbURL, passphrase: key, mode: .readWrite)
+        let db = try VaultDatabase(databaseURL: dbURL)
         #expect(try await db.schemaVersion() == SchemaMigrations.currentVersion)
 
         try await db.suspendAndClose()
         try FileManager.default.removeItem(at: dbURL)
         await #expect(throws: VaultStorageError.self) {
-            try await db.reopen(passphrase: key)
+            try await db.reopen()
         }
         #expect(FileManager.default.fileExists(atPath: dbURL.path) == false)
 
         let futureURL = dir.appendingPathComponent("future.sqlite")
-        let futureDB = try VaultDatabase(databaseURL: futureURL, passphrase: key, mode: .readWrite)
+        let futureDB = try VaultDatabase(databaseURL: futureURL)
         try await futureDB.inTransaction { store in
-            let stmt = try store.prepareWrite("PRAGMA user_version = 99;")
+            let stmt = try store.prepare("PRAGMA user_version = 99;")
             try stmt.stepDone()
         }
         try await futureDB.suspendAndClose()
 
         #expect(throws: VaultStorageError.migrationFailed(99, "Database schema version 99 is newer than supported version \(SchemaMigrations.currentVersion)")) {
-            _ = try VaultDatabase(databaseURL: futureURL, passphrase: key, mode: .readWrite)
-        }
-        #expect(throws: VaultStorageError.migrationFailed(99, "Database schema version 99 is newer than supported version \(SchemaMigrations.currentVersion)")) {
-            _ = try VaultDatabase(databaseURL: futureURL, passphrase: key, mode: .readOnly)
+            _ = try VaultDatabase(databaseURL: futureURL)
         }
 
         let zeroURL = dir.appendingPathComponent("zero.sqlite")
-        let zeroDB = try VaultDatabase(databaseURL: zeroURL, passphrase: key, mode: .readWrite)
+        let zeroDB = try VaultDatabase(databaseURL: zeroURL)
         try await zeroDB.inTransaction { store in
-            let stmt = try store.prepareWrite("PRAGMA user_version = 0;")
+            let stmt = try store.prepare("PRAGMA user_version = 0;")
             try stmt.stepDone()
         }
         try await zeroDB.suspendAndClose()
 
-        #expect(throws: VaultStorageError.migrationFailed(0, "Read-only open requires schema version \(SchemaMigrations.currentVersion), found 0")) {
-            _ = try VaultDatabase(databaseURL: zeroURL, passphrase: key, mode: .readOnly)
+        await #expect(throws: VaultStorageError.migrationFailed(0, "Refusing to reopen an uninitialized database.")) {
+            try await zeroDB.reopen()
         }
     }
 }

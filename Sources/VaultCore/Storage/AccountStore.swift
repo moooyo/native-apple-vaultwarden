@@ -1,5 +1,4 @@
 import Foundation
-import SQLCipher
 
 extension VaultDatabase {
     // MARK: - Accounts
@@ -27,7 +26,7 @@ extension VaultDatabase {
                 enc_user_key = ?6
             WHERE id = ?1;
             """
-            let stmt = try prepareWrite(sql)
+            let stmt = try prepare(sql)
             try stmt.bind(id, at: 1)
             try stmt.bind(kdfType, at: 2)
             try stmt.bind(kdfIterations, at: 3)
@@ -83,7 +82,7 @@ extension VaultDatabase {
             enc_user_key = COALESCE(excluded.enc_user_key, account.enc_user_key),
             enc_private_key = COALESCE(excluded.enc_private_key, account.enc_private_key);
         """
-        let stmt = try prepareWrite(sql)
+        let stmt = try prepare(sql)
         for row in rows {
             try stmt.bind(row.id, at: 1)
             try stmt.bind(row.email, at: 2)
@@ -103,10 +102,8 @@ extension VaultDatabase {
         }
     }
 
-    static func fetchAccount(
-        id: String,
-        prepare: (String) throws -> SQLiteStatement
-    ) throws -> AccountRow? {
+    /// Fetches a single account row by its stable identifier.
+    public func account(id: String) throws -> AccountRow? {
         let sql = """
         SELECT id, email, server_url, identity_url, api_url,
                kdf_type, kdf_iterations, kdf_memory, kdf_parallelism,
@@ -118,25 +115,11 @@ extension VaultDatabase {
         let stmt = try prepare(sql)
         try stmt.bind(id, at: 1)
         guard try stmt.step() == .row else { return nil }
-        return readAccountRow(from: stmt)
+        return Self.readAccountRow(from: stmt)
     }
 
-    /// Fetches a single account row by its stable identifier.
-    public nonisolated func account(id: String) async throws -> AccountRow? {
-        try await performRead { prepare in
-            try Self.fetchAccount(id: id, prepare: prepare)
-        }
-    }
-
-    /// Fetches a single account row within the writer actor's isolation (e.g. inside `inTransaction`).
-    @_disfavoredOverload
-    public func account(id: String) throws -> AccountRow? {
-        try Self.fetchAccount(id: id, prepare: prepare)
-    }
-
-    static func fetchAllAccounts(
-        prepare: (String) throws -> SQLiteStatement
-    ) throws -> [AccountRow] {
+    /// Returns all persisted accounts ordered by identifier.
+    public func allAccounts() throws -> [AccountRow] {
         let sql = """
         SELECT id, email, server_url, identity_url, api_url,
                kdf_type, kdf_iterations, kdf_memory, kdf_parallelism,
@@ -147,27 +130,15 @@ extension VaultDatabase {
         let stmt = try prepare(sql)
         var rows: [AccountRow] = []
         while try stmt.step() == .row {
-            rows.append(readAccountRow(from: stmt))
+            rows.append(Self.readAccountRow(from: stmt))
         }
         return rows
-    }
-
-    /// Returns all persisted accounts ordered by identifier.
-    public nonisolated func allAccounts() async throws -> [AccountRow] {
-        try await performRead { prepare in
-            try Self.fetchAllAccounts(prepare: prepare)
-        }
-    }
-
-    @_disfavoredOverload
-    public func allAccounts() throws -> [AccountRow] {
-        try Self.fetchAllAccounts(prepare: prepare)
     }
 
     /// Deletes an account and cascades deletion to all account-scoped tables.
     public func deleteAccount(id: String) throws {
         try transaction {
-            let stmt = try prepareWrite("DELETE FROM account WHERE id = ?1;")
+            let stmt = try prepare("DELETE FROM account WHERE id = ?1;")
             try stmt.bind(id, at: 1)
             try stmt.stepDone()
             if try changes() == 0 {
@@ -201,7 +172,7 @@ extension VaultDatabase {
     public func upsertSession(_ row: AccountSessionRow) throws {
         try transaction {
             if row.isActive {
-                let clearActive = try prepareWrite("""
+                let clearActive = try prepare("""
                 UPDATE account_session
                 SET is_active = 0
                 WHERE account_id <> ?1 AND is_active = 1;
@@ -210,7 +181,7 @@ extension VaultDatabase {
                 try clearActive.stepDone()
             }
 
-            let stmt = try prepareWrite("""
+            let stmt = try prepare("""
             INSERT INTO account_session (
                 account_id, session_id, is_active, updated_at
             ) VALUES (?1, ?2, ?3, ?4)
@@ -227,9 +198,8 @@ extension VaultDatabase {
         }
     }
 
-    static func fetchActiveSession(
-        prepare: (String) throws -> SQLiteStatement
-    ) throws -> AccountSessionRow? {
+    /// Returns the currently active account session, if one is marked active.
+    public func activeSession() throws -> AccountSessionRow? {
         let sql = """
         SELECT account_id, session_id, is_active, updated_at
         FROM account_session
@@ -238,25 +208,11 @@ extension VaultDatabase {
         """
         let stmt = try prepare(sql)
         guard try stmt.step() == .row else { return nil }
-        return try readSessionRow(from: stmt)
+        return try Self.readSessionRow(from: stmt)
     }
 
-    /// Returns the currently active account session, if one is marked active.
-    public nonisolated func activeSession() async throws -> AccountSessionRow? {
-        try await performRead { prepare in
-            try Self.fetchActiveSession(prepare: prepare)
-        }
-    }
-
-    @_disfavoredOverload
-    public func activeSession() throws -> AccountSessionRow? {
-        try Self.fetchActiveSession(prepare: prepare)
-    }
-
-    static func fetchSession(
-        accountID: String,
-        prepare: (String) throws -> SQLiteStatement
-    ) throws -> AccountSessionRow? {
+    /// Fetches the session row for a specific account.
+    public func session(accountID: String) throws -> AccountSessionRow? {
         let sql = """
         SELECT account_id, session_id, is_active, updated_at
         FROM account_session
@@ -266,24 +222,11 @@ extension VaultDatabase {
         let stmt = try prepare(sql)
         try stmt.bind(accountID, at: 1)
         guard try stmt.step() == .row else { return nil }
-        return try readSessionRow(from: stmt)
+        return try Self.readSessionRow(from: stmt)
     }
 
-    /// Fetches the session row for a specific account.
-    public nonisolated func session(accountID: String) async throws -> AccountSessionRow? {
-        try await performRead { prepare in
-            try Self.fetchSession(accountID: accountID, prepare: prepare)
-        }
-    }
-
-    @_disfavoredOverload
-    public func session(accountID: String) throws -> AccountSessionRow? {
-        try Self.fetchSession(accountID: accountID, prepare: prepare)
-    }
-
-    static func fetchAllSessions(
-        prepare: (String) throws -> SQLiteStatement
-    ) throws -> [AccountSessionRow] {
+    /// Lists all persisted account sessions ordered by most recently updated first.
+    public func allSessions() throws -> [AccountSessionRow] {
         let sql = """
         SELECT account_id, session_id, is_active, updated_at
         FROM account_session
@@ -292,21 +235,9 @@ extension VaultDatabase {
         let stmt = try prepare(sql)
         var rows: [AccountSessionRow] = []
         while try stmt.step() == .row {
-            rows.append(try readSessionRow(from: stmt))
+            rows.append(try Self.readSessionRow(from: stmt))
         }
         return rows
-    }
-
-    /// Lists all persisted account sessions ordered by most recently updated first.
-    public nonisolated func allSessions() async throws -> [AccountSessionRow] {
-        try await performRead { prepare in
-            try Self.fetchAllSessions(prepare: prepare)
-        }
-    }
-
-    @_disfavoredOverload
-    public func allSessions() throws -> [AccountSessionRow] {
-        try Self.fetchAllSessions(prepare: prepare)
     }
 
     /// Atomically switches the active session to `accountID`.
@@ -319,7 +250,7 @@ extension VaultDatabase {
                 throw VaultStorageError.notFound
             }
 
-            let deactivateOthers = try prepareWrite("""
+            let deactivateOthers = try prepare("""
             UPDATE account_session
             SET is_active = 0
             WHERE account_id <> ?1 AND is_active = 1;
@@ -327,7 +258,7 @@ extension VaultDatabase {
             try deactivateOthers.bind(accountID, at: 1)
             try deactivateOthers.stepDone()
 
-            let activate = try prepareWrite("""
+            let activate = try prepare("""
             UPDATE account_session
             SET is_active = 1, updated_at = ?2
             WHERE account_id = ?1;
@@ -344,7 +275,7 @@ extension VaultDatabase {
     public func removeSession(accountID: String, sessionID: UUID? = nil) throws -> Bool {
         try transaction {
             if let sessionID {
-                let stmt = try prepareWrite("""
+                let stmt = try prepare("""
                 DELETE FROM account_session
                 WHERE account_id = ?1 AND session_id = ?2;
                 """)
@@ -352,7 +283,7 @@ extension VaultDatabase {
                 try stmt.bind(sessionID.uuidString, at: 2)
                 try stmt.stepDone()
             } else {
-                let stmt = try prepareWrite("""
+                let stmt = try prepare("""
                 DELETE FROM account_session
                 WHERE account_id = ?1;
                 """)

@@ -14,7 +14,7 @@ extension VaultContainer {
 
     /// Changes the unlocked account's master password on the server (`POST /api/accounts/password`),
     /// re-wrapping the existing 64-byte `UserKey` under the new stretched master key without
-    /// re-encrypting vault items, updating local SQLCipher metadata, and silently refreshing OAuth tokens.
+    /// re-encrypting vault items, updating local SQLite metadata, and silently refreshing OAuth tokens.
     public func changeMasterPassword(
         accountID: String,
         currentPassword: String,
@@ -104,7 +104,7 @@ extension VaultContainer {
         let client = try await apiClient(for: accountID)
         let engine = try await syncEngine(for: accountID)
 
-        // Run the server rotation, SQLCipher commit, and token refresh mutually exclusively with
+        // Run the server rotation, SQLite commit, and token refresh mutually exclusively with
         // SyncEngine's per-account single-flight sync coordinator so an in-flight full sync can
         // never compare a pre-rotation `profile.key` against the newly committed `encUserKey`.
         return try await engine.runExclusiveWithSync(accountID: accountID) { [self] in
@@ -150,7 +150,7 @@ extension VaultContainer {
             throw VaultCoreError.map(error)
         }
 
-        // Server has committed the new wrapped key: unconditionally persist it to SQLCipher
+        // Server has committed the new wrapped key: unconditionally persist it to SQLite
         // (unless the account was deleted by sign-out) so server and local state never split-brain.
         let kdfTypeRaw = accountRow.kdfType ?? KdfType.pbkdf2.rawValue
         let kdfIterations = accountRow.kdfIterations ?? KDF.recommendedPBKDF2Iterations

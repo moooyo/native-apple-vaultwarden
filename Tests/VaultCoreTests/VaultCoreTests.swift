@@ -700,16 +700,16 @@ struct VaultCoreTests {
         #expect(stoppedSSH.isEnabled == false)
         #expect(stoppedSSH.isRunning == false)
 
-        // Background suspend closes SQLCipher; resume reopens cleanly for unlocked and locked accounts.
+        // Background suspend closes SQLite; resume reopens cleanly for unlocked and locked accounts.
         try await harness.container.suspendForBackground()
         #expect(await harness.database.isOpen == false)
-        try await harness.container.resumeFromBackground(passphrase: harness.databasePassphrase)
+        try await harness.container.resumeFromBackground()
         #expect(await harness.database.isOpen == true)
         #expect(try await harness.container.accounts().count == 1)
 
         _ = await harness.container.lock(accountID: info.id)
         try await harness.container.suspendForBackground()
-        try await harness.container.resumeFromBackground(passphrase: harness.databasePassphrase)
+        try await harness.container.resumeFromBackground()
         #expect(await harness.database.isOpen == true)
     }
 

@@ -144,8 +144,7 @@ struct SSHAgentServerIntegrationTests {
             )
 
             let dbURL = rootDir.appendingPathComponent("vault.sqlite")
-            let dbPassphrase = Data("test-sqlcipher-passphrase-32bytes".utf8)
-            let database = try VaultDatabase(databaseURL: dbURL, passphrase: dbPassphrase, mode: .readWrite)
+            let database = try VaultDatabase(databaseURL: dbURL)
 
             let accountID = "acct-\(shortID)"
             try await database.upsertAccount(AccountRow(id: accountID, email: "test@example.com"))

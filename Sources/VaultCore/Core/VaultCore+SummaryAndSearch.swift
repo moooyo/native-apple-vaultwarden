@@ -548,7 +548,7 @@ public enum SearchIndexDocumentBuilder {
     }
 }
 
-/// Contiguous SQLCipher search-revision delta produced by a committed local cipher mutation,
+/// Contiguous SQLite search-revision delta produced by a committed local cipher mutation,
 /// enabling `AccountRuntime` to update `InMemoryVaultIndexStore` in place with zero full-vault scan.
 struct CommittedCipherDelta: Sendable {
     let previousSearchRevision: UInt64

@@ -73,8 +73,8 @@ struct Phase7PendingHandoffStatusCoreTests {
         #expect(statusA.hasPendingEvents == true)
         #expect(statusB == PendingAutoFillHandoffStatus(pendingEventCount: 0, quarantinedEventCount: 0))
 
-        // Resume SQLCipher, unlock account A while OFFLINE, and attempt to drain handoffs.
-        try await harness.container.resumeFromBackground(passphrase: harness.databasePassphrase)
+        // Resume SQLite, unlock account A while OFFLINE, and attempt to drain handoffs.
+        try await harness.container.resumeFromBackground()
         _ = try await harness.container.unlockWithMasterPassword(
             accountID: accountA.id,
             password: fixtureA.password

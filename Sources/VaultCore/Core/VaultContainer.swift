@@ -80,7 +80,7 @@ public typealias VaultAPIClientFactory = @Sendable (
     _ authMiddleware: AuthMiddleware
 ) -> BitwardenAPIClient
 
-/// Lock-free, Sendable cross-account domain router composing cryptographic keyring, SQLCipher
+/// Lock-free, Sendable cross-account domain router composing cryptographic keyring, SQLite
 /// storage, security bridge, Bitwarden/Vaultwarden REST networking, synchronization, transfer,
 /// and SSH agent services, dispatching per-account state onto isolated `AccountRuntime` actors.
 ///
@@ -435,9 +435,9 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
         }
     }
 
-    public func resumeFromBackground(passphrase: Data) async throws {
+    public func resumeFromBackground() async throws {
         do {
-            try await database.reopen(passphrase: passphrase)
+            try await database.reopen()
         } catch {
             throw VaultCoreError.map(error)
         }

@@ -14,9 +14,9 @@ extension VaultContainer {
 
     /// Returns non-sensitive counts of staged and quarantined AutoFill inbox files for `accountID`.
     ///
-    /// Safe to invoke while `accountID` is locked or while SQLCipher is suspended for background,
+    /// Safe to invoke while `accountID` is locked or while SQLite is suspended for background,
     /// because it inspects only encrypted `.ovevt` and `.quarantine` filenames in `eventInbox`
-    /// without accessing SQLCipher or decrypting envelopes.
+    /// without accessing SQLite or decrypting envelopes.
     public func pendingAutoFillHandoffStatus(
         accountID: String
     ) async throws -> PendingAutoFillHandoffStatus {

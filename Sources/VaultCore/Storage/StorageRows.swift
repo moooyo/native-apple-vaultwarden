@@ -50,7 +50,7 @@ public struct AccountRow: Sendable, Equatable {
 
 /// Multi-account session row stored in `account_session`.
 ///
-/// OAuth refresh tokens and 2FA remembered-device tokens are strictly excluded from SQLCipher
+/// OAuth refresh tokens and 2FA remembered-device tokens are strictly excluded from SQLite
 /// and live in Core-private `SessionTokenStoring`.
 public struct AccountSessionRow: Sendable, Equatable {
     public let accountID: String

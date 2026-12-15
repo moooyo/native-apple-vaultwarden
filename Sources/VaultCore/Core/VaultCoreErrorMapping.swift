@@ -144,20 +144,13 @@ extension VaultCoreError {
         switch error {
         case .notFound:
             return .storage("Requested record was not found.")
-        case .invalidPassphrase, .keyValidationFailed:
-            return .crypto("Database passphrase validation failed.")
         case .openFailed(let detail),
-             .keyFailed(let detail),
              .prepareFailed(let detail),
              .stepFailed(let detail),
              .constraintViolation(let detail):
             return .storage(LogRedaction.redact(detail))
         case .migrationFailed(let version, let detail):
             return .storage("Migration v\(version) failed: \(LogRedaction.redact(detail))")
-        case .encryptionUnavailable:
-            return .storage("SQLCipher encryption is unavailable.")
-        case .readOnlyDatabase:
-            return .storage("Database is opened in read-only mode.")
         case .suspended:
             return .storage("Database is currently suspended for background.")
         }

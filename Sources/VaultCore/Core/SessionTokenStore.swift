@@ -20,7 +20,7 @@ public struct HomelabSecretBundle: Codable, Sendable, Equatable {
 /// Core-exclusive storage abstraction for OAuth refresh tokens, 2FA remembered-device tokens,
 /// and sensitive per-account Homelab networking credentials (custom header values and mTLS PKCS#12).
 ///
-/// Architectural invariant: these secrets MUST NEVER be stored in SQLCipher (`openvault.sqlite`)
+/// Architectural invariant: these secrets MUST NEVER be stored in SQLite (`openvault.sqlite`)
 /// or in the shared AutoFill Keychain access group (`*.shared`), ensuring read-only AutoFill
 /// extensions cannot harvest long-lived authentication or mTLS credentials even while locked.
 public protocol SessionTokenStoring: Sendable {

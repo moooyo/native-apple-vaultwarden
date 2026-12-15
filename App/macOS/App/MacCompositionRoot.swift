@@ -30,7 +30,7 @@ final class MacCompositionRoot: Sendable {
         self.sshSocketPath = sshSocketPath
     }
 
-    /// Bootstraps SQLCipher, Keychain, AutoFill snapshot/inbox stores, OS credential identity
+    /// Bootstraps SQLite, Keychain, AutoFill snapshot/inbox stores, OS credential identity
     /// publishing, and the sandbox-native in-process SSH agent configuration.
     static func bootstrap(sshPrompter: MacInProcessSSHPrompter) async throws -> MacCompositionRoot {
         HostContainerBootstrap.cleanupTemporaryStagingDirectories()

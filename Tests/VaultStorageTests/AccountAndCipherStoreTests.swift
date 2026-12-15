@@ -10,8 +10,7 @@ struct AccountAndCipherStoreTests {
         let dir = try TestDBFactory.makeTempDirectory()
         defer { TestDBFactory.removeTempDirectory(dir) }
         let db = try VaultDatabase(
-            databaseURL: dir.appendingPathComponent("multi.sqlite"),
-            passphrase: TestDBFactory.makePassphrase(0x12)
+            databaseURL: dir.appendingPathComponent("multi.sqlite")
         )
 
         let acctA = TestDBFactory.makeAccount(id: "acct-a", email: "a@example.com")
@@ -75,8 +74,7 @@ struct AccountAndCipherStoreTests {
         let dir = try TestDBFactory.makeTempDirectory()
         defer { TestDBFactory.removeTempDirectory(dir) }
         let db = try VaultDatabase(
-            databaseURL: dir.appendingPathComponent("folders.sqlite"),
-            passphrase: TestDBFactory.makePassphrase(0x23)
+            databaseURL: dir.appendingPathComponent("folders.sqlite")
         )
 
         try await db.upsertAccount(TestDBFactory.makeAccount(id: "acct-1"))
@@ -107,8 +105,7 @@ struct AccountAndCipherStoreTests {
         let dir = try TestDBFactory.makeTempDirectory()
         defer { TestDBFactory.removeTempDirectory(dir) }
         let db = try VaultDatabase(
-            databaseURL: dir.appendingPathComponent("metadata.sqlite"),
-            passphrase: TestDBFactory.makePassphrase(0x24)
+            databaseURL: dir.appendingPathComponent("metadata.sqlite")
         )
 
         try await db.upsertAccount(TestDBFactory.makeAccount(id: "acct-1"))

@@ -9,8 +9,7 @@ struct RevisionOrderingTests {
     @Test func mixedPrecisionDirectBrowse() async throws {
         let dir = try TestDBFactory.makeTempDirectory()
         defer { TestDBFactory.removeTempDirectory(dir) }
-        let key = TestDBFactory.makePassphrase()
-        let db = try VaultDatabase(databaseURL: dir.appendingPathComponent("order.sqlite"), passphrase: key)
+        let db = try VaultDatabase(databaseURL: dir.appendingPathComponent("order.sqlite"))
         let account = TestDBFactory.makeAccount()
         let lease = AccountSessionLease(accountID: account.id)
         try await db.upsertAccount(account)
@@ -24,7 +23,7 @@ struct RevisionOrderingTests {
             FolderRow(id: "f\($0.offset)", accountID: account.id, encName: "2.f\($0.offset)|x|y", revisionDate: $0.element)
         }
         try await db.upsertFolders(Array(folderRows.reversed()))
-        try await db.reopen(passphrase: key)
+        try await db.reopen()
         #expect(try await db.ciphers(accountID: account.id).map(\.revisionDate) == versions)
         #expect(try await db.ciphers(accountID: account.id).map(\.id) == rows.map(\.id))
         #expect(try await db.folders(accountID: account.id).map(\.revisionDate) == versions)
@@ -36,8 +35,7 @@ struct RevisionOrderingTests {
     func explainQueryPlanUsesRevisionOrderKeyIndexWithoutTempBTree() async throws {
         let dir = try TestDBFactory.makeTempDirectory()
         defer { TestDBFactory.removeTempDirectory(dir) }
-        let key = TestDBFactory.makePassphrase(0x71)
-        let db = try VaultDatabase(databaseURL: dir.appendingPathComponent("plan.sqlite"), passphrase: key)
+        let db = try VaultDatabase(databaseURL: dir.appendingPathComponent("plan.sqlite"))
         let account = TestDBFactory.makeAccount(id: "acct-plan")
         try await db.upsertAccount(account)
 
@@ -59,7 +57,7 @@ struct RevisionOrderingTests {
         }
         try await db.upsertFolders(folderRows)
 
-        let activeCiphersPlan: [String] = try await db.debugWithReader { conn in
+        let activeCiphersPlan: [String] = try await db.readSnapshot { isolatedDB in
             let predicate = VaultDatabase.scopePredicate(for: .active)
             let sql = """
             EXPLAIN QUERY PLAN
@@ -67,7 +65,7 @@ struct RevisionOrderingTests {
             WHERE account_id = ?1 AND \(predicate)
             ORDER BY revision_order_key DESC, id ASC;
             """
-            let stmt = try conn.prepare(sql)
+            let stmt = try isolatedDB.prepare(sql)
             try stmt.bind(account.id, at: 1)
             var details: [String] = []
             while try stmt.step() == .row {
@@ -88,7 +86,7 @@ struct RevisionOrderingTests {
             "Expected zero temp B-tree sort for active ciphers, got: \(joinedCipherPlan)"
         )
 
-        let foldersPlan: [String] = try await db.debugWithReader { conn in
+        let foldersPlan: [String] = try await db.readSnapshot { isolatedDB in
             let sql = """
             EXPLAIN QUERY PLAN
             SELECT id, account_id, enc_name, revision_date
@@ -96,7 +94,7 @@ struct RevisionOrderingTests {
             WHERE account_id = ?1
             ORDER BY revision_order_key DESC, id ASC;
             """
-            let stmt = try conn.prepare(sql)
+            let stmt = try isolatedDB.prepare(sql)
             try stmt.bind(account.id, at: 1)
             var details: [String] = []
             while try stmt.step() == .row {
@@ -117,27 +115,13 @@ struct RevisionOrderingTests {
             "Expected zero temp B-tree sort for folders, got: \(joinedFoldersPlan)"
         )
 
-        // Confirm legacy `revision_order` SQL UDF is completely removed on both writer and reader connections.
-        do {
-            _ = try await db.debugWithReader { conn in
-                _ = try conn.prepare("SELECT revision_order('2026-12-15T01:01:01Z');")
-                return true
-            }
-            Issue.record("Expected revision_order UDF to be removed on reader connection")
-        } catch let error as VaultStorageError {
-            if case .prepareFailed = error {
-                // expected
-            } else {
-                Issue.record("Unexpected error: \(error)")
-            }
-        }
-
+        // Confirm legacy `revision_order` SQL UDF is completely removed.
         do {
             _ = try await db.inTransaction { isolatedDB in
                 _ = try isolatedDB.prepare("SELECT revision_order('2026-12-15T01:01:01Z');")
                 return true
             }
-            Issue.record("Expected revision_order UDF to be removed on writer connection")
+            Issue.record("Expected revision_order UDF to be removed")
         } catch let error as VaultStorageError {
             if case .prepareFailed = error {
                 // expected

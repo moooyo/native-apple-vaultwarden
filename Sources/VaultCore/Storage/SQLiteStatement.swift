@@ -1,41 +1,6 @@
-import Darwin
 import Foundation
-import SQLCipher
-
-/// Coordinates SQLCipher handle teardown with process `exit()` so background tasks
-/// never invoke `sqlite3_close_v2` concurrently with or after SQLCipher's `atexit`
-/// `sqlcipher_extra_shutdown()` destructor.
-enum SQLCipherProcessExitGuard {
-    private nonisolated(unsafe) static let lock: UnsafeMutablePointer<pthread_rwlock_t> = {
-        let ptr = UnsafeMutablePointer<pthread_rwlock_t>.allocate(capacity: 1)
-        pthread_rwlock_init(ptr, nil)
-        return ptr
-    }()
-
-    private nonisolated(unsafe) static var isExiting: Bool = false
-    private static let registered: Void = {
-        Darwin.atexit {
-            pthread_rwlock_wrlock(SQLCipherProcessExitGuard.lock)
-            SQLCipherProcessExitGuard.isExiting = true
-            pthread_rwlock_unlock(SQLCipherProcessExitGuard.lock)
-        }
-    }()
-
-    /// Registers the shutdown barrier strictly after SQLCipher has initialized so LIFO
-    /// `atexit` execution drains in-flight handle closes before `sqlcipher_extra_shutdown()`.
-    static func ensureRegisteredAfterSQLCipherInit() {
-        _ = registered
-    }
-
-    /// Executes `body` while preventing process-exit SQLCipher teardown from racing it,
-    /// or returns without running `body` if process `exit()` has already begun.
-    static func performUnlessExiting(_ body: () -> Void) {
-        pthread_rwlock_rdlock(lock)
-        defer { pthread_rwlock_unlock(lock) }
-        guard !isExiting else { return }
-        body()
-    }
-}
+import os
+import SQLite3
 
 /// SQLite destructor sentinel telling SQLite to copy bound memory immediately.
 private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
@@ -44,7 +9,7 @@ private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self
 enum SQLiteError {
     static func message(_ db: OpaquePointer) -> String {
         guard let cString = sqlite3_errmsg(db) else {
-            return "unknown SQLCipher error"
+            return "unknown SQLite error"
         }
         return String(cString: cString)
     }
@@ -55,10 +20,22 @@ enum SQLiteError {
         if primary == SQLITE_CONSTRAINT {
             return .constraintViolation(msg)
         }
-        if primary == SQLITE_READONLY {
-            return .readOnlyDatabase
-        }
         return .stepFailed(msg)
+    }
+}
+
+/// Shared thread-safe liveness token owned by `SQLiteStatementCache` and referenced by every
+/// borrowed cached `SQLiteStatement`. Marked finalized before `sqlite3_finalize` runs so a
+/// borrowed `SQLiteStatement.deinit` never dereferences a finalized `sqlite3_stmt` pointer.
+final class StatementCacheLiveness: Sendable {
+    private let finalized = OSAllocatedUnfairLock(initialState: false)
+
+    var isFinalized: Bool {
+        finalized.withLock { $0 }
+    }
+
+    func markFinalized() {
+        finalized.withLock { $0 = true }
     }
 }
 
@@ -74,6 +51,7 @@ final class SQLiteStatementCache: @unchecked Sendable {
     private var entries: [String: OpaquePointer] = [:]
     private var lruOrder: [String] = []
     private var checkedOut: Set<OpaquePointer> = []
+    private var liveness = StatementCacheLiveness()
 
     init(db: OpaquePointer, capacity: Int = SQLiteStatementCache.defaultCapacity) {
         self.db = db
@@ -120,21 +98,17 @@ final class SQLiteStatementCache: @unchecked Sendable {
         }
         let raw = try prepare(sql: sql)
         checkedOut.insert(raw)
-        return SQLiteStatement(cachedStatement: raw, db: db) { [weak self] ptr in
+        let token = liveness
+        return SQLiteStatement(cachedStatement: raw, db: db, cacheLiveness: token) { [weak self] ptr in
             self?.checkedOut.remove(ptr)
         }
     }
 
-    /// Finalizes every cached prepared statement. Must be called before `sqlite3_close_v2`.
+    /// Finalizes every cached prepared statement and invalidates all borrowed `SQLiteStatement`
+    /// handles via `StatementCacheLiveness`. Must be called before `sqlite3_close_v2`.
     func finalizeAll() {
-        SQLCipherProcessExitGuard.performUnlessExiting {
-            finalizeAllUnchecked()
-        }
-    }
-
-    /// Finalizes every cached prepared statement when the caller already holds
-    /// `SQLCipherProcessExitGuard.performUnlessExiting`.
-    func finalizeAllUnchecked() {
+        liveness.markFinalized()
+        liveness = StatementCacheLiveness()
         guard !entries.isEmpty else {
             lruOrder.removeAll(keepingCapacity: false)
             checkedOut.removeAll(keepingCapacity: false)
@@ -183,9 +157,17 @@ final class SQLiteStatement {
     }
 
     private let db: OpaquePointer
-    private let stmt: OpaquePointer
+    private var rawHandle: OpaquePointer?
     private let ownsStatement: Bool
+    private let cacheLiveness: StatementCacheLiveness?
     private let onRelease: ((OpaquePointer) -> Void)?
+
+    private var stmt: OpaquePointer {
+        guard let rawHandle, cacheLiveness?.isFinalized != true else {
+            preconditionFailure("Attempted to use a finalized SQLiteStatement")
+        }
+        return rawHandle
+    }
 
     init(db: OpaquePointer, sql: String) throws {
         var raw: OpaquePointer?
@@ -194,36 +176,43 @@ final class SQLiteStatement {
             throw VaultStorageError.prepareFailed(SQLiteError.message(db))
         }
         self.db = db
-        self.stmt = raw
+        self.rawHandle = raw
         self.ownsStatement = true
+        self.cacheLiveness = nil
         self.onRelease = nil
     }
 
     /// Wraps a cached `sqlite3_stmt` borrowed from `SQLiteStatementCache`.
-    /// Resets and clears bindings in `deinit` instead of finalizing.
+    /// Resets and clears bindings in `deinit` instead of finalizing, unless the owning
+    /// cache has already finalized its statements.
     init(
         cachedStatement: OpaquePointer,
         db: OpaquePointer,
+        cacheLiveness: StatementCacheLiveness? = nil,
         onRelease: ((OpaquePointer) -> Void)? = nil
     ) {
         self.db = db
-        self.stmt = cachedStatement
+        self.rawHandle = cachedStatement
         self.ownsStatement = false
+        self.cacheLiveness = cacheLiveness
         self.onRelease = onRelease
     }
 
+    /// Detaches this wrapper from its underlying C handle so `deinit` becomes a no-op.
+    func invalidate() {
+        rawHandle = nil
+    }
+
     deinit {
-        let owns = ownsStatement
-        let stmtPtr = stmt
-        let release = onRelease
-        SQLCipherProcessExitGuard.performUnlessExiting {
-            if owns {
-                sqlite3_finalize(stmtPtr)
-            } else {
-                _ = sqlite3_reset(stmtPtr)
-                _ = sqlite3_clear_bindings(stmtPtr)
-                release?(stmtPtr)
-            }
+        guard let stmtPtr = rawHandle else { return }
+        rawHandle = nil
+        if ownsStatement {
+            sqlite3_finalize(stmtPtr)
+        } else {
+            guard cacheLiveness?.isFinalized != true else { return }
+            _ = sqlite3_reset(stmtPtr)
+            _ = sqlite3_clear_bindings(stmtPtr)
+            onRelease?(stmtPtr)
         }
     }
 

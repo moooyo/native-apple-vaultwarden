@@ -13,9 +13,7 @@ let package = Package(
         .library(name: "VaultDesignSystem", targets: ["VaultDesignSystem"]),
         .library(name: "VaultUI", targets: ["VaultUI"]),
     ],
-    dependencies: [
-        .package(url: "https://github.com/sqlcipher/SQLCipher.swift.git", exact: "4.17.0"),
-    ],
+    dependencies: [],
     targets: [
         // MARK: - 1. CArgon2 (Audited upstream phc-winner-argon2 20190702 with pthreads)
         .target(
@@ -30,7 +28,7 @@ let package = Package(
             ]
         ),
 
-        // MARK: - 2. VaultPrimitives (Pure Crypto, FIDO2, Generators, Protocol — zero I/O, zero SQLCipher)
+        // MARK: - 2. VaultPrimitives (Pure Crypto, FIDO2, Generators, Protocol — zero I/O, zero SQLite)
         .target(
             name: "VaultPrimitives",
             dependencies: ["CArgon2"],
@@ -69,7 +67,7 @@ let package = Package(
             publicHeadersPath: "include"
         ),
 
-        // MARK: - 4. VaultAutoFillEngine (Least-Privilege Keyring, SecurityBridge, Reader — zero SQLCipher / Network)
+        // MARK: - 4. VaultAutoFillEngine (Least-Privilege Keyring, SecurityBridge, Reader — zero SQLite / Network)
         .target(
             name: "VaultAutoFillEngine",
             dependencies: ["VaultPrimitives", "CDarwinIO"]
@@ -94,10 +92,6 @@ let package = Package(
                 "VaultPrimitives",
                 "VaultCoreAPI",
                 "VaultAutoFillEngine",
-                .product(name: "SQLCipher", package: "SQLCipher.swift"),
-            ],
-            cSettings: [
-                .define("SQLITE_HAS_CODEC", to: "1"),
             ]
         ),
         .testTarget(
@@ -106,10 +100,6 @@ let package = Package(
                 "VaultCore",
                 "VaultCoreAPI",
                 "VaultPrimitives",
-                .product(name: "SQLCipher", package: "SQLCipher.swift"),
-            ],
-            cSettings: [
-                .define("SQLITE_HAS_CODEC", to: "1"),
             ]
         ),
         .testTarget(

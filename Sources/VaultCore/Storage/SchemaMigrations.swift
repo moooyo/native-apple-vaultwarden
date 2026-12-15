@@ -1,9 +1,8 @@
 import Foundation
-import SQLCipher
 import VaultPrimitives
 
 /// Clean baseline schema initializer for `VaultDatabase`.
-/// Local SQLCipher tables are a rebuildable encrypted cache backed by Vaultwarden as source of truth.
+/// Local SQLite tables are a rebuildable encrypted-row cache backed by Vaultwarden as source of truth.
 public enum SchemaMigrations {
     /// Current schema version expected by `VaultStorage`.
     public static let currentVersion: Int = 1
