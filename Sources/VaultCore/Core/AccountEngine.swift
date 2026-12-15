@@ -151,40 +151,48 @@ public actor DerivedProjectionRefresher {
     }
 }
 
+/// Source-compatible alias preserving `AccountEngine` naming across internal callers and tests.
+public typealias AccountEngine = AccountRuntime
+
 /// Dedicated per-account execution actor owned by `VaultHub` (`VaultContainer`).
 ///
 /// Gives every signed-in account its own independent Swift concurrency executor, its own
-/// `AccountSessionActor` FSM, its own FIFO `VaultMutationCoordinator`, its own
-/// `DerivedProjectionRefresher`, and all per-account handles (`SyncEngine`, `BitwardenAPIClient`,
-/// `InMemoryVaultIndex`, and metadata cache).
+/// `AccountSessionActor` FSM, its own consolidated per-account FIFO gates (`localCommitGate`,
+/// `syncGate`, `importGate`, `handoffDrainGate`, `networkConfigGate`), its own
+/// `AccountMutationLedger`, `AccountSyncSupervisor`, `DerivedProjectionRefresher`, and all
+/// per-account handles (`SyncEngine`, `BitwardenAPIClient`, `InMemoryVaultIndex`, and metadata cache).
 ///
 /// Per-account work is scheduled independently. The writer and compute budgets are
 /// shared, so interference must be measured under concurrent workloads.
-public actor AccountEngine {
+public actor AccountRuntime {
     public struct DetachedSignOutResources: Sendable {
         public let syncEngine: SyncEngine?
     }
 
     public nonisolated let accountID: String
     public nonisolated let sessionActor: AccountSessionActor
-    public nonisolated let mutationCoordinator: VaultMutationCoordinator
+    public nonisolated let localCommitGate: VaultMutationCoordinator
+    public nonisolated var mutationCoordinator: VaultMutationCoordinator { localCommitGate }
     public nonisolated let mutationLedger = AccountMutationLedger()
     public nonisolated let projectionRefresher: DerivedProjectionRefresher
     nonisolated let syncGate = VaultMutationCoordinator()
+    nonisolated let importGate = VaultMutationCoordinator()
+    nonisolated let handoffDrainGate = VaultMutationCoordinator()
+    nonisolated let networkConfigGate = VaultMutationCoordinator()
     package nonisolated let syncSupervisor = AccountSyncSupervisor()
 
     var autoFillAccessMode: AutoFillAccessMode?
     var apiClient: (environment: ServerEnvironment, client: BitwardenAPIClient)?
     var syncEngine: (environment: ServerEnvironment, engine: SyncEngine)?
 
-    var metadataCache: VaultContainer.SnapshotMetadataCache?
+    var metadataCache: SnapshotMetadataCache?
     var indexGeneration: UInt64 = 0
     var coveredVaultRevision: UInt64?
     var fullIndexSyncCount: Int = 0
     var masterPasswordUnlockGeneration: UInt64 = 0
 
     var memoryIndex: InMemoryVaultIndex?
-    private var inFlightIndexBuild: Task<(InMemoryVaultIndex, VaultContainer.SnapshotMetadataCache), Error>?
+    private var inFlightIndexBuild: Task<(InMemoryVaultIndex, SnapshotMetadataCache), Error>?
 
     public init(
         accountID: String,
@@ -193,7 +201,7 @@ public actor AccountEngine {
     ) {
         self.accountID = accountID
         self.sessionActor = sessionActor ?? AccountSessionActor(accountID: accountID)
-        self.mutationCoordinator = mutationCoordinator
+        self.localCommitGate = mutationCoordinator
         self.projectionRefresher = DerivedProjectionRefresher(accountID: accountID)
     }
 
@@ -202,14 +210,14 @@ public actor AccountEngine {
     /// Executes `operation` directly on this account's dedicated actor executor so heavy
     /// single-account workflows never occupy `VaultHub` or stall other signed-in accounts.
     func run<T: Sendable>(
-        _ operation: @Sendable (isolated AccountEngine) async throws -> T
+        _ operation: @Sendable (isolated AccountRuntime) async throws -> T
     ) async throws -> T {
         try await operation(self)
     }
 
     /// Non-throwing variant of `run(_:)` executing strictly on this account's dedicated executor.
     func runNonThrowing<T: Sendable>(
-        _ operation: @Sendable (isolated AccountEngine) async -> T
+        _ operation: @Sendable (isolated AccountRuntime) async -> T
     ) async -> T {
         await operation(self)
     }
@@ -238,8 +246,8 @@ public actor AccountEngine {
     }
 
     func runSingleFlightIndexBuild(
-        _ build: @escaping @Sendable () async throws -> (InMemoryVaultIndex, VaultContainer.SnapshotMetadataCache)
-    ) async throws -> (InMemoryVaultIndex, VaultContainer.SnapshotMetadataCache) {
+        _ build: @escaping @Sendable () async throws -> (InMemoryVaultIndex, SnapshotMetadataCache)
+    ) async throws -> (InMemoryVaultIndex, SnapshotMetadataCache) {
         if let existing = inFlightIndexBuild {
             return try await existing.value
         }
@@ -281,11 +289,11 @@ public actor AccountEngine {
         autoFillAccessMode = mode
     }
 
-    func currentMetadataCache() -> VaultContainer.SnapshotMetadataCache? {
+    func currentMetadataCache() -> SnapshotMetadataCache? {
         metadataCache
     }
 
-    func freshMetadataCache(for searchRevision: UInt64) -> VaultContainer.SnapshotMetadataCache? {
+    func freshMetadataCache(for searchRevision: UInt64) -> SnapshotMetadataCache? {
         guard coveredVaultRevision == searchRevision else { return nil }
         return metadataCache
     }
@@ -299,7 +307,7 @@ public actor AccountEngine {
     }
 
     func storeMetadataCacheIfGenerationMatches(
-        _ metadata: VaultContainer.SnapshotMetadataCache,
+        _ metadata: SnapshotMetadataCache,
         expectedGeneration: UInt64
     ) {
         guard indexGeneration == expectedGeneration else { return }
@@ -309,7 +317,7 @@ public actor AccountEngine {
     func installMemoryIndex(
         _ index: InMemoryVaultIndex,
         sourceRevision: UInt64,
-        metadata: VaultContainer.SnapshotMetadataCache,
+        metadata: SnapshotMetadataCache,
         lease: AccountSessionLease,
         didFullBuild: Bool
     ) throws {

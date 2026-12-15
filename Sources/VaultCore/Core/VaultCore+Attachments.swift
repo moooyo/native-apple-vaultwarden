@@ -97,7 +97,7 @@ extension VaultContainer {
         }
         defer { prepared.contentKey.erase() }
 
-        let encryptedTempURL = try Self.createPrivateAttachmentTempFile(prefix: "openvault-att-up")
+        let encryptedTempURL = try VaultCoreHelpers.createPrivateAttachmentTempFile(prefix: "openvault-att-up")
         defer {
             try? FileManager.default.removeItem(at: encryptedTempURL)
         }
@@ -274,7 +274,7 @@ extension VaultContainer {
         }
         defer { resolved.contentKey.erase() }
 
-        let encryptedTempURL = try Self.createPrivateAttachmentTempFile(prefix: "openvault-att-dl-enc")
+        let encryptedTempURL = try VaultCoreHelpers.createPrivateAttachmentTempFile(prefix: "openvault-att-dl-enc")
         defer {
             try? FileManager.default.removeItem(at: encryptedTempURL)
         }
@@ -581,31 +581,6 @@ extension VaultContainer {
             encBlob: existing.encBlob,
             encCipherKey: existing.encCipherKey
         )
-    }
-
-    /// Creates an owner-only (`0o600`), non-symlink temporary file (`O_EXCL | O_NOFOLLOW | O_CLOEXEC`)
-    /// with `NSFileProtectionComplete` on iOS.
-    static func createPrivateAttachmentTempFile(prefix: String) throws -> URL {
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("\(prefix)-\(UUID().uuidString.lowercased()).tmp", isDirectory: false)
-        let fd = Darwin.open(
-            url.path,
-            O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
-            0o600
-        )
-        guard fd >= 0 else {
-            throw VaultCoreError.storage("Unable to create temporary file for attachment processing.")
-        }
-        _ = Darwin.close(fd)
-        #if os(iOS)
-        do {
-            try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: url.path)
-        } catch {
-            try? FileManager.default.removeItem(at: url)
-            throw VaultCoreError.storage("Could not protect the temporary encrypted file.")
-        }
-        #endif
-        return url
     }
 
     /// Strips directory components, NUL bytes, and control characters from an attachment filename

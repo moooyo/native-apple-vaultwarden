@@ -5,7 +5,7 @@ import VaultCoreAPI
 extension VaultContainer {
     /// Returns `true` when durable sync state indicates a previous pull was incomplete
     /// (`lastRevisionDate == nil`) and a full refresh is required.
-    public nonisolated func requiresFullRefresh(accountID: String) async throws -> Bool {
+    public func requiresFullRefresh(accountID: String) async throws -> Bool {
         let lease = try await activeLease(for: accountID)
         let state = try await database.syncState(accountID: accountID)
         try await requireActiveLease(lease)
@@ -17,7 +17,7 @@ extension VaultContainer {
     /// Safe to invoke while `accountID` is locked or while SQLCipher is suspended for background,
     /// because it inspects only encrypted `.ovevt` and `.quarantine` filenames in `eventInbox`
     /// without accessing SQLCipher or decrypting envelopes.
-    public nonisolated func pendingAutoFillHandoffStatus(
+    public func pendingAutoFillHandoffStatus(
         accountID: String
     ) async throws -> PendingAutoFillHandoffStatus {
         guard !accountID.isEmpty, let inbox = eventInbox else {

@@ -1,18 +1,17 @@
 import Foundation
-import os
 import VaultPrimitives
 import VaultAutoFillEngine
 import VaultCoreAPI
 
-/// Dedicated single-pass transfer orchestrator owning per-account import serialization,
-/// in-memory import preview, 50-item batched online import, and `0600` staged personal export.
+/// Dedicated single-pass transfer orchestrator performing in-memory import preview,
+/// 50-item batched online import serialized on `AccountRuntime.importGate`, and
+/// `0600` staged personal export.
 final class TransferService: Sendable {
     private static let importBatchSize = 50
 
     private let database: VaultDatabase
     private let keyring: VaultKeyring
     private let computePool: NonCooperativeWorkerPool
-    private let importGates = OSAllocatedUnfairLock<[String: VaultMutationCoordinator]>(initialState: [:])
 
     init(
         database: VaultDatabase,
@@ -22,19 +21,6 @@ final class TransferService: Sendable {
         self.database = database
         self.keyring = keyring
         self.computePool = computePool
-    }
-
-    private func importGate(for accountID: String) -> VaultMutationCoordinator {
-        importGates.withLock { map in
-            if let existing = map[accountID] { return existing }
-            let created = VaultMutationCoordinator()
-            map[accountID] = created
-            return created
-        }
-    }
-
-    func removeImportGate(for accountID: String) {
-        _ = importGates.withLock { $0.removeValue(forKey: accountID) }
     }
 
     func exportStagingDirectory() -> URL {
@@ -67,7 +53,7 @@ final class TransferService: Sendable {
         format: TransferImportFormat,
         password: String?,
         destinationFolderID: String?,
-        requireUnlocked: @Sendable () async throws -> Void
+        host: any TransferHostDelegate
     ) async throws -> TransferImportPreview {
         let parsed = try await parseImportPayload(
             accountID: accountID,
@@ -75,7 +61,7 @@ final class TransferService: Sendable {
             format: format,
             password: password,
             destinationFolderID: destinationFolderID,
-            requireUnlocked: requireUnlocked
+            host: host
         )
         return TransferImportPreview(
             itemCount: parsed.ciphers.count,
@@ -86,36 +72,31 @@ final class TransferService: Sendable {
     }
 
     func importVault(
-        accountID: String,
-        lease: AccountSessionLease,
+        context: AccountExecutionContext,
         data: Data,
         format: TransferImportFormat,
         password: String?,
         destinationFolderID: String?,
-        requireUnlocked: @escaping @Sendable () async throws -> Void,
-        requireActiveLease: @escaping @Sendable () async throws -> Void,
-        createFolder: @escaping @Sendable (String) async throws -> FolderSummary,
-        commitCipherBatch: @escaping @Sendable ([PlaintextCipher]) async throws -> [String],
-        refreshAfterImport: @escaping @Sendable ([String]) async -> Void
+        host: any TransferHostDelegate
     ) async throws -> TransferImportSummary {
-        try await importGate(for: accountID).run {
+        try await context.importGate.run {
             let parsed = try await self.parseImportPayload(
-                accountID: accountID,
+                accountID: context.accountID,
                 data: data,
                 format: format,
                 password: password,
                 destinationFolderID: destinationFolderID,
-                requireUnlocked: requireUnlocked
+                host: host
             )
-            try await requireActiveLease()
+            try context.requireActiveLease()
 
             var folderIDMap: [String: String] = [:]
             var importedFolderCount = 0
             if parsed.effectiveDestinationFolderID == nil {
                 for folder in parsed.folders {
                     try Task.checkCancellation()
-                    try await requireActiveLease()
-                    let created = try await createFolder(folder.name)
+                    try context.requireActiveLease()
+                    let created = try await host.createFolder(accountID: context.accountID, name: folder.name)
                     folderIDMap[folder.id] = created.id
                     importedFolderCount += 1
                 }
@@ -136,15 +117,20 @@ final class TransferService: Sendable {
             var start = 0
             while start < resolvedCiphers.count {
                 try Task.checkCancellation()
-                try await requireActiveLease()
+                try context.requireActiveLease()
                 let end = min(start + Self.importBatchSize, resolvedCiphers.count)
-                let batchIDs = try await commitCipherBatch(Array(resolvedCiphers[start..<end]))
+                let batchIDs = try await host.commitImportedCiphers(
+                    accountID: context.accountID,
+                    drafts: Array(resolvedCiphers[start..<end]),
+                    expectedLease: context.lease,
+                    refreshAfterCommit: false
+                )
                 createdIDs.append(contentsOf: batchIDs)
                 start = end
             }
 
             if !createdIDs.isEmpty {
-                await refreshAfterImport(createdIDs)
+                await host.postVaultMutationRefresh(accountID: context.accountID, changedCipherIDs: createdIDs)
             }
 
             return TransferImportSummary(
@@ -162,10 +148,10 @@ final class TransferService: Sendable {
         format: TransferImportFormat,
         password: String?,
         destinationFolderID: String?,
-        requireUnlocked: @Sendable () async throws -> Void
+        host: any TransferHostDelegate
     ) async throws -> ParsedImportPayload {
         try Task.checkCancellation()
-        try await requireUnlocked()
+        try await host.requireUnlocked(accountID: accountID)
 
         let normalizedDestination = TransferHelpers.nonEmptyTrimmed(destinationFolderID)
         if let normalizedDestination {
@@ -210,7 +196,7 @@ final class TransferService: Sendable {
             throw VaultCoreError.map(error)
         }
 
-        try await requireUnlocked()
+        try await host.requireUnlocked(accountID: accountID)
 
         var strippedCount = 0
         var sanitizedCiphers: [PlaintextCipher] = []
@@ -237,15 +223,12 @@ final class TransferService: Sendable {
     // MARK: - Staged Personal Export
 
     func exportPersonalVaultToFile(
-        accountID: String,
-        lease: AccountSessionLease,
+        context: AccountExecutionContext,
         format: TransferExportFormat,
         exportPassword: String?,
         maxOutputBytes: Int?,
         temporaryDirectory: URL?,
-        requireUnlocked: @Sendable () async throws -> Void,
-        requireActiveLease: @Sendable () async throws -> Void,
-        decryptCipherRow: @Sendable (CipherRow) async throws -> PlaintextCipher
+        host: any TransferHostDelegate
     ) async throws -> StagedTransferExportFile {
         if format == .bitwardenEncryptedJSON {
             guard let exportPassword,
@@ -255,12 +238,12 @@ final class TransferService: Sendable {
         }
 
         try Task.checkCancellation()
-        try await requireUnlocked()
-        try await requireActiveLease()
+        try await context.requireUnlocked()
+        try context.requireActiveLease()
 
-        let snapshot = try await database.loadPersonalExportSnapshot(accountID: accountID)
+        let snapshot = try await database.loadPersonalExportSnapshot(accountID: context.accountID)
         let folders = try await decryptExportFolderRows(
-            accountID: accountID,
+            accountID: context.accountID,
             folderRows: snapshot.folderRows
         )
 
@@ -268,13 +251,13 @@ final class TransferService: Sendable {
         ciphers.reserveCapacity(snapshot.activePersonalCipherRows.count)
         for row in snapshot.activePersonalCipherRows {
             try Task.checkCancellation()
-            try await requireActiveLease()
-            ciphers.append(try await decryptCipherRow(row))
+            try context.requireActiveLease()
+            ciphers.append(try await host.decryptSingleRow(accountID: context.accountID, row: row))
         }
 
         try Task.checkCancellation()
-        try await requireUnlocked()
-        try await requireActiveLease()
+        try await context.requireUnlocked()
+        try context.requireActiveLease()
 
         let payload: TransferExportPayload
         if format == .bitwardenEncryptedJSON {
@@ -342,8 +325,8 @@ final class TransferService: Sendable {
 
         do {
             try Task.checkCancellation()
-            try await requireUnlocked()
-            try await requireActiveLease()
+            try await context.requireUnlocked()
+            try context.requireActiveLease()
             return staged
         } catch {
             staged.cleanup()

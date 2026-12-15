@@ -5,7 +5,7 @@ import VaultAutoFillEngine
 extension VaultContainer {
     // MARK: - Redacted JIT Single-Item Inspection & TOTP
 
-    public nonisolated func cipherDetail(
+    public func cipherDetail(
         accountID: String,
         cipherID: String
     ) async throws -> CipherDetailView {
@@ -871,7 +871,7 @@ extension VaultContainer {
         try await verifyMasterPassword(accountID: accountID, password: repromptPassword)
     }
 
-    nonisolated func loadResolvedCipherRow(accountID: String, cipherID: String) async throws -> CipherRow {
+    func loadResolvedCipherRow(accountID: String, cipherID: String) async throws -> CipherRow {
         do {
             guard let row = try await database.cipher(id: cipherID, accountID: accountID) else {
                 throw VaultCoreError.invalidInput("Cipher not found.")
@@ -884,7 +884,7 @@ extension VaultContainer {
         }
     }
 
-    nonisolated func decryptSingleRow(accountID: String, row: CipherRow) async throws -> PlaintextCipher {
+    func decryptSingleRow(accountID: String, row: CipherRow) async throws -> PlaintextCipher {
         let input = try Self.makeCipherRecordInput(from: row)
         do {
             return try await keyring.decryptDetail(accountID: accountID, record: input)
@@ -893,7 +893,7 @@ extension VaultContainer {
         }
     }
 
-    private nonisolated func commitServerCipherWrite(
+    private func commitServerCipherWrite(
         _ row: CipherRow,
         lease: AccountSessionLease,
         receipts: [String] = []
@@ -918,7 +918,7 @@ extension VaultContainer {
     }
 
     @discardableResult
-    nonisolated func commitImportedCiphers(
+    func commitImportedCiphers(
         accountID: String,
         drafts: [PlaintextCipher],
         expectedLease: AccountSessionLease? = nil,
@@ -1013,7 +1013,7 @@ extension VaultContainer {
         return summary
     }
 
-    nonisolated func postVaultMutationRefresh(
+    func postVaultMutationRefresh(
         accountID: String,
         changedCipherIDs: [String]
     ) async {
@@ -1028,7 +1028,7 @@ extension VaultContainer {
 
     /// Runs a single-flight coalesced refresh for derived projections of `accountID`
     /// (`snapshot.ovsnap`, `ASCredentialIdentityStore`, and macOS SSH public identities).
-    nonisolated func refreshDerivedProjections(
+    func refreshDerivedProjections(
         accountID: String,
         targets: Set<DerivedProjectionTarget>,
         expectedLease: AccountSessionLease? = nil
@@ -1061,13 +1061,13 @@ extension VaultContainer {
         return await refreshSSHPublicIdentitiesBestEffort(accountID: accountID)
     }
 
-    private nonisolated func performOSCredentialStoreProjectionPublish(accountID: String) async -> Bool {
+    private func performOSCredentialStoreProjectionPublish(accountID: String) async -> Bool {
         guard await keyring.isUnlocked(accountID: accountID) else { return false }
         guard let engine = try? await syncEngine(for: accountID) else { return false }
         return await engine.publishAllIdentities(accountID: accountID)
     }
 
-    private nonisolated func performAutoFillSnapshotPublish(accountID: String) async -> Bool {
+    private func performAutoFillSnapshotPublish(accountID: String) async -> Bool {
         guard let snapshotStore else { return true }
         guard await keyring.isUnlocked(accountID: accountID) else {
             return false

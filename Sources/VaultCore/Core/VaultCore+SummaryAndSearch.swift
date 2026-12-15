@@ -553,7 +553,7 @@ extension VaultContainer {
 
     /// Returns a compact overview of sidebar badge counts, decrypted folders/organizations/collections,
     /// outbox status, and top pinned/recent active items from `accountID`'s in-memory index.
-    public nonisolated func vaultOverview(accountID: String) async throws -> VaultOverview {
+    public func vaultOverview(accountID: String) async throws -> VaultOverview {
         let engine = accountEngine(for: accountID)
         return try await engine.run { _ in
             let lease = try await self.activeLease(for: accountID)
@@ -563,7 +563,7 @@ extension VaultContainer {
         }
     }
 
-    nonisolated func makeOverview(
+    func makeOverview(
         accountID: String,
         stats: SearchIndexOverviewStats,
         metadata: SnapshotMetadataCache
@@ -596,7 +596,7 @@ extension VaultContainer {
     }
 
     /// Executes a bounded filter/sort/search query against `accountID`'s unlocked `InMemoryVaultIndex`.
-    public nonisolated func querySummaries(
+    public func querySummaries(
         accountID: String,
         request: SummaryQueryRequest
     ) async throws -> SummaryPageResponse {
@@ -614,7 +614,7 @@ extension VaultContainer {
 
     /// Synchronizes `accountID`'s in-memory unlocked index to the latest committed host revision,
     /// decrypting ONLY ciphers whose `contentHash` changed.
-    public nonisolated func syncSearchIndex(accountID: String) async throws {
+    public func syncSearchIndex(accountID: String) async throws {
         let lease = try await activeLease(for: accountID)
         let engine = accountEngine(for: accountID)
         _ = try await ensureInMemoryIndexSynced(engine: engine, lease: lease)
@@ -622,7 +622,7 @@ extension VaultContainer {
 
     /// Marks `accountID`'s in-memory index dirty after a local mutation.
     /// Does not eagerly rebuild per batch; the next query refreshes incrementally via `contentHash`.
-    nonisolated func patchSummaryCache(
+    func patchSummaryCache(
         accountID: String,
         changedCipherIDs _: [String]
     ) async {
@@ -630,7 +630,7 @@ extension VaultContainer {
         await engine.invalidateSearchIndex()
     }
 
-    private nonisolated func ensureInMemoryIndexSynced(
+    private func ensureInMemoryIndexSynced(
         engine: AccountEngine,
         lease: AccountSessionLease
     ) async throws -> (InMemoryVaultIndex, SnapshotMetadataCache) {
@@ -733,7 +733,7 @@ extension VaultContainer {
         }
     }
 
-    private nonisolated func loadSnapshotMetadata(accountID: String) async throws -> SnapshotMetadataCache {
+    private func loadSnapshotMetadata(accountID: String) async throws -> SnapshotMetadataCache {
         let folderRows: [FolderRow]
         let orgRows: [OrganizationRow]
         let collectionRows: [CollectionRow]
@@ -806,7 +806,7 @@ extension VaultContainer {
         )
     }
 
-    private nonisolated func buildSearchIndexEntryBestEffort(
+    private func buildSearchIndexEntryBestEffort(
         accountID: String,
         row: CipherRow,
         folderName: String?,

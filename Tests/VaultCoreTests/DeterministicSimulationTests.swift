@@ -610,7 +610,7 @@ struct DeterministicSimulationTests {
         _ = await standaloneEngine.sessionActor.setState(.unlocked)
         #expect(standaloneEngine.sessionActor.matchesActiveLease(leaseLate) == true)
 
-        let emptyMeta = VaultContainer.SnapshotMetadataCache(folders: [], organizations: [], collections: [])
+        let emptyMeta = SnapshotMetadataCache(folders: [], organizations: [], collections: [])
         try await standaloneEngine.installMemoryIndex(
             InMemoryVaultIndex(),
             sourceRevision: 1,

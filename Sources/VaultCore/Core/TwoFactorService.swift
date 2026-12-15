@@ -28,19 +28,15 @@ actor TwoFactorService {
         pendingUVTs.removeAll(keepingCapacity: false)
     }
 
-    func providerStatuses(
-        accountID: String,
-        lease: AccountSessionLease,
-        client: BitwardenAPIClient,
-        verifyUnlocked: @Sendable () async throws -> Void
-    ) async throws -> [TwoFactorProviderStatus] {
+    func providerStatuses(context: AccountExecutionContext) async throws -> [TwoFactorProviderStatus] {
+        let client = try await context.apiClient()
         let responses: [TwoFactorProviderResponse]
         do {
-            responses = try await client.twoFactorProviders(accountID: accountID, lease: lease)
+            responses = try await client.twoFactorProviders(accountID: context.accountID, lease: context.lease)
         } catch {
             throw VaultCoreError.map(error)
         }
-        try await verifyUnlocked()
+        try await context.requireUnlocked()
 
         let order: [TwoFactorProvider] = [.authenticator, .webAuthn, .email, .yubikey, .duo]
         let byType = Dictionary(
@@ -60,26 +56,24 @@ actor TwoFactorService {
     }
 
     func beginAuthenticatorSetup(
-        accountID: String,
+        context: AccountExecutionContext,
         email: String,
         serverURL: String?,
-        passwordHash: String,
-        lease: AccountSessionLease,
-        client: BitwardenAPIClient,
-        verifyUnlocked: @Sendable () async throws -> Void
+        passwordHash: String
     ) async throws -> AuthenticatorTwoFactorSetup {
+        let client = try await context.apiClient()
         let setup: TwoFactorProviderSetupResponse
         do {
             setup = try await client.verifyTwoFactor(
                 provider: .authenticator,
                 request: TwoFactorVerifyRequest(masterPasswordHash: passwordHash),
-                accountID: accountID,
-                lease: lease
+                accountID: context.accountID,
+                lease: context.lease
             )
         } catch {
             throw VaultCoreError.map(error)
         }
-        try await verifyUnlocked()
+        try await context.requireUnlocked()
 
         let rawKey = String((setup.key ?? "").filter { !$0.isWhitespace }).uppercased()
         guard !rawKey.isEmpty,
@@ -90,9 +84,9 @@ actor TwoFactorService {
 
         if let uvt = setup.userVerificationToken?.trimmingCharacters(in: .whitespacesAndNewlines),
            !uvt.isEmpty {
-            pendingUVTs[accountID] = PendingUVT(secretKey: rawKey, token: uvt, issuedAt: now())
+            pendingUVTs[context.accountID] = PendingUVT(secretKey: rawKey, token: uvt, issuedAt: now())
         } else {
-            pendingUVTs.removeValue(forKey: accountID)
+            pendingUVTs.removeValue(forKey: context.accountID)
         }
 
         let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -111,15 +105,14 @@ actor TwoFactorService {
     }
 
     func enableAuthenticator(
-        accountID: String,
+        context: AccountExecutionContext,
         normalizedKey: String,
         normalizedCode: String,
-        passwordHash: String,
-        lease: AccountSessionLease,
-        client: BitwardenAPIClient
+        passwordHash: String
     ) async throws {
+        let client = try await context.apiClient()
         let cachedUVT: String?
-        if let entry = pendingUVTs[accountID],
+        if let entry = pendingUVTs[context.accountID],
            entry.secretKey == normalizedKey,
            now().timeIntervalSince(entry.issuedAt) <= Self.authenticatorUVTLifetime {
             cachedUVT = entry.token
@@ -135,13 +128,13 @@ actor TwoFactorService {
                     masterPasswordHash: passwordHash,
                     userVerificationToken: cachedUVT
                 ),
-                accountID: accountID,
-                lease: lease
+                accountID: context.accountID,
+                lease: context.lease
             )
             guard response.enabled else {
                 throw VaultCoreError.invalidInput("Server did not confirm authenticator activation.")
             }
-            pendingUVTs.removeValue(forKey: accountID)
+            pendingUVTs.removeValue(forKey: context.accountID)
         } catch let error as VaultCoreError {
             throw error
         } catch {
@@ -150,20 +143,18 @@ actor TwoFactorService {
     }
 
     func disableProvider(
-        accountID: String,
+        context: AccountExecutionContext,
         provider: TwoFactorProvider,
-        passwordHash: String,
-        lease: AccountSessionLease,
-        client: BitwardenAPIClient,
-        verifyUnlocked: @Sendable () async throws -> Void
+        passwordHash: String
     ) async throws {
+        let client = try await context.apiClient()
         let verified: TwoFactorProviderSetupResponse?
         do {
             verified = try await client.verifyTwoFactor(
                 provider: provider,
                 request: TwoFactorVerifyRequest(masterPasswordHash: passwordHash),
-                accountID: accountID,
-                lease: lease
+                accountID: context.accountID,
+                lease: context.lease
             )
         } catch is CancellationError {
             throw CancellationError()
@@ -178,7 +169,7 @@ actor TwoFactorService {
         }
 
         try Task.checkCancellation()
-        try await verifyUnlocked()
+        try await context.requireUnlocked()
 
         do {
             _ = try await client.disableTwoFactor(
@@ -188,11 +179,11 @@ actor TwoFactorService {
                     key: verified?.key,
                     userVerificationToken: verified?.userVerificationToken
                 ),
-                accountID: accountID,
-                lease: lease
+                accountID: context.accountID,
+                lease: context.lease
             )
             if provider == .authenticator {
-                pendingUVTs.removeValue(forKey: accountID)
+                pendingUVTs.removeValue(forKey: context.accountID)
             }
         } catch {
             throw VaultCoreError.map(error)
@@ -200,23 +191,21 @@ actor TwoFactorService {
     }
 
     func recoveryCode(
-        accountID: String,
-        passwordHash: String,
-        lease: AccountSessionLease,
-        client: BitwardenAPIClient,
-        verifyUnlocked: @Sendable () async throws -> Void
+        context: AccountExecutionContext,
+        passwordHash: String
     ) async throws -> TwoFactorRecoveryCode {
+        let client = try await context.apiClient()
         let response: TwoFactorRecoveryCodeResponse
         do {
             response = try await client.twoFactorRecoveryCode(
                 TwoFactorVerifyRequest(masterPasswordHash: passwordHash),
-                accountID: accountID,
-                lease: lease
+                accountID: context.accountID,
+                lease: context.lease
             )
         } catch {
             throw VaultCoreError.map(error)
         }
-        try await verifyUnlocked()
+        try await context.requireUnlocked()
 
         let code = (response.code ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !code.isEmpty else {

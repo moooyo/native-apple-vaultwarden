@@ -294,7 +294,7 @@ actor DeviceApprovalService {
             throw VaultCoreError.map(error)
         }
 
-        let jwtSubject = VaultContainer.extractJWTSubject(from: tokenResponse.accessToken)
+        let jwtSubject = VaultCoreHelpers.extractJWTSubject(from: tokenResponse.accessToken)
         let provisionalAuthKey = "__devicelogin__.\(UUID().uuidString.lowercased())"
         let provisionalLease = AccountSessionLease(
             accountID: provisionalAuthKey,
@@ -344,7 +344,7 @@ actor DeviceApprovalService {
         let effectiveIterations = tokenResponse.kdfIterations ?? 600_000
         let effectiveMemory = tokenResponse.kdfMemory
         let effectiveParallelism = tokenResponse.kdfParallelism
-        let effectiveKdfParameters = try VaultContainer.makeKdfParameters(
+        let effectiveKdfParameters = try VaultCoreHelpers.makeKdfParameters(
             kdfTypeRaw: effectiveKdfType,
             iterations: effectiveIterations,
             memory: effectiveMemory,
@@ -437,15 +437,14 @@ actor DeviceApprovalService {
 
     // MARK: - Approver Side
 
-    func pendingApprovals(
-        accountID: String,
-        email: String,
-        lease: AccountSessionLease,
-        client: BitwardenAPIClient
-    ) async throws -> [PendingDeviceApproval] {
+    func pendingApprovals(context: AccountExecutionContext) async throws -> [PendingDeviceApproval] {
+        let accountRow = try await context.accountRow()
+        let client = try await context.apiClient()
+        let email = accountRow.email ?? ""
+
         let pending: [DeviceApprovalResponse]
         do {
-            pending = try await client.deviceApprovalPending(accountID: accountID, lease: lease)
+            pending = try await client.deviceApprovalPending(accountID: context.accountID, lease: context.lease)
         } catch {
             throw VaultCoreError.map(error)
         }
@@ -481,14 +480,15 @@ actor DeviceApprovalService {
     }
 
     func respondToApproval(
-        accountID: String,
-        email: String,
+        context: AccountExecutionContext,
         requestID: String,
         approve: Bool,
-        expectedFingerprintPhrase: String?,
-        lease: AccountSessionLease,
-        client: BitwardenAPIClient
+        expectedFingerprintPhrase: String?
     ) async throws {
+        let accountRow = try await context.accountRow()
+        let client = try await context.apiClient()
+        let email = accountRow.email ?? ""
+
         let responseBody: DeviceApprovalResponseRequest
         if approve {
             guard let expectedPhrase = expectedFingerprintPhrase?
@@ -502,7 +502,7 @@ actor DeviceApprovalService {
 
             let pending: [DeviceApprovalResponse]
             do {
-                pending = try await client.deviceApprovalPending(accountID: accountID, lease: lease)
+                pending = try await client.deviceApprovalPending(accountID: context.accountID, lease: context.lease)
             } catch {
                 throw VaultCoreError.map(error)
             }
@@ -538,7 +538,7 @@ actor DeviceApprovalService {
             let wrappedUserKey: EncString
             do {
                 wrappedUserKey = try await keyring.wrapUserKeyForDeviceApproval(
-                    accountID: accountID,
+                    accountID: context.accountID,
                     recipientPublicKeySPKI: spki
                 )
             } catch {
@@ -557,8 +557,8 @@ actor DeviceApprovalService {
             _ = try await client.respondDeviceApproval(
                 id: requestID,
                 request: responseBody,
-                accountID: accountID,
-                lease: lease
+                accountID: context.accountID,
+                lease: context.lease
             )
         } catch {
             throw VaultCoreError.map(error)

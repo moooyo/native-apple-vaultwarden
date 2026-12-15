@@ -3,8 +3,9 @@ import VaultPrimitives
 import VaultAutoFillEngine
 import VaultCoreAPI
 
-/// Thin `VaultContainer` facade routing SSH Agent, Two-Factor, Device Approval,
-/// online-only Sends, and single-pass Transfer operations to their dedicated services.
+/// Thin `VaultHub` (`VaultContainer`) facade routing SSH Agent, Two-Factor, Device Approval,
+/// online-only Sends, and single-pass Transfer operations to their dedicated services via
+/// `AccountExecutionContext` and thin host delegates.
 extension VaultContainer {
     // MARK: - SSH Agent (`SSHAgentController`)
 
@@ -20,18 +21,8 @@ extension VaultContainer {
         return try await sshAgentController.applyEnabled(
             enabled,
             useBitwardenCompatPath: useBitwardenCompatPath,
-            persistPolicy: { [weak self] patch in
-                guard let self else { return }
-                _ = try? await self.applyCorePolicyPatch(patch)
-            },
-            isLeaseActive: { [weak self] accountID in
-                guard let self else { return nil }
-                return self.currentLeaseSync(for: accountID)
-            },
-            onEphemeralRelock: { [weak self] accountID in
-                guard let self else { return }
-                _ = await self.lock(accountID: accountID)
-            }
+            persistPolicy: true,
+            host: self
         )
     }
 
@@ -47,15 +38,8 @@ extension VaultContainer {
         _ = try? await sshAgentController.applyEnabled(
             true,
             useBitwardenCompatPath: policy.sshAgentUseCompatPath,
-            persistPolicy: nil,
-            isLeaseActive: { [weak self] accountID in
-                guard let self else { return nil }
-                return self.currentLeaseSync(for: accountID)
-            },
-            onEphemeralRelock: { [weak self] accountID in
-                guard let self else { return }
-                _ = await self.lock(accountID: accountID)
-            }
+            persistPolicy: false,
+            host: self
         )
     }
 
@@ -63,25 +47,15 @@ extension VaultContainer {
     func refreshSSHPublicIdentitiesBestEffort(accountID: String) async -> Bool {
         await sshAgentController.refreshPublicIdentitiesBestEffort(
             accountID: accountID,
-            activeLeaseProvider: { [weak self] id in
-                guard let self else { return nil }
-                return self.currentLeaseSync(for: id)
-            }
+            host: self
         )
     }
 
     // MARK: - In-App Two-Factor Management (`TwoFactorService`)
 
     public func twoFactorProviderStatuses(accountID: String) async throws -> [TwoFactorProviderStatus] {
-        try await requireUnlocked(accountID: accountID)
-        let lease = try await activeLease(for: accountID)
-        let client = try await apiClient(for: accountID)
-        return try await twoFactorService.providerStatuses(
-            accountID: accountID,
-            lease: lease,
-            client: client,
-            verifyUnlocked: { try await self.requireUnlocked(accountID: accountID) }
-        )
+        let context = try await makeExecutionContext(for: accountID)
+        return try await twoFactorService.providerStatuses(context: context)
     }
 
     public func beginAuthenticatorTwoFactorSetup(
@@ -94,17 +68,12 @@ extension VaultContainer {
             accountRow: accountRow,
             masterPassword: masterPassword
         )
-        try await requireUnlocked(accountID: accountID)
-        let lease = try await activeLease(for: accountID)
-        let client = try await apiClient(for: accountID)
+        let context = try await makeExecutionContext(for: accountID)
         return try await twoFactorService.beginAuthenticatorSetup(
-            accountID: accountID,
+            context: context,
             email: accountRow.email ?? "",
             serverURL: accountRow.serverURL,
-            passwordHash: passwordHash,
-            lease: lease,
-            client: client,
-            verifyUnlocked: { try await self.requireUnlocked(accountID: accountID) }
+            passwordHash: passwordHash
         )
     }
 
@@ -133,16 +102,12 @@ extension VaultContainer {
             accountRow: accountRow,
             masterPassword: masterPassword
         )
-        try await requireUnlocked(accountID: accountID)
-        let lease = try await activeLease(for: accountID)
-        let client = try await apiClient(for: accountID)
+        let context = try await makeExecutionContext(for: accountID)
         try await twoFactorService.enableAuthenticator(
-            accountID: accountID,
+            context: context,
             normalizedKey: normalizedKey,
             normalizedCode: normalizedCode,
-            passwordHash: passwordHash,
-            lease: lease,
-            client: client
+            passwordHash: passwordHash
         )
     }
 
@@ -160,16 +125,11 @@ extension VaultContainer {
             accountRow: accountRow,
             masterPassword: masterPassword
         )
-        try await requireUnlocked(accountID: accountID)
-        let lease = try await activeLease(for: accountID)
-        let client = try await apiClient(for: accountID)
+        let context = try await makeExecutionContext(for: accountID)
         try await twoFactorService.disableProvider(
-            accountID: accountID,
+            context: context,
             provider: provider,
-            passwordHash: passwordHash,
-            lease: lease,
-            client: client,
-            verifyUnlocked: { try await self.requireUnlocked(accountID: accountID) }
+            passwordHash: passwordHash
         )
     }
 
@@ -183,15 +143,10 @@ extension VaultContainer {
             accountRow: accountRow,
             masterPassword: masterPassword
         )
-        try await requireUnlocked(accountID: accountID)
-        let lease = try await activeLease(for: accountID)
-        let client = try await apiClient(for: accountID)
+        let context = try await makeExecutionContext(for: accountID)
         return try await twoFactorService.recoveryCode(
-            accountID: accountID,
-            passwordHash: passwordHash,
-            lease: lease,
-            client: client,
-            verifyUnlocked: { try await self.requireUnlocked(accountID: accountID) }
+            context: context,
+            passwordHash: passwordHash
         )
     }
 
@@ -281,7 +236,7 @@ extension VaultContainer {
             twoFactorToken: twoFactorToken,
             rememberTwoFactor: rememberTwoFactor,
             resolveEnvironment: { serverURL, identityURL, apiURL, homelab in
-                try await self.loginEnvironment(
+                try self.loginEnvironment(
                     serverURL: serverURL,
                     identityURL: identityURL,
                     apiURL: apiURL,
@@ -341,16 +296,8 @@ extension VaultContainer {
     }
 
     public func pendingDeviceApprovals(accountID: String) async throws -> [PendingDeviceApproval] {
-        try await requireUnlocked(accountID: accountID)
-        let accountRow = try await requireAccountRow(accountID: accountID)
-        let lease = try await activeLease(for: accountID)
-        let client = try await apiClient(for: accountID)
-        return try await deviceApprovalService.pendingApprovals(
-            accountID: accountID,
-            email: accountRow.email ?? "",
-            lease: lease,
-            client: client
-        )
+        let context = try await makeExecutionContext(for: accountID)
+        return try await deviceApprovalService.pendingApprovals(context: context)
     }
 
     public func respondToDeviceApproval(
@@ -359,34 +306,20 @@ extension VaultContainer {
         approve: Bool,
         expectedFingerprintPhrase: String?
     ) async throws {
-        try await requireUnlocked(accountID: accountID)
-        let accountRow = try await requireAccountRow(accountID: accountID)
-        let lease = try await activeLease(for: accountID)
-        let client = try await apiClient(for: accountID)
+        let context = try await makeExecutionContext(for: accountID)
         try await deviceApprovalService.respondToApproval(
-            accountID: accountID,
-            email: accountRow.email ?? "",
+            context: context,
             requestID: requestID,
             approve: approve,
-            expectedFingerprintPhrase: expectedFingerprintPhrase,
-            lease: lease,
-            client: client
+            expectedFingerprintPhrase: expectedFingerprintPhrase
         )
     }
 
     // MARK: - Online-Only Bitwarden Sends (`SendService`)
 
     public func listSends(accountID: String) async throws -> [PlaintextSend] {
-        let lease = try await activeLease(for: accountID)
-        let accountRow = try await requireAccountRow(accountID: accountID)
-        let client = try await apiClient(for: accountID)
-        return try await sendService.listSends(
-            accountID: accountID,
-            lease: lease,
-            client: client,
-            vaultBaseURL: accountRow.serverURL.flatMap(URL.init(string:)),
-            verifyLease: { try await self.requireActiveLease(lease) }
-        )
+        let context = try await makeExecutionContext(for: accountID)
+        return try await sendService.listSends(context: context)
     }
 
     public func createSend(
@@ -394,18 +327,11 @@ extension VaultContainer {
         draft: SendDraftInput,
         fileURL: URL?
     ) async throws -> PlaintextSend {
-        try await requireUnlocked(accountID: accountID)
-        let accountRow = try await requireAccountRow(accountID: accountID)
-        let lease = try await activeLease(for: accountID)
-        let client = try await apiClient(for: accountID)
+        let context = try await makeExecutionContext(for: accountID)
         let created = try await sendService.createSend(
-            accountID: accountID,
+            context: context,
             draft: draft,
-            fileURL: fileURL,
-            lease: lease,
-            client: client,
-            vaultBaseURL: accountRow.serverURL.flatMap(URL.init(string:)),
-            verifyLease: { try await self.requireActiveLease(lease) }
+            fileURL: fileURL
         )
         emit(.sendsChanged(accountID: accountID))
         return created
@@ -416,18 +342,11 @@ extension VaultContainer {
         sendID: String,
         draft: SendDraftInput
     ) async throws -> PlaintextSend {
-        try await requireUnlocked(accountID: accountID)
-        let accountRow = try await requireAccountRow(accountID: accountID)
-        let lease = try await activeLease(for: accountID)
-        let client = try await apiClient(for: accountID)
+        let context = try await makeExecutionContext(for: accountID)
         let updated = try await sendService.updateSend(
-            accountID: accountID,
+            context: context,
             sendID: sendID,
-            draft: draft,
-            lease: lease,
-            client: client,
-            vaultBaseURL: accountRow.serverURL.flatMap(URL.init(string:)),
-            verifyLease: { try await self.requireActiveLease(lease) }
+            draft: draft
         )
         emit(.sendsChanged(accountID: accountID))
         return updated
@@ -437,42 +356,28 @@ extension VaultContainer {
         accountID: String,
         sendID: String
     ) async throws -> PlaintextSend {
-        try await requireUnlocked(accountID: accountID)
-        let accountRow = try await requireAccountRow(accountID: accountID)
-        let lease = try await activeLease(for: accountID)
-        let client = try await apiClient(for: accountID)
+        let context = try await makeExecutionContext(for: accountID)
         let updated = try await sendService.removeSendPassword(
-            accountID: accountID,
-            sendID: sendID,
-            lease: lease,
-            client: client,
-            vaultBaseURL: accountRow.serverURL.flatMap(URL.init(string:)),
-            verifyLease: { try await self.requireActiveLease(lease) }
+            context: context,
+            sendID: sendID
         )
         emit(.sendsChanged(accountID: accountID))
         return updated
     }
 
     public func deleteSend(accountID: String, sendID: String) async throws {
-        let lease = try await activeLease(for: accountID)
-        let client = try await apiClient(for: accountID)
-        try await sendService.deleteSend(
-            accountID: accountID,
-            sendID: sendID,
-            lease: lease,
-            client: client,
-            verifyLease: { try await self.requireActiveLease(lease) }
-        )
+        let context = try await makeExecutionContext(for: accountID)
+        try await sendService.deleteSend(context: context, sendID: sendID)
         emit(.sendsChanged(accountID: accountID))
     }
 
     // MARK: - Single-Pass Transfer Import & Export (`TransferService`)
 
-    package nonisolated func exportStagingDirectory() -> URL {
+    package func exportStagingDirectory() -> URL {
         transferService.exportStagingDirectory()
     }
 
-    public nonisolated func previewImport(
+    public func previewImport(
         accountID: String,
         data: Data,
         format: TransferImportFormat,
@@ -485,43 +390,29 @@ extension VaultContainer {
             format: format,
             password: password,
             destinationFolderID: destinationFolderID,
-            requireUnlocked: { try await self.requireUnlocked(accountID: accountID) }
+            host: self
         )
     }
 
-    public nonisolated func importVault(
+    public func importVault(
         accountID: String,
         data: Data,
         format: TransferImportFormat,
         password: String?,
         destinationFolderID: String?
     ) async throws -> TransferImportSummary {
-        let lease = try await activeLease(for: accountID)
+        let context = try await makeExecutionContext(for: accountID)
         return try await transferService.importVault(
-            accountID: accountID,
-            lease: lease,
+            context: context,
             data: data,
             format: format,
             password: password,
             destinationFolderID: destinationFolderID,
-            requireUnlocked: { try await self.requireUnlocked(accountID: accountID) },
-            requireActiveLease: { try await self.requireActiveLease(lease) },
-            createFolder: { name in try await self.createFolder(accountID: accountID, name: name) },
-            commitCipherBatch: { batch in
-                try await self.commitImportedCiphers(
-                    accountID: accountID,
-                    drafts: batch,
-                    expectedLease: lease,
-                    refreshAfterCommit: false
-                )
-            },
-            refreshAfterImport: { ids in
-                await self.postVaultMutationRefresh(accountID: accountID, changedCipherIDs: ids)
-            }
+            host: self
         )
     }
 
-    public nonisolated func exportVaultToFile(
+    public func exportVaultToFile(
         accountID: String,
         masterPassword: String,
         format: TransferExportFormat,
@@ -537,7 +428,7 @@ extension VaultContainer {
         return staged.toTransferExportFile()
     }
 
-    package nonisolated func exportVaultToTemporaryFile(
+    package func exportVaultToTemporaryFile(
         accountID: String,
         masterPassword: String,
         format: TransferExportFormat,
@@ -548,19 +439,15 @@ extension VaultContainer {
         try await accountEngine(for: accountID).run { _ in
             do {
                 try Task.checkCancellation()
-                try await self.requireUnlocked(accountID: accountID)
-                let lease = try await self.activeLease(for: accountID)
+                let context = try await self.makeExecutionContext(for: accountID)
                 try await self.verifyMasterPassword(accountID: accountID, password: masterPassword)
                 return try await self.transferService.exportPersonalVaultToFile(
-                    accountID: accountID,
-                    lease: lease,
+                    context: context,
                     format: format,
                     exportPassword: exportPassword,
                     maxOutputBytes: maxOutputBytes,
                     temporaryDirectory: temporaryDirectory,
-                    requireUnlocked: { try await self.requireUnlocked(accountID: accountID) },
-                    requireActiveLease: { try await self.requireActiveLease(lease) },
-                    decryptCipherRow: { row in try await self.decryptSingleRow(accountID: accountID, row: row) }
+                    host: self
                 )
             } catch is CancellationError {
                 throw CancellationError()

@@ -5,14 +5,20 @@ import VaultCoreAPI
 
 /// Dedicated actor owning the in-process macOS SSH agent server lifecycle, configuration,
 /// approval cache cleanup, and public identity indexing (`ssh_agent_public_identity`).
+///
+/// Start/stop transitions are serialized via `lifecycleGate` and fenced by `desiredGeneration`
+/// so concurrent `applyEnabled` / `stopForTeardown` calls across `await newServer.start()` can
+/// never race or leave a zombie listener running.
 actor SSHAgentController {
     private let database: VaultDatabase
     private let keyring: VaultKeyring
     private let prompter: any SSHApprovalPrompter
     private let socketPath: String
     private let compatSocketPath: String?
+    private let lifecycleGate = VaultMutationCoordinator()
 
     private var server: SSHAgentServer?
+    private var desiredGeneration: UInt64 = 0
     private(set) var isEnabled: Bool = false
     private(set) var useBitwardenCompatPath: Bool = false
 
@@ -58,10 +64,33 @@ actor SSHAgentController {
     func applyEnabled(
         _ enabled: Bool,
         useBitwardenCompatPath: Bool,
-        persistPolicy: (@Sendable (CorePolicyPatch) async -> Void)?,
-        isLeaseActive: @escaping @Sendable (String) async -> AccountSessionLease?,
-        onEphemeralRelock: @escaping @Sendable (String) async -> Void
+        persistPolicy: Bool,
+        host: any SSHAgentHostDelegate
     ) async throws -> SSHAgentStatus {
+        desiredGeneration &+= 1
+        let targetGeneration = desiredGeneration
+        return try await lifecycleGate.run { [self] in
+            try await self.performApplyEnabled(
+                enabled,
+                useBitwardenCompatPath: useBitwardenCompatPath,
+                persistPolicy: persistPolicy,
+                host: host,
+                generation: targetGeneration
+            )
+        }
+    }
+
+    private func performApplyEnabled(
+        _ enabled: Bool,
+        useBitwardenCompatPath: Bool,
+        persistPolicy: Bool,
+        host: any SSHAgentHostDelegate,
+        generation: UInt64
+    ) async throws -> SSHAgentStatus {
+        guard generation == desiredGeneration else {
+            return await status()
+        }
+
         if !enabled {
             if let server {
                 await server.stop()
@@ -69,19 +98,24 @@ actor SSHAgentController {
             }
             self.isEnabled = false
             self.useBitwardenCompatPath = useBitwardenCompatPath
-            await persistPolicy?(
-                CorePolicyPatch(sshAgentEnabled: false, sshAgentUseCompatPath: useBitwardenCompatPath)
-            )
+            if persistPolicy {
+                _ = try? await host.applyCorePolicyPatch(
+                    CorePolicyPatch(sshAgentEnabled: false, sshAgentUseCompatPath: useBitwardenCompatPath)
+                )
+            }
             return await status()
         }
 
         if let existing = server {
             let running = await existing.isRunning
+            guard generation == desiredGeneration else {
+                return await status()
+            }
             if running && self.useBitwardenCompatPath == useBitwardenCompatPath {
                 self.isEnabled = true
                 if let activeID = try? await database.activeSession()?.accountID,
                    await keyring.isUnlocked(accountID: activeID) {
-                    await refreshPublicIdentitiesBestEffort(accountID: activeID, activeLeaseProvider: isLeaseActive)
+                    await refreshPublicIdentitiesBestEffort(accountID: activeID, host: host)
                 }
                 return await status()
             }
@@ -89,9 +123,17 @@ actor SSHAgentController {
             self.server = nil
         }
 
+        guard generation == desiredGeneration else {
+            return await status()
+        }
+
         if let activeID = try? await database.activeSession()?.accountID,
            await keyring.isUnlocked(accountID: activeID) {
-            await refreshPublicIdentitiesBestEffort(accountID: activeID, activeLeaseProvider: isLeaseActive)
+            await refreshPublicIdentitiesBestEffort(accountID: activeID, host: host)
+        }
+
+        guard generation == desiredGeneration else {
+            return await status()
         }
 
         let compatPath = useBitwardenCompatPath ? compatSocketPath : nil
@@ -105,7 +147,9 @@ actor SSHAgentController {
             database: database,
             keyring: keyring,
             prompter: prompter,
-            ephemeralRelockHandler: onEphemeralRelock
+            ephemeralRelockHandler: { accountID in
+                _ = await host.lock(accountID: accountID)
+            }
         )
 
         do {
@@ -114,17 +158,33 @@ actor SSHAgentController {
             throw VaultCoreError.map(error)
         }
 
+        // Re-check generation after awaiting `newServer.start()` so a concurrent disable or
+        // teardown request never gets overwritten by a stale start completion.
+        guard generation == desiredGeneration else {
+            await newServer.stop()
+            return await status()
+        }
+
         self.server = newServer
         self.isEnabled = true
         self.useBitwardenCompatPath = useBitwardenCompatPath
-        await persistPolicy?(
-            CorePolicyPatch(sshAgentEnabled: true, sshAgentUseCompatPath: useBitwardenCompatPath)
-        )
+        if persistPolicy {
+            _ = try? await host.applyCorePolicyPatch(
+                CorePolicyPatch(sshAgentEnabled: true, sshAgentUseCompatPath: useBitwardenCompatPath)
+            )
+        }
         return await status()
     }
 
     /// Stops the live SSH socket server during teardown without modifying persisted policy.
     func stopForTeardown() async {
+        desiredGeneration &+= 1
+        try? await lifecycleGate.run { [self] in
+            await self.performStopForTeardown()
+        }
+    }
+
+    private func performStopForTeardown() async {
         if let server {
             await server.stop()
             self.server = nil
@@ -149,9 +209,9 @@ actor SSHAgentController {
     @discardableResult
     func refreshPublicIdentitiesBestEffort(
         accountID: String,
-        activeLeaseProvider: @Sendable (String) async -> AccountSessionLease?
+        host: any SSHAgentHostDelegate
     ) async -> Bool {
-        guard let lease = await activeLeaseProvider(accountID),
+        guard let lease = host.currentLeaseSync(for: accountID),
               await keyring.isUnlocked(accountID: accountID),
               let activeCiphers = try? await database.ciphers(accountID: accountID, scope: .active) else {
             return false
@@ -213,7 +273,7 @@ actor SSHAgentController {
         }
 
         do {
-            guard await activeLeaseProvider(accountID)?.matches(lease) == true else { return false }
+            guard host.currentLeaseSync(for: accountID)?.matches(lease) == true else { return false }
             return try await database.inTransaction { [entries] db in
                 try db.replaceSSHPublicIdentities(entries, accountID: accountID)
                 return true
