@@ -4,45 +4,20 @@ import VaultAutoFillEngine
 import VaultCoreAPI
 
 extension VaultContainer {
-    /// Lists Sends for `accountID`. Fetches fresh remote Sends when online and updates
-    /// the read-only local cache; falls back to the cached snapshot when offline.
+    /// Lists Sends directly from Vaultwarden (online-only; no local Send SQLite cache).
     public func listSends(accountID: String) async throws -> [PlaintextSend] {
         let lease = try await activeLease(for: accountID)
         let accountRow = try await requireAccountRow(accountID: accountID)
         let vaultBaseURL = accountRow.serverURL.flatMap(URL.init(string:))
+        let client = try await apiClient(for: accountID)
 
         let responses: [SendResponse]
-
-        if let client = try? await apiClient(for: accountID) {
-            do {
-                let cacheGeneration = try await database.sendCacheGeneration(accountID: accountID)
-                let remote = try await client.sends(accountID: accountID, lease: lease)
-                responses = try await mutationCoordinator(for: accountID).run { [database] in
-                    try await self.requireActiveLease(lease)
-                    return try await database.inTransaction { db in
-                        _ = try db.cacheSendsInCurrentTransaction(
-                            remote,
-                            accountID: accountID,
-                            update: .completeListing,
-                            ifUnchangedSince: cacheGeneration
-                        )
-                        return try db.completeCachedSends(accountID: accountID) ?? remote
-                    }
-                }
-            } catch let error as NetworkingError {
-                if Self.shouldQueueOffline(error),
-                   let snapshot = try await loadOfflineSendSnapshot(accountID: accountID) {
-                    responses = snapshot
-                } else {
-                    throw VaultCoreError.mapNetworkingError(error)
-                }
-            } catch {
-                throw VaultCoreError.map(error)
-            }
-        } else if let snapshot = try await loadOfflineSendSnapshot(accountID: accountID) {
-            responses = snapshot
-        } else {
-            throw VaultCoreError.notAuthenticated
+        do {
+            responses = try await client.sends(accountID: accountID, lease: lease)
+        } catch let error as NetworkingError {
+            throw VaultCoreError.mapNetworkingError(error)
+        } catch {
+            throw VaultCoreError.map(error)
         }
 
         var decrypted: [PlaintextSend] = []
@@ -61,8 +36,7 @@ extension VaultContainer {
         return decrypted
     }
 
-    /// Creates a Send online against Vaultwarden and caches the server-confirmed result.
-    /// Text Sends require an active network connection (online-only; never enqueued offline).
+    /// Creates a Send online against Vaultwarden.
     public func createSend(
         accountID: String,
         draft: SendDraftInput,
@@ -76,10 +50,10 @@ extension VaultContainer {
         let accountRow = try await requireAccountRow(accountID: accountID)
         let vaultBaseURL = accountRow.serverURL.flatMap(URL.init(string:))
         let lease = try await activeLease(for: accountID)
+        let client = try await apiClient(for: accountID)
 
         switch draft.type {
         case .text:
-            let client = try await apiClient(for: accountID)
             let sendDraft = SendDraft(
                 type: .text,
                 name: draft.name,
@@ -116,16 +90,7 @@ extension VaultContainer {
                 throw VaultCoreError.map(error)
             }
 
-            try await mutationCoordinator(for: accountID).run { [database] in
-                try await self.requireActiveLease(lease)
-                try await database.inTransaction { db in
-                    _ = try db.cacheSendsInCurrentTransaction(
-                        [created],
-                        accountID: accountID,
-                        update: .mutation
-                    )
-                }
-            }
+            try await requireActiveLease(lease)
             emit(.vaultChanged(accountID: accountID))
             return try await decryptSendWithState(
                 accountID: accountID,
@@ -175,7 +140,7 @@ extension VaultContainer {
             let contentKey = encrypted.contentKey
             let maximumSendFileBytes = configuration.maximumSendFileBytes
             do {
-                encryptedByteCount = try await computePool.run(budget: .fileIO, accountID: accountID) {
+                encryptedByteCount = try await computePool.run {
                     let inputHandle = try FileHandle(forReadingFrom: sourceURL)
                     defer { try? inputHandle.close() }
                     let outputHandle = try FileHandle(forWritingTo: encryptedTempURL)
@@ -195,7 +160,6 @@ extension VaultContainer {
             var fileRequest = encrypted.request
             fileRequest.fileLength = encryptedByteCount
 
-            let client = try await apiClient(for: accountID)
             let created: SendUploadResponse
             do {
                 created = try await client.createFileSend(fileRequest, accountID: accountID, lease: lease)
@@ -227,12 +191,7 @@ extension VaultContainer {
                 throw VaultCoreError.map(error)
             }
 
-            try await mutationCoordinator(for: accountID).run { [database] in
-                try await self.requireActiveLease(lease)
-                try await database.inTransaction { db in
-                    _ = try db.cacheSendsInCurrentTransaction([send], accountID: accountID, update: .mutation)
-                }
-            }
+            try await requireActiveLease(lease)
             emit(.vaultChanged(accountID: accountID))
             return try await decryptSendWithState(
                 accountID: accountID,
@@ -242,7 +201,7 @@ extension VaultContainer {
         }
     }
 
-    /// Updates a Send directly on Vaultwarden (online-only) and refreshes the local cache.
+    /// Updates a Send directly on Vaultwarden (online-only).
     public func updateSend(
         accountID: String,
         sendID: String,
@@ -258,7 +217,7 @@ extension VaultContainer {
         let lease = try await activeLease(for: accountID)
         let client = try await apiClient(for: accountID)
 
-        let existing = try await resolveExistingSend(accountID: accountID, sendID: sendID, lease: lease)
+        let existing = try await fetchRemoteSend(accountID: accountID, sendID: sendID, lease: lease, client: client)
 
         let resolvedFileName: String?
         if existing.type == .file {
@@ -318,16 +277,7 @@ extension VaultContainer {
             throw VaultCoreError.map(error)
         }
 
-        try await mutationCoordinator(for: accountID).run { [database] in
-            try await self.requireActiveLease(lease)
-            try await database.inTransaction { db in
-                _ = try db.cacheSendsInCurrentTransaction(
-                    [updated],
-                    accountID: accountID,
-                    update: .mutation
-                )
-            }
-        }
+        try await requireActiveLease(lease)
         emit(.vaultChanged(accountID: accountID))
         return try await decryptSendWithState(
             accountID: accountID,
@@ -347,8 +297,6 @@ extension VaultContainer {
         let lease = try await activeLease(for: accountID)
         let client = try await apiClient(for: accountID)
 
-        _ = try await resolveExistingSend(accountID: accountID, sendID: sendID, lease: lease)
-
         let updated: SendResponse
         do {
             updated = try await client.removeSendPassword(
@@ -362,16 +310,7 @@ extension VaultContainer {
             throw VaultCoreError.map(error)
         }
 
-        try await mutationCoordinator(for: accountID).run { [database] in
-            try await self.requireActiveLease(lease)
-            try await database.inTransaction { db in
-                _ = try db.cacheSendsInCurrentTransaction(
-                    [updated],
-                    accountID: accountID,
-                    update: .mutation
-                )
-            }
-        }
+        try await requireActiveLease(lease)
         emit(.vaultChanged(accountID: accountID))
         return try await decryptSendWithState(
             accountID: accountID,
@@ -380,7 +319,7 @@ extension VaultContainer {
         )
     }
 
-    /// Deletes (revokes) a Send directly on Vaultwarden (online-only) and removes it from the cache.
+    /// Deletes (revokes) a Send directly on Vaultwarden (online-only).
     public func deleteSend(accountID: String, sendID: String) async throws {
         let lease = try await activeLease(for: accountID)
         let client = try await apiClient(for: accountID)
@@ -393,17 +332,8 @@ extension VaultContainer {
             throw VaultCoreError.map(error)
         }
 
-        try await mutationCoordinator(for: accountID).run { [database] in
-            try await self.requireActiveLease(lease)
-            try await database.inTransaction { db in
-                try db.evictSend(id: sendID, accountID: accountID)
-            }
-        }
+        try await requireActiveLease(lease)
         emit(.vaultChanged(accountID: accountID))
-    }
-
-    private func loadOfflineSendSnapshot(accountID: String) async throws -> [SendResponse]? {
-        try? await database.completeCachedSends(accountID: accountID)
     }
 
     private func decryptSendWithState(
@@ -426,43 +356,21 @@ extension VaultContainer {
         }
     }
 
-    private func resolveExistingSend(
+    private func fetchRemoteSend(
         accountID: String,
         sendID: String,
-        lease: AccountSessionLease
+        lease: AccountSessionLease,
+        client: BitwardenAPIClient
     ) async throws -> SendResponse {
-        if let cached = try? await database.cachedSend(id: sendID, accountID: accountID) {
-            return cached
-        }
-
-        let client = try await apiClient(for: accountID)
-        let generation = try await database.sendCacheGeneration(accountID: accountID)
         let remote: [SendResponse]
         do {
             remote = try await client.sends(accountID: accountID, lease: lease)
+        } catch let error as NetworkingError {
+            throw VaultCoreError.mapNetworkingError(error)
         } catch {
             throw VaultCoreError.map(error)
         }
-        let found: SendResponse?
-        do {
-            found = try await mutationCoordinator(for: accountID).run { [database] in
-                try await self.requireActiveLease(lease)
-                return try await database.inTransaction { db in
-                    _ = try db.cacheSendsInCurrentTransaction(
-                        remote,
-                        accountID: accountID,
-                        update: .completeListing,
-                        ifUnchangedSince: generation
-                    )
-                    return try db.cachedSend(id: sendID, accountID: accountID)
-                }
-            }
-        } catch let error as VaultCoreError {
-            throw error
-        } catch {
-            throw VaultCoreError.map(error)
-        }
-        guard let found else {
+        guard let found = remote.first(where: { $0.id == sendID }) else {
             throw VaultCoreError.invalidInput("Send \(sendID) was not found.")
         }
         return found

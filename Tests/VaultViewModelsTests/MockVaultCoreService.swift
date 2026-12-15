@@ -75,7 +75,6 @@ actor MockVaultCoreService: VaultCoreServicing {
     var activeTOTPs: [TOTPCodeSnapshot] = []
     var sends: [PlaintextSend] = []
     var generatorHistoryItems: [GeneratorHistoryItem] = []
-    var upgradeSummaryToReturn = CipherKeyUpgradeSummary(upgradedCount: 2, skippedCount: 0, stoppedEarly: false)
     var syncOutcomeToReturn = SyncOutcome(syncedCiphers: 3, syncedFolders: 1)
     var drainedPasskeyCount = 0
     var sshStatus = SSHAgentStatus(
@@ -1246,11 +1245,6 @@ actor MockVaultCoreService: VaultCoreServicing {
             excludedAttachmentsCount: 0,
             excludedTrashCount: 0
         )
-    }
-
-    func upgradeLegacyCipherKeys(accountID: String) async throws -> CipherKeyUpgradeSummary {
-        _ = accountID
-        return upgradeSummaryToReturn
     }
 
     func generatorHistory(accountID: String) async throws -> [GeneratorHistoryItem] {

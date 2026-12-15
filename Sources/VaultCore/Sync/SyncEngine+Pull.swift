@@ -39,7 +39,7 @@ extension SyncEngine {
         try Task.checkCancellation()
         try await requireActiveSession(lease)
 
-        let sendGeneration = try await database.inTransaction { db in
+        try await database.inTransaction { db in
             let state = try db.syncState(accountID: accountID)
             if try (state == nil && db.account(id: accountID) != nil) || state?.lastRevisionDate != nil {
                 try db.setSyncStateInCurrentTransaction(SyncStateRow(
@@ -47,7 +47,6 @@ extension SyncEngine {
                     lastSecurityStamp: state?.lastSecurityStamp, lastFullSyncAt: state?.lastFullSyncAt
                 ))
             }
-            return try db.sendCacheGeneration(accountID: accountID)
         }
         let syncResponse = try await api.sync(
             accountID: accountID,
@@ -135,7 +134,6 @@ extension SyncEngine {
         let cleanFolderListing = syncResponse.enumerated(.folders) && syncResponse.droppedFolderErrors.isEmpty && !hadNonType2Folder
         let cleanMemberships = syncResponse.enumerated(.organizations)
         let cleanCollectionListing = cleanMemberships && syncResponse.enumerated(.collections) && syncResponse.droppedCollectionErrors.isEmpty && !hadNonType2Collection
-        let cleanSendListing = syncResponse.hasCompleteSends
 
         let orgKeyDrops = cleanMemberships ? await installOrganizationKeysIfUnlocked(
             accountID: accountID, profile: syncResponse.profile, generation: keyGeneration
@@ -239,8 +237,6 @@ extension SyncEngine {
             lastFullSyncAt: droppedMessages.isEmpty ? BitwardenJSON.formatISO8601Date(nowProvider()) : existingSyncState?.lastFullSyncAt
         )
 
-        let sendsToCache: [SendResponse]? = cleanSendListing ? syncResponse.sends : nil
-
         try await requireActiveSession(lease)
         let commitMetrics = try await mutationCoordinator.run { [
             database,
@@ -250,7 +246,6 @@ extension SyncEngine {
             organizationRows,
             collectionRows,
             accountRow,
-            sendsToCache,
             syncStateRow,
             suppressOmissionDeletes,
             remoteKey = syncResponse.profile.key?.stringValue
@@ -294,9 +289,6 @@ extension SyncEngine {
                     EquivalentDomainMatcher(domainsResponse: domains).groups.map { Array($0).sorted() }
                 }
 
-                let cacheUnchanged = try db.sendCacheGeneration(accountID: accountID) == sendGeneration
-                let effectiveSendsToCache = cacheUnchanged ? sendsToCache : nil
-
                 let batch = SyncBatch(
                     accountID: accountID,
                     account: accountRow,
@@ -307,7 +299,6 @@ extension SyncEngine {
                     upsertCiphers: upsertCiphers,
                     deleteCipherIDs: deleteCipherIDs,
                     attachmentsByCipherID: attachmentsByCipherID,
-                    sends: effectiveSendsToCache,
                     equivalentDomains: equivalentDomains,
                     syncState: syncStateRow
                 )

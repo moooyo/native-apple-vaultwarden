@@ -126,12 +126,10 @@ struct V5TransferPhase6Tests {
             format: .bitwardenJSON
         )
 
-        let (exportID, fileURL) = try TransferExportStagingRegistry.shared.stageAtomically(
+        let (exportID, fileURL) = try TransferExportStaging.writePrivateFile(
             data: payload.data,
-            accountID: "acct-stage-test",
             in: tempDir,
-            fileExtension: "json",
-            sweepInterruptedBeforeStart: false
+            fileExtension: "json"
         )
         let staged = StagedTransferExportFile(
             id: exportID,
@@ -150,12 +148,10 @@ struct V5TransferPhase6Tests {
         let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
         #expect(perms == 0o600)
         #expect(try staged.fileURL.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true)
-        #expect(TransferExportStagingRegistry.shared.isActive(id: staged.id))
 
         let finalURL = tempDir.appendingPathComponent("published-export.json")
         try staged.publish(to: finalURL)
         #expect(!FileManager.default.fileExists(atPath: staged.fileURL.path))
-        #expect(!TransferExportStagingRegistry.shared.isActive(id: staged.id))
         #expect(FileManager.default.fileExists(atPath: finalURL.path))
 
         let roundTripped = try TransferEngine.importData(try Data(contentsOf: finalURL), format: .bitwardenJSON)

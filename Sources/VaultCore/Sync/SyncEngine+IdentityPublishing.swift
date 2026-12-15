@@ -3,105 +3,7 @@ import VaultPrimitives
 import VaultAutoFillEngine
 
 extension SyncEngine {
-    // MARK: - Incremental AutoFill Identity Publishing
-
-    /// Recomputes and publishes AutoFill credential identities for ONLY `changedCipherIDs`
-    /// without decrypting unrelated vault items.
-    ///
-    /// Uses monotonic generation counters (`accountIdentityEpochs`, `cipherIdentityGenerations`,
-    /// `identityWriteGenerations`) for ABA fencing so stale async reads never overwrite newer writes.
-    @discardableResult
-    public func publishIncrementalDiff(
-        accountID: String,
-        changedCipherIDs: [String]
-    ) async -> Bool {
-        let uniqueIDs = Array(Set(changedCipherIDs))
-        guard !uniqueIDs.isEmpty else { return true }
-        guard await keyring.isUnlocked(accountID: accountID) else { return false }
-
-        if managedProjections && !initializedIdentityAccounts.contains(accountID) {
-            return await publishAllIdentities(accountID: accountID)
-        }
-        let capturedEpoch = accountIdentityEpochs[accountID] ?? 0
-        _ = bumpIdentityWriteGeneration(for: accountID)
-
-        var capturedCipherGens: [String: UInt64] = [:]
-        var accountCipherGens = cipherIdentityGenerations[accountID] ?? [:]
-        for cipherID in uniqueIDs {
-            let next = (accountCipherGens[cipherID] ?? 0) &+ 1
-            accountCipherGens[cipherID] = next
-            capturedCipherGens[cipherID] = next
-        }
-        cipherIdentityGenerations[accountID] = accountCipherGens
-
-        // Read and decrypt ONLY the changed ciphers outside the publisher serialization lock.
-        var computedByCipher: [String: Set<PublishedCredentialIdentity>] = [:]
-        computedByCipher.reserveCapacity(uniqueIDs.count)
-
-        for cipherID in uniqueIDs {
-            let candidate: CipherRow?
-            do { candidate = try await database.cipher(id: cipherID, accountID: accountID) }
-            catch { return false }
-            guard let row = candidate else {
-                computedByCipher[cipherID] = []
-                continue
-            }
-            computedByCipher[cipherID] = await extractCredentialIdentities(
-                accountID: accountID,
-                row: row
-            )
-        }
-
-        return (try? await identityPublishCoordinator.run { [self, computedByCipher, capturedEpoch, capturedCipherGens] in
-            await self.commitIncrementalIdentities(
-                accountID: accountID,
-                capturedEpoch: capturedEpoch,
-                capturedCipherGens: capturedCipherGens,
-                computedByCipher: computedByCipher
-            )
-        }) ?? false
-    }
-
-    /// Seeds `publishedIdentitiesByCipher[accountID][row.id]` from the pre-mutation `row` when
-    /// running on a cold-started Core process before the first full sync, so the subsequent
-    /// `publishIncrementalDiff` computes exact `remove` entries (e.g. for a deleted passkey)
-    /// without issuing a destructive `replaceAll`.
-    ///
-    /// Fenced by `accountIdentityEpochs[accountID]`, post-await unlock re-check, and serialized
-    /// through `identityPublishCoordinator` so concurrent lock/sign-out can never be resurrected.
-    public func seedPublishedIdentitiesIfAbsent(accountID: String, preMutationRow row: CipherRow) async {
-        guard await keyring.isUnlocked(accountID: accountID) else { return }
-        guard publishedIdentitiesByCipher[accountID]?[row.id] == nil else { return }
-        let capturedEpoch = accountIdentityEpochs[accountID] ?? 0
-        let existingIdentities = await extractCredentialIdentities(accountID: accountID, row: row)
-        guard !existingIdentities.isEmpty else { return }
-
-        try? await identityPublishCoordinator.run { [self, capturedEpoch, existingIdentities] in
-            await self.commitSeededIdentitiesIfAbsent(
-                accountID: accountID,
-                cipherID: row.id,
-                capturedEpoch: capturedEpoch,
-                identities: existingIdentities
-            )
-        }
-    }
-
-    private func commitSeededIdentitiesIfAbsent(
-        accountID: String,
-        cipherID: String,
-        capturedEpoch: UInt64,
-        identities: Set<PublishedCredentialIdentity>
-    ) async {
-        guard (accountIdentityEpochs[accountID] ?? 0) == capturedEpoch,
-              await keyring.isUnlocked(accountID: accountID) else {
-            return
-        }
-        var map = publishedIdentitiesByCipher[accountID] ?? [:]
-        if map[cipherID] == nil {
-            map[cipherID] = identities
-            publishedIdentitiesByCipher[accountID] = map
-        }
-    }
+    // MARK: - AutoFill Identity Publishing
 
     /// Recomputes AutoFill credential identities for all active login ciphers of `accountID`,
     /// calling `replaceAll` on first initialization and `applyIncremental` on subsequent syncs.
@@ -110,8 +12,6 @@ extension SyncEngine {
         guard await keyring.isUnlocked(accountID: accountID) else { return false }
 
         let capturedEpoch = bumpAccountIdentityEpoch(for: accountID)
-        _ = bumpIdentityWriteGeneration(for: accountID)
-        cipherIdentityGenerations[accountID] = [:]
 
         guard let activeCiphers = try? await database.ciphers(accountID: accountID, scope: .active) else { return false }
         var newByCipher: [String: Set<PublishedCredentialIdentity>] = [:]
@@ -133,11 +33,9 @@ extension SyncEngine {
     }
 
     /// Removes all published AutoFill credential identities for `accountID` (e.g., on lock or logout)
-    /// and advances the ABA fencing epoch so in-flight publishes for `accountID` are discarded.
+    /// and advances the fencing epoch so in-flight publishes for `accountID` are discarded.
     public func clearPublishedIdentities(accountID: String) async {
         let capturedEpoch = bumpAccountIdentityEpoch(for: accountID)
-        _ = bumpIdentityWriteGeneration(for: accountID)
-        cipherIdentityGenerations.removeValue(forKey: accountID)
 
         try? await identityPublishCoordinator.run { [self, capturedEpoch] in
             await self.commitClearIdentities(
@@ -151,62 +49,11 @@ extension SyncEngine {
     public func removeAllPublishedIdentities() async {
         for accountID in Set(publishedIdentitiesByCipher.keys).union(accountIdentityEpochs.keys) {
             _ = bumpAccountIdentityEpoch(for: accountID)
-            _ = bumpIdentityWriteGeneration(for: accountID)
         }
-        cipherIdentityGenerations.removeAll()
 
         try? await identityPublishCoordinator.run { [self] in
             await self.commitRemoveAllIdentities()
         }
-    }
-
-    private func commitIncrementalIdentities(
-        accountID: String,
-        capturedEpoch: UInt64,
-        capturedCipherGens: [String: UInt64],
-        computedByCipher: [String: Set<PublishedCredentialIdentity>]
-    ) async -> Bool {
-        guard await keyring.isUnlocked(accountID: accountID),
-              (accountIdentityEpochs[accountID] ?? 0) == capturedEpoch else {
-            return false
-        }
-
-        var currentMap = publishedIdentitiesByCipher[accountID] ?? [:]
-        var addedSet = Set<PublishedCredentialIdentity>()
-        var removedSet = Set<PublishedCredentialIdentity>()
-
-        for (cipherID, capturedGen) in capturedCipherGens {
-            guard cipherIdentityGenerations[accountID]?[cipherID] == capturedGen else {
-                continue
-            }
-            let oldForCipher = currentMap[cipherID] ?? []
-            let newForCipher = computedByCipher[cipherID] ?? []
-
-            removedSet.formUnion(oldForCipher.subtracting(newForCipher))
-            addedSet.formUnion(newForCipher.subtracting(oldForCipher))
-
-            if newForCipher.isEmpty {
-                currentMap.removeValue(forKey: cipherID)
-            } else {
-                currentMap[cipherID] = newForCipher
-            }
-        }
-
-        let finalAdded = addedSet.subtracting(removedSet)
-        let finalRemoved = removedSet.subtracting(addedSet)
-
-        if finalAdded.isEmpty && finalRemoved.isEmpty {
-            publishedIdentitiesByCipher[accountID] = currentMap
-            return true
-        }
-
-        let succeeded = await identityPublisher.applyIncrementalReturningSuccess(
-            add: Self.sortedIdentities(finalAdded),
-            remove: Self.sortedIdentities(finalRemoved)
-        )
-        guard succeeded else { return false }
-        publishedIdentitiesByCipher[accountID] = currentMap
-        return true
     }
 
     private func commitFullIdentities(
@@ -283,12 +130,6 @@ extension SyncEngine {
         publishedIdentitiesByCipher.removeAll()
         initializedIdentityAccounts.removeAll()
         await identityPublisher.removeAll()
-    }
-
-    private func bumpIdentityWriteGeneration(for accountID: String) -> UInt64 {
-        let next = (identityWriteGenerations[accountID] ?? 0) &+ 1
-        identityWriteGenerations[accountID] = next
-        return next
     }
 
     private func bumpAccountIdentityEpoch(for accountID: String) -> UInt64 {

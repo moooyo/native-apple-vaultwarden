@@ -26,8 +26,6 @@ struct BlindIndexAndSyncCommitTests {
             TestDBFactory.makeCipher(id: "c-to-delete"),
         ])
 
-        let sendResp = TestDBFactory.makeSendResponse(id: "send-1")
-
         // 1. Failing batch (attachment referencing non-existent cipher triggers FK violation):
         //    EVERY mutation in the batch must roll back completely!
         let failingBatch = SyncBatch(
@@ -42,7 +40,6 @@ struct BlindIndexAndSyncCommitTests {
             attachmentsByCipherID: [
                 "nonexistent-cipher-id": [AttachmentRow(id: "att-bad", accountID: "acct-1", cipherID: "nonexistent-cipher-id", fileSize: 1)],
             ],
-            sends: [sendResp],
             syncState: SyncStateRow(accountID: "acct-1", lastRevisionDate: "2026-09-09T00:00:00Z", lastSecurityStamp: "stamp-2", lastFullSyncAt: "2026-09-09T00:00:01Z")
         )
 
@@ -64,7 +61,6 @@ struct BlindIndexAndSyncCommitTests {
         #expect(try await db.folders(accountID: "acct-1").map(\.id) == ["folder-old"])
         #expect(try await db.cipher(id: "c-new", accountID: "acct-1") == nil)
         #expect(try await db.cipher(id: "c-to-delete", accountID: "acct-1") != nil)
-        #expect(try await db.completeCachedSends(accountID: "acct-1") == nil)
         #expect(try await db.syncState(accountID: "acct-1") == nil)
 
         // 2. Valid batch commits all aggregates atomically.
@@ -82,7 +78,6 @@ struct BlindIndexAndSyncCommitTests {
             attachmentsByCipherID: [
                 "c-new": [AttachmentRow(id: "att-new", accountID: "acct-1", cipherID: "c-new", fileSize: 128)],
             ],
-            sends: [sendResp],
             syncState: SyncStateRow(
                 accountID: "acct-1",
                 lastRevisionDate: "2026-09-09T00:00:00Z",
@@ -103,7 +98,6 @@ struct BlindIndexAndSyncCommitTests {
         #expect(try await db.cipher(id: "c-new", accountID: "acct-1")?.favorite == true)
         #expect(try await db.cipher(id: "c-to-delete", accountID: "acct-1") == nil)
         #expect(try await db.attachments(accountID: "acct-1", cipherID: "c-new").map(\.id) == ["att-new"])
-        #expect(try await db.completeCachedSends(accountID: "acct-1")?.map(\.id) == ["send-1"])
         #expect(try await db.syncState(accountID: "acct-1")?.lastSecurityStamp == "stamp-2")
     }
 }

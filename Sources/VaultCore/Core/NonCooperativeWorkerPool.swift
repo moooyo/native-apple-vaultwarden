@@ -5,27 +5,7 @@ import os
 /// Bounded non-cooperative worker pool for CPU- and I/O-intensive synchronous work
 /// (Argon2id/PBKDF2 KDF, file encryption/decryption, and bulk transfer parsing) so it
 /// never blocks Swift's cooperative thread pool.
-///
-/// Uses lock-coordinated admission on a concurrent GCD queue with immediate queued cancellation.
 public final class NonCooperativeWorkerPool: Sendable {
-    public enum Priority: Int, Sendable, Comparable, CaseIterable {
-        case maintenance = 0
-        case delivery = 1
-        case interactive = 2
-        case lifecycle = 3
-
-        public static func < (lhs: Priority, rhs: Priority) -> Bool {
-            lhs.rawValue < rhs.rawValue
-        }
-    }
-
-    public enum ResourceBudget: String, Sendable, Hashable, CaseIterable {
-        case memoryHeavyCompute
-        case fileIO
-        case indexing
-        case network
-    }
-
     public struct ExecutionContext: Sendable {
         fileprivate let cancelled = OSAllocatedUnfairLock<Bool>(initialState: false)
 
@@ -46,7 +26,6 @@ public final class NonCooperativeWorkerPool: Sendable {
 
     private struct Waiter {
         let id: UUID
-        let priority: Priority
         let resume: @Sendable (Result<Void, any Error>) -> Void
     }
 
@@ -69,12 +48,9 @@ public final class NonCooperativeWorkerPool: Sendable {
 
     /// Executes synchronous `work` off the Swift cooperative executor with bounded concurrency.
     public func run<T: Sendable>(
-        priority: Priority = .interactive,
-        budget: ResourceBudget = .memoryHeavyCompute,
-        accountID: String? = nil,
         _ work: @escaping @Sendable () throws -> T
     ) async throws -> T {
-        try await run(priority: priority, budget: budget, accountID: accountID) { _ in
+        try await run { _ in
             try work()
         }
     }
@@ -82,9 +58,6 @@ public final class NonCooperativeWorkerPool: Sendable {
     /// Executes synchronous `work` off the Swift cooperative executor with an `ExecutionContext`
     /// that reflects Swift task cancellation inside chunked loops.
     public func run<T: Sendable>(
-        priority: Priority = .interactive,
-        budget: ResourceBudget = .memoryHeavyCompute,
-        accountID: String? = nil,
         _ work: @escaping @Sendable (ExecutionContext) throws -> T
     ) async throws -> T {
         try Task.checkCancellation()
@@ -99,14 +72,9 @@ public final class NonCooperativeWorkerPool: Sendable {
                         s.activeCount += 1
                         return true
                     }
-                    let waiter = Waiter(id: waiterID, priority: priority) { result in
+                    s.waiters.append(Waiter(id: waiterID) { result in
                         continuation.resume(with: result)
-                    }
-                    if let insertIndex = s.waiters.firstIndex(where: { $0.priority < priority }) {
-                        s.waiters.insert(waiter, at: insertIndex)
-                    } else {
-                        s.waiters.append(waiter)
-                    }
+                    })
                     return false
                 }
                 if admitted {

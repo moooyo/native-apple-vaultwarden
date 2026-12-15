@@ -185,20 +185,6 @@ public enum SchemaMigrations {
         CREATE INDEX IF NOT EXISTS idx_attachment_cipher
             ON attachment(account_id, cipher_id);
 
-        CREATE TABLE IF NOT EXISTS send (
-            id TEXT NOT NULL,
-            account_id TEXT NOT NULL,
-            enc_blob TEXT NOT NULL,
-            PRIMARY KEY(account_id, id),
-            FOREIGN KEY(account_id) REFERENCES account(id) ON DELETE CASCADE
-        );
-
-        CREATE TABLE IF NOT EXISTS send_cache_state (
-            account_id TEXT PRIMARY KEY NOT NULL REFERENCES account(id) ON DELETE CASCADE,
-            generation INTEGER NOT NULL,
-            is_complete INTEGER NOT NULL CHECK(is_complete IN (0, 1))
-        );
-
         CREATE TABLE IF NOT EXISTS sync_state (
             account_id TEXT PRIMARY KEY NOT NULL REFERENCES account(id) ON DELETE CASCADE,
             last_revision_date TEXT,

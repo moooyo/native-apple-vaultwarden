@@ -120,13 +120,7 @@ struct OutboxAndIdentityTests {
         )
         try await harness.database.upsertCiphers([updatedCipher2Row])
 
-        let genBefore = await harness.engine.identityWriteGeneration(for: harness.accountID)
-        await harness.engine.publishIncrementalDiff(
-            accountID: harness.accountID,
-            changedCipherIDs: ["c-2"]
-        )
-        let genAfter = await harness.engine.identityWriteGeneration(for: harness.accountID)
-        #expect(genAfter > genBefore)
+        await harness.engine.publishAllIdentities(accountID: harness.accountID)
 
         let editEvents = await harness.publisher.events
         #expect(editEvents.count == 1)
@@ -138,7 +132,7 @@ struct OutboxAndIdentityTests {
             #expect(removed[0].user == "bob@beta.example.com")
             #expect(removed[0].serviceIdentifier == "beta.example.com")
         } else {
-            Issue.record("Expected publishIncrementalDiff to call applyIncremental, not replaceAll")
+            Issue.record("Expected publishAllIdentities after init to call applyIncremental, not replaceAll")
         }
 
         await harness.publisher.resetEvents()
@@ -180,10 +174,7 @@ struct OutboxAndIdentityTests {
             deletedDate: BitwardenJSON.formatISO8601Date(now.addingTimeInterval(90)),
             archivedDate: nil
         )
-        await harness.engine.publishIncrementalDiff(
-            accountID: harness.accountID,
-            changedCipherIDs: ["c-2"]
-        )
+        await harness.engine.publishAllIdentities(accountID: harness.accountID)
         let trashEvents = await harness.publisher.events
         #expect(trashEvents.count == 1)
         if case .applyIncremental(let added, let removed) = trashEvents[0] {

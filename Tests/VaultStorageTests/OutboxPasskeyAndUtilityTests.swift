@@ -24,41 +24,15 @@ struct OutboxPasskeyAndUtilityTests {
         #expect(try await db.isPasskeyImportCompleted(id: eventID, accountID: "acct-1") == true)
     }
 
-    @Test("SendStore generation CAS and generator history trimming")
-    func sendCacheCASAndGeneratorHistory() async throws {
+    @Test("Generator history keeps newest entries up to limit and clears cleanly")
+    func generatorHistoryTrimmingAndClear() async throws {
         let dir = try TestDBFactory.makeTempDirectory()
         defer { TestDBFactory.removeTempDirectory(dir) }
         let db = try VaultDatabase(
-            databaseURL: dir.appendingPathComponent("sends.sqlite"),
+            databaseURL: dir.appendingPathComponent("gen-history.sqlite"),
             passphrase: TestDBFactory.makePassphrase(0x44)
         )
         try await db.upsertAccount(TestDBFactory.makeAccount(id: "acct-1"))
-
-        #expect(try await db.sendCacheGeneration(accountID: "acct-1") == 0)
-        #expect(try await db.completeCachedSends(accountID: "acct-1") == nil)
-
-        let s1 = TestDBFactory.makeSendResponse(id: "s-1")
-        let s2 = TestDBFactory.makeSendResponse(id: "s-2")
-
-        let gen1 = try await db.cacheSends([s1], accountID: "acct-1", update: .completeListing, ifUnchangedSince: 0)
-        #expect(gen1 == 1)
-        #expect(try await db.completeCachedSends(accountID: "acct-1", ifUnchangedSince: 1)?.map(\.id) == ["s-1"])
-
-        // Stale generation CAS returns nil and leaves cache untouched.
-        let stale = try await db.cacheSends([s2], accountID: "acct-1", update: .completeListing, ifUnchangedSince: 0)
-        #expect(stale == nil)
-
-        let gen2 = try await db.cacheSends([s2], accountID: "acct-1", update: .mutation, ifUnchangedSince: 1)
-        #expect(gen2 == 2)
-        #expect(try await db.completeCachedSends(accountID: "acct-1")?.map(\.id) == ["s-1", "s-2"])
-
-        try await db.evictSend(id: "s-1", accountID: "acct-1")
-        #expect(try await db.sendCacheGeneration(accountID: "acct-1") == 3)
-        #expect(try await db.completeCachedSends(accountID: "acct-1")?.map(\.id) == ["s-2"])
-
-        try await db.clearSendCache(accountID: "acct-1")
-        #expect(try await db.sendCacheGeneration(accountID: "acct-1") == 4)
-        #expect(try await db.completeCachedSends(accountID: "acct-1") == nil)
 
         // Generator history keeps newest entries up to limit.
         for i in 1...5 {

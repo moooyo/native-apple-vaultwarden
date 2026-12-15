@@ -6,46 +6,6 @@ import Testing
 struct BlindIndexSendExportTests {
     // MARK: - BlindIndex
 
-    @Test("BlindIndexKey generates 16-byte scoped tokens and supports erasure")
-    func blindIndexKeyTokens() throws {
-        let key1 = try SymmetricCryptoKey.random()
-        let key2 = try SymmetricCryptoKey.random()
-
-        let bi1 = try BlindIndexKey(derivingFrom: key1)
-        let bi1Copy = bi1.isolatedCopy()
-        let bi2 = try BlindIndexKey(derivingFrom: key2)
-
-        #expect(bi1 == bi1Copy)
-        #expect(bi1 != bi2)
-
-        let t1 = try bi1.token(scope: "domain", value: "example.com")
-        let t1Again = try bi1.token(scope: "domain", value: "example.com")
-        let t2 = try bi2.token(scope: "domain", value: "example.com")
-        let tOtherScope = try bi1.token(scope: "rpid", value: "example.com")
-
-        #expect(t1.count == 16)
-        #expect(t1 == t1Again)
-        #expect(t1 != t2)
-        #expect(t1 != tOtherScope)
-
-        // Length-prefixed framing prevents ("a", "bc") vs ("ab", "c") collisions.
-        #expect(try bi1.token(scope: "a", value: "bc") != bi1.token(scope: "ab", value: "c"))
-
-        bi1.erase()
-        #expect(bi1.isErased)
-        #expect(bi1 != bi1Copy)
-        #expect(throws: CryptoError.keyErased) {
-            _ = try bi1.token(scope: "domain", value: "example.com")
-        }
-        #expect(try bi1Copy.token(scope: "domain", value: "example.com") == t1)
-
-        // Deriving BlindIndexKey from an erased SymmetricCryptoKey must throw keyErased.
-        key1.erase()
-        #expect(throws: CryptoError.keyErased) {
-            _ = try BlindIndexKey(derivingFrom: key1)
-        }
-    }
-
     @Test("Domain and RP ID normalization")
     func domainAndRPIDNormalization() {
         #expect(

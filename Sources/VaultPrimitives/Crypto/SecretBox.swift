@@ -189,7 +189,7 @@ public struct SecretBox: ~Copyable, @unchecked Sendable {
 }
 
 /// Lock-protected, erasable heap buffer for copyable/shared value wrappers
-/// such as `SymmetricCryptoKey` and `BlindIndexKey`.
+/// such as `SymmetricCryptoKey`.
 public final class ErasableBuffer: @unchecked Sendable {
     private struct State: @unchecked Sendable {
         let storage: UnsafeMutableRawPointer

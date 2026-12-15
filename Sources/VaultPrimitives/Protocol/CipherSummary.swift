@@ -149,14 +149,3 @@ public enum VaultScope: String, Codable, Sendable, Equatable, Hashable, CaseIter
     case trashed
     case all
 }
-
-/// HKDF domain-separation scopes for truncated HMAC-SHA256 blind indexes in `cipher_blind_index`.
-public enum BlindIndexScope: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
-    case domain
-    case etldPlusOne
-    case rpID
-    case credentialID
-    /// Sentinel tag marking login ciphers that own at least one `.regex` URI match rule
-    /// without storing plaintext regex patterns in the blind-index table.
-    case regexURI
-}

@@ -225,19 +225,6 @@ public struct AttachmentRow: Sendable, Equatable {
     }
 }
 
-/// Persisted Send cache row stored in `send`.
-public struct SendRow: Sendable, Equatable {
-    public let id: String
-    public let accountID: String
-    public let encBlob: String
-
-    public init(id: String, accountID: String, encBlob: String) {
-        self.id = id
-        self.accountID = accountID
-        self.encBlob = encBlob
-    }
-}
-
 /// Per-account sync watermark stored in `sync_state`.
 public struct SyncStateRow: Sendable, Equatable {
     public let accountID: String
@@ -287,11 +274,4 @@ public struct SSHPublicIdentityRow: Sendable, Equatable {
         self.name = name
         self.publicKey = publicKey
     }
-}
-
-/// Scope of a Send cache update used for generation CAS tracking.
-public enum SendCacheUpdate: Sendable, Equatable {
-    case completeListing
-    case partialListing
-    case mutation
 }

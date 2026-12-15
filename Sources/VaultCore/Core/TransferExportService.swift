@@ -36,19 +36,7 @@ extension VaultContainer: TransferExportServicing {
         return staged.toTransferExportFile()
     }
 
-    /// Releases a single-owner staged export file lease and unlinks its private artifact.
-    public nonisolated func releaseExportFile(id: UUID) async {
-        _ = TransferExportStagingRegistry.shared.release(id: id)
-    }
-
-    /// Sweeps any orphaned `.in-progress-*.tmp` or unowned `export-*` files left behind by an
-    /// interrupted export without disturbing active in-process export leases.
-    @discardableResult
-    public nonisolated func sweepInterruptedExportFiles() async -> Int {
-        TransferExportStagingRegistry.shared.sweepInterrupted(in: exportStagingDirectory())
-    }
-
-    /// Single-pass personal vault export to an atomically staged `0600` temporary file.
+    /// Single-pass personal vault export to a staged `0600` temporary file.
     package nonisolated func runPersonalExportToFile(
         accountID: String,
         masterPassword: String,
@@ -79,9 +67,8 @@ extension VaultContainer: TransferExportServicing {
                 }
 
                 let stagingDir = temporaryDirectory ?? self.exportStagingDirectory()
-                let (exportID, finalURL) = try TransferExportStagingRegistry.shared.stageAtomically(
+                let (exportID, finalURL) = try TransferExportStaging.writePrivateFile(
                     data: prepared.data,
-                    accountID: accountID,
                     in: stagingDir,
                     fileExtension: prepared.metadata.suggestedFileExtension
                 )
@@ -201,7 +188,7 @@ extension VaultContainer: TransferExportServicing {
 
         let payload: TransferExportPayload
         if format == .bitwardenEncryptedJSON {
-            payload = try await computePool.run(priority: .maintenance, accountID: accountID) {
+            payload = try await computePool.run {
                 try TransferEngine.exportVault(
                     ciphers: ciphers,
                     folders: folders,

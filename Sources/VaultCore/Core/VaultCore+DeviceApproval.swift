@@ -275,7 +275,7 @@ extension VaultContainer {
                         dest.copyMemory(from: privBytes)
                     }
                 }
-                return try CipherEnvelope.decryptRSA(wrappedKey, privateKeyPKCS8: box)
+                return try RSACrypto.decrypt(wrappedKey, privateKeyPKCS8: box)
             }
             defer { rawUnwrapped.withUnsafeMutableBytes(SecureBytes.erase) }
 
@@ -291,7 +291,7 @@ extension VaultContainer {
                 }
                 let stretched = KeyStretch.stretchMasterKey(masterBox)
                 defer { stretched.erase() }
-                var userKeyBytes = try CipherEnvelope.decrypt(protectedUserKey, using: stretched)
+                var userKeyBytes = try SymmetricCrypto.decrypt(protectedUserKey, using: stretched)
                 defer { userKeyBytes.withUnsafeMutableBytes(SecureBytes.erase) }
                 unwrappedUserKey = try SymmetricCryptoKey(combined: userKeyBytes)
             } else {

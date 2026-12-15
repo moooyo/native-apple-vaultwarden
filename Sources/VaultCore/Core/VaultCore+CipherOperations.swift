@@ -563,13 +563,6 @@ extension VaultContainer {
         }
         updated.login = login
 
-        // On a cold-started Core process before the first full sync, seed the pre-mutation
-        // identity set so `postVaultMutationRefresh` emits an exact incremental `remove` for the
-        // deleted passkey in `ASCredentialIdentityStore`.
-        if let engine = try? await syncEngine(for: accountID) {
-            await engine.seedPublishedIdentitiesIfAbsent(accountID: accountID, preMutationRow: existing)
-        }
-
         _ = try await updatePlaintextCipher(accountID: accountID, cipher: updated)
         return try await cipherDetail(accountID: accountID, cipherID: existing.id)
     }

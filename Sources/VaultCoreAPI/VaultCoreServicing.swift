@@ -158,7 +158,6 @@ public protocol VaultTransferServicing: Sendable {
 
 /// Import/export, generator history, account security management, and AutoFill policy tools.
 public protocol VaultToolsServicing: VaultTransferServicing, GeneratorHistoryServicing {
-    func upgradeLegacyCipherKeys(accountID: String) async throws -> CipherKeyUpgradeSummary
     func setAutoFillIndependentBiometric(_ enabled: Bool, accountID: String?) async throws
     func corePolicyPreferences() async throws -> CorePolicySnapshot
     func updateCorePolicyPreferences(_ patch: CorePolicyPatch) async throws -> CorePolicySnapshot

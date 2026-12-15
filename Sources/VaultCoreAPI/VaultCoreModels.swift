@@ -528,23 +528,6 @@ public struct TOTPCodeSnapshot: Identifiable, Codable, Sendable, Equatable, Hash
     }
 }
 
-/// Progress summary returned after upgrading legacy user-keyed ciphers to per-item keys.
-public struct CipherKeyUpgradeSummary: Codable, Sendable, Equatable, Hashable {
-    public let upgradedCount: Int
-    public let skippedCount: Int
-    public let stoppedEarly: Bool
-
-    public init(
-        upgradedCount: Int,
-        skippedCount: Int,
-        stoppedEarly: Bool
-    ) {
-        self.upgradedCount = upgradedCount
-        self.skippedCount = skippedCount
-        self.stoppedEarly = stoppedEarly
-    }
-}
-
 /// Runtime status of the embedded OpenSSH agent socket server.
 public struct SSHAgentStatus: Codable, Sendable, Equatable, Hashable {
     public let isEnabled: Bool

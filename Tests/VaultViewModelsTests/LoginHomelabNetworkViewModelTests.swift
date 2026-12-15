@@ -355,10 +355,6 @@ actor HomelabRecordingCoreProxy: VaultCoreServicing {
         try await base.exportVault(accountID: accountID, masterPassword: masterPassword, format: format, exportPassword: exportPassword)
     }
 
-    func upgradeLegacyCipherKeys(accountID: String) async throws -> CipherKeyUpgradeSummary {
-        try await base.upgradeLegacyCipherKeys(accountID: accountID)
-    }
-
     func generatorHistory(accountID: String) async throws -> [GeneratorHistoryItem] {
         try await base.generatorHistory(accountID: accountID)
     }

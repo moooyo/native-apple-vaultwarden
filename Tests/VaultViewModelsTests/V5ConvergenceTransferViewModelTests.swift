@@ -7,9 +7,6 @@ import VaultPrimitives
 @Suite("V5Convergence — Package H TransferViewModel Protected File Handoff & Cleanup")
 struct V5ConvergenceTransferViewModelTests {
     private actor FileExportMockCore: VaultTransferServicing, TransferExportServicing {
-        var releasedFileIDs: [UUID] = []
-        var sweepCallCount: Int = 0
-        var sweepReturnCount: Int = 0
         var exportFileHandler: (@Sendable (String, String, TransferExportFormat, String?) async throws -> TransferExportFile)?
         var reviewHandler: (@Sendable (String, Data, TransferImportFormat, String?, String?) async throws -> TransferImportPreview)?
         var importCalls: [(accountID: String, format: TransferImportFormat, destination: String?)] = []
@@ -26,10 +23,6 @@ struct V5ConvergenceTransferViewModelTests {
             reviewHandler = handler
         }
 
-        func setSweepReturnCount(_ count: Int) {
-            sweepReturnCount = count
-        }
-
         // MARK: TransferExportServicing
         func exportVaultToFile(
             accountID: String,
@@ -41,16 +34,6 @@ struct V5ConvergenceTransferViewModelTests {
                 return try await exportFileHandler(accountID, masterPassword, format, exportPassword)
             }
             throw VaultCoreError.invalidInput("No exportFileHandler configured")
-        }
-
-        func releaseExportFile(id: UUID) async {
-            releasedFileIDs.append(id)
-        }
-
-        @discardableResult
-        func sweepInterruptedExportFiles() async -> Int {
-            sweepCallCount += 1
-            return sweepReturnCount
         }
 
         // MARK: VaultTransferServicing
@@ -136,11 +119,6 @@ struct V5ConvergenceTransferViewModelTests {
         vm.handleSceneDeactivation()
         #expect(vm.activeExportFile == nil)
         #expect(!FileManager.default.fileExists(atPath: second.fileURL.path))
-
-        try await Task.sleep(for: .milliseconds(20))
-        let released = await mock.releasedFileIDs
-        #expect(released.contains(first.id))
-        #expect(released.contains(second.id))
     }
 
     @Test("V5Convergence H-UI2: clear() during in-flight export fences and immediately deletes any late-arriving file")
@@ -194,15 +172,13 @@ struct V5ConvergenceTransferViewModelTests {
         #expect(!FileManager.default.fileExists(atPath: lateURL.path))
     }
 
-    @Test("V5Convergence H-UI3: refreshJobs sweeps interrupted exports and confirmReview enforces source destination and format match")
+    @Test("V5Convergence H-UI3: confirmReview enforces source destination and format match")
     @MainActor
-    func viewModelSweepsOnRefreshAndEnforcesReviewBinding() async throws {
+    func viewModelEnforcesReviewBinding() async throws {
         let mock = FileExportMockCore()
-        await mock.setSweepReturnCount(3)
 
         let vm = TransferViewModel(core: mock)
         await vm.refreshJobs(accountID: "acct-ui-3")
-        #expect(await mock.sweepCallCount == 1)
 
         // Prepare review for destination folder "f-1" and .browserCSV.
         vm.selectedImportFormat = .browserCSV

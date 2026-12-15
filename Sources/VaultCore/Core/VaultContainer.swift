@@ -267,8 +267,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
             )
         }
         self.now = now
-        let directory = exportStagingDirectory()
-        _ = TransferExportStagingRegistry.shared.sweepInterrupted(in: directory)
     }
 
     deinit {
@@ -339,7 +337,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     /// Atomically tears down all unlocked runtime resources for `accountID` (in-memory
     /// summary/search index, metadata cache, session lease, and generation fences).
     nonisolated func teardownRuntimeForLock(accountID: String) async {
-        _ = TransferExportStagingRegistry.shared.releaseAll(accountID: accountID)
         guard let engine = existingAccountEngine(for: accountID) else { return }
         await engine.clearResourcesForLock()
     }
@@ -354,7 +351,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         inFlightDeviceLoginPolls.removeAll(keepingCapacity: false)
 
         for engine in allAccountEngines() {
-            _ = TransferExportStagingRegistry.shared.releaseAll(accountID: engine.accountID)
             await engine.clearResourcesForLock()
         }
     }
@@ -362,7 +358,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     /// Atomically tears down and removes the entire `AccountEngine` on sign-out, wiping
     /// in-memory search state and returning any detached `SyncEngine`.
     nonisolated func teardownAndRemoveRuntimeForSignOut(accountID: String) async -> SyncEngine? {
-        _ = TransferExportStagingRegistry.shared.releaseAll(accountID: accountID)
         let engine = removeAccountEngine(for: accountID)
         let detached = await engine?.detachResourcesForSignOut()
         return detached?.syncEngine
@@ -429,9 +424,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     // MARK: - Background Lifecycle
 
     public func suspendForBackground() async throws {
-        for runtime in allAccountEngines() {
-            _ = TransferExportStagingRegistry.shared.releaseAll(accountID: runtime.accountID)
-        }
         do {
             try await database.suspendAndClose()
         } catch {
@@ -773,7 +765,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
             keyring: keyring,
             mutationCoordinator: acctEngine.mutationCoordinator,
             identityPublisher: identityCoordinator.publisher(for: accountID),
-            managedProjections: true,
+            publishIdentitiesOnPull: false,
             boundSubject: subject,
             accountID: accountID,
             hostGate: acctEngine.syncGate,

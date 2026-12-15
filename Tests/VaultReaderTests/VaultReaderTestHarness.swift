@@ -349,8 +349,6 @@ struct VaultReaderTestFixture {
         archivedDate: Date? = nil
     ) async throws {
         let keyToUse = organizationKey ?? userKey
-        let blindKey = try BlindIndexKey(derivingFrom: userKey)
-        defer { blindKey.erase() }
 
         let encName = try SymmetricCrypto.encrypt(name, using: keyToUse)
         let encURIs: [LoginUriModel]? = try uris.isEmpty ? nil : uris.map { entry in

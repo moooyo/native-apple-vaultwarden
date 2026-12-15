@@ -161,7 +161,6 @@ struct LiveVaultwardenIntegrationTests {
         #expect(textSend.hasPassword)
         _ = try await harness.container.sync(accountID: account.id, forceFullSync: true)
         #expect(try await harness.database.cipher(id: createdLogin.id, accountID: account.id)?.folderID == renamedFolder.id)
-        #expect(try await harness.database.cachedSend(id: textSend.id, accountID: account.id)?.id == textSend.id)
         let published = try #require(try await harness.container.listSends(accountID: account.id).first { $0.id == textSend.id })
         #expect(published.hasConfirmedShareLink)
         let clearedPasswordSend = try await harness.container.removeSendPassword(

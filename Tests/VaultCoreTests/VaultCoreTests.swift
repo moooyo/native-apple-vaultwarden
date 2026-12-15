@@ -217,17 +217,10 @@ struct VaultCoreTests {
         let activeCodes = try await harness.container.activeTOTPCodes(accountID: info.id, at: fixedDate)
         #expect(activeCodes == [totp])
 
-        // Legacy per-item key upgrade.
-        let upgrade = try await harness.container.upgradeLegacyCipherKeys(accountID: info.id)
-        #expect(upgrade.upgradedCount == 1)
-        #expect(upgrade.stoppedEarly == false)
-        let upgradedDetail = try await harness.container.cipherDetail(accountID: info.id, cipherID: "cipher-bank")
-        #expect(upgradedDetail.usesPerItemKey == true)
-
-        // Sync once to advance local revision watermark after the server-side key upgrade.
+        // Sync once to advance local revision watermark after the CRUD mutations above.
         _ = try await harness.container.sync(accountID: info.id, forceFullSync: false)
 
-        // Lock closes the UserKey-encrypted search index DB, locks keyring, and emits VaultSessionEvent.locked.
+        // Lock closes the in-memory search index, locks keyring, and emits VaultSessionEvent.locked.
         await harness.container.lock(accountID: info.id)
         #expect(await harness.container.hasLoadedInMemoryIndex(accountID: info.id) == false)
 

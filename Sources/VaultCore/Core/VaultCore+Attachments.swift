@@ -113,7 +113,7 @@ extension VaultContainer {
         let maximumBytes = configuration.maximumSendFileBytes
         let encryptedByteCount: Int
         do {
-            encryptedByteCount = try await computePool.run(budget: .fileIO, accountID: accountID) {
+            encryptedByteCount = try await computePool.run {
                 let inputHandle = try FileHandle(forReadingFrom: fileURL)
                 defer { try? inputHandle.close() }
                 let outputHandle = try FileHandle(forWritingTo: encryptedTempURL)
@@ -307,7 +307,7 @@ extension VaultContainer {
         let allowLegacyType0 = (encAttachmentKey == nil)
         let sendableDecrypted = AttachmentSendableFileHandle(handle: decryptedHandle)
         do {
-            _ = try await computePool.run(budget: .fileIO, accountID: accountID) {
+            _ = try await computePool.run {
                 let inputHandle = try FileHandle(forReadingFrom: encryptedTempURL)
                 defer { try? inputHandle.close() }
                 return try SendCryptography.readDecryptedFile(

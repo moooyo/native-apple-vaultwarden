@@ -45,9 +45,6 @@ private actor UIStubCoreService: VaultCoreServicing {
     var recordedSecrets: [String] = []
     var clearedHistoryAccountIDs: [String] = []
 
-    var upgradeSummary = CipherKeyUpgradeSummary(upgradedCount: 3, skippedCount: 1, stoppedEarly: false)
-    var upgradeError: Error?
-
     var importSummary = TransferImportSummary(
         importedFolderCount: 2,
         importedCipherCount: 14,
@@ -73,11 +70,6 @@ private actor UIStubCoreService: VaultCoreServicing {
         name: "Saved Item",
         revisionDate: Date(timeIntervalSince1970: 1_760_000_000)
     )
-
-    func setUpgradeResult(_ summary: CipherKeyUpgradeSummary, error: Error? = nil) {
-        upgradeSummary = summary
-        upgradeError = error
-    }
 
     // MARK: VaultSessionServicing
 
@@ -306,13 +298,6 @@ private actor UIStubCoreService: VaultCoreServicing {
     ) async throws -> TransferExportPayload {
         exportCalls.append((accountID, masterPassword, format, exportPassword))
         return exportPayload
-    }
-
-    func upgradeLegacyCipherKeys(accountID: String) async throws -> CipherKeyUpgradeSummary {
-        if let upgradeError {
-            throw upgradeError
-        }
-        return upgradeSummary
     }
 
     func generatorHistory(accountID: String) async throws -> [GeneratorHistoryItem] {
