@@ -22,6 +22,11 @@ public enum UsernameStrategy: String, Codable, Sendable, Equatable, Hashable, Ca
 @MainActor
 @Observable
 public final class GeneratorViewModel {
+    public static let passwordLengthRange: ClosedRange<Int> = PasswordGenerator.validLengthRange.lowerBound...64
+    public static let passphraseWordCountRange: ClosedRange<Int> = PassphraseGenerator.validWordCountRange
+    public static let usernameRandomLengthRange: ClosedRange<Int> = UsernameGenerator.validRandomLengthRange
+    public static let usernameDigitCountRange: ClosedRange<Int> = UsernameGenerator.validDigitCountRange
+
     public var mode: GeneratorMode = .password
     public var passwordOptions: PasswordOptions = PasswordOptions() {
         didSet {

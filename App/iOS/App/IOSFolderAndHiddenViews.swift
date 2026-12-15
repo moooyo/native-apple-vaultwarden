@@ -48,7 +48,11 @@ struct IOSFolderDetailView: View {
         self.onRenameFolder = onRenameFolder
         self.onDeleteFolder = onDeleteFolder
         self.onMutated = onMutated
-        let model = VaultListViewModel(core: core, dispatcher: dispatcher)
+        let model = VaultListViewModel(
+            core: core,
+            overviewStore: vaultListModel.overviewStore,
+            dispatcher: dispatcher
+        )
         model.sortOrder = vaultListModel.sortOrder
         model.applyFilters(scope: .active, typeFilter: nil, folderFilter: folderID)
         _folderModel = State(initialValue: model)
@@ -236,6 +240,7 @@ struct IOSHiddenItemsView: View {
 
     init(
         core: any VaultCoreServicing,
+        overviewStore: VaultOverviewStore? = nil,
         dispatcher: VaultEventDispatcher? = nil,
         accountID: String,
         scope: VaultScope,
@@ -258,11 +263,19 @@ struct IOSHiddenItemsView: View {
         self.revisionToken = revisionToken
         self.onSelectCipher = onSelectCipher
         self.onMutated = onMutated
-        let model = VaultListViewModel(core: core, dispatcher: dispatcher)
+        let model = VaultListViewModel(
+            core: core,
+            overviewStore: overviewStore,
+            dispatcher: dispatcher
+        )
         model.scope = scope
         _viewModel = State(initialValue: model)
 
-        let archModel = VaultListViewModel(core: core, dispatcher: dispatcher)
+        let archModel = VaultListViewModel(
+            core: core,
+            overviewStore: overviewStore,
+            dispatcher: dispatcher
+        )
         archModel.scope = .archived
         _archivedViewModel = State(initialValue: archModel)
     }

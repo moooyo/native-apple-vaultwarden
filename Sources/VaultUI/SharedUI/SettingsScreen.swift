@@ -126,8 +126,9 @@ public struct SettingsScreen: View {
             await settingsModel.loadStatus(for: account)
             await syncModel.loadStatus(accountID: account.id)
             if case .unlocked(let unlockedAccount) = sessionModel.phase, unlockedAccount.id == account.id {
-                await settingsModel.loadPendingDeviceApprovals(accountID: account.id)
-                await settingsModel.loadTwoFactorProviders(accountID: account.id)
+                settingsModel.deviceApprovals.observe(accountID: account.id, via: sessionModel.dispatcher)
+                await settingsModel.deviceApprovals.loadPendingDeviceApprovals(accountID: account.id)
+                await settingsModel.accountSecurity.loadTwoFactorProviders(accountID: account.id)
             } else {
                 settingsModel.clearTransientSessionState()
                 showDeviceApprovalsSheet = false
@@ -143,15 +144,6 @@ public struct SettingsScreen: View {
             showChangeMasterPasswordSheet = false
             showKDFSettingsSheet = false
             showHomelabNetworkSheet = false
-        }
-        .onChange(of: sessionModel.deviceApprovalRevision) { _, _ in
-            guard case .unlocked(let unlockedAccount) = sessionModel.phase,
-                  unlockedAccount.id == account.id else {
-                return
-            }
-            Task {
-                await settingsModel.loadPendingDeviceApprovals(accountID: account.id)
-            }
         }
         .sheet(isPresented: $showDeviceApprovalsSheet) {
             deviceApprovalsSheet

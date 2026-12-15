@@ -16,6 +16,10 @@ struct TwoFactorManagementSheet: View {
     let account: AccountInfo
     let onDismiss: () -> Void
 
+    private var accountSecurity: AccountSecurityViewModel {
+        settingsModel.accountSecurity
+    }
+
     private enum PendingPasswordAction: Identifiable {
         case beginAuthenticatorSetup
         case disableProvider(TwoFactorProvider)
@@ -47,13 +51,13 @@ struct TwoFactorManagementSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                if let error = settingsModel.twoFactorErrorMessage {
+                if let error = accountSecurity.twoFactorErrorMessage {
                     Section {
                         ErrorBannerView(message: error)
                     }
                 }
 
-                if let setup = settingsModel.activeAuthenticatorSetup {
+                if let setup = accountSecurity.activeAuthenticatorSetup {
                     authenticatorSetupSection(setup: setup)
                 }
 
@@ -77,12 +81,12 @@ struct TwoFactorManagementSheet: View {
                 ToolbarItem(placement: .primaryAction) {
                     Button {
                         Task {
-                            await settingsModel.loadTwoFactorProviders(accountID: account.id)
+                            await accountSecurity.loadTwoFactorProviders(accountID: account.id)
                         }
                     } label: {
                         Image(systemName: "arrow.clockwise")
                     }
-                    .disabled(settingsModel.isLoadingTwoFactorProviders || settingsModel.isMutatingTwoFactor)
+                    .disabled(accountSecurity.isLoadingTwoFactorProviders || accountSecurity.isMutatingTwoFactor)
                     .accessibilityLabel(Text("Refresh", bundle: .module))
                 }
             }
@@ -97,9 +101,9 @@ struct TwoFactorManagementSheet: View {
                 )
             }
             .task(id: account.id) {
-                await settingsModel.loadTwoFactorProviders(accountID: account.id)
+                await accountSecurity.loadTwoFactorProviders(accountID: account.id)
             }
-            .onChange(of: settingsModel.activeAuthenticatorSetup?.otpauthURI) { _, newURI in
+            .onChange(of: accountSecurity.activeAuthenticatorSetup?.otpauthURI) { _, newURI in
                 if let newURI {
                     if cachedQRURI != newURI {
                         cachedQRURI = newURI
@@ -131,7 +135,7 @@ struct TwoFactorManagementSheet: View {
 
     private var providersSection: some View {
         Section {
-            if settingsModel.isLoadingTwoFactorProviders && settingsModel.twoFactorProviders.isEmpty {
+            if accountSecurity.isLoadingTwoFactorProviders && accountSecurity.twoFactorProviders.isEmpty {
                 HStack(spacing: VaultTokens.Spacing.sm) {
                     ProgressView()
                         .controlSize(.small)
@@ -140,7 +144,7 @@ struct TwoFactorManagementSheet: View {
                         .foregroundStyle(.secondary)
                 }
             } else {
-                ForEach(settingsModel.twoFactorProviders) { status in
+                ForEach(accountSecurity.twoFactorProviders) { status in
                     HStack(spacing: VaultTokens.Spacing.sm) {
                         Image(systemName: iconName(for: status.provider))
                             .foregroundStyle(status.enabled ? Color.accentColor : Color.secondary)
@@ -168,7 +172,7 @@ struct TwoFactorManagementSheet: View {
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
-                            .disabled(settingsModel.isMutatingTwoFactor)
+                            .disabled(accountSecurity.isMutatingTwoFactor)
                         } else if status.provider == .authenticator {
                             Button {
                                 pendingPasswordAction = .beginAuthenticatorSetup
@@ -177,7 +181,7 @@ struct TwoFactorManagementSheet: View {
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
-                            .disabled(settingsModel.isMutatingTwoFactor || settingsModel.activeAuthenticatorSetup != nil)
+                            .disabled(accountSecurity.isMutatingTwoFactor || accountSecurity.activeAuthenticatorSetup != nil)
                         }
                     }
                     .padding(.vertical, 2)
@@ -267,18 +271,18 @@ struct TwoFactorManagementSheet: View {
                     Button(role: .cancel) {
                         verifiedSetupPassword = nil
                         verificationCode = ""
-                        settingsModel.clearTwoFactorSecrets()
+                        accountSecurity.clearTwoFactorSecrets()
                     } label: {
                         Text("Cancel", bundle: .module)
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
-                    .disabled(settingsModel.isMutatingTwoFactor)
+                    .disabled(accountSecurity.isMutatingTwoFactor)
 
                     Button {
                         confirmEnableAuthenticator()
                     } label: {
-                        if settingsModel.isMutatingTwoFactor {
+                        if accountSecurity.isMutatingTwoFactor {
                             ProgressView()
                                 .controlSize(.small)
                                 .frame(maxWidth: .infinity)
@@ -288,7 +292,7 @@ struct TwoFactorManagementSheet: View {
                         }
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(!isCodeReady || settingsModel.isMutatingTwoFactor || verifiedSetupPassword == nil)
+                    .disabled(!isCodeReady || accountSecurity.isMutatingTwoFactor || verifiedSetupPassword == nil)
                 }
             }
             .frame(maxWidth: .infinity)
@@ -300,7 +304,7 @@ struct TwoFactorManagementSheet: View {
 
     private var recoveryCodeSection: some View {
         Section {
-            if let code = settingsModel.revealedRecoveryCode {
+            if let code = accountSecurity.revealedRecoveryCode {
                 VStack(alignment: .leading, spacing: VaultTokens.Spacing.sm) {
                     HStack {
                         Text(code)
@@ -325,7 +329,7 @@ struct TwoFactorManagementSheet: View {
                     }
 
                     Button {
-                        settingsModel.clearRecoveryCode()
+                        accountSecurity.clearRecoveryCode()
                     } label: {
                         Text("Hide Recovery Code", bundle: .module)
                             .font(VaultTokens.Typography.footnote)
@@ -351,7 +355,7 @@ struct TwoFactorManagementSheet: View {
                     }
                 }
                 .buttonStyle(.plain)
-                .disabled(settingsModel.isMutatingTwoFactor)
+                .disabled(accountSecurity.isMutatingTwoFactor)
             }
         } header: {
             Text("Recovery Code", bundle: .module)
@@ -369,12 +373,12 @@ struct TwoFactorManagementSheet: View {
         let capturedLifecycle = sheetLifecycleGeneration
         switch action {
         case .beginAuthenticatorSetup:
-            let setup = try await settingsModel.beginAuthenticatorTwoFactorSetup(
+            let setup = try await accountSecurity.beginAuthenticatorTwoFactorSetup(
                 accountID: account.id,
                 masterPassword: password
             )
             guard sheetLifecycleGeneration == capturedLifecycle,
-                  settingsModel.activeAuthenticatorSetup?.otpauthURI == setup.otpauthURI else {
+                  accountSecurity.activeAuthenticatorSetup?.otpauthURI == setup.otpauthURI else {
                 return
             }
             cachedQRURI = setup.otpauthURI
@@ -383,7 +387,7 @@ struct TwoFactorManagementSheet: View {
             verificationCode = ""
             pendingPasswordAction = nil
         case .disableProvider(let provider):
-            try await settingsModel.disableTwoFactorProvider(
+            try await accountSecurity.disableTwoFactorProvider(
                 accountID: account.id,
                 provider: provider,
                 masterPassword: password
@@ -391,7 +395,7 @@ struct TwoFactorManagementSheet: View {
             guard sheetLifecycleGeneration == capturedLifecycle else { return }
             pendingPasswordAction = nil
         case .viewRecoveryCode:
-            _ = try await settingsModel.loadTwoFactorRecoveryCode(
+            _ = try await accountSecurity.loadTwoFactorRecoveryCode(
                 accountID: account.id,
                 masterPassword: password
             )
@@ -406,7 +410,7 @@ struct TwoFactorManagementSheet: View {
         let capturedLifecycle = sheetLifecycleGeneration
         Task {
             do {
-                try await settingsModel.enableAuthenticatorTwoFactor(
+                try await accountSecurity.enableAuthenticatorTwoFactor(
                     accountID: account.id,
                     masterPassword: password,
                     verificationCode: code
@@ -415,7 +419,7 @@ struct TwoFactorManagementSheet: View {
                 verifiedSetupPassword = nil
                 verificationCode = ""
             } catch {
-                // `settingsModel.twoFactorErrorMessage` already surfaces the failure inline.
+                // `accountSecurity.twoFactorErrorMessage` already surfaces the failure inline.
             }
         }
     }
@@ -427,7 +431,7 @@ struct TwoFactorManagementSheet: View {
         verificationCode = ""
         cachedQRURI = nil
         cachedQRImage = nil
-        settingsModel.clearTwoFactorSecrets()
+        accountSecurity.clearTwoFactorSecrets()
     }
 
     private func iconName(for provider: TwoFactorProvider) -> String {

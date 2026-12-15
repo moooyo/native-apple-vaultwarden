@@ -297,13 +297,13 @@ extension SettingsScreen {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Homelab Networking", bundle: .module)
                             .foregroundStyle(.primary)
-                        Text(homelabSummaryText(settingsModel.homelabConfig))
+                        Text(homelabSummaryText(settingsModel.homelab.homelabConfig))
                             .font(VaultTokens.Typography.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(2)
                     }
                     Spacer()
-                    if settingsModel.homelabConfig.hasCustomConfiguration {
+                    if settingsModel.homelab.homelabConfig.hasCustomConfiguration {
                         StatusPillBadge(
                             text: Text("Configured", bundle: .module),
                             tint: VaultTokens.Colors.strong
@@ -423,22 +423,24 @@ extension SettingsScreen {
 
             if case .unlocked(let unlockedAccount) = sessionModel.phase,
                unlockedAccount.id == account.id {
+                let deviceApprovals = settingsModel.deviceApprovals
+                let accountSecurity = settingsModel.accountSecurity
                 Button {
                     showDeviceApprovalsSheet = true
                     Task {
-                        await settingsModel.loadPendingDeviceApprovals(accountID: account.id)
+                        await deviceApprovals.loadPendingDeviceApprovals(accountID: account.id)
                     }
                 } label: {
                     HStack {
                         Text("Pending Login Requests", bundle: .module)
                             .foregroundStyle(.primary)
                         Spacer()
-                        if settingsModel.isLoadingDeviceApprovals {
+                        if deviceApprovals.isLoadingDeviceApprovals {
                             ProgressView()
                                 .controlSize(.small)
-                        } else if !settingsModel.pendingDeviceApprovals.isEmpty {
+                        } else if !deviceApprovals.pendingDeviceApprovals.isEmpty {
                             StatusPillBadge(
-                                text: Text("\(settingsModel.pendingDeviceApprovals.count)"),
+                                text: Text("\(deviceApprovals.pendingDeviceApprovals.count)"),
                                 tint: .orange
                             )
                         } else {
@@ -459,10 +461,10 @@ extension SettingsScreen {
                         Text("Two-Step Verification", bundle: .module)
                             .foregroundStyle(.primary)
                         Spacer()
-                        if settingsModel.isLoadingTwoFactorProviders && settingsModel.twoFactorProviders.isEmpty {
+                        if accountSecurity.isLoadingTwoFactorProviders && accountSecurity.twoFactorProviders.isEmpty {
                             ProgressView()
                                 .controlSize(.small)
-                        } else if settingsModel.hasEnabledTwoFactorProvider {
+                        } else if accountSecurity.hasEnabledTwoFactorProvider {
                             StatusPillBadge(
                                 text: Text("Enabled", bundle: .module),
                                 tint: VaultTokens.Colors.strong
@@ -522,9 +524,10 @@ extension SettingsScreen {
     }
 
     var deviceApprovalsSheet: some View {
-        NavigationStack {
+        let deviceApprovals = settingsModel.deviceApprovals
+        return NavigationStack {
             Group {
-                if settingsModel.isLoadingDeviceApprovals && settingsModel.pendingDeviceApprovals.isEmpty {
+                if deviceApprovals.isLoadingDeviceApprovals && deviceApprovals.pendingDeviceApprovals.isEmpty {
                     VStack(spacing: VaultTokens.Spacing.md) {
                         ProgressView()
                         Text("Checking pending login requests…", bundle: .module)
@@ -532,9 +535,9 @@ extension SettingsScreen {
                             .foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if settingsModel.pendingDeviceApprovals.isEmpty {
+                } else if deviceApprovals.pendingDeviceApprovals.isEmpty {
                     VStack(spacing: VaultTokens.Spacing.md) {
-                        if let error = settingsModel.errorMessage {
+                        if let error = deviceApprovals.errorMessage ?? settingsModel.errorMessage {
                             ErrorBannerView(message: error)
                                 .padding(.horizontal, VaultTokens.Spacing.lg)
                                 .padding(.top, VaultTokens.Spacing.md)
@@ -551,12 +554,12 @@ extension SettingsScreen {
                     }
                 } else {
                     List {
-                        if let error = settingsModel.errorMessage {
+                        if let error = deviceApprovals.errorMessage ?? settingsModel.errorMessage {
                             Section {
                                 ErrorBannerView(message: error)
                             }
                         }
-                        ForEach(settingsModel.pendingDeviceApprovals) { request in
+                        ForEach(deviceApprovals.pendingDeviceApprovals) { request in
                             VStack(alignment: .leading, spacing: VaultTokens.Spacing.sm) {
                                 HStack {
                                     Text(request.requestDeviceType ?? "Unknown Device")
@@ -598,7 +601,7 @@ extension SettingsScreen {
                                 HStack(spacing: VaultTokens.Spacing.sm) {
                                     Button(role: .destructive) {
                                         Task {
-                                            try? await settingsModel.respondToDeviceApproval(
+                                            try? await deviceApprovals.respondToDeviceApproval(
                                                 accountID: account.id,
                                                 requestID: request.id,
                                                 approve: false
@@ -609,11 +612,11 @@ extension SettingsScreen {
                                             .frame(maxWidth: .infinity)
                                     }
                                     .buttonStyle(.bordered)
-                                    .disabled(settingsModel.respondingDeviceApprovalID != nil)
+                                    .disabled(deviceApprovals.respondingDeviceApprovalID != nil)
 
                                     Button {
                                         Task {
-                                            try? await settingsModel.respondToDeviceApproval(
+                                            try? await deviceApprovals.respondToDeviceApproval(
                                                 accountID: account.id,
                                                 requestID: request.id,
                                                 approve: true,
@@ -621,7 +624,7 @@ extension SettingsScreen {
                                             )
                                         }
                                     } label: {
-                                        if settingsModel.respondingDeviceApprovalID == request.id {
+                                        if deviceApprovals.respondingDeviceApprovalID == request.id {
                                             ProgressView()
                                                 .controlSize(.small)
                                                 .frame(maxWidth: .infinity)
@@ -631,7 +634,7 @@ extension SettingsScreen {
                                         }
                                     }
                                     .buttonStyle(.borderedProminent)
-                                    .disabled(settingsModel.respondingDeviceApprovalID != nil)
+                                    .disabled(deviceApprovals.respondingDeviceApprovalID != nil)
                                 }
                             }
                             .padding(.vertical, VaultTokens.Spacing.xs)
@@ -651,12 +654,12 @@ extension SettingsScreen {
                 ToolbarItem(placement: .primaryAction) {
                     Button {
                         Task {
-                            await settingsModel.loadPendingDeviceApprovals(accountID: account.id)
+                            await deviceApprovals.loadPendingDeviceApprovals(accountID: account.id)
                         }
                     } label: {
                         Image(systemName: "arrow.clockwise")
                     }
-                    .disabled(settingsModel.isLoadingDeviceApprovals)
+                    .disabled(deviceApprovals.isLoadingDeviceApprovals)
                     .accessibilityLabel(Text("Refresh", bundle: .module))
                 }
             }

@@ -208,7 +208,6 @@ struct MacVaultListColumnView: View {
                 Task {
                     let result = await appState.vaultListModel.bulkRestore(accountID: account.id, cipherIDs: ids)
                     clearDetailIfAffected(ids)
-                    await appState.refreshRecentActiveSummaries(accountID: account.id)
                     appState.showResultToast(macBulkToast(appState: appState, action: .restored, result: result))
                 }
             }
@@ -222,7 +221,6 @@ struct MacVaultListColumnView: View {
                             cipherIDs: ids,
                             folderID: nil
                         )
-                        await appState.refreshRecentActiveSummaries(accountID: account.id)
                         appState.showResultToast(macBulkToast(appState: appState, action: .moved, result: result))
                     }
                 }
@@ -237,7 +235,6 @@ struct MacVaultListColumnView: View {
                                     cipherIDs: ids,
                                     folderID: folder.id
                                 )
-                                await appState.refreshRecentActiveSummaries(accountID: account.id)
                                 appState.showResultToast(macBulkToast(appState: appState, action: .moved, result: result))
                             }
                         }
@@ -252,7 +249,6 @@ struct MacVaultListColumnView: View {
                     Task {
                         let result = await appState.vaultListModel.bulkUnarchive(accountID: account.id, cipherIDs: ids)
                         clearDetailIfAffected(ids)
-                        await appState.refreshRecentActiveSummaries(accountID: account.id)
                         appState.showResultToast(macBulkToast(appState: appState, action: .unarchived, result: result))
                     }
                 }
@@ -262,7 +258,6 @@ struct MacVaultListColumnView: View {
                     Task {
                         let result = await appState.vaultListModel.bulkArchive(accountID: account.id, cipherIDs: ids)
                         clearDetailIfAffected(ids)
-                        await appState.refreshRecentActiveSummaries(accountID: account.id)
                         appState.showResultToast(macBulkToast(appState: appState, action: .archived, result: result))
                     }
                 }
@@ -275,7 +270,6 @@ struct MacVaultListColumnView: View {
                 Task {
                     let result = await appState.vaultListModel.bulkTrash(accountID: account.id, cipherIDs: ids)
                     clearDetailIfAffected(ids)
-                    await appState.refreshRecentActiveSummaries(accountID: account.id)
                     appState.showResultToast(macBulkToast(appState: appState, action: .trashed, result: result))
                 }
             }
@@ -299,7 +293,6 @@ struct MacVaultListColumnView: View {
                             accountID: account.id,
                             cipherID: summary.id
                         )
-                        await appState.refreshRecentActiveSummaries(accountID: account.id)
                         if appState.itemDetailModel.cipherID == summary.id {
                             appState.itemDetailModel.clear()
                         }
@@ -383,7 +376,6 @@ struct MacVaultListColumnView: View {
                             accountID: account.id,
                             cipherID: summary.id
                         )
-                        await appState.refreshRecentActiveSummaries(accountID: account.id)
                     } catch {
                         appState.showResultToast(error.localizedDescription)
                     }
@@ -407,7 +399,6 @@ struct MacVaultListColumnView: View {
                             accountID: account.id,
                             cipherID: summary.id
                         )
-                        await appState.refreshRecentActiveSummaries(accountID: account.id)
                         if appState.itemDetailModel.cipherID == summary.id {
                             appState.itemDetailModel.clear()
                         }
@@ -425,7 +416,6 @@ struct MacVaultListColumnView: View {
                                 accountID: account.id,
                                 cipherID: summary.id
                             )
-                            await appState.refreshRecentActiveSummaries(accountID: account.id)
                             if appState.itemDetailModel.cipherID == summary.id {
                                 appState.itemDetailModel.clear()
                             }
@@ -442,7 +432,6 @@ struct MacVaultListColumnView: View {
                                 accountID: account.id,
                                 cipherID: summary.id
                             )
-                            await appState.refreshRecentActiveSummaries(accountID: account.id)
                             if appState.itemDetailModel.cipherID == summary.id {
                                 appState.itemDetailModel.clear()
                             }
@@ -544,7 +533,6 @@ struct MacVaultDetailColumnView: View {
                                     accountID: account.id,
                                     cipherID: selectedID
                                 )
-                                await appState.refreshRecentActiveSummaries(accountID: account.id)
                                 if appState.itemDetailModel.cipherID == selectedID {
                                     appState.itemDetailModel.clear()
                                 }
@@ -567,7 +555,6 @@ struct MacVaultDetailColumnView: View {
                                         cipherID: selectedID
                                     )
                                 }
-                                await appState.refreshRecentActiveSummaries(accountID: account.id)
                                 if appState.itemDetailModel.cipherID == selectedID {
                                     appState.itemDetailModel.clear()
                                 }
@@ -583,7 +570,6 @@ struct MacVaultDetailColumnView: View {
                                     accountID: account.id,
                                     cipherID: selectedID
                                 )
-                                await appState.refreshRecentActiveSummaries(accountID: account.id)
                             } catch {
                                 appState.showResultToast(error.localizedDescription)
                             }
@@ -596,7 +582,6 @@ struct MacVaultDetailColumnView: View {
                                     accountID: account.id,
                                     cipherID: selectedID
                                 )
-                                await appState.refreshRecentActiveSummaries(accountID: account.id)
                                 if appState.itemDetailModel.cipherID == selectedID {
                                     appState.itemDetailModel.clear()
                                 }
@@ -632,13 +617,11 @@ struct MacVaultDetailColumnView: View {
                             )
                             appState.vaultListModel.selectedCipherID = cloned.id
                             appState.vaultListModel.selectedCipherIDs = [cloned.id]
-                            await appState.refreshRecentActiveSummaries(accountID: account.id)
                         }
                     },
                     onPasskeyDeleted: {
                         Task {
                             await appState.vaultListModel.load(accountID: account.id)
-                            await appState.refreshRecentActiveSummaries(accountID: account.id)
                         }
                     }
                 )
@@ -694,7 +677,6 @@ private struct MacBulkSelectionDetailView: View {
                                     cipherIDs: selectedIDs
                                 )
                                 clearDetailIfAffected(selectedIDs)
-                                await appState.refreshRecentActiveSummaries(accountID: account.id)
                                 appState.showResultToast(macBulkToast(appState: appState, action: .restored, result: result))
                             }
                         } label: {
@@ -747,7 +729,6 @@ private struct MacBulkSelectionDetailView: View {
                                     clearDetailIfAffected(selectedIDs)
                                     appState.showResultToast(macBulkToast(appState: appState, action: .archived, result: result))
                                 }
-                                await appState.refreshRecentActiveSummaries(accountID: account.id)
                             }
                         } label: {
                             Label(
@@ -765,7 +746,6 @@ private struct MacBulkSelectionDetailView: View {
                                     cipherIDs: selectedIDs
                                 )
                                 clearDetailIfAffected(selectedIDs)
-                                await appState.refreshRecentActiveSummaries(accountID: account.id)
                                 appState.showResultToast(macBulkToast(appState: appState, action: .trashed, result: result))
                             }
                         } label: {
@@ -795,7 +775,6 @@ private struct MacBulkSelectionDetailView: View {
                         cipherIDs: ids
                     )
                     clearDetailIfAffected(ids)
-                    await appState.refreshRecentActiveSummaries(accountID: account.id)
                     appState.showResultToast(macBulkToast(appState: appState, action: .deletedPermanently, result: result))
                 }
             }
@@ -819,7 +798,6 @@ private struct MacBulkSelectionDetailView: View {
                 cipherIDs: ids,
                 folderID: folderID
             )
-            await appState.refreshRecentActiveSummaries(accountID: account.id)
             appState.showResultToast(macBulkToast(appState: appState, action: .moved, result: result))
         }
     }

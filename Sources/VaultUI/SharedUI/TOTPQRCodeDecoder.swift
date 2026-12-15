@@ -40,6 +40,18 @@ public enum TOTPQRCodeDecoder: Sendable {
     public static let maximumSourcePixels: Int64 = 64_000_000
     public static let maximumPayloadCharacters: Int = 2048
 
+    /// Validates any user-entered or scanned TOTP seed (raw Base32 secret, `otpauth://` URI,
+    /// or `steam://` URI) via `TOTP.parse(_:)`.
+    ///
+    /// Serves as the single TOTP parsing/validation seam inside `VaultUI`.
+    public static func validateSeed(_ raw: String) throws -> TOTPConfiguration {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= maximumPayloadCharacters else {
+            throw TOTPQRCodeError.invalidTOTPURI("Authenticator key is empty or too long.")
+        }
+        return try TOTP.parse(trimmed)
+    }
+
     /// Validates a raw scanned QR payload string, requiring an `otpauth://` or `steam://` URI
     /// that parses cleanly via `TOTP.parse(_:)`.
     public static func validateScannedPayload(
@@ -56,7 +68,7 @@ public enum TOTPQRCodeDecoder: Sendable {
         }
 
         do {
-            let configuration = try TOTP.parse(trimmed)
+            let configuration = try validateSeed(trimmed)
             return (uri: trimmed, configuration: configuration)
         } catch {
             throw TOTPQRCodeError.invalidTOTPURI(error.localizedDescription)

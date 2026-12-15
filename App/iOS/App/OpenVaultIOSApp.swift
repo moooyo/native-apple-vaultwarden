@@ -289,6 +289,7 @@ private struct IOSRootView: View {
             }
         } else if let coreService = root.coreService,
                   let sessionModel = root.sessionModel,
+                  let overviewStore = root.overviewStore,
                   let settingsModel = root.settingsModel,
                   let generatorModel = root.generatorModel,
                   let transferModel = root.transferModel,
@@ -298,6 +299,7 @@ private struct IOSRootView: View {
                 core: coreService,
                 scenePlatformBridge: platformBridge,
                 sessionModel: sessionModel,
+                overviewStore: overviewStore,
                 settingsModel: settingsModel,
                 generatorModel: generatorModel,
                 transferModel: transferModel,
@@ -357,6 +359,7 @@ private struct IOSSessionRouterView: View {
     let core: any VaultCoreServicing
     let scenePlatformBridge: IOSPlatformBridge
     let sessionModel: AppSessionViewModel
+    let overviewStore: VaultOverviewStore
     let settingsModel: SettingsViewModel
     let generatorModel: GeneratorViewModel
     let transferModel: TransferViewModel
@@ -373,6 +376,7 @@ private struct IOSSessionRouterView: View {
         core: any VaultCoreServicing,
         scenePlatformBridge: IOSPlatformBridge,
         sessionModel: AppSessionViewModel,
+        overviewStore: VaultOverviewStore,
         settingsModel: SettingsViewModel,
         generatorModel: GeneratorViewModel,
         transferModel: TransferViewModel,
@@ -382,6 +386,7 @@ private struct IOSSessionRouterView: View {
         self.core = core
         self.scenePlatformBridge = scenePlatformBridge
         self.sessionModel = sessionModel
+        self.overviewStore = overviewStore
         self.settingsModel = settingsModel
         self.generatorModel = generatorModel
         self.transferModel = transferModel
@@ -446,6 +451,7 @@ private struct IOSSessionRouterView: View {
                     core: core,
                     account: account,
                     sessionModel: sessionModel,
+                    overviewStore: overviewStore,
                     settingsModel: settingsModel,
                     generatorModel: generatorModel,
                     transferModel: transferModel,

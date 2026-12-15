@@ -16,8 +16,8 @@ struct HomelabNetworkSheet: View {
     @Environment(\.locale) private var locale
 
     private enum Mode {
-        case accountSettings(settingsModel: SettingsViewModel, account: AccountInfo)
-        case preLogin(loginViewModel: LoginViewModel)
+        case accountSettings(homelabModel: HomelabNetworkViewModel, account: AccountInfo)
+        case preLogin(homelabModel: HomelabNetworkViewModel)
     }
 
     private let mode: Mode
@@ -53,7 +53,7 @@ struct HomelabNetworkSheet: View {
         account: AccountInfo,
         onDismiss: @escaping () -> Void
     ) {
-        self.mode = .accountSettings(settingsModel: settingsModel, account: account)
+        self.mode = .accountSettings(homelabModel: settingsModel.homelab, account: account)
         self.onDismiss = onDismiss
     }
 
@@ -62,7 +62,7 @@ struct HomelabNetworkSheet: View {
         loginViewModel: LoginViewModel,
         onDismiss: @escaping () -> Void
     ) {
-        self.mode = .preLogin(loginViewModel: loginViewModel)
+        self.mode = .preLogin(homelabModel: loginViewModel.homelab)
         self.onDismiss = onDismiss
     }
 
@@ -73,17 +73,17 @@ struct HomelabNetworkSheet: View {
 
     private var currentConfig: HomelabNetworkConfig {
         switch mode {
-        case .accountSettings(let settingsModel, _):
-            return settingsModel.homelabConfig
-        case .preLogin(let loginViewModel):
-            return loginViewModel.homelabNetworkConfig
+        case .accountSettings(let homelabModel, _):
+            return homelabModel.homelabConfig
+        case .preLogin(let homelabModel):
+            return homelabModel.stagedNetworkConfig
         }
     }
 
     private var externalErrorMessage: String? {
         switch mode {
-        case .accountSettings(let settingsModel, _):
-            return settingsModel.homelabConfigErrorMessage
+        case .accountSettings(let homelabModel, _):
+            return homelabModel.homelabConfigErrorMessage
         case .preLogin:
             return nil
         }
@@ -91,8 +91,8 @@ struct HomelabNetworkSheet: View {
 
     private var isSaving: Bool {
         switch mode {
-        case .accountSettings(let settingsModel, _):
-            return settingsModel.isUpdatingHomelabConfig
+        case .accountSettings(let homelabModel, _):
+            return homelabModel.isUpdatingHomelabConfig
         case .preLogin:
             return false
         }
@@ -422,15 +422,15 @@ struct HomelabNetworkSheet: View {
 
     private func loadInitialDraft() {
         switch mode {
-        case .accountSettings(let settingsModel, _):
-            let current = settingsModel.homelabConfig
+        case .accountSettings(let homelabModel, _):
+            let current = homelabModel.homelabConfig
             identityURL = ""
             apiURL = ""
             pinnedSPKIText = current.pinnedSPKISHA256.joined(separator: "\n")
-        case .preLogin(let loginViewModel):
-            identityURL = loginViewModel.identityURL
-            apiURL = loginViewModel.apiURL
-            pinnedSPKIText = loginViewModel.pinnedSPKISHA256Text
+        case .preLogin(let homelabModel):
+            identityURL = homelabModel.identityURL
+            apiURL = homelabModel.apiURL
+            pinnedSPKIText = homelabModel.pinnedSPKISHA256Text
         }
     }
 
@@ -521,7 +521,7 @@ struct HomelabNetworkSheet: View {
             return
         }
 
-        let pins = LoginViewModel.parseSPKIPins(pinnedSPKIText)
+        let pins = HomelabNetworkViewModel.parseSPKIPins(pinnedSPKIText)
         do {
             try HomelabNetworkValidation.validateSPKIPins(pins)
         } catch let validationError as HomelabNetworkValidationError {
@@ -571,15 +571,15 @@ struct HomelabNetworkSheet: View {
         )
 
         switch mode {
-        case .accountSettings(let settingsModel, let account):
+        case .accountSettings(let homelabModel, let account):
             do {
-                _ = try await settingsModel.updateHomelabConfig(accountID: account.id, patch: patch)
+                _ = try await homelabModel.updateHomelabConfig(accountID: account.id, patch: patch)
                 onDismiss()
             } catch {
                 localError = error.localizedDescription
             }
-        case .preLogin(let loginViewModel):
-            loginViewModel.applyHomelabNetworkConfiguration(
+        case .preLogin(let homelabModel):
+            homelabModel.applyHomelabNetworkConfiguration(
                 identityURL: trimmedIdentity,
                 apiURL: trimmedAPI,
                 patch: patch
