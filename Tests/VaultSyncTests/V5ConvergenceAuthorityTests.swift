@@ -75,7 +75,7 @@ struct V5ConvergenceAuthorityTests {
             }
             if ["folders", "page"].contains(mode) { #expect(try await db.folders(accountID: id).count == 1) }
             try await db.suspendAndClose()
-            try await db.reopen(passphrase: Data(repeating: 0x5A, count: 32))
+            try await db.reopen()
             #expect(try await db.syncState(accountID: id)?.lastRevisionDate == nil)
             let complete = ProfileResponse(id: id, email: "fixture@example.test", key: h.protectedUserKey)
             await h.api.setSyncHandler { _, _, _ in SyncResponse(profile: complete) }

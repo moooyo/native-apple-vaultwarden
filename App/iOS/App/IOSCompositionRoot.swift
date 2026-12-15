@@ -12,7 +12,7 @@ import VaultUI
 
 /// Signed-only composition root for the iOS/iPadOS application shell.
 ///
-/// Composes `HostContainerBootstrap` and `HostSessionCoordinator`, coordinates SQLCipher
+/// Composes `HostContainerBootstrap` and `HostSessionCoordinator`, coordinates SQLite
 /// lifecycle on background entry (`0xdead10cc` prevention), and schedules `BGProcessingTask`
 /// AutoFill inbox draining.
 @MainActor
@@ -34,7 +34,7 @@ final class IOSCompositionRoot {
     private(set) var syncModel: SyncStatusViewModel?
 
     private(set) var bootstrapError: String?
-    /// Remains `false` while no app scene is active or while SQLCipher reopen
+    /// Remains `false` while no app scene is active or while SQLite reopen
     /// and monotonic auto-lock evaluation are still running on foreground return.
     private(set) var foregroundReady: Bool = false
     /// Non-sensitive account-level counts of staged AutoFill inbox files awaiting host import.
@@ -61,10 +61,8 @@ final class IOSCompositionRoot {
     @ObservationIgnored private let logger = Logger(subsystem: "dev.moooyo.openvault", category: "IOSCompositionRoot")
     let clipboard = IOSClipboard()
 
-    @ObservationIgnored private var databaseKeyProvider: DatabaseKeyProvider?
-    @ObservationIgnored private var databaseURL: URL?
     @ObservationIgnored private var isDatabaseSuspended: Bool = false
-    /// Per-window scene phases so multi-window iPad scenes only suspend SQLCipher or
+    /// Per-window scene phases so multi-window iPad scenes only suspend SQLite or
     /// raise the shared foreground gate when ALL windows leave active/foreground state.
     @ObservationIgnored private var scenePhases: [UUID: ScenePhase] = [:]
     @ObservationIgnored private var bootstrapTask: Task<Void, Never>?
@@ -140,7 +138,7 @@ final class IOSCompositionRoot {
 
     // MARK: - Bootstrap
 
-    /// Initializes SQLCipher, Keychain bridge, AutoFill lease, passkey handoff queue,
+    /// Initializes SQLite, Keychain bridge, AutoFill lease, passkey handoff queue,
     /// `VaultContainer`, and all shared ViewModels once. Safe to call repeatedly.
     func bootstrapIfNeeded() async {
         if container != nil {
@@ -175,7 +173,7 @@ final class IOSCompositionRoot {
     /// Tracks scene phase transitions per iPad/iOS window scene.
     ///
     /// When multiple windows are open side-by-side on iPad, closing or backgrounding one
-    /// window must not lock out or suspend SQLCipher underneath another active window.
+    /// window must not lock out or suspend SQLite underneath another active window.
     func updateScenePhase(_ phase: ScenePhase, for sceneID: UUID) {
         scenePhases[sceneID] = phase
 
@@ -205,7 +203,7 @@ final class IOSCompositionRoot {
     }
 
     /// Removes a discarded/closed window scene from lifecycle tracking and suspends
-    /// SQLCipher if no foreground scenes remain.
+    /// SQLite if no foreground scenes remain.
     func removeScene(_ sceneID: UUID) {
         scenePhases.removeValue(forKey: sceneID)
         if !hasActiveScene {
@@ -239,7 +237,7 @@ final class IOSCompositionRoot {
     }
 
     /// Records the monotonic background timestamp and immediately checkpoints and closes
-    /// SQLCipher inside a bounded UIKit background task so iOS never terminates the process
+    /// SQLite inside a bounded UIKit background task so iOS never terminates the process
     /// with `0xdead10cc`.
     func handleEnterBackground() async {
         // Guard against a window returning to foreground before this queued task ran.
@@ -255,21 +253,21 @@ final class IOSCompositionRoot {
         }
 
         let backgroundToken = BackgroundTaskToken()
-        backgroundToken.begin(name: "OpenVault.SuspendSQLCipher")
+        backgroundToken.begin(name: "OpenVault.SuspendSQLite")
         defer { backgroundToken.end() }
 
         // If Auto-Lock is set to `.immediately` on background, enforce lock/sign-out BEFORE
-        // suspending SQLCipher so `VaultKeyring` is wiped and any `.activeAppSession` AutoFill
+        // suspending SQLite so `VaultKeyring` is wiped and any `.activeAppSession` AutoFill
         // lease is revoked immediately instead of surviving in the background.
         await timeoutCoordinator?.handleEnterBackground()
 
         do {
             try await container.suspendForBackground()
             isDatabaseSuspended = true
-            logger.notice("Suspended and closed SQLCipher handle for background entry.")
+            logger.notice("Suspended and closed SQLite handle for background entry.")
         } catch {
             logger.error(
-                "Failed to suspend SQLCipher on background entry: \(LogRedaction.redact(error.localizedDescription), privacy: .public)"
+                "Failed to suspend SQLite on background entry: \(LogRedaction.redact(error.localizedDescription), privacy: .public)"
             )
         }
 
@@ -363,7 +361,7 @@ final class IOSCompositionRoot {
     }
 
     /// Serializes a `BGProcessingTask` onto the shared `lifecycleTask` queue so background
-    /// SQLCipher reopen/close can never race `handleEnterBackground()`, `prepareForeground()`,
+    /// SQLite reopen/close can never race `handleEnterBackground()`, `prepareForeground()`,
     /// or screen-lock enforcement.
     private func enqueueBackgroundInboxDrain(_ handle: BackgroundTaskHandle) {
         let previous = lifecycleTask
@@ -392,19 +390,19 @@ final class IOSCompositionRoot {
             scheduleDecision = result.scheduleDecision
         }
 
-        // Always await SQLCipher suspension BEFORE completing the background task whenever
+        // Always await SQLite suspension BEFORE completing the background task whenever
         // no foreground scene is present so iOS never terminates the process with 0xdead10cc.
         if !hasForegroundScene && !isDatabaseSuspended, let container {
             do {
                 try await container.suspendForBackground()
                 isDatabaseSuspended = true
-                logger.notice("Suspended SQLCipher after background AutoFill inbox drain.")
+                logger.notice("Suspended SQLite after background AutoFill inbox drain.")
             } catch {
                 succeeded = false
                 hasDeferredBackgroundHandoffs = true
                 scheduleDecision = .soon(requiresNetwork: false)
                 logger.error(
-                    "Failed to suspend SQLCipher after background inbox drain: \(LogRedaction.redact(error.localizedDescription), privacy: .public)"
+                    "Failed to suspend SQLite after background inbox drain: \(LogRedaction.redact(error.localizedDescription), privacy: .public)"
                 )
             }
         }
@@ -431,7 +429,7 @@ final class IOSCompositionRoot {
             return (true, .none)
         }
 
-        // Cold background launch: never open SQLCipher or bypass locked VaultKeyring state.
+        // Cold background launch: never open SQLite or bypass locked VaultKeyring state.
         guard let container, let sessionModel else {
             switch Self.stagedInboxFilePresenceInSharedGroup() {
             case .none:
@@ -453,7 +451,7 @@ final class IOSCompositionRoot {
             }
         }
 
-        // Handle locked or signed-out state without unlocking or opening SQLCipher.
+        // Handle locked or signed-out state without unlocking or opening SQLite.
         switch sessionModel.phase {
         case .locked(let account):
             let status = await refreshPendingAutoFillStatus(for: account.id, isAccountLocked: true)
@@ -469,7 +467,7 @@ final class IOSCompositionRoot {
             return (true, .cancel)
 
         case .unlocked(let account):
-            // Inspect non-sensitive inbox file counts before reopening SQLCipher.
+            // Inspect non-sensitive inbox file counts before reopening SQLite.
             let preStatus = await refreshPendingAutoFillStatus(for: account.id, isAccountLocked: false)
 
             if let preStatus, !preStatus.hasPendingEvents {
@@ -483,22 +481,13 @@ final class IOSCompositionRoot {
             }
 
             if isDatabaseSuspended {
-                guard let databaseKeyProvider, let databaseURL else {
-                    hasDeferredBackgroundHandoffs = true
-                    return (false, .soon(requiresNetwork: false))
-                }
                 do {
-                    var passphrase = try await loadDatabasePassphraseForResume(
-                        provider: databaseKeyProvider,
-                        databaseURL: databaseURL
-                    )
-                    defer { passphrase.withUnsafeMutableBytes(SecureBytes.erase) }
-                    try await container.resumeFromBackground(passphrase: passphrase)
+                    try await container.resumeFromBackground()
                     isDatabaseSuspended = false
                 } catch {
                     hasDeferredBackgroundHandoffs = true
                     logger.error(
-                        "Failed to reopen SQLCipher for background inbox drain: \(LogRedaction.redact(error.localizedDescription), privacy: .public)"
+                        "Failed to reopen SQLite for background inbox drain: \(LogRedaction.redact(error.localizedDescription), privacy: .public)"
                     )
                     return (false, .soon(requiresNetwork: false))
                 }
@@ -560,7 +549,7 @@ final class IOSCompositionRoot {
         }
     }
 
-    /// Reopens SQLCipher if suspended, evaluates monotonic elapsed background time against
+    /// Reopens SQLite if suspended, evaluates monotonic elapsed background time against
     /// `SettingsViewModel.autoLockPolicy` BEFORE lifting the privacy shield, and drains any
     /// staged AutoFill passkey registrations.
     func prepareForeground() async {
@@ -575,32 +564,16 @@ final class IOSCompositionRoot {
             return
         }
 
-        // 1. Reopen SQLCipher before any database read, lock check, or UI presentation.
+        // 1. Reopen SQLite before any database read, lock check, or UI presentation.
         if isDatabaseSuspended {
-            guard let databaseKeyProvider, let databaseURL else {
-                clearUnlockedViewModels()
-                await timeoutCoordinator?.evaluateBackgroundExpirationIfUnlocked()
-                bootstrapError = String(localized: "Vault database configuration is unavailable.")
-                if hasActiveScene {
-                    foregroundReady = true
-                }
-                return
-            }
-
             do {
-                var passphrase = try await loadDatabasePassphraseForResume(
-                    provider: databaseKeyProvider,
-                    databaseURL: databaseURL
-                )
-                defer { passphrase.withUnsafeMutableBytes(SecureBytes.erase) }
-
-                try await container.resumeFromBackground(passphrase: passphrase)
+                try await container.resumeFromBackground()
                 isDatabaseSuspended = false
                 bootstrapError = nil
-                logger.notice("Reopened SQLCipher handle on foreground return.")
+                logger.notice("Reopened SQLite handle on foreground return.")
             } catch {
                 logger.error(
-                    "Failed to reopen SQLCipher on foreground return: \(LogRedaction.redact(error.localizedDescription), privacy: .public)"
+                    "Failed to reopen SQLite on foreground return: \(LogRedaction.redact(error.localizedDescription), privacy: .public)"
                 )
                 clearUnlockedViewModels()
                 await timeoutCoordinator?.evaluateBackgroundExpirationIfUnlocked()
@@ -752,8 +725,6 @@ final class IOSCompositionRoot {
                 )
             )
 
-            self.databaseKeyProvider = bootstrapped.databaseKeyProvider
-            self.databaseURL = bootstrapped.databaseURL
             self.container = bootstrapped.container
             self.isDatabaseSuspended = false
 
@@ -859,13 +830,6 @@ final class IOSCompositionRoot {
         case .signedOut, .loading:
             break
         }
-    }
-
-    private func loadDatabasePassphraseForResume(
-        provider: DatabaseKeyProvider,
-        databaseURL _: URL
-    ) async throws -> Data {
-        try await provider.loadExisting()
     }
 
     private static func stagedInboxFilePresenceInSharedGroup() -> HostContainerBootstrap.SharedInboxPresence {

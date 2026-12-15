@@ -115,7 +115,7 @@ actor FakeCredentialIdentityPublisher: CredentialIdentityPublishing {
     }
 }
 
-/// Real SQLCipher + real `VaultKeyring` test harness for `SyncEngine`.
+/// Real SQLite + real `VaultKeyring` test harness for `SyncEngine`.
 struct SyncTestHarness {
     let tempDir: URL
     let database: VaultDatabase
@@ -136,8 +136,7 @@ struct SyncTestHarness {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
         let dbURL = dir.appendingPathComponent("vault.sqlite")
-        let passphrase = Data(repeating: 0x5A, count: 32)
-        let db = try VaultDatabase(databaseURL: dbURL, passphrase: passphrase, mode: .readWrite)
+        let db = try VaultDatabase(databaseURL: dbURL)
 
         let keyring = VaultKeyring()
         let userKey = try SymmetricCryptoKey.random()

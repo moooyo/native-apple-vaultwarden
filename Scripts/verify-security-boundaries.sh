@@ -5,7 +5,7 @@ set -euo pipefail
 #
 # Verifies static repository invariants (zero temporary sandbox exceptions, zero-SQLCipher /
 # zero-network AutoFill extensions, redacted VaultCoreServicing surface, zero swift-syntax
-# macro runtime dependencies, and SQLCipher schema hygiene), and optionally inspects a built
+# macro runtime dependencies, and SQLite schema hygiene), and optionally inspects a built
 # macOS `.app` bundle's live signed entitlements via `codesign`.
 #
 # Usage:
@@ -124,16 +124,19 @@ for forbidden_plaintext in ("PlaintextCipher", "PlaintextSend"):
     if re.search(rf"\b{forbidden_plaintext}\b", code_only):
         fail(f"Sources/VaultCoreAPI/VaultCoreServicing.swift: {forbidden_plaintext} must not appear in VaultCoreServicing signatures")
 
-# 6. Zero SwiftSyntax runtime macro dependencies.
+# 6. Zero SwiftSyntax & zero SQLCipher runtime dependencies.
 project_spec = (repo / "project.yml").read_text(encoding="utf-8")
 package_swift = (repo / "Package.swift").read_text(encoding="utf-8")
-package_resolved = (repo / "Package.resolved").read_text(encoding="utf-8")
+package_resolved_path = repo / "Package.resolved"
+package_resolved = package_resolved_path.read_text(encoding="utf-8") if package_resolved_path.exists() else ""
 if "swift-syntax" in package_swift.lower() or "swiftsyntax" in package_swift.lower():
     fail("Package.swift: must not depend on swift-syntax")
 if "swift-syntax" in package_resolved.lower() or "swiftsyntax" in package_resolved.lower():
     fail("Package.resolved: must not pin swift-syntax")
+if "sqlcipher" in package_swift.lower():
+    fail("Package.swift: must not depend on SQLCipher (uses system SQLite3)")
 
-# 7. SQLCipher baseline DDL must not store refresh_token, remembered_device, biometric_envelope, or plaintext FTS5 tables.
+# 7. SQLite baseline DDL must not store refresh_token, remembered_device, biometric_envelope, or plaintext FTS5 tables.
 schema_text = (repo / "Sources/VaultCore/Storage/SchemaMigrations.swift").read_text(encoding="utf-8")
 baseline_match = re.search(r"private static func applyBaselineSchema\(.*?\n    \}", schema_text, re.S)
 if not baseline_match:

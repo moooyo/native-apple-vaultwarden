@@ -899,8 +899,7 @@ struct LiveVaultwardenIntegrationTests {
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
 
         let dbURL = tempDir.appendingPathComponent("live-vault.sqlite")
-        let passphrase = try SecureRandom.bytes(32)
-        let database = try VaultDatabase(databaseURL: dbURL, passphrase: passphrase, mode: .readWrite)
+        let database = try VaultDatabase(databaseURL: dbURL)
         let keyring = VaultKeyring()
         let authMiddleware = AuthMiddleware()
         let keychain = KeychainBridge(

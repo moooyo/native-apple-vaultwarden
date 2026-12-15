@@ -119,7 +119,7 @@ struct V5ConvergenceDerivedCoverageTests {
             // Delete folder (detaching 70 > 64 items) and reopen database.
             try await h.database.deleteFolder(id: folderID, accountID: id)
             try await core.suspendForBackground()
-            try await core.resumeFromBackground(passphrase: h.databasePassphrase)
+            try await core.resumeFromBackground()
 
             let incrementalOverview = try await core.vaultOverview(accountID: id)
             let incrementalPage = try await core.querySummaries(accountID: id, request: .init(limit: 200))

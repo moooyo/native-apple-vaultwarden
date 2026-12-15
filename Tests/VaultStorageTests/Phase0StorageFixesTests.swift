@@ -1,5 +1,4 @@
 import Foundation
-import SQLCipher
 import Testing
 import VaultPrimitives
 @testable import VaultCore
@@ -14,9 +13,8 @@ struct Phase0StorageFixesTests {
         let dbSubdir = dir.appendingPathComponent("vault-data", isDirectory: true)
         try FileManager.default.createDirectory(at: dbSubdir, withIntermediateDirectories: true)
         let dbURL = dbSubdir.appendingPathComponent("openvault.sqlite")
-        let key = TestDBFactory.makePassphrase(0xA1)
 
-        let db = try VaultDatabase(databaseURL: dbURL, passphrase: key, mode: .readWrite)
+        let db = try VaultDatabase(databaseURL: dbURL)
         try await db.upsertAccount(TestDBFactory.makeAccount(id: "acct-p0"))
         try await db.upsertCiphers([TestDBFactory.makeCipher(id: "c-p0", accountID: "acct-p0")])
 
@@ -43,7 +41,7 @@ struct Phase0StorageFixesTests {
         // Suspend and close (removing WAL/SHM), reopen without migrations, then commit a fresh write
         // so newly created WAL/SHM sidecars are also protected and excluded from backup.
         try await db.suspendAndClose()
-        try await db.reopen(passphrase: key)
+        try await db.reopen()
         try await db.upsertCiphers([TestDBFactory.makeCipher(id: "c-p0-reopened", accountID: "acct-p0")])
 
         #expect(fm.fileExists(atPath: walPath))
@@ -58,8 +56,8 @@ struct Phase0StorageFixesTests {
         try await db.suspendAndClose()
     }
 
-    @Test("Resolved openPath applies file protection through symlinked parent directory and configures busy_timeout after sqlite3_key")
-    func resolvedParentProtectionAndBusyTimeoutAfterKey() async throws {
+    @Test("Resolved openPath applies file protection through symlinked parent directory and configures busy_timeout")
+    func resolvedParentProtectionAndBusyTimeout() async throws {
         let dir = try TestDBFactory.makeTempDirectory()
         defer { TestDBFactory.removeTempDirectory(dir) }
 
@@ -70,10 +68,8 @@ struct Phase0StorageFixesTests {
 
         // Database file itself is not a symlink; only an ancestor directory is a symlink (like /var -> /private/var).
         let dbViaLink = symlinkParent.appendingPathComponent("openvault.sqlite")
-        let key = TestDBFactory.makePassphrase(0xA2)
-        let wrongKey = TestDBFactory.makePassphrase(0xA3)
 
-        let db = try VaultDatabase(databaseURL: dbViaLink, passphrase: key, mode: .readWrite)
+        let db = try VaultDatabase(databaseURL: dbViaLink)
         try await db.upsertAccount(TestDBFactory.makeAccount(id: "acct-link"))
 
         let resolvedParent = realParent.resolvingSymlinksInPath()
@@ -91,29 +87,16 @@ struct Phase0StorageFixesTests {
         #expect(timeoutMS == 5000)
 
         try await db.suspendAndClose()
-
-        // Confirm wrong key still fails keyValidationFailed immediately.
-        do {
-            _ = try VaultDatabase(databaseURL: dbViaLink, passphrase: wrongKey, mode: .readWrite)
-            Issue.record("Expected wrong passphrase to throw keyValidationFailed")
-        } catch let error as VaultStorageError {
-            if case .keyValidationFailed = error {
-                // expected
-            } else {
-                Issue.record("Unexpected VaultStorageError: \(error)")
-            }
-        }
     }
 
-    @Test("Attachment table uses composite PK(account_id, cipher_id, id) on fresh DB and migrates legacy V3 DB cleanly")
-    func attachmentCompositePrimaryKeyAndV3Migration() async throws {
+    @Test("Attachment table uses composite PK(account_id, cipher_id, id) on fresh DB")
+    func attachmentCompositePrimaryKey() async throws {
         let dir = try TestDBFactory.makeTempDirectory()
         defer { TestDBFactory.removeTempDirectory(dir) }
-        let key = TestDBFactory.makePassphrase(0xA4)
 
-        // 1. Fresh database: two ciphers in the same account share attachment ID "att-dup".
+        // Fresh database: two ciphers in the same account share attachment ID "att-dup".
         let freshURL = dir.appendingPathComponent("fresh-v4.sqlite")
-        let freshDB = try VaultDatabase(databaseURL: freshURL, passphrase: key, mode: .readWrite)
+        let freshDB = try VaultDatabase(databaseURL: freshURL)
         #expect(try await freshDB.schemaVersion() == SchemaMigrations.currentVersion)
         try await freshDB.upsertAccount(TestDBFactory.makeAccount(id: "acct-1"))
         try await freshDB.upsertCiphers([

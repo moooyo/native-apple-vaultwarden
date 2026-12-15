@@ -3,7 +3,7 @@ import VaultPrimitives
 import VaultAutoFillEngine
 import VaultCoreAPI
 
-/// Online-only Bitwarden Send service (zero SQLCipher dependency) with a short-lived,
+/// Online-only Bitwarden Send service (zero SQLite dependency) with a short-lived,
 /// lease-fenced ciphertext cache that is purged on lock and sign-out.
 ///
 /// Only encrypted `SendResponse` payloads are retained in memory between list and JIT

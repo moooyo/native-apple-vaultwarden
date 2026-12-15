@@ -10,8 +10,7 @@ struct OutboxPasskeyAndUtilityTests {
         let dir = try TestDBFactory.makeTempDirectory()
         defer { TestDBFactory.removeTempDirectory(dir) }
         let db = try VaultDatabase(
-            databaseURL: dir.appendingPathComponent("receipts.sqlite"),
-            passphrase: TestDBFactory.makePassphrase(0x43)
+            databaseURL: dir.appendingPathComponent("receipts.sqlite")
         )
         try await db.upsertAccount(TestDBFactory.makeAccount(id: "acct-1"))
 
@@ -29,8 +28,7 @@ struct OutboxPasskeyAndUtilityTests {
         let dir = try TestDBFactory.makeTempDirectory()
         defer { TestDBFactory.removeTempDirectory(dir) }
         let db = try VaultDatabase(
-            databaseURL: dir.appendingPathComponent("gen-history.sqlite"),
-            passphrase: TestDBFactory.makePassphrase(0x44)
+            databaseURL: dir.appendingPathComponent("gen-history.sqlite")
         )
         try await db.upsertAccount(TestDBFactory.makeAccount(id: "acct-1"))
 
@@ -48,8 +46,7 @@ struct OutboxPasskeyAndUtilityTests {
         let dir = try TestDBFactory.makeTempDirectory()
         defer { TestDBFactory.removeTempDirectory(dir) }
         let db = try VaultDatabase(
-            databaseURL: dir.appendingPathComponent("ssh-triggers.sqlite"),
-            passphrase: TestDBFactory.makePassphrase(0x45)
+            databaseURL: dir.appendingPathComponent("ssh-triggers.sqlite")
         )
         try await db.upsertAccount(TestDBFactory.makeAccount(id: "acct-1"))
         try await db.upsertOrganizations([

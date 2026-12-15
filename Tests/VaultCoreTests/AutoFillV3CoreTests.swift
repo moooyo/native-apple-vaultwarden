@@ -144,9 +144,7 @@ struct AutoFillV3CoreTests {
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let db = try VaultDatabase(
-            databaseURL: dir.appendingPathComponent("vault.sqlite"),
-            passphrase: Data(repeating: 0x33, count: 32),
-            mode: .readWrite
+            databaseURL: dir.appendingPathComponent("vault.sqlite")
         )
         try await db.upsertAccount(AccountRow(id: "acct-A", email: "a@example.com", serverURL: "https://vault.example"))
         try await db.upsertAccount(AccountRow(id: "acct-B", email: "b@example.com", serverURL: "https://vault.example"))

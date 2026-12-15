@@ -168,8 +168,10 @@ echo "==> Generating Xcode project from $SPEC_FILE..."
   cd "$SRC_DIR"
   OPENVAULT_DEVELOPMENT_TEAM="$TEAM_ID" OPENVAULT_BUNDLE_ID="$BUNDLE_ID" \
     xcodegen generate --spec "$SPEC_FILE" --project .
-  mkdir -p OpenVault.xcodeproj/project.xcworkspace/xcshareddata/swiftpm
-  cp "$REPO_ROOT/Package.resolved" OpenVault.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
+  if [[ -f "$REPO_ROOT/Package.resolved" ]]; then
+    mkdir -p OpenVault.xcodeproj/project.xcworkspace/xcshareddata/swiftpm
+    cp "$REPO_ROOT/Package.resolved" OpenVault.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
+  fi
 )
 
 DERIVED="$WORK_DIR/derived"

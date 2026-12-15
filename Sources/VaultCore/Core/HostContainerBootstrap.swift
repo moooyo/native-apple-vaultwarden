@@ -8,9 +8,9 @@ import VaultPrimitives
 
 /// Shared in-process host composition-root bootstrapper used by both macOS and iOS apps.
 ///
-/// Unifies private SQLCipher directory creation, App Group snapshot/inbox directory resolution,
-/// process-private vs shared Data Protection Keychain wiring, database key loading, and
-/// `VaultContainer` assembly so platform shells only supply OS-specific metadata and hooks.
+/// Unifies private SQLite directory creation, App Group snapshot/inbox directory resolution,
+/// process-private vs shared Data Protection Keychain wiring, and `VaultContainer` assembly
+/// so platform shells only supply OS-specific metadata and hooks.
 public enum HostContainerBootstrap {
     /// Non-sensitive cold-launch filesystem probe result for staged `.ovevt` AutoFill inbox files.
     public enum SharedInboxPresence: Sendable, Equatable {
@@ -59,12 +59,11 @@ public enum HostContainerBootstrap {
     public struct Result: Sendable {
         public let container: VaultContainer
         public let databaseURL: URL
-        public let databaseKeyProvider: DatabaseKeyProvider
         public let sharedGroupDirectoryURL: URL
         public let inboxDirectoryURL: URL
     }
 
-    /// Bootstraps SQLCipher, split shared/private Data Protection Keychains, AutoFill snapshot/inbox
+    /// Bootstraps SQLite, split shared/private Data Protection Keychains, AutoFill snapshot/inbox
     /// stores, OS credential identity publishing, and `VaultContainer`.
     public static func bootstrap(_ options: Options) async throws -> Result {
         let privateDataDirectory = try resolvePrivateDatabaseDirectory(
@@ -95,18 +94,7 @@ public enum HostContainerBootstrap {
             )
         )
         let sessionTokenStore = KeychainSessionTokenStore(keychain: privateKeychain)
-        let keyProvider = DatabaseKeyProvider(
-            storage: .shared(accessGroup: privateAccessGroup, service: service + ".app-db")
-        )
-
-        var passphrase = try await keyProvider.loadOrCreate(for: dbURL)
-        defer { passphrase.withUnsafeMutableBytes(SecureBytes.erase) }
-
-        let database = try VaultDatabase(
-            databaseURL: dbURL,
-            passphrase: passphrase,
-            mode: .readWrite
-        )
+        let database = try VaultDatabase(databaseURL: dbURL)
 
         let keyring = VaultKeyring()
         let autoFillLease = LockFreeAutoFillLease(keychain: keychain)
@@ -151,7 +139,6 @@ public enum HostContainerBootstrap {
         return Result(
             container: container,
             databaseURL: dbURL,
-            databaseKeyProvider: keyProvider,
             sharedGroupDirectoryURL: sharedGroupDirectory,
             inboxDirectoryURL: inboxDirectory
         )
@@ -242,7 +229,7 @@ public enum HostContainerBootstrap {
     }
 
     /// Non-sensitive cold-launch filesystem probe checking whether any `.ovevt` files are staged
-    /// under `sharedGroupDirectory/inbox` without opening SQLCipher or decrypting payloads.
+    /// under `sharedGroupDirectory/inbox` without opening SQLite or decrypting payloads.
     public static func stagedInboxFilePresence(in sharedGroupDirectory: URL) -> SharedInboxPresence {
         let inboxDir = sharedGroupDirectory.appendingPathComponent("inbox", isDirectory: true)
         if isSymlink(inboxDir) {

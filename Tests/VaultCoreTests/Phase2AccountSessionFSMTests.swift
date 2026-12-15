@@ -137,9 +137,7 @@ private struct Phase2MultiAccountHarness {
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
 
         let db = try VaultDatabase(
-            databaseURL: tempDir.appendingPathComponent("vault.sqlite"),
-            passphrase: Data("phase2-fsm-test-passphrase-32by!".utf8),
-            mode: .readWrite
+            databaseURL: tempDir.appendingPathComponent("vault.sqlite")
         )
         let itemStore = InMemoryKeychainItemStore()
         let seStore = InMemorySecureEnclaveKeyStore()

@@ -93,7 +93,7 @@ extension VaultDatabase {
             enc_cipher_key = excluded.enc_cipher_key
         WHERE excluded.revision_order_key >= cipher.revision_order_key;
         """
-        let stmt = try prepareWrite(sql)
+        let stmt = try prepare(sql)
         var appliedRows: [CipherRow] = []
         appliedRows.reserveCapacity(rows.count)
         var accounts = Set<String>()
@@ -131,128 +131,34 @@ extension VaultDatabase {
         return appliedRows
     }
 
-    static func fetchCipher(
-        id: String,
-        accountID: String,
-        prepare: (String) throws -> SQLiteStatement
-    ) throws -> CipherRow? {
-        let sql = "\(cipherSelectColumns) WHERE id = ?1 AND account_id = ?2 LIMIT 1;"
+    /// Fetches a single cipher row scoped to `accountID`.
+    public func cipher(id: String, accountID: String) throws -> CipherRow? {
+        let sql = "\(Self.cipherSelectColumns) WHERE id = ?1 AND account_id = ?2 LIMIT 1;"
         let stmt = try prepare(sql)
         try stmt.bind(id, at: 1)
         try stmt.bind(accountID, at: 2)
         guard try stmt.step() == .row else { return nil }
-        return readCipherRow(from: stmt)
+        return Self.readCipherRow(from: stmt)
     }
 
-    /// Fetches a single cipher row scoped to `accountID`.
-    public nonisolated func cipher(id: String, accountID: String) async throws -> CipherRow? {
-        try await performRead { prepare in
-            try Self.fetchCipher(id: id, accountID: accountID, prepare: prepare)
-        }
-    }
-
-    @_disfavoredOverload
-    public func cipher(id: String, accountID: String) throws -> CipherRow? {
-        try Self.fetchCipher(id: id, accountID: accountID, prepare: prepare)
-    }
-
-    static func fetchCiphers(
-        accountID: String,
-        scope: VaultScope,
-        prepare: (String) throws -> SQLiteStatement
-    ) throws -> [CipherRow] {
-        let predicate = scopePredicate(for: scope)
+    /// Returns ciphers for `accountID` filtered by `scope`, ordered by revision date descending.
+    public func ciphers(accountID: String, scope: VaultScope = .active) throws -> [CipherRow] {
+        let predicate = Self.scopePredicate(for: scope)
         let sql = """
-        \(cipherSelectColumns)
+        \(Self.cipherSelectColumns)
         WHERE account_id = ?1 AND \(predicate)
         ORDER BY revision_order_key DESC, id ASC;
         """
         let stmt = try prepare(sql)
         try stmt.bind(accountID, at: 1)
-        return try collectCipherRows(from: stmt)
+        return try Self.collectCipherRows(from: stmt)
     }
 
-    /// Returns ciphers for `accountID` filtered by `scope`, ordered by revision date descending.
-    public nonisolated func ciphers(accountID: String, scope: VaultScope = .active) async throws -> [CipherRow] {
-        try await performRead { prepare in
-            try Self.fetchCiphers(accountID: accountID, scope: scope, prepare: prepare)
-        }
-    }
-
-    @_disfavoredOverload
-    public func ciphers(accountID: String, scope: VaultScope = .active) throws -> [CipherRow] {
-        try Self.fetchCiphers(accountID: accountID, scope: scope, prepare: prepare)
-    }
-
-    static func fetchRecentLoginCiphers(
-        accountID: String,
-        limit: Int,
-        maximumBlobBytes: Int,
-        prepare: (String) throws -> SQLiteStatement
-    ) throws -> [CipherRow] {
-        let boundedLimit = min(max(limit, 0), 500)
-        let boundedBlobBytes = min(max(maximumBlobBytes, 1), 1_048_576)
-        guard boundedLimit > 0 else { return [] }
-        let sql = """
-        \(cipherSelectColumns)
-        WHERE account_id = ?1 AND type = ?2
-          AND deleted_date IS NULL AND archived_date IS NULL
-          AND length(CAST(COALESCE(enc_blob, '') AS BLOB)) <= ?4
-          AND length(CAST(COALESCE(enc_name, '') AS BLOB)) <= 16384
-          AND length(CAST(COALESCE(enc_cipher_key, '') AS BLOB)) <= 16384
-        ORDER BY (
-            SELECT MAX(u.used_at)
-            FROM recent_use AS u
-            WHERE u.account_id = cipher.account_id
-              AND u.cipher_id = cipher.id
-              AND u.context <> ''
-        ) DESC, revision_order_key DESC, id ASC
-        LIMIT ?3;
-        """
-        let stmt = try prepare(sql)
-        try stmt.bind(accountID, at: 1)
-        try stmt.bind(CipherType.login.rawValue, at: 2)
-        try stmt.bind(boundedLimit, at: 3)
-        try stmt.bind(boundedBlobBytes, at: 4)
-        return try collectCipherRows(from: stmt)
-    }
-
-    /// Bounded login cipher query ordered by recent usage for memory-constrained extensions.
-    public nonisolated func recentLoginCiphers(
-        accountID: String,
-        limit: Int,
-        maximumBlobBytes: Int = 131_072
-    ) async throws -> [CipherRow] {
-        guard limit > 0 else { return [] }
-        return try await performRead { prepare in
-            try Self.fetchRecentLoginCiphers(
-                accountID: accountID,
-                limit: limit,
-                maximumBlobBytes: maximumBlobBytes,
-                prepare: prepare
-            )
-        }
-    }
-
-    @_disfavoredOverload
-    public func recentLoginCiphers(
-        accountID: String,
-        limit: Int,
-        maximumBlobBytes: Int = 131_072
-    ) throws -> [CipherRow] {
-        try Self.fetchRecentLoginCiphers(
-            accountID: accountID,
-            limit: limit,
-            maximumBlobBytes: maximumBlobBytes,
-            prepare: prepare
-        )
-    }
-
-    /// Deletes a cipher row (and cascades blind indexes, attachments, recent uses, SSH index).
+    /// Deletes a cipher row (and cascades attachments, recent uses, SSH index).
     /// Throws `VaultStorageError.notFound` if no matching row exists.
     public func deleteCipher(id: String, accountID: String) throws {
         try transaction {
-            let stmt = try prepareWrite("DELETE FROM cipher WHERE id = ?1 AND account_id = ?2;")
+            let stmt = try prepare("DELETE FROM cipher WHERE id = ?1 AND account_id = ?2;")
             try stmt.bind(id, at: 1)
             try stmt.bind(accountID, at: 2)
             try stmt.stepDone()
@@ -286,7 +192,7 @@ extension VaultDatabase {
         deletedDate: String?,
         archivedDate: String?
     ) throws {
-        let stmt = try prepareWrite("""
+        let stmt = try prepare("""
         UPDATE cipher
         SET deleted_date = ?3, archived_date = ?4
         WHERE id = ?1 AND account_id = ?2;
@@ -325,7 +231,7 @@ extension VaultDatabase {
         folderID: String?,
         favorite: Bool
     ) throws {
-        let stmt = try prepareWrite("""
+        let stmt = try prepare("""
         UPDATE cipher
         SET folder_id = ?3, favorite = ?4
         WHERE id = ?1 AND account_id = ?2;
@@ -393,7 +299,7 @@ extension VaultDatabase {
             revision_order_key = excluded.revision_order_key
         WHERE excluded.revision_order_key >= folder.revision_order_key;
         """
-        let stmt = try prepareWrite(sql)
+        let stmt = try prepare(sql)
         var appliedRows: [FolderRow] = []
         appliedRows.reserveCapacity(rows.count)
         var accounts = Set<String>()
@@ -417,28 +323,16 @@ extension VaultDatabase {
         return appliedRows
     }
 
-    /// Reads all ciphers and folders for `accountID` in a single consistent WAL read snapshot.
-    nonisolated func exportSourceRows(accountID: String) async throws -> ([CipherRow], [FolderRow]) {
-        try await performConsistentRead { prepare in
-            try (
-                Self.fetchCiphers(accountID: accountID, scope: .all, prepare: prepare),
-                Self.fetchFolders(accountID: accountID, prepare: prepare)
-            )
-        }
-    }
-
-    @_disfavoredOverload
+    /// Reads all ciphers and folders for `accountID` in a single synchronous actor turn.
     func exportSourceRows(accountID: String) throws -> ([CipherRow], [FolderRow]) {
         try (
-            Self.fetchCiphers(accountID: accountID, scope: .all, prepare: prepare),
-            Self.fetchFolders(accountID: accountID, prepare: prepare)
+            ciphers(accountID: accountID, scope: .all),
+            folders(accountID: accountID)
         )
     }
 
-    static func fetchFolders(
-        accountID: String,
-        prepare: (String) throws -> SQLiteStatement
-    ) throws -> [FolderRow] {
+    /// Returns all folders for `accountID` ordered by revision date descending.
+    public func folders(accountID: String) throws -> [FolderRow] {
         let sql = """
         SELECT id, account_id, enc_name, revision_date
         FROM folder
@@ -459,23 +353,8 @@ extension VaultDatabase {
         return rows
     }
 
-    /// Returns all folders for `accountID` ordered by revision date descending.
-    public nonisolated func folders(accountID: String) async throws -> [FolderRow] {
-        try await performRead { prepare in
-            try Self.fetchFolders(accountID: accountID, prepare: prepare)
-        }
-    }
-
-    @_disfavoredOverload
-    public func folders(accountID: String) throws -> [FolderRow] {
-        try Self.fetchFolders(accountID: accountID, prepare: prepare)
-    }
-
-    static func fetchFolder(
-        id: String,
-        accountID: String,
-        prepare: (String) throws -> SQLiteStatement
-    ) throws -> FolderRow? {
+    /// Fetches a single folder row scoped to `accountID`.
+    public func folder(id: String, accountID: String) throws -> FolderRow? {
         let sql = """
         SELECT id, account_id, enc_name, revision_date
         FROM folder
@@ -494,18 +373,6 @@ extension VaultDatabase {
         )
     }
 
-    /// Fetches a single folder row scoped to `accountID`.
-    public nonisolated func folder(id: String, accountID: String) async throws -> FolderRow? {
-        try await performRead { prepare in
-            try Self.fetchFolder(id: id, accountID: accountID, prepare: prepare)
-        }
-    }
-
-    @_disfavoredOverload
-    public func folder(id: String, accountID: String) throws -> FolderRow? {
-        try Self.fetchFolder(id: id, accountID: accountID, prepare: prepare)
-    }
-
     /// Deletes a folder and cleanly nullifies `cipher.folder_id`.
     public func deleteFolder(id: String, accountID: String) throws {
         try transaction {
@@ -520,7 +387,7 @@ extension VaultDatabase {
         remoteOmission: Bool = false
     ) throws {
         _ = remoteOmission
-        let remove = try prepareWrite("DELETE FROM folder WHERE id = ?1 AND account_id = ?2;")
+        let remove = try prepare("DELETE FROM folder WHERE id = ?1 AND account_id = ?2;")
         try remove.bind(id, at: 1)
         try remove.bind(accountID, at: 2)
         try remove.stepDone()
@@ -529,7 +396,7 @@ extension VaultDatabase {
             throw VaultStorageError.notFound
         }
 
-        let detachCiphers = try prepareWrite("""
+        let detachCiphers = try prepare("""
         UPDATE cipher
         SET folder_id = NULL
         WHERE account_id = ?2 AND folder_id = ?1;
@@ -565,7 +432,7 @@ extension VaultDatabase {
             status = excluded.status,
             enabled = excluded.enabled;
         """
-        let stmt = try prepareWrite(sql)
+        let stmt = try prepare(sql)
         var accounts = Set<String>()
         for row in rows {
             try stmt.bind(row.id, at: 1)
@@ -583,10 +450,8 @@ extension VaultDatabase {
         }
     }
 
-    static func fetchOrganizations(
-        accountID: String,
-        prepare: (String) throws -> SQLiteStatement
-    ) throws -> [OrganizationRow] {
+    /// Returns all organization rows for `accountID`.
+    public func organizations(accountID: String) throws -> [OrganizationRow] {
         let sql = """
         SELECT id, account_id, name, enc_org_key, status, enabled
         FROM organization
@@ -609,22 +474,10 @@ extension VaultDatabase {
         return rows
     }
 
-    /// Returns all organization rows for `accountID`.
-    public nonisolated func organizations(accountID: String) async throws -> [OrganizationRow] {
-        try await performRead { prepare in
-            try Self.fetchOrganizations(accountID: accountID, prepare: prepare)
-        }
-    }
-
-    @_disfavoredOverload
-    public func organizations(accountID: String) throws -> [OrganizationRow] {
-        try Self.fetchOrganizations(accountID: accountID, prepare: prepare)
-    }
-
     /// Deletes an organization row for `accountID`.
     public func deleteOrganization(id: String, accountID: String) throws {
         try transaction {
-            let stmt = try prepareWrite("DELETE FROM organization WHERE id = ?1 AND account_id = ?2;")
+            let stmt = try prepare("DELETE FROM organization WHERE id = ?1 AND account_id = ?2;")
             try stmt.bind(id, at: 1)
             try stmt.bind(accountID, at: 2)
             try stmt.stepDone()
@@ -654,7 +507,7 @@ extension VaultDatabase {
             organization_id = excluded.organization_id,
             enc_name = excluded.enc_name;
         """
-        let stmt = try prepareWrite(sql)
+        let stmt = try prepare(sql)
         var accounts = Set<String>()
         for row in rows {
             try stmt.bind(row.id, at: 1)
@@ -670,10 +523,8 @@ extension VaultDatabase {
         }
     }
 
-    static func fetchCollections(
-        accountID: String,
-        prepare: (String) throws -> SQLiteStatement
-    ) throws -> [CollectionRow] {
+    /// Returns all collection rows for `accountID`.
+    public func collections(accountID: String) throws -> [CollectionRow] {
         let sql = """
         SELECT id, account_id, organization_id, enc_name
         FROM collection
@@ -692,18 +543,6 @@ extension VaultDatabase {
             ))
         }
         return rows
-    }
-
-    /// Returns all collection rows for `accountID`.
-    public nonisolated func collections(accountID: String) async throws -> [CollectionRow] {
-        try await performRead { prepare in
-            try Self.fetchCollections(accountID: accountID, prepare: prepare)
-        }
-    }
-
-    @_disfavoredOverload
-    public func collections(accountID: String) throws -> [CollectionRow] {
-        try Self.fetchCollections(accountID: accountID, prepare: prepare)
     }
 
     // MARK: - Attachments
@@ -727,7 +566,7 @@ extension VaultDatabase {
             file_size = excluded.file_size,
             url = excluded.url;
         """
-        let stmt = try prepareWrite(sql)
+        let stmt = try prepare(sql)
         var cipherIDsByAccount: [String: [String]] = [:]
         for row in rows {
             try stmt.bind(row.id, at: 1)
@@ -753,7 +592,7 @@ extension VaultDatabase {
         rows: [AttachmentRow]
     ) throws {
         try transaction {
-            let deleteStmt = try prepareWrite(
+            let deleteStmt = try prepare(
                 "DELETE FROM attachment WHERE account_id = ?1 AND cipher_id = ?2;"
             )
             try deleteStmt.bind(accountID, at: 1)
@@ -772,7 +611,7 @@ extension VaultDatabase {
     /// Deletes a single attachment row for `(accountID, cipherID, id)`.
     public func deleteAttachment(id: String, cipherID: String, accountID: String) throws {
         try transaction {
-            let stmt = try prepareWrite(
+            let stmt = try prepare(
                 "DELETE FROM attachment WHERE account_id = ?1 AND cipher_id = ?2 AND id = ?3;"
             )
             try stmt.bind(accountID, at: 1)
@@ -785,11 +624,8 @@ extension VaultDatabase {
         }
     }
 
-    static func fetchAttachments(
-        accountID: String,
-        cipherID: String,
-        prepare: (String) throws -> SQLiteStatement
-    ) throws -> [AttachmentRow] {
+    /// Returns all attachment rows for `(accountID, cipherID)`.
+    public func attachments(accountID: String, cipherID: String) throws -> [AttachmentRow] {
         let sql = """
         SELECT id, account_id, cipher_id, enc_key, enc_file_name, file_size, url
         FROM attachment
@@ -812,17 +648,5 @@ extension VaultDatabase {
             ))
         }
         return rows
-    }
-
-    /// Returns all attachment rows for `(accountID, cipherID)`.
-    public nonisolated func attachments(accountID: String, cipherID: String) async throws -> [AttachmentRow] {
-        try await performRead { prepare in
-            try Self.fetchAttachments(accountID: accountID, cipherID: cipherID, prepare: prepare)
-        }
-    }
-
-    @_disfavoredOverload
-    public func attachments(accountID: String, cipherID: String) throws -> [AttachmentRow] {
-        try Self.fetchAttachments(accountID: accountID, cipherID: cipherID, prepare: prepare)
     }
 }

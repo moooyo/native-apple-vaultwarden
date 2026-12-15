@@ -1728,7 +1728,6 @@ struct VaultCoreTestHarness {
     let tempDirectory: URL
     let sshSocketDirectory: URL
     let databaseURL: URL
-    let databasePassphrase: Data
     let database: VaultDatabase
     let keyring: VaultKeyring
     let itemStore = InMemoryKeychainItemStore()
@@ -1749,8 +1748,7 @@ struct VaultCoreTestHarness {
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
 
         let dbURL = tempDir.appendingPathComponent("vault.sqlite")
-        let passphrase = Data("test-sqlcipher-passphrase-32bytes!".utf8)
-        let db = try VaultDatabase(databaseURL: dbURL, passphrase: passphrase, mode: .readWrite)
+        let db = try VaultDatabase(databaseURL: dbURL)
 
         let seStore = InMemorySecureEnclaveKeyStore()
         let keychainBridge = KeychainBridge(
@@ -1833,7 +1831,6 @@ struct VaultCoreTestHarness {
         self.tempDirectory = tempDir
         self.sshSocketDirectory = sshDir
         self.databaseURL = dbURL
-        self.databasePassphrase = passphrase
         self.database = db
         self.keyring = keyring
         self.keychain = keychainBridge

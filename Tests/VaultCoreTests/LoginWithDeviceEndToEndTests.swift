@@ -49,9 +49,7 @@ struct LoginWithDeviceEndToEndTests {
         defer { try? FileManager.default.removeItem(at: requesterDir) }
 
         let requesterDB = try VaultDatabase(
-            databaseURL: requesterDir.appendingPathComponent("requester.sqlite"),
-            passphrase: Data("requester-db-passphrase-32bytes!".utf8),
-            mode: .readWrite
+            databaseURL: requesterDir.appendingPathComponent("requester.sqlite")
         )
         let requesterKeychain = KeychainBridge(
             configuration: .dataProtection(accessGroup: "req.group", service: "req.service"),

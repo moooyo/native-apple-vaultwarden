@@ -72,7 +72,7 @@ private struct IOSPrivacyShieldContent: View {
 }
 
 /// Opaque full-screen privacy shield covering the root SwiftUI tree whenever the scene
-/// is inactive, backgrounded, or awaiting foreground SQLCipher reopen and auto-lock evaluation.
+/// is inactive, backgrounded, or awaiting foreground SQLite reopen and auto-lock evaluation.
 ///
 /// Paired with `IOSWindowPrivacyShieldOverlay` so presented `.sheet` and `.popover` modals
 /// are also covered in OS app-switcher snapshots.

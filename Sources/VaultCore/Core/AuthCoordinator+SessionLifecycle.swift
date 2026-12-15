@@ -51,7 +51,7 @@ extension VaultContainer {
                     guard try db.removeSession(accountID: accountID) else { throw VaultStorageError.notFound }
                     try db.clearPublishedCredentialIdentities(accountID: accountID)
                     try db.deleteAccount(id: accountID)
-                    let prefs = try db.prepareWrite("DELETE FROM app_preference WHERE key = ?;")
+                    let prefs = try db.prepare("DELETE FROM app_preference WHERE key = ?;")
                     try prefs.bind(Self.autoFillAccessModePreferenceKey(for: accountID), at: 1)
                     try prefs.stepDone()
                 }

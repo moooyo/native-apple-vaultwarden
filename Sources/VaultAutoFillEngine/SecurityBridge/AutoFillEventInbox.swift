@@ -495,7 +495,7 @@ public actor AutoFillEventInbox {
         }
 
         passkeys.sort { $0.creationDate < $1.creationDate }
-        signCountUpdates.sort { $0.updatedAt < $1.updatedAt }
+        signCountUpdates.sort { ($0.updatedAt, $0.signCount) < ($1.updatedAt, $1.signCount) }
         credentialUpdates.sort { $0.createdAt < $1.createdAt }
 
         var maxSignCounts: [String: UInt32] = [:]

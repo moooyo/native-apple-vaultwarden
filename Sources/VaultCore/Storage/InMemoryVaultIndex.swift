@@ -735,7 +735,7 @@ public final class InMemoryVaultIndexStore: @unchecked Sendable {
 
 /// Per-account unlocked in-memory summary and search index backed by `InMemoryVaultIndexStore`.
 ///
-/// Built lazily from SQLCipher while unlocked, updated incrementally via committed cipher deltas
+/// Built lazily from SQLite while unlocked, updated incrementally via committed cipher deltas
 /// or `contentHash` diffs whenever the account's committed source revision advances, and wiped
 /// immediately on lock, sign-out, account removal, or server relocation. No decrypted search data
 /// is ever written to a secondary disk database.
@@ -870,23 +870,9 @@ public struct InMemoryVaultIndex: Sendable {
 }
 
 extension VaultDatabase {
-    static func fetchAllCiphers(
-        accountID: String,
-        prepare: (String) throws -> SQLiteStatement
-    ) throws -> [CipherRow] {
-        let stmt = try prepare("\(cipherSelectColumns) WHERE account_id = ?1 ORDER BY id;")
-        try stmt.bind(accountID, at: 1)
-        return try collectCipherRows(from: stmt)
-    }
-
-    nonisolated func allCiphers(accountID: String) async throws -> [CipherRow] {
-        try await performRead { prepare in
-            try Self.fetchAllCiphers(accountID: accountID, prepare: prepare)
-        }
-    }
-
-    @_disfavoredOverload
     func allCiphers(accountID: String) throws -> [CipherRow] {
-        try Self.fetchAllCiphers(accountID: accountID, prepare: prepare)
+        let stmt = try prepare("\(Self.cipherSelectColumns) WHERE account_id = ?1 ORDER BY id;")
+        try stmt.bind(accountID, at: 1)
+        return try Self.collectCipherRows(from: stmt)
     }
 }

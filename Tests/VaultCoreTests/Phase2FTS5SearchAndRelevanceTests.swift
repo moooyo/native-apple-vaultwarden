@@ -617,8 +617,7 @@ struct Phase2FTS5SearchAndRelevanceTests {
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let dbURL = dir.appendingPathComponent("main.sqlite")
-        let passphrase = Data("projection-test-passphrase-32b!!".utf8)
-        let db = try VaultDatabase(databaseURL: dbURL, passphrase: passphrase, mode: .readWrite)
+        let db = try VaultDatabase(databaseURL: dbURL)
         let snapshotStore = AutoFillSnapshotStore(directoryURL: dir.appendingPathComponent("snapshots"))
         let keychain = KeychainBridge(
             configuration: .dataProtection(accessGroup: "test.group", service: "test.proj"),

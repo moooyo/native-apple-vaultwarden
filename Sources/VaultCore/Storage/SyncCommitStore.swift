@@ -210,7 +210,7 @@ extension VaultDatabase {
             }
 
             if !batch.deleteCipherIDs.isEmpty {
-                let deleteCipherStmt = try prepareWrite("""
+                let deleteCipherStmt = try prepare("""
                 DELETE FROM cipher WHERE account_id = ?1 AND id = ?2;
                 """)
                 for cipherID in batch.deleteCipherIDs {
@@ -223,7 +223,7 @@ extension VaultDatabase {
 
             var updatedAnyAttachments = false
             if !batch.attachmentsByCipherID.isEmpty {
-                let clearAttachments = try prepareWrite("""
+                let clearAttachments = try prepare("""
                 DELETE FROM attachment WHERE account_id = ?1 AND cipher_id = ?2;
                 """)
                 for (cipherID, rows) in batch.attachmentsByCipherID {
@@ -327,7 +327,7 @@ extension VaultDatabase {
         let removeIDs = existingIDs.filter { !keepIDs.contains($0) }
 
         if !removeIDs.isEmpty {
-            let deleteStmt = try prepareWrite("""
+            let deleteStmt = try prepare("""
             DELETE FROM organization WHERE account_id = ?1 AND id = ?2;
             """)
             for orgID in removeIDs {
@@ -352,7 +352,7 @@ extension VaultDatabase {
         let removeIDs = existingIDs.filter { !keepIDs.contains($0) }
 
         if !removeIDs.isEmpty {
-            let deleteStmt = try prepareWrite("""
+            let deleteStmt = try prepare("""
             DELETE FROM collection WHERE account_id = ?1 AND id = ?2;
             """)
             for colID in removeIDs {

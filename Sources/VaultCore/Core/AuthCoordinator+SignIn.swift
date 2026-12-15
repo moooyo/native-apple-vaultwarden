@@ -436,7 +436,7 @@ extension VaultContainer {
             await keychain.disableBiometricUnlock(accountID: accountID)
 
             // Store OAuth refresh token and 2FA remembered-device token exclusively in Core-private
-            // SessionTokenStoring (NEVER in SQLCipher or the shared AutoFill Keychain access group).
+            // SessionTokenStoring (NEVER in SQLite or the shared AutoFill Keychain access group).
             if let refreshToken = tokenResponse.refreshToken, !refreshToken.isEmpty {
                 do {
                     try await sessionTokenStore.setRefreshToken(

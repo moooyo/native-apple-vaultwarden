@@ -3,10 +3,6 @@ import VaultPrimitives
 import VaultCore
 
 enum TestDBFactory {
-    static func makePassphrase(_ seed: UInt8 = 0x42) -> Data {
-        Data(repeating: seed, count: 32)
-    }
-
     static func makeTempDirectory() throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("vault-storage-tests-\(UUID().uuidString)", isDirectory: true)

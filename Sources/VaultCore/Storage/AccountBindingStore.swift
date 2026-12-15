@@ -11,7 +11,7 @@ extension VaultDatabase {
     func resolveAccount(environment: ServerEnvironment, subject: RemoteUserID) throws -> LocalAccountID {
         guard !subject.rawValue.isEmpty else { throw VaultStorageError.constraintViolation("Missing account subject") }
         return try transaction {
-            let profile = try prepareWrite("""
+            let profile = try prepare("""
                 INSERT INTO server_profile(id, base_url, identity_url, api_url) VALUES (?, ?, ?, ?)
                 ON CONFLICT(base_url, identity_url, api_url) DO UPDATE SET base_url = excluded.base_url
                 RETURNING id;
@@ -25,7 +25,7 @@ extension VaultDatabase {
             }
             let profileID = ServerProfileID(rawValue: id)
             try profile.stepDone()
-            let binding = try prepareWrite("""
+            let binding = try prepare("""
                 INSERT INTO account_binding(local_id, profile_id, remote_id) VALUES (?, ?, ?)
                 ON CONFLICT(profile_id, remote_id) DO UPDATE SET remote_id = excluded.remote_id
                 RETURNING local_id;
@@ -41,24 +41,10 @@ extension VaultDatabase {
         }
     }
 
-    static func fetchRemoteUserID(
-        for accountID: String,
-        prepare: (String) throws -> SQLiteStatement
-    ) throws -> String {
+    func remoteUserID(for accountID: String) throws -> String {
         let stmt = try prepare("SELECT remote_id FROM account_binding WHERE local_id = ?;")
         try stmt.bind(accountID, at: 1)
         if try stmt.step() == .row, let subject = stmt.text(at: 0) { return subject }
         throw VaultStorageError.notFound
-    }
-
-    nonisolated func remoteUserID(for accountID: String) async throws -> String {
-        try await performRead { prepare in
-            try Self.fetchRemoteUserID(for: accountID, prepare: prepare)
-        }
-    }
-
-    @_disfavoredOverload
-    func remoteUserID(for accountID: String) throws -> String {
-        try Self.fetchRemoteUserID(for: accountID, prepare: prepare)
     }
 }

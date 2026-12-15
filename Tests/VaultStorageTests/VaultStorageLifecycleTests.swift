@@ -1,78 +1,55 @@
 import Foundation
-import SQLCipher
+import SQLite3
 import Testing
 import VaultPrimitives
 @testable import VaultCore
 
-@Suite("VaultDatabase Lifecycle, SQLCipher, Migrations & ReadOnly")
-struct VaultStorageLifecycleTests {
-    @Test("Rejects empty and wrong passphrases and encrypts database on disk")
-    func sqlCipherPassphraseValidationAndDiskEncryption() async throws {
-        let dir = try TestDBFactory.makeTempDirectory()
-        defer { TestDBFactory.removeTempDirectory(dir) }
-        let dbURL = dir.appendingPathComponent("vault.sqlite")
-
-        let key = TestDBFactory.makePassphrase(0x11)
-        let wrongKey = TestDBFactory.makePassphrase(0x99)
-
-        #expect(throws: VaultStorageError.invalidPassphrase) {
-            _ = try VaultDatabase(databaseURL: dbURL, passphrase: Data(), mode: .readWrite)
-        }
-
-        let sentinel = "SUPER_SECRET_SENTINEL_VALUE_987654321"
-        do {
-            let db = try VaultDatabase(databaseURL: dbURL, passphrase: key, mode: .readWrite)
-            try await db.upsertAccount(TestDBFactory.makeAccount(id: "acct-1", email: sentinel))
-            try await db.suspendAndClose()
-        }
-
-        // Verify raw file bytes on disk are encrypted (no SQLite header magic and no plaintext sentinel).
-        let diskBytes = try Data(contentsOf: dbURL)
-        #expect(!diskBytes.isEmpty)
-        let sqliteMagic = Data("SQLite format 3\0".utf8)
-        #expect(diskBytes.prefix(sqliteMagic.count) != sqliteMagic)
-        #expect(diskBytes.range(of: Data(sentinel.utf8)) == nil)
-
-        // Wrong passphrase must fail key validation immediately during init.
-        do {
-            _ = try VaultDatabase(databaseURL: dbURL, passphrase: wrongKey, mode: .readWrite)
-            Issue.record("Expected wrong passphrase to throw keyValidationFailed")
-        } catch let error as VaultStorageError {
-            if case .keyValidationFailed = error {
-                // expected
-            } else {
-                Issue.record("Unexpected VaultStorageError: \(error)")
-            }
-        }
-
-        // Correct passphrase reopens cleanly and reads the persisted record.
-        let reopened = try VaultDatabase(databaseURL: dbURL, passphrase: key, mode: .readWrite)
-        let account = try await reopened.account(id: "acct-1")
-        #expect(account?.email == sentinel)
+fileprivate extension VaultDatabase {
+    func testStatementSurvivesSuspendAndClose() async throws {
+        let stmt = try prepare("SELECT 1;")
+        #expect(try stmt.step() == .row)
+        #expect(stmt.int(at: 0) == 1)
+        // Hold the cached statement across suspendAndClose(), which finalizes the statement cache
+        // and closes the underlying sqlite3 handle. Its deinit must observe the finalized liveness
+        // token and skip touching the finalized sqlite3_stmt pointer.
+        try await suspendAndClose()
+        withExtendedLifetime(stmt) {}
     }
+}
 
-    @Test("PRAGMA user_version migrations are idempotent and reject newer future versions")
+@Suite("VaultDatabase Lifecycle, Migrations & File Protection")
+struct VaultStorageLifecycleTests {
+    @Test("PRAGMA user_version migrations are idempotent, enforce PRAGMAs, and reject newer future versions")
     func migrationIdempotencyAndFutureVersionGuard() async throws {
         let dir = try TestDBFactory.makeTempDirectory()
         defer { TestDBFactory.removeTempDirectory(dir) }
         let dbURL = dir.appendingPathComponent("migrations.sqlite")
-        let key = TestDBFactory.makePassphrase(0x22)
 
         do {
-            let db = try VaultDatabase(databaseURL: dbURL, passphrase: key, mode: .readWrite)
+            let db = try VaultDatabase(databaseURL: dbURL)
             #expect(try await db.schemaVersion() == SchemaMigrations.currentVersion)
             #expect(SchemaMigrations.currentVersion == 1)
+
+            let pragmas = try await db.readSnapshot { isolatedDB -> (foreignKeys: Int, secureDelete: Int) in
+                let fkStmt = try isolatedDB.prepare("PRAGMA foreign_keys;")
+                let fk = (try fkStmt.step() == .row) ? (fkStmt.int(at: 0) ?? -1) : -1
+                let sdStmt = try isolatedDB.prepare("PRAGMA secure_delete;")
+                let sd = (try sdStmt.step() == .row) ? (sdStmt.int(at: 0) ?? -1) : -1
+                return (fk, sd)
+            }
+            #expect(pragmas.foreignKeys == 1)
+            #expect(pragmas.secureDelete == 1)
+
             try await db.upsertAccount(TestDBFactory.makeAccount(id: "acct-mig"))
             try await db.suspendAndClose()
         }
 
-        // Verify V3 schema strictly excludes `refresh_token` column and `remembered_device` table.
+        // Verify schema strictly excludes `refresh_token` column and `remembered_device` table.
         do {
             var inspectHandle: OpaquePointer?
             #expect(sqlite3_open_v2(dbURL.path, &inspectHandle, SQLITE_OPEN_READONLY, nil) == SQLITE_OK)
             if let inspectHandle {
                 defer { sqlite3_close_v2(inspectHandle) }
-                try VaultDatabase.applySQLCipherKey(db: inspectHandle, passphrase: key)
                 let colsStmt = try SQLiteStatement(db: inspectHandle, sql: "PRAGMA table_info(account_session);")
                 var columnNames: [String] = []
                 while try colsStmt.step() == .row {
@@ -92,24 +69,23 @@ struct VaultStorageLifecycleTests {
 
         // Reopen multiple times to confirm migration idempotency.
         for _ in 0..<3 {
-            let db = try VaultDatabase(databaseURL: dbURL, passphrase: key, mode: .readWrite)
+            let db = try VaultDatabase(databaseURL: dbURL)
             #expect(try await db.schemaVersion() == SchemaMigrations.currentVersion)
             #expect(try await db.account(id: "acct-mig")?.id == "acct-mig")
             try await db.suspendAndClose()
         }
 
-        // Bump user_version ahead of currentVersion using raw SQLCipher and verify open rejects it.
+        // Bump user_version ahead of currentVersion using raw SQLite3 and verify open rejects it.
         do {
             var rawHandle: OpaquePointer?
             #expect(sqlite3_open_v2(dbURL.path, &rawHandle, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
             let handle = try #require(rawHandle)
             defer { sqlite3_close_v2(handle) }
-            try VaultDatabase.applySQLCipherKey(db: handle, passphrase: key)
             #expect(sqlite3_exec(handle, "PRAGMA user_version = 99;", nil, nil, nil) == SQLITE_OK)
         }
 
         do {
-            _ = try VaultDatabase(databaseURL: dbURL, passphrase: key, mode: .readWrite)
+            _ = try VaultDatabase(databaseURL: dbURL)
             Issue.record("Expected future schema version to throw migrationFailed")
         } catch let error as VaultStorageError {
             if case .migrationFailed(let version, _) = error {
@@ -120,53 +96,13 @@ struct VaultStorageLifecycleTests {
         }
     }
 
-    @Test("Read-only mode reads concurrently from WAL database and rejects all writes")
-    func readOnlyModeConcurrentWALAndWriteRejection() async throws {
-        let dir = try TestDBFactory.makeTempDirectory()
-        defer { TestDBFactory.removeTempDirectory(dir) }
-        let dbURL = dir.appendingPathComponent("wal-shared.sqlite")
-        let key = TestDBFactory.makePassphrase(0x33)
-
-        let writer = try VaultDatabase(databaseURL: dbURL, passphrase: key, mode: .readWrite)
-        try await writer.upsertAccount(TestDBFactory.makeAccount(id: "acct-1"))
-        try await writer.upsertCiphers([TestDBFactory.makeCipher(id: "c-1")])
-
-        let reader = try VaultDatabase(databaseURL: dbURL, passphrase: key, mode: .readOnly)
-        #expect(try await reader.schemaVersion() == SchemaMigrations.currentVersion)
-        #expect(try await reader.ciphers(accountID: "acct-1").map(\.id) == ["c-1"])
-
-        // Writer commits another cipher while reader stays open under WAL.
-        try await writer.upsertCiphers([TestDBFactory.makeCipher(id: "c-2", revisionDate: "2026-01-02T12:00:00.000Z")])
-        let visibleToReader = try await reader.ciphers(accountID: "acct-1").map(\.id)
-        #expect(visibleToReader == ["c-2", "c-1"])
-
-        // Reader must reject writes and transactions with readOnlyDatabase.
-        await #expect(throws: VaultStorageError.readOnlyDatabase) {
-            try await reader.upsertAccount(TestDBFactory.makeAccount(id: "acct-forbidden"))
-        }
-        await #expect(throws: VaultStorageError.readOnlyDatabase) {
-            try await reader.upsertCiphers([TestDBFactory.makeCipher(id: "c-forbidden")])
-        }
-        await #expect(throws: VaultStorageError.readOnlyDatabase) {
-            try await reader.inTransaction { 1 }
-        }
-        await #expect(throws: VaultStorageError.readOnlyDatabase) {
-            try await reader.deleteCipher(id: "c-1", accountID: "acct-1")
-        }
-
-        try await reader.suspendAndClose()
-        try await writer.suspendAndClose()
-    }
-
     @Test("suspendAndClose and reopen lifecycle guards against suspended access")
     func suspendAndReopenLifecycle() async throws {
         let dir = try TestDBFactory.makeTempDirectory()
         defer { TestDBFactory.removeTempDirectory(dir) }
         let dbURL = dir.appendingPathComponent("suspend.sqlite")
-        let key = TestDBFactory.makePassphrase(0x44)
-        let wrongKey = TestDBFactory.makePassphrase(0x55)
 
-        let db = try VaultDatabase(databaseURL: dbURL, passphrase: key, mode: .readWrite)
+        let db = try VaultDatabase(databaseURL: dbURL)
         #expect(await db.isOpen == true)
         try await db.upsertAccount(TestDBFactory.makeAccount(id: "acct-s"))
 
@@ -182,21 +118,8 @@ struct VaultStorageLifecycleTests {
             try await db.upsertAccount(TestDBFactory.makeAccount(id: "acct-s2"))
         }
 
-        // Reopen with wrong passphrase must fail and leave DB suspended.
-        do {
-            try await db.reopen(passphrase: wrongKey)
-            Issue.record("Expected reopen with wrong key to fail")
-        } catch let error as VaultStorageError {
-            if case .keyValidationFailed = error {
-                // expected
-            } else {
-                Issue.record("Unexpected error: \(error)")
-            }
-        }
-        #expect(await db.isOpen == false)
-
-        // Reopen with correct passphrase restores full read/write access.
-        try await db.reopen(passphrase: key)
+        // Reopen restores full read/write access.
+        try await db.reopen()
         #expect(await db.isOpen == true)
         #expect(try await db.account(id: "acct-s")?.id == "acct-s")
         try await db.upsertCiphers([TestDBFactory.makeCipher(id: "c-after-reopen", accountID: "acct-s")])
@@ -208,9 +131,8 @@ struct VaultStorageLifecycleTests {
         let dir = try TestDBFactory.makeTempDirectory()
         defer { TestDBFactory.removeTempDirectory(dir) }
         let dbURL = dir.appendingPathComponent("protected.sqlite")
-        let key = TestDBFactory.makePassphrase(0x66)
 
-        let db = try VaultDatabase(databaseURL: dbURL, passphrase: key, mode: .readWrite)
+        let db = try VaultDatabase(databaseURL: dbURL)
 
         #if os(macOS)
         let fm = FileManager.default
@@ -228,21 +150,87 @@ struct VaultStorageLifecycleTests {
 
         try await db.suspendAndClose()
 
-        // Symlink to the database must be rejected by SQLITE_OPEN_NOFOLLOW in both modes.
+        // Symlink to the database must be rejected on open.
         let symlinkURL = dir.appendingPathComponent("symlink.sqlite")
         try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: dbURL)
 
-        for mode in [DatabaseOpenMode.readWrite, DatabaseOpenMode.readOnly] {
-            do {
-                _ = try VaultDatabase(databaseURL: symlinkURL, passphrase: key, mode: mode)
-                Issue.record("Expected symlink open in \(mode) mode to fail")
-            } catch let error as VaultStorageError {
-                if case .openFailed = error {
-                    // expected
-                } else {
-                    Issue.record("Unexpected VaultStorageError: \(error)")
-                }
+        do {
+            _ = try VaultDatabase(databaseURL: symlinkURL)
+            Issue.record("Expected symlink open to fail")
+        } catch let error as VaultStorageError {
+            if case .openFailed = error {
+                // expected
+            } else {
+                Issue.record("Unexpected VaultStorageError: \(error)")
             }
         }
+    }
+
+    @Test("Legacy encrypted or non-SQLite database file (SQLITE_NOTADB) is automatically deleted and rebuilt cleanly")
+    func legacyNotADatabaseFileIsDeletedAndRebuilt() async throws {
+        let dir = try TestDBFactory.makeTempDirectory()
+        defer { TestDBFactory.removeTempDirectory(dir) }
+        let dbURL = dir.appendingPathComponent("legacy-encrypted.sqlite")
+        let walURL = URL(fileURLWithPath: dbURL.path + "-wal")
+        let shmURL = URL(fileURLWithPath: dbURL.path + "-shm")
+
+        // Write opaque non-SQLite bytes simulating a legacy encrypted cache and stale sidecars.
+        let legacyPayload = Data((0..<4096).map { UInt8(($0 &* 37 &+ 13) & 0xFF) })
+        try legacyPayload.write(to: dbURL, options: .atomic)
+        try Data("stale-wal".utf8).write(to: walURL, options: .atomic)
+        try Data("stale-shm".utf8).write(to: shmURL, options: .atomic)
+
+        let db = try VaultDatabase(databaseURL: dbURL)
+        #expect(await db.isOpen == true)
+        #expect(try await db.schemaVersion() == SchemaMigrations.currentVersion)
+
+        try await db.upsertAccount(TestDBFactory.makeAccount(id: "acct-rebuilt"))
+        try await db.upsertCiphers([TestDBFactory.makeCipher(id: "c-rebuilt", accountID: "acct-rebuilt")])
+        #expect(try await db.account(id: "acct-rebuilt")?.id == "acct-rebuilt")
+        #expect(try await db.cipher(id: "c-rebuilt", accountID: "acct-rebuilt")?.id == "c-rebuilt")
+
+        try await db.suspendAndClose()
+
+        // Rebuilt database must now start with standard SQLite3 header magic and reopen cleanly.
+        let diskBytes = try Data(contentsOf: dbURL)
+        let sqliteMagic = Data("SQLite format 3\0".utf8)
+        #expect(diskBytes.prefix(sqliteMagic.count) == sqliteMagic)
+
+        try await db.reopen()
+        #expect(try await db.cipher(id: "c-rebuilt", accountID: "acct-rebuilt")?.id == "c-rebuilt")
+        try await db.suspendAndClose()
+    }
+
+    @Test("B6: Borrowed SQLiteStatement survives cache finalization and suspendAndClose without crashing")
+    func sqliteStatementSurvivesFinalizationAndClose() async throws {
+        // 1. Direct SQLiteStatementCache finalization + sqlite3_close_v2 before borrowed statement deinit.
+        do {
+            var rawHandle: OpaquePointer?
+            #expect(sqlite3_open_v2(":memory:", &rawHandle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK)
+            let handle = try #require(rawHandle)
+
+            let cache = SQLiteStatementCache(db: handle)
+            var borrowed: SQLiteStatement? = try cache.statement(for: "SELECT 42;")
+            #expect(try borrowed?.step() == .row)
+            #expect(borrowed?.int(at: 0) == 42)
+
+            cache.finalizeAll()
+            sqlite3_close_v2(handle)
+
+            // Releasing borrowed statement after finalizeAll + close must be a safe no-op.
+            borrowed = nil
+        }
+
+        // 2. VaultDatabase.suspendAndClose() while a cached SQLiteStatement is still alive.
+        let dir = try TestDBFactory.makeTempDirectory()
+        defer { TestDBFactory.removeTempDirectory(dir) }
+        let db = try VaultDatabase(databaseURL: dir.appendingPathComponent("b6-stmt.sqlite"))
+        try await db.testStatementSurvivesSuspendAndClose()
+        #expect(await db.isOpen == false)
+
+        try await db.reopen()
+        #expect(await db.isOpen == true)
+        #expect(try await db.schemaVersion() == SchemaMigrations.currentVersion)
+        try await db.suspendAndClose()
     }
 }

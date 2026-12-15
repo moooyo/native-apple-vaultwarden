@@ -352,7 +352,7 @@ extension VaultContainer {
         )
     }
 
-    /// Deletes an attachment from the server, updates local SQLCipher storage and summary
+    /// Deletes an attachment from the server, updates local SQLite storage and summary
     /// projections, and returns the refreshed redacted `CipherDetailView`.
     public func deleteAttachment(
         accountID: String,
