@@ -352,12 +352,16 @@ public struct AutoFillInboxPendingCounts: Sendable, Equatable {
 ///
 /// Security & reliability invariants:
 /// - **Single directory**: `<directoryURL>/<accountTag>/<eventID>.ovevt` with `.quarantine/`.
-/// - **Bounded admission**: non-waiting gate at final commit with atomic `O_CREAT | O_EXCL | O_NOFOLLOW` + `fsync` + `rename`.
-/// - **Unified ECIES protocol**: every event (background non-UI and interactive unlocked) is sealed
-///   with `AutoFillWriteOnlyBox` (P-256 ECDH + HKDF-SHA256 + AES-256-GCM) with AAD binding
-///   `(version, accountTag, eventKind, eventID, keyID)`.
-/// - **Self-healing quarantine**: oversized, malformed, tampered, or mismatched files are moved
-///   to `.quarantine` so a single corrupt entry never blocks draining valid events.
+/// - **Unidirectional key provisioning**: `append` seals strictly with the host-provisioned
+///   `AutoFillWriteOnlyBox` public key and NEVER writes Keychain keypair items (failing closed
+///   with `SecurityBridgeError.notFound` if the public key is absent).
+/// - **Durable exclusive atomic commit**: `open_dprotected_np` (Class A on iOS) + `fsync(fd)` +
+///   `renamex_np(..., RENAME_EXCL)` (throwing `.duplicate` on collision) + `fsync(dirFD)`.
+/// - **Reserved WebAuthn `signCount` quota**: default 512 capacity is partitioned into 448 general
+///   event slots + 64 reserved slots exclusively protected for `.passkeySignCount` events.
+/// - **Strict process separation**: `inspectPendingSnapshot` performs zero filesystem mutations
+///   (extension-safe), whereas host-only `drainAndCompact` quarantines corrupt files, compacts
+///   superseded signCount/draft files, and sweeps stale orphan `.tmp` files older than 60s.
 public actor AutoFillEventInbox {
     private struct WireFile: Codable, Sendable {
         static let currentVersion = 1
@@ -369,6 +373,10 @@ public actor AutoFillEventInbox {
         let sealedEnvelope: Data
     }
 
+    private struct WireKindHeader: Decodable, Sendable {
+        let kind: String
+    }
+
     private struct PlaintextEnvelope: Codable, Sendable {
         static let currentVersion = 1
 
@@ -377,24 +385,46 @@ public actor AutoFillEventInbox {
     }
 
     public static let fileExtension = "ovevt"
+    public static let defaultMaximumPendingEntries = 512
+    public static let defaultReservedSignCountEntries = 64
+    public static let defaultStaleTempMaxAge: TimeInterval = 60
+
+    private static let signCountKindTag = "passkey-sign-count"
     private static let maximumPlaintextBytes = 28_672
     private static let maximumWireBytes = 49_152
     private static let maximumQuarantineFiles = 64
     private static let quarantineDirectoryName = ".quarantine"
 
-    public let directoryURL: URL
+    public nonisolated let directoryURL: URL
+    public nonisolated let maximumPendingEntries: Int
+    public nonisolated let reservedSignCountEntries: Int
+    public nonisolated var maximumGeneralEntries: Int { maximumPendingEntries - reservedSignCountEntries }
+
     private let writeOnlyBox: AutoFillWriteOnlyBox
-    private let maximumPendingEntries: Int
 
     public init(
         directoryURL: URL,
         keychain: KeychainBridge,
         writeOnlyBox: AutoFillWriteOnlyBox? = nil,
-        maximumPendingEntries: Int = 512
+        maximumPendingEntries: Int = AutoFillEventInbox.defaultMaximumPendingEntries,
+        reservedSignCountEntries: Int? = nil
     ) {
+        let totalCap = max(1, maximumPendingEntries)
+        let reserved: Int
+        if let explicit = reservedSignCountEntries {
+            reserved = min(max(0, explicit), max(0, totalCap - 1))
+        } else if totalCap >= Self.defaultMaximumPendingEntries {
+            reserved = Self.defaultReservedSignCountEntries
+        } else if totalCap >= 16 {
+            reserved = min(Self.defaultReservedSignCountEntries, totalCap / 8)
+        } else {
+            reserved = 0
+        }
+
         self.directoryURL = directoryURL
         self.writeOnlyBox = writeOnlyBox ?? AutoFillWriteOnlyBox(keychain: keychain)
-        self.maximumPendingEntries = max(1, maximumPendingEntries)
+        self.maximumPendingEntries = totalCap
+        self.reservedSignCountEntries = reserved
     }
 
     // MARK: - Validation & Naming Helpers
@@ -416,27 +446,17 @@ public actor AutoFillEventInbox {
         return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
     }
 
-    // MARK: - Append (Write-Only Public Key or Interactive Unlocked)
+    // MARK: - Append (Strict Write-Only Public Key, Zero Compaction, Exclusive Commit)
 
-    /// Appends `event` to `<directoryURL>/<accountTag>/<event.id>.ovevt` sealed under the
-    /// account's `AutoFillWriteOnlyBox` P-256 public key.
+    /// Appends `event` to `<directoryURL>/<accountTag>/<event.id>.ovevt` sealed strictly under
+    /// the host-provisioned `AutoFillWriteOnlyBox` P-256 public key.
     ///
-    /// Every event — including `.passkeySignCount` — receives its own immutable unique filename
-    /// (`event.id`) so concurrent extension appends and host-app drains (`pendingSnapshot` +
-    /// `acknowledge(ids:)`) can never overwrite or unlink a newer counter. Superseded lower
-    /// `signCount` files are compacted safely by UUID during unlocked reads or when approaching
-    /// `maximumPendingEntries`.
-    ///
-    /// - Parameters:
-    ///   - event: Typed AutoFill event to stage durably.
-    ///   - keyring: Optional unlocked `VaultKeyring`. When supplied, ensures the account's
-    ///     write-only keypair is provisioned before sealing and allows opportunistic compaction
-    ///     of superseded `.passkeySignCount` files if the inbox nears capacity.
-    ///   - lease: Optional `LockFreeAutoFillLease` to enforce cross-process authorization before write.
-    ///   - expectedSessionID: Optional ABA session ID paired with `lease`.
+    /// - Never writes Keychain keypair items (throws `SecurityBridgeError.notFound` if missing).
+    /// - Never performs opportunistic compaction or deletion of existing inbox files.
+    /// - Uses `renamex_np(..., RENAME_EXCL)` and throws `SecurityBridgeError.duplicate` on ID collision.
+    /// - Reserves `reservedSignCountEntries` (default 64 of 512) exclusively for `.passkeySignCount`.
     public func append(
         _ event: AutoFillInboxEvent,
-        keyring: VaultKeyring? = nil,
         lease: LockFreeAutoFillLease? = nil,
         expectedSessionID: UUID? = nil
     ) async throws {
@@ -452,10 +472,6 @@ public actor AutoFillEventInbox {
             guard case .valid = validation else {
                 throw SecurityBridgeError.authenticationFailed
             }
-        }
-
-        if let keyring {
-            _ = try await writeOnlyBox.ensureKeyPair(accountID: event.accountID, keyring: keyring)
         }
 
         let storageID = event.id
@@ -494,232 +510,56 @@ public actor AutoFillEventInbox {
             throw SecurityBridgeError.invalidHandoffEnvelope
         }
 
-        if !FileManager.default.fileExists(atPath: targetURL.path) {
-            var activeCount = countActiveEventFiles(in: accountDir)
-            if activeCount >= maximumPendingEntries,
-               case .passkeySignCount = event,
-               let keyring,
-               await keyring.isUnlocked(accountID: event.accountID) {
-                // Opportunistically unlink strictly-lower superseded signCount files so repeated
-                // offline assertions never exhaust the inbox cap without reusing filenames.
-                _ = try? await pendingSnapshot(accountID: event.accountID, keyring: keyring)
-                activeCount = countActiveEventFiles(in: accountDir)
-            }
-            guard activeCount < maximumPendingEntries else {
-                throw SecurityBridgeError.storageUnavailable
-            }
-        }
-        try writeAtomically(wireBytes, to: targetURL, in: accountDir)
-    }
-
-    // MARK: - Read & Merge Snapshot
-
-    /// Decrypts and categorizes all pending events for `accountID`, automatically coalescing
-    /// monotonic `signCount` entries and marking drafts superseded by confirmed saves of the
-    /// same `sessionID`.
-    public func pendingSnapshot(
-        accountID: String,
-        keyring: VaultKeyring
-    ) async throws -> AutoFillInboxSnapshot {
-        guard !accountID.isEmpty else {
-            return AutoFillInboxSnapshot()
-        }
-        guard await keyring.isUnlocked(accountID: accountID) else {
-            throw VaultKeyringError.locked
-        }
-
-        let tag = Self.accountTag(for: accountID)
-        let accountDir = directoryURL.appendingPathComponent(tag, isDirectory: true)
-        guard FileManager.default.fileExists(atPath: accountDir.path),
-              !Self.isSymlink(accountDir) else {
-            return AutoFillInboxSnapshot()
-        }
-
-        let fileURLs: [URL]
-        do {
-            fileURLs = try FileManager.default.contentsOfDirectory(
-                at: accountDir,
-                includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey],
-                options: [.skipsSubdirectoryDescendants]
-            )
-        } catch {
-            throw SecurityBridgeError.storageUnavailable
-        }
-
-        var passkeys: [StagedPasskeyRegistration] = []
-        var signCountByKey: [String: StagedPasskeySignCount] = [:]
-        var signCountEventIDsByKey: [String: [String]] = [:]
-        var rawPasswordSaves: [StagedPasswordSave] = []
-        var credentialUpdates: [StagedCredentialUpdate] = []
-        var quarantinedCount = 0
-        var unreadableCount = 0
-
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-
-        for url in fileURLs.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-            let fileName = url.lastPathComponent
-            if fileName.hasPrefix(".") || url.pathExtension != Self.fileExtension {
-                continue
-            }
-            let expectedID = url.deletingPathExtension().lastPathComponent
-            guard Self.isValidID(expectedID), !Self.isSymlink(url) else {
-                quarantineFile(url, accountDirectory: accountDir)
-                quarantinedCount += 1
-                continue
-            }
-
-            let rawBytes: Data
-            do {
-                rawBytes = try Self.readRegularFileNoFollow(at: url, maxBytes: Self.maximumWireBytes)
-            } catch SecurityBridgeError.invalidHandoffEnvelope {
-                quarantineFile(url, accountDirectory: accountDir)
-                quarantinedCount += 1
-                continue
-            } catch {
-                unreadableCount += 1
-                continue
-            }
-
-            guard let wire = try? decoder.decode(WireFile.self, from: rawBytes),
-                  wire.version == WireFile.currentVersion,
-                  wire.eventID == expectedID,
-                  wire.accountTag == tag else {
-                quarantineFile(url, accountDirectory: accountDir)
-                quarantinedCount += 1
-                continue
-            }
-
-            var plaintext: Data
-            do {
-                plaintext = try await writeOnlyBox.open(
-                    wire.sealedEnvelope,
-                    accountID: accountID,
-                    purpose: "inbox:\(wire.kind)",
-                    entryID: wire.eventID,
-                    keyring: keyring
-                )
-            } catch VaultKeyringError.locked {
-                throw VaultKeyringError.locked
-            } catch let bridgeError as SecurityBridgeError {
-                switch bridgeError {
-                case .invalidHandoffEnvelope, .invalidUserKey:
-                    quarantineFile(url, accountDirectory: accountDir)
-                    quarantinedCount += 1
-                default:
-                    // Preserve staged events across transient Keychain/storage outages.
-                    unreadableCount += 1
-                }
-                continue
-            } catch {
-                quarantineFile(url, accountDirectory: accountDir)
-                quarantinedCount += 1
-                continue
-            }
-            defer { plaintext.withUnsafeMutableBytes(SecureBytes.erase) }
-
-            guard let envelope = try? decoder.decode(PlaintextEnvelope.self, from: plaintext),
-                  envelope.version == PlaintextEnvelope.currentVersion,
-                  envelope.event.accountID == accountID,
-                  envelope.event.kindTag == wire.kind,
-                  envelope.event.isValid else {
-                quarantineFile(url, accountDirectory: accountDir)
-                quarantinedCount += 1
-                continue
-            }
-
-            guard envelope.event.id == expectedID else {
-                quarantineFile(url, accountDirectory: accountDir)
-                quarantinedCount += 1
-                continue
-            }
-
-            switch envelope.event {
-            case .passkeyRegistered(let reg):
-                passkeys.append(reg)
-            case .passkeySignCount(let sc):
-                let key = AutoFillInboxSnapshot.signCountKey(
-                    cipherID: sc.cipherID,
-                    credentialID: sc.credentialID
-                )
-                signCountEventIDsByKey[key, default: []].append(expectedID)
-                if let existing = signCountByKey[key] {
-                    let incomingWins = sc.signCount > existing.signCount
-                        || (sc.signCount == existing.signCount && sc.updatedAt > existing.updatedAt)
-                        || (sc.signCount == existing.signCount && sc.updatedAt == existing.updatedAt && sc.id > existing.id)
-                    if incomingWins {
-                        signCountByKey[key] = sc
-                    }
-                } else {
-                    signCountByKey[key] = sc
-                }
-            case .passwordSaved(let save):
-                rawPasswordSaves.append(save)
-            case .credentialUpdated(let update):
-                credentialUpdates.append(update)
-            }
-        }
-
-        // Opportunistically compact superseded `.passkeySignCount` files by UUID, retaining
-        // the winning highest-count file for explicit acknowledgment after durable DB drain.
-        for (key, winner) in signCountByKey {
-            guard let allIDs = signCountEventIDsByKey[key], allIDs.count > 1 else { continue }
-            var survivingIDs: [String] = []
-            survivingIDs.reserveCapacity(1)
-            for id in allIDs {
-                if id == winner.id {
-                    survivingIDs.append(id)
-                } else {
-                    if (try? acknowledge(id: id, accountID: accountID)) == nil {
-                        survivingIDs.append(id)
-                    }
-                }
-            }
-            signCountEventIDsByKey[key] = survivingIDs
-        }
-
-        passkeys.sort { $0.creationDate < $1.creationDate }
-        credentialUpdates.sort { $0.createdAt < $1.createdAt }
-
-        let confirmed = rawPasswordSaves
-            .filter { $0.state == .confirmed }
-            .sorted { $0.updatedAt < $1.updatedAt }
-        let confirmedSessionIDs = Set(confirmed.map(\.sessionID))
-
-        var drafts: [StagedPasswordSave] = []
-        var supersededDraftIDs: [String] = []
-        for entry in rawPasswordSaves where entry.state == .draft {
-            if confirmedSessionIDs.contains(entry.sessionID) {
-                supersededDraftIDs.append(entry.id)
-            } else {
-                drafts.append(entry)
-            }
-        }
-        drafts.sort { $0.updatedAt < $1.updatedAt }
-
-        // Opportunistically clean up drafts superseded by a confirmed save in the same session.
-        for obsoleteID in supersededDraftIDs {
-            try? acknowledge(id: obsoleteID, accountID: accountID)
-        }
-
-        let signCountUpdates = signCountByKey.values.sorted { $0.updatedAt < $1.updatedAt }
-        let signCounts = signCountByKey.mapValues(\.signCount)
-
-        return AutoFillInboxSnapshot(
-            passkeyRegistrations: passkeys,
-            passkeySignCountUpdates: signCountUpdates,
-            passkeySignCounts: signCounts,
-            signCountEventIDsByKey: signCountEventIDsByKey,
-            confirmedPasswordSaves: confirmed,
-            draftPasswordSaves: drafts,
-            supersededDraftEventIDs: supersededDraftIDs,
-            credentialUpdates: credentialUpdates,
-            quarantinedCount: quarantinedCount,
-            unreadableCount: unreadableCount
+        try enforceAdmissionQuota(for: event, in: accountDir)
+        try DurableAtomicFileIO.writeAtomically(
+            wireBytes,
+            to: targetURL,
+            in: accountDir,
+            exclusive: true
         )
     }
 
-    /// Convenience lookup returning the maximum pending `signCount` staged for
+    // MARK: - Read-Only Extension Inspection vs Host-Only Drain & Compact
+
+    /// Extension-safe, strictly zero-side-effect inspection of all pending events for `accountID`.
+    ///
+    /// Never quarantines files, never unlinks superseded `signCount` or draft files, and never
+    /// sweeps `.tmp` files. Coalesces monotonic `signCount` entries and computes superseded draft
+    /// IDs purely in memory.
+    public func inspectPendingSnapshot(
+        accountID: String,
+        keyring: VaultKeyring
+    ) async throws -> AutoFillInboxSnapshot {
+        try await readPendingSnapshot(
+            accountID: accountID,
+            keyring: keyring,
+            allowMutations: false,
+            staleTempMaxAge: Self.defaultStaleTempMaxAge,
+            now: Date()
+        )
+    }
+
+    /// Host-only drain & maintenance pass for `accountID`:
+    /// - Sweeps stale orphan `.tmp` files older than `staleTempMaxAge` (default 60s).
+    /// - Moves corrupt, tampered, oversized, or mismatched `.ovevt` files to `.quarantine/`.
+    /// - Compacts strictly superseded `.passkeySignCount` files (retaining the winning max file).
+    /// - Removes draft password saves superseded by a confirmed save for the same `sessionID`.
+    public func drainAndCompact(
+        accountID: String,
+        keyring: VaultKeyring,
+        staleTempMaxAge: TimeInterval = AutoFillEventInbox.defaultStaleTempMaxAge,
+        now: Date = Date()
+    ) async throws -> AutoFillInboxSnapshot {
+        try await readPendingSnapshot(
+            accountID: accountID,
+            keyring: keyring,
+            allowMutations: true,
+            staleTempMaxAge: staleTempMaxAge,
+            now: now
+        )
+    }
+
+    /// Convenience read-only lookup returning the maximum pending `signCount` staged for
     /// `(accountID, cipherID, credentialID)`, or `nil` when none is queued.
     public func pendingSignCount(
         accountID: String,
@@ -727,7 +567,7 @@ public actor AutoFillEventInbox {
         credentialID: Data,
         keyring: VaultKeyring
     ) async -> UInt32? {
-        guard let snapshot = try? await pendingSnapshot(accountID: accountID, keyring: keyring) else {
+        guard let snapshot = try? await inspectPendingSnapshot(accountID: accountID, keyring: keyring) else {
             return nil
         }
         let key = AutoFillInboxSnapshot.signCountKey(cipherID: cipherID, credentialID: credentialID)
@@ -739,9 +579,6 @@ public actor AutoFillEventInbox {
     /// Returns the number of staged `.ovevt` files currently waiting in `accountID`'s inbox
     /// directory without reading or decrypting any payload and without requiring an unlocked
     /// `VaultKeyring`.
-    ///
-    /// Throws `SecurityBridgeError.storageUnavailable` if the inbox or account directory is
-    /// a symlink or cannot be enumerated (unreadable is never misreported as zero).
     public func pendingEventFileCount(accountID: String) throws -> Int {
         try pendingFileCounts(accountID: accountID).pendingEventCount
     }
@@ -749,15 +586,12 @@ public actor AutoFillEventInbox {
     /// Returns non-sensitive counts of active `.ovevt` files and `.quarantine` files for
     /// `accountID` without reading or decrypting envelopes and without requiring an unlocked
     /// `VaultKeyring`.
-    ///
-    /// Throws `SecurityBridgeError.storageUnavailable` if the inbox, account directory, or
-    /// quarantine directory is a symlink or cannot be enumerated.
     public func pendingFileCounts(accountID: String) throws -> AutoFillInboxPendingCounts {
         guard !accountID.isEmpty else {
             return AutoFillInboxPendingCounts()
         }
         let fm = FileManager.default
-        if Self.isSymlink(directoryURL) {
+        if DurableAtomicFileIO.isSymlink(directoryURL) {
             throw SecurityBridgeError.storageUnavailable
         }
         guard fm.fileExists(atPath: directoryURL.path) else {
@@ -766,7 +600,7 @@ public actor AutoFillEventInbox {
 
         let tag = Self.accountTag(for: accountID)
         let accountDir = directoryURL.appendingPathComponent(tag, isDirectory: true)
-        if Self.isSymlink(accountDir) {
+        if DurableAtomicFileIO.isSymlink(accountDir) {
             throw SecurityBridgeError.storageUnavailable
         }
         guard fm.fileExists(atPath: accountDir.path) else {
@@ -794,7 +628,7 @@ public actor AutoFillEventInbox {
             isDirectory: true
         )
         let quarantinedCount: Int
-        if Self.isSymlink(quarantineDir) {
+        if DurableAtomicFileIO.isSymlink(quarantineDir) {
             throw SecurityBridgeError.storageUnavailable
         } else if fm.fileExists(atPath: quarantineDir.path) {
             do {
@@ -845,13 +679,261 @@ public actor AutoFillEventInbox {
         guard !accountID.isEmpty else { return }
         let tag = Self.accountTag(for: accountID)
         let accountDir = directoryURL.appendingPathComponent(tag, isDirectory: true)
-        guard !Self.isSymlink(accountDir) else { return }
+        guard !DurableAtomicFileIO.isSymlink(accountDir) else { return }
         try? FileManager.default.removeItem(at: accountDir)
     }
 
-    // MARK: - Private Filesystem Helpers
+    // MARK: - Private Snapshot Engine & Quota Helpers
 
-    private func countActiveEventFiles(in accountDir: URL) -> Int {
+    private func readPendingSnapshot(
+        accountID: String,
+        keyring: VaultKeyring,
+        allowMutations: Bool,
+        staleTempMaxAge: TimeInterval,
+        now: Date
+    ) async throws -> AutoFillInboxSnapshot {
+        guard !accountID.isEmpty else {
+            return AutoFillInboxSnapshot()
+        }
+        guard await keyring.isUnlocked(accountID: accountID) else {
+            throw VaultKeyringError.locked
+        }
+
+        let tag = Self.accountTag(for: accountID)
+        let accountDir = directoryURL.appendingPathComponent(tag, isDirectory: true)
+        guard FileManager.default.fileExists(atPath: accountDir.path),
+              !DurableAtomicFileIO.isSymlink(accountDir) else {
+            return AutoFillInboxSnapshot()
+        }
+
+        if allowMutations {
+            DurableAtomicFileIO.sweepStaleTempFiles(
+                in: accountDir,
+                olderThan: staleTempMaxAge,
+                now: now
+            )
+        }
+
+        let fileURLs: [URL]
+        do {
+            fileURLs = try FileManager.default.contentsOfDirectory(
+                at: accountDir,
+                includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey],
+                options: [.skipsSubdirectoryDescendants]
+            )
+        } catch {
+            throw SecurityBridgeError.storageUnavailable
+        }
+
+        var passkeys: [StagedPasskeyRegistration] = []
+        var signCountByKey: [String: StagedPasskeySignCount] = [:]
+        var signCountEventIDsByKey: [String: [String]] = [:]
+        var rawPasswordSaves: [StagedPasswordSave] = []
+        var credentialUpdates: [StagedCredentialUpdate] = []
+        var quarantinedCount = 0
+        var unreadableCount = 0
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+
+        func handleCorrupt(_ url: URL) {
+            if allowMutations {
+                quarantineFile(url, accountDirectory: accountDir)
+                quarantinedCount += 1
+            } else {
+                unreadableCount += 1
+            }
+        }
+
+        for url in fileURLs.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            let fileName = url.lastPathComponent
+            if fileName.hasPrefix(".") || url.pathExtension != Self.fileExtension {
+                continue
+            }
+            let expectedID = url.deletingPathExtension().lastPathComponent
+            guard Self.isValidID(expectedID), !DurableAtomicFileIO.isSymlink(url) else {
+                handleCorrupt(url)
+                continue
+            }
+
+            let rawBytes: Data
+            do {
+                rawBytes = try Self.readRegularFileNoFollow(at: url, maxBytes: Self.maximumWireBytes)
+            } catch SecurityBridgeError.invalidHandoffEnvelope {
+                handleCorrupt(url)
+                continue
+            } catch {
+                unreadableCount += 1
+                continue
+            }
+
+            guard let wire = try? decoder.decode(WireFile.self, from: rawBytes),
+                  wire.version == WireFile.currentVersion,
+                  wire.eventID == expectedID,
+                  wire.accountTag == tag else {
+                handleCorrupt(url)
+                continue
+            }
+
+            var plaintext: Data
+            do {
+                plaintext = try await writeOnlyBox.open(
+                    wire.sealedEnvelope,
+                    accountID: accountID,
+                    purpose: "inbox:\(wire.kind)",
+                    entryID: wire.eventID,
+                    keyring: keyring
+                )
+            } catch VaultKeyringError.locked {
+                throw VaultKeyringError.locked
+            } catch let bridgeError as SecurityBridgeError {
+                switch bridgeError {
+                case .invalidHandoffEnvelope, .invalidUserKey:
+                    handleCorrupt(url)
+                default:
+                    // Preserve staged events across transient Keychain/storage outages.
+                    unreadableCount += 1
+                }
+                continue
+            } catch {
+                handleCorrupt(url)
+                continue
+            }
+            defer { plaintext.withUnsafeMutableBytes(SecureBytes.erase) }
+
+            guard let envelope = try? decoder.decode(PlaintextEnvelope.self, from: plaintext),
+                  envelope.version == PlaintextEnvelope.currentVersion,
+                  envelope.event.accountID == accountID,
+                  envelope.event.kindTag == wire.kind,
+                  envelope.event.isValid,
+                  envelope.event.id == expectedID else {
+                handleCorrupt(url)
+                continue
+            }
+
+            switch envelope.event {
+            case .passkeyRegistered(let reg):
+                passkeys.append(reg)
+            case .passkeySignCount(let sc):
+                let key = AutoFillInboxSnapshot.signCountKey(
+                    cipherID: sc.cipherID,
+                    credentialID: sc.credentialID
+                )
+                signCountEventIDsByKey[key, default: []].append(expectedID)
+                if let existing = signCountByKey[key] {
+                    let incomingWins = sc.signCount > existing.signCount
+                        || (sc.signCount == existing.signCount && sc.updatedAt > existing.updatedAt)
+                        || (sc.signCount == existing.signCount && sc.updatedAt == existing.updatedAt && sc.id > existing.id)
+                    if incomingWins {
+                        signCountByKey[key] = sc
+                    }
+                } else {
+                    signCountByKey[key] = sc
+                }
+            case .passwordSaved(let save):
+                rawPasswordSaves.append(save)
+            case .credentialUpdated(let update):
+                credentialUpdates.append(update)
+            }
+        }
+
+        if allowMutations {
+            // Host-only compaction of superseded `.passkeySignCount` files by UUID, retaining
+            // the winning highest-count file for explicit acknowledgment after durable DB drain.
+            for (key, winner) in signCountByKey {
+                guard let allIDs = signCountEventIDsByKey[key], allIDs.count > 1 else { continue }
+                var survivingIDs: [String] = []
+                survivingIDs.reserveCapacity(1)
+                for id in allIDs {
+                    if id == winner.id {
+                        survivingIDs.append(id)
+                    } else {
+                        if (try? acknowledge(id: id, accountID: accountID)) == nil {
+                            survivingIDs.append(id)
+                        }
+                    }
+                }
+                signCountEventIDsByKey[key] = survivingIDs
+            }
+        }
+
+        passkeys.sort { $0.creationDate < $1.creationDate }
+        credentialUpdates.sort { $0.createdAt < $1.createdAt }
+
+        let confirmed = rawPasswordSaves
+            .filter { $0.state == .confirmed }
+            .sorted { $0.updatedAt < $1.updatedAt }
+        let confirmedSessionIDs = Set(confirmed.map(\.sessionID))
+
+        var drafts: [StagedPasswordSave] = []
+        var supersededDraftIDs: [String] = []
+        for entry in rawPasswordSaves where entry.state == .draft {
+            if confirmedSessionIDs.contains(entry.sessionID) {
+                supersededDraftIDs.append(entry.id)
+            } else {
+                drafts.append(entry)
+            }
+        }
+        drafts.sort { $0.updatedAt < $1.updatedAt }
+
+        if allowMutations {
+            for obsoleteID in supersededDraftIDs {
+                try? acknowledge(id: obsoleteID, accountID: accountID)
+            }
+        }
+
+        let signCountUpdates = signCountByKey.values.sorted { $0.updatedAt < $1.updatedAt }
+        let signCounts = signCountByKey.mapValues(\.signCount)
+
+        return AutoFillInboxSnapshot(
+            passkeyRegistrations: passkeys,
+            passkeySignCountUpdates: signCountUpdates,
+            passkeySignCounts: signCounts,
+            signCountEventIDsByKey: signCountEventIDsByKey,
+            confirmedPasswordSaves: confirmed,
+            draftPasswordSaves: drafts,
+            supersededDraftEventIDs: supersededDraftIDs,
+            credentialUpdates: credentialUpdates,
+            quarantinedCount: quarantinedCount,
+            unreadableCount: unreadableCount
+        )
+    }
+
+    private func enforceAdmissionQuota(for event: AutoFillInboxEvent, in accountDir: URL) throws {
+        let activeFiles = listActiveEventFiles(in: accountDir)
+        let totalCount = activeFiles.count
+        guard totalCount < maximumPendingEntries else {
+            throw SecurityBridgeError.storageUnavailable
+        }
+
+        // Fast path: below general cap, both general and signCount events are admitted without reading files.
+        let generalCap = maximumGeneralEntries
+        if totalCount < generalCap {
+            return
+        }
+
+        // Between `generalCap` and `maximumPendingEntries`, only `.passkeySignCount` may claim the
+        // reserved slots; general events are admitted only if generalCount < generalCap.
+        if case .passkeySignCount = event {
+            return
+        }
+
+        let decoder = JSONDecoder()
+        var generalCount = 0
+        for fileURL in activeFiles {
+            if let data = try? Self.readRegularFileNoFollow(at: fileURL, maxBytes: Self.maximumWireBytes),
+               let header = try? decoder.decode(WireKindHeader.self, from: data),
+               header.kind == Self.signCountKindTag {
+                continue
+            }
+            generalCount += 1
+            if generalCount >= generalCap {
+                throw SecurityBridgeError.storageUnavailable
+            }
+        }
+    }
+
+    private func listActiveEventFiles(in accountDir: URL) -> [URL] {
         let existing = (try? FileManager.default.contentsOfDirectory(
             at: accountDir,
             includingPropertiesForKeys: nil,
@@ -859,7 +941,7 @@ public actor AutoFillEventInbox {
         )) ?? []
         return existing.filter {
             !$0.lastPathComponent.hasPrefix(".") && $0.pathExtension == Self.fileExtension
-        }.count
+        }
     }
 
     private static func readRegularFileNoFollow(at url: URL, maxBytes: Int) throws -> Data {
@@ -917,7 +999,7 @@ public actor AutoFillEventInbox {
 
     func prepareAccountDirectory(accountTag: String) throws -> URL {
         let fm = FileManager.default
-        if fm.fileExists(atPath: directoryURL.path), Self.isSymlink(directoryURL) {
+        if fm.fileExists(atPath: directoryURL.path), DurableAtomicFileIO.isSymlink(directoryURL) {
             throw SecurityBridgeError.storageUnavailable
         }
         try fm.createDirectory(
@@ -927,7 +1009,7 @@ public actor AutoFillEventInbox {
         )
         Self.applyBackupExclusionAndProtection(to: directoryURL)
         let accountDir = directoryURL.appendingPathComponent(accountTag, isDirectory: true)
-        if fm.fileExists(atPath: accountDir.path), Self.isSymlink(accountDir) {
+        if fm.fileExists(atPath: accountDir.path), DurableAtomicFileIO.isSymlink(accountDir) {
             throw SecurityBridgeError.storageUnavailable
         }
         try fm.createDirectory(
@@ -939,55 +1021,12 @@ public actor AutoFillEventInbox {
         return accountDir
     }
 
-    private func writeAtomically(_ bytes: Data, to targetURL: URL, in directory: URL) throws {
-        if Self.isSymlink(targetURL) {
-            throw SecurityBridgeError.storageUnavailable
-        }
-        let tempURL = directory.appendingPathComponent(
-            ".\(targetURL.lastPathComponent).\(UUID().uuidString.lowercased()).tmp",
-            isDirectory: false
-        )
-        let fd = Darwin.open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
-        guard fd >= 0 else {
-            throw SecurityBridgeError.storageUnavailable
-        }
-        do {
-            try bytes.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress else { return }
-                var written = 0
-                while written < raw.count {
-                    let count = Darwin.write(fd, base.advanced(by: written), raw.count - written)
-                    if count < 0 {
-                        if errno == EINTR { continue }
-                        throw SecurityBridgeError.storageUnavailable
-                    }
-                    if count == 0 {
-                        throw SecurityBridgeError.storageUnavailable
-                    }
-                    written += count
-                }
-            }
-            guard Darwin.fsync(fd) == 0 else { throw SecurityBridgeError.storageUnavailable }
-            _ = Darwin.close(fd)
-        } catch {
-            _ = Darwin.close(fd)
-            _ = Darwin.unlink(tempURL.path)
-            throw error
-        }
-
-        if Darwin.rename(tempURL.path, targetURL.path) != 0 {
-            _ = Darwin.unlink(tempURL.path)
-            throw SecurityBridgeError.storageUnavailable
-        }
-        Self.applyBackupExclusionAndProtection(to: targetURL)
-    }
-
     private func quarantineFile(_ fileURL: URL, accountDirectory: URL) {
         let quarantineDir = accountDirectory.appendingPathComponent(
             Self.quarantineDirectoryName,
             isDirectory: true
         )
-        guard !Self.isSymlink(quarantineDir) else {
+        guard !DurableAtomicFileIO.isSymlink(quarantineDir) else {
             _ = Darwin.unlink(fileURL.path)
             return
         }
@@ -1017,11 +1056,5 @@ public actor AutoFillEventInbox {
                 _ = Darwin.unlink(excess.path)
             }
         }
-    }
-
-    private static func isSymlink(_ url: URL) -> Bool {
-        var st = stat()
-        guard Darwin.lstat(url.path, &st) == 0 else { return false }
-        return (st.st_mode & S_IFMT) == S_IFLNK
     }
 }

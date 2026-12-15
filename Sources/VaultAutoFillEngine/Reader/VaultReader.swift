@@ -32,7 +32,6 @@ public actor VaultReader {
     private var activeEquivalentDomains: EquivalentDomainMatcher = EquivalentDomainMatcher(equivalentDomains: [])
     private var cachedInboxSnapshot: AutoFillInboxSnapshot?
     private var cachedInboxAccountID: String?
-    private var cachedLoginMetadata: [(row: AutoFillSnapshotCipher, metadata: LoginDisplayMetadata)]?
 
     /// Creates a `VaultReader` backed by an immutable `.ovsnap` `AutoFillSnapshotStore`.
     public init(
@@ -114,7 +113,6 @@ public actor VaultReader {
         activeEquivalentDomains = EquivalentDomainMatcher(equivalentDomains: [])
         cachedInboxSnapshot = nil
         cachedInboxAccountID = nil
-        cachedLoginMetadata = nil
         await keyring.lockAll()
         unlockedLease = nil
 
@@ -163,49 +161,24 @@ public actor VaultReader {
         activeEquivalentDomains = EquivalentDomainMatcher(equivalentDomains: [])
         cachedInboxSnapshot = nil
         cachedInboxAccountID = nil
-        cachedLoginMetadata = nil
         unlockedLease = nil
         await keyring.lockAll()
     }
 
-    func allActiveLoginMetadata(
-        accountID: String
-    ) async throws -> [(row: AutoFillSnapshotCipher, metadata: LoginDisplayMetadata)] {
-        if let cachedLoginMetadata {
-            return cachedLoginMetadata
-        }
-        let snapshot = try requireSnapshot()
-        let rows: [AutoFillSnapshotCipher]
-        do {
-            rows = try snapshot.allCiphers()
-        } catch {
-            throw Self.mapStorageError(error)
-        }
-        var entries: [(row: AutoFillSnapshotCipher, metadata: LoginDisplayMetadata)] = []
-        entries.reserveCapacity(rows.count)
-        for row in rows where row.type == CipherType.login.rawValue {
-            guard let metadata = await extractLoginDisplayMetadata(row: row, accountID: accountID) else {
-                continue
-            }
-            entries.append((row: row, metadata: metadata))
-        }
-        entries.sort { lhs, rhs in
-            if lhs.row.revisionDate != rhs.row.revisionDate {
-                return lhs.row.revisionDate > rhs.row.revisionDate
-            }
-            return lhs.row.id < rhs.row.id
-        }
-        cachedLoginMetadata = entries
-        return entries
+    /// Responds to OS memory warnings by evicting the bounded snapshot page cache and
+    /// cached decrypted inbox snapshot while keeping the active unlocked handle usable.
+    public func handleMemoryWarning() {
+        activeSnapshot?.evictPageCache()
+        invalidateInboxCache()
     }
 
     func equivalentDomainMatcher() -> EquivalentDomainMatcher {
         activeEquivalentDomains
     }
 
-    /// Returns the decrypted `AutoFillEventInbox` snapshot for `accountID`, reusing the
-    /// per-session cache across repeated picker queries/searches until invalidated by a write
-    /// or lock/unlock transition.
+    /// Returns the decrypted `AutoFillEventInbox` snapshot for `accountID` via zero-side-effect
+    /// `inspectPendingSnapshot`, reusing the per-session cache until invalidated by a write,
+    /// memory warning, or lock/unlock transition.
     func cachedPendingInboxSnapshot(
         accountID: String,
         forceRefresh: Bool = false
@@ -217,7 +190,7 @@ public actor VaultReader {
         }
         let fresh: AutoFillInboxSnapshot
         do {
-            fresh = try await eventInbox.pendingSnapshot(
+            fresh = try await eventInbox.inspectPendingSnapshot(
                 accountID: accountID,
                 keyring: keyring
             )

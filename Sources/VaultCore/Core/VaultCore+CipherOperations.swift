@@ -1044,14 +1044,10 @@ extension VaultContainer {
         guard await keyring.isUnlocked(accountID: accountID) else {
             return false
         }
-        guard let snapshotKey = try? await keyring.deriveAutoFillSnapshotKey(accountID: accountID) else {
-            return false
-        }
-        defer { snapshotKey.erase() }
 
         guard let input = try? await database.snapshotBase(accountID: accountID, date: now()) else { return false }
         do {
-            _ = try await snapshotStore.publish(input, snapshotKey: snapshotKey)
+            _ = try await snapshotStore.publish(input, keyring: keyring)
             return true
         } catch {
             return false

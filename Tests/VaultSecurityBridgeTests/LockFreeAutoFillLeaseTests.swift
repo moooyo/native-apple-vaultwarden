@@ -146,7 +146,7 @@ struct LockFreeAutoFillLeaseTests {
         #expect(try await lease.validate(expectedAccountID: "acct-1") == .missing)
 
         // Corrupt JSON payload is reported as .invalid.
-        try await bridge.setSecret(Data("not-json".utf8), account: "openvault.active-session-id")
+        try await bridge.setSecret(Data("not-json".utf8), account: LockFreeAutoFillLease.activeAccountKey)
         #expect(try await lease.validate() == .invalid)
     }
 

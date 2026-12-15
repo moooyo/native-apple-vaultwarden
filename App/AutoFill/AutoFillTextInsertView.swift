@@ -96,6 +96,15 @@ struct AutoFillTextInsertView: View {
                 }
             }
             .task(id: "\(searchText)|\(selectedCategory?.rawValue ?? "all")") {
+                let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    do {
+                        try await Task.sleep(for: .milliseconds(120))
+                    } catch {
+                        return
+                    }
+                    guard !Task.isCancelled else { return }
+                }
                 await reloadItems()
             }
         }
@@ -159,9 +168,14 @@ struct AutoFillTextInsertView: View {
     private func reloadItems() async {
         isLoading = items.isEmpty && errorMessage == nil
         do {
-            items = try await onLoadItems(searchText, selectedCategory)
+            let loaded = try await onLoadItems(searchText, selectedCategory)
+            guard !Task.isCancelled else { return }
+            items = loaded
             errorMessage = nil
+        } catch is CancellationError {
+            return
         } catch {
+            guard !Task.isCancelled else { return }
             items = []
             errorMessage = error.localizedDescription
         }

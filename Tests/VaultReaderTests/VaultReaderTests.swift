@@ -839,7 +839,7 @@ struct VaultReaderTests {
         )
         #expect(second.nextSignCount == 7)
 
-        let staged = try await fixture.eventInbox.pendingSnapshot(
+        let staged = try await fixture.eventInbox.inspectPendingSnapshot(
             accountID: fixture.accountID,
             keyring: fixture.keyring
         ).passkeySignCountUpdates

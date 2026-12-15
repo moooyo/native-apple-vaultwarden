@@ -12,6 +12,7 @@ public enum SecurityBridgeError: Error, Equatable, Sendable {
     case invalidUserKey
     case existingDatabaseKeyMissing
     case invalidHandoffEnvelope
+    case unsupportedSnapshotVersion
     case storageUnavailable
     case unexpected(Int32)
 }
@@ -37,6 +38,8 @@ extension SecurityBridgeError: LocalizedError {
             return "The encryption key for the existing vault database was not found in the Keychain. No data was modified."
         case .invalidHandoffEnvelope:
             return "The passkey handoff payload or envelope is invalid."
+        case .unsupportedSnapshotVersion:
+            return "The AutoFill snapshot version is unsupported and must be republished by OpenVault."
         case .storageUnavailable:
             return "Shared secure handoff storage is unavailable."
         case .unexpected(let status):

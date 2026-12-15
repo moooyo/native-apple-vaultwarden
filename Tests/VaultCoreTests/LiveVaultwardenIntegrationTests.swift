@@ -1099,4 +1099,15 @@ private final class LiveInMemoryKeychainStore: KeychainItemStore, @unchecked Sen
     func remove(account: String, accessGroup: String) throws {
         _ = lock.withLock { storage.removeValue(forKey: key(accessGroup, account)) }
     }
+
+    func listAccounts(prefix: String, accessGroup: String) throws -> [String] {
+        let groupPrefix = "\(accessGroup)::"
+        return lock.withLock {
+            storage.keys.compactMap { fullKey in
+                guard fullKey.hasPrefix(groupPrefix) else { return nil }
+                let acct = String(fullKey.dropFirst(groupPrefix.count))
+                return acct.hasPrefix(prefix) ? acct : nil
+            }.sorted()
+        }
+    }
 }

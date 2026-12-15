@@ -171,8 +171,7 @@ struct Phase0ReaderFixesTests {
                     credentialID: registered.credentialID,
                     signCount: 4
                 )
-            ),
-            keyring: fixture.keyring
+            )
         )
 
         let first = try await fixture.reader.assertPasskey(

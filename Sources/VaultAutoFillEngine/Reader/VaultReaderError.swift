@@ -24,7 +24,9 @@ public enum VaultReaderError: Error, Equatable, Sendable {
     case excludedCredentialExists
     /// Stored or supplied cryptographic credential material is malformed or unusable.
     case invalidCredentialMaterial
-    /// Underlying read-only SQLCipher storage or handoff persistence failed.
+    /// The on-disk AutoFill snapshot uses an outdated format version and must be republished by OpenVault.
+    case snapshotUpgradeRequired
+    /// Underlying read-only snapshot storage or handoff persistence failed.
     case storageError(String)
 }
 
@@ -49,6 +51,8 @@ extension VaultReaderError: LocalizedError {
             return "An excluded passkey credential already exists for this relying party."
         case .invalidCredentialMaterial:
             return "The credential cryptographic material is invalid."
+        case .snapshotUpgradeRequired:
+            return "Open OpenVault to update your AutoFill snapshot."
         case .storageError(let message):
             return "Vault storage error: \(LogRedaction.redact(message))"
         }

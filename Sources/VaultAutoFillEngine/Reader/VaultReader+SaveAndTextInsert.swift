@@ -158,7 +158,6 @@ extension VaultReader {
         do {
             try await eventInbox.append(
                 .passwordSaved(entry),
-                keyring: keyring,
                 lease: lease,
                 expectedSessionID: session.sessionID
             )
@@ -229,38 +228,39 @@ extension VaultReader {
         let retainedCap = max(boundedLimit * 4, boundedLimit)
         summaries.reserveCapacity(min(retainedCap, 256))
 
-        let allRows: [AutoFillSnapshotCipher]
         do {
-            allRows = try snapshot.allCiphers()
+            try snapshot.streamDisplayPages(category: category) { pageRecords in
+                for record in pageRecords {
+                    guard record.reprompt == 0,
+                          let rowCategory = Self.textInsertableCategory(for: record.type) else {
+                        continue
+                    }
+                    if let category, rowCategory != category {
+                        continue
+                    }
+                    if !loweredQuery.isEmpty {
+                        let matchesTitle = record.title.lowercased().contains(loweredQuery)
+                        let matchesSubtitle = record.subtitle?.lowercased().contains(loweredQuery) ?? false
+                        guard matchesTitle || matchesSubtitle else { continue }
+                    }
+                    let summary = TextInsertableItemSummary(
+                        cipherID: record.id,
+                        accountID: accountID,
+                        category: rowCategory,
+                        title: record.title,
+                        subtitle: record.subtitle,
+                        recentlyUsed: recentRanks[record.id] != nil
+                    )
+                    summaries.append((summary, recentRanks[record.id]))
+                    if summaries.count > retainedCap {
+                        summaries.sort(by: precedes)
+                        summaries.removeSubrange(boundedLimit...)
+                    }
+                }
+                return true
+            }
         } catch {
             throw Self.mapStorageError(error)
-        }
-
-        for row in allRows {
-            guard row.reprompt == 0,
-                  let rowCategory = Self.textInsertableCategory(for: row.type) else {
-                continue
-            }
-            if let category, rowCategory != category {
-                continue
-            }
-            guard let summary = await extractTextInsertableSummary(
-                row: row,
-                accountID: accountID,
-                recentlyUsed: recentRanks[row.id] != nil
-            ) else {
-                continue
-            }
-            if !loweredQuery.isEmpty {
-                let matchesTitle = summary.title.lowercased().contains(loweredQuery)
-                let matchesSubtitle = summary.subtitle?.lowercased().contains(loweredQuery) ?? false
-                guard matchesTitle || matchesSubtitle else { continue }
-            }
-            summaries.append((summary, recentRanks[row.id]))
-            if summaries.count > retainedCap {
-                summaries.sort(by: precedes)
-                summaries.removeSubrange(boundedLimit...)
-            }
         }
 
         summaries.sort(by: precedes)
@@ -419,106 +419,6 @@ extension VaultReader {
         case .secureNote: return .secureNote
         case .sshKey: return nil
         }
-    }
-
-    private func extractTextInsertableSummary(
-        row: AutoFillSnapshotCipher,
-        accountID: String,
-        recentlyUsed: Bool
-    ) async -> TextInsertableItemSummary? {
-        guard let category = Self.textInsertableCategory(for: row.type),
-              let rawName = row.encName,
-              let encName = try? EncString(parsing: rawName) else {
-            return nil
-        }
-
-        let cipherKey: SymmetricCryptoKey?
-        if let rawCipherKey = row.encCipherKey, !rawCipherKey.isEmpty {
-            guard let encKey = try? EncString(parsing: rawCipherKey),
-                  let unwrapped = try? await keyring.unwrapCipherKey(
-                    encKey,
-                    accountID: accountID,
-                    organizationID: row.organizationID
-                  ) else {
-                return nil
-            }
-            cipherKey = unwrapped
-        } else {
-            cipherKey = nil
-        }
-        defer { cipherKey?.erase() }
-
-        guard let title = try? await keyring.decryptString(
-            encName,
-            accountID: accountID,
-            organizationID: row.organizationID,
-            cipherKey: cipherKey
-        ) else {
-            return nil
-        }
-
-        let payload = row.encBlob.flatMap { $0.isEmpty ? nil : (try? CipherPayload.decode(from: $0)) }
-        var subtitle: String?
-
-        switch category {
-        case .login:
-            subtitle = await decryptOptionalString(
-                payload?.login?.username,
-                accountID: accountID,
-                organizationID: row.organizationID,
-                cipherKey: cipherKey
-            )
-        case .card:
-            // Non-secret metadata only: brand or cardholder name (NEVER card number or CVV).
-            let brand = await decryptOptionalString(
-                payload?.card?.brand,
-                accountID: accountID,
-                organizationID: row.organizationID,
-                cipherKey: cipherKey
-            )
-            let holder = await decryptOptionalString(
-                payload?.card?.cardholderName,
-                accountID: accountID,
-                organizationID: row.organizationID,
-                cipherKey: cipherKey
-            )
-            let parts = [brand, holder].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-            subtitle = parts.isEmpty ? nil : parts.joined(separator: " · ")
-        case .identity:
-            let first = await decryptOptionalString(
-                payload?.identity?.firstName,
-                accountID: accountID,
-                organizationID: row.organizationID,
-                cipherKey: cipherKey
-            )
-            let last = await decryptOptionalString(
-                payload?.identity?.lastName,
-                accountID: accountID,
-                organizationID: row.organizationID,
-                cipherKey: cipherKey
-            )
-            let email = await decryptOptionalString(
-                payload?.identity?.email,
-                accountID: accountID,
-                organizationID: row.organizationID,
-                cipherKey: cipherKey
-            )
-            let fullName = [first, last].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: " ")
-            subtitle = !fullName.isEmpty ? fullName : email
-        case .secureNote:
-            // Strictly never decrypt secure note body in stage-1 listing.
-            subtitle = nil
-        }
-
-        let normalizedSubtitle = subtitle?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return TextInsertableItemSummary(
-            cipherID: row.id,
-            accountID: accountID,
-            category: category,
-            title: title,
-            subtitle: normalizedSubtitle?.isEmpty == true ? nil : normalizedSubtitle,
-            recentlyUsed: recentlyUsed
-        )
     }
 
     private static func buildTextInsertableFields(
@@ -1053,20 +953,20 @@ extension VaultReader {
         ) != nil
     }
 
-    static func metadataMatchesSearch(
-        _ metadata: LoginDisplayMetadata,
+    static func displayRecordMatchesSearch(
+        _ record: OVSnapDisplayRecord,
         loweredQuery: String
     ) -> Bool {
-        if metadata.title.lowercased().contains(loweredQuery) {
+        if record.title.lowercased().contains(loweredQuery) {
             return true
         }
-        if let username = metadata.username, username.lowercased().contains(loweredQuery) {
+        if let username = record.username, username.lowercased().contains(loweredQuery) {
             return true
         }
-        if metadata.domains.contains(where: { $0.lowercased().contains(loweredQuery) }) {
+        if record.domains.contains(where: { $0.lowercased().contains(loweredQuery) }) {
             return true
         }
-        for pk in metadata.passkeys where pk.isDiscoverable {
+        for pk in record.passkeys where pk.isDiscoverable {
             if pk.rpID.lowercased().contains(loweredQuery)
                 || (pk.rpName?.lowercased().contains(loweredQuery) ?? false)
                 || (pk.userName?.lowercased().contains(loweredQuery) ?? false)
@@ -1283,24 +1183,13 @@ extension VaultReader {
         }
     }
 
-    func decryptOptionalString(
-        _ encString: EncString?,
-        accountID: String,
-        organizationID: String?,
-        cipherKey: SymmetricCryptoKey?
-    ) async -> String? {
-        guard let encString else { return nil }
-        return try? await keyring.decryptString(
-            encString,
-            accountID: accountID,
-            organizationID: organizationID,
-            cipherKey: cipherKey
-        )
-    }
-
     static func mapStorageError(_ error: any Error) -> VaultReaderError {
         if let readerError = error as? VaultReaderError {
             return readerError
+        }
+        if let bridgeError = error as? SecurityBridgeError,
+           bridgeError == .unsupportedSnapshotVersion {
+            return .snapshotUpgradeRequired
         }
         return .storageError(LogRedaction.redact(String(describing: error)))
     }

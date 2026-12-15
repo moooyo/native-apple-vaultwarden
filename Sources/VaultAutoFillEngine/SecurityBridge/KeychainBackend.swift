@@ -20,6 +20,8 @@ public protocol KeychainItemStore: Sendable {
     func get(account: String, accessGroup: String) async throws -> Data?
     /// Deletes the stored item for `account` in `accessGroup` (succeeding if already absent).
     func remove(account: String, accessGroup: String) throws
+    /// Lists all stored generic-password account keys in `accessGroup` beginning with `prefix`, sorted lexicographically.
+    func listAccounts(prefix: String, accessGroup: String) throws -> [String]
 }
 
 /// Low-level Secure Enclave key lifecycle and ECIES wrap/unwrap seam.
@@ -160,6 +162,47 @@ public struct DataProtectionKeychainItemStore: KeychainItemStore {
         let status = SecItemDelete(query as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
             throw SecurityBridgeError.unexpected(status)
+        }
+    }
+
+    public func listAccounts(prefix: String, accessGroup: String) throws -> [String] {
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrAccessGroup as String: accessGroup,
+            kSecUseDataProtectionKeychain as String: true,
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitAll,
+        ]
+        if let service, !service.isEmpty {
+            query[kSecAttrService as String] = service
+        }
+
+        return try autoreleasepool {
+            var item: CFTypeRef?
+            let status = SecItemCopyMatching(query as CFDictionary, &item)
+            switch status {
+            case errSecSuccess:
+                guard let dictionaries = item as? [[String: Any]] else {
+                    throw SecurityBridgeError.unexpected(errSecDecode)
+                }
+                var accounts: [String] = []
+                accounts.reserveCapacity(dictionaries.count)
+                for dict in dictionaries {
+                    if let account = dict[kSecAttrAccount as String] as? String,
+                       account.hasPrefix(prefix) {
+                        accounts.append(account)
+                    }
+                }
+                return accounts.sorted()
+            case errSecItemNotFound:
+                return []
+            case errSecUserCanceled:
+                throw SecurityBridgeError.userCanceled
+            case errSecAuthFailed:
+                throw SecurityBridgeError.authenticationFailed
+            default:
+                throw SecurityBridgeError.unexpected(status)
+            }
         }
     }
 
@@ -475,6 +518,10 @@ private struct UnavailableKeychainItemStore: KeychainItemStore {
     func remove(account: String, accessGroup: String) throws {
         throw SecurityBridgeError.unavailable
     }
+
+    func listAccounts(prefix: String, accessGroup: String) throws -> [String] {
+        throw SecurityBridgeError.unavailable
+    }
 }
 
 // MARK: - KeychainBridge Facade
@@ -652,6 +699,16 @@ public actor KeychainBridge {
     /// Deletes the secret stored for `account`, succeeding if already absent.
     public func removeSecret(account: String) throws {
         try itemStore.remove(account: account, accessGroup: scope)
+    }
+
+    /// Lists all generic-password account keys in this bridge's scope beginning with `prefix`, sorted lexicographically.
+    public func listAccounts(prefix: String) throws -> [String] {
+        try itemStore.listAccounts(prefix: prefix, accessGroup: scope)
+    }
+
+    /// Lists all generic-password account keys in `accessGroup` beginning with `prefix`, sorted lexicographically.
+    public func listAccounts(prefix: String, accessGroup: String) throws -> [String] {
+        try itemStore.listAccounts(prefix: prefix, accessGroup: accessGroup)
     }
 
     // MARK: - Naming Helpers
