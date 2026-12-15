@@ -7,11 +7,13 @@ import VaultPrimitives
 struct SendDetailContent: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
-    let send: PlaintextSend
-    let shareURL: String?
+    let send: SendSummary
+    let detail: SendDetailView?
+    let revealedSecrets: [SendSecretFieldKind: String]
     let isSubmitting: Bool
-    let onCopyLink: (String) -> Void
-    let onCopySecretText: (String) -> Void
+    let onRevealSecret: (SendSecretFieldKind) -> Void
+    let onHideSecret: (SendSecretFieldKind) -> Void
+    let onCopySecret: (SendSecretFieldKind) -> Void
     let onEdit: () -> Void
     let onRemovePassword: () -> Void
     let onDelete: () -> Void
@@ -20,13 +22,19 @@ struct SendDetailContent: View {
     @State private var copyTrigger = 0
     @State private var copiedText = false
     @State private var textCopyTrigger = 0
+    @State private var copiedNotes = false
+    @State private var notesCopyTrigger = 0
 
     var body: some View {
         let isExpired = send.expirationDate.map { $0 <= Date() } ?? false
         let isUnavailable = isExpired || send.disabled || !send.publicationState.allowsSharing
+        let canShareLink = send.hasConfirmedShareLink && !isUnavailable
         let canEdit = !isSubmitting
-        let hasLeadingContentCard = (shareURL != nil && !isUnavailable)
-            || (send.type == .text && (send.text?.isEmpty == false))
+        let revealedShareURL = revealedSecrets[.shareURL]
+        let revealedText = revealedSecrets[.text]
+        let revealedNotes = revealedSecrets[.notes]
+        let hasLeadingContentCard = canShareLink
+            || (send.type == .text && send.hasText)
             || (send.type == .file && send.fileName != nil)
 
         ScrollView {
@@ -121,7 +129,7 @@ struct SendDetailContent: View {
                     publicationStatusCard
                 }
 
-                if let shareURL, !isUnavailable {
+                if canShareLink {
                     ConcentricRectangleCard {
                         VStack(alignment: .leading, spacing: VaultTokens.Spacing.sm) {
                             HStack {
@@ -131,13 +139,36 @@ struct SendDetailContent: View {
                                     .accessibilityAddTraits(.isHeader)
                                 Spacer()
                                 InlineCopyBadge(isPresented: $copiedLink, trigger: copyTrigger)
+                                Button {
+                                    if revealedShareURL != nil {
+                                        onHideSecret(.shareURL)
+                                    } else {
+                                        onRevealSecret(.shareURL)
+                                    }
+                                } label: {
+                                    Image(systemName: revealedShareURL != nil ? "eye.slash" : "eye")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(
+                                    revealedShareURL != nil
+                                        ? Text("Hide share link", bundle: .module)
+                                        : Text("Reveal share link", bundle: .module)
+                                )
                             }
 
-                            Text(shareURL)
-                                .font(VaultTokens.Typography.monospacedSecret)
-                                .environment(\.layoutDirection, .leftToRight)
-                                .privacySensitive()
-                                .textSelection(.enabled)
+                            if let revealedShareURL {
+                                Text(revealedShareURL)
+                                    .font(VaultTokens.Typography.monospacedSecret)
+                                    .environment(\.layoutDirection, .leftToRight)
+                                    .privacySensitive()
+                                    .textSelection(.enabled)
+                            } else {
+                                Text("••••••••••••••••••••••••••••")
+                                    .font(VaultTokens.Typography.monospacedSecret)
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityLabel(Text("Hidden share link", bundle: .module))
+                            }
 
                             HStack(spacing: VaultTokens.Spacing.sm) {
                                 ProminentActionButton(
@@ -145,12 +176,12 @@ struct SendDetailContent: View {
                                     bundle: .module,
                                     systemImage: "link"
                                 ) {
-                                    onCopyLink(shareURL)
+                                    onCopySecret(.shareURL)
                                     copyTrigger &+= 1
                                     copiedLink = true
                                 }
 
-                                if let url = URL(string: shareURL) {
+                                if let revealedShareURL, let url = URL(string: revealedShareURL) {
                                     ShareLink(item: url) {
                                         Image(systemName: "square.and.arrow.up")
                                             #if !os(macOS)
@@ -166,47 +197,71 @@ struct SendDetailContent: View {
                     }
                 }
 
-                    if send.type == .text, let text = send.text, !text.isEmpty {
-                        ConcentricRectangleCard {
-                            VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
-                                HStack {
-                                    Text("Text Content", bundle: .module)
-                                        .font(VaultTokens.Typography.footnote.weight(.semibold))
+                if send.type == .text, send.hasText {
+                    ConcentricRectangleCard {
+                        VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
+                            HStack {
+                                Text("Text Content", bundle: .module)
+                                    .font(VaultTokens.Typography.footnote.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityAddTraits(.isHeader)
+                                Spacer()
+                                InlineCopyBadge(isPresented: $copiedText, trigger: textCopyTrigger)
+                                Button {
+                                    if revealedText != nil {
+                                        onHideSecret(.text)
+                                    } else {
+                                        onRevealSecret(.text)
+                                    }
+                                } label: {
+                                    Image(systemName: revealedText != nil ? "eye.slash" : "eye")
                                         .foregroundStyle(.secondary)
-                                        .accessibilityAddTraits(.isHeader)
-                                    Spacer()
-                                    InlineCopyBadge(isPresented: $copiedText, trigger: textCopyTrigger)
                                 }
-                                Text(text)
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(
+                                    revealedText != nil
+                                        ? Text("Hide text content", bundle: .module)
+                                        : Text("Reveal text content", bundle: .module)
+                                )
+                                Button {
+                                    onCopySecret(.text)
+                                    textCopyTrigger &+= 1
+                                    copiedText = true
+                                } label: {
+                                    Image(systemName: "doc.on.doc")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(Text("Copy text content", bundle: .module))
+                            }
+                            if let revealedText {
+                                Text(revealedText)
                                     .font(VaultTokens.Typography.body)
                                     .privacySensitive()
                                     .textSelection(.enabled)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                onCopySecretText(text)
-                                textCopyTrigger &+= 1
-                                copiedText = true
-                            }
-                            .accessibilityAddTraits(.isButton)
-                            .accessibilityHint(Text("Tap to copy", bundle: .module))
-                            .accessibilityAction(named: Text("Copy", bundle: .module)) {
-                                onCopySecretText(text)
-                                textCopyTrigger &+= 1
-                                copiedText = true
+                            } else if let length = detail?.textLength {
+                                Text("Hidden (\(length) characters)", bundle: .module)
+                                    .font(VaultTokens.Typography.body)
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                Text("••••••••••••••••")
+                                    .font(VaultTokens.Typography.monospacedSecret)
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityLabel(Text("Hidden text content", bundle: .module))
                             }
                         }
-                    } else if send.type == .file, let fileName = send.fileName {
-                        ConcentricRectangleCard {
-                            LabeledContent {
-                                Text(send.fileSizeName ?? "")
-                                    .foregroundStyle(.secondary)
-                            } label: {
-                                Label(fileName, systemImage: "doc.fill")
-                            }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                } else if send.type == .file, let fileName = send.fileName {
+                    ConcentricRectangleCard {
+                        LabeledContent {
+                            Text(send.fileSizeName ?? detail?.fileSize ?? "")
+                                .foregroundStyle(.secondary)
+                        } label: {
+                            Label(fileName, systemImage: "doc.fill")
                         }
                     }
+                }
 
                 // Invariant §9.6 #2: On iOS/iPadOS, expired explanation sits below the first card as a footer, never between header and first card.
                 #if !os(macOS)
@@ -271,17 +326,54 @@ struct SendDetailContent: View {
                 }
                 #endif
 
-                if let notes = send.notes, !notes.isEmpty {
+                if send.hasNotes {
                     ConcentricRectangleCard {
                         VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
-                            Text("Private Notes", bundle: .module)
-                                .font(VaultTokens.Typography.footnote.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                                .accessibilityAddTraits(.isHeader)
-                            Text(notes)
-                                .font(VaultTokens.Typography.body)
-                                .textSelection(.enabled)
-                                .privacySensitive()
+                            HStack {
+                                Text("Private Notes", bundle: .module)
+                                    .font(VaultTokens.Typography.footnote.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityAddTraits(.isHeader)
+                                Spacer()
+                                InlineCopyBadge(isPresented: $copiedNotes, trigger: notesCopyTrigger)
+                                Button {
+                                    if revealedNotes != nil {
+                                        onHideSecret(.notes)
+                                    } else {
+                                        onRevealSecret(.notes)
+                                    }
+                                } label: {
+                                    Image(systemName: revealedNotes != nil ? "eye.slash" : "eye")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(
+                                    revealedNotes != nil
+                                        ? Text("Hide private notes", bundle: .module)
+                                        : Text("Reveal private notes", bundle: .module)
+                                )
+                                Button {
+                                    onCopySecret(.notes)
+                                    notesCopyTrigger &+= 1
+                                    copiedNotes = true
+                                } label: {
+                                    Image(systemName: "doc.on.doc")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(Text("Copy private notes", bundle: .module))
+                            }
+                            if let revealedNotes {
+                                Text(revealedNotes)
+                                    .font(VaultTokens.Typography.body)
+                                    .textSelection(.enabled)
+                                    .privacySensitive()
+                            } else {
+                                Text("••••••••••••••••")
+                                    .font(VaultTokens.Typography.monospacedSecret)
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityLabel(Text("Hidden private notes", bundle: .module))
+                            }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
@@ -336,6 +428,7 @@ struct SendDetailContent: View {
         .onChange(of: send.id) { _, _ in
             copiedLink = false
             copiedText = false
+            copiedNotes = false
         }
         .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
     }
@@ -405,11 +498,13 @@ struct SendDetailContent: View {
 }
 
 struct SendDetailSheet: View {
-    let send: PlaintextSend
-    let shareURL: String?
+    let send: SendSummary
+    let detail: SendDetailView?
+    let revealedSecrets: [SendSecretFieldKind: String]
     let isSubmitting: Bool
-    let onCopyLink: (String) -> Void
-    let onCopySecretText: (String) -> Void
+    let onRevealSecret: (SendSecretFieldKind) -> Void
+    let onHideSecret: (SendSecretFieldKind) -> Void
+    let onCopySecret: (SendSecretFieldKind) -> Void
     let onEdit: () -> Void
     let onRemovePassword: () -> Void
     let onDelete: () -> Void
@@ -419,10 +514,12 @@ struct SendDetailSheet: View {
         NavigationStack {
             SendDetailContent(
                 send: send,
-                shareURL: shareURL,
+                detail: detail,
+                revealedSecrets: revealedSecrets,
                 isSubmitting: isSubmitting,
-                onCopyLink: onCopyLink,
-                onCopySecretText: onCopySecretText,
+                onRevealSecret: onRevealSecret,
+                onHideSecret: onHideSecret,
+                onCopySecret: onCopySecret,
                 onEdit: onEdit,
                 onRemovePassword: onRemovePassword,
                 onDelete: onDelete

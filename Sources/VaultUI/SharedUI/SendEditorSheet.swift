@@ -16,7 +16,7 @@ struct SendEditorSheet: View {
     let accountID: String
     let serverBaseURL: String
     let clipboardLifetime: TimeInterval?
-    let existing: PlaintextSend?
+    let existing: SendEditDraft?
     let onDismiss: () -> Void
 
     @State private var sendType: SendType
@@ -70,7 +70,7 @@ struct SendEditorSheet: View {
         accountID: String,
         serverBaseURL: String,
         clipboardLifetime: TimeInterval? = nil,
-        existing: PlaintextSend?,
+        existing: SendEditDraft?,
         onDismiss: @escaping () -> Void
     ) {
         self.viewModel = viewModel
@@ -397,6 +397,9 @@ struct SendEditorSheet: View {
                 }
             }
             .onDisappear {
+                textContent = ""
+                notes = ""
+                password = ""
                 platformBridge.cleanupStagedSendFile(at: selectedFileURL)
                 cleanupStagedSendFileFallback(selectedFileURL)
             }
@@ -492,9 +495,12 @@ struct SendEditorSheet: View {
                         draft: draft,
                         fileURL: stagedFileURL
                     )
-                    if created.publicationState.allowsSharing,
-                       !created.disabled,
-                       let shareLink = viewModel.shareURL(for: created, serverBaseURL: serverBaseURL) {
+                    if viewModel.canShare(created),
+                       let shareLink = try? await viewModel.fetchSecretForCopy(
+                           accountID: accountID,
+                           sendID: created.id,
+                           field: .shareURL
+                       ) {
                         platformBridge.copySecret(shareLink, lifetime: clipboardLifetime)
                     }
                 }

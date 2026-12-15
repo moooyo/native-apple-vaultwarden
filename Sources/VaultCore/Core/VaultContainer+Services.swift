@@ -317,16 +317,39 @@ extension VaultContainer {
 
     // MARK: - Online-Only Bitwarden Sends (`SendService`)
 
-    public func listSends(accountID: String) async throws -> [PlaintextSend] {
+    public func listSendSummaries(accountID: String) async throws -> [SendSummary] {
         let context = try await makeExecutionContext(for: accountID)
-        return try await sendService.listSends(context: context)
+        return try await sendService.listSendSummaries(context: context)
+    }
+
+    public func sendDetail(accountID: String, sendID: String) async throws -> SendDetailView {
+        let context = try await makeExecutionContext(for: accountID)
+        return try await sendService.sendDetail(context: context, sendID: sendID)
+    }
+
+    public func revealSendSecret(
+        accountID: String,
+        sendID: String,
+        field: SendSecretFieldKind
+    ) async throws -> String {
+        let context = try await makeExecutionContext(for: accountID)
+        return try await sendService.revealSendSecret(
+            context: context,
+            sendID: sendID,
+            field: field
+        )
+    }
+
+    public func sendEditDraft(accountID: String, sendID: String) async throws -> SendEditDraft {
+        let context = try await makeExecutionContext(for: accountID)
+        return try await sendService.sendEditDraft(context: context, sendID: sendID)
     }
 
     public func createSend(
         accountID: String,
         draft: SendDraftInput,
         fileURL: URL?
-    ) async throws -> PlaintextSend {
+    ) async throws -> SendSummary {
         let context = try await makeExecutionContext(for: accountID)
         let created = try await sendService.createSend(
             context: context,
@@ -341,7 +364,7 @@ extension VaultContainer {
         accountID: String,
         sendID: String,
         draft: SendDraftInput
-    ) async throws -> PlaintextSend {
+    ) async throws -> SendSummary {
         let context = try await makeExecutionContext(for: accountID)
         let updated = try await sendService.updateSend(
             context: context,
@@ -355,7 +378,7 @@ extension VaultContainer {
     public func removeSendPassword(
         accountID: String,
         sendID: String
-    ) async throws -> PlaintextSend {
+    ) async throws -> SendSummary {
         let context = try await makeExecutionContext(for: accountID)
         let updated = try await sendService.removeSendPassword(
             context: context,

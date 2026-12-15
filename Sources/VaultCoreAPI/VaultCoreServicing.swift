@@ -153,12 +153,19 @@ public protocol VaultSyncServicing: Sendable {
     func requiresFullRefresh(accountID: String) async throws -> Bool
 }
 
-/// Bitwarden Send operations.
+/// Bitwarden Send operations (redacted summary/detail boundary with just-in-time secret reveal).
 public protocol VaultSendServicing: Sendable {
-    func listSends(accountID: String) async throws -> [PlaintextSend]
-    func createSend(accountID: String, draft: SendDraftInput, fileURL: URL?) async throws -> PlaintextSend
-    func updateSend(accountID: String, sendID: String, draft: SendDraftInput) async throws -> PlaintextSend
-    func removeSendPassword(accountID: String, sendID: String) async throws -> PlaintextSend
+    func listSendSummaries(accountID: String) async throws -> [SendSummary]
+    func sendDetail(accountID: String, sendID: String) async throws -> SendDetailView
+    func revealSendSecret(
+        accountID: String,
+        sendID: String,
+        field: SendSecretFieldKind
+    ) async throws -> String
+    func sendEditDraft(accountID: String, sendID: String) async throws -> SendEditDraft
+    func createSend(accountID: String, draft: SendDraftInput, fileURL: URL?) async throws -> SendSummary
+    func updateSend(accountID: String, sendID: String, draft: SendDraftInput) async throws -> SendSummary
+    func removeSendPassword(accountID: String, sendID: String) async throws -> SendSummary
     func deleteSend(accountID: String, sendID: String) async throws
 }
 

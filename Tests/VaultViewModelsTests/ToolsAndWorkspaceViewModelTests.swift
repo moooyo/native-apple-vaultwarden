@@ -342,7 +342,6 @@ struct SendWorkspaceViewModelTests {
             key: keyBytes
         )
         #expect(constructed == "https://vault.example.com/#/send/abc123/-__-AQ")
-        #expect(vm.shareURL(for: existingText, serverBaseURL: "https://vault.example.com", key: keyBytes) == "https://vault.example.com/#/send/acc-1/-__-AQ")
     }
 
     @Test("clear() fences stale in-flight createSend, updateSend, removePassword, and deleteSend write-backs")
@@ -352,12 +351,11 @@ struct SendWorkspaceViewModelTests {
 
         // 1. In-flight createSend cleared before completion must not write back into sends.
         let createGate = AsyncGate()
-        let staleCreated = PlaintextSend(
+        let staleCreated = SendSummary(
             id: "stale-created",
-            accessID: "acc-stale-1",
             type: .text,
             name: "Account A Secret",
-            text: "secret-a",
+            hasText: true,
             revisionDate: Date(timeIntervalSince1970: 500),
             deletionDate: Date(timeIntervalSince1970: 900)
         )
@@ -388,12 +386,11 @@ struct SendWorkspaceViewModelTests {
 
         // 2. In-flight updateSend cleared before completion must not write back into sends.
         let updateGate = AsyncGate()
-        let staleUpdated = PlaintextSend(
+        let staleUpdated = SendSummary(
             id: "stale-updated",
-            accessID: "acc-stale-2",
             type: .text,
             name: "Account A Updated",
-            text: "secret-a-2",
+            hasText: true,
             revisionDate: Date(timeIntervalSince1970: 600),
             deletionDate: Date(timeIntervalSince1970: 900)
         )

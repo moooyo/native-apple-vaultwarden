@@ -714,12 +714,23 @@ struct VaultCoreTests {
             fileURL: nil
         )
         _ = try await harness.container.sync(accountID: info.id, forceFullSync: true)
-        let textSend = try #require(try await harness.container.listSends(accountID: info.id).first { $0.id == acceptedSend.id })
+        let textSend = try #require(try await harness.container.listSendSummaries(accountID: info.id).first { $0.id == acceptedSend.id })
         #expect(textSend.publicationState == .published)
         #expect(textSend.name == "Secret Note")
-        #expect(textSend.text == "Hello Send World")
+        #expect(textSend.hasText == true)
         #expect(textSend.hasPassword == true)
-        #expect(textSend.shareURL?.contains("/#/send/\(textSend.accessID)/") == true)
+        #expect(textSend.hasConfirmedShareLink == true)
+
+        let textDetail = try await harness.container.sendDetail(accountID: info.id, sendID: textSend.id)
+        #expect(textDetail.textLength == "Hello Send World".count)
+        let revealedText = try await harness.container.revealSendSecret(accountID: info.id, sendID: textSend.id, field: .text)
+        #expect(revealedText == "Hello Send World")
+        let initialShareURL = try await harness.container.revealSendSecret(accountID: info.id, sendID: textSend.id, field: .shareURL)
+        #expect(initialShareURL.contains("/#/send/"))
+
+        let editDraft = try await harness.container.sendEditDraft(accountID: info.id, sendID: textSend.id)
+        #expect(editDraft.name == "Secret Note")
+        #expect(editDraft.text == "Hello Send World")
 
         let updatedSend = try await harness.container.updateSend(
             accountID: info.id,
@@ -732,7 +743,9 @@ struct VaultCoreTests {
             )
         )
         #expect(updatedSend.name == "Secret Note v2")
-        #expect(updatedSend.shareURL == textSend.shareURL)
+        let updatedShareURL = try await harness.container.revealSendSecret(accountID: info.id, sendID: textSend.id, field: .shareURL)
+        #expect(updatedShareURL == initialShareURL)
+        #expect(try await harness.container.revealSendSecret(accountID: info.id, sendID: textSend.id, field: .text) == "Updated Send Text")
 
         let unlockedSend = try await harness.container.removeSendPassword(accountID: info.id, sendID: textSend.id)
         #expect(unlockedSend.hasPassword == false)
@@ -759,12 +772,12 @@ struct VaultCoreTests {
         // Verify uploaded multipart stream contains encrypted bytes, never plaintext.
         #expect(uploadedBytes.range(of: rawFileData) == nil)
 
-        let allSends = try await harness.container.listSends(accountID: info.id)
+        let allSends = try await harness.container.listSendSummaries(accountID: info.id)
         #expect(allSends.count == 2)
 
         try await harness.container.deleteSend(accountID: info.id, sendID: textSend.id)
         _ = try await harness.container.sync(accountID: info.id, forceFullSync: true)
-        #expect(try await harness.container.listSends(accountID: info.id).count == 1)
+        #expect(try await harness.container.listSendSummaries(accountID: info.id).count == 1)
 
         // Generator history is encrypted in SQLCipher and round-trips cleanly.
         try await harness.container.recordGeneratedSecret(accountID: info.id, value: "Gen#Pass1")

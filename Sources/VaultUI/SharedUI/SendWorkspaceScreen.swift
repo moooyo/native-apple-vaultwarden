@@ -3,10 +3,11 @@ import VaultCoreAPI
 import VaultPrimitives
 
 /// Bitwarden Send workspace supporting All/Text/File filtering, search, creation/editing
-/// of text and file Sends via `PlatformBridge`, real share link copying, password removal,
-/// and confirmed deletion.
+/// of text and file Sends via `PlatformBridge`, JIT share link/text/notes reveal & copy,
+/// password removal, and confirmed deletion.
 public struct SendWorkspaceScreen: View {
     @Environment(\.platformBridge) private var platformBridge
+    @Environment(\.scenePhase) private var scenePhase
     #if os(macOS)
     @Environment(\.controlActiveState) private var controlActiveState
     #else
@@ -19,13 +20,13 @@ public struct SendWorkspaceScreen: View {
     private let clipboardLifetime: TimeInterval?
     private let createTrigger: Int
 
-    @State private var selectedSend: PlaintextSend?
+    @State private var selectedSend: SendSummary?
     @State private var activeSplitSendID: String?
     @State private var availableWidth: CGFloat = 0
     @State private var isPresentingCreateSheet = false
     @State private var lastHandledCreateTrigger: Int = 0
-    @State private var editingSend: PlaintextSend?
-    @State private var pendingDeleteSend: PlaintextSend?
+    @State private var editingDraft: SendEditDraft?
+    @State private var pendingDeleteSend: SendSummary?
     @State private var copiedSendID: String?
     @State private var copyHapticTrigger = 0
     @State private var filterHapticTrigger = 0
@@ -60,6 +61,14 @@ public struct SendWorkspaceScreen: View {
         #endif
     }
 
+    private var activeInspectedSendID: String? {
+        if usesSplitLayout {
+            return viewModel.filteredSends.first(where: { $0.id == activeSplitSendID })?.id
+                ?? viewModel.filteredSends.first?.id
+        }
+        return selectedSend?.id
+    }
+
     public var body: some View {
         @Bindable var viewModel = viewModel
 
@@ -82,20 +91,30 @@ public struct SendWorkspaceScreen: View {
 
                     if let activeSend = viewModel.filteredSends.first(where: { $0.id == activeSplitSendID })
                         ?? viewModel.filteredSends.first {
+                        let matchingDetail = viewModel.selectedDetail?.id == activeSend.id ? viewModel.selectedDetail : nil
+                        let revealed = viewModel.selectedDetail?.id == activeSend.id ? viewModel.revealedSecrets : [:]
                         SendDetailContent(
                             send: activeSend,
-                            shareURL: viewModel.shareURL(for: activeSend, serverBaseURL: serverBaseURL),
+                            detail: matchingDetail,
+                            revealedSecrets: revealed,
                             isSubmitting: viewModel.isSubmitting,
-                            onCopyLink: { link in
-                                platformBridge.copySecret(link, lifetime: clipboardLifetime)
-                                copyHapticTrigger &+= 1
+                            onRevealSecret: { field in
+                                Task {
+                                    _ = try? await viewModel.revealSecret(
+                                        accountID: accountID,
+                                        sendID: activeSend.id,
+                                        field: field
+                                    )
+                                }
                             },
-                            onCopySecretText: { secretText in
-                                platformBridge.copySecret(secretText, lifetime: clipboardLifetime)
-                                copyHapticTrigger &+= 1
+                            onHideSecret: { field in
+                                viewModel.hideSecret(field: field)
+                            },
+                            onCopySecret: { field in
+                                copySendSecret(sendID: activeSend.id, field: field, markRowCopied: false)
                             },
                             onEdit: {
-                                editingSend = activeSend
+                                openEditSheet(sendID: activeSend.id)
                             },
                             onRemovePassword: {
                                 Task {
@@ -169,6 +188,19 @@ public struct SendWorkspaceScreen: View {
                 activeSplitSendID = viewModel.filteredSends.first?.id
             }
         }
+        .task(id: activeInspectedSendID) {
+            viewModel.hideAllSecrets()
+            guard let sendID = activeInspectedSendID else { return }
+            await viewModel.loadDetail(accountID: accountID, sendID: sendID)
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active {
+                viewModel.hideAllSecrets()
+            }
+        }
+        .onDisappear {
+            viewModel.hideAllSecrets()
+        }
         .onAppear {
             if createTrigger > lastHandledCreateTrigger {
                 lastHandledCreateTrigger = createTrigger
@@ -201,14 +233,14 @@ public struct SendWorkspaceScreen: View {
             .frame(width: 600, height: 616)
             #endif
         }
-        .sheet(item: $editingSend) { send in
+        .sheet(item: $editingDraft) { draft in
             SendEditorSheet(
                 viewModel: viewModel,
                 accountID: accountID,
                 serverBaseURL: serverBaseURL,
                 clipboardLifetime: clipboardLifetime,
-                existing: send,
-                onDismiss: { editingSend = nil }
+                existing: draft,
+                onDismiss: { editingDraft = nil }
             )
             #if os(iOS)
             .presentationSizing(.form)
@@ -216,28 +248,45 @@ public struct SendWorkspaceScreen: View {
             .frame(width: 600, height: 616)
             #endif
         }
-        .sheet(item: $selectedSend) { send in
+        .sheet(
+            item: $selectedSend,
+            onDismiss: {
+                viewModel.hideAllSecrets()
+            }
+        ) { send in
+            let latestSummary = viewModel.sends.first(where: { $0.id == send.id }) ?? send
+            let matchingDetail = viewModel.selectedDetail?.id == latestSummary.id ? viewModel.selectedDetail : nil
+            let revealed = viewModel.selectedDetail?.id == latestSummary.id ? viewModel.revealedSecrets : [:]
             SendDetailSheet(
-                send: send,
-                shareURL: viewModel.shareURL(for: send, serverBaseURL: serverBaseURL),
+                send: latestSummary,
+                detail: matchingDetail,
+                revealedSecrets: revealed,
                 isSubmitting: viewModel.isSubmitting,
-                onCopyLink: { link in
-                    platformBridge.copySecret(link, lifetime: clipboardLifetime)
-                    copyHapticTrigger &+= 1
+                onRevealSecret: { field in
+                    Task {
+                        _ = try? await viewModel.revealSecret(
+                            accountID: accountID,
+                            sendID: latestSummary.id,
+                            field: field
+                        )
+                    }
                 },
-                onCopySecretText: { secretText in
-                    platformBridge.copySecret(secretText, lifetime: clipboardLifetime)
-                    copyHapticTrigger &+= 1
+                onHideSecret: { field in
+                    viewModel.hideSecret(field: field)
+                },
+                onCopySecret: { field in
+                    copySendSecret(sendID: latestSummary.id, field: field, markRowCopied: false)
                 },
                 onEdit: {
+                    let editID = latestSummary.id
                     selectedSend = nil
-                    editingSend = send
+                    openEditSheet(sendID: editID)
                 },
                 onRemovePassword: {
                     Task {
                         if let updated = try? await viewModel.removePassword(
                             accountID: accountID,
-                            sendID: send.id
+                            sendID: latestSummary.id
                         ) {
                             selectedSend = updated
                         }
@@ -245,7 +294,7 @@ public struct SendWorkspaceScreen: View {
                 },
                 onDelete: {
                     selectedSend = nil
-                    pendingDeleteSend = send
+                    pendingDeleteSend = latestSummary
                 },
                 onClose: {
                     selectedSend = nil
@@ -295,6 +344,33 @@ public struct SendWorkspaceScreen: View {
                 case .published:
                     Text("Permanently delete \"\(send.name)\"? Once confirmed by the server, anyone with the link will lose access.", bundle: .module)
                 }
+            }
+        }
+    }
+
+    // MARK: - Actions
+
+    private func copySendSecret(sendID: String, field: SendSecretFieldKind, markRowCopied: Bool) {
+        Task {
+            guard let secret = try? await viewModel.fetchSecretForCopy(
+                accountID: accountID,
+                sendID: sendID,
+                field: field
+            ) else {
+                return
+            }
+            platformBridge.copySecret(secret, lifetime: clipboardLifetime)
+            copyHapticTrigger &+= 1
+            if markRowCopied {
+                copiedSendID = sendID
+            }
+        }
+    }
+
+    private func openEditSheet(sendID: String) {
+        Task {
+            if let draft = try? await viewModel.loadEditDraft(accountID: accountID, sendID: sendID) {
+                editingDraft = draft
             }
         }
     }
@@ -488,18 +564,14 @@ public struct SendWorkspaceScreen: View {
         }
     }
 
-    private func iosSendRow(_ send: PlaintextSend, viewModel: SendWorkspaceViewModel) -> some View {
-        let shareLink = viewModel.shareURL(for: send, serverBaseURL: serverBaseURL)
-        let isExpired = send.expirationDate.map { $0 <= Date() } ?? false
-        let isUnavailable = isExpired || send.disabled || !send.publicationState.allowsSharing
+    private func iosSendRow(_ send: SendSummary, viewModel: SendWorkspaceViewModel) -> some View {
+        let canShare = viewModel.canShare(send)
 
         return sendRow(send)
             .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                if let shareLink, !isUnavailable {
+                if canShare {
                     Button {
-                        platformBridge.copySecret(shareLink, lifetime: clipboardLifetime)
-                        copyHapticTrigger &+= 1
-                        copiedSendID = send.id
+                        copySendSecret(sendID: send.id, field: .shareURL, markRowCopied: true)
                     } label: {
                         Label {
                             Text("Copy Link", bundle: .module)
@@ -584,8 +656,8 @@ public struct SendWorkspaceScreen: View {
     }
     #endif
 
-    private func sendRow(_ send: PlaintextSend) -> some View {
-        let shareLink = viewModel.shareURL(for: send, serverBaseURL: serverBaseURL)
+    private func sendRow(_ send: SendSummary) -> some View {
+        let canShare = viewModel.canShare(send)
         let isExpired = send.expirationDate.map { $0 <= Date() } ?? false
         let isUnavailable = isExpired || send.disabled || !send.publicationState.allowsSharing
         let isAccessibility = dynamicTypeSize.isAccessibilitySize
@@ -756,12 +828,10 @@ public struct SendWorkspaceScreen: View {
                 trigger: copyHapticTrigger
             )
 
-            // Hide copy-link action for expired or disabled Sends (§5.13, §9.4)
-            if let shareLink, !isUnavailable {
+            // Hide copy-link action for expired, disabled, or unconfirmed Sends (§5.13, §9.4)
+            if canShare {
                 Button {
-                    platformBridge.copySecret(shareLink, lifetime: clipboardLifetime)
-                    copyHapticTrigger &+= 1
-                    copiedSendID = send.id
+                    copySendSecret(sendID: send.id, field: .shareURL, markRowCopied: true)
                 } label: {
                     Image(systemName: "link")
                         .foregroundStyle(linkIconColor)
@@ -776,11 +846,9 @@ public struct SendWorkspaceScreen: View {
         }
         .padding(.vertical, VaultTokens.Spacing.xxs)
         .contextMenu {
-            if let shareLink, !isUnavailable {
+            if canShare {
                 Button {
-                    platformBridge.copySecret(shareLink, lifetime: clipboardLifetime)
-                    copyHapticTrigger &+= 1
-                    copiedSendID = send.id
+                    copySendSecret(sendID: send.id, field: .shareURL, markRowCopied: true)
                 } label: {
                     Label {
                         Text("Copy Link", bundle: .module)
@@ -791,7 +859,7 @@ public struct SendWorkspaceScreen: View {
             }
 
             Button {
-                editingSend = send
+                openEditSheet(sendID: send.id)
             } label: {
                 Label {
                     Text("Edit", bundle: .module)

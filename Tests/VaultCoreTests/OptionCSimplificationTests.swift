@@ -151,7 +151,7 @@ struct OptionCSimplificationTests {
             )
         )
         #expect(updated.name == "Protected v1")
-        #expect(updated.text == "body 1")
+        #expect(try await h.container.revealSendSecret(accountID: account.id, sendID: created.id, field: .text) == "body 1")
         #expect(updated.hasPassword == true)
         #expect(updated.publicationState == .published)
     }

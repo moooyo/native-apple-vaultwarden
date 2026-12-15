@@ -3,47 +3,152 @@ import VaultPrimitives
 import VaultAutoFillEngine
 import VaultCoreAPI
 
-/// Stateless online-only Bitwarden Send service (zero SQLCipher dependency).
-struct SendService: Sendable {
-    let keyring: VaultKeyring
-    let computePool: NonCooperativeWorkerPool
-    let maximumSendFileBytes: Int
+/// Online-only Bitwarden Send service (zero SQLCipher dependency) with a short-lived,
+/// lease-fenced ciphertext cache that is purged on lock and sign-out.
+///
+/// Only encrypted `SendResponse` payloads are retained in memory between list and JIT
+/// detail/reveal/edit requests; decrypted `PlaintextSend` values exist ephemerally on the
+/// stack for the duration of a single projection or reveal call.
+actor SendService {
+    private struct AccountSendCache {
+        var lease: AccountSessionLease
+        var vaultBaseURL: URL?
+        var responses: [String: SendResponse]
+    }
 
-    func listSends(context: AccountExecutionContext) async throws -> [PlaintextSend] {
+    private let keyring: VaultKeyring
+    private let computePool: NonCooperativeWorkerPool
+    private let maximumSendFileBytes: Int
+    private var ciphertextCache: [String: AccountSendCache] = [:]
+
+    init(
+        keyring: VaultKeyring,
+        computePool: NonCooperativeWorkerPool,
+        maximumSendFileBytes: Int
+    ) {
+        self.keyring = keyring
+        self.computePool = computePool
+        self.maximumSendFileBytes = maximumSendFileBytes
+    }
+
+    func clearCache(accountID: String) {
+        ciphertextCache.removeValue(forKey: accountID)
+    }
+
+    func clearAllCaches() {
+        ciphertextCache.removeAll(keepingCapacity: false)
+    }
+
+    func listSendSummaries(context: AccountExecutionContext) async throws -> [SendSummary] {
         let accountRow = try await context.accountRow()
         let client = try await context.apiClient()
         let vaultBaseURL = accountRow.serverURL.flatMap(URL.init(string:))
 
-        let responses: [SendResponse]
-        do {
-            responses = try await client.sends(accountID: context.accountID, lease: context.lease)
-        } catch let error as NetworkingError {
-            throw VaultCoreError.mapNetworkingError(error)
-        } catch {
-            throw VaultCoreError.map(error)
-        }
+        let responses = try await fetchAllRemoteSends(
+            accountID: context.accountID,
+            lease: context.lease,
+            client: client
+        )
+        try context.requireActiveLease()
+        replaceCache(
+            accountID: context.accountID,
+            lease: context.lease,
+            vaultBaseURL: vaultBaseURL,
+            responses: responses
+        )
 
-        var decrypted: [PlaintextSend] = []
-        decrypted.reserveCapacity(responses.count)
+        var summaries: [SendSummary] = []
+        summaries.reserveCapacity(responses.count)
         for response in responses {
             if let plaintext = try? await decryptSend(
                 accountID: context.accountID,
                 send: response,
                 vaultBaseURL: vaultBaseURL
             ) {
-                decrypted.append(plaintext)
+                summaries.append(SendSummary(redacting: plaintext))
             }
         }
-        decrypted.sort { $0.revisionDate > $1.revisionDate }
+        summaries.sort { $0.revisionDate > $1.revisionDate }
         try context.requireActiveLease()
-        return decrypted
+        return summaries
+    }
+
+    func sendDetail(
+        context: AccountExecutionContext,
+        sendID: String
+    ) async throws -> SendDetailView {
+        let (response, vaultBaseURL) = try await resolveCachedOrFetchedSend(
+            context: context,
+            sendID: sendID
+        )
+        let plaintext = try await decryptSend(
+            accountID: context.accountID,
+            send: response,
+            vaultBaseURL: vaultBaseURL
+        )
+        try context.requireActiveLease()
+        return SendDetailView(redacting: plaintext)
+    }
+
+    func revealSendSecret(
+        context: AccountExecutionContext,
+        sendID: String,
+        field: SendSecretFieldKind
+    ) async throws -> String {
+        let (response, vaultBaseURL) = try await resolveCachedOrFetchedSend(
+            context: context,
+            sendID: sendID
+        )
+        let plaintext = try await decryptSend(
+            accountID: context.accountID,
+            send: response,
+            vaultBaseURL: vaultBaseURL
+        )
+        try context.requireActiveLease()
+
+        switch field {
+        case .shareURL:
+            guard plaintext.hasConfirmedShareLink,
+                  let shareURL = plaintext.shareURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !shareURL.isEmpty else {
+                throw VaultCoreError.invalidInput("Share link is unavailable for this Send.")
+            }
+            return shareURL
+        case .text:
+            guard let text = plaintext.text, !text.isEmpty else {
+                throw VaultCoreError.invalidInput("This Send has no text content.")
+            }
+            return text
+        case .notes:
+            guard let notes = plaintext.notes, !notes.isEmpty else {
+                throw VaultCoreError.invalidInput("This Send has no private notes.")
+            }
+            return notes
+        }
+    }
+
+    func sendEditDraft(
+        context: AccountExecutionContext,
+        sendID: String
+    ) async throws -> SendEditDraft {
+        let (response, vaultBaseURL) = try await resolveCachedOrFetchedSend(
+            context: context,
+            sendID: sendID
+        )
+        let plaintext = try await decryptSend(
+            accountID: context.accountID,
+            send: response,
+            vaultBaseURL: vaultBaseURL
+        )
+        try context.requireActiveLease()
+        return SendEditDraft(from: plaintext)
     }
 
     func createSend(
         context: AccountExecutionContext,
         draft: SendDraftInput,
         fileURL: URL?
-    ) async throws -> PlaintextSend {
+    ) async throws -> SendSummary {
         guard !draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw VaultCoreError.invalidInput("Send name is required.")
         }
@@ -91,11 +196,19 @@ struct SendService: Sendable {
             }
 
             try context.requireActiveLease()
-            return try await decryptSend(
+            upsertCache(
+                response: created,
+                accountID: context.accountID,
+                lease: context.lease,
+                vaultBaseURL: vaultBaseURL
+            )
+            let plaintext = try await decryptSend(
                 accountID: context.accountID,
                 send: created,
                 vaultBaseURL: vaultBaseURL
             )
+            try context.requireActiveLease()
+            return SendSummary(redacting: plaintext)
 
         case .file:
             guard let sourceURL = fileURL else {
@@ -195,11 +308,19 @@ struct SendService: Sendable {
             }
 
             try context.requireActiveLease()
-            return try await decryptSend(
+            upsertCache(
+                response: send,
+                accountID: context.accountID,
+                lease: context.lease,
+                vaultBaseURL: vaultBaseURL
+            )
+            let plaintext = try await decryptSend(
                 accountID: context.accountID,
                 send: send,
                 vaultBaseURL: vaultBaseURL
             )
+            try context.requireActiveLease()
+            return SendSummary(redacting: plaintext)
         }
     }
 
@@ -207,7 +328,7 @@ struct SendService: Sendable {
         context: AccountExecutionContext,
         sendID: String,
         draft: SendDraftInput
-    ) async throws -> PlaintextSend {
+    ) async throws -> SendSummary {
         guard !draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw VaultCoreError.invalidInput("Send name is required.")
         }
@@ -220,7 +341,9 @@ struct SendService: Sendable {
             accountID: context.accountID,
             sendID: sendID,
             lease: context.lease,
-            client: client
+            vaultBaseURL: vaultBaseURL,
+            client: client,
+            context: context
         )
 
         let resolvedFileName: String?
@@ -282,17 +405,25 @@ struct SendService: Sendable {
         }
 
         try context.requireActiveLease()
-        return try await decryptSend(
+        upsertCache(
+            response: updated,
+            accountID: context.accountID,
+            lease: context.lease,
+            vaultBaseURL: vaultBaseURL
+        )
+        let plaintext = try await decryptSend(
             accountID: context.accountID,
             send: updated,
             vaultBaseURL: vaultBaseURL
         )
+        try context.requireActiveLease()
+        return SendSummary(redacting: plaintext)
     }
 
     func removeSendPassword(
         context: AccountExecutionContext,
         sendID: String
-    ) async throws -> PlaintextSend {
+    ) async throws -> SendSummary {
         let accountRow = try await context.accountRow()
         let client = try await context.apiClient()
         let vaultBaseURL = accountRow.serverURL.flatMap(URL.init(string:))
@@ -311,11 +442,19 @@ struct SendService: Sendable {
         }
 
         try context.requireActiveLease()
-        return try await decryptSend(
+        upsertCache(
+            response: updated,
+            accountID: context.accountID,
+            lease: context.lease,
+            vaultBaseURL: vaultBaseURL
+        )
+        let plaintext = try await decryptSend(
             accountID: context.accountID,
             send: updated,
             vaultBaseURL: vaultBaseURL
         )
+        try context.requireActiveLease()
+        return SendSummary(redacting: plaintext)
     }
 
     func deleteSend(
@@ -331,6 +470,70 @@ struct SendService: Sendable {
             throw VaultCoreError.map(error)
         }
         try context.requireActiveLease()
+        if var cached = ciphertextCache[context.accountID], cached.lease == context.lease {
+            cached.responses.removeValue(forKey: sendID)
+            ciphertextCache[context.accountID] = cached
+        }
+    }
+
+    // MARK: - Private Cache & Decryption Helpers
+
+    private func resolveCachedOrFetchedSend(
+        context: AccountExecutionContext,
+        sendID: String
+    ) async throws -> (SendResponse, URL?) {
+        if let cached = ciphertextCache[context.accountID],
+           cached.lease == context.lease,
+           let response = cached.responses[sendID] {
+            try context.requireActiveLease()
+            return (response, cached.vaultBaseURL)
+        }
+
+        let accountRow = try await context.accountRow()
+        let client = try await context.apiClient()
+        let vaultBaseURL = accountRow.serverURL.flatMap(URL.init(string:))
+        let response = try await fetchRemoteSend(
+            accountID: context.accountID,
+            sendID: sendID,
+            lease: context.lease,
+            vaultBaseURL: vaultBaseURL,
+            client: client,
+            context: context
+        )
+        return (response, vaultBaseURL)
+    }
+
+    private func replaceCache(
+        accountID: String,
+        lease: AccountSessionLease,
+        vaultBaseURL: URL?,
+        responses: [SendResponse]
+    ) {
+        let map = Dictionary(responses.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        ciphertextCache[accountID] = AccountSendCache(
+            lease: lease,
+            vaultBaseURL: vaultBaseURL,
+            responses: map
+        )
+    }
+
+    private func upsertCache(
+        response: SendResponse,
+        accountID: String,
+        lease: AccountSessionLease,
+        vaultBaseURL: URL?
+    ) {
+        if var existing = ciphertextCache[accountID], existing.lease == lease {
+            existing.vaultBaseURL = vaultBaseURL
+            existing.responses[response.id] = response
+            ciphertextCache[accountID] = existing
+        } else {
+            ciphertextCache[accountID] = AccountSendCache(
+                lease: lease,
+                vaultBaseURL: vaultBaseURL,
+                responses: [response.id: response]
+            )
+        }
     }
 
     private func decryptSend(
@@ -352,20 +555,40 @@ struct SendService: Sendable {
         }
     }
 
-    private func fetchRemoteSend(
+    private func fetchAllRemoteSends(
         accountID: String,
-        sendID: String,
         lease: AccountSessionLease,
         client: BitwardenAPIClient
-    ) async throws -> SendResponse {
-        let remote: [SendResponse]
+    ) async throws -> [SendResponse] {
         do {
-            remote = try await client.sends(accountID: accountID, lease: lease)
+            return try await client.sends(accountID: accountID, lease: lease)
         } catch let error as NetworkingError {
             throw VaultCoreError.mapNetworkingError(error)
         } catch {
             throw VaultCoreError.map(error)
         }
+    }
+
+    private func fetchRemoteSend(
+        accountID: String,
+        sendID: String,
+        lease: AccountSessionLease,
+        vaultBaseURL: URL?,
+        client: BitwardenAPIClient,
+        context: AccountExecutionContext
+    ) async throws -> SendResponse {
+        let remote = try await fetchAllRemoteSends(
+            accountID: accountID,
+            lease: lease,
+            client: client
+        )
+        try context.requireActiveLease()
+        replaceCache(
+            accountID: accountID,
+            lease: lease,
+            vaultBaseURL: vaultBaseURL,
+            responses: remote
+        )
         guard let found = remote.first(where: { $0.id == sendID }) else {
             throw VaultCoreError.invalidInput("Send \(sendID) was not found.")
         }

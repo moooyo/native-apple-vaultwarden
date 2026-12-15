@@ -136,14 +136,29 @@ private actor Phase7SyncMockCore: VaultCoreServicing {
 
     // MARK: - Forwarded VaultSendServicing & VaultToolsServicing & VaultSSHAgentServicing
 
-    func listSends(accountID: String) async throws -> [PlaintextSend] { try await base.listSends(accountID: accountID) }
-    func createSend(accountID: String, draft: SendDraftInput, fileURL: URL?) async throws -> PlaintextSend {
+    func listSendSummaries(accountID: String) async throws -> [SendSummary] {
+        try await base.listSendSummaries(accountID: accountID)
+    }
+    func sendDetail(accountID: String, sendID: String) async throws -> SendDetailView {
+        try await base.sendDetail(accountID: accountID, sendID: sendID)
+    }
+    func revealSendSecret(
+        accountID: String,
+        sendID: String,
+        field: SendSecretFieldKind
+    ) async throws -> String {
+        try await base.revealSendSecret(accountID: accountID, sendID: sendID, field: field)
+    }
+    func sendEditDraft(accountID: String, sendID: String) async throws -> SendEditDraft {
+        try await base.sendEditDraft(accountID: accountID, sendID: sendID)
+    }
+    func createSend(accountID: String, draft: SendDraftInput, fileURL: URL?) async throws -> SendSummary {
         try await base.createSend(accountID: accountID, draft: draft, fileURL: fileURL)
     }
-    func updateSend(accountID: String, sendID: String, draft: SendDraftInput) async throws -> PlaintextSend {
+    func updateSend(accountID: String, sendID: String, draft: SendDraftInput) async throws -> SendSummary {
         try await base.updateSend(accountID: accountID, sendID: sendID, draft: draft)
     }
-    func removeSendPassword(accountID: String, sendID: String) async throws -> PlaintextSend {
+    func removeSendPassword(accountID: String, sendID: String) async throws -> SendSummary {
         try await base.removeSendPassword(accountID: accountID, sendID: sendID)
     }
     func deleteSend(accountID: String, sendID: String) async throws { try await base.deleteSend(accountID: accountID, sendID: sendID) }

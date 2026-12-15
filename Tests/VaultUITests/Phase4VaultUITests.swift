@@ -250,14 +250,27 @@ private actor UIStubCoreService: VaultCoreServicing {
 
     // MARK: VaultSendServicing
 
-    func listSends(accountID: String) async throws -> [PlaintextSend] { [] }
-    func createSend(accountID: String, draft: SendDraftInput, fileURL: URL?) async throws -> PlaintextSend {
+    func listSendSummaries(accountID: String) async throws -> [SendSummary] { [] }
+    func sendDetail(accountID: String, sendID: String) async throws -> SendDetailView {
         throw VaultCoreError.storage("Not implemented in UIStubCoreService")
     }
-    func updateSend(accountID: String, sendID: String, draft: SendDraftInput) async throws -> PlaintextSend {
+    func revealSendSecret(
+        accountID: String,
+        sendID: String,
+        field: SendSecretFieldKind
+    ) async throws -> String {
         throw VaultCoreError.storage("Not implemented in UIStubCoreService")
     }
-    func removeSendPassword(accountID: String, sendID: String) async throws -> PlaintextSend {
+    func sendEditDraft(accountID: String, sendID: String) async throws -> SendEditDraft {
+        throw VaultCoreError.storage("Not implemented in UIStubCoreService")
+    }
+    func createSend(accountID: String, draft: SendDraftInput, fileURL: URL?) async throws -> SendSummary {
+        throw VaultCoreError.storage("Not implemented in UIStubCoreService")
+    }
+    func updateSend(accountID: String, sendID: String, draft: SendDraftInput) async throws -> SendSummary {
+        throw VaultCoreError.storage("Not implemented in UIStubCoreService")
+    }
+    func removeSendPassword(accountID: String, sendID: String) async throws -> SendSummary {
         throw VaultCoreError.storage("Not implemented in UIStubCoreService")
     }
     func deleteSend(accountID: String, sendID: String) async throws {}
