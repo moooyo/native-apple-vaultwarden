@@ -384,8 +384,7 @@ extension VaultReader {
         }
 
         let snapshot = try requireSnapshot()
-        let resolvedCipherID = snapshot.resolveCipherID(cipherID)
-        guard let targetRow = try? snapshot.cipher(id: resolvedCipherID),
+        guard let targetRow = try? snapshot.cipher(id: cipherID),
               targetRow.type == CipherType.login.rawValue,
               targetRow.edit,
               targetRow.reprompt == 0 else {
@@ -432,20 +431,8 @@ extension VaultReader {
         // for this RP hierarchy so the background callback enforces complete excludeCredentials.
         var existingCredIDs = Set<Data>()
 
-        let rpTokens = try await computeBlindTokens(
-            accountID: accountID,
-            scope: .rpID,
-            values: queriedRPIDs
-        )
-        let matchingRows = (try? snapshot.ciphersMatchingBlindTokens(
-            scope: .rpID,
-            tokenHashes: rpTokens
-        )) ?? []
-
-        for row in matchingRows where row.type == CipherType.login.rawValue {
-            guard let metadata = await extractLoginDisplayMetadata(row: row, accountID: accountID) else {
-                continue
-            }
+        let loginEntries = (try? await allActiveLoginMetadata(accountID: accountID)) ?? []
+        for (_, metadata) in loginEntries {
             for pk in metadata.passkeys where queriedRPIDSet.contains(pk.rpID) {
                 existingCredIDs.insert(pk.credentialID)
             }
@@ -457,7 +444,7 @@ extension VaultReader {
                   queriedRPIDSet.contains(stagedRPID) else {
                 continue
             }
-            if staged.cipherID == resolvedCipherID
+            if staged.cipherID == cipherID
                 || staged.userName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == trimmedUser.lowercased() {
                 // Already has a staged passkey awaiting drain for this account/user.
                 return nil
@@ -468,7 +455,7 @@ extension VaultReader {
         return ConditionalPasskeyUpgradeContext(
             accountID: accountID,
             sessionID: session.sessionID,
-            cipherID: resolvedCipherID,
+            cipherID: cipherID,
             domain: normalizedDomain.host,
             username: trimmedUser,
             existingCredentialIDs: Array(existingCredIDs)
@@ -482,48 +469,19 @@ extension VaultReader {
         normalizedRPID: String,
         credentialID: Data?
     ) async throws -> [AutoFillSnapshotCipher] {
-        let snapshot = try requireSnapshot()
+        let loginEntries = try await allActiveLoginMetadata(accountID: accountID)
         var rows: [AutoFillSnapshotCipher] = []
         var seenIDs = Set<String>()
 
-        if let credentialID, !credentialID.isEmpty {
-            let credTokens = try await computeBlindTokens(
-                accountID: accountID,
-                scope: .credentialID,
-                values: Self.credentialIDBlindIndexRepresentations(credentialID)
-            )
-            let credMatches: [AutoFillSnapshotCipher]
-            do {
-                credMatches = try snapshot.ciphersMatchingBlindTokens(
-                    scope: .credentialID,
-                    tokenHashes: credTokens
-                )
-            } catch {
-                throw Self.mapStorageError(error)
+        for (row, metadata) in loginEntries {
+            let matched = metadata.passkeys.contains { pk in
+                guard pk.rpID == normalizedRPID else { return false }
+                if let credentialID, !credentialID.isEmpty {
+                    return pk.credentialID == credentialID
+                }
+                return true
             }
-            for row in credMatches where seenIDs.insert(row.id).inserted {
-                rows.append(row)
-            }
-        }
-
-        // Also check .rpID blind index when credentialID is omitted (discoverable flow)
-        // or if the credential was indexed by RP ID.
-        if rows.isEmpty || credentialID == nil {
-            let rpTokens = try await computeBlindTokens(
-                accountID: accountID,
-                scope: .rpID,
-                values: [normalizedRPID]
-            )
-            let rpMatches: [AutoFillSnapshotCipher]
-            do {
-                rpMatches = try snapshot.ciphersMatchingBlindTokens(
-                    scope: .rpID,
-                    tokenHashes: rpTokens
-                )
-            } catch {
-                throw Self.mapStorageError(error)
-            }
-            for row in rpMatches where seenIDs.insert(row.id).inserted {
+            if matched, seenIDs.insert(row.id).inserted {
                 rows.append(row)
             }
         }
@@ -536,34 +494,9 @@ extension VaultReader {
         normalizedRPID: String,
         accountID: String
     ) async throws {
-        let snapshot = try requireSnapshot()
-        // 1. Complete O(log N) .credentialID blind-index check across ALL active vault items.
-        var candidateValues: [String] = []
-        candidateValues.reserveCapacity(excludedSet.count * 2)
-        for credID in excludedSet {
-            candidateValues.append(contentsOf: Self.credentialIDBlindIndexRepresentations(credID))
-        }
-
-        let tokens = try await computeBlindTokens(
-            accountID: accountID,
-            scope: .credentialID,
-            values: candidateValues
-        )
-
-        let matchedRows: [AutoFillSnapshotCipher]
-        do {
-            matchedRows = try snapshot.ciphersMatchingBlindTokens(
-                scope: .credentialID,
-                tokenHashes: tokens
-            )
-        } catch {
-            throw Self.mapStorageError(error)
-        }
-
-        for row in matchedRows where row.type == CipherType.login.rawValue {
-            guard let metadata = await extractLoginDisplayMetadata(row: row, accountID: accountID) else {
-                continue
-            }
+        // 1. Check all active login passkeys in the unlocked snapshot.
+        let loginEntries = try await allActiveLoginMetadata(accountID: accountID)
+        for (_, metadata) in loginEntries {
             for passkey in metadata.passkeys {
                 if passkey.rpID == normalizedRPID && excludedSet.contains(passkey.credentialID) {
                     throw VaultReaderError.excludedCredentialExists
@@ -622,24 +555,6 @@ extension VaultReader {
         )
     }
 
-    func computeBlindTokens(
-        accountID: String,
-        scope: BlindIndexScope,
-        values: [String]
-    ) async throws -> [Data] {
-        do {
-            return try await keyring.blindTokens(
-                accountID: accountID,
-                scope: scope,
-                values: values
-            )
-        } catch VaultKeyringError.locked {
-            throw VaultReaderError.locked
-        } catch {
-            throw VaultReaderError.invalidCredentialMaterial
-        }
-    }
-
     func recentCipherRanks(accountID: String) async -> [String: Int] {
         _ = accountID
         guard let snapshot = try? requireSnapshot() else {
@@ -649,7 +564,7 @@ extension VaultReader {
         var ranks: [String: Int] = [:]
         ranks.reserveCapacity(ids.count)
         for (index, id) in ids.enumerated() {
-            ranks[snapshot.resolveCipherID(id)] = index
+            ranks[id] = index
         }
         return ranks
     }

@@ -197,9 +197,9 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         accountEngine(for: accountID).mutationCoordinator
     }
 
-    /// Returns the per-account `ProjectionCoordinator` owned by `accountID`'s `AccountEngine`.
-    nonisolated func projectionCoordinator(for accountID: String) -> ProjectionCoordinator {
-        accountEngine(for: accountID).projectionCoordinator
+    /// Returns the per-account `DerivedProjectionRefresher` owned by `accountID`'s `AccountEngine`.
+    nonisolated func projectionRefresher(for accountID: String) -> DerivedProjectionRefresher {
+        accountEngine(for: accountID).projectionRefresher
     }
 
     /// Inspection helper verifying whether `accountID` currently has a live `AccountEngine` entry.

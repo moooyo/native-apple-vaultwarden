@@ -64,75 +64,15 @@ extension VaultReader {
 
         var ranked: [RankedCandidate] = []
 
-        // 1. O(1) blind-indexed password and one-time code discovery (including equivalent domains
-        //    and `.regex` URI rules).
+        // 1. Password and one-time code discovery over decrypted display metadata (including
+        //    equivalent domains and `.regex` URI rules).
         let equivalentMatcher = equivalentDomainMatcher()
+        let loginEntries = try await allActiveLoginMetadata(accountID: accountID)
+
         if (wantPassword || wantOTP), let normalized = BlindIndex.normalizeDomain(domain) {
-            let equivalentRegDomains = Array(
-                equivalentMatcher.equivalentDomains(for: normalized.registrableDomain)
-            )
-            let domainTokens = try await computeBlindTokens(
-                accountID: accountID,
-                scope: .domain,
-                values: [normalized.host]
-            )
-            let etldTokens = try await computeBlindTokens(
-                accountID: accountID,
-                scope: .etldPlusOne,
-                values: equivalentRegDomains.isEmpty ? [normalized.registrableDomain] : equivalentRegDomains
-            )
-            let regexTokens = try await computeBlindTokens(
-                accountID: accountID,
-                scope: .regexURI,
-                values: [BlindIndex.regexSentinelValue]
-            )
-
-            let snapshot = try requireSnapshot()
-            let exactRows: [AutoFillSnapshotCipher]
-            let registrableRows: [AutoFillSnapshotCipher]
-            let regexRows: [AutoFillSnapshotCipher]
-            do {
-                exactRows = try snapshot.ciphersMatchingBlindTokens(
-                    scope: .domain,
-                    tokenHashes: domainTokens
-                )
-                registrableRows = try snapshot.ciphersMatchingBlindTokens(
-                    scope: .etldPlusOne,
-                    tokenHashes: etldTokens
-                )
-                regexRows = try snapshot.ciphersMatchingBlindTokens(
-                    scope: .regexURI,
-                    tokenHashes: regexTokens
-                )
-            } catch {
-                throw Self.mapStorageError(error)
-            }
-
-            var seenRowIDs = Set<String>()
-            var matchedRows: [AutoFillSnapshotCipher] = []
-            matchedRows.reserveCapacity(exactRows.count + registrableRows.count + min(regexRows.count, 200))
-            for row in exactRows where row.type == CipherType.login.rawValue {
-                if seenRowIDs.insert(row.id).inserted {
-                    matchedRows.append(row)
-                }
-            }
-            for row in registrableRows where row.type == CipherType.login.rawValue {
-                if seenRowIDs.insert(row.id).inserted {
-                    matchedRows.append(row)
-                }
-            }
-            for row in regexRows.prefix(200) where row.type == CipherType.login.rawValue {
-                if seenRowIDs.insert(row.id).inserted {
-                    matchedRows.append(row)
-                }
-            }
-
             var emittedPasswordCipherIDs = Set<String>()
 
-            for row in matchedRows {
-                guard let metadata = await extractLoginDisplayMetadata(row: row, accountID: accountID) else {
-                    continue
-                }
+            for (row, metadata) in loginEntries {
                 guard let uriMatch = Self.bestMatchingURI(
                     in: metadata.uris,
                     queryRaw: domain,
@@ -263,32 +203,12 @@ extension VaultReader {
             }
         }
 
-        // 2. O(1) blind-indexed passkey discovery + un-drained handoff merge.
+        // 2. Passkey discovery + un-drained handoff merge.
         // WebAuthn requires strict exact `rpId` matching (never walk up parent domains).
         if wantPasskey, let normalizedRPID = BlindIndex.normalizeRPID(domain) {
-            let rpTokens = try await computeBlindTokens(
-                accountID: accountID,
-                scope: .rpID,
-                values: [normalizedRPID]
-            )
-
-            let snapshot = try requireSnapshot()
-            let passkeyRows: [AutoFillSnapshotCipher]
-            do {
-                passkeyRows = try snapshot.ciphersMatchingBlindTokens(
-                    scope: .rpID,
-                    tokenHashes: rpTokens
-                )
-            } catch {
-                throw Self.mapStorageError(error)
-            }
-
             var seenCredentialIDs = Set<Data>()
 
-            for row in passkeyRows where row.type == CipherType.login.rawValue {
-                guard let metadata = await extractLoginDisplayMetadata(row: row, accountID: accountID) else {
-                    continue
-                }
+            for (row, metadata) in loginEntries {
                 let recentRank = recentRanks[row.id]
                 let isRecent = recentRank != nil
 
@@ -446,107 +366,27 @@ extension VaultReader {
             return Array(Self.sortRankedCandidates(ranked).prefix(boundedLimit))
         }
 
-        // Prioritize O(1) blind-indexed matches when the query looks like a domain or RP ID.
-        var evaluatedRowIDs = Set<String>()
-        var prioritizedRows: [AutoFillSnapshotCipher] = []
-
-        if let normalized = BlindIndex.normalizeDomain(trimmedQuery) {
-            let domainTokens = try await computeBlindTokens(
-                accountID: accountID,
-                scope: .domain,
-                values: [normalized.host]
-            )
-            let etldTokens = try await computeBlindTokens(
-                accountID: accountID,
-                scope: .etldPlusOne,
-                values: [normalized.registrableDomain]
-            )
-            let rpTokens: [Data]
-            if let rpID = BlindIndex.normalizeRPID(trimmedQuery) {
-                rpTokens = try await computeBlindTokens(
-                    accountID: accountID,
-                    scope: .rpID,
-                    values: [rpID]
-                )
-            } else {
-                rpTokens = []
-            }
-
-            do {
-                let domainHits = try snapshot.ciphersMatchingBlindTokens(
-                    scope: .domain,
-                    tokenHashes: domainTokens
-                )
-                let etldHits = try snapshot.ciphersMatchingBlindTokens(
-                    scope: .etldPlusOne,
-                    tokenHashes: etldTokens
-                )
-                let rpHits = rpTokens.isEmpty ? [] : try snapshot.ciphersMatchingBlindTokens(
-                    scope: .rpID,
-                    tokenHashes: rpTokens
-                )
-                for row in domainHits + etldHits + rpHits where row.type == CipherType.login.rawValue {
-                    if evaluatedRowIDs.insert(row.id).inserted {
-                        prioritizedRows.append(row)
-                    }
-                }
-            } catch {
-                throw Self.mapStorageError(error)
-            }
-        }
-
-        for row in prioritizedRows {
-            guard let metadata = await extractLoginDisplayMetadata(row: row, accountID: accountID) else {
+        // Scan decrypted display metadata for title/username/domain/RP ID matches.
+        let loginEntries = try await allActiveLoginMetadata(accountID: accountID)
+        let retainedCap = max(boundedLimit * 4, boundedLimit)
+        for (row, metadata) in loginEntries {
+            guard Self.metadataMatchesSearch(metadata, loweredQuery: loweredQuery) else {
                 continue
             }
-            if Self.metadataMatchesSearch(metadata, loweredQuery: loweredQuery) {
-                appendSearchCandidates(
-                    from: metadata,
-                    row: row,
-                    accountID: accountID,
-                    recentRanks: recentRanks,
-                    isExactMatch: true,
-                    seenPasskeyCredIDs: &seenDBPasskeyCredIDs,
-                    into: &ranked
-                )
+            let exact = metadata.title.lowercased() == loweredQuery
+                || metadata.domains.contains(loweredQuery)
+            appendSearchCandidates(
+                from: metadata,
+                row: row,
+                accountID: accountID,
+                recentRanks: recentRanks,
+                isExactMatch: exact,
+                seenPasskeyCredIDs: &seenDBPasskeyCredIDs,
+                into: &ranked
+            )
+            if ranked.count > retainedCap {
+                ranked = Array(Self.sortedRankedEntries(ranked).prefix(boundedLimit))
             }
-        }
-
-        // Stream remaining active login ciphers one 64 KiB page at a time so title/username
-        // searches work across large vaults without materializing the full snapshot in RAM.
-        let retainedCap = max(boundedLimit * 4, boundedLimit)
-        do {
-            try await snapshot.forEachCipherPage { pageCiphers in
-                for row in pageCiphers {
-                    guard row.type == CipherType.login.rawValue,
-                          !evaluatedRowIDs.contains(row.id) else {
-                        continue
-                    }
-                    guard let metadata = await extractLoginDisplayMetadata(row: row, accountID: accountID) else {
-                        continue
-                    }
-                    guard Self.metadataMatchesSearch(metadata, loweredQuery: loweredQuery) else {
-                        continue
-                    }
-                    let exact = metadata.title.lowercased() == loweredQuery
-                        || metadata.domains.contains(loweredQuery)
-                    appendSearchCandidates(
-                        from: metadata,
-                        row: row,
-                        accountID: accountID,
-                        recentRanks: recentRanks,
-                        isExactMatch: exact,
-                        seenPasskeyCredIDs: &seenDBPasskeyCredIDs,
-                        into: &ranked
-                    )
-                }
-                if ranked.count > retainedCap {
-                    ranked = Array(Self.sortedRankedEntries(ranked).prefix(boundedLimit))
-                }
-                return true
-            }
-        } catch {
-            throw Self.mapStorageError(error)
         }
 
         // Merge matching pending handoff passkeys.
@@ -619,7 +459,7 @@ extension VaultReader {
         ) {
             if let targetID = staged.targetCipherID,
                let snapshot = try? requireSnapshot(),
-               let existingRow = try? snapshot.cipher(id: snapshot.resolveCipherID(targetID)) {
+               let existingRow = try? snapshot.cipher(id: targetID) {
                 guard existingRow.reprompt == 0 else {
                     throw VaultReaderError.repromptRequired
                 }
@@ -676,8 +516,7 @@ extension VaultReader {
         let snapshot = try requireSnapshot()
         return allMatches.filter { candidate in
             if candidate.isPendingHandoff { return false }
-            let resolvedID = snapshot.resolveCipherID(candidate.cipherID)
-            guard let row = try? snapshot.cipher(id: resolvedID) else { return false }
+            guard let row = try? snapshot.cipher(id: candidate.cipherID) else { return false }
             return row.edit && row.reprompt == 0
         }
     }
@@ -699,7 +538,7 @@ extension VaultReader {
         ) {
             if let targetID = staged.targetCipherID,
                let snapshot = try? requireSnapshot(),
-               let existingRow = try? snapshot.cipher(id: snapshot.resolveCipherID(targetID)) {
+               let existingRow = try? snapshot.cipher(id: targetID) {
                 guard existingRow.reprompt == 0 else {
                     throw VaultReaderError.repromptRequired
                 }
@@ -1143,10 +982,9 @@ extension VaultReader {
         accountID: String
     ) async throws -> (AutoFillSnapshotCipher, PlaintextCipher) {
         let snapshot = try requireSnapshot()
-        let resolvedID = snapshot.resolveCipherID(cipherID)
         let row: AutoFillSnapshotCipher?
         do {
-            row = try snapshot.cipher(id: resolvedID)
+            row = try snapshot.cipher(id: cipherID)
         } catch {
             throw Self.mapStorageError(error)
         }

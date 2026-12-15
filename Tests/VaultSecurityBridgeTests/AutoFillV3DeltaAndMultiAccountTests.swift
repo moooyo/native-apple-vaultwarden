@@ -39,9 +39,9 @@ struct AutoFillV3DeltaAndMultiAccountTests {
         Data(SHA256.hash(data: Data(label.utf8)).prefix(16))
     }
 
-    @Test(".ovsnap v3 atomic full-snapshot publish updates ciphers/blinds with zero ghost matches and 2-generation GC")
-    func atomicFullSnapshotUpdateAndTwoGenerationGC() async throws {
-        let dir = try TempTestDirectory.make(prefix: "AutoFillV3-AtomicGC")
+    @Test("Single-file .ovsnap atomic publish replaces snapshot cleanly and advances anti-rollback watermark")
+    func atomicFullSnapshotUpdateAndWatermark() async throws {
+        let dir = try TempTestDirectory.make(prefix: "AutoFillV4-Atomic")
         defer { TempTestDirectory.remove(dir) }
 
         let accountID = "acct-gc-1"
@@ -56,11 +56,6 @@ struct AutoFillV3DeltaAndMultiAccountTests {
         let snapKey = try await keyring.deriveAutoFillSnapshotKey(accountID: accountID)
         defer { snapKey.erase() }
 
-        let tokOld = token16("old.example.com")
-        let tokNew = token16("new.example.com")
-        let tokDeleted = token16("deleted.example.com")
-        let tokAdded = token16("added.example.com")
-
         // Gen 1: 3 logins.
         #expect(try await store.publish(
             AutoFillSnapshotBuildInput(
@@ -70,10 +65,6 @@ struct AutoFillV3DeltaAndMultiAccountTests {
                     makeCipher(id: "c-keep", accountID: accountID, revisionDate: "2026-12-14T00:01:00Z", tag: "base"),
                     makeCipher(id: "c-edit", accountID: accountID, revisionDate: "2026-12-14T00:02:00Z", tag: "base"),
                     makeCipher(id: "c-del", accountID: accountID, revisionDate: "2026-12-14T00:03:00Z", tag: "base"),
-                ],
-                blindEntries: [
-                    AutoFillSnapshotBlindEntry(cipherID: "c-edit", scope: .domain, tokenHash: tokOld),
-                    AutoFillSnapshotBlindEntry(cipherID: "c-del", scope: .domain, tokenHash: tokDeleted),
                 ]
             ),
             snapshotKey: snapKey
@@ -84,15 +75,10 @@ struct AutoFillV3DeltaAndMultiAccountTests {
             AutoFillSnapshotBuildInput(
                 accountID: accountID,
                 equivalentDomains: [["apple.com", "icloud.com"]],
-                idAliases: ["offline-placeholder-1": "c-add"],
                 ciphers: [
                     makeCipher(id: "c-keep", accountID: accountID, revisionDate: "2026-12-14T00:01:00Z", tag: "base"),
                     makeCipher(id: "c-edit", accountID: accountID, revisionDate: "2026-12-14T01:00:00Z", tag: "edited"),
                     makeCipher(id: "c-add", accountID: accountID, revisionDate: "2026-12-14T01:05:00Z", tag: "added"),
-                ],
-                blindEntries: [
-                    AutoFillSnapshotBlindEntry(cipherID: "c-edit", scope: .domain, tokenHash: tokNew),
-                    AutoFillSnapshotBlindEntry(cipherID: "c-add", scope: .domain, tokenHash: tokAdded),
                 ]
             ),
             snapshotKey: snapKey
@@ -104,31 +90,28 @@ struct AutoFillV3DeltaAndMultiAccountTests {
         #expect(reader.generation == 2)
         #expect(reader.cipherCount == 3)
         #expect(reader.metadata.equivalentDomains == [["apple.com", "icloud.com"]])
-        #expect(reader.resolveCipherID("offline-placeholder-1") == "c-add")
         #expect(try reader.cipher(id: "c-del") == nil)
         #expect(try reader.cipher(id: "c-edit")?.encName == "2.iv|c-edit-edited|mac")
         #expect(try reader.cipher(id: "c-add")?.encName == "2.iv|c-add-added|mac")
-        #expect(try reader.ciphersMatchingBlindTokens(scope: .domain, tokenHashes: [tokOld]).isEmpty)
-        #expect(try reader.ciphersMatchingBlindTokens(scope: .domain, tokenHashes: [tokDeleted]).isEmpty)
-        #expect(try reader.ciphersMatchingBlindTokens(scope: .domain, tokenHashes: [tokNew]).map(\.id) == ["c-edit"])
-        #expect(try reader.ciphersMatchingBlindTokens(scope: .domain, tokenHashes: [tokAdded]).map(\.id) == ["c-add"])
 
         let acctDir = try #require(try FileManager.default.contentsOfDirectory(
             at: dir,
             includingPropertiesForKeys: nil,
             options: [.skipsHiddenFiles]
         ).first)
-        #expect(FileManager.default.fileExists(atPath: acctDir.appendingPathComponent("base-2.ovsnap").path))
-        #expect(FileManager.default.fileExists(atPath: acctDir.appendingPathComponent("base-1.ovsnap").path))
+        let files = try FileManager.default.contentsOfDirectory(
+            at: acctDir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        )
+        #expect(files.map(\.lastPathComponent) == [AutoFillSnapshotStore.snapshotFileName])
 
-        // Gen 3 retains gen 2 and cleans up gen 1.
+        // Gen 3 atomically overwrites the single snapshot file and advances generation.
         #expect(try await store.publish(
             AutoFillSnapshotBuildInput(accountID: accountID, ciphers: [makeCipher(id: "c-keep", accountID: accountID)]),
             snapshotKey: snapKey
         ) == 3)
-        #expect(FileManager.default.fileExists(atPath: acctDir.appendingPathComponent("base-3.ovsnap").path))
-        #expect(FileManager.default.fileExists(atPath: acctDir.appendingPathComponent("base-2.ovsnap").path))
-        #expect(!FileManager.default.fileExists(atPath: acctDir.appendingPathComponent("base-1.ovsnap").path))
+        #expect(try await watermark.minimumGeneration(for: accountID) == 3)
     }
 
     @Test("Multi-account LockFreeAutoFillLease isolates revocations and resolves v4 recordIdentifier target account")

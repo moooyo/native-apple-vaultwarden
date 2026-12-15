@@ -43,11 +43,7 @@ extension VaultDatabase {
             try trim.stepDone()
 
             if updatedRecent {
-                try bumpVaultRevisionInCurrentTransaction(
-                    accountID: accountID,
-                    dirtyTargets: [.autofillRecents],
-                    at: usedAt
-                )
+                bumpRevisionInCurrentTransaction(accountID: accountID, affectsSearch: false)
             }
         }
     }
@@ -321,5 +317,120 @@ extension VaultDatabase {
         try stmt.bind(state.lastSecurityStamp, at: 3)
         try stmt.bind(state.lastFullSyncAt, at: 4)
         try stmt.stepDone()
+    }
+
+    // MARK: - Persisted Multi-Account Published Credential Identities
+
+    /// Persists the committed `PublishedCredentialIdentity` set for `accountID` so cold-launch
+    /// `MultiAccountIdentityCoordinator` reconciliation preserves other signed-in accounts'
+    /// OS AutoFill identities even while those accounts remain locked.
+    public func savePublishedCredentialIdentities(
+        accountID: String,
+        identities: Set<PublishedCredentialIdentity>,
+        at date: Date = Date()
+    ) throws {
+        guard !accountID.isEmpty else { return }
+        let payload = try JSONEncoder().encode(Array(identities))
+        try transaction {
+            let stmt = try prepareWrite("""
+            INSERT INTO published_credential_identities (account_id, payload_json, updated_at)
+            VALUES (?1, ?2, ?3)
+            ON CONFLICT(account_id) DO UPDATE SET
+                payload_json = excluded.payload_json,
+                updated_at = excluded.updated_at;
+            """)
+            try stmt.bind(accountID, at: 1)
+            try stmt.bind(payload, at: 2)
+            try stmt.bind(date.timeIntervalSince1970, at: 3)
+            try stmt.stepDone()
+        }
+    }
+
+    /// Removes the persisted published identity cache for `accountID` (called on sign-out).
+    public func clearPublishedCredentialIdentities(accountID: String) throws {
+        guard !accountID.isEmpty else { return }
+        try transaction {
+            let stmt = try prepareWrite("""
+            DELETE FROM published_credential_identities
+            WHERE account_id = ?1;
+            """)
+            try stmt.bind(accountID, at: 1)
+            try stmt.stepDone()
+        }
+    }
+
+    /// Loads all persisted per-account published credential identities across signed-in accounts.
+    public func loadAllPublishedCredentialIdentities() throws -> [String: Set<PublishedCredentialIdentity>] {
+        let stmt = try prepare("""
+        SELECT account_id, payload_json
+        FROM published_credential_identities;
+        """)
+        var result: [String: Set<PublishedCredentialIdentity>] = [:]
+        let decoder = JSONDecoder()
+        while try stmt.step() == .row {
+            guard let accountID = stmt.text(at: 0),
+                  let blob = stmt.data(at: 1),
+                  let items = try? decoder.decode([PublishedCredentialIdentity].self, from: blob) else {
+                throw VaultStorageError.stepFailed("Unable to recover the published identity inventory")
+            }
+            result[accountID] = Set(items)
+        }
+        return result
+    }
+
+    // MARK: - Persisted Equivalent Domains (`/api/sync` `DomainsResponse`)
+
+    /// Replaces the persisted equivalent-domain groups for `accountID` inside the active transaction.
+    func setEquivalentDomainsInCurrentTransaction(
+        accountID: String,
+        equivalentDomains: [[String]],
+        at date: Date = Date()
+    ) throws {
+        guard !accountID.isEmpty else { return }
+        let payload = try JSONEncoder().encode(equivalentDomains)
+        let stmt = try prepareWrite("""
+        INSERT INTO account_equivalent_domains (account_id, domains_json, updated_at)
+        VALUES (?1, ?2, ?3)
+        ON CONFLICT(account_id) DO UPDATE SET
+            domains_json = excluded.domains_json,
+            updated_at = excluded.updated_at;
+        """)
+        try stmt.bind(accountID, at: 1)
+        try stmt.bind(payload, at: 2)
+        try stmt.bind(date.timeIntervalSince1970, at: 3)
+        try stmt.stepDone()
+        bumpRevisionInCurrentTransaction(accountID: accountID, affectsSearch: false)
+    }
+
+    /// Replaces the persisted equivalent-domain groups for `accountID`.
+    public func setEquivalentDomains(
+        accountID: String,
+        equivalentDomains: [[String]],
+        at date: Date = Date()
+    ) throws {
+        try transaction {
+            try setEquivalentDomainsInCurrentTransaction(
+                accountID: accountID,
+                equivalentDomains: equivalentDomains,
+                at: date
+            )
+        }
+    }
+
+    /// Loads the persisted equivalent-domain groups for `accountID` (empty when none synced yet).
+    public func equivalentDomains(accountID: String) throws -> [[String]] {
+        guard !accountID.isEmpty else { return [] }
+        let stmt = try prepare("""
+        SELECT domains_json
+        FROM account_equivalent_domains
+        WHERE account_id = ?1;
+        """)
+        try stmt.bind(accountID, at: 1)
+        guard try stmt.step() == .row,
+              let blob = stmt.data(at: 0),
+              let groups = try? JSONDecoder().decode([[String]].self, from: blob) else {
+            return []
+        }
+        return groups
     }
 }

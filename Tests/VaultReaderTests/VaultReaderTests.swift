@@ -107,14 +107,9 @@ struct VaultReaderTests {
         defer { Task { await fixture.cleanup() } }
 
         let totalCount = 1_500
-        let blindKey = try BlindIndexKey(derivingFrom: fixture.userKey)
-        defer { blindKey.erase() }
-
         let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
         var cipherRows: [AutoFillSnapshotCipher] = []
-        var blindEntriesByCipher: [(String, [AutoFillSnapshotBlindEntry])] = []
         cipherRows.reserveCapacity(totalCount)
-        blindEntriesByCipher.reserveCapacity(totalCount)
 
         // Pre-encrypt shared static secret once for fast test fixture setup.
         let sharedPassword = try SymmetricCrypto.encrypt("pw-synthetic-123", using: fixture.userKey)
@@ -147,35 +142,10 @@ struct VaultReaderTests {
                 encBlob: try payload.encodedJSON()
             )
             cipherRows.append(row)
-
-            let norm = try #require(BlindIndex.normalizeDomain(domain))
-            blindEntriesByCipher.append((
-                cipherID,
-                [
-                    AutoFillSnapshotBlindEntry(
-                        cipherID: cipherID,
-                        scope: .domain,
-                        tokenHash: try blindKey.token(scope: BlindIndexScope.domain.rawValue, value: norm.host)
-                    ),
-                    AutoFillSnapshotBlindEntry(
-                        cipherID: cipherID,
-                        scope: .etldPlusOne,
-                        tokenHash: try blindKey.token(scope: BlindIndexScope.etldPlusOne.rawValue, value: norm.registrableDomain)
-                    ),
-                ]
-            ))
         }
 
-        // Bulk-publish into a single paged `.ovsnap` snapshot.
-        try await fixture.snapshotBuilder.upsertCiphers(cipherRows, republishNow: false)
-        for (cipherID, entries) in blindEntriesByCipher {
-            try await fixture.snapshotBuilder.replaceBlindIndexes(
-                cipherID: cipherID,
-                entries: entries,
-                republishNow: false
-            )
-        }
-        try await fixture.snapshotBuilder.republish()
+        // Bulk-publish into a single `.ovsnap` snapshot.
+        try await fixture.snapshotBuilder.upsertCiphers(cipherRows, republishNow: true)
 
         _ = try await fixture.publishLease()
         _ = try await fixture.reader.unlockWithBiometrics(reason: "Discover 1500 items")
@@ -251,19 +221,7 @@ struct VaultReaderTests {
                 encName: encName.stringValue,
                 encBlob: try payload.encodedJSON()
             ),
-        ], republishNow: false)
-
-        let blindKey = try BlindIndexKey(derivingFrom: fixture.userKey)
-        defer { blindKey.erase() }
-        try await fixture.snapshotBuilder.replaceBlindIndexes(
-            cipherID: "cipher-poison",
-            entries: [
-                AutoFillSnapshotBlindEntry(cipherID: "cipher-poison", scope: .domain, tokenHash: try blindKey.token(scope: "domain", value: "poison.test")),
-                AutoFillSnapshotBlindEntry(cipherID: "cipher-poison", scope: .etldPlusOne, tokenHash: try blindKey.token(scope: "etldPlusOne", value: "poison.test")),
-                AutoFillSnapshotBlindEntry(cipherID: "cipher-poison", scope: .rpID, tokenHash: try blindKey.token(scope: "rpID", value: "poison.test")),
-            ],
-            republishNow: true
-        )
+        ], republishNow: true)
 
         _ = try await fixture.publishLease()
         _ = try await fixture.reader.unlockWithBiometrics(reason: "Listing test")
@@ -1295,18 +1253,7 @@ struct VaultReaderTests {
                 encName: try SymmetricCrypto.encrypt("Passkey Only Login", using: fixture.userKey).stringValue,
                 encBlob: try pkOnlyPayload.encodedJSON()
             ),
-        ], republishNow: false)
-
-        let blindKey = try BlindIndexKey(derivingFrom: fixture.userKey)
-        defer { blindKey.erase() }
-        try await fixture.snapshotBuilder.replaceBlindIndexes(
-            cipherID: "login-pk-only",
-            entries: [
-                AutoFillSnapshotBlindEntry(cipherID: "login-pk-only", scope: .domain, tokenHash: try blindKey.token(scope: BlindIndexScope.domain.rawValue, value: "passkeyonly.example")),
-                AutoFillSnapshotBlindEntry(cipherID: "login-pk-only", scope: .etldPlusOne, tokenHash: try blindKey.token(scope: BlindIndexScope.etldPlusOne.rawValue, value: "passkeyonly.example")),
-            ],
-            republishNow: true
-        )
+        ], republishNow: true)
 
         _ = try await fixture.publishLease()
         _ = try await reader.unlockWithBiometrics(reason: "Unlock for hardening test")

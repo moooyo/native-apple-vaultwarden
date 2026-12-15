@@ -221,29 +221,13 @@ public actor SyncEngine {
         let row = try Self.makeCipherRow(from: cipher, payload: payload, accountID: accountID)
         let attachments = Self.makeAttachmentRows(from: cipher, accountID: accountID)
 
-        let isUnlocked = await keyring.isUnlocked(accountID: accountID)
-        let existingRow = try? await database.cipher(id: cipher.id, accountID: accountID)
-
-        let blindIndexes: [BlindIndexEntry]?
-        if isUnlocked && !Self.isCipherUnchangedForBlindIndex(existing: existingRow, incoming: row) {
-            blindIndexes = await computeBlindIndexesIfUnlocked(
-                accountID: accountID,
-                payload: payload,
-                encCipherKey: cipher.key,
-                organizationID: cipher.organizationId
-            )
-        } else {
-            blindIndexes = nil
-        }
-
         try await requireActiveSession(lease)
-        try await mutationCoordinator.run { [database, row, attachments, blindIndexes] () async throws in
+        try await mutationCoordinator.run { [database, row, attachments] () async throws in
             try await database.inTransaction { db in
                 let batch = SyncBatch(
                     accountID: accountID,
                     upsertCiphers: [row],
-                    attachmentsByCipherID: [cipher.id: attachments],
-                    blindIndexesByCipherID: blindIndexes.map { [cipher.id: $0] } ?? [:]
+                    attachmentsByCipherID: [cipher.id: attachments]
                 )
                 try db.applySyncBatch(batch, coverage: nil)
             }
@@ -254,20 +238,5 @@ public actor SyncEngine {
         }
 
         return true
-    }
-
-    /// Returns `true` when all blind-indexed encrypted fields and `revisionDate` are identical
-    /// to the persisted SQLCipher row, allowing full sync to skip redundant decryption & HMAC work.
-    static func isCipherUnchangedForBlindIndex(
-        existing: CipherRow?,
-        incoming: CipherRow
-    ) -> Bool {
-        guard let existing else { return false }
-        return existing.revisionDate == incoming.revisionDate
-            && existing.encName == incoming.encName
-            && existing.encNotes == incoming.encNotes
-            && existing.encBlob == incoming.encBlob
-            && existing.encCipherKey == incoming.encCipherKey
-            && existing.organizationID == incoming.organizationID
     }
 }

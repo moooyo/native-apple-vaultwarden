@@ -229,38 +229,38 @@ extension VaultReader {
         let retainedCap = max(boundedLimit * 4, boundedLimit)
         summaries.reserveCapacity(min(retainedCap, 256))
 
+        let allRows: [AutoFillSnapshotCipher]
         do {
-            try await snapshot.forEachCipherPage { pageCiphers in
-                for row in pageCiphers {
-                    guard row.reprompt == 0,
-                          let rowCategory = Self.textInsertableCategory(for: row.type) else {
-                        continue
-                    }
-                    if let category, rowCategory != category {
-                        continue
-                    }
-                    guard let summary = await extractTextInsertableSummary(
-                        row: row,
-                        accountID: accountID,
-                        recentlyUsed: recentRanks[row.id] != nil
-                    ) else {
-                        continue
-                    }
-                    if !loweredQuery.isEmpty {
-                        let matchesTitle = summary.title.lowercased().contains(loweredQuery)
-                        let matchesSubtitle = summary.subtitle?.lowercased().contains(loweredQuery) ?? false
-                        guard matchesTitle || matchesSubtitle else { continue }
-                    }
-                    summaries.append((summary, recentRanks[row.id]))
-                }
-                if summaries.count > retainedCap {
-                    summaries.sort(by: precedes)
-                    summaries.removeSubrange(boundedLimit...)
-                }
-                return true
-            }
+            allRows = try snapshot.allCiphers()
         } catch {
             throw Self.mapStorageError(error)
+        }
+
+        for row in allRows {
+            guard row.reprompt == 0,
+                  let rowCategory = Self.textInsertableCategory(for: row.type) else {
+                continue
+            }
+            if let category, rowCategory != category {
+                continue
+            }
+            guard let summary = await extractTextInsertableSummary(
+                row: row,
+                accountID: accountID,
+                recentlyUsed: recentRanks[row.id] != nil
+            ) else {
+                continue
+            }
+            if !loweredQuery.isEmpty {
+                let matchesTitle = summary.title.lowercased().contains(loweredQuery)
+                let matchesSubtitle = summary.subtitle?.lowercased().contains(loweredQuery) ?? false
+                guard matchesTitle || matchesSubtitle else { continue }
+            }
+            summaries.append((summary, recentRanks[row.id]))
+            if summaries.count > retainedCap {
+                summaries.sort(by: precedes)
+                summaries.removeSubrange(boundedLimit...)
+            }
         }
 
         summaries.sort(by: precedes)
@@ -277,10 +277,9 @@ extension VaultReader {
         let accountID = session.accountID
 
         let snapshot = try requireSnapshot()
-        let resolvedID = snapshot.resolveCipherID(cipherID)
         let row: AutoFillSnapshotCipher?
         do {
-            row = try snapshot.cipher(id: resolvedID)
+            row = try snapshot.cipher(id: cipherID)
         } catch {
             throw Self.mapStorageError(error)
         }

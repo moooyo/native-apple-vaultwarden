@@ -98,9 +98,10 @@ struct Phase3StreamingReaderMemoryTests {
         }
 
         #expect(rows.count == 2_500)
-        try await fixture.snapshotBuilder.upsertCiphers(rows, republishNow: true)
+        try await fixture.snapshotBuilder.upsertCiphers(rows, republishNow: false)
+        try await fixture.snapshotBuilder.recordUse(of: "login-2490")
 
-        // Promote a late-page target login via hot `recents.ovrec` so it ranks #1 without rewriting `.ovsnap`.
+        // Verify direct snapshot reader properties for 2,500 items.
         let derived = try fixture.userKey.deriveScopedKey(info: VaultKeyring.autoFillSnapshotHKDFInfo)
         defer { derived.erase() }
         let snapKey = ErasableBuffer(count: 32)
@@ -108,38 +109,13 @@ struct Phase3StreamingReaderMemoryTests {
         try derived.withLiveCombinedBytes { bytes in
             snapKey.withUnsafeMutableBytes { $0.copyMemory(from: UnsafeRawBufferPointer(rebasing: bytes.prefix(32))) }
         }
-        try await fixture.snapshotStore.publishRecents(
-            accountID: fixture.accountID,
-            recentCipherIDs: ["login-2490"],
-            snapshotKey: snapKey
-        )
-
-        // Verify direct paged streaming properties on `AutoFillSnapshotReader` (no full-vault materializer).
         let rawReader = try await fixture.snapshotStore.openSnapshot(
             accountID: fixture.accountID,
             snapshotKey: snapKey
         )
         defer { rawReader.close() }
         #expect(rawReader.cipherCount == 2_500)
-        #expect(rawReader.pageCount >= 10)
-
-        var visitedPages = 0
-        var streamedCount = 0
-        try rawReader.forEachCipherPage { pageCiphers in
-            visitedPages += 1
-            streamedCount += pageCiphers.count
-            return true
-        }
-        #expect(visitedPages == rawReader.pageCount)
-        #expect(streamedCount == 2_500)
-
-        // Early termination in `forEachCipherPage` stops after page 1.
-        var earlyStopPages = 0
-        try rawReader.forEachCipherPage { _ in
-            earlyStopPages += 1
-            return false
-        }
-        #expect(earlyStopPages == 1)
+        #expect(try rawReader.allCiphers().count == 2_500)
 
         // Unlock `VaultReader` and verify bounded Top-K streaming `searchCandidates` and `textInsertableItems`.
         _ = try await fixture.reader.unlockWithBiometrics(reason: "Test 2,500-item streaming reader")

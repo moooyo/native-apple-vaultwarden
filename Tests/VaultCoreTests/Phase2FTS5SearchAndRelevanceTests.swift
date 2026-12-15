@@ -609,8 +609,8 @@ struct Phase2FTS5SearchAndRelevanceTests {
         #expect(harness.container.hasAccountRuntime(accountID: info.id) == false)
     }
 
-    @Test("ProjectionCoordinator self-heals pending revisions after simulated crash, keeps recordUse hot-only, and retries deferred targets")
-    func projectionCoordinatorCrashCatchUpSelectiveRecentsAndRetry() async throws {
+    @Test("DerivedProjectionRefresher updates single-file snapshot on recordUse, rebuilds missing snapshot on unlock, and retries failed targets")
+    func derivedProjectionRefresherRecentsUnlockAndRetry() async throws {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("openvault-projection-test-\(UUID().uuidString.lowercased())")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -670,8 +670,6 @@ struct Phase2FTS5SearchAndRelevanceTests {
             )
         )
 
-        // Settle the independent create acknowledgement and publication before
-        // measuring the effect of recordUse alone, even under a slow test host.
         _ = try await container.sync(accountID: info.id, forceFullSync: true)
         let snapKey1 = try await keyring.deriveAutoFillSnapshotKey(accountID: info.id)
         defer { snapKey1.erase() }
@@ -680,65 +678,46 @@ struct Phase2FTS5SearchAndRelevanceTests {
         #expect(reader1.cipherCount == 1)
         reader1.close()
 
-        // 1. Selective hot path: `recordUse` updates `recents.ovrec` WITHOUT rewriting `.ovsnap` generation.
+        // 1. `recordUse` atomically republishes the single-file snapshot with updated `recentCipherIDs`.
         try await container.recordUse(accountID: info.id, cipherID: created.id, context: "test")
         let readerAfterUse = try await snapshotStore.openSnapshot(accountID: info.id, snapshotKey: snapKey1)
-        #expect(readerAfterUse.generation == genBeforeUse)
-        #expect(readerAfterUse.metadata.recentCipherIDs == [readerAfterUse.resolveCipherID(created.id)])
+        #expect(readerAfterUse.generation == genBeforeUse + 1)
+        #expect(readerAfterUse.metadata.recentCipherIDs == [created.id])
         readerAfterUse.close()
-        #expect(try await db.pendingProjectionTargets(accountID: info.id)[.autofillRecents] == nil)
 
-        // 2. Simulate crash after writing a new cipher directly to SQLCipher (before projections publish).
+        // 2. If the snapshot file was deleted while locked, unlocking automatically rebuilds it.
         _ = await container.lock(accountID: info.id)
-        try await db.upsertCiphers([
-            CipherRow(
-                id: "crashed-cipher-2",
-                accountID: info.id,
-                type: CipherType.login.rawValue,
-                revisionDate: "2026-12-14T00:00:00Z",
-                creationDate: "2026-12-14T00:00:00Z",
-                encName: "2.iv|ct|mac"
-            ),
-        ])
-        let pendingBeforeUnlock = try await db.pendingProjectionTargets(accountID: info.id)
-        #expect(pendingBeforeUnlock[.autofillSnapshot] != nil)
+        await snapshotStore.deleteSnapshot(accountID: info.id)
+        #expect(await snapshotStore.hasSnapshot(accountID: info.id) == false)
 
-        // Unlocking automatically heals the stale `.ovsnap` projection and advances `projection_cursor`.
         _ = try await container.unlockWithMasterPassword(accountID: info.id, password: fixture.password)
         let snapKey2 = try await keyring.deriveAutoFillSnapshotKey(accountID: info.id)
         defer { snapKey2.erase() }
         let healedReader = try await snapshotStore.openSnapshot(accountID: info.id, snapshotKey: snapKey2)
-        #expect(healedReader.generation == genBeforeUse + 1)
-        #expect(healedReader.cipherCount == 2)
+        #expect(healedReader.cipherCount == 1)
         healedReader.close()
-        #expect(try await db.pendingProjectionTargets(accountID: info.id)[.autofillSnapshot] == nil)
 
-        // 3. Deferred failure retry: if a handler returns `false`, cursor stays behind and retries cleanly.
-        let coordinator = ProjectionCoordinator(database: db)
-        let targetRev = try await db.bumpVaultRevision(accountID: info.id, dirtyTargets: [.sshIdentities])
-        await coordinator.reconcile(
-            accountID: info.id,
+        // 3. Deferred failure retry: if a handler returns `false`, target stays dirty and retries cleanly.
+        let refresher = DerivedProjectionRefresher(accountID: info.id)
+        await refresher.refresh(
             targets: [.sshIdentities],
-            handlers: ProjectionCoordinator.Handlers(
+            handlers: DerivedProjectionRefresher.Handlers(
                 publishAutoFillSnapshot: { _ in true },
-                publishAutoFillRecents: { _ in true },
                 publishSSHIdentities: { _ in false },
                 publishOSCredentialStore: { _ in true }
             )
         )
-        #expect(try await db.pendingProjectionTargets(accountID: info.id)[.sshIdentities] == targetRev)
+        #expect(await refresher.pendingDirtyTargets() == [.sshIdentities])
 
-        await coordinator.reconcile(
-            accountID: info.id,
-            targets: [.sshIdentities],
-            handlers: ProjectionCoordinator.Handlers(
+        await refresher.refresh(
+            targets: [],
+            handlers: DerivedProjectionRefresher.Handlers(
                 publishAutoFillSnapshot: { _ in true },
-                publishAutoFillRecents: { _ in true },
                 publishSSHIdentities: { _ in true },
                 publishOSCredentialStore: { _ in true }
             )
         )
-        #expect(try await db.pendingProjectionTargets(accountID: info.id)[.sshIdentities] == nil)
+        #expect(await refresher.pendingDirtyTargets().isEmpty)
     }
 
     @Test("Zero-secret search indexing never decrypts secret fields (passwords, TOTP, CVV, SSN, private keys, hidden fields)")

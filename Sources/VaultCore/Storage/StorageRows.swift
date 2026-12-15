@@ -258,17 +258,6 @@ public struct SyncStateRow: Sendable, Equatable {
     }
 }
 
-/// Keyed blind-index token entry stored in `cipher_blind_index`.
-public struct BlindIndexEntry: Sendable, Equatable, Hashable {
-    public let scope: BlindIndexScope
-    public let tokenHash: Data
-
-    public init(scope: BlindIndexScope, tokenHash: Data) {
-        self.scope = scope
-        self.tokenHash = tokenHash
-    }
-}
-
 /// Recent cipher usage record stored in `recent_use`.
 public struct RecentUseRow: Sendable, Equatable {
     public let accountID: String

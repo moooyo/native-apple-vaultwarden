@@ -14,7 +14,7 @@ extension VaultDatabase {
     /// Reads all folders and non-trashed personal cipher rows for `accountID` in one
     /// atomic database turn, excluding organization items and counting trashed personal items.
     func loadPersonalExportSnapshot(accountID: String) throws -> PersonalExportSnapshot {
-        let sourceRevision = try vaultRevisionState(accountID: accountID).revision
+        let sourceRevision = currentRevision(accountID: accountID)
 
         let folderStmt = try prepare("""
             SELECT id, account_id, enc_name, revision_date

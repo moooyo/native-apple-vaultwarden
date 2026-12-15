@@ -4,11 +4,158 @@ import VaultAutoFillEngine
 import VaultPrimitives
 import VaultCoreAPI
 
+/// External derived projections refreshed per account.
+public enum DerivedProjectionTarget: String, CaseIterable, Sendable, Hashable {
+    case autofillSnapshot
+    case sshIdentities
+    case osCredentialStore
+
+    public static let all: Set<DerivedProjectionTarget> = [
+        .autofillSnapshot,
+        .sshIdentities,
+        .osCredentialStore,
+    ]
+}
+
+/// Per-account single-flight coalesced refresher for derived projections
+/// (`snapshot.ovsnap`, `ASCredentialIdentityStore`, and macOS SSH public identities).
+///
+/// Tracks failed targets in memory so subsequent syncs or unlocks retry automatically,
+/// and supports optional debouncing for rapid consecutive refreshes.
+public actor DerivedProjectionRefresher {
+    public struct Handlers: Sendable {
+        public let publishAutoFillSnapshot: @Sendable (String) async -> Bool
+        public let publishSSHIdentities: @Sendable (String) async -> Bool
+        public let publishOSCredentialStore: @Sendable (String) async -> Bool
+
+        public init(
+            publishAutoFillSnapshot: @escaping @Sendable (String) async -> Bool,
+            publishSSHIdentities: @escaping @Sendable (String) async -> Bool,
+            publishOSCredentialStore: @escaping @Sendable (String) async -> Bool
+        ) {
+            self.publishAutoFillSnapshot = publishAutoFillSnapshot
+            self.publishSSHIdentities = publishSSHIdentities
+            self.publishOSCredentialStore = publishOSCredentialStore
+        }
+
+        func run(target: DerivedProjectionTarget, accountID: String) async -> Bool {
+            switch target {
+            case .autofillSnapshot: return await publishAutoFillSnapshot(accountID)
+            case .sshIdentities: return await publishSSHIdentities(accountID)
+            case .osCredentialStore: return await publishOSCredentialStore(accountID)
+            }
+        }
+    }
+
+    private let accountID: String
+    private var dirtyTargets: Set<DerivedProjectionTarget> = []
+    private var inFlight = false
+    private var needsRerun = false
+    private var pendingTargets: Set<DerivedProjectionTarget> = []
+    private var pendingHandlers: Handlers?
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var debounceTask: Task<Void, Never>?
+
+    public init(accountID: String) {
+        self.accountID = accountID
+    }
+
+    public func markDirty(_ targets: Set<DerivedProjectionTarget>) {
+        dirtyTargets.formUnion(targets)
+    }
+
+    public func pendingDirtyTargets() -> Set<DerivedProjectionTarget> {
+        dirtyTargets
+    }
+
+    public func reset() {
+        debounceTask?.cancel()
+        debounceTask = nil
+        dirtyTargets.removeAll()
+        pendingTargets.removeAll()
+        pendingHandlers = nil
+        needsRerun = false
+    }
+
+    /// Schedules a debounced coalesced refresh after `delay` (cancels any earlier pending timer).
+    public func scheduleDebounced(
+        delay: Duration = .milliseconds(150),
+        targets: Set<DerivedProjectionTarget>,
+        handlers: Handlers
+    ) {
+        dirtyTargets.formUnion(targets)
+        debounceTask?.cancel()
+        debounceTask = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self else { return }
+            await self.refresh(targets: [], handlers: handlers)
+        }
+    }
+
+    /// Immediately runs a single-flight coalesced refresh for `targets` unioned with any
+    /// previously failed `dirtyTargets`. Concurrent callers wait for completion and coalesce
+    /// into at most one trailing rerun.
+    public func refresh(
+        targets: Set<DerivedProjectionTarget>,
+        handlers: Handlers
+    ) async {
+        debounceTask?.cancel()
+        debounceTask = nil
+        dirtyTargets.formUnion(targets)
+        let requested = dirtyTargets
+        guard !requested.isEmpty else { return }
+
+        if inFlight {
+            needsRerun = true
+            pendingTargets.formUnion(requested)
+            pendingHandlers = handlers
+            await withCheckedContinuation { continuation in
+                waiters.append(continuation)
+            }
+            return
+        }
+
+        inFlight = true
+        var activeHandlers = handlers
+        while true {
+            let passTargets = dirtyTargets
+            for target in [DerivedProjectionTarget.autofillSnapshot, .sshIdentities, .osCredentialStore]
+                where passTargets.contains(target) {
+                let succeeded = await activeHandlers.run(target: target, accountID: accountID)
+                if succeeded {
+                    dirtyTargets.remove(target)
+                }
+            }
+
+            if needsRerun {
+                needsRerun = false
+                dirtyTargets.formUnion(pendingTargets)
+                pendingTargets.removeAll()
+                if let next = pendingHandlers {
+                    activeHandlers = next
+                    pendingHandlers = nil
+                }
+                if !dirtyTargets.isEmpty {
+                    continue
+                }
+            }
+
+            inFlight = false
+            let completedWaiters = waiters
+            waiters.removeAll()
+            for waiter in completedWaiters {
+                waiter.resume()
+            }
+            return
+        }
+    }
+}
+
 /// Dedicated per-account execution actor owned by `VaultHub` (`VaultContainer`).
 ///
 /// Gives every signed-in account its own independent Swift concurrency executor, its own
 /// `AccountSessionActor` FSM, its own FIFO `VaultMutationCoordinator`, its own
-/// `ProjectionCoordinator`, and all per-account handles (`SyncEngine`, `BitwardenAPIClient`,
+/// `DerivedProjectionRefresher`, and all per-account handles (`SyncEngine`, `BitwardenAPIClient`,
 /// `InMemoryVaultIndex`, and metadata cache).
 ///
 /// Per-account work is scheduled independently. The writer and compute budgets are
@@ -21,7 +168,7 @@ public actor AccountEngine {
     public nonisolated let accountID: String
     public nonisolated let sessionActor: AccountSessionActor
     public nonisolated let mutationCoordinator: VaultMutationCoordinator
-    public nonisolated let projectionCoordinator: ProjectionCoordinator
+    public nonisolated let projectionRefresher: DerivedProjectionRefresher
     nonisolated let importGate = VaultMutationCoordinator()
     nonisolated let syncGate = VaultMutationCoordinator()
 
@@ -50,10 +197,12 @@ public actor AccountEngine {
         mutationCoordinator: VaultMutationCoordinator = VaultMutationCoordinator(),
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
+        _ = database
+        _ = now
         self.accountID = accountID
         self.sessionActor = sessionActor ?? AccountSessionActor(accountID: accountID)
         self.mutationCoordinator = mutationCoordinator
-        self.projectionCoordinator = ProjectionCoordinator(database: database, now: now)
+        self.projectionRefresher = DerivedProjectionRefresher(accountID: accountID)
     }
 
     // MARK: - Isolated Execution Seam

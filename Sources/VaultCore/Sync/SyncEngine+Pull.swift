@@ -147,19 +147,9 @@ extension SyncEngine {
             throw VaultStorageError.constraintViolation("Duplicate entity in sync inventory")
         }
 
-        var isUnlocked = await keyring.isUnlocked(accountID: accountID)
-        let existingCiphersByID: [String: CipherRow]
-        if isUnlocked {
-            let existingRows = (try? await database.ciphers(accountID: accountID, scope: .all)) ?? []
-            existingCiphersByID = Dictionary(uniqueKeysWithValues: existingRows.map { ($0.id, $0) })
-        } else {
-            existingCiphersByID = [:]
-        }
-
         var preparedCiphersByID: [String: CipherRow] = [:]
         preparedCiphersByID.reserveCapacity(validCiphers.count)
         var attachmentsByCipherID: [String: [AttachmentRow]] = [:]
-        var blindIndexesByCipherID: [String: [BlindIndexEntry]] = [:]
         var hadCipherEncodeFailure = false
 
         for cipher in validCiphers {
@@ -177,28 +167,6 @@ extension SyncEngine {
 
             preparedCiphersByID[cipher.id] = row
             attachmentsByCipherID[cipher.id] = Self.makeAttachmentRows(from: cipher, accountID: accountID)
-
-            let unchanged = Self.isCipherUnchangedForBlindIndex(
-                existing: existingCiphersByID[cipher.id],
-                incoming: row
-            )
-            if isUnlocked && !unchanged {
-                do {
-                    let entries = try await keyring.computeCipherBlindIndexes(
-                        accountID: accountID,
-                        payload: payload,
-                        encCipherKey: cipher.key,
-                        organizationID: cipher.organizationId
-                    )
-                    blindIndexesByCipherID[cipher.id] = entries.map {
-                        BlindIndexEntry(scope: $0.scope, tokenHash: $0.tokenHash)
-                    }
-                } catch VaultKeyringError.locked {
-                    isUnlocked = false
-                } catch {
-                    // Preserve existing blind indexes on transient or missing-key error.
-                }
-            }
         }
 
         let cleanCipherListing = cleanFolderListing && cleanCollectionListing && orgKeyDrops.isEmpty
@@ -278,7 +246,6 @@ extension SyncEngine {
             database,
             preparedCiphersByID,
             attachmentsByCipherID,
-            blindIndexesByCipherID,
             folderRowsByID,
             organizationRows,
             collectionRows,
@@ -340,7 +307,6 @@ extension SyncEngine {
                     upsertCiphers: upsertCiphers,
                     deleteCipherIDs: deleteCipherIDs,
                     attachmentsByCipherID: attachmentsByCipherID,
-                    blindIndexesByCipherID: blindIndexesByCipherID,
                     sends: effectiveSendsToCache,
                     equivalentDomains: equivalentDomains,
                     syncState: syncStateRow

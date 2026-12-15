@@ -43,25 +43,43 @@ public actor VaultDatabase {
     private nonisolated let committedSearchRevisions = OSAllocatedUnfairLock<[String: UInt64]>(initialState: [:])
 
     nonisolated func committedRevision(accountID: String) async throws -> UInt64 {
-        if let revision = committedRevisions.withLock({ $0[accountID] }) { return revision }
-        return try await loadCommittedRevision(accountID: accountID)
-    }
-
-    private func loadCommittedRevision(accountID: String) throws -> UInt64 {
-        let value = try vaultRevisionState(accountID: accountID).revision
-        committedRevisions.withLock { $0[accountID] = value }
-        return value
+        committedRevisions.withLock { $0[accountID] ?? 0 }
     }
 
     nonisolated func committedSearchRevision(accountID: String) async throws -> UInt64 {
-        if let revision = committedSearchRevisions.withLock({ $0[accountID] }) { return revision }
-        return try await loadCommittedSearchRevision(accountID: accountID)
+        committedSearchRevisions.withLock { $0[accountID] ?? 0 }
     }
 
-    private func loadCommittedSearchRevision(accountID: String) throws -> UInt64 {
-        let value = try searchRequiredRevision(accountID: accountID)
-        committedSearchRevisions.withLock { $0[accountID] = value }
-        return value
+    /// Reads the in-memory committed vault revision for `accountID` (returns 0 before first write).
+    public func currentRevision(accountID: String) -> UInt64 {
+        if let pending = transactionRevisions[accountID] {
+            return pending
+        }
+        return committedRevisions.withLock { $0[accountID] ?? 0 }
+    }
+
+    /// Reads the in-memory committed search revision for `accountID` (returns 0 before first write).
+    public func searchRequiredRevision(accountID: String) -> UInt64 {
+        if let pending = transactionSearchRevisions[accountID] {
+            return pending
+        }
+        return committedSearchRevisions.withLock { $0[accountID] ?? 0 }
+    }
+
+    /// Advances the per-account monotonic in-memory revision for the active write transaction.
+    @discardableResult
+    func bumpRevisionInCurrentTransaction(
+        accountID: String,
+        affectsSearch: Bool = true
+    ) -> UInt64 {
+        guard !accountID.isEmpty else { return 0 }
+        let current = committedRevisions.withLock { $0[accountID] ?? 0 }
+        let next = transactionRevisions[accountID] ?? (current + 1)
+        transactionRevisions[accountID] = next
+        if affectsSearch {
+            transactionSearchRevisions[accountID] = next
+        }
+        return next
     }
 
     func clearCommittedRevision(accountID: String) {

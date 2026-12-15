@@ -69,30 +69,6 @@ extension SyncEngine {
         }
     }
 
-    func computeBlindIndexesIfUnlocked(
-        accountID: String,
-        payload: CipherPayload,
-        encCipherKey: EncString?,
-        organizationID: String?
-    ) async -> [BlindIndexEntry]? {
-        guard await keyring.isUnlocked(accountID: accountID) else {
-            return nil
-        }
-        do {
-            let rawEntries = try await keyring.computeCipherBlindIndexes(
-                accountID: accountID,
-                payload: payload,
-                encCipherKey: encCipherKey,
-                organizationID: organizationID
-            )
-            return rawEntries.map { BlindIndexEntry(scope: $0.scope, tokenHash: $0.tokenHash) }
-        } catch {
-            // Return `nil` (rather than `[]`) on lock/missing-key errors so existing blind indexes
-            // in SQLCipher are preserved rather than wiped.
-            return nil
-        }
-    }
-
     // MARK: - Static Classification, Conversion & Reconciliation Helpers
 
     func validateLease(_ lease: AccountSessionLease, for accountID: String) throws {

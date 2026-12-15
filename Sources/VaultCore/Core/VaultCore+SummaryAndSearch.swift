@@ -651,7 +651,7 @@ extension VaultContainer {
                 try Task.checkCancellation()
                 try await requireActiveLease(lease)
 
-                let revision = try await database.searchRequiredRevision(accountID: accountID)
+                let revision = await database.searchRequiredRevision(accountID: accountID)
                 let currentState = await engine.currentMemoryIndexState()
                 if let existing = currentState.index,
                    currentState.coveredRevision == revision,
@@ -716,7 +716,7 @@ extension VaultContainer {
 
                 try Task.checkCancellation()
                 try await requireActiveLease(lease)
-                guard try await database.searchRequiredRevision(accountID: accountID) == revision else {
+                guard await database.searchRequiredRevision(accountID: accountID) == revision else {
                     continue
                 }
 

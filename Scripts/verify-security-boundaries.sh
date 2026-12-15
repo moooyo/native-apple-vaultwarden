@@ -144,24 +144,16 @@ if "swift-syntax" in package_swift.lower() or "swiftsyntax" in package_swift.low
 if "swift-syntax" in package_resolved.lower() or "swiftsyntax" in package_resolved.lower():
     fail("Package.resolved: must not pin swift-syntax")
 
-# 7. Fresh SQLCipher V1 DDL must not store refresh_token, remembered_device, biometric_envelope, or plaintext FTS5 tables.
+# 7. SQLCipher baseline DDL must not store refresh_token, remembered_device, biometric_envelope, or plaintext FTS5 tables.
 schema_text = (repo / "Sources/VaultCore/Storage/SchemaMigrations.swift").read_text(encoding="utf-8")
-v1_match = re.search(r"private static func applyV1Schema\(.*?\n    \}", schema_text, re.S)
-if not v1_match:
-    fail("Sources/VaultCore/Storage/SchemaMigrations.swift: unable to locate applyV1Schema")
+baseline_match = re.search(r"private static func applyBaselineSchema\(.*?\n    \}", schema_text, re.S)
+if not baseline_match:
+    fail("Sources/VaultCore/Storage/SchemaMigrations.swift: unable to locate applyBaselineSchema")
 else:
-    v1_body = v1_match.group(0)
+    baseline_body = baseline_match.group(0)
     for forbidden_col in ("refresh_token", "remembered_device", "biometric_envelope", "cipher_fts", "cipher_search_meta"):
-        if forbidden_col in v1_body:
-            fail(f"Sources/VaultCore/Storage/SchemaMigrations.swift: applyV1Schema must not define '{forbidden_col}'")
-
-v6_match = re.search(r"private static func applyV6Schema\(.*?\n    \}", schema_text, re.S)
-if not v6_match:
-    fail("Sources/VaultCore/Storage/SchemaMigrations.swift: missing applyV6Schema purging legacy plaintext search tables")
-else:
-    v6_body = v6_match.group(0)
-    if "DROP TABLE IF EXISTS cipher_fts" not in v6_body or "DROP TABLE IF EXISTS cipher_search_meta" not in v6_body:
-        fail("Sources/VaultCore/Storage/SchemaMigrations.swift: applyV6Schema must drop cipher_fts and cipher_search_meta from main DB")
+        if forbidden_col in baseline_body:
+            fail(f"Sources/VaultCore/Storage/SchemaMigrations.swift: applyBaselineSchema must not define '{forbidden_col}'")
 
 # 8. Zero-SQLCipher AutoFill invariant: VaultAutoFillEngine and AutoFill targets must never link VaultCore or SQLCipher.
 vr_match = re.search(r'\.target\(\s*name:\s*"VaultAutoFillEngine".*?\n        \),', package_swift, re.S)

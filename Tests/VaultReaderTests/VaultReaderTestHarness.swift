@@ -155,9 +155,7 @@ actor SnapshotFixtureBuilder {
     private var organizations: [String: AutoFillSnapshotOrganization] = [:]
     private var equivalentDomains: [[String]] = []
     private var ciphers: [String: AutoFillSnapshotCipher] = [:]
-    private var blindEntriesByCipher: [String: [AutoFillSnapshotBlindEntry]] = [:]
     private var recentCipherIDs: [String] = []
-    private var idAliases: [String: String] = [:]
 
     init(
         accountID: String,
@@ -205,17 +203,6 @@ actor SnapshotFixtureBuilder {
         }
     }
 
-    func replaceBlindIndexes(
-        cipherID: String,
-        entries: [AutoFillSnapshotBlindEntry],
-        republishNow: Bool = true
-    ) async throws {
-        blindEntriesByCipher[cipherID] = entries
-        if republishNow {
-            try await republish()
-        }
-    }
-
     func recordUse(of cipherID: String) async throws {
         recentCipherIDs.removeAll { $0 == cipherID }
         recentCipherIDs.insert(cipherID, at: 0)
@@ -227,16 +214,13 @@ actor SnapshotFixtureBuilder {
     }
 
     func republish() async throws {
-        let flatBlinds = blindEntriesByCipher.values.flatMap { $0 }
         let input = AutoFillSnapshotBuildInput(
             accountID: accountID,
             encPrivateKey: encPrivateKey,
             organizations: Array(organizations.values),
             equivalentDomains: equivalentDomains,
             recentCipherIDs: recentCipherIDs,
-            idAliases: idAliases,
-            ciphers: Array(ciphers.values),
-            blindEntries: flatBlinds
+            ciphers: Array(ciphers.values)
         )
         _ = try await snapshotStore.publish(input, snapshotKey: snapshotKey)
     }
@@ -420,60 +404,7 @@ struct VaultReaderTestFixture {
             encName: encName.stringValue,
             encBlob: encBlob
         )
-        try await snapshotBuilder.upsertCiphers([row], republishNow: false)
-
-        var entries: [AutoFillSnapshotBlindEntry] = []
-        for uriEntry in uris where uriEntry.match != .never {
-            if uriEntry.match == .regex, !uriEntry.uri.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                entries.append(
-                    AutoFillSnapshotBlindEntry(
-                        cipherID: id,
-                        scope: .regexURI,
-                        tokenHash: try blindKey.token(
-                            scope: BlindIndexScope.regexURI.rawValue,
-                            value: BlindIndex.regexSentinelValue
-                        )
-                    )
-                )
-            }
-            if let norm = BlindIndex.normalizeDomain(uriEntry.uri) {
-                entries.append(
-                    AutoFillSnapshotBlindEntry(
-                        cipherID: id,
-                        scope: .domain,
-                        tokenHash: try blindKey.token(scope: BlindIndexScope.domain.rawValue, value: norm.host)
-                    )
-                )
-                entries.append(
-                    AutoFillSnapshotBlindEntry(
-                        cipherID: id,
-                        scope: .etldPlusOne,
-                        tokenHash: try blindKey.token(scope: BlindIndexScope.etldPlusOne.rawValue, value: norm.registrableDomain)
-                    )
-                )
-            }
-        }
-        for pk in passkeys {
-            if let rpID = pk.rpID, let normRP = BlindIndex.normalizeRPID(rpID) {
-                entries.append(
-                    AutoFillSnapshotBlindEntry(
-                        cipherID: id,
-                        scope: .rpID,
-                        tokenHash: try blindKey.token(scope: BlindIndexScope.rpID.rawValue, value: normRP)
-                    )
-                )
-            }
-            if let credID = pk.credentialID?.trimmingCharacters(in: .whitespacesAndNewlines), !credID.isEmpty {
-                entries.append(
-                    AutoFillSnapshotBlindEntry(
-                        cipherID: id,
-                        scope: .credentialID,
-                        tokenHash: try blindKey.token(scope: BlindIndexScope.credentialID.rawValue, value: credID)
-                    )
-                )
-            }
-        }
-        try await snapshotBuilder.replaceBlindIndexes(cipherID: id, entries: entries, republishNow: true)
+        try await snapshotBuilder.upsertCiphers([row], republishNow: true)
     }
 
     /// Generates a real FIDO2 `PlaintextPasskey` backed by a freshly generated `CredentialKey`.
