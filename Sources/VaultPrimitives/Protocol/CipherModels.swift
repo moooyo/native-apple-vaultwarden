@@ -207,19 +207,6 @@ public struct LoginUriModel: Codable, Sendable, Equatable {
         self.match = match
         self.uriChecksum = uriChecksum
     }
-
-    enum CodingKeys: String, CodingKey {
-        case uri
-        case match
-        case uriChecksum
-    }
-
-    public init(from decoder: any Decoder) throws {
-        let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
-        self.uri = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.uri)
-        self.match = try container.decodeIfPresent(UriMatchType.self, forKey: CodingKeys.match)
-        self.uriChecksum = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.uriChecksum)
-    }
 }
 
 /// Encrypted FIDO2 / WebAuthn passkey credential attached to a login cipher.
@@ -268,39 +255,6 @@ public struct Fido2CredentialModel: Codable, Sendable, Equatable {
         self.discoverable = discoverable
         self.creationDate = creationDate
     }
-
-    enum CodingKeys: String, CodingKey {
-        case credentialId
-        case keyType
-        case keyAlgorithm
-        case keyCurve
-        case keyValue
-        case rpId
-        case rpName
-        case userHandle
-        case userName
-        case userDisplayName
-        case counter
-        case discoverable
-        case creationDate
-    }
-
-    public init(from decoder: any Decoder) throws {
-        let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
-        self.credentialId = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.credentialId)
-        self.keyType = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.keyType)
-        self.keyAlgorithm = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.keyAlgorithm)
-        self.keyCurve = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.keyCurve)
-        self.keyValue = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.keyValue)
-        self.rpId = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.rpId)
-        self.rpName = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.rpName)
-        self.userHandle = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.userHandle)
-        self.userName = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.userName)
-        self.userDisplayName = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.userDisplayName)
-        self.counter = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.counter)
-        self.discoverable = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.discoverable)
-        self.creationDate = try container.decodeIfPresent(Date.self, forKey: CodingKeys.creationDate)
-    }
 }
 
 /// Encrypted historical password entry on a cipher.
@@ -311,17 +265,6 @@ public struct PasswordHistoryModel: Codable, Sendable, Equatable {
     public init(password: EncString, lastUsedDate: Date) {
         self.password = password
         self.lastUsedDate = lastUsedDate
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case password
-        case lastUsedDate
-    }
-
-    public init(from decoder: any Decoder) throws {
-        let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
-        self.password = try container.decode(EncString.self, forKey: CodingKeys.password)
-        self.lastUsedDate = try container.decode(Date.self, forKey: CodingKeys.lastUsedDate)
     }
 }
 
@@ -348,25 +291,6 @@ public struct CardModel: Codable, Sendable, Equatable {
         self.expMonth = expMonth
         self.expYear = expYear
         self.code = code
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case cardholderName
-        case brand
-        case number
-        case expMonth
-        case expYear
-        case code
-    }
-
-    public init(from decoder: any Decoder) throws {
-        let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
-        self.cardholderName = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.cardholderName)
-        self.brand = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.brand)
-        self.number = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.number)
-        self.expMonth = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.expMonth)
-        self.expYear = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.expYear)
-        self.code = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.code)
     }
 }
 
@@ -430,49 +354,6 @@ public struct IdentityModel: Codable, Sendable, Equatable {
         self.passportNumber = passportNumber
         self.licenseNumber = licenseNumber
     }
-
-    enum CodingKeys: String, CodingKey {
-        case title
-        case firstName
-        case middleName
-        case lastName
-        case address1
-        case address2
-        case address3
-        case city
-        case state
-        case postalCode
-        case country
-        case company
-        case email
-        case phone
-        case ssn
-        case username
-        case passportNumber
-        case licenseNumber
-    }
-
-    public init(from decoder: any Decoder) throws {
-        let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
-        self.title = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.title)
-        self.firstName = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.firstName)
-        self.middleName = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.middleName)
-        self.lastName = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.lastName)
-        self.address1 = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.address1)
-        self.address2 = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.address2)
-        self.address3 = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.address3)
-        self.city = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.city)
-        self.state = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.state)
-        self.postalCode = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.postalCode)
-        self.country = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.country)
-        self.company = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.company)
-        self.email = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.email)
-        self.phone = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.phone)
-        self.ssn = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.ssn)
-        self.username = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.username)
-        self.passportNumber = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.passportNumber)
-        self.licenseNumber = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.licenseNumber)
-    }
 }
 
 /// Secure-note sub-payload.
@@ -481,15 +362,6 @@ public struct SecureNoteModel: Codable, Sendable, Equatable {
 
     public init(type: SecureNoteType = .generic) {
         self.type = type
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case type
-    }
-
-    public init(from decoder: any Decoder) throws {
-        let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
-        self.type = try container.decode(SecureNoteType.self, forKey: CodingKeys.type)
     }
 }
 
@@ -507,19 +379,6 @@ public struct SshKeyModel: Codable, Sendable, Equatable {
         self.privateKey = privateKey
         self.publicKey = publicKey
         self.keyFingerprint = keyFingerprint
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case privateKey
-        case publicKey
-        case keyFingerprint
-    }
-
-    public init(from decoder: any Decoder) throws {
-        let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
-        self.privateKey = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.privateKey)
-        self.publicKey = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.publicKey)
-        self.keyFingerprint = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.keyFingerprint)
     }
 }
 
@@ -540,21 +399,6 @@ public struct FieldModel: Codable, Sendable, Equatable {
         self.name = name
         self.value = value
         self.linkedId = linkedId
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case type
-        case name
-        case value
-        case linkedId
-    }
-
-    public init(from decoder: any Decoder) throws {
-        let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
-        self.type = try container.decode(FieldType.self, forKey: CodingKeys.type)
-        self.name = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.name)
-        self.value = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.value)
-        self.linkedId = try container.decodeIfPresent(Int.self, forKey: CodingKeys.linkedId)
     }
 }
 
@@ -583,22 +427,13 @@ public struct AttachmentModel: Codable, Sendable, Equatable {
         self.sizeName = sizeName
     }
 
-    enum CodingKeys: String, CodingKey {
-        case id
-        case url
-        case fileName
-        case key
-        case size
-        case sizeName
-    }
-
     public init(from decoder: any Decoder) throws {
-        let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
-        self.id = try container.decodeIfPresent(String.self, forKey: CodingKeys.id)
-        self.url = try container.decodeIfPresent(String.self, forKey: CodingKeys.url)
-        self.fileName = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.fileName)
-        self.key = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.key)
-        self.size = try container.decodeLossyString(forKey: CodingKeys.size)
-        self.sizeName = try container.decodeIfPresent(String.self, forKey: CodingKeys.sizeName)
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decodeIfPresent(String.self, forKey: .id)
+        self.url = try container.decodeIfPresent(String.self, forKey: .url)
+        self.fileName = try container.decodeIfPresent(EncString.self, forKey: .fileName)
+        self.key = try container.decodeIfPresent(EncString.self, forKey: .key)
+        self.size = try container.decodeLossyString(forKey: .size)
+        self.sizeName = try container.decodeIfPresent(String.self, forKey: .sizeName)
     }
 }

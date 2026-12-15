@@ -94,11 +94,233 @@ public final class HTTPTransport: Sendable {
     }
 
     private static let maxInitialBufferCapacity = 4 * 1024 * 1024
-    private static let downloadChunkBytes = 64 * 1024
     private static let responseTooLargeError = NetworkingError.transport(
         code: -1,
         description: "Response exceeded maximum allowed size."
     )
+
+    private final class StreamingResponseDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        enum Destination {
+            case memory(Data)
+            case file(FileHandle)
+        }
+
+        private struct State {
+            var destination: Destination
+            var bytesReceived = 0
+            var httpResponse: HTTPURLResponse?
+            var earlyError: NetworkingError?
+            var continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>?
+            var finished = false
+        }
+
+        let base = DirectHTTPDelegate()
+        private let expectedURL: URL
+        private let limit: Int
+        private let isCipherCreate: Bool
+        private let stateLock: OSAllocatedUnfairLock<State>
+
+        init(
+            expectedURL: URL,
+            limit: Int,
+            isCipherCreate: Bool,
+            destination: Destination
+        ) {
+            self.expectedURL = expectedURL
+            self.limit = limit
+            self.isCipherCreate = isCipherCreate
+            self.stateLock = OSAllocatedUnfairLock(initialState: State(destination: destination))
+            super.init()
+        }
+
+        func installContinuation(_ continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>) {
+            stateLock.withLock { state in
+                state.continuation = continuation
+            }
+        }
+
+        func failCancelledIfPending() {
+            let continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>? = stateLock.withLock { state in
+                guard !state.finished else { return nil }
+                state.finished = true
+                let pending = state.continuation
+                state.continuation = nil
+                return pending
+            }
+            continuation?.resume(throwing: NetworkingError.cancelled)
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping @Sendable (URLRequest?) -> Void
+        ) {
+            base.urlSession(
+                session,
+                task: task,
+                willPerformHTTPRedirection: response,
+                newRequest: request,
+                completionHandler: completionHandler
+            )
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            dataTask: URLSessionDataTask,
+            willCacheResponse proposedResponse: CachedURLResponse,
+            completionHandler: @escaping @Sendable (CachedURLResponse?) -> Void
+        ) {
+            base.urlSession(
+                session,
+                dataTask: dataTask,
+                willCacheResponse: proposedResponse,
+                completionHandler: completionHandler
+            )
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            didReceive challenge: URLAuthenticationChallenge,
+            completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+        ) {
+            base.urlSession(
+                session,
+                task: task,
+                didReceive: challenge,
+                completionHandler: completionHandler
+            )
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            dataTask: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+        ) {
+            let disposition: URLSession.ResponseDisposition = stateLock.withLock { state in
+                guard !state.finished, state.earlyError == nil else {
+                    return .cancel
+                }
+                do {
+                    let httpResponse = try HTTPTransport.validateResponse(
+                        response,
+                        expectedURL: expectedURL,
+                        taskDelegate: base
+                    )
+                    if response.expectedContentLength > Int64(limit) {
+                        state.earlyError = HTTPTransport.responseTooLargeError
+                        return .cancel
+                    }
+                    state.httpResponse = httpResponse
+                    if case .memory(var buffer) = state.destination,
+                       httpResponse.expectedContentLength > 0 {
+                        let expected = Int(clamping: httpResponse.expectedContentLength)
+                        buffer.reserveCapacity(min(expected, min(limit, HTTPTransport.maxInitialBufferCapacity)))
+                        state.destination = .memory(buffer)
+                    }
+                    return .allow
+                } catch let error as NetworkingError {
+                    state.earlyError = error
+                    return .cancel
+                } catch {
+                    state.earlyError = HTTPTransport.mapTransportError(
+                        error,
+                        isCipherCreate: isCipherCreate,
+                        taskDelegate: base
+                    )
+                    return .cancel
+                }
+            }
+            completionHandler(disposition)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            let shouldCancel: Bool = stateLock.withLock { state in
+                guard !state.finished, state.earlyError == nil else {
+                    return false
+                }
+                if data.count > limit - state.bytesReceived {
+                    state.earlyError = HTTPTransport.responseTooLargeError
+                    return true
+                }
+                state.bytesReceived += data.count
+                switch state.destination {
+                case .memory(var buffer):
+                    buffer.append(data)
+                    state.destination = .memory(buffer)
+                    return false
+                case .file(let handle):
+                    do {
+                        try handle.write(contentsOf: data)
+                        return false
+                    } catch {
+                        state.earlyError = NetworkingError.transport(
+                            code: -1,
+                            description: "Unable to write downloaded response chunk: \(error.localizedDescription)"
+                        )
+                        return true
+                    }
+                }
+            }
+            if shouldCancel {
+                dataTask.cancel()
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+            let completion: (CheckedContinuation<(Data, HTTPURLResponse), Error>?, Result<(Data, HTTPURLResponse), Error>) =
+                stateLock.withLock { state in
+                    state.finished = true
+                    let continuation = state.continuation
+                    state.continuation = nil
+
+                    if let earlyError = state.earlyError {
+                        return (continuation, .failure(earlyError))
+                    }
+                    if let error {
+                        return (
+                            continuation,
+                            .failure(
+                                HTTPTransport.mapTransportError(
+                                    error,
+                                    isCipherCreate: isCipherCreate,
+                                    taskDelegate: base
+                                )
+                            )
+                        )
+                    }
+                    if base.redirectWasBlocked {
+                        return (continuation, .failure(NetworkingError.redirectBlocked))
+                    }
+                    guard let httpResponse = state.httpResponse else {
+                        return (
+                            continuation,
+                            .failure(
+                                NetworkingError.transport(
+                                    code: -1,
+                                    description: "Missing HTTP response."
+                                )
+                            )
+                        )
+                    }
+                    let data: Data
+                    switch state.destination {
+                    case .memory(let buffer):
+                        data = buffer
+                    case .file:
+                        data = Data()
+                    }
+                    return (continuation, .success((data, httpResponse)))
+                }
+
+            if let continuation = completion.0 {
+                continuation.resume(with: completion.1)
+            }
+        }
+    }
 
     public let customHeaders: [String: String]
     private let session: URLSession
@@ -242,26 +464,13 @@ public final class HTTPTransport: Sendable {
         let (sanitizedRequest, expectedURL) = try prepareRequest(request, applyCustomHeaders: true)
         let limit = max(0, maximumResponseBytes)
 
-        return try await streamBytes(
+        return try await streamChunks(
             sanitizedRequest,
             expectedURL: expectedURL,
             isCipherCreate: isCipherCreate,
-            limit: limit
-        ) { asyncBytes, httpResponse in
-            var buffer = Data()
-            if httpResponse.expectedContentLength > 0 {
-                let expected = Int(clamping: httpResponse.expectedContentLength)
-                buffer.reserveCapacity(min(expected, min(limit, Self.maxInitialBufferCapacity)))
-            }
-
-            for try await byte in asyncBytes {
-                if buffer.count >= limit {
-                    throw Self.responseTooLargeError
-                }
-                buffer.append(byte)
-            }
-            return (buffer, httpResponse)
-        }
+            limit: limit,
+            destination: .memory(Data())
+        )
     }
 
     /// Streams a file from disk as the request body without buffering the full file in memory,
@@ -339,87 +548,52 @@ public final class HTTPTransport: Sendable {
         }
         defer { try? outputHandle.close() }
 
-        return try await streamBytes(
+        let (_, httpResponse) = try await streamChunks(
             sanitizedRequest,
             expectedURL: expectedURL,
             isCipherCreate: false,
-            limit: limit
-        ) { asyncBytes, httpResponse in
-            var chunk = Data()
-            chunk.reserveCapacity(min(limit, Self.downloadChunkBytes))
-            var bytesWritten = 0
-
-            func flushChunk() throws {
-                guard !chunk.isEmpty else { return }
-                do {
-                    try outputHandle.write(contentsOf: chunk)
-                } catch {
-                    throw NetworkingError.transport(
-                        code: -1,
-                        description: "Unable to write downloaded response chunk: \(error.localizedDescription)"
-                    )
-                }
-                chunk.removeAll(keepingCapacity: true)
-            }
-
-            for try await byte in asyncBytes {
-                if bytesWritten >= limit {
-                    throw Self.responseTooLargeError
-                }
-                chunk.append(byte)
-                bytesWritten += 1
-                if chunk.count >= Self.downloadChunkBytes {
-                    try flushChunk()
-                }
-            }
-            try flushChunk()
-            return httpResponse
-        }
+            limit: limit,
+            destination: .file(outputHandle)
+        )
+        return httpResponse
     }
 
-    private func streamBytes<Result>(
+    private func streamChunks(
         _ request: URLRequest,
         expectedURL: URL,
         isCipherCreate: Bool,
         limit: Int,
-        consume: (URLSession.AsyncBytes, HTTPURLResponse) async throws -> Result
-    ) async throws -> Result {
-        let delegate = makeTaskDelegate()
-        defer {
-            if let task = delegate.takeCreatedTask() {
-                unregisterTask(task)
-            }
-        }
+        destination: StreamingResponseDelegate.Destination
+    ) async throws -> (Data, HTTPURLResponse) {
+        let delegate = StreamingResponseDelegate(
+            expectedURL: expectedURL,
+            limit: limit,
+            isCipherCreate: isCipherCreate,
+            destination: destination
+        )
+        let task = session.dataTask(with: request)
+        task.delegate = delegate
+        defer { unregisterTask(task) }
 
-        do {
-            let (asyncBytes, response) = try await session.bytes(for: request, delegate: delegate)
-            var completed = false
-            defer {
-                if !completed {
-                    asyncBytes.task.cancel()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                delegate.installContinuation(continuation)
+                let cancelledBeforeResume = Task.isCancelled || lifecycleLock.withLock { state -> Bool in
+                    if state.isInvalidated {
+                        return true
+                    }
+                    state.activeTasks[ObjectIdentifier(task)] = task
+                    return false
+                }
+                if cancelledBeforeResume {
+                    task.cancel()
+                    delegate.failCancelledIfPending()
+                } else {
+                    task.resume()
                 }
             }
-
-            let httpResponse = try Self.validateResponse(
-                response,
-                expectedURL: expectedURL,
-                taskDelegate: delegate
-            )
-            if response.expectedContentLength > Int64(limit) {
-                throw Self.responseTooLargeError
-            }
-
-            let result = try await consume(asyncBytes, httpResponse)
-            completed = true
-            return result
-        } catch let error as NetworkingError {
-            throw error
-        } catch {
-            throw Self.mapTransportError(
-                error,
-                isCipherCreate: isCipherCreate,
-                taskDelegate: delegate
-            )
+        } onCancel: {
+            task.cancel()
         }
     }
 

@@ -129,9 +129,7 @@ extension SyncEngine {
 
     static func collectRawDecodeDrops(from response: SyncResponse) -> [String] {
         var drops: [String] = []
-        if response.hasContinuation { drops.append("Incomplete paged inventory") }
-        if response.droppedPolicies { drops.append("Incomplete policy listing") }
-        for scope in SyncResponse.Scope.allCases where scope != .policies && response.presence(scope) != .present {
+        for scope in SyncResponse.Scope.allCases where response.presence(scope) != .present {
             drops.append("Incomplete \(scope.rawValue) listing")
         }
         for err in response.droppedCipherErrors {
@@ -339,6 +337,5 @@ extension SyncResponse {
         try check(collections.map(\.id))
         try check(profile.organizations.map(\.id))
         try check(sends.map(\.id))
-        try check((policies ?? []).map(\.id))
     }
 }

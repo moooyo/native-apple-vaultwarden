@@ -379,7 +379,7 @@ struct VaultKeyringLifecycleTests {
 
     // MARK: - Passkey Handoff Seal / Open
 
-    @Test("Passkey handoff seal/open round-trip, purpose domain separation, and cross-account isolation")
+    @Test("Handoff seal/open round-trip, HKDF domain separation from userKey, and cross-account isolation")
     func passkeyHandoffSealOpen() async throws {
         let keyring = VaultKeyring()
         let keyA = try SymmetricCryptoKey.random()
@@ -393,38 +393,18 @@ struct VaultKeyringLifecycleTests {
         try await keyring.unlock(accountID: "acct-b", userKey: keyB)
 
         let payload = Data("{\"rpId\":\"example.com\",\"credentialId\":\"cred-123\"}".utf8)
-        let envelope = try await keyring.sealPasskeyHandoff(payload, accountID: "acct-a")
-
-        // Envelope cannot be decrypted directly with userKey (HKDF domain separation).
-        #expect(throws: CryptoError.macMismatch) {
-            _ = try SymmetricCrypto.decrypt(envelope, using: keyA)
-        }
-
-        // Opens cleanly under acct-a, fails under acct-b.
-        #expect(try await keyring.openPasskeyHandoff(envelope, accountID: "acct-a") == payload)
-        await #expect(throws: VaultKeyringError.decryptionFailed) {
-            _ = try await keyring.openPasskeyHandoff(envelope, accountID: "acct-b")
-        }
-
-        // Domain separation across HandoffKeyPurpose cases (.passkeyHandoff, .passwordSave, .writeOnlyBoxKey).
-        let passwordSaveEnvelope = try await keyring.sealPasskeyHandoff(
-            payload,
-            accountID: "acct-a",
-            purpose: .passwordSave
-        )
         let writeOnlyBoxEnvelope = try await keyring.sealPasskeyHandoff(
             payload,
             accountID: "acct-a",
             purpose: .writeOnlyBoxKey
         )
 
-        #expect(
-            try await keyring.openPasskeyHandoff(
-                passwordSaveEnvelope,
-                accountID: "acct-a",
-                purpose: .passwordSave
-            ) == payload
-        )
+        // Envelope cannot be decrypted directly with userKey (HKDF domain separation).
+        #expect(throws: CryptoError.macMismatch) {
+            _ = try SymmetricCrypto.decrypt(writeOnlyBoxEnvelope, using: keyA)
+        }
+
+        // Opens cleanly under acct-a, fails under acct-b.
         #expect(
             try await keyring.openPasskeyHandoff(
                 writeOnlyBoxEnvelope,
@@ -432,36 +412,21 @@ struct VaultKeyringLifecycleTests {
                 purpose: .writeOnlyBoxKey
             ) == payload
         )
-
-        // Cross-purpose opening must fail for every mismatched pair.
         await #expect(throws: VaultKeyringError.decryptionFailed) {
-            _ = try await keyring.openPasskeyHandoff(envelope, accountID: "acct-a", purpose: .passwordSave)
-        }
-        await #expect(throws: VaultKeyringError.decryptionFailed) {
-            _ = try await keyring.openPasskeyHandoff(envelope, accountID: "acct-a", purpose: .writeOnlyBoxKey)
-        }
-        await #expect(throws: VaultKeyringError.decryptionFailed) {
-            _ = try await keyring.openPasskeyHandoff(passwordSaveEnvelope, accountID: "acct-a", purpose: .passkeyHandoff)
-        }
-        await #expect(throws: VaultKeyringError.decryptionFailed) {
-            _ = try await keyring.openPasskeyHandoff(passwordSaveEnvelope, accountID: "acct-a", purpose: .writeOnlyBoxKey)
-        }
-        await #expect(throws: VaultKeyringError.decryptionFailed) {
-            _ = try await keyring.openPasskeyHandoff(writeOnlyBoxEnvelope, accountID: "acct-a", purpose: .passkeyHandoff)
-        }
-        await #expect(throws: VaultKeyringError.decryptionFailed) {
-            _ = try await keyring.openPasskeyHandoff(writeOnlyBoxEnvelope, accountID: "acct-a", purpose: .passwordSave)
+            _ = try await keyring.openPasskeyHandoff(
+                writeOnlyBoxEnvelope,
+                accountID: "acct-b",
+                purpose: .writeOnlyBoxKey
+            )
         }
 
         await keyring.lock(accountID: "acct-a")
         await #expect(throws: VaultKeyringError.locked) {
-            _ = try await keyring.openPasskeyHandoff(envelope, accountID: "acct-a")
-        }
-        await #expect(throws: VaultKeyringError.locked) {
-            _ = try await keyring.openPasskeyHandoff(passwordSaveEnvelope, accountID: "acct-a", purpose: .passwordSave)
-        }
-        await #expect(throws: VaultKeyringError.locked) {
-            _ = try await keyring.openPasskeyHandoff(writeOnlyBoxEnvelope, accountID: "acct-a", purpose: .writeOnlyBoxKey)
+            _ = try await keyring.openPasskeyHandoff(
+                writeOnlyBoxEnvelope,
+                accountID: "acct-a",
+                purpose: .writeOnlyBoxKey
+            )
         }
     }
 

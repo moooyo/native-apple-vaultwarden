@@ -499,9 +499,11 @@ public actor AutoFillEventInbox {
         credentialUpdates.sort { $0.createdAt < $1.createdAt }
 
         var maxSignCounts: [String: UInt32] = [:]
+        var signCountEventIDsByKey: [String: [String]] = [:]
         for sc in signCountUpdates {
             let key = AutoFillInboxSnapshot.signCountKey(cipherID: sc.cipherID, credentialID: sc.credentialID)
             maxSignCounts[key] = max(maxSignCounts[key] ?? 0, sc.signCount)
+            signCountEventIDsByKey[key, default: []].append(sc.id)
         }
 
         let confirmed = rawPasswordSaves.filter { $0.state == .confirmed }.sorted { $0.updatedAt < $1.updatedAt }
@@ -518,7 +520,8 @@ public actor AutoFillEventInbox {
 
         return AutoFillInboxSnapshot(
             passkeyRegistrations: passkeys, passkeySignCountUpdates: signCountUpdates,
-            passkeySignCounts: maxSignCounts, confirmedPasswordSaves: confirmed,
+            passkeySignCounts: maxSignCounts, signCountEventIDsByKey: signCountEventIDsByKey,
+            confirmedPasswordSaves: confirmed,
             draftPasswordSaves: drafts, supersededDraftEventIDs: supersededDraftIDs,
             credentialUpdates: credentialUpdates, quarantinedCount: discardedCount, unreadableCount: unreadableCount
         )

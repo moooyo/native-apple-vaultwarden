@@ -3,16 +3,12 @@ import VaultPrimitives
 
 /// Cryptographic domain-separation purpose for HKDF-derived handoff subkeys in `VaultKeyring`.
 public enum HandoffKeyPurpose: Sendable, Equatable, Hashable {
-    case passkeyHandoff
-    case passwordSave
     case writeOnlyBoxKey
 }
 
 /// Single multi-account key-hierarchy actor owning all in-memory decrypted key material,
 /// lifecycle lock/unlock events, and high-throughput cipher/folder/Send cryptography.
 public actor VaultKeyring {
-    public static let passkeyHandoffHKDFInfo = "OpenVault.PasskeyHandoff.v1"
-    public static let passwordSaveHandoffHKDFInfo = "OpenVault.PasswordSaveHandoff.v1"
     public static let writeOnlyBoxKeyHKDFInfo = "OpenVault.WriteOnlyBoxKey.v1"
     public static let autoFillSnapshotHKDFInfo = "OpenVault.AutoFillSnapshot.v1"
 
@@ -20,15 +16,11 @@ public actor VaultKeyring {
         package let userKey: SymmetricCryptoKey
         package var privateKeyPKCS8: ErasableBuffer?
         package var organizationKeys: [String: SymmetricCryptoKey]
-        let passkeyHandoffKey: SymmetricCryptoKey
-        let passwordSaveHandoffKey: SymmetricCryptoKey
         let writeOnlyBoxKey: SymmetricCryptoKey
         package var generation: UInt64
 
         func handoffKey(for purpose: HandoffKeyPurpose) -> SymmetricCryptoKey {
             switch purpose {
-            case .passkeyHandoff: return passkeyHandoffKey
-            case .passwordSave: return passwordSaveHandoffKey
             case .writeOnlyBoxKey: return writeOnlyBoxKey
             }
         }
@@ -39,8 +31,6 @@ public actor VaultKeyring {
             for key in organizationKeys.values {
                 key.erase()
             }
-            passkeyHandoffKey.erase()
-            passwordSaveHandoffKey.erase()
             writeOnlyBoxKey.erase()
         }
     }
@@ -362,7 +352,7 @@ public actor VaultKeyring {
     public func sealPasskeyHandoff(
         _ bytes: Data,
         accountID: String,
-        purpose: HandoffKeyPurpose = .passkeyHandoff
+        purpose: HandoffKeyPurpose = .writeOnlyBoxKey
     ) throws -> EncString {
         let context = try requireContext(for: accountID)
         return try Self.encryptData(bytes, using: context.handoffKey(for: purpose))
@@ -371,7 +361,7 @@ public actor VaultKeyring {
     public func openPasskeyHandoff(
         _ envelope: EncString,
         accountID: String,
-        purpose: HandoffKeyPurpose = .passkeyHandoff
+        purpose: HandoffKeyPurpose = .writeOnlyBoxKey
     ) throws -> Data {
         let context = try requireContext(for: accountID)
         return try Self.decryptData(envelope, using: context.handoffKey(for: purpose))
@@ -402,8 +392,6 @@ public actor VaultKeyring {
     ) throws -> UInt64 {
         var privateKeyBuffer: ErasableBuffer?
         var organizationKeys: [String: SymmetricCryptoKey] = [:]
-        var passkeyHandoffKey: SymmetricCryptoKey?
-        var passwordSaveHandoffKey: SymmetricCryptoKey?
         var writeOnlyBoxKey: SymmetricCryptoKey?
 
         do {
@@ -422,23 +410,17 @@ public actor VaultKeyring {
                     )
                 }
             }
-            passkeyHandoffKey = try ownedUserKey.deriveScopedKey(info: Self.passkeyHandoffHKDFInfo)
-            passwordSaveHandoffKey = try ownedUserKey.deriveScopedKey(info: Self.passwordSaveHandoffHKDFInfo)
             writeOnlyBoxKey = try ownedUserKey.deriveScopedKey(info: Self.writeOnlyBoxKeyHKDFInfo)
         } catch {
             ownedUserKey.erase()
             privateKeyBuffer?.erase()
             for key in organizationKeys.values { key.erase() }
-            passkeyHandoffKey?.erase()
-            passwordSaveHandoffKey?.erase()
             writeOnlyBoxKey?.erase()
             if error is VaultKeyringError { throw error }
             throw VaultKeyringError.invalidUserKey
         }
 
-        guard let passkeyHandoffKey,
-              let passwordSaveHandoffKey,
-              let writeOnlyBoxKey else {
+        guard let writeOnlyBoxKey else {
             ownedUserKey.erase()
             privateKeyBuffer?.erase()
             for key in organizationKeys.values { key.erase() }
@@ -452,8 +434,6 @@ public actor VaultKeyring {
             userKey: ownedUserKey,
             privateKeyPKCS8: privateKeyBuffer,
             organizationKeys: organizationKeys,
-            passkeyHandoffKey: passkeyHandoffKey,
-            passwordSaveHandoffKey: passwordSaveHandoffKey,
             writeOnlyBoxKey: writeOnlyBoxKey,
             generation: generation
         )

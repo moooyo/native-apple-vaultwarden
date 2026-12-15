@@ -242,15 +242,22 @@ struct CaseInsensitiveDecodingContainer {
         guard let actualKey = resolvedKey(for: key.stringValue) else {
             return nil
         }
-        if (try? container.decodeNil(forKey: actualKey)) == true {
+        return try container.decodeLossyString(forKey: actualKey)
+    }
+}
+
+extension KeyedDecodingContainer {
+    func decodeLossyString(forKey key: Key) throws -> String? {
+        guard contains(key) else { return nil }
+        if (try? decodeNil(forKey: key)) == true {
             return nil
         }
-        if let string = try? container.decode(String.self, forKey: actualKey) {
+        if let string = try? decode(String.self, forKey: key) {
             return string
         }
-        if let intValue = try? container.decode(Int64.self, forKey: actualKey) {
+        if let intValue = try? decode(Int64.self, forKey: key) {
             return String(intValue)
         }
-        return try container.decodeIfPresent(String.self, forKey: actualKey)
+        return try decodeIfPresent(String.self, forKey: key)
     }
 }

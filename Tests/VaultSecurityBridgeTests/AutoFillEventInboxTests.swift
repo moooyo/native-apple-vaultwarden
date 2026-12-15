@@ -63,25 +63,23 @@ struct AutoFillEventInboxTests {
             expectedSessionID: activeLease.sessionID
         )
 
-        // Stage two monotonic signCount updates; max value must win.
-        try await inbox.append(
-            .passkeySignCount(StagedPasskeySignCount(
-                accountID: "acct-1",
-                cipherID: "cipher-1",
-                credentialID: Data("cred-1".utf8),
-                signCount: 3,
-                updatedAt: t0
-            ))
+        // Stage two monotonic signCount updates; max value must win and both event IDs must be grouped for batched drain.
+        let signCountFirst = StagedPasskeySignCount(
+            accountID: "acct-1",
+            cipherID: "cipher-1",
+            credentialID: Data("cred-1".utf8),
+            signCount: 3,
+            updatedAt: t0
         )
-        try await inbox.append(
-            .passkeySignCount(StagedPasskeySignCount(
-                accountID: "acct-1",
-                cipherID: "cipher-1",
-                credentialID: Data("cred-1".utf8),
-                signCount: 7,
-                updatedAt: t0.addingTimeInterval(5)
-            ))
+        let signCountSecond = StagedPasskeySignCount(
+            accountID: "acct-1",
+            cipherID: "cipher-1",
+            credentialID: Data("cred-1".utf8),
+            signCount: 7,
+            updatedAt: t0.addingTimeInterval(5)
         )
+        try await inbox.append(.passkeySignCount(signCountFirst))
+        try await inbox.append(.passkeySignCount(signCountSecond))
 
         // Stage draft + confirmed save for the same sessionID -> confirmed supersedes draft.
         let draftSave = StagedPasswordSave(
@@ -148,6 +146,7 @@ struct AutoFillEventInboxTests {
         let scKey = AutoFillInboxSnapshot.signCountKey(cipherID: "cipher-1", credentialID: Data("cred-1".utf8))
         #expect(snap.passkeySignCounts[scKey] == 7)
         #expect(snap.passkeySignCountUpdates.map(\.signCount) == [3, 7])
+        #expect(snap.signCountEventIDsByKey[scKey] == [signCountFirst.id, signCountSecond.id])
         #expect(snap.confirmedPasswordSaves == [confirmedSave])
         #expect(snap.draftPasswordSaves == [standaloneDraft])
         #expect(snap.supersededDraftEventIDs == [draftSave.id])
