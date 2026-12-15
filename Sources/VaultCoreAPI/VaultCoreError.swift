@@ -20,7 +20,6 @@ public enum VaultCoreError: Error, Equatable, Sendable, LocalizedError, Codable 
     case biometricFailed
     case storage(String)
     case crypto(String)
-    case transfer(String)
     case invalidInput(String)
     case sshAgentError(String)
 
@@ -59,8 +58,6 @@ public enum VaultCoreError: Error, Equatable, Sendable, LocalizedError, Codable 
             return "Storage error: \(detail)"
         case .crypto(let detail):
             return "Cryptographic error: \(detail)"
-        case .transfer(let detail):
-            return "Transfer error: \(detail)"
         case .invalidInput(let detail):
             return "Invalid input: \(detail)"
         case .sshAgentError(let detail):

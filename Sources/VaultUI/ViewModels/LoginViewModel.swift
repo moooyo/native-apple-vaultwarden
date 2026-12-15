@@ -135,23 +135,12 @@ public final class LoginViewModel {
         get { homelab.apiURL }
         set { homelab.apiURL = newValue }
     }
-    public var pinnedSPKISHA256Text: String {
-        get { homelab.pinnedSPKISHA256Text }
-        set { homelab.pinnedSPKISHA256Text = newValue }
-    }
-    public var customRootCADER: [Data] {
-        get { homelab.customRootCADER }
-        set { homelab.customRootCADER = newValue }
-    }
     public var customHeadersText: String {
         get { homelab.customHeadersText }
         set { homelab.customHeadersText = newValue }
     }
     public var configuredCustomHeaderNames: [String] {
         homelab.configuredCustomHeaderNames
-    }
-    public var hasClientCertificate: Bool {
-        homelab.hasClientCertificate
     }
     public var homelabNetworkConfig: HomelabNetworkConfig {
         homelab.stagedNetworkConfig
@@ -572,10 +561,6 @@ public final class LoginViewModel {
     }
 
     // MARK: - Helpers
-
-    public static func parseSPKIPins(_ raw: String) -> [String] {
-        HomelabNetworkViewModel.parseSPKIPins(raw)
-    }
 
     public static func parseCustomHeaders(_ raw: String) -> [String: String] {
         HomelabNetworkViewModel.parseCustomHeaders(raw)

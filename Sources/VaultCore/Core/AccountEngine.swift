@@ -272,7 +272,6 @@ public actor AccountRuntime {
     public nonisolated let mutationLedger = AccountMutationLedger()
     public nonisolated let projectionRefresher: DerivedProjectionRefresher
     nonisolated let syncGate = VaultMutationCoordinator()
-    nonisolated let importGate = VaultMutationCoordinator()
     nonisolated let handoffDrainGate = VaultMutationCoordinator()
     nonisolated let networkConfigGate = VaultMutationCoordinator()
     package nonisolated let syncSupervisor = AccountSyncSupervisor()

@@ -235,7 +235,6 @@ public enum HostContainerBootstrap {
             "openvault-send-staging",
             "openvault-export-staging",
             "openvault-multipart-staging",
-            "openvault-transfer-exports",
         ] {
             let directoryURL = tempDir.appendingPathComponent(directoryName, isDirectory: true)
             try? FileManager.default.removeItem(at: directoryURL)

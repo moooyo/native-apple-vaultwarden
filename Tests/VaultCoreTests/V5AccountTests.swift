@@ -86,23 +86,6 @@ struct V5AccountTests {
         #expect(try await h.database.ciphers(accountID: restoredID).count == 1)
     }
 
-    @Test("An import preview cannot mutate the vault before confirmation")
-    func previewDoesNotMutateVault() async throws {
-        let h = try VaultCoreTestHarness()
-        defer { h.cleanup() }
-        let f = try h.server.addAccount(email: "preview@example.test", password: "test-only")
-        let id = try await login(h, LoginRequest(serverURL: h.server.baseURLString, email: f.email, password: f.password))
-        let data = Data("name,url,username,password,note\nDemo,https://demo.example.test,demo,sample,test\n".utf8)
-        let preview = try await h.container.previewImport(
-            accountID: id, data: data, format: .browserCSV, password: nil, destinationFolderID: nil
-        )
-        #expect(preview.itemCount == 1)
-        #expect(preview.folderCount == 0)
-        #expect(preview.skippedCount == 0)
-        #expect(try await h.database.ciphers(accountID: id).isEmpty)
-        #expect(h.server.ciphers(forEmail: f.email).isEmpty)
-    }
-
     @Test("A stale session lease is rejected after sign-out and re-login")
     func staleLeaseRejectedAfterSignOut() async throws {
         let h = try VaultCoreTestHarness()

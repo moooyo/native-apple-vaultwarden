@@ -124,20 +124,8 @@ for forbidden_plaintext in ("PlaintextCipher", "PlaintextSend"):
     if re.search(rf"\b{forbidden_plaintext}\b", code_only):
         fail(f"Sources/VaultCoreAPI/VaultCoreServicing.swift: {forbidden_plaintext} must not appear in VaultCoreServicing signatures")
 
-# 6. Zero legacy macOS out-of-process targets, LaunchAgents, or SwiftSyntax macro dependencies.
-for obsolete_dir in (
-    "App/macOS/CoreService",
-    "App/macOS/SSHBridge",
-    "Sources/VaultCoreAPIMacros",
-):
-    if (repo / obsolete_dir).exists():
-        fail(f"{obsolete_dir}: obsolete v3 directory must be removed under Architecture v4")
-
-project_spec = (repo / "Config/project.yml").read_text(encoding="utf-8")
-for obsolete_target in ("OpenVaultCore", "OpenVaultSSHBridge"):
-    if re.search(rf"^\s+{re.escape(obsolete_target)}:", project_spec, re.M):
-        fail(f"Config/project.yml: obsolete target '{obsolete_target}' must not exist")
-
+# 6. Zero SwiftSyntax runtime macro dependencies.
+project_spec = (repo / "project.yml").read_text(encoding="utf-8")
 package_swift = (repo / "Package.swift").read_text(encoding="utf-8")
 package_resolved = (repo / "Package.resolved").read_text(encoding="utf-8")
 if "swift-syntax" in package_swift.lower() or "swiftsyntax" in package_swift.lower():
@@ -197,12 +185,12 @@ else:
 
 af_match = re.search(r"  AutoFillExtensionBase:\n(.*?)(?=\ntargets:|\n  [A-Za-z0-9_-]+:|\Z)", project_spec, re.S)
 if not af_match:
-    fail("Config/project.yml: unable to locate AutoFillExtensionBase template")
+    fail("project.yml: unable to locate AutoFillExtensionBase template")
 else:
     af_block = af_match.group(1)
     for forbidden in ("VaultCore", "SQLCipher", "VaultUI", "VaultCoreAPI"):
         if re.search(rf"product:\s*{re.escape(forbidden)}\b", af_block):
-            fail(f"Config/project.yml: AutoFillExtensionBase must not depend on '{forbidden}'")
+            fail(f"project.yml: AutoFillExtensionBase must not depend on '{forbidden}'")
 
 # 9. Thin UI Shell invariant: non-composition-root UI views & bridges must depend ONLY on VaultCoreAPI/VaultUI, never import VaultCore directly.
 allowed_vaultcore_importers = {

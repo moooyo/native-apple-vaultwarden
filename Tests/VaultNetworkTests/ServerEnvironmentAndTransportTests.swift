@@ -1,6 +1,5 @@
 import Foundation
 import os
-import Security
 import Testing
 @testable import VaultCore
 
@@ -249,33 +248,6 @@ struct ServerEnvironmentAndTransportTests {
                 #expect(code == ambiguousCode.rawValue)
             }
         }
-    }
-
-    @Test("DirectHTTPDelegate computes deterministic SPKI DER for EC P-256 and RSA 2048 keys")
-    func spkiDERGeneration() throws {
-        // Generate ephemeral EC P-256 key pair
-        let ecAttrs: [CFString: Any] = [
-            kSecAttrKeyType: kSecAttrKeyTypeECSECPrimeRandom,
-            kSecAttrKeySizeInBits: 256,
-        ]
-        var error: Unmanaged<CFError>?
-        let ecPrivate = try #require(SecKeyCreateRandomKey(ecAttrs as CFDictionary, &error))
-        let ecPublic = try #require(SecKeyCopyPublicKey(ecPrivate))
-        let ecSPKI = try #require(DirectHTTPDelegate.spkiDER(for: ecPublic))
-        // 26-byte P-256 SPKI prefix + 65-byte uncompressed EC point = 91 bytes
-        #expect(ecSPKI.count == 91)
-        #expect(ecSPKI[0] == 0x30)
-
-        // Generate ephemeral RSA 2048 key pair
-        let rsaAttrs: [CFString: Any] = [
-            kSecAttrKeyType: kSecAttrKeyTypeRSA,
-            kSecAttrKeySizeInBits: 2048,
-        ]
-        let rsaPrivate = try #require(SecKeyCreateRandomKey(rsaAttrs as CFDictionary, &error))
-        let rsaPublic = try #require(SecKeyCopyPublicKey(rsaPrivate))
-        let rsaSPKI = try #require(DirectHTTPDelegate.spkiDER(for: rsaPublic))
-        #expect(rsaSPKI.count > 260)
-        #expect(rsaSPKI[0] == 0x30)
     }
 
     @Test("DirectHTTPDelegate cancels non-server-trust challenges and blocks response caching")

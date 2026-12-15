@@ -41,11 +41,10 @@ To inspect a built macOS `.app` bundle's live signed entitlements and embedded `
 
 ### Generate the Unified Xcode Project
 
-OpenVault uses a single signed XcodeGen specification (`Config/project.yml`) targeting iOS 26.0 and macOS 26.0:
+OpenVault uses a single signed XcodeGen specification (`project.yml`) targeting iOS 26.0 and macOS 26.0:
 
 ```sh
-OPENVAULT_DEVELOPMENT_TEAM=<YOUR_TEAM_ID> \
-  xcodegen generate --spec Config/project.yml --project .
+OPENVAULT_DEVELOPMENT_TEAM=<YOUR_TEAM_ID> xcodegen generate
 ```
 
 ### Local Signing Defaults (`.openvault.signing.local`)

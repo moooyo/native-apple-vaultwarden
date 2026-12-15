@@ -11,8 +11,6 @@ public enum NetworkingError: Error, Equatable, Sendable {
     case invalidPathComponent(String)
     /// An HTTP redirect (3xx) or unexpected response URL mismatch was blocked.
     case redirectBlocked
-    /// TLS SPKI SHA-256 certificate pinning verification failed.
-    case pinningFailed
     /// No valid access grant or matching session lease is available for the requested account.
     case accessTokenUnavailable
     /// The server rejected authentication (HTTP 401 or revoked refresh grant).
@@ -48,8 +46,6 @@ extension NetworkingError: LocalizedError {
             return "Invalid URL path component: \(LogRedaction.redact(component))"
         case .redirectBlocked:
             return "HTTP redirect was blocked."
-        case .pinningFailed:
-            return "TLS certificate pinning verification failed."
         case .accessTokenUnavailable:
             return "Access token is unavailable for the active session lease."
         case .unauthorized(let message):

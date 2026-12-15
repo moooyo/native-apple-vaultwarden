@@ -174,7 +174,7 @@ private struct Phase2MultiAccountHarness {
             return BitwardenAPIClient(
                 environment: env,
                 transport: HTTPTransport(
-                    pinnedSPKISHA256: env.pinnedSPKISHA256,
+                    environment: env,
                     baseConfiguration: sessionConfig
                 ),
                 authMiddleware: auth

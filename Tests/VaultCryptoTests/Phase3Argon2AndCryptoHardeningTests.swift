@@ -335,48 +335,7 @@ struct Phase3Argon2AndCryptoHardeningTests {
         }
     }
 
-    // MARK: - 6. PasswordProtectedExport Non-UUID Validation String Round-Trip
-
-    @Test("PasswordProtectedExport accepts non-UUID MAC-authenticated validation strings and rejects empty validation")
-    func passwordProtectedExportNonUUIDValidation() throws {
-        let password = "Export-NonUUID-Password-2026!"
-        let salt = "MDEyMzQ1Njc4OWFiY2RlZg=="
-        let iterations = 5_000
-        let kdf = KdfParameters.pbkdf2(iterations: iterations)
-        let payloadPlaintext = Data(#"{"encrypted":false,"folders":[],"items":[{"name":"Imported"}]}"#.utf8)
-
-        let masterKey = try KDF.deriveKey(password: password, rawSalt: Data(salt.utf8), parameters: kdf)
-        let exportKey = KeyStretch.stretchMasterKey(masterKey)
-        defer { exportKey.erase() }
-
-        let customValidation = try SymmetricCrypto.encrypt("bitwarden-custom-validation-check", using: exportKey).stringValue
-        let encryptedPayload = try SymmetricCrypto.encrypt(payloadPlaintext, using: exportKey).stringValue
-
-        let envelope: [String: Any] = [
-            "encrypted": true,
-            "passwordProtected": true,
-            "salt": salt,
-            "kdfType": 0,
-            "kdfIterations": iterations,
-            "encKeyValidation_DO_NOT_EDIT": customValidation,
-            "data": encryptedPayload,
-        ]
-        let envelopeData = try JSONSerialization.data(withJSONObject: envelope)
-
-        let decrypted = try PasswordProtectedExport.decrypt(envelopeData, password: password)
-        #expect(decrypted == payloadPlaintext)
-
-        // Empty validation plaintext must still be rejected.
-        let emptyValidation = try SymmetricCrypto.encrypt(Data(), using: exportKey).stringValue
-        var emptyEnv = envelope
-        emptyEnv["encKeyValidation_DO_NOT_EDIT"] = emptyValidation
-        let emptyEnvData = try JSONSerialization.data(withJSONObject: emptyEnv)
-        #expect(throws: PasswordProtectedExportError.authenticationFailed) {
-            _ = try PasswordProtectedExport.decrypt(emptyEnvData, password: password)
-        }
-    }
-
-    // MARK: - 7. EncString Validation & LogRedaction Caching
+    // MARK: - 6. EncString Validation & LogRedaction Caching
 
     @Test("EncString throwing initializer rejects missing required components")
     func encStringValidationInvariants() throws {

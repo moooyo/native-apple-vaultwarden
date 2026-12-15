@@ -57,8 +57,10 @@ final class AutoFillPasskeyCoordinator {
                 )
                 guard !Task.isCancelled else { return }
 
+                let normalizedRPID = BlindIndex.normalizeRPID(identity.relyingPartyIdentifier)
+                    ?? identity.relyingPartyIdentifier
                 await AutoFillDirectFillCoordinator.publishSavedPasskeyIdentityBestEffort(
-                    relyingParty: identity.relyingPartyIdentifier,
+                    relyingParty: normalizedRPID,
                     userName: identity.userName,
                     userHandle: identity.userHandle,
                     credentialID: output.credentialID,

@@ -45,17 +45,6 @@ private actor UIStubCoreService: VaultCoreServicing {
     var recordedSecrets: [String] = []
     var clearedHistoryAccountIDs: [String] = []
 
-    var importSummary = TransferImportSummary(
-        importedFolderCount: 2,
-        importedCipherCount: 14,
-        skippedCount: 0,
-        warnings: []
-    )
-    var importCalls: [(accountID: String, format: TransferImportFormat, password: String?, destinationFolderID: String?)] = []
-    var exportFileURL: URL = FileManager.default.temporaryDirectory
-        .appendingPathComponent("ui-stub-export-\(UUID().uuidString.lowercased()).json")
-    var exportCalls: [(accountID: String, masterPassword: String, format: TransferExportFormat, exportPassword: String?)] = []
-
     var createdDrafts: [CipherCreateInput] = []
     var patchedDeltas: [CipherPatch] = []
     var lastSavedSummary = CipherSummary(
@@ -276,46 +265,6 @@ private actor UIStubCoreService: VaultCoreServicing {
     func deleteSend(accountID: String, sendID: String) async throws {}
 
     // MARK: VaultToolsServicing
-
-    func previewImport(
-        accountID: String,
-        data: Data,
-        format: TransferImportFormat,
-        password: String?,
-        destinationFolderID: String?
-    ) async throws -> TransferImportPreview {
-        TransferImportPreview(itemCount: importSummary.importedCipherCount, folderCount: importSummary.importedFolderCount, skippedCount: importSummary.skippedCount)
-    }
-
-    func importVault(
-        accountID: String,
-        data: Data,
-        format: TransferImportFormat,
-        password: String?,
-        destinationFolderID: String?
-    ) async throws -> TransferImportSummary {
-        importCalls.append((accountID, format, password, destinationFolderID))
-        return importSummary
-    }
-
-    func exportVaultToFile(
-        accountID: String,
-        masterPassword: String,
-        format: TransferExportFormat,
-        exportPassword: String?
-    ) async throws -> TransferExportFile {
-        exportCalls.append((accountID, masterPassword, format, exportPassword))
-        let data = Data("{\"items\":[]}".utf8)
-        try data.write(to: exportFileURL)
-        return TransferExportFile(
-            fileURL: exportFileURL,
-            suggestedFileExtension: "json",
-            isEncrypted: format == .bitwardenEncryptedJSON,
-            excludedAttachmentsCount: 0,
-            excludedTrashCount: 1,
-            byteCount: data.count
-        )
-    }
 
     func generatorHistory(accountID: String) async throws -> [GeneratorHistoryItem] {
         historyItems
@@ -625,62 +574,6 @@ struct Phase4VaultUITests {
         await vm.clearHistory(accountID: "acct-ui-1")
         #expect(vm.history.isEmpty)
         #expect(await core.clearedHistoryAccountIDs == ["acct-ui-1"])
-    }
-
-    // MARK: - TransferViewModel
-
-    @Test("TransferViewModel enforces encrypted transfer passwords and scrubs secrets before suspension")
-    @MainActor
-    func transferViewModelValidationAndSecretScrubbing() async throws {
-        let core = UIStubCoreService()
-        let vm = TransferViewModel(core: core)
-
-        // Encrypted import without password must fail closed.
-        vm.selectedImportFormat = .bitwardenEncryptedJSON
-        vm.importPassword = ""
-        await #expect(throws: VaultCoreError.self) {
-            _ = try await vm.importVault(accountID: "acct-ui-1", data: Data("{}".utf8))
-        }
-        #expect(vm.errorMessage != nil)
-
-        // Valid encrypted import scrubs `importPassword` and records the summary.
-        vm.importPassword = "export-passphrase-123"
-        vm.destinationFolderID = "folder-imported"
-        let importResult = try await vm.importVault(accountID: "acct-ui-1", data: Data("{\"encrypted\":true}".utf8))
-        #expect(importResult.importedCipherCount == 14)
-        #expect(vm.importPassword.isEmpty)
-        #expect(vm.lastImportResult == importResult)
-        let importCalls = await core.importCalls
-        #expect(importCalls.count == 1)
-        #expect(importCalls.first?.password == "export-passphrase-123")
-        #expect(importCalls.first?.destinationFolderID == "folder-imported")
-
-        // Export requires master password; encrypted export also requires export password.
-        vm.selectedExportFormat = .bitwardenEncryptedJSON
-        vm.exportMasterPassword = ""
-        vm.exportEncryptionPassword = "enc"
-        await #expect(throws: VaultCoreError.self) {
-            _ = try await vm.exportVaultToFile(accountID: "acct-ui-1")
-        }
-        #expect(vm.exportEncryptionPassword.isEmpty)
-
-        vm.exportMasterPassword = "master-password"
-        vm.exportEncryptionPassword = ""
-        await #expect(throws: VaultCoreError.self) {
-            _ = try await vm.exportVaultToFile(accountID: "acct-ui-1")
-        }
-        #expect(vm.exportMasterPassword.isEmpty)
-
-        vm.exportMasterPassword = "master-password"
-        vm.exportEncryptionPassword = "file-password"
-        let exportedFile = try await vm.exportVaultToFile(accountID: "acct-ui-1")
-        #expect(exportedFile.suggestedFileExtension == "json")
-        #expect(vm.exportMasterPassword.isEmpty)
-        #expect(vm.exportEncryptionPassword.isEmpty)
-        #expect(vm.activeExportFile == exportedFile)
-
-        vm.releaseExportFile()
-        #expect(vm.activeExportFile == nil)
     }
 
     // MARK: - ItemEditViewModel Validation & CipherPatch Construction

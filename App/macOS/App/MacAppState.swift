@@ -81,15 +81,6 @@ extension VaultSortOrder {
     }
 }
 
-// MARK: - Transfer Sheet Mode
-
-enum MacTransferSheetMode: String, Identifiable {
-    case importVault
-    case exportVault
-
-    var id: String { rawValue }
-}
-
 // MARK: - Shared App Composition Root
 
 @MainActor
@@ -110,7 +101,6 @@ final class MacAppState {
     let codesModel: CodesViewModel
     let generatorModel: GeneratorViewModel
     let sendModel: SendWorkspaceViewModel
-    let transferModel: TransferViewModel
     let syncModel: SyncStatusViewModel
     let settingsModel: SettingsViewModel
     let hostCoordinator: HostSessionCoordinator
@@ -132,7 +122,6 @@ final class MacAppState {
     var sidebarSelection: MacSidebarDestination? = .allItems
     var isSearchPresented: Bool = false
     var activeEditModel: ItemEditViewModel?
-    var transferSheetMode: MacTransferSheetMode?
     var isPresentingAddAccountSheet: Bool = false
     var archivedCount: Int { overviewStore.archivedCount }
     var trashedCount: Int { overviewStore.trashedCount }
@@ -187,7 +176,6 @@ final class MacAppState {
         self.generatorModel = GeneratorViewModel(core: core)
         self.sendModel = SendWorkspaceViewModel(core: core)
         let syncModel = SyncStatusViewModel(core: core, dispatcher: eventDispatcher)
-        self.transferModel = TransferViewModel(core: core)
         self.syncModel = syncModel
         self.settingsModel = settingsModel
         self.hostCoordinator = HostSessionCoordinator(
@@ -447,7 +435,6 @@ final class MacAppState {
         vaultChangeTask = nil
         activeEditModel?.clear()
         activeEditModel = nil
-        transferSheetMode = nil
         isPresentingAddAccountSheet = false
         isSearchPresented = false
         commandCoordinator.clearTransientState()
@@ -463,7 +450,6 @@ final class MacAppState {
         generatorModel.clear()
         sendModel.stopObserving()
         sendModel.clear()
-        transferModel.clear()
         syncModel.clear()
         settingsModel.clearTransientSessionState()
     }

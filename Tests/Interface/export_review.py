@@ -33,7 +33,6 @@ EXPECTED_BOARDS: dict[str, list[str]] = {
         "iPhone-Generator",
         "iPhone-Send",
         "iPhone-Settings",
-        "iPhone-Transfer",
         "iPhone-Trash",
         "iPhone-AutoFill",
     ],

@@ -18,7 +18,6 @@ public struct SettingsScreen: View {
 
     let settingsModel: SettingsViewModel
     let syncModel: SyncStatusViewModel
-    let transferModel: TransferViewModel
     let sessionModel: AppSessionViewModel
     let account: AccountInfo
     let folders: [FolderSummary]
@@ -50,7 +49,6 @@ public struct SettingsScreen: View {
     public init(
         settingsModel: SettingsViewModel,
         syncModel: SyncStatusViewModel,
-        transferModel: TransferViewModel,
         sessionModel: AppSessionViewModel,
         account: AccountInfo,
         folders: [FolderSummary],
@@ -63,7 +61,6 @@ public struct SettingsScreen: View {
     ) {
         self.settingsModel = settingsModel
         self.syncModel = syncModel
-        self.transferModel = transferModel
         self.sessionModel = sessionModel
         self.account = account
         self.folders = folders
@@ -82,7 +79,6 @@ public struct SettingsScreen: View {
         case autoFill
         case display
         case folders
-        case transfer
         case syncStatus
         case about
 
@@ -435,14 +431,6 @@ public struct SettingsScreen: View {
                         onRenameFolder: onRenameFolder,
                         onDeleteFolder: onDeleteFolder
                     )
-                case .transfer:
-                    TransferScreen(
-                        viewModel: transferModel,
-                        accountID: account.id,
-                        folders: folders,
-                        accountEmail: account.email,
-                        itemCount: itemCount
-                    )
                 case .syncStatus:
                     SyncStatusScreen(viewModel: syncModel, accountID: account.id)
                 case .about:
@@ -469,8 +457,6 @@ public struct SettingsScreen: View {
             Label { Text("Display", bundle: .module) } icon: { Image(systemName: "paintbrush") }
         case .folders:
             Label { Text("Folders", bundle: .module) } icon: { Image(systemName: "folder") }
-        case .transfer:
-            Label { Text("Import & Export", bundle: .module) } icon: { Image(systemName: "arrow.up.arrow.down") }
         case .syncStatus:
             Label { Text("Sync Status", bundle: .module) } icon: { Image(systemName: "arrow.triangle.2.circlepath") }
         case .about:

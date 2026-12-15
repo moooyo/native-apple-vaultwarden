@@ -809,9 +809,8 @@ struct DeterministicSimulationTests {
                         let snapshot = try await db.snapshotBase(accountID: acctB.id, date: Date(timeIntervalSince1970: 1_700_000_000))
                         #expect(snapshot.ciphers.count == 12)
                     case 3:
-                        let exportSnap = try await db.loadPersonalExportSnapshot(accountID: acctB.id)
-                        #expect(exportSnap.activePersonalCipherRows.count == 12)
-                        #expect(exportSnap.folderRows.count == 1)
+                        let folderRows = try await db.folders(accountID: acctB.id)
+                        #expect(folderRows.count == 1)
                     default:
                         // Concurrent WAL read on Account A must see ONLY committed rows (never `a-uncommitted`).
                         let rowsA = try await db.ciphers(accountID: acctA.id, scope: .active)
@@ -1039,7 +1038,7 @@ struct DeterministicSimulationTests {
                 _ = try await db.snapshotBase(accountID: "acct-a", date: Date())
             }
             await #expect(throws: VaultStorageError.suspended) {
-                _ = try await db.loadPersonalExportSnapshot(accountID: "acct-a")
+                _ = try await db.folders(accountID: "acct-a")
             }
             await #expect(throws: VaultStorageError.suspended) {
                 try await db.inTransaction { _ in 1 }

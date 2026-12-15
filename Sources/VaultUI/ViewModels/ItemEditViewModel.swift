@@ -140,6 +140,7 @@ public final class ItemEditViewModel {
     public private(set) var isPasswordRedacted: Bool = false
     public private(set) var isTOTPRedacted: Bool = false
     public private(set) var isCardCodeRedacted: Bool = false
+    public private(set) var isSSHPrivateKeyRedacted: Bool = false
 
     public private(set) var hasRepromptPassword: Bool = false
 
@@ -308,6 +309,7 @@ public final class ItemEditViewModel {
         self.identityPostalCode = existing.identity?.postalCode ?? ""
         self.identityCountry = existing.identity?.country ?? ""
 
+        self.isSSHPrivateKeyRedacted = existing.sshKey?.privateKey.isRedacted ?? false
         self.sshPrivateKey = existing.sshKey?.privateKey.stringValue ?? ""
         self.sshPublicKey = existing.sshKey?.publicKey ?? ""
         self.sshKeyFingerprint = existing.sshKey?.keyFingerprint ?? ""
@@ -386,13 +388,20 @@ public final class ItemEditViewModel {
             }
 
         case .sshKey:
-            let ssh = PlaintextSshKey(
-                privateKey: nonEmptyTrimmed(sshPrivateKey),
-                publicKey: nonEmptyTrimmed(sshPublicKey),
-                keyFingerprint: nonEmptyTrimmed(sshKeyFingerprint)
-            )
-            guard ssh.isComplete else {
-                throw ValidationError.incompleteSSHKey
+            if isSSHPrivateKeyRedacted || !canViewPassword {
+                guard nonEmptyTrimmed(sshPublicKey) != nil,
+                      nonEmptyTrimmed(sshKeyFingerprint) != nil else {
+                    throw ValidationError.incompleteSSHKey
+                }
+            } else {
+                let ssh = PlaintextSshKey(
+                    privateKey: nonEmptyTrimmed(sshPrivateKey),
+                    publicKey: nonEmptyTrimmed(sshPublicKey),
+                    keyFingerprint: nonEmptyTrimmed(sshKeyFingerprint)
+                )
+                guard ssh.isComplete else {
+                    throw ValidationError.incompleteSSHKey
+                }
             }
 
         case .secureNote, .card, .identity:
@@ -585,7 +594,9 @@ public final class ItemEditViewModel {
             )
         case .sshKey:
             patch.sshKey = SSHKeyPatch(
-                privateKey: secretPatch(nonEmptyTrimmed(sshPrivateKey)),
+                privateKey: (isSSHPrivateKeyRedacted || !canViewPassword)
+                    ? .unchanged
+                    : secretPatch(nonEmptyTrimmed(sshPrivateKey)),
                 publicKey: secretPatch(nonEmptyTrimmed(sshPublicKey)),
                 keyFingerprint: secretPatch(nonEmptyTrimmed(sshKeyFingerprint))
             )
@@ -721,6 +732,7 @@ public final class ItemEditViewModel {
         identityState = ""
         identityPostalCode = ""
         identityCountry = ""
+        isSSHPrivateKeyRedacted = false
         sshPrivateKey = ""
         sshPublicKey = ""
         sshKeyFingerprint = ""

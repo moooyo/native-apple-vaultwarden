@@ -106,11 +106,7 @@ extension VaultContainer {
             serverURL: serverURL,
             identityURL: identityURL,
             apiURL: apiURL,
-            pinnedSPKISHA256Strings: homelab?.pinnedSPKISHA256 ?? [],
-            customRootCADER: homelab?.customRootCADER ?? [],
-            customHeaders: homelab?.customHeaders ?? [:],
-            clientCertificatePKCS12: homelab?.clientCertificatePKCS12 ?? nil,
-            clientCertificatePassword: homelab?.clientCertificatePassword ?? nil
+            customHeaders: homelab?.customHeaders ?? [:]
         )
     }
 

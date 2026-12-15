@@ -109,7 +109,6 @@ extension SyncEngine {
         case .offline,
              .accessTokenUnavailable,
              .unauthorized,
-             .pinningFailed,
              .redirectBlocked,
              .invalidServerURL,
              .insecureScheme,

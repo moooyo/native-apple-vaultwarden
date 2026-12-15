@@ -212,13 +212,15 @@ struct IOSTypeFilterStrip: View {
                         && vaultListModel.organizationFilter == nil
                         && vaultListModel.collectionFilter == nil
                 ) {
-                    vaultListModel.typeFilter = nil
-                    vaultListModel.favoritesOnly = false
-                    vaultListModel.codesOnly = false
-                    vaultListModel.folderFilter = nil
-                    vaultListModel.unfiledOnly = false
-                    vaultListModel.organizationFilter = nil
-                    vaultListModel.collectionFilter = nil
+                    vaultListModel.applyFilters(
+                        typeFilter: nil,
+                        folderFilter: nil,
+                        unfiledOnly: false,
+                        favoritesOnly: false,
+                        codesOnly: false,
+                        organizationFilter: nil,
+                        collectionFilter: nil
+                    )
                     onChipChanged()
                 }
 
@@ -229,9 +231,15 @@ struct IOSTypeFilterStrip: View {
                     isSelected: vaultListModel.favoritesOnly
                 ) {
                     let next = !vaultListModel.favoritesOnly
-                    vaultListModel.typeFilter = nil
-                    vaultListModel.codesOnly = false
-                    vaultListModel.favoritesOnly = next
+                    vaultListModel.applyFilters(
+                        typeFilter: nil,
+                        folderFilter: vaultListModel.folderFilter,
+                        unfiledOnly: vaultListModel.unfiledOnly,
+                        favoritesOnly: next,
+                        codesOnly: false,
+                        organizationFilter: vaultListModel.organizationFilter,
+                        collectionFilter: vaultListModel.collectionFilter
+                    )
                     onChipChanged()
                 }
 
@@ -251,9 +259,15 @@ struct IOSTypeFilterStrip: View {
                     isSelected: vaultListModel.codesOnly
                 ) {
                     let next = !vaultListModel.codesOnly
-                    vaultListModel.typeFilter = nil
-                    vaultListModel.favoritesOnly = false
-                    vaultListModel.codesOnly = next
+                    vaultListModel.applyFilters(
+                        typeFilter: nil,
+                        folderFilter: vaultListModel.folderFilter,
+                        unfiledOnly: vaultListModel.unfiledOnly,
+                        favoritesOnly: false,
+                        codesOnly: next,
+                        organizationFilter: vaultListModel.organizationFilter,
+                        collectionFilter: vaultListModel.collectionFilter
+                    )
                     onChipChanged()
                 }
 
@@ -300,9 +314,15 @@ struct IOSTypeFilterStrip: View {
 
     private func toggle(_ type: CipherType) {
         let next: CipherType? = (vaultListModel.typeFilter == type) ? nil : type
-        vaultListModel.favoritesOnly = false
-        vaultListModel.codesOnly = false
-        vaultListModel.typeFilter = next
+        vaultListModel.applyFilters(
+            typeFilter: next,
+            folderFilter: vaultListModel.folderFilter,
+            unfiledOnly: vaultListModel.unfiledOnly,
+            favoritesOnly: false,
+            codesOnly: false,
+            organizationFilter: vaultListModel.organizationFilter,
+            collectionFilter: vaultListModel.collectionFilter
+        )
         onChipChanged()
     }
 

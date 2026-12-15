@@ -326,7 +326,7 @@ extension SettingsScreen {
                 .foregroundStyle(VaultTokens.Colors.weak)
             } else {
                 Text(
-                    "Optional overrides for split-host Bitwarden, Cloudflare Access headers, custom Root CA, SPKI pins, or mTLS client certificates.",
+                    "Optional overrides for split-host Bitwarden or custom HTTP headers (such as Cloudflare Access).",
                     bundle: .module
                 )
             }
@@ -334,20 +334,10 @@ extension SettingsScreen {
     }
 
     private func homelabSummaryText(_ config: HomelabNetworkConfig) -> String {
-        var parts: [String] = []
-        if !config.pinnedSPKISHA256.isEmpty {
-            parts.append("\(config.pinnedSPKISHA256.count) SPKI pin(s)")
+        guard !config.customHeaderNames.isEmpty else {
+            return "Default endpoints & headers"
         }
-        if !config.customRootCADER.isEmpty {
-            parts.append("\(config.customRootCADER.count) Root CA(s)")
-        }
-        if !config.customHeaderNames.isEmpty {
-            parts.append("Headers: \(config.customHeaderNames.joined(separator: ", "))")
-        }
-        if config.hasClientCertificate {
-            parts.append("mTLS client cert")
-        }
-        return parts.isEmpty ? "Default TLS & endpoints" : parts.joined(separator: " · ")
+        return "Headers: \(config.customHeaderNames.joined(separator: ", "))"
     }
 
     // MARK: - Security Section
@@ -899,22 +889,6 @@ extension SettingsScreen {
                     } icon: {
                         Image(systemName: "folder")
                     }
-                }
-            }
-
-            NavigationLink {
-                TransferScreen(
-                    viewModel: transferModel,
-                    accountID: account.id,
-                    folders: folders,
-                    accountEmail: account.email,
-                    itemCount: itemCount
-                )
-            } label: {
-                Label {
-                    Text("Import & Export", bundle: .module)
-                } icon: {
-                    Image(systemName: "arrow.up.arrow.down")
                 }
             }
 

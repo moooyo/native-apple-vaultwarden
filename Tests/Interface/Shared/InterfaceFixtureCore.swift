@@ -725,6 +725,60 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
         return summary(from: entry)
     }
 
+    public func updateCipherCollections(
+        accountID: String,
+        cipherID: String,
+        collectionIDs: [String],
+        repromptPassword: String?
+    ) async throws -> CipherSummary {
+        _ = repromptPassword
+        guard var existing = ciphers[cipherID], existing.accountID == accountID else {
+            throw VaultCoreError.storage("Item not found.")
+        }
+        existing.cipher.collectionIDs = collectionIDs
+        existing.cipher.revisionDate = Date()
+        ciphers[cipherID] = existing
+        emit(.vaultChanged(accountID: accountID))
+        return summary(from: existing)
+    }
+
+    public func cloneCipher(
+        accountID: String,
+        cipherID: String,
+        repromptPassword: String?
+    ) async throws -> CipherSummary {
+        _ = repromptPassword
+        guard let existing = ciphers[cipherID], existing.accountID == accountID else {
+            throw VaultCoreError.storage("Item not found.")
+        }
+        let clonedID = "cipher-\(UUID().uuidString.prefix(8))"
+        var cloned = existing.cipher
+        cloned.id = clonedID
+        cloned.name = "\(existing.cipher.name) - Clone"
+        cloned.revisionDate = Date()
+        let entry = StoredCipher(accountID: accountID, cipher: cloned)
+        ciphers[clonedID] = entry
+        emit(.vaultChanged(accountID: accountID))
+        return summary(from: entry)
+    }
+
+    public func deletePasskey(
+        accountID: String,
+        cipherID: String,
+        credentialID: String,
+        repromptPassword: String?
+    ) async throws -> CipherDetailView {
+        _ = repromptPassword
+        guard var existing = ciphers[cipherID], existing.accountID == accountID else {
+            throw VaultCoreError.storage("Item not found.")
+        }
+        existing.cipher.login?.passkeys.removeAll { $0.credentialID == credentialID }
+        existing.cipher.revisionDate = Date()
+        ciphers[cipherID] = existing
+        emit(.vaultChanged(accountID: accountID))
+        return CipherDetailView(redacting: existing.cipher, id: cipherID)
+    }
+
     public func trashCipher(accountID: String, cipherID: String) async throws {
         guard var entry = ciphers[cipherID] else { return }
         entry.cipher.deletedDate = Date()
@@ -1018,60 +1072,7 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
         sends.removeAll { $0.id == sendID }
     }
 
-    // MARK: - Transfer, Audit, Generator, SSH
-
-    public func importVault(
-        accountID: String,
-        data: Data,
-        format: TransferImportFormat,
-        password: String?,
-        destinationFolderID: String?
-    ) async throws -> TransferImportSummary {
-        let parsed = try TransferEngine.importData(
-            data,
-            format: format,
-            password: password,
-            destinationFolderID: destinationFolderID
-        )
-        return TransferImportSummary(
-            importedFolderCount: parsed.folders.count,
-            importedCipherCount: parsed.ciphers.count,
-            skippedCount: parsed.skippedCount,
-            warnings: parsed.warnings
-        )
-    }
-
-    public func exportVaultToFile(
-        accountID: String,
-        masterPassword: String,
-        format: TransferExportFormat,
-        exportPassword: String?
-    ) async throws -> TransferExportFile {
-        guard masterPassword != "wrong" else {
-            throw VaultCoreError.invalidCredentials
-        }
-        let plainFolders = folders.map { PlaintextFolder(id: $0.id, name: $0.name, revisionDate: $0.revisionDate) }
-        let payload = try TransferEngine.exportVault(
-            ciphers: ciphers.values.filter { $0.accountID == accountID }.map(\.cipher),
-            folders: plainFolders,
-            format: format,
-            password: exportPassword
-        )
-        let id = UUID()
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("fixture-export-\(id.uuidString.lowercased()).\(payload.suggestedFileExtension)")
-        try payload.data.write(to: url)
-        return TransferExportFile(
-            id: id,
-            fileURL: url,
-            suggestedFileExtension: payload.suggestedFileExtension,
-            isEncrypted: payload.isEncrypted,
-            excludedAttachmentsCount: payload.excludedAttachmentsCount,
-            excludedTrashCount: payload.excludedTrashCount,
-            excludedUnsupportedTypesCount: payload.excludedUnsupportedTypesCount,
-            byteCount: payload.data.count
-        )
-    }
+    // MARK: - Generator, Policy, Custom Headers, Account Security, SSH
 
     public func generatorHistory(accountID: String) async throws -> [GeneratorHistoryItem] { history }
 
@@ -1084,6 +1085,7 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
     }
 
     private var corePolicy = CorePolicySnapshot()
+    private var homelabConfigs: [String: HomelabNetworkConfig] = [:]
 
     public func setAutoFillIndependentBiometric(_ enabled: Bool, accountID: String?) async throws {
         _ = accountID
@@ -1101,7 +1103,72 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
         if let v = patch.sshAgentEnabled { corePolicy.sshAgentEnabled = v }
         if let v = patch.sshAgentUseCompatPath { corePolicy.sshAgentUseCompatPath = v }
         if let v = patch.sshApprovalPolicy { corePolicy.sshApprovalPolicy = v }
+        if let v = patch.autoLockPolicyJSON { corePolicy.autoLockPolicyJSON = v }
         return corePolicy
+    }
+
+    public func homelabNetworkConfig(accountID: String) async throws -> HomelabNetworkConfig {
+        homelabConfigs[accountID] ?? HomelabNetworkConfig()
+    }
+
+    public func updateHomelabNetworkConfig(
+        accountID: String,
+        patch: HomelabNetworkConfigPatch
+    ) async throws -> HomelabNetworkConfig {
+        var config = homelabConfigs[accountID] ?? HomelabNetworkConfig()
+        if let headers = patch.customHeaders {
+            config = HomelabNetworkConfig(customHeaderNames: headers.keys.sorted())
+        }
+        homelabConfigs[accountID] = config
+        return config
+    }
+
+    public func twoFactorProviderStatuses(accountID: String) async throws -> [TwoFactorProviderStatus] {
+        []
+    }
+
+    public func beginAuthenticatorTwoFactorSetup(
+        accountID: String,
+        masterPassword: String
+    ) async throws -> AuthenticatorTwoFactorSetup {
+        throw VaultCoreError.invalidInput("Unavailable in fixture.")
+    }
+
+    public func enableAuthenticatorTwoFactor(
+        accountID: String,
+        masterPassword: String,
+        secretKey: String,
+        verificationCode: String
+    ) async throws {}
+
+    public func disableTwoFactorProvider(
+        accountID: String,
+        provider: TwoFactorProvider,
+        masterPassword: String
+    ) async throws {}
+
+    public func twoFactorRecoveryCode(
+        accountID: String,
+        masterPassword: String
+    ) async throws -> TwoFactorRecoveryCode {
+        throw VaultCoreError.invalidInput("Unavailable in fixture.")
+    }
+
+    public func changeMasterPassword(
+        accountID: String,
+        currentPassword: String,
+        newPassword: String,
+        hint: String?
+    ) async throws -> AccountCredentialChangeResult {
+        throw VaultCoreError.invalidInput("Unavailable in fixture.")
+    }
+
+    public func changeKDF(
+        accountID: String,
+        masterPassword: String,
+        newParameters: KdfParameters
+    ) async throws -> AccountCredentialChangeResult {
+        throw VaultCoreError.invalidInput("Unavailable in fixture.")
     }
 
     public func sshAgentStatus() async -> SSHAgentStatus { sshStatus }

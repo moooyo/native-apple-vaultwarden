@@ -369,7 +369,7 @@ extension BitwardenAPIClient {
             let (data, response) = try await transport.uploadFile(
                 request,
                 fileURL: fileURL,
-                applyServerPin: isSameOrigin
+                applyCustomHeaders: isSameOrigin
             )
             try validateHTTPStatus(response, data: data)
         }
@@ -481,7 +481,7 @@ extension BitwardenAPIClient {
             let (data, response) = try await transport.uploadFile(
                 request,
                 fileURL: fileURL,
-                applyServerPin: isSameOrigin
+                applyCustomHeaders: isSameOrigin
             )
             try validateHTTPStatus(response, data: data)
         }
@@ -520,7 +520,7 @@ extension BitwardenAPIClient {
         let response = try await transport.downloadToFile(
             request,
             destinationURL: destinationURL,
-            applyServerPin: isSameOrigin,
+            applyCustomHeaders: isSameOrigin,
             maximumResponseBytes: maximumBytes
         )
         try validateHTTPStatus(response, data: Data())

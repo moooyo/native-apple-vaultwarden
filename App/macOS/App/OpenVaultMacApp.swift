@@ -185,20 +185,6 @@ private struct OpenVaultCommands: Commands {
                 appState.createSendTrigger &+= 1
             }
             .disabled(!appState.sessionModel.phase.isUnlocked)
-
-            Divider()
-
-            Button("Import…") {
-                revealMainWindow()
-                appState.transferSheetMode = .importVault
-            }
-            .disabled(!appState.sessionModel.phase.isUnlocked)
-
-            Button("Export…") {
-                revealMainWindow()
-                appState.transferSheetMode = .exportVault
-            }
-            .disabled(!appState.sessionModel.phase.isUnlocked)
         }
 
         CommandMenu("Vault") {
@@ -713,7 +699,6 @@ private struct MacSettingsHostView: View {
                 SettingsScreen(
                     settingsModel: appState.settingsModel,
                     syncModel: appState.syncModel,
-                    transferModel: appState.transferModel,
                     sessionModel: appState.sessionModel,
                     account: account,
                     folders: appState.vaultListModel.folders,

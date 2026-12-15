@@ -53,45 +53,6 @@ final class MacPlatformBridge: PlatformBridge {
         clipboard.clearIfOwned()
     }
 
-    func pickImportFile() async throws -> (data: Data, fileName: String)? {
-        let startGeneration = contentGenerationProvider?()
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        panel.allowedContentTypes = [.json, .commaSeparatedText, .plainText, .data]
-        panel.prompt = localized("Import")
-
-        let response = await presentPanel(panel)
-        guard response == .OK,
-              contentGenerationProvider?() == startGeneration,
-              let url = panel.url else {
-            return nil
-        }
-
-        let accessed = url.startAccessingSecurityScopedResource()
-        defer {
-            if accessed {
-                url.stopAccessingSecurityScopedResource()
-            }
-        }
-
-        let resourceValues = try url.resourceValues(forKeys: [.fileSizeKey])
-        if let fileSize = resourceValues.fileSize, fileSize > 32 * 1024 * 1024 {
-            throw NSError(
-                domain: "OpenVault.Transfer",
-                code: 1,
-                userInfo: [NSLocalizedDescriptionKey: localized("Import file exceeds the 32 MiB size limit.")]
-            )
-        }
-
-        let data = try Data(contentsOf: url)
-        guard contentGenerationProvider?() == startGeneration else {
-            return nil
-        }
-        return (data: data, fileName: url.lastPathComponent)
-    }
-
     func saveExportFile(_ data: Data, suggestedName: String) async throws -> Bool {
         let startGeneration = contentGenerationProvider?()
         let panel = NSSavePanel()
@@ -120,38 +81,6 @@ final class MacPlatformBridge: PlatformBridge {
         }
 
         try Self.writePrivateFile(data, to: url)
-        return true
-    }
-
-    func saveExportFile(at sourceURL: URL, suggestedName: String) async throws -> Bool {
-        let startGeneration = contentGenerationProvider?()
-        let panel = NSSavePanel()
-        panel.nameFieldStringValue = suggestedName
-        panel.canCreateDirectories = true
-        panel.isExtensionHidden = false
-        panel.prompt = localized("Export")
-
-        let ext = (suggestedName as NSString).pathExtension
-        if !ext.isEmpty, let contentType = UTType(filenameExtension: ext) {
-            panel.allowedContentTypes = [contentType]
-        }
-
-        let response = await presentPanel(panel)
-        guard response == .OK,
-              !Task.isCancelled,
-              contentGenerationProvider?() == startGeneration,
-              let url = panel.url else {
-            return false
-        }
-
-        let accessed = url.startAccessingSecurityScopedResource()
-        defer {
-            if accessed {
-                url.stopAccessingSecurityScopedResource()
-            }
-        }
-
-        try TransferFileHandoff.copyToPrivateFile(from: sourceURL, to: url)
         return true
     }
 

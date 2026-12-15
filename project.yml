@@ -1,5 +1,5 @@
 # Unified signed-only XcodeGen specification for OpenVault (macOS, iOS, iPadOS).
-# Generate: xcodegen generate --spec Config/project.yml --project .
+# Generate: xcodegen generate
 name: OpenVault
 
 options:
@@ -34,9 +34,9 @@ targetTemplates:
   AutoFillExtensionBase:
     type: app-extension
     sources:
-      - path: ../App/AutoFill
+      - path: App/AutoFill
         excludes: [Info-AutoFill-iOS.plist, Info-AutoFill-macOS.plist]
-      - path: ../App/Resources/PrivacyInfo.xcprivacy
+      - path: App/Resources/PrivacyInfo.xcprivacy
     dependencies:
       - {package: OpenVault, product: VaultAutoFillEngine}
       - {package: OpenVault, product: VaultDesignSystem}
@@ -62,9 +62,9 @@ targets:
     platform: macOS
     deploymentTarget: "26.0"
     sources:
-      - path: ../App/macOS/App
+      - path: App/macOS/App
         excludes: [Info-macOS.plist]
-      - path: ../App/Resources
+      - path: App/Resources
     dependencies:
       - {package: OpenVault, product: VaultDesignSystem}
       - {package: OpenVault, product: VaultUI}
@@ -107,9 +107,9 @@ targets:
     platform: iOS
     deploymentTarget: "26.0"
     sources:
-      - path: ../App/iOS/App
+      - path: App/iOS/App
         excludes: [Info-iOS.plist]
-      - path: ../App/Resources
+      - path: App/Resources
     dependencies:
       - {package: OpenVault, product: VaultDesignSystem}
       - {package: OpenVault, product: VaultUI}

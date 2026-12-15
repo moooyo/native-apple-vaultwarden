@@ -155,7 +155,7 @@ final class AutoFillPickerCoordinator {
                         kind: self.currentKindFilter
                     )
                 } else {
-                    let allMatches = try await reader.searchCandidates(query: trimmed, limit: 100)
+                    let allMatches = try await reader.searchCandidates(query: trimmed, limit: 25)
                     let activeRequestedRPID = self.activePasskeyRPID()
                     if let currentKindFilter = self.currentKindFilter {
                         list = allMatches.filter { candidate in

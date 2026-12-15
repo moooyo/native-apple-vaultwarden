@@ -70,7 +70,7 @@ struct AutoFillPickerView: View {
             if activeSearchQuery != trimmed {
                 return []
             }
-            return Array(candidates.prefix(4))
+            return Array(candidates.prefix(25))
         }
         return candidates
     }
