@@ -632,24 +632,20 @@ struct IOSHiddenItemsView: View {
     }
 
     private func trashedSubtitle(for summary: CipherSummary) -> String {
-        let effectiveDate = summary.deletedDate ?? summary.revisionDate
-        let dateText = effectiveDate.formatted(.dateTime.month(.abbreviated).day().locale(locale))
-        if let folderID = summary.folderID,
-           let folderName = folders.first(where: { $0.id == folderID })?.name {
-            return IOSLocalized.text("Deleted \(dateText) · Was in \(folderName)", locale: locale)
-        }
-        return IOSLocalized.text("Deleted \(dateText)", locale: locale)
+        let folderNamesByID = Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0.name) })
+        return VaultFeedbackFormatter.hiddenSubtitle(
+            for: summary,
+            folderNamesByID: folderNamesByID,
+            locale: locale
+        ) ?? ""
     }
 
     private func restoreMessage(for summary: CipherSummary?) -> String {
-        if let folderID = summary?.folderID,
-           let folderName = folders.first(where: { $0.id == folderID })?.name {
-            return IOSLocalized.text("Restored to \"\(folderName)\"", locale: locale)
-        }
-        if let name = summary?.name, !name.isEmpty {
-            return IOSLocalized.text("Restored \"\(name)\"", locale: locale)
-        }
-        return IOSLocalized.text("Restored item", locale: locale)
+        VaultFeedbackFormatter.restoreToast(
+            for: summary,
+            folders: folders,
+            locale: locale
+        )
     }
 
     private func reloadHiddenLists() async {

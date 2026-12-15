@@ -9,7 +9,7 @@ import VaultPrimitives
 @MainActor
 final class OpenVaultAppDelegate: NSObject, NSApplicationDelegate {
     weak var clipboard: MacClipboard?
-    weak var timeoutMonitor: MacSessionTimeoutMonitor?
+    weak var activityAdapter: MacSystemActivityAdapter?
     weak var globalHotKeyManager: MacGlobalHotKeyManager?
     var compositionRoot: MacCompositionRoot?
 
@@ -22,7 +22,7 @@ final class OpenVaultAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         clipboard?.clearIfOwned()
-        timeoutMonitor?.stop()
+        activityAdapter?.stop()
         globalHotKeyManager?.unregister()
 
         guard let compositionRoot else { return }
@@ -174,8 +174,7 @@ private struct OpenVaultCommands: Commands {
 
             Button("New Folder") {
                 revealMainWindow()
-                appState.newFolderName = ""
-                appState.isPresentingNewFolderAlert = true
+                appState.commandCoordinator.presentCreateFolder()
             }
             .keyboardShortcut("n", modifiers: [.shift, .command])
             .disabled(!appState.sessionModel.phase.isUnlocked)

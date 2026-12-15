@@ -595,36 +595,21 @@ struct TransferAuditSyncSettingsViewModelTests {
         #expect(sshStatus.useBitwardenCompatPath == true)
         #expect(vm.sshAgentStatus == sshStatus)
 
-        // Monotonic ContinuousClock per-account session timeout deadlines
-        let t0 = ContinuousClock().now
+        // Auto-lock policy predicates (monotonic deadlines now owned by SessionTimeoutCoordinator)
         vm.autoLockPolicy = .minutes(5)
-        let deadline1 = vm.recordActivity(for: "acct-1", at: t0)
-        #expect(deadline1 == t0.advanced(by: .seconds(300)))
-        #expect(vm.isSessionExpired(for: "acct-1", at: t0.advanced(by: .seconds(299))) == false)
-        #expect(vm.remainingTime(for: "acct-1", at: t0.advanced(by: .seconds(200))) == .seconds(100))
-        #expect(vm.isSessionExpired(for: "acct-1", at: t0.advanced(by: .seconds(300))) == true)
-        #expect(vm.remainingTime(for: "acct-1", at: t0.advanced(by: .seconds(350))) == .zero)
+        #expect(vm.timeoutDuration() == .seconds(300))
 
-        // Per-account isolation: acct-2 recorded later is still active when acct-1 expires
-        _ = vm.recordActivity(for: "acct-2", at: t0.advanced(by: .seconds(120)))
-        #expect(vm.isSessionExpired(for: "acct-1", at: t0.advanced(by: .seconds(300))) == true)
-        #expect(vm.isSessionExpired(for: "acct-2", at: t0.advanced(by: .seconds(300))) == false)
-
-        // .immediately expires at t0 and triggers on background/sleep/screenLock/restart
         vm.autoLockPolicy = .immediately
-        _ = vm.recordActivity(for: "acct-1", at: t0)
-        #expect(vm.isSessionExpired(for: "acct-1", at: t0) == true)
+        #expect(vm.timeoutDuration() == .zero)
         #expect(vm.shouldTriggerTimeout(for: .background) == true)
 
-        // Event-driven policies have no timer deadline
         vm.autoLockPolicy = .onSleep
-        #expect(vm.recordActivity(for: "acct-1", at: t0) == nil)
-        #expect(vm.isSessionExpired(for: "acct-1", at: t0.advanced(by: .seconds(10_000))) == false)
+        #expect(vm.timeoutDuration() == nil)
         #expect(vm.shouldTriggerTimeout(for: .sleep) == true)
         #expect(vm.shouldTriggerTimeout(for: .screenLock) == false)
 
         vm.autoLockPolicy = .never
-        #expect(vm.timeoutDeadline(from: t0) == nil)
+        #expect(vm.timeoutDuration() == nil)
         #expect(vm.shouldTriggerTimeout(for: .sleep) == false)
 
         // Dedicated lockOnSleepOrScreenLock toggle drives shouldLock(for:) (§7.11)
@@ -748,16 +733,26 @@ struct TransferAuditSyncSettingsViewModelTests {
         _ = try? await exportTask.value
         #expect(transferVM.activeExportFile == nil)
 
-        // 2. SettingsViewModel changing autoLockPolicy clears stale deadlines
+        // 2. SessionTimeoutCoordinator clears stale deadlines when SettingsViewModel changes autoLockPolicy
+        let dispatcher = VaultEventDispatcher(core: mock)
+        let sessionVM = AppSessionViewModel(core: mock, dispatcher: dispatcher)
         let defaults = UserDefaults(suiteName: "SettingsPolicyChange-\(UUID().uuidString)")!
-        let settingsVM = SettingsViewModel(core: mock, defaults: defaults)
+        let settingsVM = SettingsViewModel(core: mock, defaults: defaults, dispatcher: dispatcher)
+        let timeoutCoord = SessionTimeoutCoordinator(
+            sessionModel: sessionVM,
+            settingsModel: settingsVM,
+            dispatcher: dispatcher,
+            mode: .deadlineSleep
+        )
+        timeoutCoord.start()
+        defer { timeoutCoord.stop() }
         let t0 = ContinuousClock.now
         settingsVM.autoLockPolicy = .minutes(1)
-        settingsVM.recordActivity(for: "acct-1", at: t0)
-        #expect(settingsVM.isSessionExpired(for: "acct-1", at: t0.advanced(by: .seconds(120))) == true)
+        timeoutCoord.recordActivity(for: "acct-1", at: t0)
+        #expect(timeoutCoord.isSessionExpired(for: "acct-1", at: t0.advanced(by: .seconds(120))) == true)
         settingsVM.autoLockPolicy = .never
-        #expect(settingsVM.timeoutDeadline(for: "acct-1") == nil)
-        #expect(settingsVM.isSessionExpired(for: "acct-1", at: t0.advanced(by: .seconds(120))) == false)
+        #expect(timeoutCoord.deadline(for: "acct-1") == nil)
+        #expect(timeoutCoord.isSessionExpired(for: "acct-1", at: t0.advanced(by: .seconds(120))) == false)
 
         // 4. GeneratorViewModel clamps minDigits/minSymbols on length shrink, clears stale output on error, and wipes username state on clear()
         let genVM = GeneratorViewModel(core: mock)

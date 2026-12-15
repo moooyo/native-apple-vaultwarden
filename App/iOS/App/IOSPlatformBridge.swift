@@ -56,6 +56,10 @@ final class IOSPlatformBridge: PlatformBridge {
         clipboard.copyPlaintext(value)
     }
 
+    func clearClipboardIfOwned() {
+        clipboard.clearIfOwned()
+    }
+
     // MARK: - Biometrics
 
     // MARK: - Document Import / Export / Send Picker

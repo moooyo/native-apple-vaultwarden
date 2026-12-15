@@ -14,6 +14,9 @@ public protocol PlatformBridge: AnyObject, Sendable {
     /// Copies a non-secret share link or identifier.
     func copyPlaintext(_ value: String)
 
+    /// Clears the system clipboard only if it still holds a secret written by OpenVault.
+    func clearClipboardIfOwned()
+
     /// Whether this platform shell supports the local macOS SSH agent UI.
     var supportsSSHAgent: Bool { get }
 
@@ -58,6 +61,7 @@ public protocol PlatformBridge: AnyObject, Sendable {
 }
 
 public extension PlatformBridge {
+    func clearClipboardIfOwned() {}
     func saveExportFile(at sourceURL: URL, suggestedName: String) async throws -> Bool {
         _ = (sourceURL, suggestedName)
         throw VaultCoreError.invalidInput("File export handoff is unavailable on this platform.")

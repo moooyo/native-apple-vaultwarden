@@ -39,10 +39,13 @@ struct IOSVaultTab: View {
     let settingsModel: SettingsViewModel
     @Bindable var vaultListModel: VaultListViewModel
     let syncModel: SyncStatusViewModel
+    let commandCoordinator: WorkspaceCommandCoordinator
     var forcedTitleKey: LocalizedStringKey? = nil
     var forcedVerbatimTitle: String? = nil
     var pendingCompactHiddenRoute: Binding<VaultScope?> = .constant(nil)
     var editCommandTrigger: Int = 0
+    var deletedFolderID: String? = nil
+    var permanentlyDeletedCipherIDs: Set<String> = []
     var onSwitchToVaultTab: (() -> Void)? = nil
     let onOpenSettings: () -> Void
     let onActivity: () -> Void
@@ -50,7 +53,6 @@ struct IOSVaultTab: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.platformBridge) private var platformBridge
     @Environment(\.locale) private var locale
     @Environment(\.vaultToastCoordinator) private var toastCoordinator
 
@@ -59,14 +61,6 @@ struct IOSVaultTab: View {
     @State private var navigationPath: [IOSVaultRoute] = []
     @State private var hasExplicitSelection: Bool = false
     @State private var editPresentation: IOSEditPresentation?
-    @State private var isCreatingFolder: Bool = false
-    @State private var newFolderName: String = ""
-    @State private var renamingFolder: FolderSummary?
-    @State private var renameFolderName: String = ""
-    @State private var deletingFolder: FolderSummary?
-    @State private var pendingPermanentDeleteCipherID: String?
-    @State private var pendingRepromptCopyCipher: CipherSummary?
-    @State private var copyHapticTrigger: Int = 0
     @State private var trashHapticTrigger: Int = 0
     @State private var chipHapticTrigger: Int = 0
     @State private var detailReloadToken: Int = 0
@@ -96,26 +90,16 @@ struct IOSVaultTab: View {
     }
 
     private func makeCreatePresentation(type: CipherType) -> IOSEditPresentation {
-        if let collectionID = vaultListModel.collectionFilter,
-           let collection = vaultListModel.collections.first(where: { $0.id == collectionID }),
-           !collection.readOnly {
-            return .create(
-                type: type,
-                folderID: nil,
-                organizationID: collection.organizationID,
-                collectionIDs: [collection.id]
-            )
-        }
-        if let orgID = vaultListModel.organizationFilter,
-           let defaultCollection = vaultListModel.collections(for: orgID).first(where: { !$0.readOnly }) {
-            return .create(
-                type: type,
-                folderID: nil,
-                organizationID: orgID,
-                collectionIDs: [defaultCollection.id]
-            )
-        }
-        return .create(type: type, folderID: vaultListModel.folderFilter)
+        let defaults = NewItemDefaults.resolve(
+            from: vaultListModel,
+            preferredType: type
+        )
+        return .create(
+            type: defaults.type,
+            folderID: defaults.folderID,
+            organizationID: defaults.organizationID,
+            collectionIDs: defaults.collectionIDs
+        )
     }
 
     var body: some View {
@@ -158,7 +142,6 @@ struct IOSVaultTab: View {
         } action: { newWidth in
             availableWidth = newWidth
         }
-        .vaultHaptic(.lightImpact, trigger: copyHapticTrigger)
         .vaultHaptic(.mediumImpact, trigger: trashHapticTrigger)
         .vaultHaptic(.selection, trigger: chipHapticTrigger)
         .task(id: reloadKey) {
@@ -230,152 +213,23 @@ struct IOSVaultTab: View {
             )
             .presentationSizing(.form)
         }
-        .alert("New Folder", isPresented: $isCreatingFolder) {
-            TextField("Folder name", text: $newFolderName)
-                .onSubmit {
-                    let name = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !name.isEmpty else { return }
-                    newFolderName = ""
-                    isCreatingFolder = false
-                    Task {
-                        _ = try? await vaultListModel.createFolder(accountID: account.id, name: name)
-                    }
-                }
-            Button("Save") {
-                let name = newFolderName
-                newFolderName = ""
-                Task {
-                    _ = try? await vaultListModel.createFolder(accountID: account.id, name: name)
-                }
-            }
-            .disabled(newFolderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            Button("Cancel", role: .cancel) {
-                newFolderName = ""
+        .onChange(of: deletedFolderID) { _, removedFolderID in
+            guard let removedFolderID else { return }
+            navigationPath.removeAll { route in
+                if case .folder(let id) = route { return id == removedFolderID }
+                return false
             }
         }
-        .alert(
-            "Rename Folder",
-            isPresented: Binding(
-                get: { renamingFolder != nil },
-                set: { if !$0 { renamingFolder = nil } }
-            )
-        ) {
-            TextField("Folder name", text: $renameFolderName)
-                .onSubmit {
-                    guard let folder = renamingFolder else { return }
-                    let updatedName = renameFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !updatedName.isEmpty else { return }
-                    renamingFolder = nil
-                    renameFolderName = ""
-                    Task {
-                        _ = try? await vaultListModel.renameFolder(
-                            accountID: account.id,
-                            folderID: folder.id,
-                            name: updatedName
-                        )
-                    }
-                }
-            Button("Save") {
-                guard let folder = renamingFolder else { return }
-                let updatedName = renameFolderName
-                renamingFolder = nil
-                renameFolderName = ""
-                Task {
-                    _ = try? await vaultListModel.renameFolder(
-                        accountID: account.id,
-                        folderID: folder.id,
-                        name: updatedName
-                    )
-                }
-            }
-            .disabled(renameFolderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            Button("Cancel", role: .cancel) {
-                renamingFolder = nil
-                renameFolderName = ""
-            }
-        }
-        .alert(
-            deletingFolder.map { Text("Delete \"\($0.name)\"?") } ?? Text("Delete Folder?"),
-            isPresented: Binding(
-                get: { deletingFolder != nil },
-                set: { if !$0 { deletingFolder = nil } }
-            )
-        ) {
-            Button("Delete Folder", role: .destructive) {
-                guard let folder = deletingFolder else { return }
-                deletingFolder = nil
-                navigationPath.removeAll { route in
-                    if case .folder(let id) = route { return id == folder.id }
+        .onChange(of: permanentlyDeletedCipherIDs) { _, deletedIDs in
+            guard !deletedIDs.isEmpty else { return }
+            navigationPath.removeAll { route in
+                switch route {
+                case .item(let id), .pinnedItem(let id):
+                    return deletedIDs.contains(id)
+                default:
                     return false
                 }
-                Task {
-                    do {
-                        try await vaultListModel.deleteFolder(accountID: account.id, folderID: folder.id)
-                        showResultToast(IOSLocalized.text("Deleted folder \"\(folder.name)\"", locale: locale))
-                    } catch {
-                        showResultToast(error.localizedDescription)
-                    }
-                }
             }
-            Button("Cancel", role: .cancel) {
-                deletingFolder = nil
-            }
-        } message: {
-            if let folder = deletingFolder {
-                Text("The \(folder.itemCount) item(s) in this folder will not be deleted and will move to Unfiled.")
-            }
-        }
-        .alert(
-            "Delete Item Permanently?",
-            isPresented: Binding(
-                get: { pendingPermanentDeleteCipherID != nil },
-                set: { if !$0 { pendingPermanentDeleteCipherID = nil } }
-            )
-        ) {
-            Button("Delete Permanently", role: .destructive) {
-                guard let targetID = pendingPermanentDeleteCipherID else { return }
-                pendingPermanentDeleteCipherID = nil
-                if !usesPadSplitLayout && !navigationPath.isEmpty {
-                    navigationPath.removeLast()
-                }
-                if vaultListModel.selectedCipherID == targetID {
-                    vaultListModel.selectedCipherID = nil
-                }
-                Task {
-                    do {
-                        try await vaultListModel.permanentlyDeleteCipher(accountID: account.id, cipherID: targetID)
-                        showResultToast(IOSLocalized.text("Deleted permanently", locale: locale))
-                        await reloadVaultAndCounts()
-                    } catch {
-                        showResultToast(error.localizedDescription)
-                    }
-                }
-            }
-            Button("Cancel", role: .cancel) {
-                pendingPermanentDeleteCipherID = nil
-            }
-        } message: {
-            Text("This item will be permanently destroyed and cannot be recovered.")
-        }
-        .sheet(item: $pendingRepromptCopyCipher) { summary in
-            RepromptPasswordSheet(
-                onVerify: { password in
-                    let secret = try await core.revealSecret(
-                        accountID: account.id,
-                        cipherID: summary.id,
-                        field: .password,
-                        repromptPassword: password
-                    )
-                    platformBridge.copySecret(secret, lifetime: settingsModel.clipboardLifetime.timeInterval)
-                    try? await core.recordUse(accountID: account.id, cipherID: summary.id, context: "list.swipe")
-                    copyHapticTrigger &+= 1
-                    pendingRepromptCopyCipher = nil
-                    showResultToast(IOSLocalized.text("Copied password", locale: locale))
-                },
-                onCancel: {
-                    pendingRepromptCopyCipher = nil
-                }
-            )
         }
     }
 
@@ -405,11 +259,10 @@ struct IOSVaultTab: View {
                     editPresentation = .create(type: .login, folderID: folderID)
                 },
                 onRenameFolder: { folder in
-                    renamingFolder = folder
-                    renameFolderName = folder.name
+                    commandCoordinator.presentRenameFolder(folder)
                 },
                 onDeleteFolder: { folder in
-                    handleDeleteFolder(folder)
+                    commandCoordinator.requestDeleteFolder(folder, accountID: account.id)
                     if folder.itemCount == 0 && !navigationPath.isEmpty {
                         navigationPath.removeLast()
                     }
@@ -539,7 +392,7 @@ struct IOSVaultTab: View {
                 }
             },
             onDeletePermanently: {
-                pendingPermanentDeleteCipherID = cipherID
+                commandCoordinator.requestPermanentDelete(cipherID: cipherID)
             },
             onCloned: { cloned in
                 let isInOrgOrCollectionTab = vaultListModel.organizationFilter != nil || vaultListModel.collectionFilter != nil
@@ -645,15 +498,14 @@ struct IOSVaultTab: View {
                         }
 
                         Button {
-                            newFolderName = ""
-                            isCreatingFolder = true
+                            commandCoordinator.presentCreateFolder()
                         } label: {
                             Label("New Folder", systemImage: "folder.badge.plus")
                         }
 
                         Button {
                             Task {
-                                _ = try? await syncModel.sync(accountID: account.id)
+                                await commandCoordinator.syncVault(accountID: account.id)
                                 await reloadVaultAndCounts()
                             }
                         } label: {
@@ -826,13 +678,12 @@ struct IOSVaultTab: View {
                                 Label("New Item in Folder", systemImage: "plus")
                             }
                             Button {
-                                renamingFolder = folder
-                                renameFolderName = folder.name
+                                commandCoordinator.presentRenameFolder(folder)
                             } label: {
                                 Label("Rename Folder", systemImage: "pencil")
                             }
                             Button(role: .destructive) {
-                                handleDeleteFolder(folder)
+                                commandCoordinator.requestDeleteFolder(folder, accountID: account.id)
                             } label: {
                                 Label("Delete Folder", systemImage: "trash")
                             }
@@ -870,8 +721,7 @@ struct IOSVaultTab: View {
                         Text("Folders")
                         Spacer()
                         Button {
-                            newFolderName = ""
-                            isCreatingFolder = true
+                            commandCoordinator.presentCreateFolder()
                         } label: {
                             Image(systemName: "plus")
                                 .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: 28, alignment: .trailing)
@@ -1100,7 +950,9 @@ struct IOSVaultTab: View {
                             cipherIDs: selected,
                             folderID: nil
                         )
-                        showResultToast(iosBulkToast(verb: "Moved", result: result))
+                        showResultToast(
+                            VaultFeedbackFormatter.bulkToast(action: .moved, result: result, locale: locale)
+                        )
                     }
                 }
                 if !vaultListModel.folders.isEmpty {
@@ -1113,7 +965,9 @@ struct IOSVaultTab: View {
                                     cipherIDs: selected,
                                     folderID: folder.id
                                 )
-                                showResultToast(iosBulkToast(verb: "Moved", result: result))
+                                showResultToast(
+                                    VaultFeedbackFormatter.bulkToast(action: .moved, result: result, locale: locale)
+                                )
                             }
                         }
                     }
@@ -1133,7 +987,9 @@ struct IOSVaultTab: View {
                         accountID: account.id,
                         cipherIDs: selected
                     )
-                    showResultToast(iosBulkToast(verb: "Archived", result: result))
+                    showResultToast(
+                        VaultFeedbackFormatter.bulkToast(action: .archived, result: result, locale: locale)
+                    )
                 }
             } label: {
                 Image(systemName: "archivebox")
@@ -1149,7 +1005,9 @@ struct IOSVaultTab: View {
                         accountID: account.id,
                         cipherIDs: selected
                     )
-                    showResultToast(iosBulkToast(verb: "Trashed", result: result))
+                    showResultToast(
+                        VaultFeedbackFormatter.bulkToast(action: .trashed, result: result, locale: locale)
+                    )
                 }
             } label: {
                 Image(systemName: "trash")
@@ -1163,25 +1021,6 @@ struct IOSVaultTab: View {
         .background(.bar)
         .overlay(alignment: .top) {
             Divider()
-        }
-    }
-
-    private func iosBulkToast(verb: String, result: VaultListViewModel.BulkOperationResult) -> String {
-        let ok = result.succeededCount
-        let skipped = result.failedCount
-        switch verb {
-        case "Moved":
-            return skipped > 0
-                ? IOSLocalized.text("Moved \(ok) items (\(skipped) skipped)", locale: locale)
-                : IOSLocalized.text("Moved \(ok) items", locale: locale)
-        case "Archived":
-            return skipped > 0
-                ? IOSLocalized.text("Archived \(ok) items (\(skipped) skipped)", locale: locale)
-                : IOSLocalized.text("Archived \(ok) items", locale: locale)
-        default:
-            return skipped > 0
-                ? IOSLocalized.text("Moved \(ok) items to Trash (\(skipped) skipped)", locale: locale)
-                : IOSLocalized.text("Moved \(ok) items to Trash", locale: locale)
         }
     }
 
@@ -1260,47 +1099,19 @@ struct IOSVaultTab: View {
         }
     }
 
-    private func handleDeleteFolder(_ folder: FolderSummary) {
-        if folder.itemCount == 0 {
-            // Empty folders delete immediately without confirmation (§5.7, §9.2)
-            Task {
-                do {
-                    try await vaultListModel.deleteFolder(accountID: account.id, folderID: folder.id)
-                    showResultToast(IOSLocalized.text("Deleted folder \"\(folder.name)\"", locale: locale))
-                } catch {
-                    showResultToast(error.localizedDescription)
-                }
-            }
-        } else {
-            deletingFolder = folder
-        }
-    }
-
     private func copyPasswordFromList(summary: CipherSummary) {
-        if summary.reprompt != 0 {
-            pendingRepromptCopyCipher = summary
-            return
-        }
-        Task {
-            do {
-                let secret = try await core.revealSecret(
-                    accountID: account.id,
-                    cipherID: summary.id,
-                    field: .password
-                )
-                platformBridge.copySecret(secret, lifetime: settingsModel.clipboardLifetime.timeInterval)
-                try? await core.recordUse(accountID: account.id, cipherID: summary.id, context: "list.swipe")
-                copyHapticTrigger &+= 1
-                showResultToast(IOSLocalized.text("Copied password", locale: locale))
-            } catch {
-                showResultToast(error.localizedDescription)
-            }
-        }
+        commandCoordinator.requestCopySecret(
+            accountID: account.id,
+            cipherID: summary.id,
+            reprompt: summary.reprompt,
+            field: .password,
+            context: "list.swipe",
+            toastMessage: IOSLocalized.text("Copied password", locale: locale)
+        )
     }
 
     private func showResultToast(_ message: String) {
-        vaultListModel.dismissUndoBanner()
-        toastCoordinator?.show(message: message, duration: VaultMotion.resultToastDuration)
+        commandCoordinator.showToast(message)
     }
 
     private func reloadVaultAndCounts() async {
