@@ -238,9 +238,7 @@ public struct ItemEditSheet: View {
                 if !viewModel.isEditing {
                     // Pre-fill a strong editable password for new logins (§5.10, §7.5)
                     if viewModel.type == .login && viewModel.loginPassword.isEmpty {
-                        if let generated = try? PasswordGenerator.generate() {
-                            viewModel.loginPassword = generated
-                        }
+                        _ = viewModel.generateLoginPassword()
                     }
                     Task { @MainActor in
                         isNameFieldFocused = true
@@ -281,9 +279,8 @@ public struct ItemEditSheet: View {
                 isScanningTOTPQR = false
                 qrScanErrorMessage = nil
                 if !viewModel.isEditing && newType == .login {
-                    if viewModel.loginPassword.isEmpty,
-                       let generated = try? PasswordGenerator.generate() {
-                        viewModel.loginPassword = generated
+                    if viewModel.loginPassword.isEmpty {
+                        _ = viewModel.generateLoginPassword()
                     }
                     if viewModel.loginURIs.isEmpty {
                         viewModel.loginURIs.append(EditableLoginURI())
@@ -645,8 +642,7 @@ public struct ItemEditSheet: View {
                     )
 
                     Button {
-                        if let generated = try? PasswordGenerator.generate() {
-                            viewModel.loginPassword = generated
+                        if viewModel.generateLoginPassword() != nil {
                             VaultAccessibility.announce("Generated new value", bundle: .module, locale: locale)
                         }
                     } label: {
@@ -669,8 +665,7 @@ public struct ItemEditSheet: View {
             }
 
             if !viewModel.loginPassword.isEmpty && viewModel.canViewPassword {
-                let bits = PasswordGenerator.entropyBits(for: viewModel.loginPassword)
-                let level = PasswordGenerator.strengthLevel(forEntropyBits: bits)
+                let level = viewModel.loginPasswordStrength
                 let style = PasswordStrengthStyle(score: level.rawValue)
                 HStack(spacing: 4) {
                     ForEach(0..<4, id: \.self) { index in

@@ -144,6 +144,7 @@ public final class ItemEditViewModel {
     public private(set) var hasRepromptPassword: Bool = false
 
     @ObservationIgnored private let service: any VaultItemServicing
+    @ObservationIgnored private let passwordGenerator: @Sendable () throws -> String
     @ObservationIgnored private let originalLoginTOTP: String?
     @ObservationIgnored private var originalCollectionIDs: Set<String>
     @ObservationIgnored private var patchAlreadyCommittedForCurrentEdit: Bool = false
@@ -192,15 +193,32 @@ public final class ItemEditViewModel {
         return configuration
     }
 
+    /// Generates a new login password using the injected generator and assigns it to `loginPassword`.
+    @discardableResult
+    public func generateLoginPassword() -> String? {
+        guard let generated = try? passwordGenerator() else { return nil }
+        loginPassword = generated
+        return generated
+    }
+
+    /// Live password strength level for the current `loginPassword`.
+    public var loginPasswordStrength: PasswordStrengthLevel {
+        guard !loginPassword.isEmpty else { return .veryWeak }
+        let bits = PasswordGenerator.entropyBits(for: loginPassword)
+        return PasswordGenerator.strengthLevel(forEntropyBits: bits)
+    }
+
     /// Creates a draft editor for a new cipher of `type`.
     public init(
         core: any VaultItemServicing,
         type: CipherType = .login,
         folderID: String? = nil,
         organizationID: String? = nil,
-        collectionIDs: [String] = []
+        collectionIDs: [String] = [],
+        passwordGenerator: @escaping @Sendable () throws -> String = { try PasswordGenerator.generate() }
     ) {
         self.service = core
+        self.passwordGenerator = passwordGenerator
         self.isEditing = false
         self.existingCipherID = nil
         self.type = type
@@ -222,9 +240,11 @@ public final class ItemEditViewModel {
     public init(
         core: any VaultItemServicing,
         existing: CipherEditDraft,
-        repromptPassword: String? = nil
+        repromptPassword: String? = nil,
+        passwordGenerator: @escaping @Sendable () throws -> String = { try PasswordGenerator.generate() }
     ) {
         self.service = core
+        self.passwordGenerator = passwordGenerator
         self.isEditing = true
         self.existingCipherID = existing.cipherID
         self.baseVersion = existing.baseVersion
@@ -358,7 +378,7 @@ public final class ItemEditViewModel {
                 let originalTrimmed = originalLoginTOTP?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 if !trimmedTOTP.isEmpty && trimmedTOTP != originalTrimmed {
                     do {
-                        _ = try TOTP.parse(trimmedTOTP)
+                        _ = try TOTPQRCodeDecoder.validateSeed(trimmedTOTP)
                     } catch {
                         throw ValidationError.invalidTOTPSeed(String(describing: error))
                     }

@@ -10,267 +10,84 @@ public enum VaultSortOrder: String, Codable, Sendable, Equatable, Hashable, Case
     case type
 }
 
-/// Reversible list action tracked by `UndoBannerState`.
-public enum UndoActionKind: Equatable, Sendable {
-    case trashed(cipherID: String, cipherName: String)
-    case restored(cipherID: String, cipherName: String)
-    case archived(cipherID: String, cipherName: String)
-    case unarchived(cipherID: String, cipherName: String)
-
-    public var cipherID: String {
-        switch self {
-        case .trashed(let id, _),
-             .restored(let id, _),
-             .archived(let id, _),
-             .unarchived(let id, _):
-            return id
-        }
-    }
-}
-
-/// Transient undo banner descriptor presented after reversible item lifecycle changes.
-public struct UndoBannerState: Identifiable, Equatable, Sendable {
-    public let id: UUID
-    public let kind: UndoActionKind
-    public let message: String
-
-    public init(id: UUID = UUID(), kind: UndoActionKind, message: String) {
-        self.id = id
-        self.kind = kind
-        self.message = message
-    }
-}
-
-/// Summary-first vault list ViewModel shared across iOS and macOS.
-///
-/// Architectural invariant: holds ONLY `[CipherSummary]`, `[FolderSummary]`,
-/// `[OrganizationSummary]`, and `[CollectionSummary]` — NEVER `[PlaintextCipher]`.
-/// Search is delegated to `core.searchSummaries(...)` so iOS and macOS have identical semantics.
-@MainActor
-@Observable
-public final class VaultListViewModel {
-    public private(set) var summaries: [CipherSummary] = []
-    public private(set) var folders: [FolderSummary] = []
-    public private(set) var organizations: [OrganizationSummary] = []
-    public private(set) var collections: [CollectionSummary] = []
-
-    // Live counts derived from the active snapshot for filter chips and sidebar badges.
-    public private(set) var totalActiveCount: Int = 0
-    public private(set) var pinnedCount: Int = 0
-    public private(set) var codesCount: Int = 0
-    public private(set) var unfiledCount: Int = 0
-    public private(set) var archivedCount: Int = 0
-    public private(set) var trashedCount: Int = 0
-    public private(set) var typeCounts: [CipherType: Int] = [:]
-    public private(set) var pinnedSummaries: [CipherSummary] = []
-    public private(set) var recentActiveSummaries: [CipherSummary] = []
-
-    /// When enabled (e.g. iPad Vault list per §6.3), pinned items sort above unpinned items.
-    public var sortPinnedFirst: Bool = false {
-        didSet {
-            if oldValue != sortPinnedFirst {
-                recomputeDisplayedSummaries()
-                scheduleReloadQueryIfPaginated()
-            }
-        }
-    }
-
-    public func count(for type: CipherType) -> Int {
-        typeCounts[type] ?? 0
-    }
-
-    public var scope: VaultScope = .active {
-        didSet {
-            if !isBatchUpdatingFilters && oldValue != scope {
-                exitMultiSelectMode()
-            }
-        }
-    }
-    public var typeFilter: CipherType? {
-        didSet {
-            if !isBatchUpdatingFilters && oldValue != typeFilter {
-                exitMultiSelectMode()
-                recomputeDisplayedSummaries()
-                scheduleReloadQueryIfPaginated()
-            }
-        }
-    }
-    public var folderFilter: String? {
-        didSet {
-            if !isBatchUpdatingFilters && oldValue != folderFilter {
-                if folderFilter != nil {
-                    unfiledOnly = false
-                }
-                exitMultiSelectMode()
-                recomputeDisplayedSummaries()
-                scheduleReloadQueryIfPaginated()
-            }
-        }
-    }
-    public var unfiledOnly: Bool = false {
-        didSet {
-            if !isBatchUpdatingFilters && oldValue != unfiledOnly {
-                if unfiledOnly {
-                    folderFilter = nil
-                }
-                exitMultiSelectMode()
-                recomputeDisplayedSummaries()
-                scheduleReloadQueryIfPaginated()
-            }
-        }
-    }
-    public var favoritesOnly: Bool = false {
-        didSet {
-            if !isBatchUpdatingFilters && oldValue != favoritesOnly {
-                exitMultiSelectMode()
-                recomputeDisplayedSummaries()
-                scheduleReloadQueryIfPaginated()
-            }
-        }
-    }
-    public var codesOnly: Bool = false {
-        didSet {
-            if !isBatchUpdatingFilters && oldValue != codesOnly {
-                exitMultiSelectMode()
-                recomputeDisplayedSummaries()
-                scheduleReloadQueryIfPaginated()
-            }
-        }
-    }
-    public var organizationFilter: String? {
-        didSet {
-            if !isBatchUpdatingFilters && oldValue != organizationFilter {
-                exitMultiSelectMode()
-                recomputeDisplayedSummaries()
-                scheduleReloadQueryIfPaginated()
-            }
-        }
-    }
-    public var collectionFilter: String? {
-        didSet {
-            if !isBatchUpdatingFilters && oldValue != collectionFilter {
-                exitMultiSelectMode()
-                recomputeDisplayedSummaries()
-                scheduleReloadQueryIfPaginated()
-            }
-        }
-    }
-
-    /// Returns collections belonging to `organizationID`, sorted alphabetically.
-    public func collections(for organizationID: String) -> [CollectionSummary] {
-        collections
-            .filter { $0.organizationID == organizationID }
-            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-    }
-
-    /// Returns writable (`!readOnly`) collections belonging to `organizationID`.
-    public func writableCollections(for organizationID: String) -> [CollectionSummary] {
-        collections(for: organizationID).filter { !$0.readOnly }
-    }
-    public var sortOrder: VaultSortOrder = .name {
-        didSet {
-            if !isBatchUpdatingFilters && oldValue != sortOrder {
-                recomputeDisplayedSummaries()
-                scheduleReloadQueryIfPaginated()
-            }
-        }
-    }
-    public var searchQuery: String = ""
-    public var selectedCipherID: String?
-    public var selectedCipherIDs: Set<String> = []
-    public var isMultiSelectMode: Bool = false
-    public private(set) var isPerformingBulkAction: Bool = false
-    public private(set) var isLoading: Bool = false
-    public private(set) var isLoadingNextPage: Bool = false
-    public private(set) var totalMatchedCount: Int = 0
-    public private(set) var hasMorePages: Bool = false
-    public var pageSize: Int = SummaryQueryRequest.defaultPageSize
-    public var errorMessage: String?
-    public private(set) var undoBanner: UndoBannerState?
-
-    private static let prefetchThreshold = 20
-
-    private struct LoadedFilterSnapshot: Equatable {
-        let scope: VaultScope
-        let typeFilter: CipherType?
-        let folderFilter: String?
-        let unfiledOnly: Bool
-        let favoritesOnly: Bool
-        let codesOnly: Bool
-        let organizationFilter: String?
-        let collectionFilter: String?
-
-        /// Returns `true` when `current` is guaranteed to be a subset of items already fetched
-        /// under `self` (no server-side predicate was widened or switched).
-        func covers(_ current: LoadedFilterSnapshot) -> Bool {
-            guard scope == current.scope else { return false }
-            if let loadedType = typeFilter, current.typeFilter != loadedType { return false }
-            if let loadedFolder = folderFilter, current.folderFilter != loadedFolder { return false }
-            if unfiledOnly && !current.unfiledOnly { return false }
-            if favoritesOnly && !current.favoritesOnly { return false }
-            if codesOnly && !current.codesOnly { return false }
-            if let loadedOrg = organizationFilter, current.organizationFilter != loadedOrg { return false }
-            if let loadedCol = collectionFilter, current.collectionFilter != loadedCol { return false }
-            return true
-        }
-    }
-
-    @ObservationIgnored private let listService: any VaultItemServicing
-    @ObservationIgnored private let dispatcher: VaultEventDispatcher?
-    @ObservationIgnored private var rawSummaries: [CipherSummary] = []
-    @ObservationIgnored private var nextCursor: SummaryPageCursor?
-    @ObservationIgnored private var loadedAccountID: String?
-    @ObservationIgnored private var loadedScope: VaultScope?
-    @ObservationIgnored private var loadedFilterSnapshot: LoadedFilterSnapshot?
-    @ObservationIgnored private var isSearchResult: Bool = false
-    @ObservationIgnored private var searchAppliedTypeFilter: CipherType?
-    @ObservationIgnored private var searchAppliedFolderFilter: String?
-    @ObservationIgnored private var isBatchUpdatingFilters: Bool = false
-    @ObservationIgnored private var requestID: UInt64 = 0
-    @ObservationIgnored private var sessionGeneration: UInt64 = 0
-    @ObservationIgnored private var activeFilterReloadTask: Task<Void, Never>?
+/// Value-type query describing scope, server/client filter predicates, sort order,
+/// and search text for `VaultListViewModel`.
+public struct VaultFilterQuery: Equatable, Sendable {
+    public var scope: VaultScope
+    public var typeFilter: CipherType?
+    public var folderFilter: String?
+    public var unfiledOnly: Bool
+    public var favoritesOnly: Bool
+    public var codesOnly: Bool
+    public var organizationFilter: String?
+    public var collectionFilter: String?
+    public var sortOrder: VaultSortOrder
+    public var sortPinnedFirst: Bool
+    public var searchQuery: String
 
     public init(
-        core: any VaultItemServicing,
-        dispatcher: VaultEventDispatcher? = nil
+        scope: VaultScope = .active,
+        typeFilter: CipherType? = nil,
+        folderFilter: String? = nil,
+        unfiledOnly: Bool = false,
+        favoritesOnly: Bool = false,
+        codesOnly: Bool = false,
+        organizationFilter: String? = nil,
+        collectionFilter: String? = nil,
+        sortOrder: VaultSortOrder = .name,
+        sortPinnedFirst: Bool = false,
+        searchQuery: String = ""
     ) {
-        self.listService = core
-        self.dispatcher = dispatcher
+        self.scope = scope
+        self.typeFilter = typeFilter
+        self.folderFilter = folderFilter
+        self.unfiledOnly = unfiledOnly
+        self.favoritesOnly = favoritesOnly
+        self.codesOnly = codesOnly
+        self.organizationFilter = organizationFilter
+        self.collectionFilter = collectionFilter
+        self.sortOrder = sortOrder
+        self.sortPinnedFirst = sortPinnedFirst
+        self.searchQuery = searchQuery
     }
 
-    private func withBatchIfAttached<T>(
-        accountID: String,
-        body: () async throws -> T
-    ) async rethrows -> T {
-        if let dispatcher {
-            return try await dispatcher.withMutationBatch(accountID: accountID, body: body)
-        }
-        return try await body()
+    /// Returns `true` when `other` is guaranteed to be a subset of items already fetched
+    /// under `self` (no server-side scope or filter predicate was widened or switched).
+    public func covers(_ other: VaultFilterQuery) -> Bool {
+        guard scope == other.scope else { return false }
+        if let loadedType = typeFilter, other.typeFilter != loadedType { return false }
+        if let loadedFolder = folderFilter, other.folderFilter != loadedFolder { return false }
+        if unfiledOnly && !other.unfiledOnly { return false }
+        if favoritesOnly && !other.favoritesOnly { return false }
+        if codesOnly && !other.codesOnly { return false }
+        if let loadedOrg = organizationFilter, other.organizationFilter != loadedOrg { return false }
+        if let loadedCol = collectionFilter, other.collectionFilter != loadedCol { return false }
+        return true
     }
 
-    private func reloadDirectlyIfUnattached(accountID: String) async {
-        if dispatcher == nil {
-            await load(accountID: accountID)
-        }
+    /// Returns `true` when scope and all filter predicates match `other` (ignoring sort and search text).
+    public func hasSameFilterPredicates(as other: VaultFilterQuery) -> Bool {
+        scope == other.scope
+            && typeFilter == other.typeFilter
+            && folderFilter == other.folderFilter
+            && unfiledOnly == other.unfiledOnly
+            && favoritesOnly == other.favoritesOnly
+            && codesOnly == other.codesOnly
+            && organizationFilter == other.organizationFilter
+            && collectionFilter == other.collectionFilter
     }
 
-    isolated deinit {
-        activeFilterReloadTask?.cancel()
-    }
-
-    private func summarySortOrder(for order: VaultSortOrder) -> SummarySortOrder {
-        switch order {
-        case .name: return .name
-        case .modifiedDate: return .modifiedDate
-        case .type: return .type
-        }
-    }
-
-    private func makeQueryRequest(
+    /// Converts this UI query into a Core `SummaryQueryRequest`.
+    public func makeSummaryQueryRequest(
         cursor: SummaryPageCursor?,
         limit: Int
     ) -> SummaryQueryRequest {
         let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let coreSortOrder: SummarySortOrder = switch sortOrder {
+        case .name: .name
+        case .modifiedDate: .modifiedDate
+        case .type: .type
+        }
         return SummaryQueryRequest(
             scope: scope,
             typeFilter: typeFilter,
@@ -281,12 +98,219 @@ public final class VaultListViewModel {
             organizationID: organizationFilter,
             collectionID: collectionFilter,
             searchQuery: trimmed.isEmpty ? nil : trimmed,
-            sortOrder: summarySortOrder(for: sortOrder),
+            sortOrder: coreSortOrder,
             sortPinnedFirst: sortPinnedFirst,
             cursor: cursor,
             limit: limit
         )
     }
+}
+
+/// Summary-first vault list ViewModel shared across iOS and macOS.
+///
+/// Architectural invariant: holds ONLY `[CipherSummary]`, delegating overview projections to
+/// `VaultOverviewStore` and single/bulk/folder mutations to `VaultMutationController` — NEVER
+/// holding `[PlaintextCipher]`.
+@MainActor
+@Observable
+public final class VaultListViewModel {
+    public typealias BulkOperationResult = VaultMutationController.BulkOperationResult
+
+    public let overviewStore: VaultOverviewStore
+    public let mutations: VaultMutationController
+
+    public private(set) var summaries: [CipherSummary] = []
+
+    /// Active query parameters (scope, filters, sort order, search text).
+    public var query: VaultFilterQuery = VaultFilterQuery()
+
+    public var selectedCipherID: String?
+    public var selectedCipherIDs: Set<String> = []
+    public var isMultiSelectMode: Bool = false
+    public private(set) var isLoading: Bool = false
+    public private(set) var isLoadingNextPage: Bool = false
+    public private(set) var totalMatchedCount: Int = 0
+    public private(set) var hasMorePages: Bool = false
+    public var pageSize: Int = SummaryQueryRequest.defaultPageSize
+    public var errorMessage: String?
+
+    private static let prefetchThreshold = 20
+
+    @ObservationIgnored private let listService: any VaultItemServicing
+    @ObservationIgnored private let dispatcher: VaultEventDispatcher?
+    @ObservationIgnored private let ownsOverviewStore: Bool
+    @ObservationIgnored private var rawSummaries: [CipherSummary] = []
+    @ObservationIgnored private var nextCursor: SummaryPageCursor?
+    @ObservationIgnored private var loadedAccountID: String?
+    @ObservationIgnored private var loadedScope: VaultScope?
+    @ObservationIgnored private var loadedQuery: VaultFilterQuery?
+    @ObservationIgnored private var isSearchResult: Bool = false
+    @ObservationIgnored private var searchAppliedTypeFilter: CipherType?
+    @ObservationIgnored private var searchAppliedFolderFilter: String?
+    @ObservationIgnored private var requestID: UInt64 = 0
+    @ObservationIgnored private var sessionGeneration: UInt64 = 0
+    @ObservationIgnored private var activeFilterReloadTask: Task<Void, Never>?
+
+    public init(
+        core: any VaultItemServicing,
+        overviewStore: VaultOverviewStore? = nil,
+        dispatcher: VaultEventDispatcher? = nil
+    ) {
+        self.listService = core
+        self.dispatcher = dispatcher
+        if let overviewStore {
+            self.overviewStore = overviewStore
+            self.ownsOverviewStore = false
+        } else {
+            self.overviewStore = VaultOverviewStore(core: core, dispatcher: dispatcher)
+            self.ownsOverviewStore = true
+        }
+        self.mutations = VaultMutationController(core: core, dispatcher: dispatcher)
+    }
+
+    isolated deinit {
+        activeFilterReloadTask?.cancel()
+    }
+
+    // MARK: - Overview Projections (Forwarded to `overviewStore`)
+
+    public var folders: [FolderSummary] { overviewStore.folders }
+    public var organizations: [OrganizationSummary] { overviewStore.organizations }
+    public var collections: [CollectionSummary] { overviewStore.collections }
+    public var totalActiveCount: Int { overviewStore.totalActiveCount }
+    public var pinnedCount: Int { overviewStore.pinnedCount }
+    public var codesCount: Int { overviewStore.codesCount }
+    public var unfiledCount: Int { overviewStore.unfiledCount }
+    public var archivedCount: Int { overviewStore.archivedCount }
+    public var trashedCount: Int { overviewStore.trashedCount }
+    public var typeCounts: [CipherType: Int] { overviewStore.typeCounts }
+    public var pinnedSummaries: [CipherSummary] { overviewStore.pinnedSummaries }
+    public var recentActiveSummaries: [CipherSummary] { overviewStore.recentActiveSummaries }
+
+    public func count(for type: CipherType) -> Int {
+        overviewStore.count(for: type)
+    }
+
+    public func collections(for organizationID: String) -> [CollectionSummary] {
+        overviewStore.collections(for: organizationID)
+    }
+
+    public func writableCollections(for organizationID: String) -> [CollectionSummary] {
+        overviewStore.writableCollections(for: organizationID)
+    }
+
+    // MARK: - Mutation State (Forwarded to `mutations`)
+
+    public var isPerformingBulkAction: Bool { mutations.isPerformingBulkAction }
+    public var undoBanner: UndoBannerState? { mutations.undoBanner }
+
+    // MARK: - Ergonomic Query Accessors (Forwarded to `query`)
+
+    public var scope: VaultScope {
+        get { query.scope }
+        set {
+            guard query.scope != newValue else { return }
+            query.scope = newValue
+            exitMultiSelectMode()
+        }
+    }
+
+    public var typeFilter: CipherType? {
+        get { query.typeFilter }
+        set {
+            guard query.typeFilter != newValue else { return }
+            query.typeFilter = newValue
+            handleFilterMutation()
+        }
+    }
+
+    public var folderFilter: String? {
+        get { query.folderFilter }
+        set {
+            guard query.folderFilter != newValue else { return }
+            query.folderFilter = newValue
+            if newValue != nil {
+                query.unfiledOnly = false
+            }
+            handleFilterMutation()
+        }
+    }
+
+    public var unfiledOnly: Bool {
+        get { query.unfiledOnly }
+        set {
+            guard query.unfiledOnly != newValue else { return }
+            query.unfiledOnly = newValue
+            if newValue {
+                query.folderFilter = nil
+            }
+            handleFilterMutation()
+        }
+    }
+
+    public var favoritesOnly: Bool {
+        get { query.favoritesOnly }
+        set {
+            guard query.favoritesOnly != newValue else { return }
+            query.favoritesOnly = newValue
+            handleFilterMutation()
+        }
+    }
+
+    public var codesOnly: Bool {
+        get { query.codesOnly }
+        set {
+            guard query.codesOnly != newValue else { return }
+            query.codesOnly = newValue
+            handleFilterMutation()
+        }
+    }
+
+    public var organizationFilter: String? {
+        get { query.organizationFilter }
+        set {
+            guard query.organizationFilter != newValue else { return }
+            query.organizationFilter = newValue
+            handleFilterMutation()
+        }
+    }
+
+    public var collectionFilter: String? {
+        get { query.collectionFilter }
+        set {
+            guard query.collectionFilter != newValue else { return }
+            query.collectionFilter = newValue
+            handleFilterMutation()
+        }
+    }
+
+    public var sortOrder: VaultSortOrder {
+        get { query.sortOrder }
+        set {
+            guard query.sortOrder != newValue else { return }
+            query.sortOrder = newValue
+            recomputeDisplayedSummaries()
+            scheduleReloadQueryIfPaginated()
+        }
+    }
+
+    /// When enabled (e.g. iPad Vault list per §6.3), pinned items sort above unpinned items.
+    public var sortPinnedFirst: Bool {
+        get { query.sortPinnedFirst }
+        set {
+            guard query.sortPinnedFirst != newValue else { return }
+            query.sortPinnedFirst = newValue
+            recomputeDisplayedSummaries()
+            scheduleReloadQueryIfPaginated()
+        }
+    }
+
+    public var searchQuery: String {
+        get { query.searchQuery }
+        set { query.searchQuery = newValue }
+    }
+
+    // MARK: - Filter & Query Lifecycle
 
     /// Updates scope and all list filters in one pass so displayed summaries are filtered and sorted once.
     public func applyFilters(
@@ -299,20 +323,20 @@ public final class VaultListViewModel {
         organizationFilter: String? = nil,
         collectionFilter: String? = nil
     ) {
-        let previousSnapshot = currentFilterSnapshot
-        isBatchUpdatingFilters = true
+        let previousQuery = query
+        var updated = query
         if let scope {
-            self.scope = scope
+            updated.scope = scope
         }
-        self.typeFilter = typeFilter
-        self.folderFilter = unfiledOnly ? nil : folderFilter
-        self.unfiledOnly = folderFilter != nil ? false : unfiledOnly
-        self.favoritesOnly = favoritesOnly
-        self.codesOnly = codesOnly
-        self.organizationFilter = organizationFilter
-        self.collectionFilter = collectionFilter
-        isBatchUpdatingFilters = false
-        if currentFilterSnapshot != previousSnapshot {
+        updated.typeFilter = typeFilter
+        updated.folderFilter = unfiledOnly ? nil : folderFilter
+        updated.unfiledOnly = folderFilter != nil ? false : unfiledOnly
+        updated.favoritesOnly = favoritesOnly
+        updated.codesOnly = codesOnly
+        updated.organizationFilter = organizationFilter
+        updated.collectionFilter = collectionFilter
+        query = updated
+        if !updated.hasSameFilterPredicates(as: previousQuery) {
             exitMultiSelectMode()
         }
         recomputeDisplayedSummaries()
@@ -324,28 +348,15 @@ public final class VaultListViewModel {
         loadedAccountID == accountID && loadedScope == scope
     }
 
-    private var currentFilterSnapshot: LoadedFilterSnapshot {
-        LoadedFilterSnapshot(
-            scope: scope,
-            typeFilter: typeFilter,
-            folderFilter: folderFilter,
-            unfiledOnly: unfiledOnly,
-            favoritesOnly: favoritesOnly,
-            codesOnly: codesOnly,
-            organizationFilter: organizationFilter,
-            collectionFilter: collectionFilter
-        )
-    }
-
     private var needsServerReloadForCurrentFilters: Bool {
-        guard let loaded = loadedFilterSnapshot else { return true }
-        return hasMorePages || !loaded.covers(currentFilterSnapshot)
+        guard let loadedQuery else { return true }
+        return hasMorePages || !loadedQuery.covers(query)
     }
 
     /// Reloads the first non-search page for `(accountID, scope)` (for example when clearing a
     /// search query back to empty or widening a filter) directly from Core.
     public func restoreCachedSnapshotIfAvailable(accountID: String) async {
-        if hasLoadedSnapshot(accountID: accountID, scope: scope) {
+        if hasLoadedSnapshot(accountID: accountID, scope: query.scope) {
             guard isSearchResult || needsServerReloadForCurrentFilters else { return }
             await reloadQuery(accountID: accountID)
         } else {
@@ -355,45 +366,23 @@ public final class VaultListViewModel {
 
     /// Clears the active search query and reloads the browsable list for `accountID`.
     public func clearSearchAndBrowse(accountID: String) async {
-        searchQuery = ""
+        query.searchQuery = ""
         await reloadQuery(accountID: accountID)
     }
 
     /// Updates active sidebar/filter badge counts from an externally fetched `.active` overview or list.
     public func updateActiveCounts(from activeSummaries: [CipherSummary]) {
-        recomputeActiveCounts(from: activeSummaries)
+        overviewStore.updateActiveCounts(from: activeSummaries)
     }
 
     /// Applies a `VaultOverview` returned by Core to sidebar badges and preview strips.
     public func applyOverview(_ overview: VaultOverview) {
-        if folders != overview.folders { folders = overview.folders }
-        if organizations != overview.organizations { organizations = overview.organizations }
-        if collections != overview.collections { collections = overview.collections }
-        // Automatically clear stale organization/collection filters if an org was disabled or removed on sync.
-        let enabledOrgIDs = Set(overview.organizations.filter(\.enabled).map(\.id))
-        if let activeOrg = organizationFilter, !enabledOrgIDs.contains(activeOrg) {
-            organizationFilter = nil
-        }
-        if let activeCol = collectionFilter {
-            let stillValid = overview.collections.contains {
-                $0.id == activeCol && enabledOrgIDs.contains($0.organizationID)
-            }
-            if !stillValid {
-                collectionFilter = nil
-            }
-        }
-        if totalActiveCount != overview.totalActiveCount { totalActiveCount = overview.totalActiveCount }
-        if pinnedCount != overview.pinnedCount { pinnedCount = overview.pinnedCount }
-        if codesCount != overview.codesCount { codesCount = overview.codesCount }
-        if unfiledCount != overview.unfiledCount { unfiledCount = overview.unfiledCount }
-        if archivedCount != overview.archivedCount { archivedCount = overview.archivedCount }
-        if trashedCount != overview.trashedCount { trashedCount = overview.trashedCount }
-        if typeCounts != overview.typeCounts { typeCounts = overview.typeCounts }
-        if pinnedSummaries != overview.pinnedSummaries { pinnedSummaries = overview.pinnedSummaries }
-        if recentActiveSummaries != overview.recentActiveSummaries { recentActiveSummaries = overview.recentActiveSummaries }
+        overviewStore.applyOverview(overview)
+        reconcileStaleOrganizationFilters(from: overview, recomputeIfChanged: true)
     }
 
-    /// Loads compact `vaultOverview` + first bounded page of `querySummaries` for `accountID`.
+    /// Loads compact `vaultOverview` (coalesced through `overviewStore`) + first bounded page
+    /// of `querySummaries` for `accountID`.
     public func load(accountID: String) async {
         activeFilterReloadTask?.cancel()
         activeFilterReloadTask = nil
@@ -403,35 +392,35 @@ public final class VaultListViewModel {
         requestID &+= 1
         let currentRequestID = requestID
         let capturedSession = sessionGeneration
-        let requestedScope = scope
-        let requestedTypeFilter = typeFilter
-        let requestedFolderFilter = folderFilter
-        let requestedFilterSnapshot = currentFilterSnapshot
+        let requestedQuery = query
         let effectiveLimit: Int
-        if loadedAccountID == accountID, loadedScope == requestedScope, summaries.count > pageSize {
+        if loadedAccountID == accountID, loadedScope == requestedQuery.scope, summaries.count > pageSize {
             effectiveLimit = min(summaries.count, SummaryQueryRequest.maximumPageSize)
         } else {
             effectiveLimit = pageSize
         }
-        let queryRequest = makeQueryRequest(cursor: nil, limit: effectiveLimit)
+        let queryRequest = requestedQuery.makeSummaryQueryRequest(cursor: nil, limit: effectiveLimit)
         isLoading = true
         isLoadingNextPage = false
         errorMessage = nil
 
         do {
-            let overview = try await listService.vaultOverview(accountID: accountID)
+            let overview = try await overviewStore.loadOrThrow(
+                accountID: accountID,
+                force: dispatcher == nil
+            )
             guard currentRequestID == requestID, capturedSession == sessionGeneration else { return }
             let page = try await listService.querySummaries(accountID: accountID, request: queryRequest)
             guard currentRequestID == requestID, capturedSession == sessionGeneration else { return }
 
-            applyOverview(overview)
+            reconcileStaleOrganizationFilters(from: overview)
             loadedAccountID = accountID
-            loadedScope = requestedScope
-            loadedFilterSnapshot = requestedFilterSnapshot
+            loadedScope = requestedQuery.scope
+            loadedQuery = requestedQuery
             applySummaryPage(
                 page,
-                requestedTypeFilter: requestedTypeFilter,
-                requestedFolderFilter: requestedFolderFilter
+                requestedTypeFilter: requestedQuery.typeFilter,
+                requestedFolderFilter: requestedQuery.folderFilter
             )
             isLoading = false
         } catch {
@@ -441,7 +430,9 @@ public final class VaultListViewModel {
                 return
             }
             resetListState()
-            resetOverviewState()
+            if ownsOverviewStore || isLockedError(error) {
+                overviewStore.clear()
+            }
             loadedAccountID = nil
             loadedScope = nil
             errorMessage = error.localizedDescription
@@ -458,11 +449,8 @@ public final class VaultListViewModel {
         requestID &+= 1
         let currentRequestID = requestID
         let capturedSession = sessionGeneration
-        let requestedScope = scope
-        let requestedTypeFilter = typeFilter
-        let requestedFolderFilter = folderFilter
-        let requestedFilterSnapshot = currentFilterSnapshot
-        let queryRequest = makeQueryRequest(cursor: nil, limit: pageSize)
+        let requestedQuery = query
+        let queryRequest = requestedQuery.makeSummaryQueryRequest(cursor: nil, limit: pageSize)
         isLoading = true
         isLoadingNextPage = false
         errorMessage = nil
@@ -472,12 +460,12 @@ public final class VaultListViewModel {
             guard currentRequestID == requestID, capturedSession == sessionGeneration else { return }
 
             loadedAccountID = accountID
-            loadedScope = requestedScope
-            loadedFilterSnapshot = requestedFilterSnapshot
+            loadedScope = requestedQuery.scope
+            loadedQuery = requestedQuery
             applySummaryPage(
                 page,
-                requestedTypeFilter: requestedTypeFilter,
-                requestedFolderFilter: requestedFolderFilter
+                requestedTypeFilter: requestedQuery.typeFilter,
+                requestedFolderFilter: requestedQuery.folderFilter
             )
             isLoading = false
         } catch {
@@ -488,7 +476,9 @@ public final class VaultListViewModel {
             }
             resetListState()
             if loadedAccountID != accountID || isLockedError(error) {
-                resetOverviewState()
+                if ownsOverviewStore || isLockedError(error) {
+                    overviewStore.clear()
+                }
                 loadedAccountID = nil
                 loadedScope = nil
             }
@@ -514,7 +504,7 @@ public final class VaultListViewModel {
 
         let capturedRequestID = requestID
         let capturedSession = sessionGeneration
-        let queryRequest = makeQueryRequest(cursor: cursor, limit: pageSize)
+        let queryRequest = query.makeSummaryQueryRequest(cursor: cursor, limit: pageSize)
         isLoadingNextPage = true
 
         do {
@@ -543,17 +533,6 @@ public final class VaultListViewModel {
         }
     }
 
-    private func scheduleReloadQueryIfPaginated() {
-        guard let accountID = loadedAccountID, needsServerReloadForCurrentFilters else { return }
-        activeFilterReloadTask?.cancel()
-        activeFilterReloadTask = Task { [weak self] in
-            guard !Task.isCancelled, let self else { return }
-            // Detach before calling `reloadQuery` so it does not cancel its own running task.
-            self.activeFilterReloadTask = nil
-            await self.reloadQuery(accountID: accountID)
-        }
-    }
-
     /// Immediately empties all cached summaries and invalidates any in-flight load/search requests.
     /// Must be called on lock, sign-out, and account switches.
     public func clear() {
@@ -562,37 +541,51 @@ public final class VaultListViewModel {
         requestID &+= 1
         sessionGeneration &+= 1
         resetListState()
-        resetOverviewState()
+        if ownsOverviewStore {
+            overviewStore.clear()
+        }
+        mutations.clear()
         loadedAccountID = nil
         loadedScope = nil
         selectedCipherID = nil
         isMultiSelectMode = false
-        isPerformingBulkAction = false
-        undoBanner = nil
         errorMessage = nil
         isLoading = false
         isLoadingNextPage = false
-        organizationFilter = nil
-        collectionFilter = nil
+        query.organizationFilter = nil
+        query.collectionFilter = nil
     }
 
-    /// Toggles the pinned (`favorite`) flag on `cipherID` via a minimal `CipherPatch` and reloads.
+    // MARK: - Selection Helpers
+
+    /// Returns `true` when every currently displayed summary is included in `selectedCipherIDs`.
+    public var areAllDisplayedSelected: Bool {
+        !summaries.isEmpty && summaries.allSatisfy { selectedCipherIDs.contains($0.id) }
+    }
+
+    /// Exits multi-select mode and clears bulk selections.
+    public func exitMultiSelectMode() {
+        isMultiSelectMode = false
+        selectedCipherIDs.removeAll()
+    }
+
+    /// Selects all currently displayed summaries in multi-select mode.
+    public func selectAllDisplayed() {
+        selectedCipherIDs = Set(summaries.map(\.id))
+    }
+
+    // MARK: - Mutation Delegation
+
     public func toggleFavorite(accountID: String, cipherID: String) async throws {
         errorMessage = nil
+        let knownFavorite = (rawSummaries.first(where: { $0.id == cipherID })
+            ?? overviewStore.pinnedSummaries.first(where: { $0.id == cipherID }))?.favorite
         do {
-            try await withBatchIfAttached(accountID: accountID) {
-                let currentFavorite: Bool
-                if let summary = rawSummaries.first(where: { $0.id == cipherID })
-                    ?? pinnedSummaries.first(where: { $0.id == cipherID }) {
-                    currentFavorite = summary.favorite
-                } else {
-                    currentFavorite = try await listService.cipherDetail(accountID: accountID, cipherID: cipherID).favorite
-                }
-                _ = try await listService.patchCipher(
-                    accountID: accountID,
-                    patch: CipherPatch(cipherID: cipherID, favorite: !currentFavorite)
-                )
-            }
+            try await mutations.toggleFavorite(
+                accountID: accountID,
+                cipherID: cipherID,
+                knownFavorite: knownFavorite
+            )
             await reloadDirectlyIfUnattached(accountID: accountID)
         } catch {
             errorMessage = error.localizedDescription
@@ -600,21 +593,11 @@ public final class VaultListViewModel {
         }
     }
 
-    // MARK: - Folder Mutations
-
     @discardableResult
     public func createFolder(accountID: String, name: String) async throws -> FolderSummary {
-        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            let error = VaultCoreError.invalidInput("Folder name is required.")
-            errorMessage = error.localizedDescription
-            throw error
-        }
         errorMessage = nil
         do {
-            let created = try await withBatchIfAttached(accountID: accountID) {
-                try await listService.createFolder(accountID: accountID, name: trimmed)
-            }
+            let created = try await mutations.createFolder(accountID: accountID, name: name)
             await reloadDirectlyIfUnattached(accountID: accountID)
             return created
         } catch {
@@ -625,17 +608,13 @@ public final class VaultListViewModel {
 
     @discardableResult
     public func renameFolder(accountID: String, folderID: String, name: String) async throws -> FolderSummary {
-        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            let error = VaultCoreError.invalidInput("Folder name is required.")
-            errorMessage = error.localizedDescription
-            throw error
-        }
         errorMessage = nil
         do {
-            let renamed = try await withBatchIfAttached(accountID: accountID) {
-                try await listService.renameFolder(accountID: accountID, folderID: folderID, name: trimmed)
-            }
+            let renamed = try await mutations.renameFolder(
+                accountID: accountID,
+                folderID: folderID,
+                name: name
+            )
             await reloadDirectlyIfUnattached(accountID: accountID)
             return renamed
         } catch {
@@ -647,9 +626,7 @@ public final class VaultListViewModel {
     public func deleteFolder(accountID: String, folderID: String) async throws {
         errorMessage = nil
         do {
-            try await withBatchIfAttached(accountID: accountID) {
-                try await listService.deleteFolder(accountID: accountID, folderID: folderID)
-            }
+            try await mutations.deleteFolder(accountID: accountID, folderID: folderID)
             if folderFilter == folderID {
                 folderFilter = nil
             }
@@ -660,23 +637,18 @@ public final class VaultListViewModel {
         }
     }
 
-    // MARK: - Item Lifecycle Mutations & Undo
-
     public func archiveCipher(accountID: String, cipherID: String) async throws {
-        let name = cipherName(for: cipherID)
         errorMessage = nil
         do {
-            try await withBatchIfAttached(accountID: accountID) {
-                try await listService.archiveCipher(accountID: accountID, cipherID: cipherID)
-            }
+            try await mutations.archiveCipher(
+                accountID: accountID,
+                cipherID: cipherID,
+                cipherName: cipherName(for: cipherID)
+            )
             selectedCipherIDs.remove(cipherID)
-            if selectedCipherID == cipherID && scope == .active {
+            if selectedCipherID == cipherID && query.scope == .active {
                 selectedCipherID = nil
             }
-            undoBanner = UndoBannerState(
-                kind: .archived(cipherID: cipherID, cipherName: name),
-                message: "Archived \"\(name)\""
-            )
             await reloadDirectlyIfUnattached(accountID: accountID)
         } catch {
             errorMessage = error.localizedDescription
@@ -685,20 +657,17 @@ public final class VaultListViewModel {
     }
 
     public func unarchiveCipher(accountID: String, cipherID: String) async throws {
-        let name = cipherName(for: cipherID)
         errorMessage = nil
         do {
-            try await withBatchIfAttached(accountID: accountID) {
-                try await listService.unarchiveCipher(accountID: accountID, cipherID: cipherID)
-            }
+            try await mutations.unarchiveCipher(
+                accountID: accountID,
+                cipherID: cipherID,
+                cipherName: cipherName(for: cipherID)
+            )
             selectedCipherIDs.remove(cipherID)
-            if selectedCipherID == cipherID && scope == .archived {
+            if selectedCipherID == cipherID && query.scope == .archived {
                 selectedCipherID = nil
             }
-            undoBanner = UndoBannerState(
-                kind: .unarchived(cipherID: cipherID, cipherName: name),
-                message: "Unarchived \"\(name)\""
-            )
             await reloadDirectlyIfUnattached(accountID: accountID)
         } catch {
             errorMessage = error.localizedDescription
@@ -707,20 +676,17 @@ public final class VaultListViewModel {
     }
 
     public func trashCipher(accountID: String, cipherID: String) async throws {
-        let name = cipherName(for: cipherID)
         errorMessage = nil
         do {
-            try await withBatchIfAttached(accountID: accountID) {
-                try await listService.trashCipher(accountID: accountID, cipherID: cipherID)
-            }
+            try await mutations.trashCipher(
+                accountID: accountID,
+                cipherID: cipherID,
+                cipherName: cipherName(for: cipherID)
+            )
             selectedCipherIDs.remove(cipherID)
-            if selectedCipherID == cipherID && scope != .trashed {
+            if selectedCipherID == cipherID && query.scope != .trashed {
                 selectedCipherID = nil
             }
-            undoBanner = UndoBannerState(
-                kind: .trashed(cipherID: cipherID, cipherName: name),
-                message: "Moved \"\(name)\" to Trash"
-            )
             await reloadDirectlyIfUnattached(accountID: accountID)
         } catch {
             errorMessage = error.localizedDescription
@@ -729,20 +695,17 @@ public final class VaultListViewModel {
     }
 
     public func restoreCipher(accountID: String, cipherID: String) async throws {
-        let name = cipherName(for: cipherID)
         errorMessage = nil
         do {
-            try await withBatchIfAttached(accountID: accountID) {
-                try await listService.restoreCipher(accountID: accountID, cipherID: cipherID)
-            }
+            try await mutations.restoreCipher(
+                accountID: accountID,
+                cipherID: cipherID,
+                cipherName: cipherName(for: cipherID)
+            )
             selectedCipherIDs.remove(cipherID)
-            if selectedCipherID == cipherID && scope == .trashed {
+            if selectedCipherID == cipherID && query.scope == .trashed {
                 selectedCipherID = nil
             }
-            undoBanner = UndoBannerState(
-                kind: .restored(cipherID: cipherID, cipherName: name),
-                message: "Restored \"\(name)\""
-            )
             await reloadDirectlyIfUnattached(accountID: accountID)
         } catch {
             errorMessage = error.localizedDescription
@@ -753,15 +716,10 @@ public final class VaultListViewModel {
     public func permanentlyDeleteCipher(accountID: String, cipherID: String) async throws {
         errorMessage = nil
         do {
-            try await withBatchIfAttached(accountID: accountID) {
-                try await listService.permanentlyDeleteCipher(accountID: accountID, cipherID: cipherID)
-            }
+            try await mutations.permanentlyDeleteCipher(accountID: accountID, cipherID: cipherID)
             selectedCipherIDs.remove(cipherID)
             if selectedCipherID == cipherID {
                 selectedCipherID = nil
-            }
-            if undoBanner?.kind.cipherID == cipherID {
-                undoBanner = nil
             }
             await reloadDirectlyIfUnattached(accountID: accountID)
         } catch {
@@ -774,14 +732,11 @@ public final class VaultListViewModel {
     public func emptyTrash(accountID: String) async throws -> Int {
         errorMessage = nil
         do {
-            let deletedCount = try await withBatchIfAttached(accountID: accountID) {
-                try await listService.emptyTrash(accountID: accountID)
-            }
-            if scope == .trashed {
+            let deletedCount = try await mutations.emptyTrash(accountID: accountID)
+            if query.scope == .trashed {
                 selectedCipherID = nil
                 exitMultiSelectMode()
             }
-            undoBanner = nil
             await reloadDirectlyIfUnattached(accountID: accountID)
             return deletedCount
         } catch {
@@ -790,25 +745,10 @@ public final class VaultListViewModel {
         }
     }
 
-    /// Reverses the action described by the active `undoBanner`.
     public func performUndo(accountID: String) async throws {
-        guard let banner = undoBanner else { return }
-        undoBanner = nil
         errorMessage = nil
-
         do {
-            try await withBatchIfAttached(accountID: accountID) {
-                switch banner.kind {
-                case .trashed(let cipherID, _):
-                    try await listService.restoreCipher(accountID: accountID, cipherID: cipherID)
-                case .restored(let cipherID, _):
-                    try await listService.trashCipher(accountID: accountID, cipherID: cipherID)
-                case .archived(let cipherID, _):
-                    try await listService.unarchiveCipher(accountID: accountID, cipherID: cipherID)
-                case .unarchived(let cipherID, _):
-                    try await listService.archiveCipher(accountID: accountID, cipherID: cipherID)
-                }
-            }
+            try await mutations.performUndo(accountID: accountID)
             await reloadDirectlyIfUnattached(accountID: accountID)
         } catch {
             errorMessage = error.localizedDescription
@@ -816,19 +756,10 @@ public final class VaultListViewModel {
         }
     }
 
-    /// Summary of a sequential bulk mutation across multiple selected vault items.
-    public struct BulkOperationResult: Sendable, Equatable {
-        public let succeededCount: Int
-        public let failedCount: Int
-
-        public init(succeededCount: Int, failedCount: Int) {
-            self.succeededCount = succeededCount
-            self.failedCount = failedCount
-        }
+    public func dismissUndoBanner() {
+        mutations.dismissUndoBanner()
     }
 
-    /// Creates a personal duplicate of `cipherID` and reloads the vault list.
-    /// Fenced by `sessionGeneration` so account switches/locks cannot overwrite the new session.
     @discardableResult
     public func cloneCipher(
         accountID: String,
@@ -838,20 +769,18 @@ public final class VaultListViewModel {
         let capturedSession = sessionGeneration
         errorMessage = nil
         do {
-            let cloned = try await withBatchIfAttached(accountID: accountID) {
-                try await listService.cloneCipher(
-                    accountID: accountID,
-                    cipherID: cipherID,
-                    repromptPassword: repromptPassword
-                )
-            }
+            let cloned = try await mutations.cloneCipher(
+                accountID: accountID,
+                cipherID: cipherID,
+                repromptPassword: repromptPassword
+            )
             guard sessionGeneration == capturedSession else {
                 throw VaultCoreError.locked
             }
-            // If cloning from a scope/filter that cannot contain the new personal unpinned active item
-            // (e.g. Archive, Pinned, Organization, or Collection), switch to Active All Items so the
-            // newly created clone is visible in `summaries` and all toolbar/menu commands stay enabled.
-            if scope != .active || favoritesOnly || organizationFilter != nil || collectionFilter != nil {
+            if query.scope != .active
+                || query.favoritesOnly
+                || query.organizationFilter != nil
+                || query.collectionFilter != nil {
                 applyFilters(
                     scope: .active,
                     typeFilter: nil,
@@ -880,134 +809,98 @@ public final class VaultListViewModel {
         }
     }
 
-    /// Returns `true` when every currently displayed summary is included in `selectedCipherIDs`.
-    public var areAllDisplayedSelected: Bool {
-        !summaries.isEmpty && summaries.allSatisfy { selectedCipherIDs.contains($0.id) }
-    }
-
-    /// Exits multi-select mode and clears bulk selections.
-    public func exitMultiSelectMode() {
-        isMultiSelectMode = false
-        selectedCipherIDs.removeAll()
-    }
-
-    /// Selects all currently displayed summaries in multi-select mode.
-    public func selectAllDisplayed() {
-        selectedCipherIDs = Set(summaries.map(\.id))
-    }
-
-    /// Moves all `cipherIDs` to `folderID` (`nil` = Unfiled). Items that fail validation,
-    /// read-only checks, or reprompt enforcement are counted in `failedCount`.
     @discardableResult
     public func bulkMoveToFolder(
         accountID: String,
         cipherIDs: Set<String>,
         folderID: String?
     ) async -> BulkOperationResult {
-        await runBulkOperation(accountID: accountID, cipherIDs: cipherIDs) { id in
-            let folderPatch: SecretPatch<String> = if let folderID { .replace(folderID) } else { .clear }
-            let patch = CipherPatch(
-                cipherID: id,
-                folderID: folderPatch
+        await finalizeBulkOperation(accountID: accountID, cipherIDs: cipherIDs) {
+            await mutations.bulkMoveToFolder(
+                accountID: accountID,
+                cipherIDs: cipherIDs,
+                folderID: folderID
             )
-            _ = try await listService.patchCipher(accountID: accountID, patch: patch)
         }
     }
 
-    /// Archives all `cipherIDs`.
     @discardableResult
     public func bulkArchive(
         accountID: String,
         cipherIDs: Set<String>
     ) async -> BulkOperationResult {
-        await runBulkOperation(accountID: accountID, cipherIDs: cipherIDs) { id in
-            try await listService.archiveCipher(accountID: accountID, cipherID: id)
+        await finalizeBulkOperation(accountID: accountID, cipherIDs: cipherIDs) {
+            await mutations.bulkArchive(accountID: accountID, cipherIDs: cipherIDs)
         }
     }
 
-    /// Unarchives all `cipherIDs`.
     @discardableResult
     public func bulkUnarchive(
         accountID: String,
         cipherIDs: Set<String>
     ) async -> BulkOperationResult {
-        await runBulkOperation(accountID: accountID, cipherIDs: cipherIDs) { id in
-            try await listService.unarchiveCipher(accountID: accountID, cipherID: id)
+        await finalizeBulkOperation(accountID: accountID, cipherIDs: cipherIDs) {
+            await mutations.bulkUnarchive(accountID: accountID, cipherIDs: cipherIDs)
         }
     }
 
-    /// Moves all `cipherIDs` to Trash.
     @discardableResult
     public func bulkTrash(
         accountID: String,
         cipherIDs: Set<String>
     ) async -> BulkOperationResult {
-        await runBulkOperation(accountID: accountID, cipherIDs: cipherIDs) { id in
-            try await listService.trashCipher(accountID: accountID, cipherID: id)
+        await finalizeBulkOperation(accountID: accountID, cipherIDs: cipherIDs) {
+            await mutations.bulkTrash(accountID: accountID, cipherIDs: cipherIDs)
         }
     }
 
-    /// Restores all `cipherIDs` from Trash.
     @discardableResult
     public func bulkRestore(
         accountID: String,
         cipherIDs: Set<String>
     ) async -> BulkOperationResult {
-        await runBulkOperation(accountID: accountID, cipherIDs: cipherIDs) { id in
-            try await listService.restoreCipher(accountID: accountID, cipherID: id)
+        await finalizeBulkOperation(accountID: accountID, cipherIDs: cipherIDs) {
+            await mutations.bulkRestore(accountID: accountID, cipherIDs: cipherIDs)
         }
     }
 
-    /// Permanently destroys all `cipherIDs`.
     @discardableResult
     public func bulkPermanentlyDelete(
         accountID: String,
         cipherIDs: Set<String>
     ) async -> BulkOperationResult {
-        await runBulkOperation(accountID: accountID, cipherIDs: cipherIDs) { id in
-            try await listService.permanentlyDeleteCipher(accountID: accountID, cipherID: id)
+        await finalizeBulkOperation(accountID: accountID, cipherIDs: cipherIDs) {
+            await mutations.bulkPermanentlyDelete(accountID: accountID, cipherIDs: cipherIDs)
         }
     }
 
-    private func runBulkOperation(
+    // MARK: - Private Helpers
+
+    private func handleFilterMutation() {
+        exitMultiSelectMode()
+        recomputeDisplayedSummaries()
+        scheduleReloadQueryIfPaginated()
+    }
+
+    private func reloadDirectlyIfUnattached(accountID: String) async {
+        if dispatcher == nil {
+            await load(accountID: accountID)
+        }
+    }
+
+    private func finalizeBulkOperation(
         accountID: String,
         cipherIDs: Set<String>,
-        operation: (String) async throws -> Void
+        perform: () async -> BulkOperationResult
     ) async -> BulkOperationResult {
-        guard !cipherIDs.isEmpty, !isPerformingBulkAction else {
+        guard !cipherIDs.isEmpty, !mutations.isPerformingBulkAction else {
             return BulkOperationResult(succeededCount: 0, failedCount: 0)
         }
         let capturedSession = sessionGeneration
-        isPerformingBulkAction = true
         errorMessage = nil
-        undoBanner = nil
-        defer {
-            if sessionGeneration == capturedSession {
-                isPerformingBulkAction = false
-            }
-        }
-
-        var succeeded = 0
-        var failed = 0
-        var firstError: String?
-        await withBatchIfAttached(accountID: accountID) {
-            for id in cipherIDs.sorted() {
-                guard sessionGeneration == capturedSession else {
-                    return
-                }
-                do {
-                    try await operation(id)
-                    succeeded += 1
-                } catch {
-                    failed += 1
-                    if firstError == nil {
-                        firstError = error.localizedDescription
-                    }
-                }
-            }
-        }
+        let result = await perform()
         guard sessionGeneration == capturedSession else {
-            return BulkOperationResult(succeededCount: succeeded, failedCount: failed)
+            return result
         }
         if let selected = selectedCipherID, cipherIDs.contains(selected) {
             selectedCipherID = nil
@@ -1016,19 +909,47 @@ public final class VaultListViewModel {
         isMultiSelectMode = false
         await reloadDirectlyIfUnattached(accountID: accountID)
         guard sessionGeneration == capturedSession else {
-            return BulkOperationResult(succeededCount: succeeded, failedCount: failed)
+            return result
         }
-        if let firstError, failed > 0 {
-            errorMessage = firstError
+        if result.failedCount > 0, let mutationError = mutations.errorMessage {
+            errorMessage = mutationError
         }
-        return BulkOperationResult(succeededCount: succeeded, failedCount: failed)
+        return result
     }
 
-    public func dismissUndoBanner() {
-        undoBanner = nil
+    private func scheduleReloadQueryIfPaginated() {
+        guard let accountID = loadedAccountID, needsServerReloadForCurrentFilters else { return }
+        activeFilterReloadTask?.cancel()
+        activeFilterReloadTask = Task { [weak self] in
+            guard !Task.isCancelled, let self else { return }
+            self.activeFilterReloadTask = nil
+            await self.reloadQuery(accountID: accountID)
+        }
     }
 
-    // MARK: - Private Helpers
+    private func reconcileStaleOrganizationFilters(
+        from overview: VaultOverview,
+        recomputeIfChanged: Bool = false
+    ) {
+        let enabledOrgIDs = Set(overview.organizations.filter(\.enabled).map(\.id))
+        var didChange = false
+        if let activeOrg = query.organizationFilter, !enabledOrgIDs.contains(activeOrg) {
+            query.organizationFilter = nil
+            didChange = true
+        }
+        if let activeCol = query.collectionFilter {
+            let stillValid = overview.collections.contains {
+                $0.id == activeCol && enabledOrgIDs.contains($0.organizationID)
+            }
+            if !stillValid {
+                query.collectionFilter = nil
+                didChange = true
+            }
+        }
+        if didChange && recomputeIfChanged {
+            handleFilterMutation()
+        }
+    }
 
     private func applySummaryPage(
         _ page: SummaryPageResponse,
@@ -1051,32 +972,20 @@ public final class VaultListViewModel {
         nextCursor = nil
         hasMorePages = false
         totalMatchedCount = 0
-        loadedFilterSnapshot = nil
+        loadedQuery = nil
         selectedCipherIDs = []
         isSearchResult = false
         searchAppliedTypeFilter = nil
         searchAppliedFolderFilter = nil
     }
 
-    private func resetOverviewState() {
-        folders = []
-        organizations = []
-        collections = []
-        totalActiveCount = 0
-        pinnedCount = 0
-        codesCount = 0
-        unfiledCount = 0
-        archivedCount = 0
-        trashedCount = 0
-        typeCounts = [:]
-        pinnedSummaries = []
-        recentActiveSummaries = []
-    }
-
     private func resetForAccountSwitch() {
         sessionGeneration &+= 1
+        mutations.invalidateSession()
         resetListState()
-        resetOverviewState()
+        if ownsOverviewStore {
+            overviewStore.clear()
+        }
         loadedAccountID = nil
         loadedScope = nil
         selectedCipherID = nil
@@ -1096,84 +1005,45 @@ public final class VaultListViewModel {
             ?? "Item"
     }
 
-    private func recomputeActiveCounts(from activeSummaries: [CipherSummary]) {
-        var counts: [CipherType: Int] = [:]
-        var pinned: [CipherSummary] = []
-        var totpTotal = 0
-        var unfiledTotal = 0
-
-        for summary in activeSummaries {
-            counts[summary.type, default: 0] += 1
-            if summary.favorite {
-                pinned.append(summary)
-            }
-            if summary.hasTOTP {
-                totpTotal += 1
-            }
-            if summary.folderID == nil || summary.folderID?.isEmpty == true {
-                unfiledTotal += 1
-            }
-        }
-
-        pinned.sort { lhs, rhs in
-            let cmp = lhs.name.localizedStandardCompare(rhs.name)
-            return cmp != .orderedSame ? (cmp == .orderedAscending) : (lhs.id < rhs.id)
-        }
-
-        let sortedRecent = activeSummaries.sorted { lhs, rhs in
-            if lhs.revisionDate != rhs.revisionDate {
-                return lhs.revisionDate > rhs.revisionDate
-            }
-            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-        }
-
-        if totalActiveCount != activeSummaries.count { totalActiveCount = activeSummaries.count }
-        if typeCounts != counts { typeCounts = counts }
-        if pinnedCount != pinned.count { pinnedCount = pinned.count }
-        if pinnedSummaries != pinned { pinnedSummaries = pinned }
-        if codesCount != totpTotal { codesCount = totpTotal }
-        if unfiledCount != unfiledTotal { unfiledCount = unfiledTotal }
-        if recentActiveSummaries != sortedRecent { recentActiveSummaries = sortedRecent }
-    }
-
     private func recomputeDisplayedSummaries() {
-        let applyTypeFilter = !isSearchResult || typeFilter != searchAppliedTypeFilter
-        let applyFolderFilter = !isSearchResult || folderFilter != searchAppliedFolderFilter
+        let applyTypeFilter = !isSearchResult || query.typeFilter != searchAppliedTypeFilter
+        let applyFolderFilter = !isSearchResult || query.folderFilter != searchAppliedFolderFilter
         var filtered: [CipherSummary] = []
         filtered.reserveCapacity(rawSummaries.count)
 
         for summary in rawSummaries {
-            if applyTypeFilter, let typeFilter, summary.type != typeFilter {
+            if applyTypeFilter, let typeFilter = query.typeFilter, summary.type != typeFilter {
                 continue
             }
-            if let folderFilter {
+            if let folderFilter = query.folderFilter {
                 if applyFolderFilter && summary.folderID != folderFilter {
                     continue
                 }
-            } else if unfiledOnly {
-                // `core.searchSummaries(...)` does not take `unfiledOnly`, so always enforce it client-side.
+            } else if query.unfiledOnly {
                 if let fid = summary.folderID, !fid.isEmpty {
                     continue
                 }
             }
-            if favoritesOnly && !summary.favorite {
+            if query.favoritesOnly && !summary.favorite {
                 continue
             }
-            if codesOnly && !summary.hasTOTP {
+            if query.codesOnly && !summary.hasTOTP {
                 continue
             }
-            if let organizationFilter, summary.organizationID != organizationFilter {
+            if let organizationFilter = query.organizationFilter,
+               summary.organizationID != organizationFilter {
                 continue
             }
-            if let collectionFilter, !summary.collectionIDs.contains(collectionFilter) {
+            if let collectionFilter = query.collectionFilter,
+               !summary.collectionIDs.contains(collectionFilter) {
                 continue
             }
             filtered.append(summary)
         }
 
-        // Preserve Core's relevance order during search.
         if !isSearchResult {
-            switch sortOrder {
+            let sortPinnedFirst = query.sortPinnedFirst
+            switch query.sortOrder {
             case .name:
                 filtered.sort { lhs, rhs in
                     if sortPinnedFirst && lhs.favorite != rhs.favorite {
@@ -1211,16 +1081,11 @@ public final class VaultListViewModel {
         if summaries != filtered {
             summaries = filtered
         }
-        // Always prune `selectedCipherIDs` to displayed IDs so invisible, trashed, or deleted
-        // items from another scope/filter can never be mutated by bulk actions.
         if !selectedCipherIDs.isEmpty {
             let visibleIDs = Set(filtered.map(\.id))
             let pruned = selectedCipherIDs.intersection(visibleIDs)
             if pruned != selectedCipherIDs {
                 selectedCipherIDs = pruned
-                // On macOS native multi-select (`isMultiSelectMode == false`), shrinking selection
-                // from >=2 items down to 1 must promote that item into `selectedCipherID` so the
-                // detail pane and single-item commands stay in sync with the highlighted row.
                 if !isMultiSelectMode && pruned.count == 1 && selectedCipherID == nil {
                     selectedCipherID = pruned.first
                 }

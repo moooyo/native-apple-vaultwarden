@@ -134,6 +134,7 @@ final class MacAppState {
 
     let sessionModel: AppSessionViewModel
     let loginModel: LoginViewModel
+    let overviewStore: VaultOverviewStore
     let vaultListModel: VaultListViewModel
     let itemDetailModel: ItemDetailViewModel
     let codesModel: CodesViewModel
@@ -167,8 +168,8 @@ final class MacAppState {
     var renamingFolder: FolderSummary?
     var renameFolderName: String = ""
     var deletingFolder: FolderSummary?
-    var archivedCount: Int { vaultListModel.archivedCount }
-    var trashedCount: Int { vaultListModel.trashedCount }
+    var archivedCount: Int { overviewStore.archivedCount }
+    var trashedCount: Int { overviewStore.trashedCount }
     var pendingAutoFillSaveCount: Int { hostCoordinator.pendingAutoFillSaveCount }
     var pendingAutoFillPromptMessage: String? {
         hostCoordinator.pendingAutoFillPromptMessage(locale: localeOverride)
@@ -177,7 +178,6 @@ final class MacAppState {
     var editCommandTrigger: Int = 0
     var infoCommandTrigger: Int = 0
     var createSendTrigger: Int = 0
-    var recentActiveSummaries: [CipherSummary] = []
 
     @ObservationIgnored private var resultToastTask: Task<Void, Never>?
     @ObservationIgnored private var activeObserver: (any NSObjectProtocol)?
@@ -210,7 +210,13 @@ final class MacAppState {
 
         self.sessionModel = sessionModel
         self.loginModel = LoginViewModel(core: core)
-        self.vaultListModel = VaultListViewModel(core: core, dispatcher: eventDispatcher)
+        let overviewStore = VaultOverviewStore(core: core, dispatcher: eventDispatcher)
+        self.overviewStore = overviewStore
+        self.vaultListModel = VaultListViewModel(
+            core: core,
+            overviewStore: overviewStore,
+            dispatcher: eventDispatcher
+        )
         self.itemDetailModel = ItemDetailViewModel(core: core)
         self.codesModel = CodesViewModel(core: core)
         self.generatorModel = GeneratorViewModel(core: core)
@@ -266,7 +272,6 @@ final class MacAppState {
                         guard let self else { return }
                         await self.vaultListModel.load(accountID: account.id)
                         self.reconcileSidebarSelectionAfterVaultReload()
-                        await self.refreshRecentActiveSummaries(accountID: account.id)
                     }
 
                 case .autoLockPolicyChanged:
@@ -357,7 +362,6 @@ final class MacAppState {
             accountID: accountID,
             forceReload: true
         )
-        await refreshRecentActiveSummaries(accountID: accountID)
 
         guard showToast else { return }
         switch syncModel.lastHandoffOutcome {
@@ -456,10 +460,10 @@ final class MacAppState {
         toastCoordinator.dismiss()
         resultToastTask?.cancel()
         resultToastMessage = nil
-        recentActiveSummaries = []
 
         vaultListModel.searchQuery = ""
         vaultListModel.clear()
+        overviewStore.clear()
         itemDetailModel.stopObserving()
         itemDetailModel.clear()
         codesModel.stopObserving()
@@ -502,7 +506,7 @@ final class MacAppState {
                 accountID: account.id,
                 forceReload: initialDrained > 0
             )
-            await refreshRecentActiveSummaries(accountID: account.id)
+            await overviewStore.load(accountID: account.id)
             await syncModel.loadStatus(accountID: account.id)
             guard case .unlocked(let stillCurrent) = sessionModel.phase,
                   stillCurrent.id == account.id else {
@@ -770,7 +774,6 @@ final class MacAppState {
             } else if case .collection = sidebarSelection {
                 sidebarSelection = .allItems
             }
-            await refreshRecentActiveSummaries(accountID: accountID)
             showResultToast(localized("Cloned \"\(cloned.name)\""))
         } catch {
             showResultToast(error.localizedDescription)
@@ -855,7 +858,6 @@ final class MacAppState {
         Task {
             do {
                 try await vaultListModel.toggleFavorite(accountID: account.id, cipherID: cipherID)
-                await refreshRecentActiveSummaries(accountID: account.id)
             } catch {
                 showResultToast(error.localizedDescription)
             }
@@ -990,7 +992,6 @@ final class MacAppState {
             } else if case .collection = sidebarSelection {
                 sidebarSelection = .allItems
             }
-            await refreshRecentActiveSummaries(accountID: accountID)
             showResultToast(localized("Cloned \"\(cloned.name)\""))
         }
     }
@@ -1013,23 +1014,10 @@ final class MacAppState {
         Task {
             do {
                 try await vaultListModel.trashCipher(accountID: account.id, cipherID: cipherID)
-                await refreshRecentActiveSummaries(accountID: account.id)
                 itemDetailModel.clear()
             } catch {
                 showResultToast(error.localizedDescription)
             }
-        }
-    }
-
-    func refreshRecentActiveSummaries(accountID: String) async {
-        if vaultListModel.hasLoadedSnapshot(accountID: accountID, scope: .active) {
-            recentActiveSummaries = vaultListModel.recentActiveSummaries
-            return
-        }
-        let overview = try? await core.vaultOverview(accountID: accountID)
-        if let overview {
-            vaultListModel.applyOverview(overview)
-            recentActiveSummaries = overview.recentActiveSummaries
         }
     }
 
@@ -1044,7 +1032,6 @@ final class MacAppState {
                 } else {
                     try await vaultListModel.archiveCipher(accountID: account.id, cipherID: cipherID)
                 }
-                await refreshRecentActiveSummaries(accountID: account.id)
                 itemDetailModel.clear()
             } catch {
                 showResultToast(error.localizedDescription)

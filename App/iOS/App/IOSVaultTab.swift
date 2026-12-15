@@ -59,8 +59,6 @@ struct IOSVaultTab: View {
     @State private var navigationPath: [IOSVaultRoute] = []
     @State private var hasExplicitSelection: Bool = false
     @State private var editPresentation: IOSEditPresentation?
-    @State private var archivedCount: Int = 0
-    @State private var trashedCount: Int = 0
     @State private var isCreatingFolder: Bool = false
     @State private var newFolderName: String = ""
     @State private var renamingFolder: FolderSummary?
@@ -426,6 +424,7 @@ struct IOSVaultTab: View {
         case .hidden(let scope):
             IOSHiddenItemsView(
                 core: core,
+                overviewStore: vaultListModel.overviewStore,
                 dispatcher: sessionModel.dispatcher,
                 accountID: account.id,
                 scope: scope,
@@ -451,6 +450,7 @@ struct IOSVaultTab: View {
         case .combinedHidden:
             IOSHiddenItemsView(
                 core: core,
+                overviewStore: vaultListModel.overviewStore,
                 dispatcher: sessionModel.dispatcher,
                 accountID: account.id,
                 scope: .trashed,
@@ -495,7 +495,6 @@ struct IOSVaultTab: View {
                 }
                 Task {
                     try? await vaultListModel.trashCipher(accountID: account.id, cipherID: cipherID)
-                    await refreshHiddenCounts()
                 }
             },
             onArchive: {
@@ -1003,7 +1002,6 @@ struct IOSVaultTab: View {
                                         trashHapticTrigger &+= 1
                                         Task {
                                             try? await vaultListModel.trashCipher(accountID: account.id, cipherID: summary.id)
-                                            await refreshHiddenCounts()
                                         }
                                     } label: {
                                         Label("Trash", systemImage: "trash")
@@ -1013,7 +1011,6 @@ struct IOSVaultTab: View {
                                         trashHapticTrigger &+= 1
                                         Task {
                                             try? await vaultListModel.archiveCipher(accountID: account.id, cipherID: summary.id)
-                                            await refreshHiddenCounts()
                                         }
                                     } label: {
                                         Label("Archive", systemImage: "archivebox")
@@ -1035,7 +1032,6 @@ struct IOSVaultTab: View {
                                         trashHapticTrigger &+= 1
                                         Task {
                                             try? await vaultListModel.trashCipher(accountID: account.id, cipherID: summary.id)
-                                            await refreshHiddenCounts()
                                         }
                                     } label: {
                                         Label("Move to Trash", systemImage: "trash")
@@ -1044,7 +1040,6 @@ struct IOSVaultTab: View {
                                         trashHapticTrigger &+= 1
                                         Task {
                                             try? await vaultListModel.archiveCipher(accountID: account.id, cipherID: summary.id)
-                                            await refreshHiddenCounts()
                                         }
                                     } label: {
                                         Label("Archive", systemImage: "archivebox")
@@ -1064,7 +1059,7 @@ struct IOSVaultTab: View {
                         HStack {
                             Label("Archived", systemImage: "archivebox")
                             Spacer()
-                            Text("\(archivedCount)")
+                            Text("\(vaultListModel.overviewStore.archivedCount)")
                                 .font(VaultTokens.Typography.footnote)
                                 .foregroundStyle(.secondary)
                         }
@@ -1074,7 +1069,7 @@ struct IOSVaultTab: View {
                         HStack {
                             Label("Trash", systemImage: "trash")
                             Spacer()
-                            Text("\(trashedCount)")
+                            Text("\(vaultListModel.overviewStore.trashedCount)")
                                 .font(VaultTokens.Typography.footnote)
                                 .foregroundStyle(.secondary)
                         }
@@ -1105,7 +1100,6 @@ struct IOSVaultTab: View {
                             cipherIDs: selected,
                             folderID: nil
                         )
-                        await refreshHiddenCounts()
                         showResultToast(iosBulkToast(verb: "Moved", result: result))
                     }
                 }
@@ -1119,7 +1113,6 @@ struct IOSVaultTab: View {
                                     cipherIDs: selected,
                                     folderID: folder.id
                                 )
-                                await refreshHiddenCounts()
                                 showResultToast(iosBulkToast(verb: "Moved", result: result))
                             }
                         }
@@ -1140,7 +1133,6 @@ struct IOSVaultTab: View {
                         accountID: account.id,
                         cipherIDs: selected
                     )
-                    await refreshHiddenCounts()
                     showResultToast(iosBulkToast(verb: "Archived", result: result))
                 }
             } label: {
@@ -1157,7 +1149,6 @@ struct IOSVaultTab: View {
                         accountID: account.id,
                         cipherIDs: selected
                     )
-                    await refreshHiddenCounts()
                     showResultToast(iosBulkToast(verb: "Trashed", result: result))
                 }
             } label: {
@@ -1314,20 +1305,6 @@ struct IOSVaultTab: View {
 
     private func reloadVaultAndCounts() async {
         await vaultListModel.load(accountID: account.id)
-        await refreshHiddenCounts()
-    }
-
-    private func refreshHiddenCounts() async {
-        if vaultListModel.hasLoadedSnapshot(accountID: account.id, scope: vaultListModel.scope) {
-            archivedCount = vaultListModel.archivedCount
-            trashedCount = vaultListModel.trashedCount
-            return
-        }
-        let overview = try? await core.vaultOverview(accountID: account.id)
-        if let overview {
-            archivedCount = overview.archivedCount
-            trashedCount = overview.trashedCount
-        }
     }
 
     private static func label(for type: CipherType) -> LocalizedStringKey {

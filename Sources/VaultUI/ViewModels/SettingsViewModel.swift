@@ -71,6 +71,9 @@ public enum AutoLockSystemEvent: Sendable, Equatable, Hashable {
 
 /// Application preferences, security/SSH agent toggles, and per-account monotonic
 /// `ContinuousClock.Instant` session timeout management.
+///
+/// Composes focused sub-models for account credential/2FA security (`accountSecurity`),
+/// Login with Device approvals (`deviceApprovals`), and Homelab networking (`homelab`).
 @MainActor
 @Observable
 public final class SettingsViewModel {
@@ -79,6 +82,14 @@ public final class SettingsViewModel {
     private static let lockOnSleepOrScreenLockKey = "openvault.security.lockOnSleepOrScreenLock"
     private static let languageKey = "openvault.appearance.language"
     private static let appearanceKey = "openvault.appearance.mode"
+
+    // MARK: - Composed Sub-Models
+
+    public let accountSecurity: AccountSecurityViewModel
+    public let deviceApprovals: DeviceApprovalViewModel
+    public let homelab: HomelabNetworkViewModel
+
+    // MARK: - Preferences & Policy State
 
     public var autoLockPolicy: AutoLockPolicy {
         didSet {
@@ -100,7 +111,7 @@ public final class SettingsViewModel {
     public var timeoutAction: TimeoutAction {
         didSet {
             if oldValue != timeoutAction {
-                defaults.set(timeoutAction.rawValue, forKey: OpenVaultConstants.Preference.timeoutAction)
+                preferences.set(timeoutAction.rawValue, forKey: OpenVaultConstants.Preference.timeoutAction)
             }
         }
     }
@@ -108,7 +119,7 @@ public final class SettingsViewModel {
     public var clipboardLifetime: ClipboardLifetime {
         didSet {
             if oldValue != clipboardLifetime {
-                defaults.set(clipboardLifetime.rawValue, forKey: OpenVaultConstants.Preference.clipboardTimeout)
+                preferences.set(clipboardLifetime.rawValue, forKey: OpenVaultConstants.Preference.clipboardTimeout)
             }
         }
     }
@@ -137,7 +148,7 @@ public final class SettingsViewModel {
     public var showUsernamesInList: Bool {
         didSet {
             if oldValue != showUsernamesInList {
-                defaults.set(showUsernamesInList, forKey: Self.showUsernamesInListKey)
+                preferences.set(showUsernamesInList, forKey: Self.showUsernamesInListKey)
             }
         }
     }
@@ -145,7 +156,7 @@ public final class SettingsViewModel {
     public var showInMenuBar: Bool {
         didSet {
             if oldValue != showInMenuBar {
-                defaults.set(showInMenuBar, forKey: Self.showInMenuBarKey)
+                preferences.set(showInMenuBar, forKey: Self.showInMenuBarKey)
             }
         }
     }
@@ -153,7 +164,7 @@ public final class SettingsViewModel {
     public var lockOnSleepOrScreenLock: Bool {
         didSet {
             if oldValue != lockOnSleepOrScreenLock {
-                defaults.set(lockOnSleepOrScreenLock, forKey: Self.lockOnSleepOrScreenLockKey)
+                preferences.set(lockOnSleepOrScreenLock, forKey: Self.lockOnSleepOrScreenLockKey)
             }
         }
     }
@@ -169,7 +180,7 @@ public final class SettingsViewModel {
     public var language: AppLanguage {
         didSet {
             if oldValue != language {
-                defaults.set(language.rawValue, forKey: Self.languageKey)
+                preferences.set(language.rawValue, forKey: Self.languageKey)
             }
         }
     }
@@ -177,7 +188,7 @@ public final class SettingsViewModel {
     public var appearance: AppAppearance {
         didSet {
             if oldValue != appearance {
-                defaults.set(appearance.rawValue, forKey: Self.appearanceKey)
+                preferences.set(appearance.rawValue, forKey: Self.appearanceKey)
             }
         }
     }
@@ -185,19 +196,7 @@ public final class SettingsViewModel {
     /// Returns `true` when `raw` is empty (no override) or a valid `https://` URL with a host
     /// and without embedded credentials, query strings, or fragments.
     public static func isValidCustomEndpointURL(_ raw: String) -> Bool {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return true }
-        guard let components = URLComponents(string: trimmed),
-              components.scheme?.lowercased() == "https",
-              let host = components.host,
-              !host.isEmpty,
-              components.user == nil,
-              components.password == nil,
-              components.query == nil,
-              components.fragment == nil else {
-            return false
-        }
-        return true
+        HomelabNetworkViewModel.isValidCustomEndpointURL(raw)
     }
 
     public var customIdentityURL: String {
@@ -205,9 +204,9 @@ public final class SettingsViewModel {
             if oldValue != customIdentityURL {
                 let trimmed = customIdentityURL.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty {
-                    defaults.removeObject(forKey: OpenVaultConstants.Preference.customIdentityURL)
+                    preferences.removeObject(forKey: OpenVaultConstants.Preference.customIdentityURL)
                 } else if Self.isValidCustomEndpointURL(trimmed) {
-                    defaults.set(trimmed, forKey: OpenVaultConstants.Preference.customIdentityURL)
+                    preferences.set(trimmed, forKey: OpenVaultConstants.Preference.customIdentityURL)
                 }
             }
         }
@@ -218,9 +217,9 @@ public final class SettingsViewModel {
             if oldValue != customAPIURL {
                 let trimmed = customAPIURL.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty {
-                    defaults.removeObject(forKey: OpenVaultConstants.Preference.customAPIURL)
+                    preferences.removeObject(forKey: OpenVaultConstants.Preference.customAPIURL)
                 } else if Self.isValidCustomEndpointURL(trimmed) {
-                    defaults.set(trimmed, forKey: OpenVaultConstants.Preference.customAPIURL)
+                    preferences.set(trimmed, forKey: OpenVaultConstants.Preference.customAPIURL)
                 }
             }
         }
@@ -230,55 +229,42 @@ public final class SettingsViewModel {
     public private(set) var sshAgentStatus: SSHAgentStatus?
     public private(set) var isUpdatingBiometrics: Bool = false
     public private(set) var isUpdatingSSHAgent: Bool = false
-    public private(set) var pendingDeviceApprovals: [PendingDeviceApproval] = []
-    public private(set) var isLoadingDeviceApprovals: Bool = false
-    public private(set) var respondingDeviceApprovalID: String?
-    public private(set) var twoFactorProviders: [TwoFactorProviderStatus] = []
-    public private(set) var isLoadingTwoFactorProviders: Bool = false
-    public private(set) var isMutatingTwoFactor: Bool = false
-    public private(set) var activeAuthenticatorSetup: AuthenticatorTwoFactorSetup?
-    public private(set) var revealedRecoveryCode: String?
-    public var twoFactorErrorMessage: String?
-    public private(set) var isUpdatingAccountCredentials: Bool = false
-    public var credentialChangeErrorMessage: String?
-    public private(set) var homelabConfig: HomelabNetworkConfig = HomelabNetworkConfig()
-    public private(set) var isUpdatingHomelabConfig: Bool = false
-    public var homelabConfigErrorMessage: String?
     public var errorMessage: String?
 
     @ObservationIgnored private let core: any VaultCoreServicing
-    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private let preferences: any PreferencesStoring
     @ObservationIgnored private let dispatcher: VaultEventDispatcher?
     @ObservationIgnored private var timeoutDeadlines: [String: ContinuousClock.Instant] = [:]
     @ObservationIgnored private var isHydratingCorePolicy: Bool = false
     @ObservationIgnored private var policyWrite: Task<Void, Never>?
     @ObservationIgnored private var committedPolicyVersion: UInt64?
     @ObservationIgnored private var policyGeneration: UInt64 = 0
-    @ObservationIgnored private var deviceApprovalGeneration: UInt64 = 0
-    @ObservationIgnored private var twoFactorSessionGeneration: UInt64 = 0
-    @ObservationIgnored private var twoFactorLoadGeneration: UInt64 = 0
-    @ObservationIgnored private var twoFactorSecretGeneration: UInt64 = 0
 
     public init(
         core: any VaultCoreServicing,
-        defaults: UserDefaults = OpenVaultConstants.Preference.defaults,
+        preferences: any PreferencesStoring = UserDefaultsPreferencesStore(),
         dispatcher: VaultEventDispatcher? = nil
     ) {
         self.core = core
-        self.defaults = defaults
+        self.preferences = preferences
         self.dispatcher = dispatcher
+        self.accountSecurity = AccountSecurityViewModel(core: core)
+        self.deviceApprovals = DeviceApprovalViewModel(core: core, dispatcher: dispatcher)
+        self.homelab = HomelabNetworkViewModel(core: core)
 
         self.autoLockPolicy = .minutes(15)
 
-        if let rawAction = defaults.string(forKey: OpenVaultConstants.Preference.timeoutAction),
+        if let rawAction = preferences.string(forKey: OpenVaultConstants.Preference.timeoutAction),
            let parsedAction = TimeoutAction(rawValue: rawAction) {
             self.timeoutAction = parsedAction
         } else {
             self.timeoutAction = .lock
         }
 
-        if let storedTimeout = defaults.object(forKey: OpenVaultConstants.Preference.clipboardTimeout) as? NSNumber {
-            self.clipboardLifetime = ClipboardLifetime(seconds: storedTimeout.intValue)
+        if preferences.object(forKey: OpenVaultConstants.Preference.clipboardTimeout) != nil {
+            self.clipboardLifetime = ClipboardLifetime(
+                seconds: preferences.integer(forKey: OpenVaultConstants.Preference.clipboardTimeout)
+            )
         } else {
             self.clipboardLifetime = .oneMinute
         }
@@ -286,42 +272,107 @@ public final class SettingsViewModel {
         self.copyCodeAfterFill = true
         self.autoFillConditionalPasskeyUpgrade = true
 
-        if defaults.object(forKey: Self.showUsernamesInListKey) != nil {
-            self.showUsernamesInList = defaults.bool(forKey: Self.showUsernamesInListKey)
+        if preferences.object(forKey: Self.showUsernamesInListKey) != nil {
+            self.showUsernamesInList = preferences.bool(forKey: Self.showUsernamesInListKey)
         } else {
             self.showUsernamesInList = true
         }
 
-        if defaults.object(forKey: Self.showInMenuBarKey) != nil {
-            self.showInMenuBar = defaults.bool(forKey: Self.showInMenuBarKey)
+        if preferences.object(forKey: Self.showInMenuBarKey) != nil {
+            self.showInMenuBar = preferences.bool(forKey: Self.showInMenuBarKey)
         } else {
             self.showInMenuBar = true
         }
 
-        if defaults.object(forKey: Self.lockOnSleepOrScreenLockKey) != nil {
-            self.lockOnSleepOrScreenLock = defaults.bool(forKey: Self.lockOnSleepOrScreenLockKey)
+        if preferences.object(forKey: Self.lockOnSleepOrScreenLockKey) != nil {
+            self.lockOnSleepOrScreenLock = preferences.bool(forKey: Self.lockOnSleepOrScreenLockKey)
         } else {
             self.lockOnSleepOrScreenLock = true
         }
 
         self.sshApprovalPolicy = .askEveryTime
 
-        if let rawLang = defaults.string(forKey: Self.languageKey),
+        if let rawLang = preferences.string(forKey: Self.languageKey),
            let parsedLang = AppLanguage(rawValue: rawLang) {
             self.language = parsedLang
         } else {
             self.language = .system
         }
 
-        if let rawAppearance = defaults.string(forKey: Self.appearanceKey),
+        if let rawAppearance = preferences.string(forKey: Self.appearanceKey),
            let parsedAppearance = AppAppearance(rawValue: rawAppearance) {
             self.appearance = parsedAppearance
         } else {
             self.appearance = .system
         }
 
-        self.customIdentityURL = defaults.string(forKey: OpenVaultConstants.Preference.customIdentityURL) ?? ""
-        self.customAPIURL = defaults.string(forKey: OpenVaultConstants.Preference.customAPIURL) ?? ""
+        self.customIdentityURL = preferences.string(forKey: OpenVaultConstants.Preference.customIdentityURL) ?? ""
+        self.customAPIURL = preferences.string(forKey: OpenVaultConstants.Preference.customAPIURL) ?? ""
+    }
+
+    public convenience init(
+        core: any VaultCoreServicing,
+        defaults: UserDefaults,
+        dispatcher: VaultEventDispatcher? = nil
+    ) {
+        self.init(
+            core: core,
+            preferences: UserDefaultsPreferencesStore(defaults: defaults),
+            dispatcher: dispatcher
+        )
+    }
+
+    // MARK: - Forwarded Sub-Model Projections
+
+    public var pendingDeviceApprovals: [PendingDeviceApproval] {
+        deviceApprovals.pendingDeviceApprovals
+    }
+    public var isLoadingDeviceApprovals: Bool {
+        deviceApprovals.isLoadingDeviceApprovals
+    }
+    public var respondingDeviceApprovalID: String? {
+        deviceApprovals.respondingDeviceApprovalID
+    }
+
+    public var twoFactorProviders: [TwoFactorProviderStatus] {
+        accountSecurity.twoFactorProviders
+    }
+    public var isLoadingTwoFactorProviders: Bool {
+        accountSecurity.isLoadingTwoFactorProviders
+    }
+    public var isMutatingTwoFactor: Bool {
+        accountSecurity.isMutatingTwoFactor
+    }
+    public var activeAuthenticatorSetup: AuthenticatorTwoFactorSetup? {
+        accountSecurity.activeAuthenticatorSetup
+    }
+    public var revealedRecoveryCode: String? {
+        accountSecurity.revealedRecoveryCode
+    }
+    public var twoFactorErrorMessage: String? {
+        get { accountSecurity.twoFactorErrorMessage }
+        set { accountSecurity.twoFactorErrorMessage = newValue }
+    }
+    public var hasEnabledTwoFactorProvider: Bool {
+        accountSecurity.hasEnabledTwoFactorProvider
+    }
+    public var isUpdatingAccountCredentials: Bool {
+        accountSecurity.isUpdatingAccountCredentials
+    }
+    public var credentialChangeErrorMessage: String? {
+        get { accountSecurity.credentialChangeErrorMessage }
+        set { accountSecurity.credentialChangeErrorMessage = newValue }
+    }
+
+    public var homelabConfig: HomelabNetworkConfig {
+        homelab.homelabConfig
+    }
+    public var isUpdatingHomelabConfig: Bool {
+        homelab.isUpdatingHomelabConfig
+    }
+    public var homelabConfigErrorMessage: String? {
+        get { homelab.homelabConfigErrorMessage }
+        set { homelab.homelabConfigErrorMessage = newValue }
     }
 
     // MARK: - Core-Backed Security Toggles
@@ -331,10 +382,9 @@ public final class SettingsViewModel {
         biometricEnabled = account?.biometricEnabled ?? false
         sshAgentStatus = await core.sshAgentStatus()
         if let accountID = account?.id {
-            await loadHomelabConfig(accountID: accountID)
+            await homelab.loadHomelabConfig(accountID: accountID)
         } else {
-            homelabConfig = HomelabNetworkConfig()
-            homelabConfigErrorMessage = nil
+            homelab.resetLoadedConfig()
         }
         await waitForPolicyWrites()
         let version = policyGeneration
@@ -454,8 +504,6 @@ public final class SettingsViewModel {
 
     // MARK: - Monotonic Per-Account Session Timeout (ContinuousClock)
 
-    /// Returns the monotonic timeout duration for `policy` (or the current `autoLockPolicy`),
-    /// or `nil` for event-driven / `.never` policies.
     public func timeoutDuration(for policy: AutoLockPolicy? = nil) -> Duration? {
         switch policy ?? autoLockPolicy {
         case .immediately:
@@ -467,7 +515,6 @@ public final class SettingsViewModel {
         }
     }
 
-    /// Calculates a monotonic deadline from `now` using `ContinuousClock.Instant`.
     public func timeoutDeadline(
         from now: ContinuousClock.Instant,
         policy: AutoLockPolicy? = nil
@@ -478,7 +525,6 @@ public final class SettingsViewModel {
         return now.advanced(by: duration)
     }
 
-    /// Records activity for `accountID` at monotonic instant `now` and returns the new deadline.
     @discardableResult
     public func recordActivity(
         for accountID: String,
@@ -493,12 +539,10 @@ public final class SettingsViewModel {
         }
     }
 
-    /// Returns the currently recorded monotonic deadline for `accountID`, if any.
     public func timeoutDeadline(for accountID: String) -> ContinuousClock.Instant? {
         timeoutDeadlines[accountID]
     }
 
-    /// Evaluates whether `accountID`'s session timeout has elapsed at monotonic instant `now`.
     public func isSessionExpired(
         for accountID: String,
         at now: ContinuousClock.Instant = ContinuousClock().now
@@ -509,363 +553,6 @@ public final class SettingsViewModel {
         return now >= deadline
     }
 
-    // MARK: - Login with Device Approvals
-
-    /// Purges transient account-scoped session state (pending device approvals, 2FA providers &
-    /// ephemeral setup/recovery secrets, in-flight status, and errors) on lock, sign-out, or
-    /// account switch so Account A's secrets never leak into Account B's Settings sheet.
-    public func clearTransientSessionState() {
-        deviceApprovalGeneration &+= 1
-        twoFactorSessionGeneration &+= 1
-        twoFactorLoadGeneration &+= 1
-        twoFactorSecretGeneration &+= 1
-        pendingDeviceApprovals = []
-        isLoadingDeviceApprovals = false
-        respondingDeviceApprovalID = nil
-        twoFactorProviders = []
-        isLoadingTwoFactorProviders = false
-        isMutatingTwoFactor = false
-        activeAuthenticatorSetup = nil
-        revealedRecoveryCode = nil
-        twoFactorErrorMessage = nil
-        isUpdatingAccountCredentials = false
-        credentialChangeErrorMessage = nil
-        errorMessage = nil
-    }
-
-    // MARK: - Master Password & KDF Management
-
-    /// Changes the account master password on the server and updates local wrapped keys.
-    @discardableResult
-    public func changeMasterPassword(
-        accountID: String,
-        currentPassword: String,
-        newPassword: String,
-        hint: String?
-    ) async throws -> AccountCredentialChangeResult {
-        let capturedSession = twoFactorSessionGeneration
-        isUpdatingAccountCredentials = true
-        credentialChangeErrorMessage = nil
-        defer {
-            if twoFactorSessionGeneration == capturedSession {
-                isUpdatingAccountCredentials = false
-            }
-        }
-        do {
-            let result = try await core.changeMasterPassword(
-                accountID: accountID,
-                currentPassword: currentPassword,
-                newPassword: newPassword,
-                hint: hint
-            )
-            guard twoFactorSessionGeneration == capturedSession else {
-                throw VaultCoreError.locked
-            }
-            return result
-        } catch {
-            if twoFactorSessionGeneration == capturedSession {
-                credentialChangeErrorMessage = error.localizedDescription
-            }
-            throw error
-        }
-    }
-
-    /// Updates the account KDF algorithm/parameters (e.g. upgrading PBKDF2 to Argon2id).
-    @discardableResult
-    public func changeKDF(
-        accountID: String,
-        masterPassword: String,
-        newParameters: KdfParameters
-    ) async throws -> AccountCredentialChangeResult {
-        let capturedSession = twoFactorSessionGeneration
-        isUpdatingAccountCredentials = true
-        credentialChangeErrorMessage = nil
-        defer {
-            if twoFactorSessionGeneration == capturedSession {
-                isUpdatingAccountCredentials = false
-            }
-        }
-        do {
-            let result = try await core.changeKDF(
-                accountID: accountID,
-                masterPassword: masterPassword,
-                newParameters: newParameters
-            )
-            guard twoFactorSessionGeneration == capturedSession else {
-                throw VaultCoreError.locked
-            }
-            return result
-        } catch {
-            if twoFactorSessionGeneration == capturedSession {
-                credentialChangeErrorMessage = error.localizedDescription
-            }
-            throw error
-        }
-    }
-
-    // MARK: - In-App Two-Factor Management
-
-    /// True when at least one two-factor authentication provider is enabled on the active account.
-    public var hasEnabledTwoFactorProvider: Bool {
-        twoFactorProviders.contains { $0.enabled }
-    }
-
-    /// Wipes ephemeral 2FA setup secrets (TOTP Base32 key / otpauth URI) and recovery code from memory,
-    /// fencing any in-flight setup/recovery responses so backgrounding or dismissal cannot backfill them.
-    public func clearTwoFactorSecrets() {
-        twoFactorSecretGeneration &+= 1
-        activeAuthenticatorSetup = nil
-        revealedRecoveryCode = nil
-        twoFactorErrorMessage = nil
-    }
-
-    /// Hides only the revealed recovery code without disturbing an active Authenticator setup card.
-    public func clearRecoveryCode() {
-        twoFactorSecretGeneration &+= 1
-        revealedRecoveryCode = nil
-    }
-
-    /// Refreshes configured two-factor provider statuses from Core (`GET /api/two-factor`).
-    public func loadTwoFactorProviders(accountID: String) async {
-        twoFactorLoadGeneration &+= 1
-        let capturedSession = twoFactorSessionGeneration
-        let capturedLoad = twoFactorLoadGeneration
-        isLoadingTwoFactorProviders = true
-        twoFactorErrorMessage = nil
-        defer {
-            if twoFactorSessionGeneration == capturedSession && twoFactorLoadGeneration == capturedLoad {
-                isLoadingTwoFactorProviders = false
-            }
-        }
-        do {
-            let statuses = try await core.twoFactorProviderStatuses(accountID: accountID)
-            guard twoFactorSessionGeneration == capturedSession && twoFactorLoadGeneration == capturedLoad else { return }
-            twoFactorProviders = statuses
-        } catch {
-            guard twoFactorSessionGeneration == capturedSession && twoFactorLoadGeneration == capturedLoad else { return }
-            twoFactorErrorMessage = error.localizedDescription
-        }
-    }
-
-    /// Verifies `masterPassword` and loads the ephemeral TOTP setup secret & `otpauth://` URI.
-    @discardableResult
-    public func beginAuthenticatorTwoFactorSetup(
-        accountID: String,
-        masterPassword: String
-    ) async throws -> AuthenticatorTwoFactorSetup {
-        let capturedSession = twoFactorSessionGeneration
-        let capturedSecret = twoFactorSecretGeneration
-        isMutatingTwoFactor = true
-        twoFactorErrorMessage = nil
-        defer {
-            if twoFactorSessionGeneration == capturedSession {
-                isMutatingTwoFactor = false
-            }
-        }
-        do {
-            let setup = try await core.beginAuthenticatorTwoFactorSetup(
-                accountID: accountID,
-                masterPassword: masterPassword
-            )
-            guard twoFactorSessionGeneration == capturedSession,
-                  twoFactorSecretGeneration == capturedSecret else {
-                throw VaultCoreError.locked
-            }
-            activeAuthenticatorSetup = setup
-            return setup
-        } catch {
-            if twoFactorSessionGeneration == capturedSession && twoFactorSecretGeneration == capturedSecret {
-                twoFactorErrorMessage = error.localizedDescription
-            }
-            throw error
-        }
-    }
-
-    /// Verifies the 6-digit TOTP `verificationCode` and enables Authenticator 2FA on the server.
-    public func enableAuthenticatorTwoFactor(
-        accountID: String,
-        masterPassword: String,
-        verificationCode: String
-    ) async throws {
-        guard let setup = activeAuthenticatorSetup else {
-            throw VaultCoreError.invalidInput("Start authenticator setup before verifying a code.")
-        }
-        let capturedSession = twoFactorSessionGeneration
-        isMutatingTwoFactor = true
-        twoFactorErrorMessage = nil
-        defer {
-            if twoFactorSessionGeneration == capturedSession {
-                isMutatingTwoFactor = false
-            }
-        }
-        do {
-            try await core.enableAuthenticatorTwoFactor(
-                accountID: accountID,
-                masterPassword: masterPassword,
-                secretKey: setup.secretKey,
-                verificationCode: verificationCode
-            )
-            guard twoFactorSessionGeneration == capturedSession else { return }
-            activeAuthenticatorSetup = nil
-            await loadTwoFactorProviders(accountID: accountID)
-        } catch {
-            if twoFactorSessionGeneration == capturedSession {
-                twoFactorErrorMessage = error.localizedDescription
-            }
-            throw error
-        }
-    }
-
-    /// Disables a configured two-factor provider and refreshes provider statuses.
-    public func disableTwoFactorProvider(
-        accountID: String,
-        provider: TwoFactorProvider,
-        masterPassword: String
-    ) async throws {
-        let capturedSession = twoFactorSessionGeneration
-        isMutatingTwoFactor = true
-        twoFactorErrorMessage = nil
-        defer {
-            if twoFactorSessionGeneration == capturedSession {
-                isMutatingTwoFactor = false
-            }
-        }
-        do {
-            try await core.disableTwoFactorProvider(
-                accountID: accountID,
-                provider: provider,
-                masterPassword: masterPassword
-            )
-            guard twoFactorSessionGeneration == capturedSession else { return }
-            if provider == .authenticator {
-                activeAuthenticatorSetup = nil
-            }
-            await loadTwoFactorProviders(accountID: accountID)
-        } catch {
-            if twoFactorSessionGeneration == capturedSession {
-                twoFactorErrorMessage = error.localizedDescription
-            }
-            throw error
-        }
-    }
-
-    /// Fetches and temporarily displays the account's two-factor recovery code.
-    @discardableResult
-    public func loadTwoFactorRecoveryCode(
-        accountID: String,
-        masterPassword: String
-    ) async throws -> String {
-        let capturedSession = twoFactorSessionGeneration
-        let capturedSecret = twoFactorSecretGeneration
-        isMutatingTwoFactor = true
-        twoFactorErrorMessage = nil
-        defer {
-            if twoFactorSessionGeneration == capturedSession {
-                isMutatingTwoFactor = false
-            }
-        }
-        do {
-            let result = try await core.twoFactorRecoveryCode(
-                accountID: accountID,
-                masterPassword: masterPassword
-            )
-            guard twoFactorSessionGeneration == capturedSession,
-                  twoFactorSecretGeneration == capturedSecret else {
-                throw VaultCoreError.locked
-            }
-            revealedRecoveryCode = result.code
-            return result.code
-        } catch {
-            if twoFactorSessionGeneration == capturedSession && twoFactorSecretGeneration == capturedSecret {
-                twoFactorErrorMessage = error.localizedDescription
-            }
-            throw error
-        }
-    }
-
-    /// Loads the redacted per-account Homelab networking configuration from Core.
-    public func loadHomelabConfig(accountID: String) async {
-        do {
-            homelabConfig = try await core.homelabNetworkConfig(accountID: accountID)
-            homelabConfigErrorMessage = nil
-        } catch {
-            homelabConfigErrorMessage = error.localizedDescription
-        }
-    }
-
-    /// Validates, persists, and live-applies per-account Homelab networking overrides.
-    @discardableResult
-    public func updateHomelabConfig(
-        accountID: String,
-        patch: HomelabNetworkConfigPatch
-    ) async throws -> HomelabNetworkConfig {
-        isUpdatingHomelabConfig = true
-        homelabConfigErrorMessage = nil
-        defer { isUpdatingHomelabConfig = false }
-        do {
-            let updated = try await core.updateHomelabNetworkConfig(accountID: accountID, patch: patch)
-            homelabConfig = updated
-            return updated
-        } catch {
-            homelabConfigErrorMessage = error.localizedDescription
-            throw error
-        }
-    }
-
-    /// Refreshes pending Login with Device requests awaiting approval on `accountID`.
-    public func loadPendingDeviceApprovals(accountID: String) async {
-        deviceApprovalGeneration &+= 1
-        let capturedGeneration = deviceApprovalGeneration
-        isLoadingDeviceApprovals = true
-        errorMessage = nil
-        defer {
-            if deviceApprovalGeneration == capturedGeneration {
-                isLoadingDeviceApprovals = false
-            }
-        }
-        do {
-            let approvals = try await core.pendingDeviceApprovals(accountID: accountID)
-            guard deviceApprovalGeneration == capturedGeneration else { return }
-            pendingDeviceApprovals = approvals
-        } catch {
-            guard deviceApprovalGeneration == capturedGeneration else { return }
-            errorMessage = error.localizedDescription
-        }
-    }
-
-    /// Approves or denies a pending Login with Device request and updates `pendingDeviceApprovals`.
-    public func respondToDeviceApproval(
-        accountID: String,
-        requestID: String,
-        approve: Bool,
-        expectedFingerprintPhrase: String? = nil
-    ) async throws {
-        let capturedGeneration = deviceApprovalGeneration
-        respondingDeviceApprovalID = requestID
-        errorMessage = nil
-        defer {
-            if deviceApprovalGeneration == capturedGeneration, respondingDeviceApprovalID == requestID {
-                respondingDeviceApprovalID = nil
-            }
-        }
-        do {
-            try await core.respondToDeviceApproval(
-                accountID: accountID,
-                requestID: requestID,
-                approve: approve,
-                expectedFingerprintPhrase: expectedFingerprintPhrase
-            )
-            guard deviceApprovalGeneration == capturedGeneration else { return }
-            pendingDeviceApprovals.removeAll { $0.id == requestID }
-        } catch {
-            guard deviceApprovalGeneration == capturedGeneration else { throw error }
-            errorMessage = error.localizedDescription
-            throw error
-        }
-    }
-
-    /// Returns the remaining monotonic duration before `accountID`'s session expires,
-    /// or `nil` if no time-based deadline is active.
     public func remainingTime(
         for accountID: String,
         at now: ContinuousClock.Instant = ContinuousClock().now
@@ -879,7 +566,6 @@ public final class SettingsViewModel {
         return now.duration(to: deadline)
     }
 
-    /// Returns `true` when `event` should immediately trigger `timeoutAction` under `autoLockPolicy`.
     public func shouldTriggerTimeout(for event: AutoLockSystemEvent) -> Bool {
         switch (autoLockPolicy, event) {
         case (.immediately, .background),
@@ -896,15 +582,10 @@ public final class SettingsViewModel {
         }
     }
 
-    /// Returns `true` when `event` should lock the vault taking both `autoLockPolicy`
-    /// and the dedicated `lockOnSleepOrScreenLock` toggle into account (§7.11).
     public func shouldLock(for event: AutoLockSystemEvent) -> Bool {
         effectiveTimeoutAction(for: event) != nil
     }
 
-    /// Resolves the concrete timeout action to run for `event`, or `nil` if no action applies.
-    /// When triggered solely by `lockOnSleepOrScreenLock` (and not by `autoLockPolicy`),
-    /// always returns `.lock` rather than `.signOut`.
     public func effectiveTimeoutAction(for event: AutoLockSystemEvent) -> TimeoutAction? {
         if shouldTriggerTimeout(for: event) {
             return timeoutAction
@@ -921,6 +602,144 @@ public final class SettingsViewModel {
 
     public func clearAllTimeouts() {
         timeoutDeadlines.removeAll()
+    }
+
+    // MARK: - Transient Session State Cleanup
+
+    /// Purges transient account-scoped session state across composed sub-models on lock,
+    /// sign-out, or account switch.
+    public func clearTransientSessionState() {
+        deviceApprovals.clear()
+        accountSecurity.clear()
+        errorMessage = nil
+    }
+
+    // MARK: - Delegated Account Security, 2FA, Homelab, and Device Approvals
+
+    @discardableResult
+    public func changeMasterPassword(
+        accountID: String,
+        currentPassword: String,
+        newPassword: String,
+        hint: String?
+    ) async throws -> AccountCredentialChangeResult {
+        try await accountSecurity.changeMasterPassword(
+            accountID: accountID,
+            currentPassword: currentPassword,
+            newPassword: newPassword,
+            hint: hint
+        )
+    }
+
+    @discardableResult
+    public func changeKDF(
+        accountID: String,
+        masterPassword: String,
+        newParameters: KdfParameters
+    ) async throws -> AccountCredentialChangeResult {
+        try await accountSecurity.changeKDF(
+            accountID: accountID,
+            masterPassword: masterPassword,
+            newParameters: newParameters
+        )
+    }
+
+    public func clearTwoFactorSecrets() {
+        accountSecurity.clearTwoFactorSecrets()
+    }
+
+    public func clearRecoveryCode() {
+        accountSecurity.clearRecoveryCode()
+    }
+
+    public func loadTwoFactorProviders(accountID: String) async {
+        await accountSecurity.loadTwoFactorProviders(accountID: accountID)
+    }
+
+    @discardableResult
+    public func beginAuthenticatorTwoFactorSetup(
+        accountID: String,
+        masterPassword: String
+    ) async throws -> AuthenticatorTwoFactorSetup {
+        try await accountSecurity.beginAuthenticatorTwoFactorSetup(
+            accountID: accountID,
+            masterPassword: masterPassword
+        )
+    }
+
+    public func enableAuthenticatorTwoFactor(
+        accountID: String,
+        masterPassword: String,
+        verificationCode: String
+    ) async throws {
+        try await accountSecurity.enableAuthenticatorTwoFactor(
+            accountID: accountID,
+            masterPassword: masterPassword,
+            verificationCode: verificationCode
+        )
+    }
+
+    public func disableTwoFactorProvider(
+        accountID: String,
+        provider: TwoFactorProvider,
+        masterPassword: String
+    ) async throws {
+        try await accountSecurity.disableTwoFactorProvider(
+            accountID: accountID,
+            provider: provider,
+            masterPassword: masterPassword
+        )
+    }
+
+    @discardableResult
+    public func loadTwoFactorRecoveryCode(
+        accountID: String,
+        masterPassword: String
+    ) async throws -> String {
+        try await accountSecurity.loadTwoFactorRecoveryCode(
+            accountID: accountID,
+            masterPassword: masterPassword
+        )
+    }
+
+    public func loadHomelabConfig(accountID: String) async {
+        await homelab.loadHomelabConfig(accountID: accountID)
+    }
+
+    @discardableResult
+    public func updateHomelabConfig(
+        accountID: String,
+        patch: HomelabNetworkConfigPatch
+    ) async throws -> HomelabNetworkConfig {
+        try await homelab.updateHomelabConfig(accountID: accountID, patch: patch)
+    }
+
+    public func loadPendingDeviceApprovals(accountID: String) async {
+        errorMessage = nil
+        await deviceApprovals.loadPendingDeviceApprovals(accountID: accountID)
+        if let approvalError = deviceApprovals.errorMessage {
+            errorMessage = approvalError
+        }
+    }
+
+    public func respondToDeviceApproval(
+        accountID: String,
+        requestID: String,
+        approve: Bool,
+        expectedFingerprintPhrase: String? = nil
+    ) async throws {
+        errorMessage = nil
+        do {
+            try await deviceApprovals.respondToDeviceApproval(
+                accountID: accountID,
+                requestID: requestID,
+                approve: approve,
+                expectedFingerprintPhrase: expectedFingerprintPhrase
+            )
+        } catch {
+            errorMessage = deviceApprovals.errorMessage ?? error.localizedDescription
+            throw error
+        }
     }
 
     // MARK: - Private Helpers

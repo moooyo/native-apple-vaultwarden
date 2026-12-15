@@ -26,8 +26,12 @@ public struct ChangeMasterPasswordSheet: View {
     @State private var completionBanner: String?
     @State private var requiresReauthNotice: Bool = false
 
+    private var accountSecurity: AccountSecurityViewModel {
+        settingsModel.accountSecurity
+    }
+
     private var isBusy: Bool {
-        isSubmitting || settingsModel.isUpdatingAccountCredentials
+        isSubmitting || accountSecurity.isUpdatingAccountCredentials
     }
 
     private var passwordsMatch: Bool {
@@ -177,7 +181,7 @@ public struct ChangeMasterPasswordSheet: View {
                 }
             }
             do {
-                let result = try await settingsModel.changeMasterPassword(
+                let result = try await accountSecurity.changeMasterPassword(
                     accountID: account.id,
                     currentPassword: current,
                     newPassword: next,
@@ -216,7 +220,7 @@ public struct ChangeMasterPasswordSheet: View {
         clearPlaintextInputs()
         isSubmitting = false
         localErrorMessage = nil
-        settingsModel.credentialChangeErrorMessage = nil
+        accountSecurity.credentialChangeErrorMessage = nil
     }
 }
 
@@ -243,11 +247,6 @@ public struct KDFSettingsSheet: View {
     @State private var completionBanner: String?
     @State private var requiresReauthNotice: Bool = false
 
-    private static let pbkdf2Range = 600_000...2_000_000
-    private static let argon2MemoryRange = 16...512
-    private static let argon2IterationsRange = 1...10
-    private static let argon2ParallelismRange = 1...16
-
     public init(
         settingsModel: SettingsViewModel,
         sessionModel: AppSessionViewModel,
@@ -260,27 +259,46 @@ public struct KDFSettingsSheet: View {
         _displayedAccount = State(initialValue: account)
         // Default picker to Argon2id when currently on PBKDF2 so upgrading is one tap away.
         _selectedKdfType = State(initialValue: .argon2id)
-        let clampedPBKDF2 = min(max(account.kdfIterations, Self.pbkdf2Range.lowerBound), Self.pbkdf2Range.upperBound)
+        let clampedPBKDF2 = min(
+            max(account.kdfIterations, AccountSecurityViewModel.pbkdf2Range.lowerBound),
+            AccountSecurityViewModel.pbkdf2Range.upperBound
+        )
         _pbkdf2Iterations = State(initialValue: clampedPBKDF2)
         let initialArgon2Iter = account.kdfType == .argon2id
-            ? min(max(account.kdfIterations, Self.argon2IterationsRange.lowerBound), Self.argon2IterationsRange.upperBound)
+            ? min(
+                max(account.kdfIterations, AccountSecurityViewModel.argon2IterationsRange.lowerBound),
+                AccountSecurityViewModel.argon2IterationsRange.upperBound
+            )
             : 3
         _argon2Iterations = State(initialValue: initialArgon2Iter)
         let rawMem = account.kdfMemory ?? 64
-        let clampedMem = min(max(rawMem, Self.argon2MemoryRange.lowerBound), Self.argon2MemoryRange.upperBound)
+        let clampedMem = min(
+            max(rawMem, AccountSecurityViewModel.argon2MemoryRange.lowerBound),
+            AccountSecurityViewModel.argon2MemoryRange.upperBound
+        )
         _argon2MemoryMiB = State(initialValue: clampedMem)
         let rawPar = account.kdfParallelism ?? 4
-        let clampedPar = min(max(rawPar, Self.argon2ParallelismRange.lowerBound), Self.argon2ParallelismRange.upperBound)
+        let clampedPar = min(
+            max(rawPar, AccountSecurityViewModel.argon2ParallelismRange.lowerBound),
+            AccountSecurityViewModel.argon2ParallelismRange.upperBound
+        )
         _argon2Parallelism = State(initialValue: clampedPar)
     }
 
+    private var accountSecurity: AccountSecurityViewModel {
+        settingsModel.accountSecurity
+    }
+
     private var isBusy: Bool {
-        isSubmitting || settingsModel.isUpdatingAccountCredentials
+        isSubmitting || accountSecurity.isUpdatingAccountCredentials
     }
 
     private var exceedsArgon2WorkFactor: Bool {
         selectedKdfType == .argon2id
-            && (argon2Iterations * argon2MemoryMiB > KDF.maximumArgon2WorkMiBPasses)
+            && AccountSecurityViewModel.exceedsArgon2WorkFactor(
+                iterations: argon2Iterations,
+                memoryMiB: argon2MemoryMiB
+            )
     }
 
     private var targetParameters: KdfParameters {
@@ -362,7 +380,7 @@ public struct KDFSettingsSheet: View {
                     case .argon2id:
                         Stepper(
                             value: $argon2MemoryMiB,
-                            in: Self.argon2MemoryRange,
+                            in: AccountSecurityViewModel.argon2MemoryRange,
                             step: 16
                         ) {
                             HStack {
@@ -376,7 +394,7 @@ public struct KDFSettingsSheet: View {
 
                         Stepper(
                             value: $argon2Iterations,
-                            in: Self.argon2IterationsRange
+                            in: AccountSecurityViewModel.argon2IterationsRange
                         ) {
                             HStack {
                                 Text("Iterations", bundle: .module)
@@ -389,7 +407,7 @@ public struct KDFSettingsSheet: View {
 
                         Stepper(
                             value: $argon2Parallelism,
-                            in: Self.argon2ParallelismRange
+                            in: AccountSecurityViewModel.argon2ParallelismRange
                         ) {
                             HStack {
                                 Text("Parallelism", bundle: .module)
@@ -402,7 +420,7 @@ public struct KDFSettingsSheet: View {
 
                         if exceedsArgon2WorkFactor {
                             Text(
-                                "Iterations × Memory must not exceed \(KDF.maximumArgon2WorkMiBPasses) MiB-passes.",
+                                "Iterations × Memory must not exceed \(AccountSecurityViewModel.maximumArgon2WorkMiBPasses) MiB-passes.",
                                 bundle: .module
                             )
                             .font(VaultTokens.Typography.caption)
@@ -412,7 +430,7 @@ public struct KDFSettingsSheet: View {
                     case .pbkdf2:
                         Stepper(
                             value: $pbkdf2Iterations,
-                            in: Self.pbkdf2Range,
+                            in: AccountSecurityViewModel.pbkdf2Range,
                             step: 100_000
                         ) {
                             HStack {
@@ -514,7 +532,7 @@ public struct KDFSettingsSheet: View {
                 }
             }
             do {
-                let result = try await settingsModel.changeKDF(
+                let result = try await accountSecurity.changeKDF(
                     accountID: accountID,
                     masterPassword: password,
                     newParameters: params
@@ -552,6 +570,6 @@ public struct KDFSettingsSheet: View {
         clearPlaintextInputs()
         isSubmitting = false
         localErrorMessage = nil
-        settingsModel.credentialChangeErrorMessage = nil
+        accountSecurity.credentialChangeErrorMessage = nil
     }
 }

@@ -140,7 +140,6 @@ struct MacMainWorkspaceView: View {
                 onUndo: {
                     Task {
                         try? await appState.vaultListModel.performUndo(accountID: account.id)
-                        await appState.refreshRecentActiveSummaries(accountID: account.id)
                     }
                 },
                 onDismiss: {
@@ -184,7 +183,6 @@ struct MacMainWorkspaceView: View {
                     }
                     Task {
                         await appState.vaultListModel.load(accountID: account.id)
-                        await appState.refreshRecentActiveSummaries(accountID: account.id)
                         await appState.itemDetailModel.load(
                             accountID: account.id,
                             cipherID: savedSummary.id
@@ -305,7 +303,6 @@ struct MacMainWorkspaceView: View {
                     do {
                         _ = try await appState.vaultListModel.emptyTrash(accountID: account.id)
                         appState.itemDetailModel.clear()
-                        await appState.refreshRecentActiveSummaries(accountID: account.id)
                         appState.showResultToast(appState.localized("Trash emptied"))
                     } catch {
                         appState.showResultToast(error.localizedDescription)
@@ -331,7 +328,6 @@ struct MacMainWorkspaceView: View {
                 Task {
                     do {
                         try await appState.vaultListModel.permanentlyDeleteCipher(accountID: account.id, cipherID: targetID)
-                        await appState.refreshRecentActiveSummaries(accountID: account.id)
                         if appState.itemDetailModel.cipherID == targetID {
                             appState.itemDetailModel.clear()
                         }

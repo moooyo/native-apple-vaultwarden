@@ -541,17 +541,37 @@ actor MockVaultCoreService: VaultCoreServicing {
         return TransferImportPreview(itemCount: 0, folderCount: 0, skippedCount: 0)
     }
 
+    var storedHomelabConfig = HomelabNetworkConfig()
+    var updatedHomelabPatches: [HomelabNetworkConfigPatch] = []
+    var vaultOverviewCallCount: Int = 0
+
     func homelabNetworkConfig(accountID: String) async throws -> HomelabNetworkConfig {
         _ = accountID
-        return HomelabNetworkConfig()
+        return storedHomelabConfig
     }
 
     func updateHomelabNetworkConfig(
         accountID: String,
         patch: HomelabNetworkConfigPatch
     ) async throws -> HomelabNetworkConfig {
-        _ = (accountID, patch)
-        return HomelabNetworkConfig()
+        _ = accountID
+        updatedHomelabPatches.append(patch)
+        let pins = patch.pinnedSPKISHA256 ?? storedHomelabConfig.pinnedSPKISHA256
+        let cas = patch.customRootCADER ?? storedHomelabConfig.customRootCADER
+        let headerNames = patch.customHeaders.map { $0.keys.sorted() } ?? storedHomelabConfig.customHeaderNames
+        let hasClientCert: Bool
+        if let p12 = patch.clientCertificatePKCS12 {
+            hasClientCert = (p12 != nil && !(p12?.isEmpty ?? true))
+        } else {
+            hasClientCert = storedHomelabConfig.hasClientCertificate
+        }
+        storedHomelabConfig = HomelabNetworkConfig(
+            pinnedSPKISHA256: pins,
+            customRootCADER: cas,
+            customHeaderNames: headerNames,
+            hasClientCertificate: hasClientCert
+        )
+        return storedHomelabConfig
     }
 
     func sendTwoFactorEmailCode(
@@ -685,6 +705,7 @@ actor MockVaultCoreService: VaultCoreServicing {
     // MARK: - VaultCoreServicing: SQL Overview & Paginated Summary Queries
 
     func vaultOverview(accountID: String) async throws -> VaultOverview {
+        vaultOverviewCallCount += 1
         let activeSnap: VaultSnapshot
         if let snapshotHandler {
             let fetched = try await snapshotHandler(accountID, .active)

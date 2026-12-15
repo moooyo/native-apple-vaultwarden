@@ -287,7 +287,7 @@ struct MacMenuBarPopoverView: View {
         if !trimmed.isEmpty {
             return Array(quickResults.prefix(8))
         }
-        return Array(appState.recentActiveSummaries.prefix(7))
+        return Array(appState.overviewStore.recentActiveSummaries.prefix(7))
     }
 
     private func resolvedActiveRowID(in items: [CipherSummary]) -> String? {

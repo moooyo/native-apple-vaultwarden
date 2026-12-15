@@ -24,6 +24,7 @@ struct IOSUnlockedWorkspace: View {
     let core: any VaultCoreServicing
     let account: AccountInfo
     let sessionModel: AppSessionViewModel
+    let overviewStore: VaultOverviewStore
     let settingsModel: SettingsViewModel
     let generatorModel: GeneratorViewModel
     let transferModel: TransferViewModel
@@ -34,7 +35,7 @@ struct IOSUnlockedWorkspace: View {
     @Environment(\.platformBridge) private var platformBridge
     @Environment(\.locale) private var locale
     // Per-window navigation, filter, search, and selection models so side-by-side
-    // iPad windows stay completely independent while sharing session & VaultCore.
+    // iPad windows stay completely independent while sharing session, overviewStore, & VaultCore.
     @State private var vaultListModel: VaultListViewModel
     @State private var searchListModel: VaultListViewModel
     @State private var codesModel: CodesViewModel
@@ -48,8 +49,6 @@ struct IOSUnlockedWorkspace: View {
     @State private var codesEditPresentation: IOSEditPresentation?
     @State private var isCreatingSidebarFolder: Bool = false
     @State private var sidebarNewFolderName: String = ""
-    @State private var sidebarArchivedCount: Int = 0
-    @State private var sidebarTrashedCount: Int = 0
     @State private var sendCreateTrigger: Int = 0
     @State private var editCommandTrigger: Int = 0
     @State private var isSearchPresented: Bool = false
@@ -62,6 +61,7 @@ struct IOSUnlockedWorkspace: View {
         core: any VaultCoreServicing,
         account: AccountInfo,
         sessionModel: AppSessionViewModel,
+        overviewStore: VaultOverviewStore,
         settingsModel: SettingsViewModel,
         generatorModel: GeneratorViewModel,
         transferModel: TransferViewModel,
@@ -71,12 +71,25 @@ struct IOSUnlockedWorkspace: View {
         self.core = core
         self.account = account
         self.sessionModel = sessionModel
+        self.overviewStore = overviewStore
         self.settingsModel = settingsModel
         self.generatorModel = generatorModel
         self.transferModel = transferModel
         self.syncModel = syncModel
-        self._vaultListModel = State(initialValue: VaultListViewModel(core: core, dispatcher: sessionModel.dispatcher))
-        self._searchListModel = State(initialValue: VaultListViewModel(core: core, dispatcher: sessionModel.dispatcher))
+        self._vaultListModel = State(
+            initialValue: VaultListViewModel(
+                core: core,
+                overviewStore: overviewStore,
+                dispatcher: sessionModel.dispatcher
+            )
+        )
+        self._searchListModel = State(
+            initialValue: VaultListViewModel(
+                core: core,
+                overviewStore: overviewStore,
+                dispatcher: sessionModel.dispatcher
+            )
+        )
         self._codesModel = State(initialValue: CodesViewModel(core: core))
         self._sendModel = State(initialValue: SendWorkspaceViewModel(core: core))
     }
@@ -270,6 +283,7 @@ struct IOSUnlockedWorkspace: View {
                     NavigationStack {
                         IOSHiddenItemsView(
                             core: core,
+                            overviewStore: overviewStore,
                             dispatcher: sessionModel.dispatcher,
                             accountID: account.id,
                             scope: .archived,
@@ -281,7 +295,6 @@ struct IOSUnlockedWorkspace: View {
                             onMutated: {
                                 Task {
                                     await vaultListModel.load(accountID: account.id)
-                                    await refreshSidebarHiddenCounts()
                                 }
                             }
                         )
@@ -295,13 +308,14 @@ struct IOSUnlockedWorkspace: View {
                     }
                     .vaultToastHost(coordinator: toastCoordinator, isActive: selectedTab == .archived)
                 }
-                .badge(sidebarArchivedCount)
+                .badge(overviewStore.archivedCount)
                 .tabPlacement(.sidebarOnly)
 
                 Tab("Trash", systemImage: "trash.fill", value: IOSDestination.trashed) {
                     NavigationStack {
                         IOSHiddenItemsView(
                             core: core,
+                            overviewStore: overviewStore,
                             dispatcher: sessionModel.dispatcher,
                             accountID: account.id,
                             scope: .trashed,
@@ -313,7 +327,6 @@ struct IOSUnlockedWorkspace: View {
                             onMutated: {
                                 Task {
                                     await vaultListModel.load(accountID: account.id)
-                                    await refreshSidebarHiddenCounts()
                                 }
                             }
                         )
@@ -327,7 +340,7 @@ struct IOSUnlockedWorkspace: View {
                     }
                     .vaultToastHost(coordinator: toastCoordinator, isActive: selectedTab == .trashed)
                 }
-                .badge(sidebarTrashedCount)
+                .badge(overviewStore.trashedCount)
                 .tabPlacement(.sidebarOnly)
             }
             .defaultVisibility(.hidden, for: .tabBar)
@@ -339,8 +352,8 @@ struct IOSUnlockedWorkspace: View {
 
     var body: some View {
         workspaceTabView
-        .task(id: "\(account.id)|\(sessionModel.vaultChangeRevision)") {
-            await refreshSidebarHiddenCounts(forceFetch: true)
+        .task(id: account.id) {
+            await overviewStore.load(accountID: account.id)
         }
         .onChange(of: selectedTab) { _, destination in
             root.recordUserActivity()
@@ -519,7 +532,6 @@ struct IOSUnlockedWorkspace: View {
                 onUndo: {
                     Task {
                         try? await vaultListModel.performUndo(accountID: account.id)
-                        await refreshSidebarHiddenCounts()
                         if selectedTab == .search {
                             await searchListModel.search(accountID: account.id)
                         }
@@ -596,7 +608,6 @@ struct IOSUnlockedWorkspace: View {
                 Task {
                     _ = try? await syncModel.sync(accountID: account.id)
                     await vaultListModel.load(accountID: account.id)
-                    await refreshSidebarHiddenCounts()
                 }
             },
             focusSearch: {
@@ -770,19 +781,6 @@ struct IOSUnlockedWorkspace: View {
             }
         case .codes, .send, .generator, .search, .archived, .trashed:
             break
-        }
-    }
-
-    private func refreshSidebarHiddenCounts(forceFetch: Bool = false) async {
-        if !forceFetch && vaultListModel.hasLoadedSnapshot(accountID: account.id, scope: vaultListModel.scope) {
-            sidebarArchivedCount = vaultListModel.archivedCount
-            sidebarTrashedCount = vaultListModel.trashedCount
-            return
-        }
-        let overview = try? await core.vaultOverview(accountID: account.id)
-        if let overview {
-            sidebarArchivedCount = overview.archivedCount
-            sidebarTrashedCount = overview.trashedCount
         }
     }
 

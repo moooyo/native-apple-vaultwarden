@@ -27,6 +27,7 @@ final class IOSCompositionRoot {
     private(set) var eventDispatcher: VaultEventDispatcher?
     private(set) var hostCoordinator: HostSessionCoordinator?
     private(set) var sessionModel: AppSessionViewModel?
+    private(set) var overviewStore: VaultOverviewStore?
     private(set) var settingsModel: SettingsViewModel?
     private(set) var generatorModel: GeneratorViewModel?
     private(set) var transferModel: TransferViewModel?
@@ -733,6 +734,7 @@ final class IOSCompositionRoot {
         foregroundTimeoutTask = nil
         lastActivityRecordedAt = nil
         hostCoordinator?.cancelAutoSync()
+        overviewStore?.clear()
         generatorModel?.clear()
         transferModel?.clear()
         syncModel?.clear()
@@ -942,11 +944,13 @@ final class IOSCompositionRoot {
 
             let dispatcher = VaultEventDispatcher(core: bootstrapped.container)
             let session = AppSessionViewModel(core: bootstrapped.container, dispatcher: dispatcher)
+            let overview = VaultOverviewStore(core: bootstrapped.container, dispatcher: dispatcher)
             let settings = SettingsViewModel(core: bootstrapped.container, dispatcher: dispatcher)
             let sync = SyncStatusViewModel(core: bootstrapped.container, dispatcher: dispatcher)
 
             self.eventDispatcher = dispatcher
             self.sessionModel = session
+            self.overviewStore = overview
             self.settingsModel = settings
             self.generatorModel = GeneratorViewModel(core: bootstrapped.container)
             self.transferModel = TransferViewModel(core: bootstrapped.container)

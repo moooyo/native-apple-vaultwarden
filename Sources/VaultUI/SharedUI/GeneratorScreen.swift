@@ -395,7 +395,7 @@ public struct GeneratorScreen: View {
             #if os(macOS)
             Stepper(
                 value: $viewModel.passwordOptions.length,
-                in: PasswordGenerator.validLengthRange.lowerBound...64
+                in: GeneratorViewModel.passwordLengthRange
             ) {
                 HStack {
                     Text("Length", bundle: .module)
@@ -419,7 +419,7 @@ public struct GeneratorScreen: View {
                     get: { Double(viewModel.passwordOptions.length) },
                     set: { viewModel.passwordOptions.length = Int($0.rounded()) }
                 ),
-                in: Double(PasswordGenerator.validLengthRange.lowerBound)...64,
+                in: Double(GeneratorViewModel.passwordLengthRange.lowerBound)...Double(GeneratorViewModel.passwordLengthRange.upperBound),
                 step: 1
             ) {
                 Text("Length", bundle: .module)
@@ -503,7 +503,7 @@ public struct GeneratorScreen: View {
         VStack(alignment: .leading, spacing: VaultTokens.Spacing.sm) {
             Stepper(
                 value: $viewModel.passphraseOptions.wordCount,
-                in: PassphraseGenerator.validWordCountRange
+                in: GeneratorViewModel.passphraseWordCountRange
             ) {
                 #if os(macOS)
                 HStack {
@@ -573,7 +573,7 @@ public struct GeneratorScreen: View {
 
                 Stepper(
                     value: $viewModel.usernameRandomLength,
-                    in: UsernameGenerator.validRandomLengthRange
+                    in: GeneratorViewModel.usernameRandomLengthRange
                 ) {
                     #if os(macOS)
                     HStack {
@@ -618,7 +618,7 @@ public struct GeneratorScreen: View {
                 if viewModel.usernameIncludeNumber {
                     Stepper(
                         value: $viewModel.usernameDigitCount,
-                        in: UsernameGenerator.validDigitCountRange
+                        in: GeneratorViewModel.usernameDigitCountRange
                     ) {
                         #if os(macOS)
                         HStack {
