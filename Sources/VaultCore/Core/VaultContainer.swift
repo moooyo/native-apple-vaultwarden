@@ -536,7 +536,7 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
                 let value = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !key.isEmpty else { continue }
                 let lower = key.lowercased()
-                if lower == "authorization" || lower == "content-type" || lower == "host" {
+                if ServerEnvironment.forbiddenCustomHeaderNames.contains(lower) {
                     throw VaultCoreError.invalidInput("Custom header '\(key)' cannot override reserved HTTP headers.")
                 }
                 sanitized[key] = value
@@ -780,7 +780,7 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
     }
 
     func wireRefreshHandler(on client: BitwardenAPIClient) async {
-        await client.setRefreshHandler { [weak self] refreshedAccountID, lease in
+        client.setRefreshHandler { [weak self] refreshedAccountID, lease in
             guard let self else {
                 throw NetworkingError.accessTokenUnavailable
             }

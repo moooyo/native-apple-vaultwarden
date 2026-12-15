@@ -228,10 +228,15 @@ public enum HostContainerBootstrap {
         return directory
     }
 
-    /// Removes orphaned plaintext Send and export staging directories from `tmp/`.
+    /// Removes orphaned plaintext Send, multipart, and export staging directories from `tmp/`.
     public static func cleanupTemporaryStagingDirectories() {
         let tempDir = FileManager.default.temporaryDirectory
-        for directoryName in ["openvault-send-staging", "openvault-export-staging"] {
+        for directoryName in [
+            "openvault-send-staging",
+            "openvault-export-staging",
+            "openvault-multipart-staging",
+            "openvault-transfer-exports",
+        ] {
             let directoryURL = tempDir.appendingPathComponent(directoryName, isDirectory: true)
             try? FileManager.default.removeItem(at: directoryURL)
         }

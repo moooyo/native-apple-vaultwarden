@@ -182,7 +182,7 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
 
     // MARK: - Homelab Header & SPKI Pin Helpers
 
-    private static let forbiddenCustomHeaderNames: Set<String> = [
+    public static let forbiddenCustomHeaderNames: Set<String> = [
         "authorization",
         "content-type",
         "host",

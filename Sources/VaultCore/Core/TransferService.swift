@@ -255,6 +255,140 @@ final class TransferService: Sendable {
             folderRows: snapshot.folderRows
         )
 
+        let stagingDir = temporaryDirectory ?? exportStagingDirectory()
+
+        // True O(1)-RAM streaming export for unencrypted CSV & Bitwarden JSON formats:
+        // decrypt and flush one cipher at a time directly to a private 0600 staged file.
+        if format == .bitwardenCSV || format == .bitwardenJSON {
+            let staged: StagedTransferExportFile
+            if format == .bitwardenCSV {
+                let writer = try StreamingCSVExportWriter(
+                    directoryURL: stagingDir,
+                    folders: folders,
+                    maxBytes: maxOutputBytes ?? TransferExportLimits.maxUnencryptedExportBytes
+                )
+                var exportedCount = 0
+                do {
+                    for row in snapshot.activePersonalCipherRows {
+                        try Task.checkCancellation()
+                        try context.requireActiveLease()
+                        let plaintext = try await host.decryptSingleRow(accountID: context.accountID, row: row)
+                        try writer.append(plaintext)
+                        if plaintext.deletedDate == nil && (plaintext.type == .login || plaintext.type == .secureNote) {
+                            exportedCount += 1
+                        }
+                    }
+                    try Task.checkCancellation()
+                    try await context.requireUnlocked()
+                    try context.requireActiveLease()
+                    let rawStaged = try writer.finish(
+                        sourceRevision: snapshot.sourceRevision,
+                        metrics: TransferExportPipelineMetrics(
+                            maxBufferedRows: snapshot.activePersonalCipherRows.isEmpty ? 0 : 1,
+                            maxBufferedBytes: 64 * 1024,
+                            pagesRead: snapshot.activePersonalCipherRows.isEmpty ? 0 : 1,
+                            exportedCipherCount: exportedCount,
+                            snapshotRestarts: 0,
+                            temporaryBytes: 0
+                        )
+                    )
+                    let mergedMeta = TransferExportMetadata(
+                        suggestedFileExtension: rawStaged.metadata.suggestedFileExtension,
+                        isEncrypted: false,
+                        excludedAttachmentsCount: rawStaged.metadata.excludedAttachmentsCount,
+                        excludedTrashCount: snapshot.excludedTrashCount + rawStaged.metadata.excludedTrashCount,
+                        excludedUnsupportedTypesCount: rawStaged.metadata.excludedUnsupportedTypesCount,
+                        byteCount: rawStaged.metadata.byteCount
+                    )
+                    staged = StagedTransferExportFile(
+                        id: rawStaged.id,
+                        fileURL: rawStaged.fileURL,
+                        metadata: mergedMeta,
+                        sourceRevision: rawStaged.sourceRevision,
+                        metrics: TransferExportPipelineMetrics(
+                            maxBufferedRows: rawStaged.metrics.maxBufferedRows,
+                            maxBufferedBytes: min(rawStaged.metadata.byteCount, 64 * 1024),
+                            pagesRead: rawStaged.metrics.pagesRead,
+                            exportedCipherCount: exportedCount,
+                            snapshotRestarts: 0,
+                            temporaryBytes: rawStaged.metadata.byteCount
+                        )
+                    )
+                } catch {
+                    writer.cancel()
+                    throw error
+                }
+            } else {
+                let writer = try StreamingBitwardenJSONExportWriter(
+                    directoryURL: stagingDir,
+                    folders: folders,
+                    mode: .unencrypted,
+                    maxBytes: maxOutputBytes ?? TransferExportLimits.maxUnencryptedExportBytes
+                )
+                var exportedCount = 0
+                do {
+                    for row in snapshot.activePersonalCipherRows {
+                        try Task.checkCancellation()
+                        try context.requireActiveLease()
+                        let plaintext = try await host.decryptSingleRow(accountID: context.accountID, row: row)
+                        try writer.append(plaintext)
+                        if plaintext.deletedDate == nil {
+                            exportedCount += 1
+                        }
+                    }
+                    try Task.checkCancellation()
+                    try await context.requireUnlocked()
+                    try context.requireActiveLease()
+                    let rawStaged = try writer.finish(
+                        sourceRevision: snapshot.sourceRevision,
+                        metrics: TransferExportPipelineMetrics(
+                            maxBufferedRows: snapshot.activePersonalCipherRows.isEmpty ? 0 : 1,
+                            maxBufferedBytes: 64 * 1024,
+                            pagesRead: snapshot.activePersonalCipherRows.isEmpty ? 0 : 1,
+                            exportedCipherCount: exportedCount,
+                            snapshotRestarts: 0,
+                            temporaryBytes: 0
+                        )
+                    )
+                    let mergedMeta = TransferExportMetadata(
+                        suggestedFileExtension: rawStaged.metadata.suggestedFileExtension,
+                        isEncrypted: false,
+                        excludedAttachmentsCount: rawStaged.metadata.excludedAttachmentsCount,
+                        excludedTrashCount: snapshot.excludedTrashCount + rawStaged.metadata.excludedTrashCount,
+                        excludedUnsupportedTypesCount: rawStaged.metadata.excludedUnsupportedTypesCount,
+                        byteCount: rawStaged.metadata.byteCount
+                    )
+                    staged = StagedTransferExportFile(
+                        id: rawStaged.id,
+                        fileURL: rawStaged.fileURL,
+                        metadata: mergedMeta,
+                        sourceRevision: rawStaged.sourceRevision,
+                        metrics: TransferExportPipelineMetrics(
+                            maxBufferedRows: rawStaged.metrics.maxBufferedRows,
+                            maxBufferedBytes: min(rawStaged.metadata.byteCount, 64 * 1024),
+                            pagesRead: rawStaged.metrics.pagesRead,
+                            exportedCipherCount: exportedCount,
+                            snapshotRestarts: 0,
+                            temporaryBytes: rawStaged.metadata.byteCount
+                        )
+                    )
+                } catch {
+                    writer.cancel()
+                    throw error
+                }
+            }
+
+            do {
+                try Task.checkCancellation()
+                try await context.requireUnlocked()
+                try context.requireActiveLease()
+                return staged
+            } catch {
+                staged.cleanup()
+                throw error
+            }
+        }
+
         var ciphers: [PlaintextCipher] = []
         ciphers.reserveCapacity(snapshot.activePersonalCipherRows.count)
         for row in snapshot.activePersonalCipherRows {
@@ -267,20 +401,10 @@ final class TransferService: Sendable {
         try await context.requireUnlocked()
         try context.requireActiveLease()
 
-        let payload: TransferExportPayload
-        if format == .bitwardenEncryptedJSON {
-            let immutableCiphers = ciphers
-            payload = try await computePool.run {
-                try TransferEngine.exportVault(
-                    ciphers: immutableCiphers,
-                    folders: folders,
-                    format: format,
-                    password: exportPassword
-                )
-            }
-        } else {
-            payload = try TransferEngine.exportVault(
-                ciphers: ciphers,
+        let immutableCiphers = ciphers
+        let payload = try await computePool.run {
+            try TransferEngine.exportVault(
+                ciphers: immutableCiphers,
                 folders: folders,
                 format: format,
                 password: exportPassword
@@ -316,7 +440,6 @@ final class TransferService: Sendable {
             temporaryBytes: outputData.count
         )
 
-        let stagingDir = temporaryDirectory ?? exportStagingDirectory()
         let (exportID, finalURL) = try TransferExportStaging.writePrivateFile(
             data: outputData,
             in: stagingDir,

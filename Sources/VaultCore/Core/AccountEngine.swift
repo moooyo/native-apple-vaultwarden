@@ -454,6 +454,9 @@ public actor AccountRuntime {
     }
 
     func installAPIClient(_ client: BitwardenAPIClient, environment: ServerEnvironment) {
+        if let previous = apiClient?.client, previous !== client {
+            previous.invalidateAndCancel()
+        }
         apiClient = (environment, client)
         syncEngine = nil
     }
@@ -479,6 +482,7 @@ public actor AccountRuntime {
 
     func invalidateNetworkClients() async {
         await syncSupervisor.cancelAll(throwing: VaultCoreError.locked)
+        apiClient?.client.invalidateAndCancel()
         apiClient = nil
         syncEngine = nil
     }
@@ -495,6 +499,7 @@ public actor AccountRuntime {
         mutationLedger.reset()
         clearInMemoryIndex()
         let detachedEngine = syncEngine?.engine
+        apiClient?.client.invalidateAndCancel()
         syncEngine = nil
         apiClient = nil
         autoFillAccessMode = nil
