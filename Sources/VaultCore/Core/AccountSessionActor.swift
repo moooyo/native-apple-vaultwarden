@@ -77,8 +77,6 @@ public actor AccountSessionActor {
 
     private var nextWaiterSequence: UInt64 = 0
     private var waiters: [Waiter] = []
-    private var pendingWaiterIDs: Set<UUID> = []
-    private var preCancelledWaiterIDs: Set<UUID> = []
 
     private let atomicSnapshot: OSAllocatedUnfairLock<AtomicSnapshot>
 
@@ -243,8 +241,8 @@ public actor AccountSessionActor {
 
     // MARK: - Inspection Helpers
 
-    package func debugWaiterCounts() -> (queued: Int, pending: Int, preCancelled: Int) {
-        (waiters.count, pendingWaiterIDs.count, preCancelledWaiterIDs.count)
+    package func debugQueuedWaiterCount() -> Int {
+        waiters.count
     }
 
     // MARK: - Private Slot Queue & Preemption
@@ -254,7 +252,7 @@ public actor AccountSessionActor {
             state: state,
             lease: activeLease,
             epoch: sessionEpoch,
-            hasPendingOrActiveWork: isTransitionActive || !waiters.isEmpty || !pendingWaiterIDs.isEmpty
+            hasPendingOrActiveWork: isTransitionActive || !waiters.isEmpty
         )
         atomicSnapshot.withLock { $0 = next }
     }
@@ -321,14 +319,10 @@ public actor AccountSessionActor {
         let waiterID = UUID()
         let sequence = nextWaiterSequence
         nextWaiterSequence &+= 1
-        pendingWaiterIDs.insert(waiterID)
-        syncSnapshot()
 
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                _ = pendingWaiterIDs.remove(waiterID)
-                if preCancelledWaiterIDs.remove(waiterID) != nil || Task.isCancelled {
-                    syncSnapshot()
+                if Task.isCancelled {
                     continuation.resume(throwing: CancellationError())
                     return
                 }
@@ -365,11 +359,6 @@ public actor AccountSessionActor {
             let waiter = waiters.remove(at: idx)
             syncSnapshot()
             waiter.continuation.resumeCancelled()
-            return
-        }
-        if pendingWaiterIDs.remove(id) != nil {
-            preCancelledWaiterIDs.insert(id)
-            syncSnapshot()
         }
     }
 

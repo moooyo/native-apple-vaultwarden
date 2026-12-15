@@ -33,14 +33,8 @@ extension VaultContainer {
         try await withPinnedEngineIfPresent(for: accountID) { runtime in
             try await runtime.mutationCoordinator.run { [database] in
                 try await self.requireActiveLease(lease)
-                let applied = try await database.inTransaction { db in
+                _ = try await database.inTransaction { db in
                     try db.upsertFoldersInCurrentTransaction([row])
-                }
-                for folder in applied {
-                    runtime.mutationLedger.recordFolderUpsert(
-                        id: folder.id,
-                        revisionOrderKey: RevisionTimestamp.orderingKey(folder.revisionDate)
-                    )
                 }
             }
         }
@@ -90,14 +84,8 @@ extension VaultContainer {
         try await withPinnedEngineIfPresent(for: accountID) { runtime in
             try await runtime.mutationCoordinator.run { [database] in
                 try await self.requireActiveLease(lease)
-                let applied = try await database.inTransaction { db in
+                _ = try await database.inTransaction { db in
                     try db.upsertFoldersInCurrentTransaction([row])
-                }
-                for folder in applied {
-                    runtime.mutationLedger.recordFolderUpsert(
-                        id: folder.id,
-                        revisionOrderKey: RevisionTimestamp.orderingKey(folder.revisionDate)
-                    )
                 }
             }
         }
@@ -128,12 +116,9 @@ extension VaultContainer {
         try await withPinnedEngineIfPresent(for: accountID) { runtime in
             try await runtime.mutationCoordinator.run { [database] in
                 try await self.requireActiveLease(lease)
-                let didBump = try await database.inTransaction { db -> Bool in
-                    let prev = db.searchRequiredRevision(accountID: accountID)
+                try await database.inTransaction { db in
                     try db.deleteFolderInCurrentTransaction(id: folderID, accountID: accountID, requireExisting: false)
-                    return db.searchRequiredRevision(accountID: accountID) != prev
                 }
-                runtime.mutationLedger.recordFolderDelete(id: folderID, countsAsCommit: didBump)
             }
         }
         await invalidateMetadataCache(accountID: accountID)

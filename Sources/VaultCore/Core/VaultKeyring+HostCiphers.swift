@@ -519,6 +519,153 @@ extension VaultKeyring {
     ) throws -> SearchDocumentCipher {
         let context = try requireContext(for: accountID)
         let baseKey = try resolveBaseKey(in: context, organizationID: record.organizationID)
+        return try Self.decryptSingleSearchDocument(
+            record: record,
+            baseKey: baseKey,
+            decoder: BitwardenJSON.decoder()
+        )
+    }
+
+    /// Decrypts ONLY strictly allowlisted non-secret search documents for a batch of cipher records
+    /// in a single actor hop, using bounded concurrent chunking for large batches.
+    ///
+    /// Individual unreadable records or records whose organization key is unavailable are omitted
+    /// from the returned dictionary instead of aborting the batch (best-effort indexing semantics).
+    public func decryptSearchDocuments(
+        accountID: String,
+        records: [CipherRecordInput]
+    ) async throws -> [String: SearchDocumentCipher] {
+        let context = try requireContext(for: accountID)
+        if records.isEmpty { return [:] }
+
+        let snapshot = SummaryKeySnapshot(
+            userKey: context.userKey,
+            organizationKeys: context.organizationKeys,
+            generation: context.generation
+        )
+
+        if records.count < Self.concurrentSummaryBatchThreshold {
+            let docs = try Self.decryptSearchDocumentRange(
+                records,
+                range: 0..<records.count,
+                snapshot: snapshot
+            )
+            var result: [String: SearchDocumentCipher] = [:]
+            result.reserveCapacity(docs.count)
+            for doc in docs {
+                result[doc.id] = doc
+            }
+            return result
+        }
+
+        let documents = try await Self.decryptSearchDocumentsConcurrently(
+            records: records,
+            snapshot: snapshot
+        )
+
+        guard generation(for: accountID) == snapshot.generation else {
+            throw VaultKeyringError.locked
+        }
+
+        return documents
+    }
+
+    nonisolated private static func decryptSearchDocumentsConcurrently(
+        records: [CipherRecordInput],
+        snapshot: SummaryKeySnapshot
+    ) async throws -> [String: SearchDocumentCipher] {
+        let total = records.count
+        let workerCount = max(1, min(ProcessInfo.processInfo.activeProcessorCount, maxSummaryConcurrency))
+        let chunkCount = min(workerCount, total)
+        let baseChunkSize = total / chunkCount
+        let remainder = total % chunkCount
+
+        return try await withThrowingTaskGroup(of: (Int, [SearchDocumentCipher]).self) { group in
+            var start = 0
+            for chunkIndex in 0..<chunkCount {
+                let length = baseChunkSize + (chunkIndex < remainder ? 1 : 0)
+                let end = start + length
+                let range = start..<end
+                start = end
+
+                group.addTask {
+                    let chunk = try Self.decryptSearchDocumentRange(
+                        records,
+                        range: range,
+                        snapshot: snapshot
+                    )
+                    return (chunkIndex, chunk)
+                }
+            }
+
+            var orderedChunks = Array(repeating: [SearchDocumentCipher](), count: chunkCount)
+            var totalCount = 0
+            for try await (chunkIndex, chunk) in group {
+                orderedChunks[chunkIndex] = chunk
+                totalCount += chunk.count
+            }
+
+            var combined: [String: SearchDocumentCipher] = [:]
+            combined.reserveCapacity(totalCount)
+            for chunk in orderedChunks {
+                for doc in chunk {
+                    combined[doc.id] = doc
+                }
+            }
+            return combined
+        }
+    }
+
+    nonisolated private static func decryptSearchDocumentRange(
+        _ records: [CipherRecordInput],
+        range: Range<Int>,
+        snapshot: SummaryKeySnapshot
+    ) throws -> [SearchDocumentCipher] {
+        let decoder = BitwardenJSON.decoder()
+        var documents: [SearchDocumentCipher] = []
+        documents.reserveCapacity(range.count)
+
+        for index in range {
+            try Task.checkCancellation()
+            if snapshot.userKey.isErased { throw VaultKeyringError.locked }
+
+            let record = records[index]
+            let baseKey: SymmetricCryptoKey
+            if let orgID = record.organizationID {
+                guard let orgKey = snapshot.organizationKeys[orgID] else {
+                    continue
+                }
+                baseKey = orgKey
+            } else {
+                baseKey = snapshot.userKey
+            }
+
+            if baseKey.isErased { throw VaultKeyringError.locked }
+
+            do {
+                let doc = try Self.decryptSingleSearchDocument(
+                    record: record,
+                    baseKey: baseKey,
+                    decoder: decoder
+                )
+                documents.append(doc)
+            } catch VaultKeyringError.locked {
+                throw VaultKeyringError.locked
+            } catch {
+                // Skip individual unreadable records cleanly so callers can emit placeholders.
+                continue
+            }
+        }
+
+        return documents
+    }
+
+    nonisolated private static func decryptSingleSearchDocument(
+        record: CipherRecordInput,
+        baseKey: SymmetricCryptoKey,
+        decoder: JSONDecoder
+    ) throws -> SearchDocumentCipher {
+        if baseKey.isErased { throw VaultKeyringError.locked }
         let itemKey = try record.encCipherKey.map { try Self.unwrapSymmetricKey($0, using: baseKey) }
         defer { itemKey?.erase() }
         let effectiveKey = itemKey ?? baseKey
@@ -526,7 +673,7 @@ extension VaultKeyring {
         let payload: CipherPayload
         if let blob = record.encBlob, !blob.isEmpty {
             do {
-                payload = try CipherPayload.decode(from: blob)
+                payload = try decoder.decode(CipherPayload.self, from: Data(blob.utf8))
             } catch {
                 throw VaultKeyringError.decryptionFailed
             }
@@ -698,6 +845,36 @@ extension VaultKeyring {
             )
         }
         return summaries
+    }
+
+    /// Decrypts a batch of organization collection names in a single actor hop.
+    /// Individual unreadable collections or collections whose organization key is unavailable
+    /// are omitted from the returned dictionary.
+    public func decryptCollectionNames(
+        accountID: String,
+        items: [(id: String, organizationID: String, encName: String?)]
+    ) async throws -> [String: String] {
+        let context = try requireContext(for: accountID)
+        var names: [String: String] = [:]
+        names.reserveCapacity(items.count)
+
+        for item in items {
+            if context.userKey.isErased { throw VaultKeyringError.locked }
+            guard let rawEncName = item.encName,
+                  let encName = try? EncString(parsing: rawEncName),
+                  let orgKey = context.organizationKeys[item.organizationID] else {
+                continue
+            }
+            if orgKey.isErased { throw VaultKeyringError.locked }
+            do {
+                names[item.id] = try Self.decryptText(encName, using: orgKey)
+            } catch VaultKeyringError.locked {
+                throw VaultKeyringError.locked
+            } catch {
+                continue
+            }
+        }
+        return names
     }
 
     /// Encrypts a full `PlaintextCipher` using an existing per-item key, a fresh per-item key,

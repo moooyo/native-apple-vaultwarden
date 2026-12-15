@@ -1,10 +1,11 @@
 import CryptoKit
 import Foundation
+import os
 import VaultCoreAPI
 import VaultPrimitives
 import VaultAutoFillEngine
 
-/// Security-enforced allowlist builder for encrypted-at-rest FTS5 full-field search documents.
+/// Security-enforced allowlist builder for unlocked in-memory full-field search documents.
 ///
 /// Allowlist (indexed):
 /// - `name`, username/subtitle, normalized domain & path (query/fragment/userinfo stripped),
@@ -64,7 +65,7 @@ public enum SearchIndexDocumentBuilder {
     }
 
     /// Builds a `CipherSearchIndexEntry` strictly enforcing the search security allowlist
-    /// while populating all non-secret `CipherSummary` columns for SQL pagination.
+    /// while populating all non-secret `CipherSummary` fields for in-memory filtering and pagination.
     public static func build(
         cipherID: String,
         accountID: String = "",
@@ -548,6 +549,14 @@ public enum SearchIndexDocumentBuilder {
     }
 }
 
+private struct VaultIndexDatabaseSnapshot: Sendable {
+    let revision: UInt64
+    let folderRows: [FolderRow]
+    let orgRows: [OrganizationRow]
+    let collectionRows: [CollectionRow]
+    let cipherRows: [CipherRow]
+}
+
 /// Contiguous SQLite search-revision delta produced by a committed local cipher mutation,
 /// enabling `AccountRuntime` to update `InMemoryVaultIndexStore` in place with zero full-vault scan.
 struct CommittedCipherDelta: Sendable {
@@ -696,8 +705,8 @@ extension VaultContainer {
             organizationsByID = [:]
         }
 
-        var upsertedEntries: [CipherSearchIndexEntry] = []
-        upsertedEntries.reserveCapacity(delta.upsertedRows.count)
+        var preparedRows: [(row: CipherRow, folderName: String?, contentHash: Data, input: CipherRecordInput?)] = []
+        preparedRows.reserveCapacity(delta.upsertedRows.count)
         for row in delta.upsertedRows {
             let folderName = row.folderID.flatMap { folderNameByID[$0] }
             let orgState = SearchIndexDocumentBuilder.organizationAccessState(
@@ -709,28 +718,49 @@ extension VaultContainer {
                 folderName: folderName,
                 organizationAccessState: orgState
             )
-            if let entry = await buildSearchIndexEntryBestEffort(
-                accountID: accountID,
+            preparedRows.append((
                 row: row,
                 folderName: folderName,
-                contentHash: hash
-            ) {
-                upsertedEntries.append(entry)
-            } else if let type = CipherType(rawValue: row.type) {
-                let unreadable = CipherSummary(
-                    id: row.id,
+                contentHash: hash,
+                input: try? Self.makeCipherRecordInput(from: row)
+            ))
+        }
+
+        let decryptInputs = preparedRows.compactMap(\.input)
+        let decryptedDocs: [String: SearchDocumentCipher]
+        if decryptInputs.isEmpty {
+            decryptedDocs = [:]
+        } else {
+            do {
+                decryptedDocs = try await keyring.decryptSearchDocuments(
                     accountID: accountID,
-                    type: type,
-                    name: "[Unreadable Item]",
-                    folderID: row.folderID,
-                    organizationID: row.organizationID,
-                    favorite: row.favorite,
-                    reprompt: row.reprompt,
-                    revisionDate: BitwardenJSON.parseISO8601Date(row.revisionDate) ?? .distantPast,
-                    deletedDate: row.deletedDate.flatMap(BitwardenJSON.parseISO8601Date),
-                    archivedDate: row.archivedDate.flatMap(BitwardenJSON.parseISO8601Date)
+                    records: decryptInputs
                 )
-                upsertedEntries.append(SearchIndexDocumentBuilder.buildPlaceholder(from: unreadable, contentHash: hash))
+            } catch {
+                await engine.invalidateSearchIndex()
+                return
+            }
+        }
+
+        var upsertedEntries: [CipherSearchIndexEntry] = []
+        upsertedEntries.reserveCapacity(preparedRows.count)
+        for item in preparedRows {
+            if let doc = decryptedDocs[item.row.id] {
+                upsertedEntries.append(
+                    SearchIndexDocumentBuilder.build(
+                        cipherID: item.row.id,
+                        accountID: accountID,
+                        searchDocument: doc,
+                        folderName: item.folderName,
+                        contentHash: item.contentHash
+                    )
+                )
+            } else if let placeholder = Self.makeUnreadablePlaceholderEntry(
+                accountID: accountID,
+                row: item.row,
+                contentHash: item.contentHash
+            ) {
+                upsertedEntries.append(placeholder)
             }
         }
 
@@ -753,10 +783,11 @@ extension VaultContainer {
         let accountID = lease.accountID
 
         // Fast path: already synced to the latest committed search revision.
-        let fastRevision = try await database.committedSearchRevision(accountID: accountID)
+        let requiredRevision = try await database.committedSearchRevision(accountID: accountID)
         if let fastHit = await engine.runNonThrowing({ runtime -> (InMemoryVaultIndexStore, SnapshotMetadataCache)? in
             guard let store = runtime.memoryIndexStore,
-                  runtime.coveredVaultRevision == fastRevision,
+                  let covered = runtime.coveredVaultRevision,
+                  covered >= requiredRevision,
                   let metadata = runtime.metadataCache else {
                 return nil
             }
@@ -766,15 +797,42 @@ extension VaultContainer {
         }
 
         // Single-flight incremental diff refresh (or initial load on first unlocked read).
-        return try await engine.runSingleFlightIndexBuild { [self] in
-            for _ in 0..<5 {
+        // Each build reads one atomic multi-table DB snapshot via `database.readSnapshot` and
+        // batch-decrypts folders, collections, and changed ciphers in 3 keyring actor hops total.
+        while true {
+            try Task.checkCancellation()
+            try await requireActiveLease(lease)
+
+            let ownBuildExecuted = OSAllocatedUnfairLock(initialState: false)
+            let result = try await engine.runSingleFlightIndexBuild { [self] in
+                ownBuildExecuted.withLock { $0 = true }
                 try Task.checkCancellation()
                 try await requireActiveLease(lease)
 
-                let revision = await database.searchRequiredRevision(accountID: accountID)
+                let snapshot = await engine.snapshotForDiffBuild()
+                let isInitialBuild = !snapshot.hasStore
+
+                // Single atomic DB actor turn: revision, folders, organizations, collections, and
+                // ciphers are read together with zero possibility of cross-table skew.
+                let dbSnapshot: VaultIndexDatabaseSnapshot
+                do {
+                    dbSnapshot = try await database.readSnapshot { db in
+                        VaultIndexDatabaseSnapshot(
+                            revision: db.searchRequiredRevision(accountID: accountID),
+                            folderRows: try db.folders(accountID: accountID),
+                            orgRows: try db.organizations(accountID: accountID),
+                            collectionRows: try db.collections(accountID: accountID),
+                            cipherRows: try db.allCiphers(accountID: accountID)
+                        )
+                    }
+                } catch {
+                    throw VaultCoreError.map(error)
+                }
+
                 if let hit = await engine.runNonThrowing({ runtime -> (InMemoryVaultIndexStore, SnapshotMetadataCache)? in
                     guard let store = runtime.memoryIndexStore,
-                          runtime.coveredVaultRevision == revision,
+                          let covered = runtime.coveredVaultRevision,
+                          covered >= dbSnapshot.revision,
                           let cachedMeta = runtime.metadataCache else {
                         return nil
                     }
@@ -783,19 +841,20 @@ extension VaultContainer {
                     return hit
                 }
 
-                let snapshot = await engine.snapshotForDiffBuild()
-                let isInitialBuild = !snapshot.hasStore
-
-                let metadata = try await loadSnapshotMetadata(accountID: accountID)
+                // Actor hops 1 & 2 on VaultKeyring: batch-decrypt folder names and collection names.
+                let metadata = try await buildSnapshotMetadata(
+                    accountID: accountID,
+                    folderRows: dbSnapshot.folderRows,
+                    orgRows: dbSnapshot.orgRows,
+                    collectionRows: dbSnapshot.collectionRows
+                )
                 let folderNameByID = Dictionary(uniqueKeysWithValues: metadata.folders.map { ($0.id, $0.name) })
-                let orgRows = try await database.organizations(accountID: accountID)
-                let organizationsByID = Dictionary(uniqueKeysWithValues: orgRows.map { ($0.id, $0) })
-                let rows = try await database.allCiphers(accountID: accountID)
+                let organizationsByID = Dictionary(uniqueKeysWithValues: dbSnapshot.orgRows.map { ($0.id, $0) })
 
-                var seenIDs = Set<String>(minimumCapacity: rows.count)
-                var upserts: [CipherSearchIndexEntry] = []
+                var seenIDs = Set<String>(minimumCapacity: dbSnapshot.cipherRows.count)
+                var changedRows: [(row: CipherRow, folderName: String?, contentHash: Data, input: CipherRecordInput?)] = []
 
-                for row in rows {
+                for row in dbSnapshot.cipherRows {
                     try Task.checkCancellation()
                     seenIDs.insert(row.id)
                     let folderName = row.folderID.flatMap { folderNameByID[$0] }
@@ -811,28 +870,49 @@ extension VaultContainer {
                     if snapshot.existingEntries[row.id]?.contentHash == hash {
                         continue
                     }
-                    if let entry = await buildSearchIndexEntryBestEffort(
-                        accountID: accountID,
+                    changedRows.append((
                         row: row,
                         folderName: folderName,
-                        contentHash: hash
-                    ) {
-                        upserts.append(entry)
-                    } else if let type = CipherType(rawValue: row.type) {
-                        let unreadable = CipherSummary(
-                            id: row.id,
+                        contentHash: hash,
+                        input: try? Self.makeCipherRecordInput(from: row)
+                    ))
+                }
+
+                // Actor hop 3 on VaultKeyring: batch-decrypt all changed cipher search documents.
+                let decryptInputs = changedRows.compactMap(\.input)
+                let decryptedDocs: [String: SearchDocumentCipher]
+                if decryptInputs.isEmpty {
+                    decryptedDocs = [:]
+                } else {
+                    do {
+                        decryptedDocs = try await keyring.decryptSearchDocuments(
                             accountID: accountID,
-                            type: type,
-                            name: "[Unreadable Item]",
-                            folderID: row.folderID,
-                            organizationID: row.organizationID,
-                            favorite: row.favorite,
-                            reprompt: row.reprompt,
-                            revisionDate: BitwardenJSON.parseISO8601Date(row.revisionDate) ?? .distantPast,
-                            deletedDate: row.deletedDate.flatMap(BitwardenJSON.parseISO8601Date),
-                            archivedDate: row.archivedDate.flatMap(BitwardenJSON.parseISO8601Date)
+                            records: decryptInputs
                         )
-                        upserts.append(SearchIndexDocumentBuilder.buildPlaceholder(from: unreadable, contentHash: hash))
+                    } catch {
+                        throw VaultCoreError.map(error)
+                    }
+                }
+
+                var upserts: [CipherSearchIndexEntry] = []
+                upserts.reserveCapacity(changedRows.count)
+                for item in changedRows {
+                    if let doc = decryptedDocs[item.row.id] {
+                        upserts.append(
+                            SearchIndexDocumentBuilder.build(
+                                cipherID: item.row.id,
+                                accountID: accountID,
+                                searchDocument: doc,
+                                folderName: item.folderName,
+                                contentHash: item.contentHash
+                            )
+                        )
+                    } else if let placeholder = Self.makeUnreadablePlaceholderEntry(
+                        accountID: accountID,
+                        row: item.row,
+                        contentHash: item.contentHash
+                    ) {
+                        upserts.append(placeholder)
                     }
                 }
 
@@ -840,21 +920,26 @@ extension VaultContainer {
 
                 try Task.checkCancellation()
                 try await requireActiveLease(lease)
-                guard await database.searchRequiredRevision(accountID: accountID) == revision else {
-                    continue
-                }
 
                 let finalUpserts = upserts
-                // If the live store's generation is unchanged and it already exists, apply the diff
-                // directly in place on `AccountRuntime` (zero CoW copy!). Otherwise install a fresh store.
-                let installed: InMemoryVaultIndexStore = try await engine.run { runtime in
+                // If the live store is still at the exact snapshot base we diffed against, apply the
+                // delta directly in place on `AccountRuntime` (zero CoW copy!). Otherwise install a
+                // fresh store merged from `snapshot.existingEntries` (never regressing revision).
+                return try await engine.run { runtime in
                     guard runtime.sessionActor.matchesActiveLease(lease) else { throw VaultCoreError.locked }
                     if let existingStore = runtime.memoryIndexStore,
-                       runtime.indexGeneration == snapshot.generation {
+                       let existingMeta = runtime.metadataCache,
+                       let covered = runtime.coveredVaultRevision,
+                       covered >= dbSnapshot.revision {
+                        return (existingStore, existingMeta)
+                    }
+                    if let existingStore = runtime.memoryIndexStore,
+                       runtime.indexGeneration == snapshot.generation,
+                       runtime.coveredVaultRevision == snapshot.coveredRevision {
                         existingStore.applyDelta(upserted: finalUpserts, deletedIDs: removedIDs)
-                        runtime.coveredVaultRevision = revision
+                        runtime.coveredVaultRevision = dbSnapshot.revision
                         runtime.metadataCache = metadata
-                        return existingStore
+                        return (existingStore, metadata)
                     }
                     let freshStore = InMemoryVaultIndexStore(
                         cursorNamespace: snapshot.cursorNamespace ?? UUID().uuidString
@@ -869,31 +954,35 @@ extension VaultContainer {
                     freshStore.applyDelta(upserted: Array(mergedEntries.values))
                     try runtime.installMemoryIndexStore(
                         freshStore,
-                        sourceRevision: revision,
+                        sourceRevision: dbSnapshot.revision,
                         metadata: metadata,
                         lease: lease,
                         didFullBuild: isInitialBuild
                     )
-                    return freshStore
+                    return (freshStore, metadata)
                 }
-                return (installed, metadata)
             }
-            throw VaultCoreError.conflict("The vault changed while refreshing summaries. Retry when changes settle.")
+
+            if ownBuildExecuted.withLock({ $0 }) {
+                return result
+            }
+
+            // We coalesced onto an earlier in-flight build; verify it covered `requiredRevision`.
+            let coveredAfterBuild = await engine.runNonThrowing { runtime in
+                runtime.coveredVaultRevision
+            }
+            if let coveredAfterBuild, coveredAfterBuild >= requiredRevision {
+                return result
+            }
         }
     }
 
-    private func loadSnapshotMetadata(accountID: String) async throws -> SnapshotMetadataCache {
-        let folderRows: [FolderRow]
-        let orgRows: [OrganizationRow]
-        let collectionRows: [CollectionRow]
-        do {
-            folderRows = try await database.folders(accountID: accountID)
-            orgRows = try await database.organizations(accountID: accountID)
-            collectionRows = try await database.collections(accountID: accountID)
-        } catch {
-            throw VaultCoreError.map(error)
-        }
-
+    private func buildSnapshotMetadata(
+        accountID: String,
+        folderRows: [FolderRow],
+        orgRows: [OrganizationRow],
+        collectionRows: [CollectionRow]
+    ) async throws -> SnapshotMetadataCache {
         let folderInputs: [(id: String, encName: EncString?, revisionDate: Date)] = folderRows.map { row in
             let encName = row.encName.flatMap { try? EncString(parsing: $0) }
             let revision = BitwardenJSON.parseISO8601Date(row.revisionDate) ?? Date(timeIntervalSince1970: 0)
@@ -922,31 +1011,29 @@ extension VaultContainer {
             }
             .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
 
-        var collections: [CollectionSummary] = []
-        collections.reserveCapacity(collectionRows.count)
-        for row in collectionRows {
-            let name: String
-            if let rawEncName = row.encName,
-               let encName = try? EncString(parsing: rawEncName),
-               let decrypted = try? await keyring.decryptString(
-                   encName,
-                   accountID: accountID,
-                   organizationID: row.organizationID
-               ) {
-                name = decrypted
-            } else {
-                name = "[Unreadable Collection]"
-            }
-            collections.append(
+        let collectionInputs = collectionRows.map {
+            (id: $0.id, organizationID: $0.organizationID, encName: $0.encName)
+        }
+        let decryptedCollectionNames: [String: String]
+        do {
+            decryptedCollectionNames = try await keyring.decryptCollectionNames(
+                accountID: accountID,
+                items: collectionInputs
+            )
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        let collections = collectionRows
+            .map { row in
                 CollectionSummary(
                     id: row.id,
                     accountID: row.accountID,
                     organizationID: row.organizationID,
-                    name: name
+                    name: decryptedCollectionNames[row.id] ?? "[Unreadable Collection]"
                 )
-            )
-        }
-        collections.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+            }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
 
         return SnapshotMetadataCache(
             folders: folders,
@@ -955,35 +1042,33 @@ extension VaultContainer {
         )
     }
 
-    private func buildSearchIndexEntryBestEffort(
+    private static func makeUnreadablePlaceholderEntry(
         accountID: String,
         row: CipherRow,
-        folderName: String?,
         contentHash: Data
-    ) async -> CipherSearchIndexEntry? {
-        guard let input = try? Self.makeCipherRecordInput(from: row) else {
-            return nil
+    ) -> CipherSearchIndexEntry? {
+        guard let type = CipherType(rawValue: row.type) else { return nil }
+        let payload: CipherPayload? = if let blob = row.encBlob, !blob.isEmpty {
+            try? CipherPayload.decode(from: blob)
+        } else {
+            nil
         }
-        if let searchDoc = try? await keyring.decryptSearchDocument(accountID: accountID, record: input) {
-            return SearchIndexDocumentBuilder.build(
-                cipherID: row.id,
-                accountID: accountID,
-                searchDocument: searchDoc,
-                folderName: folderName,
-                contentHash: contentHash
-            )
-        }
-        // Fallback for items whose organization key is missing so they remain visible as placeholders.
-        if let placeholder = try? await keyring.decryptSummaries(
+        let unreadable = CipherSummary(
+            id: row.id,
             accountID: accountID,
-            records: [input],
-            onMissingKey: .placeholder()
-        ).first {
-            return SearchIndexDocumentBuilder.buildPlaceholder(
-                from: placeholder,
-                contentHash: contentHash
-            )
-        }
-        return nil
+            type: type,
+            name: "[Unreadable Item]",
+            folderID: row.folderID,
+            organizationID: row.organizationID,
+            collectionIDs: payload?.collectionIds ?? [],
+            favorite: row.favorite,
+            reprompt: row.reprompt,
+            hasAttachments: !(payload?.attachments?.isEmpty ?? true),
+            revisionDate: BitwardenJSON.parseISO8601Date(row.revisionDate) ?? .distantPast,
+            creationDate: BitwardenJSON.parseISO8601Date(row.creationDate),
+            deletedDate: row.deletedDate.flatMap(BitwardenJSON.parseISO8601Date),
+            archivedDate: row.archivedDate.flatMap(BitwardenJSON.parseISO8601Date)
+        )
+        return SearchIndexDocumentBuilder.buildPlaceholder(from: unreadable, contentHash: contentHash)
     }
 }

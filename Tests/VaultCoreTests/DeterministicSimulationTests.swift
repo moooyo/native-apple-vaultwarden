@@ -148,13 +148,12 @@ struct DeterministicSimulationTests {
                 // Wait until this waiter is deterministically enqueued so sequence order matches `specs`.
                 let expectedQueued = index + 1
                 for _ in 0..<200 {
-                    if await actor.debugWaiterCounts().queued >= expectedQueued { break }
+                    if await actor.debugQueuedWaiterCount() >= expectedQueued { break }
                     await Task.yield()
                 }
             }
 
-            let queuedCounts = await actor.debugWaiterCounts()
-            #expect(queuedCounts.queued == specs.count)
+            #expect(await actor.debugQueuedWaiterCount() == specs.count)
 
             blockerRelease.continuation.yield()
             blockerRelease.continuation.finish()
@@ -170,10 +169,7 @@ struct DeterministicSimulationTests {
                 "lock-1", "lock-2",
                 "normal-1", "normal-2", "normal-3",
             ])
-            let finalCounts = await actor.debugWaiterCounts()
-            #expect(finalCounts.queued == 0)
-            #expect(finalCounts.pending == 0)
-            #expect(finalCounts.preCancelled == 0)
+            #expect(await actor.debugQueuedWaiterCount() == 0)
         }
 
         // Part B: Active cancellable .normal transition is immediately preempted when .lock arrives,
@@ -213,8 +209,7 @@ struct DeterministicSimulationTests {
             #expect(elapsed < .seconds(2), "Preemption must cancel active .normal immediately instead of waiting")
             #expect(await actor.currentState() == .locked)
             #expect(actor.currentLeaseSync() == nil)
-            let counts = await actor.debugWaiterCounts()
-            #expect(counts.queued == 0 && counts.pending == 0 && counts.preCancelled == 0)
+            #expect(await actor.debugQueuedWaiterCount() == 0)
         }
 
         // Part C: Multi-seed randomized cancellation of queued .normal waiters while blocker is held.
@@ -249,7 +244,7 @@ struct DeterministicSimulationTests {
 
             // Wait until all waiters are queued behind the blocker.
             for _ in 0..<400 {
-                if await actor.debugWaiterCounts().queued == totalWaiters { break }
+                if await actor.debugQueuedWaiterCount() == totalWaiters { break }
                 await Task.yield()
             }
 
@@ -274,10 +269,7 @@ struct DeterministicSimulationTests {
             }
             #expect(completed.count == totalWaiters - cancelIndices.count)
 
-            let counts = await actor.debugWaiterCounts()
-            #expect(counts.queued == 0, "Seed \(seed): leaked queued waiters")
-            #expect(counts.pending == 0, "Seed \(seed): leaked pending waiter IDs")
-            #expect(counts.preCancelled == 0, "Seed \(seed): leaked preCancelled waiter IDs")
+            #expect(await actor.debugQueuedWaiterCount() == 0, "Seed \(seed): leaked queued waiters")
         }
     }
 
@@ -854,10 +846,10 @@ struct DeterministicSimulationTests {
         try await db.suspendAndClose()
     }
 
-    // MARK: - DST-7: AccountMutationLedger vs In-Flight Pull
+    // MARK: - DST-7: Revision-Check Re-Pull vs Concurrent Local Mutations
 
     @Test("DST-7: In-flight api.sync() vs concurrent create, edit, hard-delete, folder create, and genuine server delete")
-    func accountMutationLedgerConcurrentPullDST() async throws {
+    func revisionCheckRePullConcurrentMutationsDST() async throws {
         actor PausedSyncAPI: VaultSyncAPI {
             private let onSync: @Sendable (String, AccountSessionLease, Bool) async throws -> SyncResponse
             private let onRev: @Sendable () -> RevisionDateResponse
@@ -877,7 +869,7 @@ struct DeterministicSimulationTests {
         }
 
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("dst7-ledger-\(UUID().uuidString.lowercased())", isDirectory: true)
+            .appendingPathComponent("dst7-repull-\(UUID().uuidString.lowercased())", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
@@ -929,37 +921,56 @@ struct DeterministicSimulationTests {
 
         let pullEntered = AsyncStream<Void>.makeStream()
         let allowPullReturn = AsyncStream<Void>.makeStream()
+        let syncAttempts = OSAllocatedUnfairLock<Int>(initialState: 0)
         let profile = ProfileResponse(id: accountID, email: "dst7@example.com", key: protectedUserKey)
 
         let api = PausedSyncAPI(
-            onRev: { RevisionDateResponse(milliseconds: 1_767_225_600_000) },
+            onRev: {
+                let calls = syncAttempts.withLock { $0 }
+                return RevisionDateResponse(milliseconds: calls == 0 ? 1_767_225_600_000 : 1_767_225_601_000)
+            },
             onSync: { _, _, _ in
-                pullEntered.continuation.yield()
-                for await _ in allowPullReturn.stream { break }
-                // Stale pull snapshot:
-                // - contains c-edit at t1 (stale vs concurrent local edit at t2)
-                // - contains c-hard-del at t1 (must NOT resurrect hard-deleted item)
-                // - omits c-new and f-new (concurrent local creates -> must NOT be omission-deleted)
-                // - omits c-server-del and f-server-del (untouched -> MUST be genuinely deleted!)
+                let attempt = syncAttempts.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+                if attempt == 1 {
+                    pullEntered.continuation.yield()
+                    for await _ in allowPullReturn.stream { break }
+                    // Stale pull snapshot:
+                    // - contains c-edit at t1 (stale vs concurrent local edit at t2)
+                    // - contains c-hard-del at t1 (must NOT resurrect hard-deleted item)
+                    // - omits c-new and f-new (concurrent local creates -> must NOT be omission-deleted)
+                    return SyncResponse(
+                        profile: profile,
+                        ciphers: [
+                            try makeCipherResponse(id: "c-edit", name: encEditOld, rev: t1),
+                            try makeCipherResponse(id: "c-hard-del", name: encHardDel, rev: t1),
+                        ],
+                        folders: []
+                    )
+                }
+                // Re-pull after revision-check detects the concurrent online mutations:
+                // server now reflects c-edit@t2, c-new@t2, f-new@t2, and omits c-hard-del, c-server-del, f-server-del.
                 return SyncResponse(
                     profile: profile,
                     ciphers: [
-                        try makeCipherResponse(id: "c-edit", name: encEditOld, rev: t1),
-                        try makeCipherResponse(id: "c-hard-del", name: encHardDel, rev: t1),
+                        try makeCipherResponse(id: "c-edit", name: encEditNew, rev: t2),
+                        try makeCipherResponse(id: "c-new", name: encNewItem, rev: t2),
                     ],
-                    folders: []
+                    folders: [
+                        FolderResponse(id: "f-new", name: encNewFolder, revisionDate: BitwardenJSON.parseISO8601Date(t2)!)
+                    ]
                 )
             }
         )
 
         let localCommitGate = VaultMutationCoordinator()
-        let ledger = AccountMutationLedger()
         let syncEngine = SyncEngine(
             api: api,
             database: db,
             keyring: keyring,
             mutationCoordinator: localCommitGate,
-            mutationLedger: ledger,
             publishIdentitiesOnPull: false,
             boundSubject: accountID,
             accountID: accountID
@@ -972,8 +983,8 @@ struct DeterministicSimulationTests {
 
         // While api.sync() is paused in flight, commit concurrent create, edit, hard-delete, and folder create.
         try await localCommitGate.run {
-            let appliedCiphers = try await db.inTransaction { db in
-                let applied = try db.upsertCiphersInCurrentTransaction([
+            try await db.inTransaction { db in
+                _ = try db.upsertCiphersInCurrentTransaction([
                     CipherRow(id: "c-edit", accountID: accountID, type: 1, revisionDate: t2, creationDate: t1, encName: encEditNew.stringValue),
                     CipherRow(id: "c-new", accountID: accountID, type: 1, revisionDate: t2, creationDate: t2, encName: encNewItem.stringValue),
                 ])
@@ -981,23 +992,15 @@ struct DeterministicSimulationTests {
                 _ = try db.upsertFoldersInCurrentTransaction([
                     FolderRow(id: "f-new", accountID: accountID, encName: encNewFolder.stringValue, revisionDate: t2)
                 ])
-                return applied
             }
-            for row in appliedCiphers {
-                ledger.recordCipherUpsert(id: row.id, revisionOrderKey: RevisionTimestamp.orderingKey(row.revisionDate))
-            }
-            ledger.recordCipherDelete(id: "c-hard-del")
-            ledger.recordFolderUpsert(id: "f-new", revisionOrderKey: RevisionTimestamp.orderingKey(t2))
         }
 
         allowPullReturn.continuation.yield()
         allowPullReturn.continuation.finish()
         let outcome = try await pullTask.value
 
-        // Verify ledger pruned cleanly after endPull.
-        let ledgerCounts = ledger.debugCounts()
-        #expect(ledgerCounts.activePulls == 0)
-        #expect(ledgerCounts.retainedEntries == 0)
+        // Attempt 1 was discarded as stale; attempt 2 converged cleanly.
+        #expect(syncAttempts.withLock { $0 } == 2)
 
         // 1. Concurrent created item & folder MUST NOT be omission-deleted.
         #expect(try await db.cipher(id: "c-new", accountID: accountID) != nil)
@@ -1016,10 +1019,49 @@ struct DeterministicSimulationTests {
         #expect(try await db.folder(id: "f-server-del", accountID: accountID) == nil)
         #expect(outcome.deletedCiphers == 1)
 
-        // 5. sync_state.lastRevisionDate MUST remain nil so the follow-up sync converges cleanly.
-        let syncState = try await db.syncState(accountID: accountID)
-        #expect(syncState?.lastRevisionDate == nil)
-        #expect(outcome.revisionDate == nil)
+        // 5. Part B: Exhausting all 3 attempts under continuous concurrent mutations skips commit
+        // without throwing or clobbering/deleting local items, leaving lastRevisionDate == nil.
+        let exhaustedCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let racingAPI = PausedSyncAPI(
+            onRev: { RevisionDateResponse(milliseconds: 1_767_225_602_000) },
+            onSync: { _, _, _ in
+                let n = exhaustedCalls.withLock { c -> Int in
+                    c += 1
+                    return c
+                }
+                try await localCommitGate.run {
+                    try await db.inTransaction { tx in
+                        _ = try tx.upsertCiphersInCurrentTransaction([
+                            CipherRow(id: "c-burst-\(n)", accountID: accountID, type: 1, revisionDate: t2, creationDate: t2, encName: encNewItem.stringValue)
+                        ])
+                    }
+                }
+                // Stale response with old c-edit and omitting all local items.
+                return SyncResponse(
+                    profile: profile,
+                    ciphers: [try makeCipherResponse(id: "c-edit", name: encEditOld, rev: t1)],
+                    folders: []
+                )
+            }
+        )
+        let racingEngine = SyncEngine(
+            api: racingAPI,
+            database: db,
+            keyring: keyring,
+            mutationCoordinator: localCommitGate,
+            publishIdentitiesOnPull: false,
+            boundSubject: accountID,
+            accountID: accountID
+        )
+        let exhaustedOutcome = try await racingEngine.syncIfNeeded(accountID: accountID, lease: lease, forceFullSync: true)
+        #expect(exhaustedCalls.withLock { $0 } == 3)
+        #expect(exhaustedOutcome.revisionDate == nil)
+        #expect(exhaustedOutcome.deletedCiphers == 0)
+        #expect(try await db.syncState(accountID: accountID)?.lastRevisionDate == nil)
+        #expect(try await db.cipher(id: "c-new", accountID: accountID) != nil)
+        #expect(try await db.cipher(id: "c-burst-3", accountID: accountID) != nil)
+        let preservedEdit = try #require(try await db.cipher(id: "c-edit", accountID: accountID))
+        #expect(preservedEdit.encName == encEditNew.stringValue)
 
         try await db.suspendAndClose()
     }
@@ -1721,7 +1763,15 @@ struct DeterministicSimulationTests {
         let caller1 = Task { await refresher.refresh(targets: [.autofillSnapshot], handlers: blockingHandlers) }
         for await _ in passEntered.stream { break }
         let caller2 = Task { await refresher.refresh(targets: [.osCredentialStore], handlers: blockingHandlers) }
+        let cancellableCaller = Task { await refresher.refresh(targets: [.sshIdentities], handlers: blockingHandlers) }
         for _ in 0..<4 { await Task.yield() }
+
+        // Cancelling a single waiting caller wakes it immediately while the active pass remains in flight.
+        let cancelStart = ContinuousClock.now
+        cancellableCaller.cancel()
+        await cancellableCaller.value
+        #expect(cancelStart.duration(to: .now) < .seconds(2))
+        #expect(passCancelled.withLock { $0 } == false)
 
         await refresher.reset()
         await caller1.value
@@ -1794,13 +1844,12 @@ struct DeterministicSimulationTests {
             )
         }
 
-        // Construct a SyncEngine sharing the exact production localCommitGate, mutationLedger, and sessionValidator.
+        // Construct a SyncEngine sharing the exact production localCommitGate and sessionValidator.
         let syncEngine = SyncEngine(
             api: pausedAPI,
             database: harness.database,
             keyring: harness.keyring,
             mutationCoordinator: runtime.localCommitGate,
-            mutationLedger: runtime.mutationLedger,
             publishIdentitiesOnPull: false,
             boundSubject: remoteSubject,
             accountID: accountID,
@@ -1832,17 +1881,10 @@ struct DeterministicSimulationTests {
             // Also acceptable fail-closed outcome.
         }
 
-        // Verify ZERO resurrection in SQLCipher!
+        // Verify ZERO resurrection in SQLite!
         #expect(try await harness.database.account(id: accountID) == nil)
         #expect(try await harness.database.session(accountID: accountID) == nil)
         #expect(try await harness.database.allCiphers(accountID: accountID).isEmpty)
-
-        // Part B: Verify AccountMutationLedger.delta(since:) returns nil after reset().
-        let ledger = AccountMutationLedger()
-        let token = ledger.beginPull()
-        #expect(ledger.delta(since: token) != nil)
-        ledger.reset()
-        #expect(ledger.delta(since: token) == nil)
     }
 
     // MARK: - DST-14 (C3 & H14): clearAccount OS Failure & Cold-Launch removeTemporaryIdentities
@@ -2106,7 +2148,8 @@ struct DeterministicSimulationTests {
             return try BitwardenJSON.decoder().decode(CipherResponse.self, from: json)
         }
 
-        // Part A: Concurrent recordUse + concurrent deleteFolder during pull.
+        // Part A: Concurrent recordUse alone does NOT bump searchRequiredRevision or trigger a retry,
+        // while concurrent deleteFolder triggers a clean re-pull without resurrecting f-del or stale folderID.
         try await db.upsertFolders([
             FolderRow(id: "f-del", accountID: accountID, encName: encFolder.stringValue, revisionDate: t1)
         ])
@@ -2117,24 +2160,36 @@ struct DeterministicSimulationTests {
 
         let enteredA = AsyncStream<Void>.makeStream()
         let releaseA = AsyncStream<Void>.makeStream()
+        let attemptsA = OSAllocatedUnfairLock<Int>(initialState: 0)
         let apiA = PausedSyncAPI { _, _, _ in
-            enteredA.continuation.yield()
-            for await _ in releaseA.stream { break }
+            let attempt = attemptsA.withLock { c -> Int in
+                c += 1
+                return c
+            }
+            if attempt == 1 {
+                enteredA.continuation.yield()
+                for await _ in releaseA.stream { break }
+                // Stale pre-deleteFolder snapshot still referencing f-del.
+                return SyncResponse(
+                    profile: profile,
+                    ciphers: [try makeCipherResponse(id: "c-keep", name: encKeep, rev: t2, folderID: "f-del")],
+                    folders: [FolderResponse(id: "f-del", name: encFolder, revisionDate: BitwardenJSON.parseISO8601Date(t1)!)]
+                )
+            }
+            // Retry snapshot after concurrent deleteFolder: f-del omitted, c-keep detached, c-server-del omitted.
             return SyncResponse(
                 profile: profile,
-                ciphers: [try makeCipherResponse(id: "c-keep", name: encKeep, rev: t2, folderID: "f-del")],
-                folders: [FolderResponse(id: "f-del", name: encFolder, revisionDate: BitwardenJSON.parseISO8601Date(t1)!)]
+                ciphers: [try makeCipherResponse(id: "c-keep", name: encKeep, rev: t2, folderID: nil)],
+                folders: []
             )
         }
 
         let gateA = VaultMutationCoordinator()
-        let ledgerA = AccountMutationLedger()
         let engineA = SyncEngine(
             api: apiA,
             database: db,
             keyring: keyring,
             mutationCoordinator: gateA,
-            mutationLedger: ledgerA,
             publishIdentitiesOnPull: false,
             boundSubject: accountID,
             accountID: accountID
@@ -2148,38 +2203,77 @@ struct DeterministicSimulationTests {
         // 1. Concurrent recordUse (bumps currentRevision with affectsSearch: false).
         try await db.recordUse(of: "c-keep", accountID: accountID, context: "autofill")
 
-        // 2. Concurrent deleteFolder (detaches c-keep and records folderDelete in ledger).
+        // 2. Concurrent deleteFolder (detaches c-keep and bumps searchRequiredRevision).
         try await gateA.run {
-            let didBump = try await db.inTransaction { db -> Bool in
-                let prev = db.searchRequiredRevision(accountID: accountID)
+            try await db.inTransaction { db in
                 try db.deleteFolderInCurrentTransaction(id: "f-del", accountID: accountID, requireExisting: false)
-                return db.searchRequiredRevision(accountID: accountID) != prev
             }
-            ledgerA.recordFolderDelete(id: "f-del", countsAsCommit: didBump)
         }
 
         releaseA.continuation.yield()
         releaseA.continuation.finish()
         let outcomeA = try await taskA.value
 
-        // Genuine server deletion of c-server-del MUST execute (recordUse must NOT cause false positive)!
+        #expect(attemptsA.withLock { $0 } == 2)
+        // Genuine server deletion of c-server-del MUST execute!
         #expect(outcomeA.deletedCiphers == 1)
         #expect(try await db.cipher(id: "c-server-del", accountID: accountID) == nil)
         // f-del must NOT be resurrected, AND c-keep must NOT be re-attached to deleted f-del!
         #expect(try await db.folder(id: "f-del", accountID: accountID) == nil)
         let keptAfterA = try #require(try await db.cipher(id: "c-keep", accountID: accountID))
-        #expect(keptAfterA.folderID == nil, "Stale pull row must have folderID cleared for concurrently deleted folder")
+        #expect(keptAfterA.folderID == nil, "Re-pulled row must keep folderID cleared for concurrently deleted folder")
 
-        // Part B: Combined ledgered mutation + untracked direct DB write MUST detect hadUntrackedDBMutation
-        // and suppress omission deletes (fixing the old false negative).
+        // Part A2: Verify concurrent recordUse alone completes in 1 attempt (zero false-positive retries).
+        try await db.upsertCiphers([
+            CipherRow(id: "c-recorduse-del", accountID: accountID, type: 1, revisionDate: t1, creationDate: t1, encName: encServerDel.stringValue)
+        ])
+        let enteredRU = AsyncStream<Void>.makeStream()
+        let releaseRU = AsyncStream<Void>.makeStream()
+        let attemptsRU = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let apiRU = PausedSyncAPI { _, _, _ in
+            attemptsRU.withLock { $0 += 1 }
+            enteredRU.continuation.yield()
+            for await _ in releaseRU.stream { break }
+            return SyncResponse(
+                profile: profile,
+                ciphers: [try makeCipherResponse(id: "c-keep", name: encKeep, rev: t2)],
+                folders: []
+            )
+        }
+        let engineRU = SyncEngine(
+            api: apiRU,
+            database: db,
+            keyring: keyring,
+            mutationCoordinator: gateA,
+            publishIdentitiesOnPull: false,
+            boundSubject: accountID,
+            accountID: accountID
+        )
+        let taskRU = Task {
+            try await engineRU.syncIfNeeded(accountID: accountID, lease: lease, forceFullSync: true)
+        }
+        for await _ in enteredRU.stream { break }
+        try await db.recordUse(of: "c-keep", accountID: accountID, context: "autofill")
+        releaseRU.continuation.yield()
+        releaseRU.continuation.finish()
+        let outcomeRU = try await taskRU.value
+        #expect(attemptsRU.withLock { $0 } == 1, "recordUse must not trigger false-positive re-pull")
+        #expect(outcomeRU.deletedCiphers == 1)
+        #expect(try await db.cipher(id: "c-recorduse-del", accountID: accountID) == nil)
+
+        // Part B: Direct DB writes racing on all 3 attempts exhaust retries safely without deleting local items.
         try await db.upsertCiphers([
             CipherRow(id: "c-untracked-target", accountID: accountID, type: 1, revisionDate: t1, creationDate: t1, encName: encServerDel.stringValue)
         ])
-        let enteredB = AsyncStream<Void>.makeStream()
-        let releaseB = AsyncStream<Void>.makeStream()
+        let attemptsB = OSAllocatedUnfairLock<Int>(initialState: 0)
         let apiB = PausedSyncAPI { _, _, _ in
-            enteredB.continuation.yield()
-            for await _ in releaseB.stream { break }
+            let n = attemptsB.withLock { c -> Int in
+                c += 1
+                return c
+            }
+            try await db.upsertCiphers([
+                CipherRow(id: "c-untracked-new-\(n)", accountID: accountID, type: 1, revisionDate: t2, creationDate: t2, encName: encKeep.stringValue)
+            ])
             return SyncResponse(
                 profile: profile,
                 ciphers: [try makeCipherResponse(id: "c-keep", name: encKeep, rev: t2)],
@@ -2191,38 +2285,18 @@ struct DeterministicSimulationTests {
             database: db,
             keyring: keyring,
             mutationCoordinator: gateA,
-            mutationLedger: ledgerA,
             publishIdentitiesOnPull: false,
             boundSubject: accountID,
             accountID: accountID
         )
-        let taskB = Task {
-            try await engineB.syncIfNeeded(accountID: accountID, lease: lease, forceFullSync: true)
-        }
-        for await _ in enteredB.stream { break }
+        let outcomeB = try await engineB.syncIfNeeded(accountID: accountID, lease: lease, forceFullSync: true)
 
-        // One ledgered write...
-        try await gateA.run {
-            let applied = try await db.inTransaction { db in
-                try db.upsertCiphersInCurrentTransaction([
-                    CipherRow(id: "c-ledgered", accountID: accountID, type: 1, revisionDate: t2, creationDate: t2, encName: encKeep.stringValue)
-                ])
-            }
-            for row in applied {
-                ledgerA.recordCipherUpsert(id: row.id, revisionOrderKey: RevisionTimestamp.orderingKey(row.revisionDate))
-            }
-        }
-        // ...PLUS one untracked direct DB write bypassing the ledger!
-        try await db.upsertCiphers([
-            CipherRow(id: "c-untracked-new", accountID: accountID, type: 1, revisionDate: t2, creationDate: t2, encName: encKeep.stringValue)
-        ])
-
-        releaseB.continuation.yield()
-        releaseB.continuation.finish()
-        let outcomeB = try await taskB.value
-
-        #expect(outcomeB.deletedCiphers == 0, "Combined ledgered + untracked DB writes must suppress omission deletes")
-        #expect(try await db.cipher(id: "c-untracked-new", accountID: accountID) != nil)
+        #expect(attemptsB.withLock { $0 } == 3)
+        #expect(outcomeB.deletedCiphers == 0, "Exhausted concurrent DB writes must skip commit and never delete local items")
+        #expect(outcomeB.revisionDate == nil)
+        #expect(try await db.syncState(accountID: accountID)?.lastRevisionDate == nil)
+        #expect(try await db.cipher(id: "c-untracked-new-1", accountID: accountID) != nil)
+        #expect(try await db.cipher(id: "c-untracked-new-3", accountID: accountID) != nil)
         #expect(try await db.cipher(id: "c-untracked-target", accountID: accountID) != nil)
 
         try await db.suspendAndClose()
@@ -2241,7 +2315,7 @@ struct DeterministicSimulationTests {
         await harness.container.invalidateMetadataCache(accountID: unknownID)
         await harness.container.invalidateSummaryCache(accountID: unknownID)
         _ = await harness.container.masterPasswordUnlockGeneration(for: unknownID)
-        _ = await harness.container.projectionRefresher(for: unknownID).pendingDirtyTargets()
+        #expect(harness.container.projectionRefresher(for: unknownID) == nil)
         #expect(harness.container.hasAccountRuntime(accountID: unknownID) == false, "Read-only helpers must never lazily leak unpinned AccountEngine entries")
         #expect(harness.container.sessionRegistry.debugSnapshot().entryCount == 0)
 

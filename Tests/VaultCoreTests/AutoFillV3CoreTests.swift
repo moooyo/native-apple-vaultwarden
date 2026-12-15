@@ -226,7 +226,8 @@ struct AutoFillV3CoreTests {
         )
 
         // Verify .osCredentialStore projection is still dirty (did NOT falsely clear on failure!).
-        let pendingBefore = await harness.container.projectionRefresher(for: account.id).pendingDirtyTargets()
+        let refresher = try #require(harness.container.projectionRefresher(for: account.id))
+        let pendingBefore = await refresher.pendingDirtyTargets()
         #expect(pendingBefore.contains(.osCredentialStore))
 
         #expect(await publisher.failNextWrites < 20)
@@ -237,7 +238,7 @@ struct AutoFillV3CoreTests {
             targets: [.osCredentialStore]
         )
 
-        let pendingAfter = await harness.container.projectionRefresher(for: account.id).pendingDirtyTargets()
+        let pendingAfter = await refresher.pendingDirtyTargets()
         #expect(!pendingAfter.contains(.osCredentialStore))
 
         let incCalls = await publisher.incrementalCalls
@@ -265,10 +266,11 @@ struct AutoFillV3CoreTests {
         #expect(attempts < 20)
         _ = try await h.container.sync(accountID: a.id, forceFullSync: true)
         #expect(await publisher.failNextWrites < attempts)
-        #expect(await h.container.projectionRefresher(for: a.id).pendingDirtyTargets().contains(.osCredentialStore))
+        let refresher = try #require(h.container.projectionRefresher(for: a.id))
+        #expect(await refresher.pendingDirtyTargets().contains(.osCredentialStore))
         await publisher.setFailNextWrites(0)
         _ = try await h.container.sync(accountID: a.id, forceFullSync: false)
-        #expect(!(await h.container.projectionRefresher(for: a.id).pendingDirtyTargets().contains(.osCredentialStore)))
+        #expect(!(await refresher.pendingDirtyTargets().contains(.osCredentialStore)))
         let added = await publisher.incrementalCalls.flatMap(\.add) + publisher.replaceAllCalls.flatMap { $0 }
         #expect(added.contains { $0.user == "first" })
     }
@@ -281,11 +283,12 @@ struct AutoFillV3CoreTests {
         let a = try await signInAccount(in: h)
         await publisher.setFailNextWrites(20)
         _ = try await h.container.createCipher(accountID: a.id, draft: eligibleDraft("first"))
-        #expect(await h.container.projectionRefresher(for: a.id).pendingDirtyTargets().contains(.osCredentialStore))
+        let refresher = try #require(h.container.projectionRefresher(for: a.id))
+        #expect(await refresher.pendingDirtyTargets().contains(.osCredentialStore))
         await publisher.setFailNextWrites(0)
         _ = try await h.container.createCipher(accountID: a.id, draft: eligibleDraft("second"))
         let users = await publisher.incrementalCalls.flatMap(\.add) + publisher.replaceAllCalls.flatMap { $0 }
         #expect(Set(users.map(\.user)) == ["first", "second"])
-        #expect(!(await h.container.projectionRefresher(for: a.id).pendingDirtyTargets().contains(.osCredentialStore)))
+        #expect(!(await refresher.pendingDirtyTargets().contains(.osCredentialStore)))
     }
 }

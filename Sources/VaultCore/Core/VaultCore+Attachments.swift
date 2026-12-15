@@ -516,12 +516,6 @@ extension VaultContainer {
                         let nextRev = db.searchRequiredRevision(accountID: lease.accountID)
                         return (prevRev, applied, nextRev)
                     }
-                    if let applied = result.1 {
-                        runtime.mutationLedger.recordCipherUpsert(
-                            id: applied.id,
-                            revisionOrderKey: RevisionTimestamp.orderingKey(applied.revisionDate)
-                        )
-                    }
                     return CommittedCipherDelta(
                         previousSearchRevision: result.0,
                         committedSearchRevision: result.2,
