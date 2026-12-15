@@ -169,7 +169,6 @@ public actor AccountEngine {
     public nonisolated let sessionActor: AccountSessionActor
     public nonisolated let mutationCoordinator: VaultMutationCoordinator
     public nonisolated let projectionRefresher: DerivedProjectionRefresher
-    nonisolated let importGate = VaultMutationCoordinator()
     nonisolated let syncGate = VaultMutationCoordinator()
 
     var autoFillAccessMode: AutoFillAccessMode?
@@ -183,22 +182,14 @@ public actor AccountEngine {
     var fullIndexSyncCount: Int = 0
     var masterPasswordUnlockGeneration: UInt64 = 0
 
-    nonisolated let indexWriteGate = VaultMutationCoordinator()
     var memoryIndex: InMemoryVaultIndex?
-    /// Ephemeral Bitwarden/Vaultwarden `userVerificationToken` JWT returned by
-    /// `POST /api/two-factor/get-authenticator`, retained strictly inside Core memory and wiped
-    /// on lock, sign-out, or authenticator activation.
-    var pendingAuthenticatorUVT: (secretKey: String, token: String, issuedAt: Date)?
+    private var inFlightIndexBuild: Task<(InMemoryVaultIndex, VaultContainer.SnapshotMetadataCache), Error>?
 
     public init(
         accountID: String,
-        database: VaultDatabase,
         sessionActor: AccountSessionActor? = nil,
-        mutationCoordinator: VaultMutationCoordinator = VaultMutationCoordinator(),
-        now: @escaping @Sendable () -> Date = { Date() }
+        mutationCoordinator: VaultMutationCoordinator = VaultMutationCoordinator()
     ) {
-        _ = database
-        _ = now
         self.accountID = accountID
         self.sessionActor = sessionActor ?? AccountSessionActor(accountID: accountID)
         self.mutationCoordinator = mutationCoordinator
@@ -236,11 +227,29 @@ public actor AccountEngine {
     }
 
     func clearInMemoryIndex() {
+        inFlightIndexBuild?.cancel()
+        inFlightIndexBuild = nil
         memoryIndex?.clear()
         memoryIndex = nil
         coveredVaultRevision = nil
         metadataCache = nil
         indexGeneration &+= 1
+    }
+
+    func runSingleFlightIndexBuild(
+        _ build: @escaping @Sendable () async throws -> (InMemoryVaultIndex, VaultContainer.SnapshotMetadataCache)
+    ) async throws -> (InMemoryVaultIndex, VaultContainer.SnapshotMetadataCache) {
+        if let existing = inFlightIndexBuild {
+            return try await existing.value
+        }
+        let task = Task { try await build() }
+        inFlightIndexBuild = task
+        defer {
+            if inFlightIndexBuild == task {
+                inFlightIndexBuild = nil
+            }
+        }
+        return try await task.value
     }
 
     func bumpMasterPasswordUnlockGeneration() {
@@ -353,17 +362,8 @@ public actor AccountEngine {
         syncEngine = nil
     }
 
-    func setPendingAuthenticatorUVT(_ value: (secretKey: String, token: String, issuedAt: Date)?) {
-        pendingAuthenticatorUVT = value
-    }
-
-    func currentPendingAuthenticatorUVT() -> (secretKey: String, token: String, issuedAt: Date)? {
-        pendingAuthenticatorUVT
-    }
-
     func clearResourcesForLock() {
         sessionLease = nil
-        pendingAuthenticatorUVT = nil
         clearInMemoryIndex()
     }
 

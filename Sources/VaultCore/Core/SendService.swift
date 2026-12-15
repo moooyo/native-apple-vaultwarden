@@ -3,14 +3,19 @@ import VaultPrimitives
 import VaultAutoFillEngine
 import VaultCoreAPI
 
-extension VaultContainer {
-    /// Lists Sends directly from Vaultwarden (online-only; no local Send SQLite cache).
-    public func listSends(accountID: String) async throws -> [PlaintextSend] {
-        let lease = try await activeLease(for: accountID)
-        let accountRow = try await requireAccountRow(accountID: accountID)
-        let vaultBaseURL = accountRow.serverURL.flatMap(URL.init(string:))
-        let client = try await apiClient(for: accountID)
+/// Stateless online-only Bitwarden Send service (zero SQLCipher dependency).
+struct SendService: Sendable {
+    let keyring: VaultKeyring
+    let computePool: NonCooperativeWorkerPool
+    let maximumSendFileBytes: Int
 
+    func listSends(
+        accountID: String,
+        lease: AccountSessionLease,
+        client: BitwardenAPIClient,
+        vaultBaseURL: URL?,
+        verifyLease: @Sendable () async throws -> Void
+    ) async throws -> [PlaintextSend] {
         let responses: [SendResponse]
         do {
             responses = try await client.sends(accountID: accountID, lease: lease)
@@ -23,7 +28,7 @@ extension VaultContainer {
         var decrypted: [PlaintextSend] = []
         decrypted.reserveCapacity(responses.count)
         for response in responses {
-            if let plaintext = try? await decryptSendWithState(
+            if let plaintext = try? await decryptSend(
                 accountID: accountID,
                 send: response,
                 vaultBaseURL: vaultBaseURL
@@ -32,25 +37,22 @@ extension VaultContainer {
             }
         }
         decrypted.sort { $0.revisionDate > $1.revisionDate }
-        try await requireActiveLease(lease)
+        try await verifyLease()
         return decrypted
     }
 
-    /// Creates a Send online against Vaultwarden.
-    public func createSend(
+    func createSend(
         accountID: String,
         draft: SendDraftInput,
-        fileURL: URL?
+        fileURL: URL?,
+        lease: AccountSessionLease,
+        client: BitwardenAPIClient,
+        vaultBaseURL: URL?,
+        verifyLease: @Sendable () async throws -> Void
     ) async throws -> PlaintextSend {
-        try await requireUnlocked(accountID: accountID)
         guard !draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw VaultCoreError.invalidInput("Send name is required.")
         }
-
-        let accountRow = try await requireAccountRow(accountID: accountID)
-        let vaultBaseURL = accountRow.serverURL.flatMap(URL.init(string:))
-        let lease = try await activeLease(for: accountID)
-        let client = try await apiClient(for: accountID)
 
         switch draft.type {
         case .text:
@@ -90,9 +92,8 @@ extension VaultContainer {
                 throw VaultCoreError.map(error)
             }
 
-            try await requireActiveLease(lease)
-            emit(.vaultChanged(accountID: accountID))
-            return try await decryptSendWithState(
+            try await verifyLease()
+            return try await decryptSend(
                 accountID: accountID,
                 send: created,
                 vaultBaseURL: vaultBaseURL
@@ -131,14 +132,14 @@ extension VaultContainer {
             }
             defer { encrypted.contentKey.erase() }
 
-            let encryptedTempURL = try Self.createPrivateAttachmentTempFile(prefix: "openvault-send")
+            let encryptedTempURL = try VaultContainer.createPrivateAttachmentTempFile(prefix: "openvault-send")
             defer { try? FileManager.default.removeItem(at: encryptedTempURL) }
             let scoped = sourceURL.startAccessingSecurityScopedResource()
             defer { if scoped { sourceURL.stopAccessingSecurityScopedResource() } }
 
             let encryptedByteCount: Int
             let contentKey = encrypted.contentKey
-            let maximumSendFileBytes = configuration.maximumSendFileBytes
+            let maxBytes = maximumSendFileBytes
             do {
                 encryptedByteCount = try await computePool.run {
                     let inputHandle = try FileHandle(forReadingFrom: sourceURL)
@@ -150,7 +151,7 @@ extension VaultContainer {
                         from: inputHandle,
                         to: outputHandle,
                         using: contentKey,
-                        maximumBytes: maximumSendFileBytes
+                        maximumBytes: maxBytes
                     )
                 }
             } catch {
@@ -191,9 +192,8 @@ extension VaultContainer {
                 throw VaultCoreError.map(error)
             }
 
-            try await requireActiveLease(lease)
-            emit(.vaultChanged(accountID: accountID))
-            return try await decryptSendWithState(
+            try await verifyLease()
+            return try await decryptSend(
                 accountID: accountID,
                 send: send,
                 vaultBaseURL: vaultBaseURL
@@ -201,23 +201,25 @@ extension VaultContainer {
         }
     }
 
-    /// Updates a Send directly on Vaultwarden (online-only).
-    public func updateSend(
+    func updateSend(
         accountID: String,
         sendID: String,
-        draft: SendDraftInput
+        draft: SendDraftInput,
+        lease: AccountSessionLease,
+        client: BitwardenAPIClient,
+        vaultBaseURL: URL?,
+        verifyLease: @Sendable () async throws -> Void
     ) async throws -> PlaintextSend {
-        try await requireUnlocked(accountID: accountID)
         guard !draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw VaultCoreError.invalidInput("Send name is required.")
         }
 
-        let accountRow = try await requireAccountRow(accountID: accountID)
-        let vaultBaseURL = accountRow.serverURL.flatMap(URL.init(string:))
-        let lease = try await activeLease(for: accountID)
-        let client = try await apiClient(for: accountID)
-
-        let existing = try await fetchRemoteSend(accountID: accountID, sendID: sendID, lease: lease, client: client)
+        let existing = try await fetchRemoteSend(
+            accountID: accountID,
+            sendID: sendID,
+            lease: lease,
+            client: client
+        )
 
         let resolvedFileName: String?
         if existing.type == .file {
@@ -277,26 +279,22 @@ extension VaultContainer {
             throw VaultCoreError.map(error)
         }
 
-        try await requireActiveLease(lease)
-        emit(.vaultChanged(accountID: accountID))
-        return try await decryptSendWithState(
+        try await verifyLease()
+        return try await decryptSend(
             accountID: accountID,
             send: updated,
             vaultBaseURL: vaultBaseURL
         )
     }
 
-    /// Removes the password from a Send directly on Vaultwarden (online-only).
-    public func removeSendPassword(
+    func removeSendPassword(
         accountID: String,
-        sendID: String
+        sendID: String,
+        lease: AccountSessionLease,
+        client: BitwardenAPIClient,
+        vaultBaseURL: URL?,
+        verifyLease: @Sendable () async throws -> Void
     ) async throws -> PlaintextSend {
-        try await requireUnlocked(accountID: accountID)
-        let accountRow = try await requireAccountRow(accountID: accountID)
-        let vaultBaseURL = accountRow.serverURL.flatMap(URL.init(string:))
-        let lease = try await activeLease(for: accountID)
-        let client = try await apiClient(for: accountID)
-
         let updated: SendResponse
         do {
             updated = try await client.removeSendPassword(
@@ -310,20 +308,21 @@ extension VaultContainer {
             throw VaultCoreError.map(error)
         }
 
-        try await requireActiveLease(lease)
-        emit(.vaultChanged(accountID: accountID))
-        return try await decryptSendWithState(
+        try await verifyLease()
+        return try await decryptSend(
             accountID: accountID,
             send: updated,
             vaultBaseURL: vaultBaseURL
         )
     }
 
-    /// Deletes (revokes) a Send directly on Vaultwarden (online-only).
-    public func deleteSend(accountID: String, sendID: String) async throws {
-        let lease = try await activeLease(for: accountID)
-        let client = try await apiClient(for: accountID)
-
+    func deleteSend(
+        accountID: String,
+        sendID: String,
+        lease: AccountSessionLease,
+        client: BitwardenAPIClient,
+        verifyLease: @Sendable () async throws -> Void
+    ) async throws {
         do {
             try await client.deleteSend(id: sendID, accountID: accountID, lease: lease)
         } catch let error as NetworkingError {
@@ -331,12 +330,10 @@ extension VaultContainer {
         } catch {
             throw VaultCoreError.map(error)
         }
-
-        try await requireActiveLease(lease)
-        emit(.vaultChanged(accountID: accountID))
+        try await verifyLease()
     }
 
-    private func decryptSendWithState(
+    private func decryptSend(
         accountID: String,
         send: SendResponse,
         vaultBaseURL: URL?
@@ -344,7 +341,6 @@ extension VaultContainer {
         let effectiveBaseURL: URL? = !send.accessId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? vaultBaseURL
             : nil
-
         do {
             return try await keyring.decryptSend(
                 accountID: accountID,

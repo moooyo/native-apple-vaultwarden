@@ -26,14 +26,16 @@ extension VaultContainer {
             if let activeID = try? await database.activeSession()?.accountID {
                 activeMode = await autoFillAccessMode(for: activeID)
             } else {
-                activeMode = autoFillAccessMode
+                activeMode = configuration.autoFillAccessMode
             }
+            let sshEnabled = await sshAgentController.isEnabled
+            let sshCompat = await sshAgentController.useBitwardenCompatPath
             return CorePolicySnapshot(
                 autoFillIndependentBiometric: activeMode == .independentBiometric,
                 conditionalPasskeyUpgradeEnabled: true,
                 copyCodeAfterFill: true,
-                sshAgentEnabled: sshAgentEnabled,
-                sshAgentUseCompatPath: sshAgentUseBitwardenCompatPath,
+                sshAgentEnabled: sshEnabled,
+                sshAgentUseCompatPath: sshCompat,
                 sshApprovalPolicy: .askEveryTime
             )
         } catch {
@@ -52,7 +54,7 @@ extension VaultContainer {
     }
 
     func applyCorePolicyPatch(_ patch: CorePolicyPatch) async throws -> CorePolicySnapshot {
-        try await policyGate.run { [self] in try await self.commitCorePolicyPatch(patch) }
+        try await configGate.run { [self] in try await self.commitCorePolicyPatch(patch) }
     }
 
     private func commitCorePolicyPatch(_ patch: CorePolicyPatch) async throws -> CorePolicySnapshot {
@@ -124,7 +126,7 @@ extension VaultContainer {
     }
 
     func refreshProviderPolicy() async {
-        try? await policyGate.run { [self] in
+        try? await configGate.run { [self] in
             do {
                 let policy = try await corePolicyPreferences()
                 try await publishProviderPolicy(policy)
