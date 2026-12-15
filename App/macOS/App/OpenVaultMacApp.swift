@@ -83,7 +83,7 @@ struct OpenVaultMacApp: App {
                 if let appState = bootstrap.appState {
                     MacRootSceneView(appState: appState)
                         .environment(\.platformBridge, appState.platformBridge)
-                        .modifier(OptionalLocaleModifier(locale: appState.localeOverride))
+                        .optionalLocale(appState.localeOverride)
                 } else if let error = bootstrap.bootstrapError {
                     MacBootstrapErrorView(message: error) {
                         Task {
@@ -114,7 +114,7 @@ struct OpenVaultMacApp: App {
             if let appState = bootstrap.appState {
                 MacSettingsHostView(appState: appState)
                     .environment(\.platformBridge, appState.platformBridge)
-                    .modifier(OptionalLocaleModifier(locale: appState.localeOverride))
+                    .optionalLocale(appState.localeOverride)
             }
         }
 
@@ -126,7 +126,7 @@ struct OpenVaultMacApp: App {
             if let appState = bootstrap.appState {
                 MacMenuBarPopoverView(appState: appState)
                     .environment(\.platformBridge, appState.platformBridge)
-                    .modifier(OptionalLocaleModifier(locale: appState.localeOverride))
+                    .optionalLocale(appState.localeOverride)
             } else {
                 VStack(spacing: VaultTokens.Spacing.sm) {
                     ProgressView("Starting OpenVault…")
@@ -138,17 +138,6 @@ struct OpenVaultMacApp: App {
             }
         }
         .menuBarExtraStyle(.window)
-    }
-}
-
-// MARK: - Optional Locale Modifier
-
-private struct OptionalLocaleModifier: ViewModifier {
-    @Environment(\.locale) private var systemLocale
-    let locale: Locale?
-
-    func body(content: Content) -> some View {
-        content.environment(\.locale, locale ?? systemLocale)
     }
 }
 

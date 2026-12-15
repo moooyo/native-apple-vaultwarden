@@ -145,8 +145,8 @@ struct AppSessionViewModelTests {
         vm.stop()
     }
 
-    @Test("onPhaseChanged fires on .unlocked and .locked events for the active account")
-    func onPhaseChangedFiresForUnlockAndLockEvents() async throws {
+    @Test("dispatcher publishes .phaseChanged on .unlocked and .locked events for the active account")
+    func dispatcherPublishesPhaseChangedForUnlockAndLockEvents() async throws {
         let mock = MockVaultCoreService()
         let lockedAcct = MockFixtures.account(id: "acct-1", email: "a@example.com", isActive: true, isUnlocked: false)
         let unlockedAcct = MockFixtures.account(id: "acct-1", email: "a@example.com", isActive: true, isUnlocked: true)
@@ -154,9 +154,12 @@ struct AppSessionViewModelTests {
 
         let vm = AppSessionViewModel(core: mock)
         var transitions: [(SessionPhase, SessionPhase)] = []
-        vm.onPhaseChanged = { oldPhase, newPhase in
-            transitions.append((oldPhase, newPhase))
+        let sub = vm.dispatcher.subscribe { event in
+            if case .phaseChanged(let oldPhase, let newPhase) = event {
+                transitions.append((oldPhase, newPhase))
+            }
         }
+        defer { sub.cancel() }
 
         await vm.start()
         transitions.removeAll()

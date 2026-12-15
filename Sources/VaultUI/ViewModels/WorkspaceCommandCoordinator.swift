@@ -16,12 +16,6 @@ public enum WorkspaceRepromptAction: Identifiable, Sendable, Equatable {
         context: String,
         toastMessage: String
     )
-    case revealSecret(
-        id: UUID = UUID(),
-        accountID: String,
-        cipherID: String,
-        field: SecretFieldKind
-    )
     case editCipher(
         id: UUID = UUID(),
         accountID: String,
@@ -32,43 +26,12 @@ public enum WorkspaceRepromptAction: Identifiable, Sendable, Equatable {
         accountID: String,
         cipherID: String
     )
-    case deletePasskey(
-        id: UUID = UUID(),
-        accountID: String,
-        cipherID: String,
-        credentialID: String
-    )
-    case uploadAttachment(
-        id: UUID = UUID(),
-        accountID: String,
-        cipherID: String,
-        fileURL: URL,
-        fileName: String?
-    )
-    case downloadAttachment(
-        id: UUID = UUID(),
-        accountID: String,
-        cipherID: String,
-        attachmentID: String,
-        fileName: String
-    )
-    case deleteAttachment(
-        id: UUID = UUID(),
-        accountID: String,
-        cipherID: String,
-        attachmentID: String
-    )
 
     public var id: UUID {
         switch self {
         case .copySecret(let id, _, _, _, _, _),
-             .revealSecret(let id, _, _, _),
              .editCipher(let id, _, _),
-             .cloneCipher(let id, _, _),
-             .deletePasskey(let id, _, _, _),
-             .uploadAttachment(let id, _, _, _, _),
-             .downloadAttachment(let id, _, _, _, _),
-             .deleteAttachment(let id, _, _, _):
+             .cloneCipher(let id, _, _):
             return id
         }
     }
@@ -223,9 +186,6 @@ public final class WorkspaceCommandCoordinator {
     @ObservationIgnored public var onEditDraftLoaded: (@MainActor (_ draft: CipherEditDraft, _ repromptPassword: String?) -> Void)?
     @ObservationIgnored public var onCipherCloned: (@MainActor (CipherSummary) -> Void)?
     @ObservationIgnored public var onSecretCopied: (@MainActor () -> Void)?
-    @ObservationIgnored public var onSecretRevealed: (@MainActor (_ cipherID: String, _ field: SecretFieldKind, _ value: String) -> Void)?
-    @ObservationIgnored public var onDetailUpdated: (@MainActor (CipherDetailView) -> Void)?
-    @ObservationIgnored public var onAttachmentDownloaded: (@MainActor (DownloadedAttachment) async -> Void)?
     @ObservationIgnored public var onFolderDeleted: (@MainActor (_ folderID: String) -> Void)?
     @ObservationIgnored public var onCipherPermanentlyDeleted: (@MainActor (_ cipherIDs: Set<String>) -> Void)?
     @ObservationIgnored public var onTrashEmptied: (@MainActor () -> Void)?
@@ -462,18 +422,6 @@ public final class WorkspaceCommandCoordinator {
             onSecretCopied?()
             showToast(toastMessage)
 
-        case .revealSecret(_, let accountID, let cipherID, let field):
-            guard isSessionActive(accountID: accountID, generation: generation) else { return }
-            let secret = try await core.revealSecret(
-                accountID: accountID,
-                cipherID: cipherID,
-                field: field,
-                repromptPassword: password
-            )
-            guard isSessionActive(accountID: accountID, generation: generation) else { return }
-            pendingRepromptAction = nil
-            onSecretRevealed?(cipherID, field, secret)
-
         case .editCipher(_, let accountID, let cipherID):
             guard isSessionActive(accountID: accountID, generation: generation) else { return }
             let draft = try await core.cipherEditDraft(
@@ -496,58 +444,6 @@ public final class WorkspaceCommandCoordinator {
             pendingRepromptAction = nil
             onCipherCloned?(cloned)
             showToast(localized("Cloned \"\(cloned.name)\""))
-
-        case .deletePasskey(_, let accountID, let cipherID, let credentialID):
-            guard isSessionActive(accountID: accountID, generation: generation) else { return }
-            let updated = try await core.deletePasskey(
-                accountID: accountID,
-                cipherID: cipherID,
-                credentialID: credentialID,
-                repromptPassword: password
-            )
-            guard isSessionActive(accountID: accountID, generation: generation) else { return }
-            pendingRepromptAction = nil
-            onDetailUpdated?(updated)
-            showToast(localized("Passkey deleted"))
-
-        case .uploadAttachment(_, let accountID, let cipherID, let fileURL, let fileName):
-            guard isSessionActive(accountID: accountID, generation: generation) else { return }
-            let updated = try await core.uploadAttachment(
-                accountID: accountID,
-                cipherID: cipherID,
-                fileURL: fileURL,
-                fileName: fileName,
-                repromptPassword: password
-            )
-            guard isSessionActive(accountID: accountID, generation: generation) else { return }
-            pendingRepromptAction = nil
-            onDetailUpdated?(updated)
-            showToast(localized("Attachment uploaded"))
-
-        case .downloadAttachment(_, let accountID, let cipherID, let attachmentID, _):
-            guard isSessionActive(accountID: accountID, generation: generation) else { return }
-            let downloaded = try await core.downloadAttachment(
-                accountID: accountID,
-                cipherID: cipherID,
-                attachmentID: attachmentID,
-                repromptPassword: password
-            )
-            guard isSessionActive(accountID: accountID, generation: generation) else { return }
-            pendingRepromptAction = nil
-            await onAttachmentDownloaded?(downloaded)
-
-        case .deleteAttachment(_, let accountID, let cipherID, let attachmentID):
-            guard isSessionActive(accountID: accountID, generation: generation) else { return }
-            let updated = try await core.deleteAttachment(
-                accountID: accountID,
-                cipherID: cipherID,
-                attachmentID: attachmentID,
-                repromptPassword: password
-            )
-            guard isSessionActive(accountID: accountID, generation: generation) else { return }
-            pendingRepromptAction = nil
-            onDetailUpdated?(updated)
-            showToast(localized("Attachment deleted"))
         }
     }
 

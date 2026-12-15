@@ -90,6 +90,7 @@ public struct OpenVaultLockBadgeIcon: View {
                         .font(.system(size: badgeSize * 0.48, weight: .semibold))
                         .foregroundStyle(isUnlocked ? Color.accentColor : Color.primary)
                         .contentTransition(reduceMotion ? .opacity : .symbolEffect(.replace))
+                        .symbolEffect(.bounce, value: reduceMotion ? 0 : unlockTrigger)
                         .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.24), value: isUnlocked)
                 }
                 .frame(width: badgeSize, height: badgeSize)

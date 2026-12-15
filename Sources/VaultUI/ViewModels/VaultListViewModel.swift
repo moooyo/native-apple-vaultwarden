@@ -4,11 +4,7 @@ import VaultCoreAPI
 import VaultPrimitives
 
 /// Sort order for the summary-first vault list.
-public enum VaultSortOrder: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
-    case name
-    case modifiedDate
-    case type
-}
+public typealias VaultSortOrder = SummarySortOrder
 
 /// Value-type query describing scope, server/client filter predicates, sort order,
 /// and search text for `VaultListViewModel`.
@@ -83,11 +79,6 @@ public struct VaultFilterQuery: Equatable, Sendable {
         limit: Int
     ) -> SummaryQueryRequest {
         let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        let coreSortOrder: SummarySortOrder = switch sortOrder {
-        case .name: .name
-        case .modifiedDate: .modifiedDate
-        case .type: .type
-        }
         return SummaryQueryRequest(
             scope: scope,
             typeFilter: typeFilter,
@@ -98,7 +89,7 @@ public struct VaultFilterQuery: Equatable, Sendable {
             organizationID: organizationFilter,
             collectionID: collectionFilter,
             searchQuery: trimmed.isEmpty ? nil : trimmed,
-            sortOrder: coreSortOrder,
+            sortOrder: sortOrder,
             sortPinnedFirst: sortPinnedFirst,
             cursor: cursor,
             limit: limit

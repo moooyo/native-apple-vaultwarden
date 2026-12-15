@@ -2,7 +2,7 @@ import Foundation
 import VaultPrimitives
 
 /// Summary of a completed `SyncEngine` synchronization cycle.
-public struct SyncOutcome: Codable, Sendable, Equatable {
+public struct SyncOutcome: Sendable, Equatable {
     /// `true` when `GET /api/accounts/revision-date` matched the cached `lastRevisionDate`,
     /// avoiding a full `GET /api/sync` pull.
     public let skippedUnchanged: Bool

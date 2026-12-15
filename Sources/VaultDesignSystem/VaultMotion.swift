@@ -60,12 +60,8 @@ public enum VaultMotion: Sendable {
         reduceMotion ? nil : .linear(duration: duration)
     }
 
-    public static func receiptTransition(
-        reduceMotion: Bool,
-        layoutDirection: LayoutDirection = .leftToRight
-    ) -> AnyTransition {
-        _ = layoutDirection
-        return reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.95))
+    public static func receiptTransition(reduceMotion: Bool) -> AnyTransition {
+        reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.95))
     }
 
     public static func toastTransition(reduceMotion: Bool) -> AnyTransition {

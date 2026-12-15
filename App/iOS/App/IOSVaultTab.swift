@@ -1093,7 +1093,7 @@ struct IOSVaultTab: View {
         } else if vaultListModel.codesOnly {
             Text("Codes")
         } else if let typeFilter = vaultListModel.typeFilter {
-            Text(Self.label(for: typeFilter))
+            Text(typeFilter.pluralLocalizationKey)
         } else {
             Text("All Items")
         }
@@ -1116,20 +1116,5 @@ struct IOSVaultTab: View {
 
     private func reloadVaultAndCounts() async {
         await vaultListModel.load(accountID: account.id)
-    }
-
-    private static func label(for type: CipherType) -> LocalizedStringKey {
-        switch type {
-        case .login:
-            return "Logins"
-        case .secureNote:
-            return "Secure Notes"
-        case .card:
-            return "Cards"
-        case .identity:
-            return "Identities"
-        case .sshKey:
-            return "SSH Keys"
-        }
     }
 }

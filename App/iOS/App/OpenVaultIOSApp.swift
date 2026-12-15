@@ -14,7 +14,7 @@ struct OpenVaultIOSApp: App {
     var body: some Scene {
         WindowGroup("OpenVault", id: "main") {
             IOSRootView(root: root)
-                .modifier(OptionalLocaleModifier(locale: resolvedLocale))
+                .optionalLocale(resolvedLocale)
         }
         .commands {
             OpenVaultIOSCommands()
@@ -29,10 +29,6 @@ struct OpenVaultIOSApp: App {
 enum IOSLocalized {
     static func text(_ value: String.LocalizationValue, locale: Locale) -> String {
         VaultFeedbackFormatter.localized(value, locale: locale)
-    }
-
-    static func undoBannerMessage(_ kind: UndoActionKind, locale: Locale) -> String {
-        VaultFeedbackFormatter.undoBannerMessage(kind, locale: locale)
     }
 }
 
@@ -203,15 +199,6 @@ private struct OpenVaultIOSCommands: Commands {
             .keyboardShortcut("5", modifiers: .command)
             .disabled(workspaceCommands == nil)
         }
-    }
-}
-
-private struct OptionalLocaleModifier: ViewModifier {
-    @Environment(\.locale) private var systemLocale
-    let locale: Locale?
-
-    func body(content: Content) -> some View {
-        content.environment(\.locale, locale ?? systemLocale)
     }
 }
 

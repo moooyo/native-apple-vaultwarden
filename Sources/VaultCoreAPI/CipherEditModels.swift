@@ -3,7 +3,7 @@ import VaultPrimitives
 
 // MARK: - Edit Draft, Create Input & Tri-State Patch
 
-/// Tri-state representation of an editable secret value crossing the Core/XPC boundary.
+/// Tri-state representation of an editable secret value crossing the Core/UI boundary.
 public enum EditableSecretValue: Codable, Sendable, Equatable, Hashable {
     case value(String)
     case empty
@@ -26,8 +26,8 @@ public enum EditableSecretValue: Codable, Sendable, Equatable, Hashable {
     }
 }
 
-/// Tri-state mutation delta so unmodified or redacted secrets never cross XPC during save.
-public enum SecretPatch<Value: Codable & Sendable & Equatable>: Codable, Sendable, Equatable {
+/// Tri-state mutation delta so unmodified or redacted secrets never cross the Core/UI boundary during save.
+public enum SecretPatch<Value: Sendable & Equatable>: Sendable, Equatable {
     case unchanged
     case replace(Value)
     case clear
@@ -335,7 +335,7 @@ public struct FieldEditDraft: Codable, Sendable, Equatable, Hashable {
 // MARK: - Create Input & Patch
 
 /// Input payload for creating a new vault cipher from the UI layer.
-public struct CipherCreateInput: Codable, Sendable, Equatable {
+public struct CipherCreateInput: Sendable, Equatable {
     public var type: CipherType
     public var name: String
     public var notes: String?
@@ -407,7 +407,7 @@ public struct CipherCreateInput: Codable, Sendable, Equatable {
     }
 }
 
-public struct LoginPatch: Codable, Sendable, Equatable {
+public struct LoginPatch: Sendable, Equatable {
     public var username: SecretPatch<String>
     public var password: SecretPatch<String>
     public var totp: SecretPatch<String>
@@ -426,7 +426,7 @@ public struct LoginPatch: Codable, Sendable, Equatable {
     }
 }
 
-public struct CardPatch: Codable, Sendable, Equatable {
+public struct CardPatch: Sendable, Equatable {
     public var cardholderName: SecretPatch<String>
     public var brand: SecretPatch<String>
     public var number: SecretPatch<String>
@@ -451,7 +451,7 @@ public struct CardPatch: Codable, Sendable, Equatable {
     }
 }
 
-public struct IdentityPatch: Codable, Sendable, Equatable {
+public struct IdentityPatch: Sendable, Equatable {
     public var title: SecretPatch<String>
     public var firstName: SecretPatch<String>
     public var middleName: SecretPatch<String>
@@ -512,7 +512,7 @@ public struct IdentityPatch: Codable, Sendable, Equatable {
     }
 }
 
-public struct SSHKeyPatch: Codable, Sendable, Equatable {
+public struct SSHKeyPatch: Sendable, Equatable {
     public var privateKey: SecretPatch<String>
     public var publicKey: SecretPatch<String>
     public var keyFingerprint: SecretPatch<String>
@@ -528,7 +528,7 @@ public struct SSHKeyPatch: Codable, Sendable, Equatable {
     }
 }
 
-public struct FieldPatch: Codable, Sendable, Equatable {
+public struct FieldPatch: Sendable, Equatable {
     /// Original index in the existing cipher's `fields` array when preserving an unchanged hidden value.
     public var originalIndex: Int?
     public var type: FieldType
@@ -552,7 +552,7 @@ public struct FieldPatch: Codable, Sendable, Equatable {
 }
 
 /// Partial update delta applied to an existing cipher strictly inside Core.
-public struct CipherPatch: Codable, Sendable, Equatable {
+public struct CipherPatch: Sendable, Equatable {
     public var expectedVersion: Data?
     public let cipherID: String
     public var name: String?

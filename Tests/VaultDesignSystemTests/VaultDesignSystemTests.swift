@@ -165,6 +165,18 @@ struct VaultDesignSystemTests {
         #expect(VaultMotion.reducedFadeDuration == 0.20)
         #expect(VaultMotion.largeTypeHoverDelay == .milliseconds(450))
         #expect(VaultMotion.macColumnStaggerStep == 0.04)
+
+        _ = VaultMotion.receiptTransition(reduceMotion: false)
+        _ = VaultMotion.receiptTransition(reduceMotion: true)
+    }
+
+    @Test("OpenVaultLockBadgeIcon retains size, unlock state, and unlockTrigger")
+    @MainActor
+    func lockBadgeIconProperties() {
+        let badge = OpenVaultLockBadgeIcon(size: 84, isUnlocked: true, unlockTrigger: 2)
+        #expect(badge.size == 84)
+        #expect(badge.isUnlocked == true)
+        #expect(badge.unlockTrigger == 2)
     }
 
     @Test("High-contrast accent foreground and AccountInitialsAvatar initials")

@@ -25,27 +25,7 @@ public enum ClipboardLifetime: Int, Codable, Sendable, Equatable, Hashable, Case
 }
 
 /// Default approval policy before signing with an SSH key in Settings › SSH (§7.11).
-public enum SSHApprovalPolicy: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
-    case askEveryTime
-    case cache15Minutes
-    case untilVaultLocks
-
-    public var corePreference: SSHApprovalPolicyPreference {
-        switch self {
-        case .askEveryTime: return .askEveryTime
-        case .cache15Minutes: return .cache15Minutes
-        case .untilVaultLocks: return .untilVaultLocks
-        }
-    }
-
-    public init(corePreference: SSHApprovalPolicyPreference) {
-        switch corePreference {
-        case .askEveryTime: self = .askEveryTime
-        case .cache15Minutes: self = .cache15Minutes
-        case .untilVaultLocks: self = .untilVaultLocks
-        }
-    }
-}
+public typealias SSHApprovalPolicy = SSHApprovalPolicyPreference
 
 /// User-selected app language override.
 public enum AppLanguage: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
@@ -164,7 +144,7 @@ public final class SettingsViewModel {
     public var sshApprovalPolicy: SSHApprovalPolicy {
         didSet {
             if oldValue != sshApprovalPolicy {
-                syncCorePolicyIfNeeded(CorePolicyPatch(sshApprovalPolicy: sshApprovalPolicy.corePreference))
+                syncCorePolicyIfNeeded(CorePolicyPatch(sshApprovalPolicy: sshApprovalPolicy))
             }
         }
     }
@@ -392,7 +372,7 @@ public final class SettingsViewModel {
         copyCodeAfterFill = policy.copyCodeAfterFill
         autoFillConditionalPasskeyUpgrade = policy.conditionalPasskeyUpgradeEnabled
         autoFillIndependentBiometric = policy.autoFillIndependentBiometric
-        sshApprovalPolicy = SSHApprovalPolicy(corePreference: policy.sshApprovalPolicy)
+        sshApprovalPolicy = policy.sshApprovalPolicy
         if let raw = policy.autoLockPolicyJSON {
             autoLockPolicy = (try? JSONDecoder().decode(AutoLockPolicy.self, from: Data(raw.utf8))) ?? .immediately
         } else {

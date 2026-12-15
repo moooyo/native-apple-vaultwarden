@@ -103,7 +103,7 @@ struct WorkspaceCommandCoordinatorTests {
         #expect(h.toast.activeToast?.message == "Synced")
     }
 
-    @Test("Reprompt flow handles copySecret, revealSecret, editCipher, and cloneCipher uniformly")
+    @Test("Reprompt flow handles copySecret, editCipher, and cloneCipher uniformly")
     func repromptFlowCoversActions() async throws {
         let h = try await Self.makeHarness()
         defer { h.session.stop() }
@@ -144,22 +144,7 @@ struct WorkspaceCommandCoordinatorTests {
         #expect(h.bridge.copiedSecrets.last?.value == "SuperSecretPassword!")
         #expect(h.toast.activeToast?.message == "Copied password")
 
-        // 2. Reveal secret triggers callback without touching clipboard.
-        var revealedValue: String?
-        h.coordinator.onSecretRevealed = { _, _, value in
-            revealedValue = value
-        }
-        let revealAction = WorkspaceRepromptAction.revealSecret(
-            accountID: "acct-1",
-            cipherID: "c-1",
-            field: .password
-        )
-        h.coordinator.pendingRepromptAction = revealAction
-        try await h.coordinator.performPendingRepromptAction(revealAction, password: "master-password")
-        #expect(revealedValue == "SuperSecretPassword!")
-        #expect(h.coordinator.pendingRepromptAction == nil)
-
-        // 3. Edit cipher passes loaded CipherEditDraft & reprompt password to callback.
+        // 2. Edit cipher passes loaded CipherEditDraft & reprompt password to callback.
         var loadedDraftID: String?
         var loadedRepromptPassword: String?
         h.coordinator.onEditDraftLoaded = { draft, pw in
@@ -173,7 +158,7 @@ struct WorkspaceCommandCoordinatorTests {
         #expect(loadedRepromptPassword == "master-password")
         #expect(h.coordinator.pendingRepromptAction == nil)
 
-        // 4. Clone cipher invokes onCipherCloned and shows Cloned toast.
+        // 3. Clone cipher invokes onCipherCloned and shows Cloned toast.
         var clonedName: String?
         h.coordinator.onCipherCloned = { cloned in
             clonedName = cloned.name
@@ -255,12 +240,8 @@ struct WorkspaceCommandCoordinatorTests {
         await h.mock.setCipherEditDraftDelay(.milliseconds(80))
 
         var loadedDrafts: [(CipherEditDraft, String?)] = []
-        var revealedSecrets: [String] = []
         h.coordinator.onEditDraftLoaded = { draft, repromptPassword in
             loadedDrafts.append((draft, repromptPassword))
-        }
-        h.coordinator.onSecretRevealed = { _, _, value in
-            revealedSecrets.append(value)
         }
 
         // 1. Non-reprompt copySecret rotates contentGeneration (lockAll) mid-await -> must NOT copy to clipboard.
@@ -277,7 +258,7 @@ struct WorkspaceCommandCoordinatorTests {
         try await Task.sleep(for: .milliseconds(100))
         #expect(h.bridge.copiedSecrets.isEmpty)
 
-        // Unlock again to test reprompt edit & reveal fencing.
+        // Unlock again to test reprompt edit fencing.
         let unlockedAccount = AccountInfo(
             id: "acct-1",
             email: "alice@example.test",
@@ -305,19 +286,5 @@ struct WorkspaceCommandCoordinatorTests {
         await h.session.lockAll()
         await editTask.value
         #expect(loadedDrafts.isEmpty)
-
-        // 3. Re-unlock, start reprompt revealSecret, then lock mid-await -> must NOT invoke onSecretRevealed.
-        await h.mock.setAccounts([unlockedAccount], activeID: "acct-1")
-        await h.session.refreshAccounts()
-        let revealTask = Task { @MainActor in
-            try? await h.coordinator.performPendingRepromptAction(
-                .revealSecret(accountID: "acct-1", cipherID: "c-secret", field: .password),
-                password: "master-password"
-            )
-        }
-        try await Task.sleep(for: .milliseconds(20))
-        await h.session.lockAll()
-        await revealTask.value
-        #expect(revealedSecrets.isEmpty)
     }
 }
