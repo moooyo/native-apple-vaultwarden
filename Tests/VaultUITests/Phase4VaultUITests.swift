@@ -360,15 +360,17 @@ private actor UIStubCoreService: VaultCoreServicing {
 struct Phase4VaultUITests {
     // MARK: - Unified Resource Bundle & Localization
 
-    @Test("OpenVault_VaultUI bundle resolves merged VaultDesignSystem and VaultSharedUI keys in en and zh-Hans")
+    @Test("Standalone VaultDesignSystem and host VaultUI bundles resolve localization keys in en and zh-Hans")
     func unifiedVaultUIBundleLocalization() {
-        let bundle = VaultTokens.resourceBundle
-        #expect(bundle.bundleURL.lastPathComponent.contains("VaultUI"))
+        let designBundle = VaultTokens.resourceBundle
+        let uiBundle = VaultUIResources.resourceBundle
+        #expect(designBundle.bundleURL.lastPathComponent.contains("VaultDesignSystem"))
+        #expect(uiBundle.bundleURL.lastPathComponent.contains("VaultUI"))
 
         let en = Locale(identifier: "en")
         let zhHans = Locale(identifier: "zh-Hans")
 
-        // Keys originally hosted in VaultDesignSystem
+        // Keys hosted in standalone zero-dependency VaultDesignSystem
         let designSystemKeys: [(key: String, en: String, zhHans: String)] = [
             (VaultDesignStrings.copiedKey, "Copied", "已拷贝"),
             (VaultDesignStrings.copyKey, "Copy", "拷贝"),
@@ -385,7 +387,7 @@ struct Phase4VaultUITests {
             #expect(VaultDesignStrings.localized(entry.key, locale: zhHans) == entry.zhHans)
         }
 
-        // Keys originally hosted in VaultSharedUI (now merged into OpenVault_VaultUI)
+        // Keys hosted in host-only VaultUI
         let sharedUIKeys: [(key: String, en: String, zhHans: String)] = [
             ("Login", "Login", "登录"),
             ("Secure Note", "Secure Note", "安全笔记"),
@@ -401,8 +403,6 @@ struct Phase4VaultUITests {
         for entry in sharedUIKeys {
             #expect(VaultSharedStrings.localized(entry.key, locale: en) == entry.en)
             #expect(VaultSharedStrings.localized(entry.key, locale: zhHans) == entry.zhHans)
-            // Both helpers read from the single merged VaultUI resource bundle.
-            #expect(VaultDesignStrings.localized(entry.key, locale: zhHans) == entry.zhHans)
         }
     }
 

@@ -1,4 +1,5 @@
 import Foundation
+import VaultAutoFillEngine
 import VaultPrimitives
 
 #if canImport(Security)

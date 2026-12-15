@@ -1,6 +1,6 @@
 #if os(iOS)
 import SwiftUI
-import VaultUI
+import VaultDesignSystem
 import VaultAutoFillEngine
 
 /// Confirmation sheet presented for iOS `SupportsSavePasswordCredentials` (`ASSavePasswordRequest`).

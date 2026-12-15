@@ -1,6 +1,6 @@
 #if os(iOS)
 import SwiftUI
-import VaultUI
+import VaultDesignSystem
 import VaultAutoFillEngine
 
 /// Two-stage iOS `ProvidesTextToInsert` picker:

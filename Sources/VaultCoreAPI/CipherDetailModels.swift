@@ -1,4 +1,5 @@
 import Foundation
+import VaultPrimitives
 
 // MARK: - Read-Only Redacted Detail Projection
 

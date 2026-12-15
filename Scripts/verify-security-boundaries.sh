@@ -155,7 +155,10 @@ else:
         if forbidden_col in baseline_body:
             fail(f"Sources/VaultCore/Storage/SchemaMigrations.swift: applyBaselineSchema must not define '{forbidden_col}'")
 
-# 8. Zero-SQLCipher AutoFill invariant: VaultAutoFillEngine and AutoFill targets must never link VaultCore or SQLCipher.
+# 8. Zero-SQLCipher & Least-Privilege AutoFill invariants:
+#    - VaultAutoFillEngine must never depend on VaultCore or SQLCipher, and must not house host-only secrets/crypto.
+#    - AutoFillExtensionBase must never link VaultCore, SQLCipher, VaultUI, or VaultCoreAPI.
+#    - VaultDesignSystem must remain zero-dependency (no VaultCore, VaultCoreAPI, VaultPrimitives, VaultAutoFillEngine, SQLCipher).
 vr_match = re.search(r'\.target\(\s*name:\s*"VaultAutoFillEngine".*?\n        \),', package_swift, re.S)
 if not vr_match:
     fail("Package.swift: unable to locate VaultAutoFillEngine target")
@@ -165,12 +168,38 @@ else:
         if forbidden in vr_block:
             fail(f"Package.swift: VaultAutoFillEngine must not depend on '{forbidden}'")
 
+for forbidden_host_file in (
+    "Sources/VaultAutoFillEngine/SecurityBridge/DatabaseKeyProvider.swift",
+    "Sources/VaultAutoFillEngine/SecurityBridge/SessionTokenStore.swift",
+    "Sources/VaultAutoFillEngine/Keyring/VaultKeyring+SendsAndAttachments.swift",
+):
+    if (repo / forbidden_host_file).exists():
+        fail(f"{forbidden_host_file}: host-only privileged file must live in VaultCore, not VaultAutoFillEngine")
+
+for forbidden_boundary_file in (
+    "Sources/VaultPrimitives/Protocol/CipherDetailModels.swift",
+    "Sources/VaultPrimitives/Protocol/CipherEditModels.swift",
+    "Sources/VaultPrimitives/Protocol/SyncOutcome.swift",
+    "Sources/VaultPrimitives/Protocol/TransferModels.swift",
+):
+    if (repo / forbidden_boundary_file).exists():
+        fail(f"{forbidden_boundary_file}: host/UI boundary model must live in VaultCoreAPI, not VaultPrimitives")
+
+vds_match = re.search(r'\.target\(\s*name:\s*"VaultDesignSystem".*?\n        \),', package_swift, re.S)
+if not vds_match:
+    fail("Package.swift: unable to locate VaultDesignSystem target")
+else:
+    vds_block = vds_match.group(0)
+    for forbidden in ("VaultCore", "VaultCoreAPI", "VaultPrimitives", "VaultAutoFillEngine", "SQLCipher"):
+        if forbidden in vds_block:
+            fail(f"Package.swift: VaultDesignSystem must remain zero-dependency (found '{forbidden}')")
+
 af_match = re.search(r"  AutoFillExtensionBase:\n(.*?)(?=\ntargets:|\n  [A-Za-z0-9_-]+:|\Z)", project_spec, re.S)
 if not af_match:
     fail("Config/project.yml: unable to locate AutoFillExtensionBase template")
 else:
     af_block = af_match.group(1)
-    for forbidden in ("VaultCore", "SQLCipher"):
+    for forbidden in ("VaultCore", "SQLCipher", "VaultUI", "VaultCoreAPI"):
         if re.search(rf"product:\s*{re.escape(forbidden)}\b", af_block):
             fail(f"Config/project.yml: AutoFillExtensionBase must not depend on '{forbidden}'")
 

@@ -288,30 +288,6 @@ struct Phase3ProtocolAndKeyringInteropTests {
         #expect(opts.trustedDeviceOption?.hasAdminApproval == true)
         #expect(opts.masterPasswordUnlock?.kdf?.kdfType == 1)
         #expect(opts.masterPasswordUnlock?.salt == "alice@corp.example")
-
-        // Send v2 authType + emails round-trip via VaultKeyring.encryptSend -> SendRequest JSON
-        let keyring = VaultKeyring()
-        let userKey = try SymmetricCryptoKey.random()
-        defer { userKey.erase() }
-        try await keyring.unlock(accountID: "acct-send", userKey: userKey)
-
-        let draft = SendDraft(
-            type: .text,
-            name: "Email OTP Send",
-            text: "secret-payload",
-            authType: 2,
-            emails: "bob@example.com,carol@example.com",
-            deletionDate: Date(timeIntervalSince1970: 1_800_000_000)
-        )
-        let encSend = try await keyring.encryptSend(accountID: "acct-send", draft: draft)
-        defer { encSend.contentKey.erase() }
-        #expect(encSend.request.authType == 2)
-        #expect(encSend.request.emails == "bob@example.com,carol@example.com")
-
-        let encodedSendReq = try BitwardenJSON.encoder().encode(encSend.request)
-        let decodedSendReq = try decoder.decode(SendRequest.self, from: encodedSendReq)
-        #expect(decodedSendReq.authType == 2)
-        #expect(decodedSendReq.emails == "bob@example.com,carol@example.com")
     }
 
     // MARK: - VaultReader URI Matching Parity & EquivalentDomainMatcher

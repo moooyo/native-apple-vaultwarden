@@ -1,4 +1,5 @@
 import Foundation
+import VaultPrimitives
 
 // MARK: - Edit Draft, Create Input & Tri-State Patch
 

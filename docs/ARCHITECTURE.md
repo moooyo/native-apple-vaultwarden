@@ -6,7 +6,7 @@ OpenVault is a native Swift 6.2 personal Vaultwarden / Bitwarden-compatible clie
 
 ## 1. Module Topology
 
-OpenVault is organized into five SwiftPM libraries (plus one vendored C library) and four XcodeGen targets (`Config/project.yml`).
+OpenVault is organized into six SwiftPM libraries (plus one vendored C library) and four XcodeGen targets (`Config/project.yml`).
 
 ```mermaid
 flowchart LR
@@ -15,23 +15,26 @@ flowchart LR
     VaultPrimitives --> VaultAutoFillEngine
     VaultCoreAPI --> VaultCore
     VaultAutoFillEngine --> VaultCore
+    VaultDesignSystem["VaultDesignSystem (Zero-Dep)"] --> VaultUI
     VaultCoreAPI --> VaultUI
     VaultPrimitives --> VaultUI
 
     VaultCore --> HostApps["OpenVault (macOS / iOS)"]
     VaultUI --> HostApps
+    VaultDesignSystem --> HostApps
     VaultAutoFillEngine --> AutoFillAppex["OpenVaultAutoFill.appex"]
-    VaultUI --> AutoFillAppex
+    VaultDesignSystem --> AutoFillAppex
 ```
 
 | Target | Responsibility | Key Dependencies |
 | --- | --- | --- |
 | `CArgon2` | Vendored `phc-winner-argon2` (`20190702`) for Argon2id KDF. | None |
-| `VaultPrimitives` | Cryptography (`SecretBox`, `SymmetricCrypto`, `RSACrypto`, `KDF`, `KeyStretch`, `TOTP`, `BlindIndex` domain normalization, `PublicSuffixList`), Bitwarden wire protocol models (`CipherPayload`, `EncString`, `CipherResponse`, `SyncResponse`, `SendResponse`), redacted detail & edit boundary models (`CipherDetailModels`, `CipherEditModels`), FIDO2/WebAuthn (`CBOR`, `Fido2Authenticator`, `CredentialKey`), and password/passphrase/username generators. | `CArgon2` |
-| `VaultCoreAPI` | Domain capability protocols (`VaultSessionServicing`, `VaultItemServicing`, `VaultSyncServicing`, `VaultSendServicing`, `VaultTransferServicing`, `VaultToolsServicing`, `VaultSSHAgentServicing`) and redacted UI boundary models (`CipherSummary`, `CipherDetailView`, `CipherEditDraft`, `CipherPatch`, `SyncStatusReport`, `TransferImportPreview`, `TransferExportFile`). | `VaultPrimitives` |
-| `VaultAutoFillEngine` | Least-privilege AutoFill engine: `VaultKeyring`, `VaultReader`, single-file `AutoFillSnapshotStore`, `LockFreeAutoFillLease`, lock-free `AutoFillEventInbox`, `AutoFillWriteOnlyBox`, `ConditionalPasskeyUpgradeTicketStore`, `KeychainBridge`, `SessionTokenStore`, and `DatabaseKeyProvider`. **Never imports `VaultCore` or `SQLCipher`.** | `VaultPrimitives` |
-| `VaultCore` | Host runtime: `HostContainerBootstrap`, thin `VaultContainer` hub + per-account `AccountEngine` (`AccountSessionActor`, `DerivedProjectionRefresher`, single-flight `InMemoryVaultIndex`), dedicated domain services (`SSHAgentController`, `TwoFactorService`, `DeviceApprovalService`, `SendService`, `TransferService`), `SyncEngine`, single-owner `MultiAccountIdentityCoordinator`, `BitwardenAPIClient` + Homelab `HTTPTransport`, and SQLCipher `VaultDatabase`. | `VaultPrimitives`, `VaultCoreAPI`, `VaultAutoFillEngine`, `SQLCipher` |
-| `VaultUI` | Shared SwiftUI design tokens (`VaultTokens`, `VaultMotion`, `MotionComponents`), platform-adaptive views, `HostSessionCoordinator`, and `@MainActor @Observable` ViewModels consuming only `VaultCoreAPI`. | `VaultPrimitives`, `VaultCoreAPI` |
+| `VaultPrimitives` | Cryptography (`SecretBox`, `SymmetricCrypto`, `RSACrypto`, `KDF`, `KeyStretch`, `TOTP`, `BlindIndex` domain normalization, `PublicSuffixList`), Bitwarden wire protocol models (`CipherPayload`, `EncString`, `CipherResponse`, `SyncResponse`, `SendResponse`), FIDO2/WebAuthn (`CBOR`, `Fido2Authenticator`, `CredentialKey`), and password/passphrase/username generators. | `CArgon2` |
+| `VaultCoreAPI` | Domain capability protocols (`VaultSessionServicing`, `VaultItemServicing`, `VaultSyncServicing`, `VaultSendServicing`, `VaultTransferServicing`, `VaultToolsServicing`, `VaultSSHAgentServicing`) and redacted host/UI boundary models (`CipherSummary`, `CipherDetailView`, `CipherEditDraft`, `CipherPatch`, `SyncOutcome`, `SyncStatusReport`, `TransferImportFormat`, `TransferExportFormat`, `TransferImportPreview`, `TransferExportFile`). | `VaultPrimitives` |
+| `VaultAutoFillEngine` | Least-privilege AutoFill engine: `VaultKeyring`, `VaultReader`, single-file `AutoFillSnapshotStore`, `LockFreeAutoFillLease`, lock-free `AutoFillEventInbox`, `AutoFillWriteOnlyBox`, `ConditionalPasskeyUpgradeTicketStore`, and `KeychainBridge`. **Never imports `VaultCore` or `SQLCipher`, and never hosts `DatabaseKeyProvider`, `SessionTokenStore`, or Send/Attachment crypto.** | `VaultPrimitives` |
+| `VaultCore` | Host runtime: `HostContainerBootstrap`, `DatabaseKeyProvider`, `SessionTokenStore`, `VaultKeyring+SendsAndAttachments`, thin `VaultContainer` hub + per-account `AccountEngine` (`AccountSessionActor`, `DerivedProjectionRefresher`, single-flight `InMemoryVaultIndex`), dedicated domain services (`SSHAgentController`, `TwoFactorService`, `DeviceApprovalService`, `SendService`, `TransferService`), `SyncEngine`, single-owner `MultiAccountIdentityCoordinator`, `BitwardenAPIClient` + Homelab `HTTPTransport`, and SQLCipher `VaultDatabase`. | `VaultPrimitives`, `VaultCoreAPI`, `VaultAutoFillEngine`, `SQLCipher` |
+| `VaultDesignSystem` | Zero-dependency pure SwiftUI design tokens (`VaultTokens`, `VaultMotion`, `GlassResolution`, `MotionComponents`, `Components`, `OTPRingMath`, `PasswordStrengthStyle`) shared cleanly by both host apps and `OpenVaultAutoFill.appex`. | None |
+| `VaultUI` | Host-only shared SwiftUI views, `HostSessionCoordinator`, and `@MainActor @Observable` ViewModels consuming `VaultCoreAPI` and re-exporting `VaultDesignSystem`. Never linked into `OpenVaultAutoFill.appex`. | `VaultDesignSystem`, `VaultPrimitives`, `VaultCoreAPI` |
 
 ---
 

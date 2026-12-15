@@ -1,5 +1,5 @@
 import SwiftUI
-import VaultUI
+import VaultDesignSystem
 import VaultAutoFillEngine
 
 /// Compact, privacy-preserving AutoFill credential picker aligned with the 2026-12-09 handoff (§5.12):

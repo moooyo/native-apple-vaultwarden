@@ -16,14 +16,14 @@ public actor VaultKeyring {
     public static let writeOnlyBoxKeyHKDFInfo = "OpenVault.WriteOnlyBoxKey.v1"
     public static let autoFillSnapshotHKDFInfo = "OpenVault.AutoFillSnapshot.v1"
 
-    struct AccountKeyContext {
-        let userKey: SymmetricCryptoKey
-        var privateKeyPKCS8: ErasableBuffer?
-        var organizationKeys: [String: SymmetricCryptoKey]
+    package struct AccountKeyContext {
+        package let userKey: SymmetricCryptoKey
+        package var privateKeyPKCS8: ErasableBuffer?
+        package var organizationKeys: [String: SymmetricCryptoKey]
         let passkeyHandoffKey: SymmetricCryptoKey
         let passwordSaveHandoffKey: SymmetricCryptoKey
         let writeOnlyBoxKey: SymmetricCryptoKey
-        var generation: UInt64
+        package var generation: UInt64
 
         func handoffKey(for purpose: HandoffKeyPurpose) -> SymmetricCryptoKey {
             switch purpose {
@@ -475,14 +475,14 @@ public actor VaultKeyring {
         return generation
     }
 
-    func requireContext(for accountID: String) throws -> AccountKeyContext {
+    package func requireContext(for accountID: String) throws -> AccountKeyContext {
         guard let context = contexts[accountID] else {
             throw VaultKeyringError.locked
         }
         return context
     }
 
-    func resolveBaseKey(
+    package func resolveBaseKey(
         in context: AccountKeyContext,
         organizationID: String?
     ) throws -> SymmetricCryptoKey {
@@ -533,7 +533,7 @@ public actor VaultKeyring {
         }
     }
 
-    static func encryptData(_ data: Data, using key: SymmetricCryptoKey) throws -> EncString {
+    package static func encryptData(_ data: Data, using key: SymmetricCryptoKey) throws -> EncString {
         do {
             return try SymmetricCrypto.encrypt(data, using: key)
         } catch CryptoError.keyErased {
@@ -543,7 +543,7 @@ public actor VaultKeyring {
         }
     }
 
-    static func encryptText(_ string: String, using key: SymmetricCryptoKey) throws -> EncString {
+    package static func encryptText(_ string: String, using key: SymmetricCryptoKey) throws -> EncString {
         do {
             return try SymmetricCrypto.encrypt(string, using: key)
         } catch CryptoError.keyErased {
@@ -553,7 +553,7 @@ public actor VaultKeyring {
         }
     }
 
-    static func decryptData(_ encString: EncString, using key: SymmetricCryptoKey) throws -> Data {
+    package static func decryptData(_ encString: EncString, using key: SymmetricCryptoKey) throws -> Data {
         guard encString.type == .aesCbc256_HmacSha256_B64 else {
             throw VaultKeyringError.unsupportedEncryptionType(encString.type.rawValue)
         }
@@ -570,7 +570,7 @@ public actor VaultKeyring {
         }
     }
 
-    static func decryptText(_ encString: EncString, using key: SymmetricCryptoKey) throws -> String {
+    package static func decryptText(_ encString: EncString, using key: SymmetricCryptoKey) throws -> String {
         guard encString.type == .aesCbc256_HmacSha256_B64 else {
             throw VaultKeyringError.unsupportedEncryptionType(encString.type.rawValue)
         }
@@ -611,7 +611,7 @@ public actor VaultKeyring {
         return String(decoding: lastFourASCII, as: UTF8.self)
     }
 
-    static func unwrapSymmetricKey(
+    package static func unwrapSymmetricKey(
         _ protectedKey: EncString,
         using wrappingKey: SymmetricCryptoKey
     ) throws -> SymmetricCryptoKey {
@@ -627,7 +627,7 @@ public actor VaultKeyring {
         }
     }
 
-    static func wrapSymmetricKey(
+    package static func wrapSymmetricKey(
         _ key: SymmetricCryptoKey,
         using wrappingKey: SymmetricCryptoKey
     ) throws -> EncString {
