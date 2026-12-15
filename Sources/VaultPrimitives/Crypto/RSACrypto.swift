@@ -263,28 +263,11 @@ public enum RSACrypto {
 
     // MARK: - ASN.1 DER SPKI / PKCS#8 Helpers
 
-    private static func derLengthBytes(_ length: Int) -> [UInt8] {
-        if length < 0x80 {
-            return [UInt8(length)]
-        } else if length <= 0xFF {
-            return [0x81, UInt8(length)]
-        } else if length <= 0xFFFF {
-            return [0x82, UInt8((length >> 8) & 0xFF), UInt8(length & 0xFF)]
-        } else {
-            return [
-                0x83,
-                UInt8((length >> 16) & 0xFF),
-                UInt8((length >> 8) & 0xFF),
-                UInt8(length & 0xFF),
-            ]
-        }
-    }
-
     private static func wrapPKCS1PublicKeyInSPKI(_ pkcs1: Data) -> Data {
         let bitStringLength = 1 + pkcs1.count
-        let bitStringHeader = [UInt8(0x03)] + derLengthBytes(bitStringLength) + [UInt8(0x00)]
+        let bitStringHeader = [ASN1DERConstants.tagBitString] + ASN1DERWriter.lengthBytes(bitStringLength) + [UInt8(0x00)]
         let sequenceContentLength = rsaAlgorithmIdentifier.count + bitStringHeader.count + pkcs1.count
-        let sequenceHeader = [UInt8(0x30)] + derLengthBytes(sequenceContentLength)
+        let sequenceHeader = [ASN1DERConstants.tagSequence] + ASN1DERWriter.lengthBytes(sequenceContentLength)
 
         var out = Data(capacity: sequenceHeader.count + sequenceContentLength)
         out.append(contentsOf: sequenceHeader)
@@ -295,10 +278,10 @@ public enum RSACrypto {
     }
 
     private static func wrapPKCS1PrivateKeyInPKCS8(_ pkcs1: UnsafeRawBufferPointer) -> SecretBox {
-        let version: [UInt8] = [0x02, 0x01, 0x00]
-        let octetHeader = [UInt8(0x04)] + derLengthBytes(pkcs1.count)
+        let version: [UInt8] = [ASN1DERConstants.tagInteger, 0x01, 0x00]
+        let octetHeader = [ASN1DERConstants.tagOctetString] + ASN1DERWriter.lengthBytes(pkcs1.count)
         let sequenceContentLength = version.count + rsaAlgorithmIdentifier.count + octetHeader.count + pkcs1.count
-        let sequenceHeader = [UInt8(0x30)] + derLengthBytes(sequenceContentLength)
+        let sequenceHeader = [ASN1DERConstants.tagSequence] + ASN1DERWriter.lengthBytes(sequenceContentLength)
         let totalLength = sequenceHeader.count + sequenceContentLength
 
         var box = SecretBox(count: totalLength)
@@ -321,135 +304,103 @@ public enum RSACrypto {
         return box
     }
 
-    private static func readDERElement(
-        in bytes: UnsafeRawBufferPointer,
-        at offset: inout Int,
-        expectedTag: UInt8
-    ) throws -> Range<Int> {
-        guard offset < bytes.count, bytes[offset] == expectedTag else {
-            throw CryptoError.invalidRSAKey
-        }
-        offset += 1
-        guard offset < bytes.count else { throw CryptoError.invalidRSAKey }
-
-        let firstLen = bytes[offset]
-        offset += 1
-
-        let length: Int
-        if firstLen < 0x80 {
-            length = Int(firstLen)
-        } else {
-            let countBytes = Int(firstLen & 0x7F)
-            guard countBytes >= 1, countBytes <= 3, offset + countBytes <= bytes.count else {
-                throw CryptoError.invalidRSAKey
-            }
-            // Enforce canonical DER: no leading zero length byte.
-            guard bytes[offset] != 0x00 else { throw CryptoError.invalidRSAKey }
-            var decoded = 0
-            for _ in 0..<countBytes {
-                decoded = (decoded << 8) | Int(bytes[offset])
-                offset += 1
-            }
-            guard decoded >= 0x80 else { throw CryptoError.invalidRSAKey }
-            length = decoded
-        }
-
-        guard offset + length <= bytes.count else { throw CryptoError.invalidRSAKey }
-        let range = offset..<(offset + length)
-        offset += length
-        return range
-    }
-
     private static func unwrapSPKIToPKCS1PublicKey(_ spki: Data) throws -> Data {
-        try spki.withUnsafeBytes { bytes in
-            var offset = 0
-            let seqRange = try readDERElement(in: bytes, at: &offset, expectedTag: 0x30)
-            guard offset == bytes.count else { throw CryptoError.invalidRSAKey }
+        do {
+            return try spki.withUnsafeBytes { bytes in
+                var outer = ASN1DERReader(bytes)
+                let seqRange = try outer.readElement(expectedTag: ASN1DERConstants.tagSequence)
+                guard outer.isAtEnd else { throw CryptoError.invalidRSAKey }
 
-            var inner = seqRange.lowerBound
-            guard inner + rsaAlgorithmIdentifier.count <= seqRange.upperBound else {
-                throw CryptoError.invalidRSAKey
-            }
-            for i in 0..<rsaAlgorithmIdentifier.count {
-                guard bytes[inner + i] == rsaAlgorithmIdentifier[i] else {
+                let seqBytes = UnsafeRawBufferPointer(rebasing: bytes[seqRange])
+                guard seqBytes.count >= rsaAlgorithmIdentifier.count else {
                     throw CryptoError.invalidRSAKey
                 }
-            }
-            inner += rsaAlgorithmIdentifier.count
+                for i in 0..<rsaAlgorithmIdentifier.count {
+                    guard seqBytes[i] == rsaAlgorithmIdentifier[i] else {
+                        throw CryptoError.invalidRSAKey
+                    }
+                }
 
-            let bitRange = try readDERElement(in: bytes, at: &inner, expectedTag: 0x03)
-            guard inner == seqRange.upperBound,
-                  bitRange.count > 1,
-                  bytes[bitRange.lowerBound] == 0x00 else {
-                throw CryptoError.invalidRSAKey
-            }
+                var inner = ASN1DERReader(seqBytes, offset: rsaAlgorithmIdentifier.count)
+                let bitRange = try inner.readElement(expectedTag: ASN1DERConstants.tagBitString)
+                guard inner.isAtEnd,
+                      bitRange.count > 1,
+                      seqBytes[bitRange.lowerBound] == 0x00 else {
+                    throw CryptoError.invalidRSAKey
+                }
 
-            let pkcs1Range = (bitRange.lowerBound + 1)..<bitRange.upperBound
-            guard bytes[pkcs1Range.lowerBound] == 0x30 else {
-                throw CryptoError.invalidRSAKey
+                let pkcs1Range = (bitRange.lowerBound + 1)..<bitRange.upperBound
+                guard seqBytes[pkcs1Range.lowerBound] == ASN1DERConstants.tagSequence else {
+                    throw CryptoError.invalidRSAKey
+                }
+                return Data(seqBytes[pkcs1Range])
             }
-            return Data(bytes[pkcs1Range])
+        } catch is ASN1DERError {
+            throw CryptoError.invalidRSAKey
         }
     }
 
     private static func unwrapPKCS8ToPKCS1PrivateKey(_ pkcs8: UnsafeRawBufferPointer) throws -> SecretBox {
-        var offset = 0
-        let seqRange = try readDERElement(in: pkcs8, at: &offset, expectedTag: 0x30)
-        guard offset == pkcs8.count else { throw CryptoError.invalidRSAKey }
+        do {
+            var outer = ASN1DERReader(pkcs8)
+            let seqRange = try outer.readElement(expectedTag: ASN1DERConstants.tagSequence)
+            guard outer.isAtEnd else { throw CryptoError.invalidRSAKey }
 
-        let seqBytes = UnsafeRawBufferPointer(rebasing: pkcs8[seqRange])
-        var inner = 0
-        let versionRange = try readDERElement(in: seqBytes, at: &inner, expectedTag: 0x02)
-        guard versionRange.count == 1 else {
-            throw CryptoError.invalidRSAKey
-        }
-        let version = seqBytes[versionRange.lowerBound]
-        // Support RFC 5208 / RFC 5958 v1 (version == 0) and RFC 5958 v2 / OneAsymmetricKey (version == 1).
-        guard version == 0x00 || version == 0x01 else {
-            throw CryptoError.invalidRSAKey
-        }
-
-        guard inner + rsaAlgorithmIdentifier.count <= seqBytes.count else {
-            throw CryptoError.invalidRSAKey
-        }
-        for i in 0..<rsaAlgorithmIdentifier.count {
-            guard seqBytes[inner + i] == rsaAlgorithmIdentifier[i] else {
+            let seqBytes = UnsafeRawBufferPointer(rebasing: pkcs8[seqRange])
+            var inner = ASN1DERReader(seqBytes)
+            let versionRange = try inner.readElement(expectedTag: ASN1DERConstants.tagInteger)
+            guard versionRange.count == 1 else {
                 throw CryptoError.invalidRSAKey
             }
-        }
-        inner += rsaAlgorithmIdentifier.count
-
-        let octetRange = try readDERElement(in: seqBytes, at: &inner, expectedTag: 0x04)
-        guard !octetRange.isEmpty,
-              seqBytes[octetRange.lowerBound] == 0x30 else {
-            throw CryptoError.invalidRSAKey
-        }
-
-        // Gracefully skip optional trailing RFC 5958 fields:
-        // [0] IMPLICIT Attributes (tag 0xA0) and [1] PublicKey (tag 0x81 / 0xA1, version == 1 only).
-        var sawAttributes = false
-        var sawPublicKey = false
-        while inner < seqBytes.count {
-            let tag = seqBytes[inner]
-            if tag == 0xA0 && !sawAttributes && !sawPublicKey {
-                _ = try readDERElement(in: seqBytes, at: &inner, expectedTag: 0xA0)
-                sawAttributes = true
-            } else if (tag == 0x81 || tag == 0xA1) && version == 0x01 && !sawPublicKey {
-                _ = try readDERElement(in: seqBytes, at: &inner, expectedTag: tag)
-                sawPublicKey = true
-            } else {
+            let version = seqBytes[versionRange.lowerBound]
+            // Support RFC 5208 / RFC 5958 v1 (version == 0) and RFC 5958 v2 / OneAsymmetricKey (version == 1).
+            guard version == 0x00 || version == 0x01 else {
                 throw CryptoError.invalidRSAKey
             }
-        }
-        guard inner == seqBytes.count else {
+
+            guard inner.offset + rsaAlgorithmIdentifier.count <= seqBytes.count else {
+                throw CryptoError.invalidRSAKey
+            }
+            for i in 0..<rsaAlgorithmIdentifier.count {
+                guard seqBytes[inner.offset + i] == rsaAlgorithmIdentifier[i] else {
+                    throw CryptoError.invalidRSAKey
+                }
+            }
+            inner.offset += rsaAlgorithmIdentifier.count
+
+            let octetRange = try inner.readElement(expectedTag: ASN1DERConstants.tagOctetString)
+            guard !octetRange.isEmpty,
+                  seqBytes[octetRange.lowerBound] == ASN1DERConstants.tagSequence else {
+                throw CryptoError.invalidRSAKey
+            }
+
+            // Gracefully skip optional trailing RFC 5958 fields:
+            // [0] IMPLICIT Attributes (tag 0xA0) and [1] PublicKey (tag 0x81 / 0xA1, version == 1 only).
+            var sawAttributes = false
+            var sawPublicKey = false
+            while let tag = inner.peekTag() {
+                if tag == ASN1DERConstants.tagContextSpecific0Constructed && !sawAttributes && !sawPublicKey {
+                    _ = try inner.readElement(expectedTag: tag)
+                    sawAttributes = true
+                } else if (tag == ASN1DERConstants.tagContextSpecific1Primitive || tag == 0xA1) && version == 0x01 && !sawPublicKey {
+                    _ = try inner.readElement(expectedTag: tag)
+                    sawPublicKey = true
+                } else {
+                    throw CryptoError.invalidRSAKey
+                }
+            }
+            guard inner.isAtEnd else {
+                throw CryptoError.invalidRSAKey
+            }
+
+            var box = SecretBox(count: octetRange.count)
+            let slice = UnsafeRawBufferPointer(rebasing: seqBytes[octetRange])
+            box.withUnsafeMutableBytes { dest in
+                dest.copyMemory(from: slice)
+            }
+            return box
+        } catch is ASN1DERError {
             throw CryptoError.invalidRSAKey
         }
-
-        var box = SecretBox(count: octetRange.count)
-        let slice = UnsafeRawBufferPointer(rebasing: seqBytes[octetRange])
-        box.withUnsafeMutableBytes { dest in
-            dest.copyMemory(from: slice)
-        }
-        return box
     }
 }

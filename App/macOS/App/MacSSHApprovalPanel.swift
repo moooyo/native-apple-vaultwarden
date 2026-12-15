@@ -424,7 +424,6 @@ private struct SSHApprovalPanelView: View {
     private static let antiClickjackingCooldown: Duration = .milliseconds(450)
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.locale) private var locale
@@ -585,7 +584,7 @@ private struct SSHApprovalPanelView: View {
                                 .onTapGesture {
                                     guard !isWithinApprovalCooldown else { return }
                                     if request.isVaultLocked {
-                                        revealPasswordInput(initialCharacter: nil)
+                                        revealPasswordInput()
                                     } else {
                                         startBiometricApproval()
                                     }
@@ -594,7 +593,7 @@ private struct SSHApprovalPanelView: View {
                                 .accessibilityAction {
                                     guard !isWithinApprovalCooldown else { return }
                                     if request.isVaultLocked {
-                                        revealPasswordInput(initialCharacter: nil)
+                                        revealPasswordInput()
                                     } else {
                                         startBiometricApproval()
                                     }
@@ -733,12 +732,7 @@ private struct SSHApprovalPanelView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                if let host = request.verifiedHostName, !host.isEmpty {
-                    Text("Connecting to \(host)")
-                        .font(.system(size: 14))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                } else if let hostFingerprint = request.verifiedHostKeyFingerprint, !hostFingerprint.isEmpty {
+                if let hostFingerprint = request.verifiedHostKeyFingerprint, !hostFingerprint.isEmpty {
                     Text("Host \(hostFingerprint)")
                         .font(.system(size: 12, design: .monospaced))
                         .foregroundStyle(.secondary)
@@ -1050,7 +1044,7 @@ private struct SSHApprovalPanelView: View {
             do {
                 guard let onUnlockWithBiometrics else {
                     phase = .waiting
-                    revealPasswordInput(initialCharacter: nil)
+                    revealPasswordInput()
                     return
                 }
                 try await onUnlockWithBiometrics(request.accountID, reason)
@@ -1067,7 +1061,7 @@ private struct SSHApprovalPanelView: View {
                     phase = .waiting
                 case .biometricFallbackToPassword, .biometricUnavailable:
                     phase = .waiting
-                    revealPasswordInput(initialCharacter: nil)
+                    revealPasswordInput()
                 default:
                     failCount &+= 1
                     phase = .failed
@@ -1150,7 +1144,7 @@ private struct SSHApprovalPanelView: View {
     private func completeApproval() {
         onApprovalCommitted()
         passwordDraft = ""
-        let chosen = request.peer.isCodeSigned ? selectedDuration.approvalDuration : .once
+        let chosen = request.peer.canCacheApproval ? selectedDuration.approvalDuration : .once
         phase = .approved
         // Deliver approval immediately so SSH handshake doesn't stall behind the dwell & dismissal animation.
         onApprove(chosen)
@@ -1203,10 +1197,7 @@ private struct SSHApprovalPanelView: View {
         return .ignored
     }
 
-    private func revealPasswordInput(initialCharacter: String?) {
-        if let initialCharacter, !initialCharacter.isEmpty {
-            passwordDraft.append(initialCharacter)
-        }
+    private func revealPasswordInput() {
         withAnimation(VaultMotion.passwordFieldReveal(reduceMotion: reduceMotion)) {
             showPasswordField = true
         }

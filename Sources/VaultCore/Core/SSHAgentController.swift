@@ -139,8 +139,7 @@ actor SSHAgentController {
         let compatPath = useBitwardenCompatPath ? compatSocketPath : nil
         let agentConfig = SSHAgentConfiguration(
             socketPath: socketPath,
-            compatibilitySymlinkPath: compatPath,
-            knownHosts: SSHKnownHosts.load()
+            compatibilitySymlinkPath: compatPath
         )
         let newServer = SSHAgentServer(
             configuration: agentConfig,

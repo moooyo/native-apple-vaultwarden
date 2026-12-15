@@ -222,14 +222,10 @@ struct SSHAgentServerIntegrationTests {
         let hostFixture = try SSHTestKeyFixtures.generateEd25519(comment: "host-github")
         try await ctx.insertSSHKeyCipher(id: "cipher-ed25519", name: "Production Deploy Key", fixture: edFixture)
 
-        let knownHosts = SSHKnownHosts(lines: [
-            "github.com ssh-ed25519 \(hostFixture.publicKeyBlob.base64EncodedString())",
-        ])
         let prompter = MockPrompter(decision: .approved(duration: .untilLock))
         let config = SSHAgentConfiguration(
             socketPath: ctx.socketPath,
-            compatibilitySymlinkPath: ctx.symlinkPath,
-            knownHosts: knownHosts
+            compatibilitySymlinkPath: ctx.symlinkPath
         )
         let signedPeer = SSHPeerIdentity(
             uid: Darwin.geteuid(),
@@ -326,7 +322,7 @@ struct SSHAgentServerIntegrationTests {
             #expect(firstPrompt.itemName == "Production Deploy Key")
             #expect(firstPrompt.publicKeyFingerprint == edFixture.fingerprint)
             #expect(firstPrompt.verifiedHostKeyFingerprint == hostFixture.fingerprint)
-            #expect(firstPrompt.verifiedHostName == "github.com")
+            #expect(firstPrompt.verifiedHostName == nil)
             #expect(firstPrompt.peer.uid == Darwin.geteuid())
             #expect(firstPrompt.peer.pid == Darwin.getpid())
             #expect(firstPrompt.isVaultLocked == false)
@@ -617,9 +613,6 @@ struct SSHAgentServerIntegrationTests {
         let hostFixture = try SSHTestKeyFixtures.generateEd25519(comment: "host-unsigned-test")
         try await ctx.insertSSHKeyCipher(id: "cipher-unsigned", name: "Unsigned Test Key", fixture: edFixture)
 
-        let knownHosts = SSHKnownHosts(lines: [
-            "staging.example.com ssh-ed25519 \(hostFixture.publicKeyBlob.base64EncodedString())",
-        ])
         let unsignedPeer = SSHPeerIdentity(
             uid: Darwin.geteuid(),
             pid: Darwin.getpid(),
@@ -633,8 +626,7 @@ struct SSHAgentServerIntegrationTests {
         let prompter = MockPrompter(decision: .approved(duration: .untilLock))
         let server = SSHAgentServer(
             configuration: SSHAgentConfiguration(
-                socketPath: ctx.socketPath,
-                knownHosts: knownHosts
+                socketPath: ctx.socketPath
             ),
             database: ctx.database,
             keyring: ctx.keyring,

@@ -66,7 +66,7 @@ extension RandomSource {
     }
 }
 
-/// System CSPRNG backed by `SecRandomCopyBytes`.
+/// System CSPRNG backed by `SecureRandom`.
 public struct SystemRandomSource: RandomSource, Sendable {
     public init() {}
 
@@ -77,17 +77,10 @@ public struct SystemRandomSource: RandomSource, Sendable {
         if count == 0 {
             return Data()
         }
-
-        var data = Data(count: count)
-        let status = data.withUnsafeMutableBytes { buffer -> OSStatus in
-            guard let baseAddress = buffer.baseAddress else {
-                return errSecParam
-            }
-            return SecRandomCopyBytes(kSecRandomDefault, count, baseAddress)
+        do {
+            return try SecureRandom.bytes(count)
+        } catch CryptoError.randomGenerationFailed {
+            throw RandomSourceError.systemRandomFailure(errSecInternalError)
         }
-        guard status == errSecSuccess else {
-            throw RandomSourceError.systemRandomFailure(status)
-        }
-        return data
     }
 }

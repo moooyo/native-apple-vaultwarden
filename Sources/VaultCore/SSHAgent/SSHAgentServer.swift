@@ -14,7 +14,6 @@ public struct SSHAgentConfiguration: Sendable, Equatable {
     public let idleTimeout: Duration
     public let ioTimeout: Duration
     public let approvalTimeout: Duration
-    public let knownHosts: SSHKnownHosts
 
     public init(
         socketPath: String,
@@ -23,8 +22,7 @@ public struct SSHAgentConfiguration: Sendable, Equatable {
         maxPacketsPerConnection: Int = 96,
         idleTimeout: Duration = .seconds(30),
         ioTimeout: Duration = .seconds(3),
-        approvalTimeout: Duration = .seconds(60),
-        knownHosts: SSHKnownHosts = .empty
+        approvalTimeout: Duration = .seconds(60)
     ) {
         self.socketPath = socketPath
         self.compatibilitySymlinkPath = compatibilitySymlinkPath
@@ -33,7 +31,6 @@ public struct SSHAgentConfiguration: Sendable, Equatable {
         self.idleTimeout = idleTimeout
         self.ioTimeout = ioTimeout
         self.approvalTimeout = approvalTimeout
-        self.knownHosts = knownHosts
     }
 }
 
@@ -621,9 +618,6 @@ public actor SSHAgentServer {
                 return (duration: .untilLock, wasLockedAtPrompt: false)
             }
 
-            let verifiedHostName: String? = sessionBinding.flatMap { binding in
-                configuration.knownHosts.verifiedHostName(forPublicKeyBlob: binding.hostKeyBlob)
-            }
             let deadline = ContinuousClock.now.advanced(by: configuration.approvalTimeout)
             let approvalRequest = SSHApprovalRequest(
                 accountID: accountID,
@@ -632,7 +626,7 @@ public actor SSHAgentServer {
                 publicKeyFingerprint: publicKeyFingerprint,
                 peer: peer,
                 verifiedHostKeyFingerprint: hostKeyFP,
-                verifiedHostName: verifiedHostName,
+                verifiedHostName: nil,
                 isVaultLocked: wasLockedAtPrompt,
                 deadline: deadline
             )

@@ -229,37 +229,9 @@ public enum CBOR: Sendable, Equatable, Hashable {
         withUnsafeBytes(of: &be) { output.append(contentsOf: $0) }
     }
 
-    /// Bit-exact IEEE 754 binary16 (float16) to binary64 (`Double`) conversion.
+    /// Exact IEEE 754 binary16 (float16) to binary64 (`Double`) conversion via native `Float16`.
     private static func decodeFloat16(_ bits: UInt16) -> Double {
-        let signBit = UInt64(bits >> 15) << 63
-        let exponent = UInt64((bits >> 10) & 0x1F)
-        let mantissa = UInt64(bits & 0x03FF)
-
-        if exponent == 0 {
-            if mantissa == 0 {
-                return Double(bitPattern: signBit)
-            }
-            var normalizedMantissa = mantissa
-            var exp = -14
-            while (normalizedMantissa & 0x0400) == 0 {
-                normalizedMantissa <<= 1
-                exp -= 1
-            }
-            let doubleExp = UInt64(exp + 1023) << 52
-            let doubleMant = (normalizedMantissa & 0x03FF) << 42
-            return Double(bitPattern: signBit | doubleExp | doubleMant)
-        }
-
-        if exponent == 0x1F {
-            if mantissa == 0 {
-                return Double(bitPattern: signBit | (0x7FF << 52))
-            }
-            return Double(bitPattern: signBit | (0x7FF << 52) | (mantissa << 42))
-        }
-
-        let doubleExp = (exponent + (1023 - 15)) << 52
-        let doubleMant = mantissa << 42
-        return Double(bitPattern: signBit | doubleExp | doubleMant)
+        Double(Float16(bitPattern: bits))
     }
 
     /// Returns the exact IEEE 754 binary16 bit pattern if `value` is losslessly representable
@@ -268,33 +240,8 @@ public enum CBOR: Sendable, Equatable, Hashable {
         if value.isNaN {
             return 0x7E00
         }
-        let bits = value.bitPattern
-        let sign = UInt16((bits >> 63) & 0x01) << 15
-        let exp = Int((bits >> 52) & 0x7FF)
-        let mant = bits & 0x000F_FFFF_FFFF_FFFF
-
-        if exp == 0x7FF {
-            // Infinity (NaN already handled above).
-            return sign | 0x7C00
-        }
-        if exp == 0 && mant == 0 {
-            return sign
-        }
-
-        let unbiased = exp - 1023
-        if unbiased >= -14 && unbiased <= 15 {
-            guard (mant & ((UInt64(1) << 42) - 1)) == 0 else { return nil }
-            let f16Exp = UInt16(unbiased + 15) << 10
-            let f16Mant = UInt16(mant >> 42)
-            return sign | f16Exp | f16Mant
-        }
-        if unbiased >= -24 && unbiased <= -15 {
-            let shift = (-14 - unbiased) + 42
-            let fullSignificand = (UInt64(1) << 52) | mant
-            guard (fullSignificand & ((UInt64(1) << shift) - 1)) == 0 else { return nil }
-            return sign | UInt16(fullSignificand >> shift)
-        }
-        return nil
+        let f16 = Float16(value)
+        return (Double(f16) == value && f16.sign == value.sign) ? f16.bitPattern : nil
     }
 
     private static func encodeHead(majorType: UInt8, argument: UInt64, into output: inout Data) {

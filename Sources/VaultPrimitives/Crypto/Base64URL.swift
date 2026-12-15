@@ -77,41 +77,7 @@ public enum Base64URL {
 
     /// Encodes `bytes` into canonical unpadded Base64URL.
     public static func encode(_ bytes: Span<UInt8>) -> String {
-        let count = bytes.count
-        guard count > 0 else { return "" }
-        let encodedLength = (count * 4 + 2) / 3
-
-        return String(unsafeUninitializedCapacity: encodedLength) { out in
-            var i = 0
-            var o = 0
-            while i + 2 < count {
-                let b0 = bytes[unchecked: i]
-                let b1 = bytes[unchecked: i + 1]
-                let b2 = bytes[unchecked: i + 2]
-                out[o] = encodeTable[Int(b0 >> 2)]
-                out[o + 1] = encodeTable[Int(((b0 & 0x03) << 4) | (b1 >> 4))]
-                out[o + 2] = encodeTable[Int(((b1 & 0x0F) << 2) | (b2 >> 6))]
-                out[o + 3] = encodeTable[Int(b2 & 0x3F)]
-                i += 3
-                o += 4
-            }
-
-            let remaining = count - i
-            if remaining == 1 {
-                let b0 = bytes[unchecked: i]
-                out[o] = encodeTable[Int(b0 >> 2)]
-                out[o + 1] = encodeTable[Int((b0 & 0x03) << 4)]
-                o += 2
-            } else if remaining == 2 {
-                let b0 = bytes[unchecked: i]
-                let b1 = bytes[unchecked: i + 1]
-                out[o] = encodeTable[Int(b0 >> 2)]
-                out[o + 1] = encodeTable[Int(((b0 & 0x03) << 4) | (b1 >> 4))]
-                out[o + 2] = encodeTable[Int((b1 & 0x0F) << 2)]
-                o += 3
-            }
-            return o
-        }
+        bytes.withUnsafeBytes(encode)
     }
 
     /// Strictly decodes canonical unpadded Base64URL.

@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import VaultCore
 
-@Suite("SSHAgentProtocol, Session Binding & SSHKnownHosts")
+@Suite("SSHAgentProtocol & Session Binding")
 struct SSHAgentProtocolAndKnownHostsTests {
     @Test("Wire framing round-trips requests/responses and enforces 256 KiB cap")
     func wireFramingAndPacketLimits() throws {
@@ -205,43 +205,5 @@ struct SSHAgentProtocolAndKnownHostsTests {
                 flags: SSHSignatureFlags.rsaSHA2_512
             )
         }
-    }
-
-    @Test("SSHKnownHosts parses plain, hashed |1| HMAC-SHA1, wildcard/negated, and @revoked entries")
-    func knownHostsParsingAndVerification() throws {
-        let githubKey = try SSHTestKeyFixtures.generateEd25519()
-        let hashedHostKey = try SSHTestKeyFixtures.generateECDSA(algorithm: .ecdsaP256)
-        let revokedKey = try SSHTestKeyFixtures.generateEd25519()
-
-        let salt = Data((0..<20).map { UInt8($0 + 1) })
-        let hashedPattern = SSHKnownHosts.hashHostName("bastion.internal", salt: salt)
-
-        let lines = [
-            "# Comment line",
-            "github.com,140.82.121.3 ssh-ed25519 \(githubKey.publicKeyBlob.base64EncodedString())",
-            "*.corp.example,!blocked.corp.example ssh-ed25519 \(githubKey.publicKeyBlob.base64EncodedString())",
-            "\(hashedPattern) ecdsa-sha2-nistp256 \(hashedHostKey.publicKeyBlob.base64EncodedString())",
-            "compromised.example ssh-ed25519 \(revokedKey.publicKeyBlob.base64EncodedString())",
-            "@revoked * ssh-ed25519 \(revokedKey.publicKeyBlob.base64EncodedString())",
-        ]
-
-        let knownHosts = SSHKnownHosts(lines: lines, candidateHostNames: ["bastion.internal"])
-
-        // Unambiguous plain names (wildcards excluded from display list)
-        #expect(knownHosts.hostNames(forPublicKeyBlob: githubKey.publicKeyBlob) == ["github.com", "140.82.121.3"])
-        #expect(knownHosts.verifiedHostName(forPublicKeyBlob: githubKey.publicKeyBlob) == "github.com, 140.82.121.3")
-        #expect(knownHosts.verifyHostName("github.com", forPublicKeyBlob: githubKey.publicKeyBlob))
-        #expect(knownHosts.verifyHostName("app.corp.example", forPublicKeyBlob: githubKey.publicKeyBlob))
-        #expect(knownHosts.verifyHostName("blocked.corp.example", forPublicKeyBlob: githubKey.publicKeyBlob) == false)
-
-        // Hashed |1| HMAC-SHA1 host matching & candidate resolution
-        #expect(knownHosts.verifyHostName("bastion.internal", forPublicKeyBlob: hashedHostKey.publicKeyBlob))
-        #expect(knownHosts.verifyHostName("other.internal", forPublicKeyBlob: hashedHostKey.publicKeyBlob) == false)
-        #expect(knownHosts.verifiedHostName(forPublicKeyBlob: hashedHostKey.publicKeyBlob) == "bastion.internal")
-
-        // @revoked key is never reported as verified
-        #expect(knownHosts.isRevoked(publicKeyBlob: revokedKey.publicKeyBlob))
-        #expect(knownHosts.verifiedHostName(forPublicKeyBlob: revokedKey.publicKeyBlob) == nil)
-        #expect(knownHosts.verifyHostName("compromised.example", forPublicKeyBlob: revokedKey.publicKeyBlob) == false)
     }
 }
