@@ -24,6 +24,12 @@ public final class NonCooperativeWorkerPool: Sendable {
         }
     }
 
+    private enum AdmissionAction {
+        case cancelled
+        case admitted
+        case queued
+    }
+
     private struct Waiter {
         let id: UUID
         let resume: @Sendable (Result<Void, any Error>) -> Void
@@ -67,18 +73,26 @@ public final class NonCooperativeWorkerPool: Sendable {
 
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
-                let admitted = state.withLock { s -> Bool in
+                let action: AdmissionAction = state.withLock { s in
+                    if context.isCancelled || Task.isCancelled {
+                        return .cancelled
+                    }
                     if s.activeCount < maxConcurrency {
                         s.activeCount += 1
-                        return true
+                        return .admitted
                     }
                     s.waiters.append(Waiter(id: waiterID) { result in
                         continuation.resume(with: result)
                     })
-                    return false
+                    return .queued
                 }
-                if admitted {
+                switch action {
+                case .cancelled:
+                    continuation.resume(throwing: CancellationError())
+                case .admitted:
                     continuation.resume()
+                case .queued:
+                    break
                 }
             }
         } onCancel: {

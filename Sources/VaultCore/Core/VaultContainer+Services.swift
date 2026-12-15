@@ -54,8 +54,9 @@ extension VaultContainer {
     // MARK: - In-App Two-Factor Management (`TwoFactorService`)
 
     public func twoFactorProviderStatuses(accountID: String) async throws -> [TwoFactorProviderStatus] {
-        let context = try await makeExecutionContext(for: accountID)
-        return try await twoFactorService.providerStatuses(context: context)
+        try await withExecutionContext(for: accountID) { context in
+            try await self.twoFactorService.providerStatuses(context: context)
+        }
     }
 
     public func beginAuthenticatorTwoFactorSetup(
@@ -68,13 +69,14 @@ extension VaultContainer {
             accountRow: accountRow,
             masterPassword: masterPassword
         )
-        let context = try await makeExecutionContext(for: accountID)
-        return try await twoFactorService.beginAuthenticatorSetup(
-            context: context,
-            email: accountRow.email ?? "",
-            serverURL: accountRow.serverURL,
-            passwordHash: passwordHash
-        )
+        return try await withExecutionContext(for: accountID) { context in
+            try await self.twoFactorService.beginAuthenticatorSetup(
+                context: context,
+                email: accountRow.email ?? "",
+                serverURL: accountRow.serverURL,
+                passwordHash: passwordHash
+            )
+        }
     }
 
     public func enableAuthenticatorTwoFactor(
@@ -102,13 +104,14 @@ extension VaultContainer {
             accountRow: accountRow,
             masterPassword: masterPassword
         )
-        let context = try await makeExecutionContext(for: accountID)
-        try await twoFactorService.enableAuthenticator(
-            context: context,
-            normalizedKey: normalizedKey,
-            normalizedCode: normalizedCode,
-            passwordHash: passwordHash
-        )
+        try await withExecutionContext(for: accountID) { context in
+            try await self.twoFactorService.enableAuthenticator(
+                context: context,
+                normalizedKey: normalizedKey,
+                normalizedCode: normalizedCode,
+                passwordHash: passwordHash
+            )
+        }
     }
 
     public func disableTwoFactorProvider(
@@ -125,12 +128,13 @@ extension VaultContainer {
             accountRow: accountRow,
             masterPassword: masterPassword
         )
-        let context = try await makeExecutionContext(for: accountID)
-        try await twoFactorService.disableProvider(
-            context: context,
-            provider: provider,
-            passwordHash: passwordHash
-        )
+        try await withExecutionContext(for: accountID) { context in
+            try await self.twoFactorService.disableProvider(
+                context: context,
+                provider: provider,
+                passwordHash: passwordHash
+            )
+        }
     }
 
     public func twoFactorRecoveryCode(
@@ -143,11 +147,12 @@ extension VaultContainer {
             accountRow: accountRow,
             masterPassword: masterPassword
         )
-        let context = try await makeExecutionContext(for: accountID)
-        return try await twoFactorService.recoveryCode(
-            context: context,
-            passwordHash: passwordHash
-        )
+        return try await withExecutionContext(for: accountID) { context in
+            try await self.twoFactorService.recoveryCode(
+                context: context,
+                passwordHash: passwordHash
+            )
+        }
     }
 
     func deriveVerifiedServerMasterPasswordHash(
@@ -296,8 +301,9 @@ extension VaultContainer {
     }
 
     public func pendingDeviceApprovals(accountID: String) async throws -> [PendingDeviceApproval] {
-        let context = try await makeExecutionContext(for: accountID)
-        return try await deviceApprovalService.pendingApprovals(context: context)
+        try await withExecutionContext(for: accountID) { context in
+            try await self.deviceApprovalService.pendingApprovals(context: context)
+        }
     }
 
     public func respondToDeviceApproval(
@@ -306,25 +312,28 @@ extension VaultContainer {
         approve: Bool,
         expectedFingerprintPhrase: String?
     ) async throws {
-        let context = try await makeExecutionContext(for: accountID)
-        try await deviceApprovalService.respondToApproval(
-            context: context,
-            requestID: requestID,
-            approve: approve,
-            expectedFingerprintPhrase: expectedFingerprintPhrase
-        )
+        try await withExecutionContext(for: accountID) { context in
+            try await self.deviceApprovalService.respondToApproval(
+                context: context,
+                requestID: requestID,
+                approve: approve,
+                expectedFingerprintPhrase: expectedFingerprintPhrase
+            )
+        }
     }
 
     // MARK: - Online-Only Bitwarden Sends (`SendService`)
 
     public func listSendSummaries(accountID: String) async throws -> [SendSummary] {
-        let context = try await makeExecutionContext(for: accountID)
-        return try await sendService.listSendSummaries(context: context)
+        try await withExecutionContext(for: accountID) { context in
+            try await self.sendService.listSendSummaries(context: context)
+        }
     }
 
     public func sendDetail(accountID: String, sendID: String) async throws -> SendDetailView {
-        let context = try await makeExecutionContext(for: accountID)
-        return try await sendService.sendDetail(context: context, sendID: sendID)
+        try await withExecutionContext(for: accountID) { context in
+            try await self.sendService.sendDetail(context: context, sendID: sendID)
+        }
     }
 
     public func revealSendSecret(
@@ -332,17 +341,19 @@ extension VaultContainer {
         sendID: String,
         field: SendSecretFieldKind
     ) async throws -> String {
-        let context = try await makeExecutionContext(for: accountID)
-        return try await sendService.revealSendSecret(
-            context: context,
-            sendID: sendID,
-            field: field
-        )
+        try await withExecutionContext(for: accountID) { context in
+            try await self.sendService.revealSendSecret(
+                context: context,
+                sendID: sendID,
+                field: field
+            )
+        }
     }
 
     public func sendEditDraft(accountID: String, sendID: String) async throws -> SendEditDraft {
-        let context = try await makeExecutionContext(for: accountID)
-        return try await sendService.sendEditDraft(context: context, sendID: sendID)
+        try await withExecutionContext(for: accountID) { context in
+            try await self.sendService.sendEditDraft(context: context, sendID: sendID)
+        }
     }
 
     public func createSend(
@@ -350,12 +361,13 @@ extension VaultContainer {
         draft: SendDraftInput,
         fileURL: URL?
     ) async throws -> SendSummary {
-        let context = try await makeExecutionContext(for: accountID)
-        let created = try await sendService.createSend(
-            context: context,
-            draft: draft,
-            fileURL: fileURL
-        )
+        let created = try await withExecutionContext(for: accountID) { context in
+            try await self.sendService.createSend(
+                context: context,
+                draft: draft,
+                fileURL: fileURL
+            )
+        }
         emit(.sendsChanged(accountID: accountID))
         return created
     }
@@ -365,12 +377,13 @@ extension VaultContainer {
         sendID: String,
         draft: SendDraftInput
     ) async throws -> SendSummary {
-        let context = try await makeExecutionContext(for: accountID)
-        let updated = try await sendService.updateSend(
-            context: context,
-            sendID: sendID,
-            draft: draft
-        )
+        let updated = try await withExecutionContext(for: accountID) { context in
+            try await self.sendService.updateSend(
+                context: context,
+                sendID: sendID,
+                draft: draft
+            )
+        }
         emit(.sendsChanged(accountID: accountID))
         return updated
     }
@@ -379,18 +392,20 @@ extension VaultContainer {
         accountID: String,
         sendID: String
     ) async throws -> SendSummary {
-        let context = try await makeExecutionContext(for: accountID)
-        let updated = try await sendService.removeSendPassword(
-            context: context,
-            sendID: sendID
-        )
+        let updated = try await withExecutionContext(for: accountID) { context in
+            try await self.sendService.removeSendPassword(
+                context: context,
+                sendID: sendID
+            )
+        }
         emit(.sendsChanged(accountID: accountID))
         return updated
     }
 
     public func deleteSend(accountID: String, sendID: String) async throws {
-        let context = try await makeExecutionContext(for: accountID)
-        try await sendService.deleteSend(context: context, sendID: sendID)
+        try await withExecutionContext(for: accountID) { context in
+            try await self.sendService.deleteSend(context: context, sendID: sendID)
+        }
         emit(.sendsChanged(accountID: accountID))
     }
 
@@ -424,15 +439,16 @@ extension VaultContainer {
         password: String?,
         destinationFolderID: String?
     ) async throws -> TransferImportSummary {
-        let context = try await makeExecutionContext(for: accountID)
-        return try await transferService.importVault(
-            context: context,
-            data: data,
-            format: format,
-            password: password,
-            destinationFolderID: destinationFolderID,
-            host: self
-        )
+        try await withExecutionContext(for: accountID) { context in
+            try await self.transferService.importVault(
+                context: context,
+                data: data,
+                format: format,
+                password: password,
+                destinationFolderID: destinationFolderID,
+                host: self
+            )
+        }
     }
 
     public func exportVaultToFile(
@@ -459,25 +475,28 @@ extension VaultContainer {
         maxOutputBytes: Int? = nil,
         temporaryDirectory: URL? = nil
     ) async throws -> StagedTransferExportFile {
-        try await accountEngine(for: accountID).run { _ in
-            do {
-                try Task.checkCancellation()
-                let context = try await self.makeExecutionContext(for: accountID)
-                try await self.verifyMasterPassword(accountID: accountID, password: masterPassword)
-                return try await self.transferService.exportPersonalVaultToFile(
-                    context: context,
-                    format: format,
-                    exportPassword: exportPassword,
-                    maxOutputBytes: maxOutputBytes,
-                    temporaryDirectory: temporaryDirectory,
-                    host: self
-                )
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch let error as VaultCoreError {
-                throw error
-            } catch {
-                throw VaultCoreError.map(error)
+        try await withPinnedEngineIfPresent(for: accountID) { engine in
+            try await engine.run { _ in
+                do {
+                    try Task.checkCancellation()
+                    return try await self.withExecutionContext(for: accountID) { context in
+                        try await self.verifyMasterPassword(accountID: accountID, password: masterPassword)
+                        return try await self.transferService.exportPersonalVaultToFile(
+                            context: context,
+                            format: format,
+                            exportPassword: exportPassword,
+                            maxOutputBytes: maxOutputBytes,
+                            temporaryDirectory: temporaryDirectory,
+                            host: self
+                        )
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch let error as VaultCoreError {
+                    throw error
+                } catch {
+                    throw VaultCoreError.map(error)
+                }
             }
         }
     }

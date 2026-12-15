@@ -15,7 +15,7 @@ public actor SyncEngine {
     private let boundSubject: String?
     private let syncGate: VaultMutationCoordinator
     private let supervisor: AccountSyncSupervisor
-    private let sessionValidator: (@Sendable (AccountSessionLease) async -> Bool)?
+    let sessionValidator: (@Sendable (AccountSessionLease) async -> Bool)?
     let nowProvider: @Sendable () -> Date
 
     package init(

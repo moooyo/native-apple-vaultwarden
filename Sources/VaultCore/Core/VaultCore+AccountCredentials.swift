@@ -27,7 +27,8 @@ extension VaultContainer {
                     accountID: accountID,
                     currentPassword: currentPassword,
                     newPassword: newPassword,
-                    hint: hint
+                    hint: hint,
+                    accountEngine: engine
                 )
             }
         }
@@ -37,7 +38,8 @@ extension VaultContainer {
         accountID: String,
         currentPassword: String,
         newPassword: String,
-        hint: String?
+        hint: String?,
+        accountEngine: AccountEngine
     ) async throws -> AccountCredentialChangeResult {
         try await requireUnlocked(accountID: accountID)
         guard newPassword.count >= Self.minimumMasterPasswordLength else {
@@ -115,7 +117,8 @@ extension VaultContainer {
                 normalizedHint: normalizedHint,
                 newProtectedUserKey: newProtectedUserKey,
                 client: client,
-                lease: lease
+                lease: lease,
+                accountEngine: accountEngine
             )
         }
     }
@@ -129,7 +132,8 @@ extension VaultContainer {
         normalizedHint: String?,
         newProtectedUserKey: EncString,
         client: BitwardenAPIClient,
-        lease: AccountSessionLease
+        lease: AccountSessionLease,
+        accountEngine: AccountEngine
     ) async throws -> AccountCredentialChangeResult {
         do {
             try await client.changeMasterPassword(
@@ -150,7 +154,7 @@ extension VaultContainer {
         // (unless the account was deleted by sign-out) so server and local state never split-brain.
         let kdfTypeRaw = accountRow.kdfType ?? KdfType.pbkdf2.rawValue
         let kdfIterations = accountRow.kdfIterations ?? KDF.recommendedPBKDF2Iterations
-        let updatedRow: AccountRow? = try await mutationCoordinator(for: accountID).run { [database] in
+        let updatedRow: AccountRow? = try await accountEngine.localCommitGate.run { [database] in
             try await database.updateAccountCredentials(
                 id: accountRow.id,
                 kdfType: kdfTypeRaw,
@@ -194,7 +198,8 @@ extension VaultContainer {
                 try await self.performChangeKDF(
                     accountID: accountID,
                     masterPassword: masterPassword,
-                    newParameters: newParameters
+                    newParameters: newParameters,
+                    accountEngine: engine
                 )
             }
         }
@@ -203,7 +208,8 @@ extension VaultContainer {
     private func performChangeKDF(
         accountID: String,
         masterPassword: String,
-        newParameters: KdfParameters
+        newParameters: KdfParameters,
+        accountEngine: AccountEngine
     ) async throws -> AccountCredentialChangeResult {
         try await requireUnlocked(accountID: accountID)
         try Self.validateTargetKDFParameters(newParameters)
@@ -295,7 +301,8 @@ extension VaultContainer {
                 newHash: newHash,
                 newProtectedUserKey: newProtectedUserKey,
                 client: client,
-                lease: lease
+                lease: lease,
+                accountEngine: accountEngine
             )
         }
     }
@@ -314,7 +321,8 @@ extension VaultContainer {
         newHash: String,
         newProtectedUserKey: EncString,
         client: BitwardenAPIClient,
-        lease: AccountSessionLease
+        lease: AccountSessionLease,
+        accountEngine: AccountEngine
     ) async throws -> AccountCredentialChangeResult {
         do {
             try await client.changeKDF(
@@ -340,7 +348,7 @@ extension VaultContainer {
 
         // Server has committed the new KDF and wrapped key: unconditionally persist both
         // (clearing nullable kdf_memory/kdf_parallelism on PBKDF2 switch) unless deleted by sign-out.
-        let updatedRow: AccountRow? = try await mutationCoordinator(for: accountID).run { [database] in
+        let updatedRow: AccountRow? = try await accountEngine.localCommitGate.run { [database] in
             try await database.updateAccountCredentials(
                 id: accountRowID,
                 kdfType: kdfTypeRaw,

@@ -101,6 +101,34 @@ public enum TOTP: Sendable {
         1_000_000_000,
     ]
 
+    /// Validates a raw Base32 secret, `otpauth://totp/...` URI, `otpauth://hotp/...` URI,
+    /// or `steam://<base32>` URI directly over UTF-8 bytes without allocating a `Swift.String`
+    /// or leaving unzeroized secret material on the heap.
+    public static func isValidConfiguration(utf8Bytes: UnsafeRawBufferPointer) -> Bool {
+        guard !utf8Bytes.isEmpty else { return false }
+        let bytes = utf8Bytes.bindMemory(to: UInt8.self)
+        let trimmed = trimASCIIWhitespace(bytes[bytes.startIndex..<bytes.endIndex])
+        guard !trimmed.isEmpty else { return false }
+
+        if hasASCIICaseInsensitivePrefix(trimmed, "steam://") {
+            let afterScheme = trimmed.dropFirst(8)
+            let strippedWhitespace = trimASCIIWhitespace(afterScheme)
+            let payload = trimByte(strippedWhitespace, 0x2F) // '/'
+            guard !payload.isEmpty else { return false }
+            return isValidNonEmptyBase32(payload)
+        }
+
+        if hasASCIICaseInsensitivePrefix(trimmed, "otpauth://") {
+            return isValidOtpauthURIBytes(trimmed.dropFirst(10))
+        }
+
+        if containsSchemeSeparator(trimmed) {
+            return false
+        }
+
+        return isValidNonEmptyBase32(trimmed)
+    }
+
     /// Parses a raw Base32 secret, `otpauth://totp/...` URI, `otpauth://hotp/...` URI,
     /// or `steam://<base32>` URI.
     public static func parse(_ input: String) throws -> TOTPConfiguration {
@@ -442,5 +470,367 @@ public enum TOTP: Sendable {
             type: otpType,
             counter: resolvedCounter
         )
+    }
+
+    // MARK: - Zero-String Byte-Level Validation Helpers
+
+    private static func isASCIIWhitespace(_ byte: UInt8) -> Bool {
+        byte == 0x20 || (byte >= 0x09 && byte <= 0x0D)
+    }
+
+    private static func trimASCIIWhitespace(
+        _ slice: Slice<UnsafeBufferPointer<UInt8>>
+    ) -> Slice<UnsafeBufferPointer<UInt8>> {
+        var start = slice.startIndex
+        var end = slice.endIndex
+        while start < end && isASCIIWhitespace(slice[start]) {
+            start += 1
+        }
+        while end > start && isASCIIWhitespace(slice[end - 1]) {
+            end -= 1
+        }
+        return slice[start..<end]
+    }
+
+    private static func trimASCIIWhitespace(_ bytes: [UInt8]) -> ArraySlice<UInt8> {
+        var start = bytes.startIndex
+        var end = bytes.endIndex
+        while start < end && isASCIIWhitespace(bytes[start]) {
+            start += 1
+        }
+        while end > start && isASCIIWhitespace(bytes[end - 1]) {
+            end -= 1
+        }
+        return bytes[start..<end]
+    }
+
+    private static func trimByte(
+        _ slice: Slice<UnsafeBufferPointer<UInt8>>,
+        _ target: UInt8
+    ) -> Slice<UnsafeBufferPointer<UInt8>> {
+        var start = slice.startIndex
+        var end = slice.endIndex
+        while start < end && slice[start] == target {
+            start += 1
+        }
+        while end > start && slice[end - 1] == target {
+            end -= 1
+        }
+        return slice[start..<end]
+    }
+
+    private static func asciiLowercased(_ byte: UInt8) -> UInt8 {
+        (byte >= 0x41 && byte <= 0x5A) ? (byte + 0x20) : byte
+    }
+
+    private static func hasASCIICaseInsensitivePrefix(
+        _ slice: Slice<UnsafeBufferPointer<UInt8>>,
+        _ asciiLowerPrefix: StaticString
+    ) -> Bool {
+        asciiLowerPrefix.withUTF8Buffer { prefix in
+            guard slice.count >= prefix.count else { return false }
+            var idx = slice.startIndex
+            for expected in prefix {
+                if asciiLowercased(slice[idx]) != expected {
+                    return false
+                }
+                idx += 1
+            }
+            return true
+        }
+    }
+
+    private static func asciiEqualsCaseInsensitive<C: Collection>(
+        _ bytes: C,
+        _ asciiLowerTarget: StaticString
+    ) -> Bool where C.Element == UInt8 {
+        asciiLowerTarget.withUTF8Buffer { target in
+            guard bytes.count == target.count else { return false }
+            var idx = bytes.startIndex
+            for expected in target {
+                if asciiLowercased(bytes[idx]) != expected {
+                    return false
+                }
+                idx = bytes.index(after: idx)
+            }
+            return true
+        }
+    }
+
+    private static func containsSchemeSeparator(_ slice: Slice<UnsafeBufferPointer<UInt8>>) -> Bool {
+        guard slice.count >= 3 else { return false }
+        var idx = slice.startIndex
+        let limit = slice.endIndex - 2
+        while idx < limit {
+            if slice[idx] == 0x3A && slice[idx + 1] == 0x2F && slice[idx + 2] == 0x2F {
+                return true
+            }
+            idx += 1
+        }
+        return false
+    }
+
+    private static func hexNibble(_ byte: UInt8) -> UInt8? {
+        switch byte {
+        case 0x30...0x39: return byte - 0x30
+        case 0x41...0x46: return byte - 0x41 + 10
+        case 0x61...0x66: return byte - 0x61 + 10
+        default: return nil
+        }
+    }
+
+    private static func percentDecode(
+        _ slice: Slice<UnsafeBufferPointer<UInt8>>,
+        into output: inout [UInt8]
+    ) -> Bool {
+        output.removeAll(keepingCapacity: true)
+        output.reserveCapacity(slice.count)
+        var idx = slice.startIndex
+        while idx < slice.endIndex {
+            let byte = slice[idx]
+            if byte == 0x25 { // '%'
+                guard idx + 2 < slice.endIndex,
+                      let hi = hexNibble(slice[idx + 1]),
+                      let lo = hexNibble(slice[idx + 2]) else {
+                    return false
+                }
+                output.append((hi << 4) | lo)
+                idx += 3
+            } else {
+                output.append(byte)
+                idx += 1
+            }
+        }
+        return true
+    }
+
+    private static func hasValidPercentEncoding(_ slice: Slice<UnsafeBufferPointer<UInt8>>) -> Bool {
+        var idx = slice.startIndex
+        while idx < slice.endIndex {
+            if slice[idx] == 0x25 {
+                guard idx + 2 < slice.endIndex,
+                      hexNibble(slice[idx + 1]) != nil,
+                      hexNibble(slice[idx + 2]) != nil else {
+                    return false
+                }
+                idx += 3
+            } else {
+                idx += 1
+            }
+        }
+        return true
+    }
+
+    private static func parseASCIIInt(_ bytes: [UInt8]) -> Int? {
+        guard !bytes.isEmpty else { return nil }
+        var idx = 0
+        var negative = false
+        if bytes[0] == 0x2D { // '-'
+            negative = true
+            idx = 1
+        } else if bytes[0] == 0x2B { // '+'
+            idx = 1
+        }
+        guard idx < bytes.count else { return nil }
+        var value = 0
+        while idx < bytes.count {
+            let b = bytes[idx]
+            guard b >= 0x30 && b <= 0x39 else { return nil }
+            let digit = Int(b - 0x30)
+            let (mul, overflow1) = value.multipliedReportingOverflow(by: 10)
+            if overflow1 { return nil }
+            let (next, overflow2) = negative
+                ? mul.subtractingReportingOverflow(digit)
+                : mul.addingReportingOverflow(digit)
+            if overflow2 { return nil }
+            value = next
+            idx += 1
+        }
+        return value
+    }
+
+    private static func parseASCIIUInt64(_ bytes: [UInt8]) -> UInt64? {
+        guard !bytes.isEmpty else { return nil }
+        var idx = 0
+        if bytes[0] == 0x2B { // '+'
+            idx = 1
+        }
+        guard idx < bytes.count else { return nil }
+        var value: UInt64 = 0
+        while idx < bytes.count {
+            let b = bytes[idx]
+            guard b >= 0x30 && b <= 0x39 else { return nil }
+            let digit = UInt64(b - 0x30)
+            let (mul, overflow1) = value.multipliedReportingOverflow(by: 10)
+            if overflow1 { return nil }
+            let (next, overflow2) = mul.addingReportingOverflow(digit)
+            if overflow2 { return nil }
+            value = next
+            idx += 1
+        }
+        return value
+    }
+
+    private static func isValidNonEmptyBase32<S: Sequence>(_ bytes: S) -> Bool where S.Element == UInt8 {
+        var valueCount = 0
+        for byte in bytes {
+            switch byte {
+            case 0x20, 0x09, 0x0A, 0x0D, 0x2D, 0x3D:
+                continue
+            case 0x41...0x5A, 0x61...0x7A, 0x32...0x37:
+                valueCount += 1
+            default:
+                return false
+            }
+        }
+        let remainder = valueCount % 8
+        if remainder == 1 || remainder == 3 || remainder == 6 {
+            return false
+        }
+        return (valueCount * 5) / 8 > 0
+    }
+
+    private static func isValidOtpauthURIBytes(_ afterScheme: Slice<UnsafeBufferPointer<UInt8>>) -> Bool {
+        guard !afterScheme.isEmpty else { return false }
+
+        // Reject ASCII control characters and unescaped spaces (matching URLComponents).
+        for byte in afterScheme {
+            if byte <= 0x20 || byte == 0x7F {
+                return false
+            }
+        }
+
+        // Locate authority boundary ('/', '?', or '#').
+        var authorityEnd = afterScheme.startIndex
+        while authorityEnd < afterScheme.endIndex {
+            let b = afterScheme[authorityEnd]
+            if b == 0x2F || b == 0x3F || b == 0x23 {
+                break
+            }
+            authorityEnd += 1
+        }
+        let hostSlice = afterScheme[afterScheme.startIndex..<authorityEnd]
+        guard asciiEqualsCaseInsensitive(hostSlice, "totp")
+                || asciiEqualsCaseInsensitive(hostSlice, "hotp") else {
+            return false
+        }
+
+        // Locate '?' (query start) and '#' (fragment start).
+        var questionIndex: Int?
+        var hashIndex: Int?
+        var scan = authorityEnd
+        while scan < afterScheme.endIndex {
+            let b = afterScheme[scan]
+            if b == 0x23 {
+                hashIndex = scan
+                break
+            }
+            if b == 0x3F && questionIndex == nil {
+                questionIndex = scan
+            }
+            scan += 1
+        }
+
+        let pathEnd = questionIndex ?? hashIndex ?? afterScheme.endIndex
+        guard hasValidPercentEncoding(afterScheme[authorityEnd..<pathEnd]) else {
+            return false
+        }
+
+        guard let qIdx = questionIndex else {
+            return false
+        }
+        let queryEnd = hashIndex ?? afterScheme.endIndex
+        let querySlice = afterScheme[(qIdx + 1)..<queryEnd]
+        guard !querySlice.isEmpty else { return false }
+
+        var lastSecretSlice: Slice<UnsafeBufferPointer<UInt8>>?
+        var decodedName: [UInt8] = []
+        var decodedValue: [UInt8] = []
+        defer {
+            decodedName.withUnsafeMutableBytes(SecureBytes.erase)
+            decodedValue.withUnsafeMutableBytes(SecureBytes.erase)
+        }
+
+        var itemStart = querySlice.startIndex
+        while itemStart <= querySlice.endIndex {
+            var itemEnd = itemStart
+            while itemEnd < querySlice.endIndex && querySlice[itemEnd] != 0x26 { // '&'
+                itemEnd += 1
+            }
+            let item = querySlice[itemStart..<itemEnd]
+            if !item.isEmpty {
+                var eqIndex: Int?
+                var idx = item.startIndex
+                while idx < item.endIndex {
+                    if item[idx] == 0x3D { // '='
+                        eqIndex = idx
+                        break
+                    }
+                    idx += 1
+                }
+                let nameSlice = eqIndex.map { item[item.startIndex..<$0] } ?? item
+                let valueSlice = eqIndex.map { item[($0 + 1)..<item.endIndex] } ?? item[item.endIndex..<item.endIndex]
+
+                guard percentDecode(nameSlice, into: &decodedName) else {
+                    return false
+                }
+
+                if asciiEqualsCaseInsensitive(decodedName, "secret") {
+                    guard hasValidPercentEncoding(valueSlice) else { return false }
+                    lastSecretSlice = valueSlice
+                } else if asciiEqualsCaseInsensitive(decodedName, "algorithm") {
+                    if !valueSlice.isEmpty {
+                        guard percentDecode(valueSlice, into: &decodedValue) else { return false }
+                        let alg = trimASCIIWhitespace(decodedValue)
+                        guard asciiEqualsCaseInsensitive(alg, "sha1")
+                                || asciiEqualsCaseInsensitive(alg, "sha-1")
+                                || asciiEqualsCaseInsensitive(alg, "sha256")
+                                || asciiEqualsCaseInsensitive(alg, "sha-256")
+                                || asciiEqualsCaseInsensitive(alg, "sha512")
+                                || asciiEqualsCaseInsensitive(alg, "sha-512") else {
+                            return false
+                        }
+                    }
+                } else if asciiEqualsCaseInsensitive(decodedName, "digits") {
+                    if !valueSlice.isEmpty {
+                        guard percentDecode(valueSlice, into: &decodedValue),
+                              let parsed = parseASCIIInt(decodedValue),
+                              validDigitsRange.contains(parsed) else {
+                            return false
+                        }
+                    }
+                } else if asciiEqualsCaseInsensitive(decodedName, "period") {
+                    if !valueSlice.isEmpty {
+                        guard percentDecode(valueSlice, into: &decodedValue),
+                              let parsed = parseASCIIInt(decodedValue),
+                              parsed > 0 else {
+                            return false
+                        }
+                    }
+                } else if asciiEqualsCaseInsensitive(decodedName, "counter") {
+                    if !valueSlice.isEmpty {
+                        guard percentDecode(valueSlice, into: &decodedValue),
+                              parseASCIIUInt64(decodedValue) != nil else {
+                            return false
+                        }
+                    }
+                } else {
+                    guard hasValidPercentEncoding(valueSlice) else { return false }
+                }
+            }
+
+            if itemEnd == querySlice.endIndex {
+                break
+            }
+            itemStart = itemEnd + 1
+        }
+
+        guard let secretSlice = lastSecretSlice,
+              percentDecode(secretSlice, into: &decodedValue) else {
+            return false
+        }
+        let trimmedSecret = trimASCIIWhitespace(decodedValue)
+        guard !trimmedSecret.isEmpty else { return false }
+        return isValidNonEmptyBase32(trimmedSecret)
     }
 }

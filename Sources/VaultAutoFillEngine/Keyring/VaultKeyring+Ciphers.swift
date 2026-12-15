@@ -1145,7 +1145,8 @@ extension VaultKeyring {
                 hasPassword = false
             }
 
-            // Strictly validate TOTP inside a zeroized ErasableBuffer; never emit seed text.
+            // Strictly validate TOTP directly over UTF-8 bytes inside a zeroized ErasableBuffer;
+            // never allocate an unzeroized Swift.String copy of the seed.
             let hasValidTOTP: Bool
             if let encTOTP = login.totp {
                 do {
@@ -1154,13 +1155,7 @@ extension VaultKeyring {
                     raw.withUnsafeMutableBytes(SecureBytes.erase)
                     defer { buffer.erase() }
                     hasValidTOTP = try buffer.withLiveBytes { bytes -> Bool in
-                        guard !bytes.isEmpty,
-                              let text = String(bytes: bytes, encoding: .utf8)?
-                                  .trimmingCharacters(in: .whitespacesAndNewlines),
-                              !text.isEmpty else {
-                            return false
-                        }
-                        return (try? TOTP.parse(text)) != nil
+                        TOTP.isValidConfiguration(utf8Bytes: bytes)
                     }
                 } catch VaultKeyringError.locked {
                     throw VaultKeyringError.locked
@@ -1191,11 +1186,7 @@ extension VaultKeyring {
                             raw.withUnsafeMutableBytes(SecureBytes.erase)
                             defer { buffer.erase() }
                             hasValidPrivateKey = try buffer.withLiveBytes { bytes -> Bool in
-                                guard !bytes.isEmpty,
-                                      let text = String(bytes: bytes, encoding: .utf8)?
-                                          .trimmingCharacters(in: .whitespacesAndNewlines),
-                                      !text.isEmpty,
-                                      var keyDER = Base64URL.decode(text) ?? Data(base64Encoded: text) else {
+                                guard var keyDER = Self.decodeBase64OrBase64URLSecretBytes(bytes) else {
                                     return false
                                 }
                                 defer { keyDER.withUnsafeMutableBytes(SecureBytes.erase) }
@@ -1241,5 +1232,88 @@ extension VaultKeyring {
         }
 
         return projections
+    }
+
+    /// Decodes canonical unpadded Base64URL or standard Base64 directly from UTF-8 bytes without
+    /// ever allocating a `Swift.String`. Caller MUST erase the returned `Data`.
+    nonisolated private static func decodeBase64OrBase64URLSecretBytes(
+        _ rawBytes: UnsafeRawBufferPointer
+    ) -> Data? {
+        guard !rawBytes.isEmpty else { return nil }
+        let bytes = rawBytes.bindMemory(to: UInt8.self)
+        var start = bytes.startIndex
+        var end = bytes.endIndex
+        while start < end && (bytes[start] == 0x20 || (bytes[start] >= 0x09 && bytes[start] <= 0x0D)) {
+            start += 1
+        }
+        while end > start && (bytes[end - 1] == 0x20 || (bytes[end - 1] >= 0x09 && bytes[end - 1] <= 0x0D)) {
+            end -= 1
+        }
+        let count = end - start
+        guard count > 0, let baseAddress = bytes.baseAddress else { return nil }
+        let trimmed = UnsafeBufferPointer(start: baseAddress.advanced(by: start), count: count)
+
+        if let decoded = Base64URL.decode(utf8: trimmed.span), !decoded.isEmpty {
+            return decoded
+        }
+
+        // Standard Base64 fallback (supports '+', '/', and '=' padding) directly over UTF-8 bytes.
+        guard count % 4 == 0 else { return nil }
+        var padding = 0
+        if trimmed[count - 1] == 0x3D { padding += 1 }
+        if trimmed[count - 2] == 0x3D { padding += 1 }
+        let outputLength = (count / 4) * 3 - padding
+        guard outputLength > 0 else { return nil }
+
+        @inline(__always)
+        func sextet(_ b: UInt8) -> UInt8 {
+            switch b {
+            case 0x41...0x5A: return b - 0x41
+            case 0x61...0x7A: return b - 0x61 + 26
+            case 0x30...0x39: return b - 0x30 + 52
+            case 0x2B: return 62 // '+'
+            case 0x2F: return 63 // '/'
+            default: return 0xFF
+            }
+        }
+
+        var out = Data(count: outputLength)
+        let ok: Bool = out.withUnsafeMutableBytes { dst in
+            var i = 0
+            var o = 0
+            let fullGroupsEnd = padding == 0 ? count : count - 4
+            while i < fullGroupsEnd {
+                let v0 = sextet(trimmed[i])
+                let v1 = sextet(trimmed[i + 1])
+                let v2 = sextet(trimmed[i + 2])
+                let v3 = sextet(trimmed[i + 3])
+                guard ((v0 | v1 | v2 | v3) & 0xC0) == 0 else { return false }
+                dst[o] = (v0 << 2) | (v1 >> 4)
+                dst[o + 1] = ((v1 & 0x0F) << 4) | (v2 >> 2)
+                dst[o + 2] = ((v2 & 0x03) << 6) | v3
+                i += 4
+                o += 3
+            }
+
+            if padding == 1 {
+                let v0 = sextet(trimmed[i])
+                let v1 = sextet(trimmed[i + 1])
+                let v2 = sextet(trimmed[i + 2])
+                guard ((v0 | v1 | v2) & 0xC0) == 0 else { return false }
+                dst[o] = (v0 << 2) | (v1 >> 4)
+                dst[o + 1] = ((v1 & 0x0F) << 4) | (v2 >> 2)
+            } else if padding == 2 {
+                let v0 = sextet(trimmed[i])
+                let v1 = sextet(trimmed[i + 1])
+                guard ((v0 | v1) & 0xC0) == 0 else { return false }
+                dst[o] = (v0 << 2) | (v1 >> 4)
+            }
+            return true
+        }
+        if !ok {
+            out.withUnsafeMutableBytes(SecureBytes.erase)
+            return nil
+        }
+        return out
     }
 }

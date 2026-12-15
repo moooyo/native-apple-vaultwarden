@@ -563,12 +563,17 @@ extension VaultContainer {
     /// Returns a compact overview of sidebar badge counts, decrypted folders/organizations/collections,
     /// and top pinned/recent active items from `accountID`'s reference-backed `InMemoryVaultIndexStore`.
     public func vaultOverview(accountID: String) async throws -> VaultOverview {
-        let engine = accountEngine(for: accountID)
-        return try await engine.run { runtime in
-            let lease = try await self.activeLease(for: accountID)
-            let (store, metadata) = try await self.ensureInMemoryIndexSynced(engine: runtime, lease: lease)
-            let stats = store.overviewStats(previewLimit: 20)
-            return try await self.makeOverview(accountID: accountID, stats: stats, metadata: metadata)
+        try await withPinnedEngineIfPresent(for: accountID) { engine in
+            try await engine.run { runtime in
+                let lease = try await self.activeLease(for: accountID)
+                let (store, metadata) = try await self.ensureInMemoryIndexSynced(engine: runtime, lease: lease)
+                guard runtime.sessionActor.matchesActiveLease(lease),
+                      runtime.memoryIndexStore === store else {
+                    throw VaultCoreError.locked
+                }
+                let stats = store.overviewStats(previewLimit: 20)
+                return try await self.makeOverview(accountID: accountID, stats: stats, metadata: metadata)
+            }
         }
     }
 
@@ -609,14 +614,19 @@ extension VaultContainer {
         accountID: String,
         request: SummaryQueryRequest
     ) async throws -> SummaryPageResponse {
-        let engine = accountEngine(for: accountID)
-        return try await engine.run { runtime in
-            let lease = try await self.activeLease(for: accountID)
-            let (store, _) = try await self.ensureInMemoryIndexSynced(engine: runtime, lease: lease)
-            do {
-                return try store.querySummaries(accountID: accountID, request: request)
-            } catch {
-                throw VaultCoreError.map(error)
+        try await withPinnedEngineIfPresent(for: accountID) { engine in
+            try await engine.run { runtime in
+                let lease = try await self.activeLease(for: accountID)
+                let (store, _) = try await self.ensureInMemoryIndexSynced(engine: runtime, lease: lease)
+                guard runtime.sessionActor.matchesActiveLease(lease),
+                      runtime.memoryIndexStore === store else {
+                    throw VaultCoreError.locked
+                }
+                do {
+                    return try store.querySummaries(accountID: accountID, request: request)
+                } catch {
+                    throw VaultCoreError.map(error)
+                }
             }
         }
     }
@@ -624,9 +634,10 @@ extension VaultContainer {
     /// Synchronizes `accountID`'s in-memory unlocked index to the latest committed host revision,
     /// decrypting ONLY ciphers whose `contentHash` changed.
     public func syncSearchIndex(accountID: String) async throws {
-        let lease = try await activeLease(for: accountID)
-        let engine = accountEngine(for: accountID)
-        _ = try await ensureInMemoryIndexSynced(engine: engine, lease: lease)
+        try await withPinnedEngineIfPresent(for: accountID) { engine in
+            let lease = try await self.activeLease(for: accountID)
+            _ = try await self.ensureInMemoryIndexSynced(engine: engine, lease: lease)
+        }
     }
 
     /// Applies a committed local cipher delta directly in place onto `accountID`'s
@@ -638,8 +649,22 @@ extension VaultContainer {
         delta: CommittedCipherDelta? = nil,
         lease: AccountSessionLease? = nil
     ) async {
-        guard let engine = existingAccountEngine(for: accountID) else { return }
+        _ = await sessionRegistry.withEngineIfPresentNonThrowing(for: accountID) { engine in
+            await self.performPatchSummaryCache(
+                engine: engine,
+                accountID: accountID,
+                delta: delta,
+                lease: lease
+            )
+        }
+    }
 
+    private func performPatchSummaryCache(
+        engine: AccountRuntime,
+        accountID: String,
+        delta: CommittedCipherDelta?,
+        lease: AccountSessionLease?
+    ) async {
         guard let delta,
               let activeLease = lease ?? engine.currentSessionLease(),
               engine.sessionActor.matchesActiveLease(activeLease) else {

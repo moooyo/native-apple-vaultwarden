@@ -97,7 +97,9 @@ public actor VaultDatabase {
         let next = transactionRevisions[accountID] ?? (current + 1)
         transactionRevisions[accountID] = next
         if affectsSearch {
-            transactionSearchRevisions[accountID] = next
+            let currentSearch = committedSearchRevisions.withLock { $0[accountID] ?? 0 }
+            let nextSearch = transactionSearchRevisions[accountID] ?? (currentSearch + 1)
+            transactionSearchRevisions[accountID] = nextSearch
         }
         return next
     }
@@ -166,7 +168,9 @@ public actor VaultDatabase {
                     passphrase: passphrase
                 )
             } catch {
-                sqlite3_close_v2(opened.handle)
+                SQLCipherProcessExitGuard.performUnlessExiting {
+                    sqlite3_close_v2(opened.handle)
+                }
                 throw error
             }
         } else {
@@ -303,7 +307,9 @@ public actor VaultDatabase {
             do {
                 try readPool.reopen(openPath: resolvedDatabasePath, passphrase: passphrase)
             } catch {
-                sqlite3_close_v2(opened.handle)
+                SQLCipherProcessExitGuard.performUnlessExiting {
+                    sqlite3_close_v2(opened.handle)
+                }
                 throw error
             }
         }
@@ -476,7 +482,7 @@ public actor VaultDatabase {
             return value
         } catch {
             try? Self.exec(handle, "ROLLBACK;")
-            isInTransaction = false
+            isInTransaction = (sqlite3_get_autocommit(handle) == 0)
             throw error
         }
     }
@@ -627,7 +633,9 @@ public actor VaultDatabase {
             let message: String
             if let handle {
                 message = SQLiteError.message(handle)
-                sqlite3_close_v2(handle)
+                SQLCipherProcessExitGuard.performUnlessExiting {
+                    sqlite3_close_v2(handle)
+                }
             } else if let errStr = sqlite3_errstr(openRC) {
                 message = String(cString: errStr)
             } else {
@@ -683,7 +691,9 @@ public actor VaultDatabase {
             }
             return (handle, sidecarsProtected)
         } catch {
-            sqlite3_close_v2(handle)
+            SQLCipherProcessExitGuard.performUnlessExiting {
+                sqlite3_close_v2(handle)
+            }
             throw error
         }
     }

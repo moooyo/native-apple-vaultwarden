@@ -399,7 +399,7 @@ extension VaultContainer {
 
             let didRotateExistingAccountKey: Bool
             do {
-                didRotateExistingAccountKey = try await mutationCoordinator(for: accountID).run { [database, profile] in
+                didRotateExistingAccountKey = try await engine.localCommitGate.run { [database, profile] in
                     try await database.inTransaction { db in
                         var rotated = false
                         if let existingAccount = try db.account(id: accountID),

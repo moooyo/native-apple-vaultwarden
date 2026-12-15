@@ -9,12 +9,14 @@ extension VaultContainer {
         accountID: String,
         cipherID: String
     ) async throws -> CipherDetailView {
-        try await accountEngine(for: accountID).run { _ in
-            try await self.requireUnlocked(accountID: accountID)
+        try await withPinnedEngineIfPresent(for: accountID) { engine in
+            try await engine.run { _ in
+                try await self.requireUnlocked(accountID: accountID)
 
-            let row = try await self.loadResolvedCipherRow(accountID: accountID, cipherID: cipherID)
-            let detail = try await self.decryptSingleRow(accountID: accountID, row: row)
-            return CipherDetailView(redacting: detail)
+                let row = try await self.loadResolvedCipherRow(accountID: accountID, cipherID: cipherID)
+                let detail = try await self.decryptSingleRow(accountID: accountID, row: row)
+                return CipherDetailView(redacting: detail)
+            }
         }
     }
 
@@ -625,46 +627,66 @@ extension VaultContainer {
             throw VaultCoreError.map(error)
         }
 
-        let updatedRow: CipherRow
+        let authoritativeRow: CipherRow?
         if let fetched = try? await client.fetchCipher(id: existing.id, accountID: accountID, lease: lease) {
-            updatedRow = try Self.makeCipherRow(from: fetched, accountID: accountID)
+            authoritativeRow = try Self.makeCipherRow(from: fetched, accountID: accountID)
         } else {
-            var payload = try existing.encBlob.map(CipherPayload.decode(from:)) ?? CipherPayload()
-            payload.collectionIds = normalizedIDs
-            updatedRow = try Self.copyingCipherRow(
-                existing,
-                encBlob: Self.encodeCipherPayload(payload),
-                revisionDate: BitwardenJSON.formatISO8601Date(now())
-            )
+            authoritativeRow = nil
         }
 
-        guard let runtime = existingAccountEngine(for: accountID) else { throw VaultCoreError.locked }
-        let delta = try await runtime.mutationCoordinator.run { [database] () async throws -> CommittedCipherDelta in
-            try await self.requireActiveLease(lease)
-            let result = try await database.inTransaction { db -> (UInt64, [CipherRow], UInt64) in
-                let prevRev = db.searchRequiredRevision(accountID: accountID)
-                let applied = try db.upsertCiphersInCurrentTransaction([updatedRow])
-                let nextRev = db.searchRequiredRevision(accountID: accountID)
-                return (prevRev, applied, nextRev)
-            }
-            for row in result.1 {
-                runtime.mutationLedger.recordCipherUpsert(
-                    id: row.id,
-                    revisionOrderKey: RevisionTimestamp.orderingKey(row.revisionDate)
+        let (committedRow, delta): (CipherRow, CommittedCipherDelta) = try await withPinnedEngineIfPresent(for: accountID) { runtime in
+            try await runtime.mutationCoordinator.run { [database, authoritativeRow, normalizedIDs] () async throws -> (CipherRow, CommittedCipherDelta) in
+                try await self.requireActiveLease(lease)
+                let result = try await database.inTransaction { db -> (UInt64, [CipherRow], UInt64, CipherRow) in
+                    let prevRev = db.searchRequiredRevision(accountID: accountID)
+                    if let authoritativeRow {
+                        let applied = try db.upsertCiphersInCurrentTransaction([authoritativeRow])
+                        let nextRev = db.searchRequiredRevision(accountID: accountID)
+                        let effective: CipherRow
+                        if let first = applied.first {
+                            effective = first
+                        } else if let current = try db.cipher(id: existing.id, accountID: accountID) {
+                            effective = current
+                        } else {
+                            effective = authoritativeRow
+                        }
+                        return (prevRev, applied, nextRev, effective)
+                    } else {
+                        guard let latest = try db.cipher(id: existing.id, accountID: accountID) else {
+                            throw VaultCoreError.invalidInput("Cipher not found.")
+                        }
+                        var payload = try latest.encBlob.map(CipherPayload.decode(from:)) ?? CipherPayload()
+                        payload.collectionIds = normalizedIDs
+                        let patched = try Self.copyingCipherRow(
+                            latest,
+                            encBlob: Self.encodeCipherPayload(payload),
+                            revisionDate: latest.revisionDate
+                        )
+                        let applied = try db.upsertCiphersInCurrentTransaction([patched])
+                        let nextRev = db.searchRequiredRevision(accountID: accountID)
+                        return (prevRev, applied, nextRev, applied.first ?? patched)
+                    }
+                }
+                for row in result.1 {
+                    runtime.mutationLedger.recordCipherUpsert(
+                        id: row.id,
+                        revisionOrderKey: RevisionTimestamp.orderingKey(row.revisionDate)
+                    )
+                }
+                let delta = CommittedCipherDelta(
+                    previousSearchRevision: result.0,
+                    committedSearchRevision: result.2,
+                    upsertedRows: result.1,
+                    deletedCipherIDs: []
                 )
+                return (result.3, delta)
             }
-            return CommittedCipherDelta(
-                previousSearchRevision: result.0,
-                committedSearchRevision: result.2,
-                upsertedRows: result.1,
-                deletedCipherIDs: []
-            )
         }
 
         return try await finishCipherMutation(
             accountID: accountID,
-            cipherRow: updatedRow,
-            changedCipherIDs: [updatedRow.id],
+            cipherRow: committedRow,
+            changedCipherIDs: [committedRow.id],
             delta: delta,
             lease: lease
         )
@@ -712,21 +734,32 @@ extension VaultContainer {
         }
 
         let client = try await apiClient(for: accountID)
-        let updated: CipherRow
+        let authoritativeRow: CipherRow?
+        let fallbackDeletedDate: String?
         do {
             switch operation {
             case .trash:
                 try await client.softDeleteCipher(id: existing.id, accountID: accountID, lease: lease)
-                updated = Self.copyingCipherRow(existing, deletedDate: .some(BitwardenJSON.formatISO8601Date(now())))
+                if let fetched = try? await client.fetchCipher(id: existing.id, accountID: accountID, lease: lease),
+                   fetched.deletedDate != nil {
+                    authoritativeRow = try Self.makeCipherRow(from: fetched, accountID: accountID)
+                    fallbackDeletedDate = nil
+                } else {
+                    authoritativeRow = nil
+                    fallbackDeletedDate = BitwardenJSON.formatISO8601Date(now())
+                }
             case .restore:
                 let remote = try await client.restoreCipher(id: existing.id, accountID: accountID, lease: lease)
-                updated = try Self.makeCipherRow(from: remote, accountID: accountID)
+                authoritativeRow = try Self.makeCipherRow(from: remote, accountID: accountID)
+                fallbackDeletedDate = nil
             case .archive:
                 let remote = try await client.archiveCipher(id: existing.id, accountID: accountID, lease: lease)
-                updated = try Self.makeCipherRow(from: remote, accountID: accountID)
+                authoritativeRow = try Self.makeCipherRow(from: remote, accountID: accountID)
+                fallbackDeletedDate = nil
             case .unarchive:
                 let remote = try await client.unarchiveCipher(id: existing.id, accountID: accountID, lease: lease)
-                updated = try Self.makeCipherRow(from: remote, accountID: accountID)
+                authoritativeRow = try Self.makeCipherRow(from: remote, accountID: accountID)
+                fallbackDeletedDate = nil
             }
         } catch let error as NetworkingError {
             throw VaultCoreError.mapNetworkingError(error)
@@ -734,29 +767,46 @@ extension VaultContainer {
             throw VaultCoreError.map(error)
         }
 
-        guard let runtime = existingAccountEngine(for: accountID) else { throw VaultCoreError.locked }
-        let delta = try await runtime.mutationCoordinator.run { [database] () async throws -> CommittedCipherDelta in
-            try await self.requireActiveLease(lease)
-            let result = try await database.inTransaction { db -> (UInt64, [CipherRow], UInt64) in
-                let prevRev = db.searchRequiredRevision(accountID: accountID)
-                let applied = try db.upsertCiphersInCurrentTransaction([updated])
-                let nextRev = db.searchRequiredRevision(accountID: accountID)
-                return (prevRev, applied, nextRev)
-            }
-            for row in result.1 {
-                runtime.mutationLedger.recordCipherUpsert(
-                    id: row.id,
-                    revisionOrderKey: RevisionTimestamp.orderingKey(row.revisionDate)
+        let delta: CommittedCipherDelta = try await withPinnedEngineIfPresent(for: accountID) { runtime in
+            try await runtime.mutationCoordinator.run { [database, authoritativeRow, fallbackDeletedDate] () async throws -> CommittedCipherDelta in
+                try await self.requireActiveLease(lease)
+                let result = try await database.inTransaction { db -> (UInt64, [CipherRow], UInt64) in
+                    let prevRev = db.searchRequiredRevision(accountID: accountID)
+                    if let updated = authoritativeRow {
+                        let applied = try db.upsertCiphersInCurrentTransaction([updated])
+                        let nextRev = db.searchRequiredRevision(accountID: accountID)
+                        return (prevRev, applied, nextRev)
+                    } else {
+                        guard let latest = try db.cipher(id: existing.id, accountID: accountID) else {
+                            return (prevRev, [], prevRev)
+                        }
+                        try db.setCipherVisibilityInCurrentTransaction(
+                            id: latest.id,
+                            accountID: accountID,
+                            deletedDate: fallbackDeletedDate,
+                            archivedDate: latest.archivedDate
+                        )
+                        let refreshed = Self.copyingCipherRow(latest, deletedDate: .some(fallbackDeletedDate))
+                        let nextRev = db.searchRequiredRevision(accountID: accountID)
+                        return (prevRev, [refreshed], nextRev)
+                    }
+                }
+                for row in result.1 {
+                    runtime.mutationLedger.recordCipherUpsert(
+                        id: row.id,
+                        revisionOrderKey: RevisionTimestamp.orderingKey(row.revisionDate)
+                    )
+                }
+                return CommittedCipherDelta(
+                    previousSearchRevision: result.0,
+                    committedSearchRevision: result.2,
+                    upsertedRows: result.1,
+                    deletedCipherIDs: []
                 )
             }
-            return CommittedCipherDelta(
-                previousSearchRevision: result.0,
-                committedSearchRevision: result.2,
-                upsertedRows: result.1,
-                deletedCipherIDs: []
-            )
         }
-        let mutatedTypes = CipherType(rawValue: updated.type).map { [$0] }
+        let mutatedTypeRaw = delta.upsertedRows.first?.type ?? authoritativeRow?.type ?? existing.type
+        let mutatedTypes = CipherType(rawValue: mutatedTypeRaw).map { [$0] }
         await postVaultMutationRefresh(
             accountID: accountID,
             changedCipherIDs: [existing.id],
@@ -818,22 +868,29 @@ extension VaultContainer {
 
         let delta: CommittedCipherDelta
         do {
-            guard let runtime = existingAccountEngine(for: accountID) else { throw VaultCoreError.locked }
-            delta = try await runtime.mutationCoordinator.run { [database] () async throws -> CommittedCipherDelta in
-                try await self.requireActiveLease(lease)
-                let (prevRev, nextRev) = try await database.inTransaction { db -> (UInt64, UInt64) in
-                    let prev = db.searchRequiredRevision(accountID: accountID)
-                    try db.deleteCipher(id: cipherID, accountID: accountID)
-                    let next = db.searchRequiredRevision(accountID: accountID)
-                    return (prev, next)
+            delta = try await withPinnedEngineIfPresent(for: accountID) { runtime in
+                try await runtime.mutationCoordinator.run { [database] () async throws -> CommittedCipherDelta in
+                    try await self.requireActiveLease(lease)
+                    let (prevRev, nextRev, didDeleteRow) = try await database.inTransaction { db -> (UInt64, UInt64, Bool) in
+                        let prev = db.searchRequiredRevision(accountID: accountID)
+                        let deleted: Bool
+                        do {
+                            try db.deleteCipher(id: cipherID, accountID: accountID)
+                            deleted = true
+                        } catch VaultStorageError.notFound {
+                            deleted = false
+                        }
+                        let next = db.searchRequiredRevision(accountID: accountID)
+                        return (prev, next, deleted)
+                    }
+                    runtime.mutationLedger.recordCipherDelete(id: cipherID, countsAsCommit: didDeleteRow)
+                    return CommittedCipherDelta(
+                        previousSearchRevision: prevRev,
+                        committedSearchRevision: nextRev,
+                        upsertedRows: [],
+                        deletedCipherIDs: [cipherID]
+                    )
                 }
-                runtime.mutationLedger.recordCipherDelete(id: cipherID)
-                return CommittedCipherDelta(
-                    previousSearchRevision: prevRev,
-                    committedSearchRevision: nextRev,
-                    upsertedRows: [],
-                    deletedCipherIDs: [cipherID]
-                )
             }
         } catch {
             throw VaultCoreError.map(error)
@@ -970,30 +1027,31 @@ extension VaultContainer {
         receipts: [String] = []
     ) async throws -> CommittedCipherDelta {
         let accountID = lease.accountID
-        guard let runtime = existingAccountEngine(for: accountID) else { throw VaultCoreError.locked }
-        return try await runtime.mutationCoordinator.run { [database] () async throws -> CommittedCipherDelta in
-            guard runtime.sessionActor.matchesActiveLease(lease) else { throw VaultCoreError.locked }
-            let result = try await database.inTransaction { db -> (UInt64, [CipherRow], UInt64) in
-                let prevRev = db.searchRequiredRevision(accountID: accountID)
-                for id in receipts {
-                    try db.completePasskeyImport(id: id, accountID: accountID)
+        return try await withPinnedEngineIfPresent(for: accountID) { runtime in
+            try await runtime.mutationCoordinator.run { [database] () async throws -> CommittedCipherDelta in
+                guard runtime.sessionActor.matchesActiveLease(lease) else { throw VaultCoreError.locked }
+                let result = try await database.inTransaction { db -> (UInt64, [CipherRow], UInt64) in
+                    let prevRev = db.searchRequiredRevision(accountID: accountID)
+                    for id in receipts {
+                        try db.completePasskeyImport(id: id, accountID: accountID)
+                    }
+                    let applied = try db.upsertCiphersInCurrentTransaction([row])
+                    let nextRev = db.searchRequiredRevision(accountID: accountID)
+                    return (prevRev, applied, nextRev)
                 }
-                let applied = try db.upsertCiphersInCurrentTransaction([row])
-                let nextRev = db.searchRequiredRevision(accountID: accountID)
-                return (prevRev, applied, nextRev)
-            }
-            for appliedRow in result.1 {
-                runtime.mutationLedger.recordCipherUpsert(
-                    id: appliedRow.id,
-                    revisionOrderKey: RevisionTimestamp.orderingKey(appliedRow.revisionDate)
+                for appliedRow in result.1 {
+                    runtime.mutationLedger.recordCipherUpsert(
+                        id: appliedRow.id,
+                        revisionOrderKey: RevisionTimestamp.orderingKey(appliedRow.revisionDate)
+                    )
+                }
+                return CommittedCipherDelta(
+                    previousSearchRevision: result.0,
+                    committedSearchRevision: result.2,
+                    upsertedRows: result.1,
+                    deletedCipherIDs: []
                 )
             }
-            return CommittedCipherDelta(
-                previousSearchRevision: result.0,
-                committedSearchRevision: result.2,
-                upsertedRows: result.1,
-                deletedCipherIDs: []
-            )
         }
     }
 
@@ -1046,27 +1104,26 @@ extension VaultContainer {
         }
 
         guard !confirmed.isEmpty else { return [] }
-        guard let runtime = existingAccountEngine(for: accountID) else { throw VaultCoreError.locked }
-        let delta = try await runtime.mutationCoordinator.run { [database, confirmed] () async throws -> CommittedCipherDelta in
-            guard runtime.sessionActor.matchesActiveLease(lease) else { throw VaultCoreError.locked }
-            let result = try await database.inTransaction { db -> (UInt64, [CipherRow], UInt64) in
-                let prevRev = db.searchRequiredRevision(accountID: accountID)
-                let applied = try db.upsertCiphersInCurrentTransaction(confirmed)
-                let nextRev = db.searchRequiredRevision(accountID: accountID)
-                return (prevRev, applied, nextRev)
-            }
-            for row in result.1 {
-                runtime.mutationLedger.recordCipherUpsert(
-                    id: row.id,
-                    revisionOrderKey: RevisionTimestamp.orderingKey(row.revisionDate)
+        let immutableConfirmed = confirmed
+        let delta: CommittedCipherDelta = try await withPinnedEngineIfPresent(for: accountID) { runtime in
+            try await runtime.mutationCoordinator.run { [database, immutableConfirmed] () async throws -> CommittedCipherDelta in
+                guard runtime.sessionActor.matchesActiveLease(lease) else { throw VaultCoreError.locked }
+                let result = try await database.inTransaction { db -> (UInt64, [CipherRow], UInt64) in
+                    let prevRev = db.searchRequiredRevision(accountID: accountID)
+                    let applied = try db.upsertCiphersInCurrentTransaction(immutableConfirmed)
+                    let nextRev = db.searchRequiredRevision(accountID: accountID)
+                    return (prevRev, applied, nextRev)
+                }
+                runtime.mutationLedger.recordCipherUpserts(
+                    result.1.map { (id: $0.id, revisionOrderKey: RevisionTimestamp.orderingKey($0.revisionDate)) }
+                )
+                return CommittedCipherDelta(
+                    previousSearchRevision: result.0,
+                    committedSearchRevision: result.2,
+                    upsertedRows: result.1,
+                    deletedCipherIDs: []
                 )
             }
-            return CommittedCipherDelta(
-                previousSearchRevision: result.0,
-                committedSearchRevision: result.2,
-                upsertedRows: result.1,
-                deletedCipherIDs: []
-            )
         }
         let ids = confirmed.map(\.id)
         let types = confirmed.compactMap { CipherType(rawValue: $0.type) }
@@ -1147,45 +1204,46 @@ extension VaultContainer {
         skipIndexPatch: Bool = false,
         lease: AccountSessionLease? = nil
     ) async {
-        guard let runtime = existingAccountEngine(for: accountID),
-              let activeLease = lease ?? runtime.currentSessionLease(),
-              runtime.sessionActor.matchesActiveLease(activeLease) else { return }
-        await runtime.runNonThrowing { _ in
-            if !skipIndexPatch {
-                await self.patchSummaryCache(
-                    accountID: accountID,
-                    changedCipherIDs: changedCipherIDs,
-                    delta: delta,
-                    lease: activeLease
-                )
-            }
-            let targets: Set<DerivedProjectionTarget>
-            if let mutatedCipherTypes {
-                let sshEnabled = await self.sshAgentController.isEnabled
-                targets = DerivedProjectionTarget.targets(
-                    for: mutatedCipherTypes,
-                    sshAgentEnabled: sshEnabled
-                )
-            } else {
-                targets = DerivedProjectionTarget.all
-            }
-            if !targets.isEmpty {
-                if self.configuration.projectionDebounceDelay > .zero {
-                    await self.scheduleDebouncedDerivedProjections(
+        _ = await sessionRegistry.withEngineIfPresentNonThrowing(for: accountID) { runtime in
+            guard let activeLease = lease ?? runtime.currentSessionLease(),
+                  runtime.sessionActor.matchesActiveLease(activeLease) else { return }
+            await runtime.runNonThrowing { _ in
+                if !skipIndexPatch {
+                    await self.patchSummaryCache(
                         accountID: accountID,
-                        delay: self.configuration.projectionDebounceDelay,
-                        targets: targets,
-                        expectedLease: activeLease
-                    )
-                } else {
-                    await self.refreshDerivedProjections(
-                        accountID: accountID,
-                        targets: targets,
-                        expectedLease: activeLease
+                        changedCipherIDs: changedCipherIDs,
+                        delta: delta,
+                        lease: activeLease
                     )
                 }
+                let targets: Set<DerivedProjectionTarget>
+                if let mutatedCipherTypes {
+                    let sshEnabled = await self.sshAgentController.isEnabled
+                    targets = DerivedProjectionTarget.targets(
+                        for: mutatedCipherTypes,
+                        sshAgentEnabled: sshEnabled
+                    )
+                } else {
+                    targets = DerivedProjectionTarget.all
+                }
+                if !targets.isEmpty {
+                    if self.configuration.projectionDebounceDelay > .zero {
+                        await self.scheduleDebouncedDerivedProjections(
+                            accountID: accountID,
+                            delay: self.configuration.projectionDebounceDelay,
+                            targets: targets,
+                            expectedLease: activeLease
+                        )
+                    } else {
+                        await self.refreshDerivedProjections(
+                            accountID: accountID,
+                            targets: targets,
+                            expectedLease: activeLease
+                        )
+                    }
+                }
+                self.emit(.vaultChanged(accountID: accountID))
             }
-            self.emit(.vaultChanged(accountID: accountID))
         }
     }
 
@@ -1215,11 +1273,12 @@ extension VaultContainer {
         targets: Set<DerivedProjectionTarget>,
         expectedLease: AccountSessionLease? = nil
     ) async {
-        guard let runtime = existingAccountEngine(for: accountID),
-              let lease = runtime.currentSessionLease(),
-              expectedLease?.matches(lease) != false else { return }
-        let handlers = makeProjectionHandlers(lease: lease)
-        await runtime.projectionRefresher.scheduleDebounced(delay: delay, targets: targets, handlers: handlers)
+        _ = await sessionRegistry.withEngineIfPresentNonThrowing(for: accountID) { runtime in
+            guard let lease = runtime.currentSessionLease(),
+                  expectedLease?.matches(lease) != false else { return }
+            let handlers = self.makeProjectionHandlers(lease: lease)
+            await runtime.projectionRefresher.scheduleDebounced(delay: delay, targets: targets, handlers: handlers)
+        }
     }
 
     /// Runs a single-flight coalesced refresh for derived projections of `accountID`
@@ -1229,11 +1288,12 @@ extension VaultContainer {
         targets: Set<DerivedProjectionTarget>,
         expectedLease: AccountSessionLease? = nil
     ) async {
-        guard let runtime = existingAccountEngine(for: accountID),
-              let lease = runtime.currentSessionLease(),
-              expectedLease?.matches(lease) != false else { return }
-        let handlers = makeProjectionHandlers(lease: lease)
-        await runtime.projectionRefresher.refresh(targets: targets, handlers: handlers)
+        _ = await sessionRegistry.withEngineIfPresentNonThrowing(for: accountID) { runtime in
+            guard let lease = runtime.currentSessionLease(),
+                  expectedLease?.matches(lease) != false else { return }
+            let handlers = self.makeProjectionHandlers(lease: lease)
+            await runtime.projectionRefresher.refresh(targets: targets, handlers: handlers)
+        }
     }
 
     private func performSSHIdentitiesProjectionPublish(accountID: String) async -> Bool {

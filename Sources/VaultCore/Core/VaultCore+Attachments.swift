@@ -501,33 +501,34 @@ extension VaultContainer {
         mutation: @escaping @Sendable (isolated VaultDatabase, CipherRow) throws -> CipherRow?
     ) async throws -> CommittedCipherDelta {
         do {
-            guard let runtime = existingAccountEngine(for: lease.accountID) else { throw VaultCoreError.locked }
-            return try await runtime.mutationCoordinator.run { [database] () async throws -> CommittedCipherDelta in
-                try await self.requireActiveLease(lease)
-                let result = try await database.inTransaction { db -> (UInt64, CipherRow?, UInt64) in
-                    let prevRev = db.searchRequiredRevision(accountID: lease.accountID)
-                    guard let latest = try db.cipher(id: expected.id, accountID: lease.accountID),
-                          latest.id == expected.id,
-                          latest.encCipherKey == expected.encCipherKey,
-                          latest.organizationID == expected.organizationID else {
-                        throw VaultCoreError.conflict("Attachment target changed. Sync to refresh the item.")
+            return try await withPinnedEngineIfPresent(for: lease.accountID) { runtime in
+                try await runtime.mutationCoordinator.run { [database] () async throws -> CommittedCipherDelta in
+                    try await self.requireActiveLease(lease)
+                    let result = try await database.inTransaction { db -> (UInt64, CipherRow?, UInt64) in
+                        let prevRev = db.searchRequiredRevision(accountID: lease.accountID)
+                        guard let latest = try db.cipher(id: expected.id, accountID: lease.accountID),
+                              latest.id == expected.id,
+                              latest.encCipherKey == expected.encCipherKey,
+                              latest.organizationID == expected.organizationID else {
+                            throw VaultCoreError.conflict("Attachment target changed. Sync to refresh the item.")
+                        }
+                        let applied = try mutation(db, latest)
+                        let nextRev = db.searchRequiredRevision(accountID: lease.accountID)
+                        return (prevRev, applied, nextRev)
                     }
-                    let applied = try mutation(db, latest)
-                    let nextRev = db.searchRequiredRevision(accountID: lease.accountID)
-                    return (prevRev, applied, nextRev)
-                }
-                if let applied = result.1 {
-                    runtime.mutationLedger.recordCipherUpsert(
-                        id: applied.id,
-                        revisionOrderKey: RevisionTimestamp.orderingKey(applied.revisionDate)
+                    if let applied = result.1 {
+                        runtime.mutationLedger.recordCipherUpsert(
+                            id: applied.id,
+                            revisionOrderKey: RevisionTimestamp.orderingKey(applied.revisionDate)
+                        )
+                    }
+                    return CommittedCipherDelta(
+                        previousSearchRevision: result.0,
+                        committedSearchRevision: result.2,
+                        upsertedRows: result.1.map { [$0] } ?? [],
+                        deletedCipherIDs: []
                     )
                 }
-                return CommittedCipherDelta(
-                    previousSearchRevision: result.0,
-                    committedSearchRevision: result.2,
-                    upsertedRows: result.1.map { [$0] } ?? [],
-                    deletedCipherIDs: []
-                )
             }
         } catch let error as VaultCoreError {
             throw error

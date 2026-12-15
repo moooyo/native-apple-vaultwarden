@@ -33,6 +33,7 @@ extension VaultContainer {
     ) async throws -> AccountInfo {
         let sessionActor = engine.sessionActor
         let epoch = await sessionActor.setState(.unlocking)
+        var unlockedKeyringInThisAttempt = false
         do {
             let accountRow = try await requireAccountRow(accountID: accountID)
             let session = try await requireSessionRow(accountID: accountID)
@@ -72,6 +73,7 @@ extension VaultContainer {
             } catch {
                 throw VaultCoreError.map(error)
             }
+            unlockedKeyringInThisAttempt = true
 
             let stillCurrent = await sessionActor.isCurrent(epoch: epoch)
             if Task.isCancelled || !stillCurrent {
@@ -88,10 +90,12 @@ extension VaultContainer {
                 epoch: epoch
             )
         } catch {
-            if await sessionActor.isCurrent(epoch: epoch) {
-                let isStillUnlocked = await keyring.isUnlocked(accountID: accountID)
-                _ = await sessionActor.setState(isStillUnlocked ? .unlocked : .locked)
-            }
+            await rollbackFailedUnlockIfNeeded(
+                accountID: accountID,
+                engine: engine,
+                epoch: epoch,
+                unlockedKeyringInThisAttempt: unlockedKeyringInThisAttempt
+            )
             throw error
         }
     }
@@ -119,6 +123,7 @@ extension VaultContainer {
     ) async throws -> AccountInfo {
         let sessionActor = engine.sessionActor
         let epoch = await sessionActor.setState(.unlocking)
+        var unlockedKeyringInThisAttempt = false
         do {
             let accountRow = try await requireAccountRow(accountID: accountID)
             let session = try await requireSessionRow(accountID: accountID)
@@ -148,6 +153,7 @@ extension VaultContainer {
             } catch {
                 throw VaultCoreError.map(error)
             }
+            unlockedKeyringInThisAttempt = true
 
             let stillCurrent = await sessionActor.isCurrent(epoch: epoch)
             if Task.isCancelled || !stillCurrent {
@@ -163,11 +169,45 @@ extension VaultContainer {
                 epoch: epoch
             )
         } catch {
-            if await sessionActor.isCurrent(epoch: epoch) {
-                let isStillUnlocked = await keyring.isUnlocked(accountID: accountID)
-                _ = await sessionActor.setState(isStillUnlocked ? .unlocked : .locked)
-            }
+            await rollbackFailedUnlockIfNeeded(
+                accountID: accountID,
+                engine: engine,
+                epoch: epoch,
+                unlockedKeyringInThisAttempt: unlockedKeyringInThisAttempt
+            )
             throw error
+        }
+    }
+
+    private func rollbackFailedUnlockIfNeeded(
+        accountID: String,
+        engine: AccountEngine,
+        epoch: UInt64,
+        unlockedKeyringInThisAttempt: Bool
+    ) async {
+        let sessionActor = engine.sessionActor
+        if unlockedKeyringInThisAttempt {
+            if await sessionActor.isCurrent(epoch: epoch) {
+                await sessionActor.revokeLease(epoch: epoch)
+                await keyring.lock(accountID: accountID)
+                await teardownRuntimeForLock(engine: engine)
+                await authMiddleware.revoke(accountID: accountID)
+                let keepIndependentLease: Bool
+                if await autoFillAccessMode(for: accountID) == .independentBiometric {
+                    keepIndependentLease = await hasSharedKeychainBiometricUnlock(accountID: accountID)
+                } else {
+                    keepIndependentLease = false
+                }
+                if !keepIndependentLease {
+                    try? await autoFillLease.revokeIfMatching(accountID: accountID)
+                }
+                _ = await sessionActor.setState(.locked)
+            } else if sessionActor.currentLeaseSync() == nil {
+                await keyring.lock(accountID: accountID)
+            }
+        } else if await sessionActor.isCurrent(epoch: epoch) {
+            let isStillUnlocked = await keyring.isUnlocked(accountID: accountID)
+            _ = await sessionActor.setState(isStillUnlocked ? .unlocked : .locked)
         }
     }
 

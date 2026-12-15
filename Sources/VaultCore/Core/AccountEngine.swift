@@ -76,6 +76,8 @@ public actor DerivedProjectionRefresher {
 
     private let accountID: String
     private var dirtyTargets: Set<DerivedProjectionTarget> = []
+    private var targetVersions: [DerivedProjectionTarget: UInt64] = [:]
+    private var debouncedTargets: Set<DerivedProjectionTarget> = []
     private var inFlight = false
     private var needsRerun = false
     private var pendingTargets: Set<DerivedProjectionTarget> = []
@@ -89,8 +91,20 @@ public actor DerivedProjectionRefresher {
         self.accountID = accountID
     }
 
+    private func bumpVersions(for targets: Set<DerivedProjectionTarget>) {
+        for target in targets {
+            targetVersions[target] = (targetVersions[target] ?? 0) &+ 1
+        }
+    }
+
     public func markDirty(_ targets: Set<DerivedProjectionTarget>) {
+        guard !targets.isEmpty else { return }
+        bumpVersions(for: targets)
         dirtyTargets.formUnion(targets)
+        if inFlight {
+            needsRerun = true
+            pendingTargets.formUnion(targets)
+        }
     }
 
     public func pendingDirtyTargets() -> Set<DerivedProjectionTarget> {
@@ -106,6 +120,8 @@ public actor DerivedProjectionRefresher {
         activePassTask?.cancel()
         activePassTask = nil
         dirtyTargets.removeAll()
+        targetVersions.removeAll()
+        debouncedTargets.removeAll()
         pendingTargets.removeAll()
         pendingHandlers = nil
         needsRerun = false
@@ -123,7 +139,9 @@ public actor DerivedProjectionRefresher {
         targets: Set<DerivedProjectionTarget>,
         handlers: Handlers
     ) {
+        bumpVersions(for: targets)
         dirtyTargets.formUnion(targets)
+        debouncedTargets.formUnion(targets)
         guard !dirtyTargets.isEmpty else { return }
         debounceTask?.cancel()
         let scheduledGeneration = generation
@@ -136,7 +154,9 @@ public actor DerivedProjectionRefresher {
 
     private func fireDebouncedRefresh(expectedGeneration: UInt64, handlers: Handlers) async {
         guard generation == expectedGeneration else { return }
-        await refresh(targets: [], handlers: handlers)
+        let accumulated = debouncedTargets
+        debouncedTargets.removeAll()
+        await refresh(targets: accumulated, handlers: handlers)
     }
 
     /// Immediately runs a single-flight coalesced refresh for `targets` unioned with any
@@ -148,7 +168,10 @@ public actor DerivedProjectionRefresher {
     ) async {
         debounceTask?.cancel()
         debounceTask = nil
-        dirtyTargets.formUnion(targets)
+        let combinedTargets = targets.union(debouncedTargets)
+        debouncedTargets.removeAll()
+        bumpVersions(for: combinedTargets)
+        dirtyTargets.formUnion(combinedTargets)
         let requested = dirtyTargets
         guard !requested.isEmpty else { return }
 
@@ -185,10 +208,15 @@ public actor DerivedProjectionRefresher {
             for target in [DerivedProjectionTarget.autofillSnapshot, .sshIdentities, .osCredentialStore]
                 where passTargets.contains(target) {
                 guard passGeneration == generation, !Task.isCancelled else { return }
+                let startVersion = targetVersions[target] ?? 0
                 let succeeded = await activeHandlers.run(target: target, accountID: accountID)
                 guard passGeneration == generation, !Task.isCancelled else { return }
                 if succeeded {
-                    dirtyTargets.remove(target)
+                    if (targetVersions[target] ?? 0) == startVersion {
+                        dirtyTargets.remove(target)
+                    } else {
+                        needsRerun = true
+                    }
                 }
             }
 

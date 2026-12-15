@@ -458,6 +458,14 @@ extension VaultDatabase {
         }
     }
 
+    /// Atomically removes all persisted published credential identities across every account.
+    public func clearAllPublishedCredentialIdentities() throws {
+        try transaction {
+            let stmt = try prepareWrite("DELETE FROM published_credential_identities;")
+            try stmt.stepDone()
+        }
+    }
+
     static func fetchAllPublishedCredentialIdentities(
         prepare: (String) throws -> SQLiteStatement
     ) throws -> [String: Set<PublishedCredentialIdentity>] {

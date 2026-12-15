@@ -212,8 +212,11 @@ actor SSHAgentController {
         host: any SSHAgentHostDelegate
     ) async -> Bool {
         guard let lease = host.currentLeaseSync(for: accountID),
-              await keyring.isUnlocked(accountID: accountID),
-              let activeCiphers = try? await database.ciphers(accountID: accountID, scope: .active) else {
+              await keyring.isUnlocked(accountID: accountID) else {
+            return false
+        }
+        let startRevision = await database.searchRequiredRevision(accountID: accountID)
+        guard let activeCiphers = try? await database.ciphers(accountID: accountID, scope: .active) else {
             return false
         }
 
@@ -275,6 +278,10 @@ actor SSHAgentController {
         do {
             guard host.currentLeaseSync(for: accountID)?.matches(lease) == true else { return false }
             return try await database.inTransaction { [entries] db in
+                guard host.currentLeaseSync(for: accountID)?.matches(lease) == true,
+                      db.searchRequiredRevision(accountID: accountID) == startRevision else {
+                    return false
+                }
                 try db.replaceSSHPublicIdentities(entries, accountID: accountID)
                 return true
             }

@@ -2028,4 +2028,529 @@ struct DeterministicSimulationTests {
         #expect(passCancelled.withLock { $0 } == true)
         #expect(await refresher.pendingDirtyTargets().isEmpty)
     }
+
+    // MARK: - DST-13 (C2): Post-Sign-Out SyncEngine.pull Cannot Resurrect Account or Ciphers
+
+    @Test("DST-13: Post-sign-out SyncEngine.pull cannot resurrect signed-out account or ciphers even if api.sync() returns after signOut")
+    func postSignOutSyncPullCannotResurrectVaultDST() async throws {
+        actor PausedPullAPI: VaultSyncAPI {
+            private let onSync: @Sendable (String, AccountSessionLease, Bool) async throws -> SyncResponse
+            init(onSync: @escaping @Sendable (String, AccountSessionLease, Bool) async throws -> SyncResponse) {
+                self.onSync = onSync
+            }
+            func revisionDate(accountID: String, lease: AccountSessionLease) async throws -> RevisionDateResponse {
+                RevisionDateResponse(milliseconds: 1_767_225_600_000)
+            }
+            func sync(accountID: String, lease: AccountSessionLease, excludeDomains: Bool) async throws -> SyncResponse {
+                try await onSync(accountID, lease, excludeDomains)
+            }
+        }
+
+        let harness = try VaultCoreTestHarness()
+        defer { harness.cleanup() }
+
+        let fixture = try harness.server.addAccount(
+            email: "dst13-signout@example.test",
+            password: "DST13SignOutPassword!2026",
+            kdfParameters: .pbkdf2(iterations: 5_000)
+        )
+        guard case .authenticated(let info) = try await harness.container.signIn(
+            LoginRequest(serverURL: harness.server.baseURLString, email: fixture.email, password: fixture.password)
+        ) else {
+            Issue.record("Expected authenticated sign-in for DST-13")
+            return
+        }
+
+        let accountID = info.id
+        let lease = try await harness.container.activeLease(for: accountID)
+        let runtime = harness.container.accountEngine(for: accountID)
+        let remoteSubject = try await harness.database.remoteUserID(for: accountID)
+        let storedAccount = try #require(try await harness.database.account(id: accountID))
+        let storedEncKey = try EncString(parsing: try #require(storedAccount.encUserKey))
+        let encName = try await harness.keyring.encryptString("Zombie Cipher", accountID: accountID)
+
+        let pullEntered = AsyncStream<Void>.makeStream()
+        let releasePull = AsyncStream<Void>.makeStream()
+
+        let pausedAPI = PausedPullAPI { _, _, _ in
+            pullEntered.continuation.yield()
+            for await _ in releasePull.stream { break }
+            let json = try JSONSerialization.data(withJSONObject: [
+                "Id": "zombie-cipher-1",
+                "Type": CipherType.login.rawValue,
+                "Name": encName.stringValue,
+                "RevisionDate": "2026-12-16T00:00:00Z",
+            ])
+            let cipher = try BitwardenJSON.decoder().decode(CipherResponse.self, from: json)
+            return SyncResponse(
+                profile: ProfileResponse(id: remoteSubject, email: fixture.email, key: storedEncKey),
+                ciphers: [cipher],
+                folders: []
+            )
+        }
+
+        // Construct a SyncEngine sharing the exact production localCommitGate, mutationLedger, and sessionValidator.
+        let syncEngine = SyncEngine(
+            api: pausedAPI,
+            database: harness.database,
+            keyring: harness.keyring,
+            mutationCoordinator: runtime.localCommitGate,
+            mutationLedger: runtime.mutationLedger,
+            publishIdentitiesOnPull: false,
+            boundSubject: remoteSubject,
+            accountID: accountID,
+            hostGate: runtime.syncGate,
+            supervisor: runtime.syncSupervisor,
+            sessionValidator: { [container = harness.container] candidate in
+                await container.isLeaseActive(candidate)
+            }
+        )
+
+        let pullTask = Task {
+            try await syncEngine.pull(accountID: accountID, lease: lease, forceFullSync: true)
+        }
+        for await _ in pullEntered.stream { break }
+
+        // Sign out while api.sync() is paused in flight.
+        try await harness.container.signOut(accountID: accountID)
+
+        // Now allow the stale api.sync() response to arrive and attempt commit.
+        releasePull.continuation.yield()
+        releasePull.continuation.finish()
+
+        do {
+            _ = try await pullTask.value
+            Issue.record("Expected stale post-sign-out pull to fail closed")
+        } catch let error as VaultCoreError {
+            #expect(error == .locked)
+        } catch is CancellationError {
+            // Also acceptable fail-closed outcome.
+        }
+
+        // Verify ZERO resurrection in SQLCipher!
+        #expect(try await harness.database.account(id: accountID) == nil)
+        #expect(try await harness.database.session(accountID: accountID) == nil)
+        #expect(try await harness.database.allCiphers(accountID: accountID).isEmpty)
+
+        // Part B: Verify AccountMutationLedger.delta(since:) returns nil after reset().
+        let ledger = AccountMutationLedger()
+        let token = ledger.beginPull()
+        #expect(ledger.delta(since: token) != nil)
+        ledger.reset()
+        #expect(ledger.delta(since: token) == nil)
+    }
+
+    // MARK: - DST-14 (C3 & H14): clearAccount OS Failure & Cold-Launch removeTemporaryIdentities
+
+    @Test("DST-14: clearAccount(A) under OS store failure drops A from memory so publish(B) never resurrects A, and cold-launch removeTemporaryIdentities preserves sibling accounts")
+    func multiAccountClearFailureAndColdLaunchTempRemovalDST() async throws {
+        // Part A (C3): clearAccount(A) when OS store returns false removes A from identitiesByAccount.
+        actor ToggleableOSPublisher: CredentialIdentityPublishing {
+            var shouldFail = false
+            var replaceAllCalls: [[PublishedCredentialIdentity]] = []
+            var liveStore: Set<PublishedCredentialIdentity> = []
+
+            func setFail(_ value: Bool) { shouldFail = value }
+
+            func replaceAll(_ identities: [PublishedCredentialIdentity]) async {
+                _ = await replaceAllReturningSuccess(identities)
+            }
+            func applyIncremental(add: [PublishedCredentialIdentity], remove: [PublishedCredentialIdentity]) async {
+                _ = await applyIncrementalReturningSuccess(add: add, remove: remove)
+            }
+            func removeAll() async {
+                _ = await removeAllReturningSuccess()
+            }
+            func replaceAllReturningSuccess(_ identities: [PublishedCredentialIdentity]) async -> Bool {
+                replaceAllCalls.append(identities)
+                guard !shouldFail else { return false }
+                liveStore = Set(identities)
+                return true
+            }
+            func applyIncrementalReturningSuccess(
+                add: [PublishedCredentialIdentity],
+                remove: [PublishedCredentialIdentity]
+            ) async -> Bool {
+                guard !shouldFail else { return false }
+                liveStore.subtract(remove)
+                liveStore.formUnion(add)
+                return true
+            }
+            func removeAllReturningSuccess() async -> Bool {
+                guard !shouldFail else { return false }
+                liveStore.removeAll()
+                return true
+            }
+        }
+
+        let idA = PublishedCredentialIdentity(recordIdentifier: "rec-a", kind: .password, serviceIdentifier: "a.example", user: "alice")
+        let idB1 = PublishedCredentialIdentity(recordIdentifier: "rec-b1", kind: .password, serviceIdentifier: "b1.example", user: "bob")
+        let idB2 = PublishedCredentialIdentity(recordIdentifier: "rec-b2", kind: .password, serviceIdentifier: "b2.example", user: "bob")
+        let tempID = PublishedCredentialIdentity(recordIdentifier: "rec-temp", kind: .passkey, serviceIdentifier: "temp.example", user: "temp", rpID: "temp.example", credentialID: Data([1, 2, 3]), userHandle: Data([4, 5, 6]))
+
+        let osPub = ToggleableOSPublisher()
+        let persisted = OSAllocatedUnfairLock<[String: Set<PublishedCredentialIdentity>]>(initialState: [:])
+        let coordinator = MultiAccountIdentityCoordinator(
+            underlying: osPub,
+            coldLaunchSeedProvider: { persisted.withLock { $0 } },
+            onAccountIdentitiesCommitted: { acct, set, _ in persisted.withLock { $0[acct] = set } },
+            onAccountIdentitiesCleared: { acct in persisted.withLock { _ = $0.removeValue(forKey: acct) } },
+            onAllIdentitiesCleared: { persisted.withLock { $0.removeAll() } }
+        )
+
+        #expect(await coordinator.replaceAccount("acct-A", with: [idA]) == true)
+        #expect(await coordinator.replaceAccount("acct-B", with: [idB1]) == true)
+        #expect(await osPub.liveStore == [idA, idB1])
+
+        // Simulate OS AutoFill disabled / failing during sign-out of Account A.
+        await osPub.setFail(true)
+        let clearedOK = await coordinator.clearAccountReturningSuccess("acct-A")
+        #expect(clearedOK == false)
+        // A MUST already be evicted from tracked in-memory state and hasInitializedStore reset!
+        #expect(await coordinator.publishedIdentities(for: "acct-A").isEmpty)
+        #expect(await coordinator.isStoreInitializedForTesting == false)
+
+        // When OS store recovers and Account B publishes, reconcile via replaceAll containing ONLY B (NEVER A!).
+        await osPub.setFail(false)
+        let replaceBefore = await osPub.replaceAllCalls.count
+        #expect(await coordinator.replaceAccount("acct-B", with: [idB1, idB2]) == true)
+        #expect(await osPub.replaceAllCalls.count == replaceBefore + 1)
+        #expect(await osPub.liveStore == [idB1, idB2])
+        #expect(!(await osPub.liveStore.contains(idA)), "Signed-out Account A must NEVER be resurrected")
+
+        // Part B (H14): Cold-launch removeTemporaryIdentities with supportsIncrementalUpdates == false
+        // must reconcile via replaceAll preserving sibling accounts instead of wiping OS store to [].
+        actor NonIncrementalStoreClient: ASCredentialStoreClient {
+            var replacePayloads: [[PublishedCredentialIdentity]] = []
+            var liveStore: Set<PublishedCredentialIdentity> = []
+
+            func state() async -> ASCredentialStoreState {
+                ASCredentialStoreState(isEnabled: true, supportsIncrementalUpdates: false)
+            }
+            func replaceCredentialIdentities(_ identities: [PublishedCredentialIdentity]) async throws -> Int {
+                replacePayloads.append(identities)
+                liveStore = Set(identities)
+                return identities.count
+            }
+            func saveCredentialIdentities(_ identities: [PublishedCredentialIdentity]) async throws -> Int {
+                liveStore.formUnion(identities)
+                return identities.count
+            }
+            func removeCredentialIdentities(_ identities: [PublishedCredentialIdentity]) async throws -> Int {
+                liveStore.subtract(identities)
+                return identities.count
+            }
+            func removeAllCredentialIdentities() async throws {
+                liveStore.removeAll()
+            }
+        }
+
+        let storeClient = NonIncrementalStoreClient()
+        let realPublisher = ASCredentialIdentityPublisher(storeClient: storeClient)
+        let coldCoordinator = MultiAccountIdentityCoordinator(
+            underlying: realPublisher,
+            coldLaunchSeedProvider: { ["acct-B": [idB1]] }
+        )
+
+        #expect(await coldCoordinator.isStoreInitializedForTesting == false)
+        await coldCoordinator.removeTemporaryIdentities([tempID])
+        #expect(await coldCoordinator.isStoreInitializedForTesting == true)
+        #expect(await storeClient.liveStore == [idB1], "Cold-launch removeTemporaryIdentities must preserve sibling account B")
+        #expect(await storeClient.replacePayloads.last == [idB1])
+    }
+
+    // MARK: - DST-15 (H13): DerivedProjectionRefresher Preserves Concurrent markDirty & scheduleDebounced
+
+    @Test("DST-15: DerivedProjectionRefresher never drops markDirty or scheduleDebounced arriving during an in-flight pass")
+    func derivedProjectionRefresherConcurrentDirtyAndDebouncedRerunDST() async throws {
+        // Part A: markDirty arriving mid-pass triggers a trailing rerun.
+        do {
+            let refresher = DerivedProjectionRefresher(accountID: "acct-h13-dirty")
+            let pass1Entered = AsyncStream<Void>.makeStream()
+            let pass1Release = AsyncStream<Void>.makeStream()
+            let runCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+            let handlers = DerivedProjectionRefresher.Handlers(
+                publishAutoFillSnapshot: { _ in
+                    let callNumber = runCount.withLock { c -> Int in
+                        c += 1
+                        return c
+                    }
+                    if callNumber == 1 {
+                        pass1Entered.continuation.yield()
+                        for await _ in pass1Release.stream { break }
+                    }
+                    return true
+                },
+                publishSSHIdentities: { _ in true },
+                publishOSCredentialStore: { _ in true }
+            )
+
+            let task = Task {
+                await refresher.refresh(targets: [.autofillSnapshot], handlers: handlers)
+            }
+            for await _ in pass1Entered.stream { break }
+
+            // Mark the exact in-flight target dirty again before pass 1 finishes.
+            await refresher.markDirty([.autofillSnapshot])
+            pass1Release.continuation.yield()
+            pass1Release.continuation.finish()
+
+            await task.value
+            #expect(runCount.withLock { $0 } == 2, "markDirty during in-flight pass must trigger trailing rerun")
+            #expect(await refresher.pendingDirtyTargets().isEmpty)
+        }
+
+        // Part B: scheduleDebounced arriving mid-pass is never silently dropped when pass 1 completes.
+        do {
+            let refresher = DerivedProjectionRefresher(accountID: "acct-h13-debounce")
+            let pass1Entered = AsyncStream<Void>.makeStream()
+            let pass1Release = AsyncStream<Void>.makeStream()
+            let runCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+            let handlers = DerivedProjectionRefresher.Handlers(
+                publishAutoFillSnapshot: { _ in
+                    let callNumber = runCount.withLock { c -> Int in
+                        c += 1
+                        return c
+                    }
+                    if callNumber == 1 {
+                        pass1Entered.continuation.yield()
+                        for await _ in pass1Release.stream { break }
+                    }
+                    return true
+                },
+                publishSSHIdentities: { _ in true },
+                publishOSCredentialStore: { _ in true }
+            )
+
+            let task = Task {
+                await refresher.refresh(targets: [.autofillSnapshot], handlers: handlers)
+            }
+            for await _ in pass1Entered.stream { break }
+
+            await refresher.scheduleDebounced(
+                delay: .milliseconds(25),
+                targets: [.autofillSnapshot],
+                handlers: handlers
+            )
+            pass1Release.continuation.yield()
+            pass1Release.continuation.finish()
+
+            await task.value
+            try await Task.sleep(for: .milliseconds(60))
+            #expect(runCount.withLock { $0 } >= 2, "scheduleDebounced during in-flight pass must never be dropped")
+            #expect(await refresher.pendingDirtyTargets().isEmpty)
+        }
+    }
+
+    // MARK: - DST-16 (H10 & H12): recordUse Doesn't Suppress Server Deletes, deleteFolder Clears Stale folderID, Untracked Writes Detected
+
+    @Test("DST-16: SyncEngine.pull handles concurrent recordUse without false-positive delete suppression, detaches stale folderID on concurrent deleteFolder, and detects combined ledgered+untracked writes")
+    func syncPullRecordUseDeleteFolderAndUntrackedDetectionDST() async throws {
+        actor PausedSyncAPI: VaultSyncAPI {
+            private let onSync: @Sendable (String, AccountSessionLease, Bool) async throws -> SyncResponse
+            init(onSync: @escaping @Sendable (String, AccountSessionLease, Bool) async throws -> SyncResponse) {
+                self.onSync = onSync
+            }
+            func revisionDate(accountID: String, lease: AccountSessionLease) async throws -> RevisionDateResponse {
+                RevisionDateResponse(milliseconds: 1_767_225_600_000)
+            }
+            func sync(accountID: String, lease: AccountSessionLease, excludeDomains: Bool) async throws -> SyncResponse {
+                try await onSync(accountID, lease, excludeDomains)
+            }
+        }
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dst16-pull-\(UUID().uuidString.lowercased())", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let db = try VaultDatabase(
+            databaseURL: dir.appendingPathComponent("vault.sqlite"),
+            passphrase: Data(repeating: 0x76, count: 32),
+            mode: .readWrite
+        )
+        let keyring = VaultKeyring()
+        let userKey = try SymmetricCryptoKey.random()
+        defer { userKey.erase() }
+        let wrapKey = try SymmetricCryptoKey.random()
+        defer { wrapKey.erase() }
+        let protectedUserKey = try SymmetricCrypto.encrypt(try userKey.withLiveCombinedBytes { Data($0) }, using: wrapKey)
+
+        let accountID = "acct-dst16"
+        let lease = AccountSessionLease(accountID: accountID, sessionID: UUID(), generation: 1)
+        try await keyring.unlock(accountID: accountID, userKey: userKey)
+        try await db.upsertAccount(AccountRow(id: accountID, email: "dst16@example.com", encUserKey: protectedUserKey.stringValue))
+        try await db.upsertSession(AccountSessionRow(accountID: accountID, sessionID: lease.sessionID))
+
+        let t1 = "2026-12-16T01:00:00.0000001Z"
+        let t2 = "2026-12-16T01:00:00.0000002Z"
+        let encKeep = try SymmetricCrypto.encrypt("Keep Item", using: userKey)
+        let encServerDel = try SymmetricCrypto.encrypt("Server Deleted", using: userKey)
+        let encFolder = try SymmetricCrypto.encrypt("Folder To Delete", using: userKey)
+        let profile = ProfileResponse(id: accountID, email: "dst16@example.com", key: protectedUserKey)
+
+        @Sendable func makeCipherResponse(id: String, name: EncString, rev: String, folderID: String? = nil) throws -> CipherResponse {
+            var dict: [String: Any] = [
+                "Id": id,
+                "Type": CipherType.login.rawValue,
+                "Name": name.stringValue,
+                "RevisionDate": rev,
+            ]
+            if let folderID { dict["FolderId"] = folderID }
+            let json = try JSONSerialization.data(withJSONObject: dict)
+            return try BitwardenJSON.decoder().decode(CipherResponse.self, from: json)
+        }
+
+        // Part A: Concurrent recordUse + concurrent deleteFolder during pull.
+        try await db.upsertFolders([
+            FolderRow(id: "f-del", accountID: accountID, encName: encFolder.stringValue, revisionDate: t1)
+        ])
+        try await db.upsertCiphers([
+            CipherRow(id: "c-keep", accountID: accountID, type: 1, folderID: "f-del", revisionDate: t1, creationDate: t1, encName: encKeep.stringValue),
+            CipherRow(id: "c-server-del", accountID: accountID, type: 1, revisionDate: t1, creationDate: t1, encName: encServerDel.stringValue),
+        ])
+
+        let enteredA = AsyncStream<Void>.makeStream()
+        let releaseA = AsyncStream<Void>.makeStream()
+        let apiA = PausedSyncAPI { _, _, _ in
+            enteredA.continuation.yield()
+            for await _ in releaseA.stream { break }
+            return SyncResponse(
+                profile: profile,
+                ciphers: [try makeCipherResponse(id: "c-keep", name: encKeep, rev: t2, folderID: "f-del")],
+                folders: [FolderResponse(id: "f-del", name: encFolder, revisionDate: BitwardenJSON.parseISO8601Date(t1)!)]
+            )
+        }
+
+        let gateA = VaultMutationCoordinator()
+        let ledgerA = AccountMutationLedger()
+        let engineA = SyncEngine(
+            api: apiA,
+            database: db,
+            keyring: keyring,
+            mutationCoordinator: gateA,
+            mutationLedger: ledgerA,
+            publishIdentitiesOnPull: false,
+            boundSubject: accountID,
+            accountID: accountID
+        )
+
+        let taskA = Task {
+            try await engineA.syncIfNeeded(accountID: accountID, lease: lease, forceFullSync: true)
+        }
+        for await _ in enteredA.stream { break }
+
+        // 1. Concurrent recordUse (bumps currentRevision with affectsSearch: false).
+        try await db.recordUse(of: "c-keep", accountID: accountID, context: "autofill")
+
+        // 2. Concurrent deleteFolder (detaches c-keep and records folderDelete in ledger).
+        try await gateA.run {
+            let didBump = try await db.inTransaction { db -> Bool in
+                let prev = db.searchRequiredRevision(accountID: accountID)
+                try db.deleteFolderInCurrentTransaction(id: "f-del", accountID: accountID, requireExisting: false)
+                return db.searchRequiredRevision(accountID: accountID) != prev
+            }
+            ledgerA.recordFolderDelete(id: "f-del", countsAsCommit: didBump)
+        }
+
+        releaseA.continuation.yield()
+        releaseA.continuation.finish()
+        let outcomeA = try await taskA.value
+
+        // Genuine server deletion of c-server-del MUST execute (recordUse must NOT cause false positive)!
+        #expect(outcomeA.deletedCiphers == 1)
+        #expect(try await db.cipher(id: "c-server-del", accountID: accountID) == nil)
+        // f-del must NOT be resurrected, AND c-keep must NOT be re-attached to deleted f-del!
+        #expect(try await db.folder(id: "f-del", accountID: accountID) == nil)
+        let keptAfterA = try #require(try await db.cipher(id: "c-keep", accountID: accountID))
+        #expect(keptAfterA.folderID == nil, "Stale pull row must have folderID cleared for concurrently deleted folder")
+
+        // Part B: Combined ledgered mutation + untracked direct DB write MUST detect hadUntrackedDBMutation
+        // and suppress omission deletes (fixing the old false negative).
+        try await db.upsertCiphers([
+            CipherRow(id: "c-untracked-target", accountID: accountID, type: 1, revisionDate: t1, creationDate: t1, encName: encServerDel.stringValue)
+        ])
+        let enteredB = AsyncStream<Void>.makeStream()
+        let releaseB = AsyncStream<Void>.makeStream()
+        let apiB = PausedSyncAPI { _, _, _ in
+            enteredB.continuation.yield()
+            for await _ in releaseB.stream { break }
+            return SyncResponse(
+                profile: profile,
+                ciphers: [try makeCipherResponse(id: "c-keep", name: encKeep, rev: t2)],
+                folders: []
+            )
+        }
+        let engineB = SyncEngine(
+            api: apiB,
+            database: db,
+            keyring: keyring,
+            mutationCoordinator: gateA,
+            mutationLedger: ledgerA,
+            publishIdentitiesOnPull: false,
+            boundSubject: accountID,
+            accountID: accountID
+        )
+        let taskB = Task {
+            try await engineB.syncIfNeeded(accountID: accountID, lease: lease, forceFullSync: true)
+        }
+        for await _ in enteredB.stream { break }
+
+        // One ledgered write...
+        try await gateA.run {
+            let applied = try await db.inTransaction { db in
+                try db.upsertCiphersInCurrentTransaction([
+                    CipherRow(id: "c-ledgered", accountID: accountID, type: 1, revisionDate: t2, creationDate: t2, encName: encKeep.stringValue)
+                ])
+            }
+            for row in applied {
+                ledgerA.recordCipherUpsert(id: row.id, revisionOrderKey: RevisionTimestamp.orderingKey(row.revisionDate))
+            }
+        }
+        // ...PLUS one untracked direct DB write bypassing the ledger!
+        try await db.upsertCiphers([
+            CipherRow(id: "c-untracked-new", accountID: accountID, type: 1, revisionDate: t2, creationDate: t2, encName: encKeep.stringValue)
+        ])
+
+        releaseB.continuation.yield()
+        releaseB.continuation.finish()
+        let outcomeB = try await taskB.value
+
+        #expect(outcomeB.deletedCiphers == 0, "Combined ledgered + untracked DB writes must suppress omission deletes")
+        #expect(try await db.cipher(id: "c-untracked-new", accountID: accountID) != nil)
+        #expect(try await db.cipher(id: "c-untracked-target", accountID: accountID) != nil)
+
+        try await db.suspendAndClose()
+    }
+
+    // MARK: - DST-17 (C4 & M1): Zero Unpinned Registry Leaks & SQLiteReadPool Open-Transaction Recovery
+
+    @Test("DST-17: Read-only container helpers never leak unpinned AccountEngine entries, and SQLiteReadPool rolls back dangling reader transactions")
+    func unpinnedRegistryLeakPreventionAndReadPoolRecoveryDST() async throws {
+        let harness = try VaultCoreTestHarness()
+        defer { harness.cleanup() }
+
+        let unknownID = "acct-never-signed-in"
+        #expect(harness.container.hasAccountRuntime(accountID: unknownID) == false)
+        _ = await harness.container.autoFillAccessMode(for: unknownID)
+        await harness.container.invalidateMetadataCache(accountID: unknownID)
+        await harness.container.invalidateSummaryCache(accountID: unknownID)
+        _ = await harness.container.masterPasswordUnlockGeneration(for: unknownID)
+        _ = await harness.container.projectionRefresher(for: unknownID).pendingDirtyTargets()
+        #expect(harness.container.hasAccountRuntime(accountID: unknownID) == false, "Read-only helpers must never lazily leak unpinned AccountEngine entries")
+        #expect(harness.container.sessionRegistry.debugSnapshot().entryCount == 0)
+
+        // Verify SQLiteReadPool recovers a reader connection left inside an uncommitted BEGIN transaction.
+        try await harness.database.debugWithReader { conn in
+            try conn.exec("BEGIN DEFERRED TRANSACTION;")
+            // Intentionally return without COMMIT/ROLLBACK to exercise release(_:) rollback recovery.
+        }
+        // Subsequent consistent reads on every reader slot must succeed cleanly without "cannot start a transaction within a transaction".
+        for _ in 0..<8 {
+            _ = try await harness.database.allAccounts()
+            _ = try await harness.database.exportSourceRows(accountID: unknownID)
+        }
+    }
 }

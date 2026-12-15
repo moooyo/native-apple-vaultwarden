@@ -30,17 +30,18 @@ extension VaultContainer {
             encName: response.name.stringValue,
             revisionDate: response.revision.rawValue
         )
-        guard let runtime = existingAccountEngine(for: accountID) else { throw VaultCoreError.locked }
-        try await runtime.mutationCoordinator.run { [database] in
-            try await self.requireActiveLease(lease)
-            let applied = try await database.inTransaction { db in
-                try db.upsertFoldersInCurrentTransaction([row])
-            }
-            for folder in applied {
-                runtime.mutationLedger.recordFolderUpsert(
-                    id: folder.id,
-                    revisionOrderKey: RevisionTimestamp.orderingKey(folder.revisionDate)
-                )
+        try await withPinnedEngineIfPresent(for: accountID) { runtime in
+            try await runtime.mutationCoordinator.run { [database] in
+                try await self.requireActiveLease(lease)
+                let applied = try await database.inTransaction { db in
+                    try db.upsertFoldersInCurrentTransaction([row])
+                }
+                for folder in applied {
+                    runtime.mutationLedger.recordFolderUpsert(
+                        id: folder.id,
+                        revisionOrderKey: RevisionTimestamp.orderingKey(folder.revisionDate)
+                    )
+                }
             }
         }
         await invalidateMetadataCache(accountID: accountID)
@@ -86,17 +87,18 @@ extension VaultContainer {
             encName: response.name.stringValue,
             revisionDate: response.revision.rawValue
         )
-        guard let runtime = existingAccountEngine(for: accountID) else { throw VaultCoreError.locked }
-        try await runtime.mutationCoordinator.run { [database] in
-            try await self.requireActiveLease(lease)
-            let applied = try await database.inTransaction { db in
-                try db.upsertFoldersInCurrentTransaction([row])
-            }
-            for folder in applied {
-                runtime.mutationLedger.recordFolderUpsert(
-                    id: folder.id,
-                    revisionOrderKey: RevisionTimestamp.orderingKey(folder.revisionDate)
-                )
+        try await withPinnedEngineIfPresent(for: accountID) { runtime in
+            try await runtime.mutationCoordinator.run { [database] in
+                try await self.requireActiveLease(lease)
+                let applied = try await database.inTransaction { db in
+                    try db.upsertFoldersInCurrentTransaction([row])
+                }
+                for folder in applied {
+                    runtime.mutationLedger.recordFolderUpsert(
+                        id: folder.id,
+                        revisionOrderKey: RevisionTimestamp.orderingKey(folder.revisionDate)
+                    )
+                }
             }
         }
         await invalidateMetadataCache(accountID: accountID)
@@ -123,13 +125,16 @@ extension VaultContainer {
             throw VaultCoreError.map(error)
         }
 
-        guard let runtime = existingAccountEngine(for: accountID) else { throw VaultCoreError.locked }
-        try await runtime.mutationCoordinator.run { [database] in
-            try await self.requireActiveLease(lease)
-            try await database.inTransaction { db in
-                try db.deleteFolderInCurrentTransaction(id: folderID, accountID: accountID, requireExisting: false)
+        try await withPinnedEngineIfPresent(for: accountID) { runtime in
+            try await runtime.mutationCoordinator.run { [database] in
+                try await self.requireActiveLease(lease)
+                let didBump = try await database.inTransaction { db -> Bool in
+                    let prev = db.searchRequiredRevision(accountID: accountID)
+                    try db.deleteFolderInCurrentTransaction(id: folderID, accountID: accountID, requireExisting: false)
+                    return db.searchRequiredRevision(accountID: accountID) != prev
+                }
+                runtime.mutationLedger.recordFolderDelete(id: folderID, countsAsCommit: didBump)
             }
-            runtime.mutationLedger.recordFolderDelete(id: folderID)
         }
         await invalidateMetadataCache(accountID: accountID)
         emit(.vaultChanged(accountID: accountID))

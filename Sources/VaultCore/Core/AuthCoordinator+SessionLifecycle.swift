@@ -18,6 +18,7 @@ extension VaultContainer {
         epoch: UInt64
     ) async throws {
         let sessionActor = engine.sessionActor
+        let commitGate = engine.localCommitGate
         await sessionActor.revokeLease(epoch: epoch)
         _ = await sessionActor.setState(.locking)
         let wasActive = (try? await database.activeSession()?.accountID) == accountID
@@ -46,16 +47,18 @@ extension VaultContainer {
         await resetAutoFillAccessModeOnSignOut(for: accountID)
 
         do {
-            try await database.inTransaction { db in
-                guard try db.removeSession(accountID: accountID) else { throw VaultStorageError.notFound }
-                try db.clearPublishedCredentialIdentities(accountID: accountID)
-                try db.deleteAccount(id: accountID)
-                let prefs = try db.prepareWrite("DELETE FROM app_preference WHERE key IN (?, ?);")
-                try prefs.bind(Self.autoFillAccessModePreferenceKey(for: accountID), at: 1)
-                try prefs.bind(Self.homelabConfigPreferenceKey(for: accountID), at: 2)
-                try prefs.stepDone()
+            try await commitGate.run { [self] in
+                try await database.inTransaction { db in
+                    guard try db.removeSession(accountID: accountID) else { throw VaultStorageError.notFound }
+                    try db.clearPublishedCredentialIdentities(accountID: accountID)
+                    try db.deleteAccount(id: accountID)
+                    let prefs = try db.prepareWrite("DELETE FROM app_preference WHERE key IN (?, ?);")
+                    try prefs.bind(Self.autoFillAccessModePreferenceKey(for: accountID), at: 1)
+                    try prefs.bind(Self.homelabConfigPreferenceKey(for: accountID), at: 2)
+                    try prefs.stepDone()
+                }
+                await database.clearCommittedRevision(accountID: accountID)
             }
-            await database.clearCommittedRevision(accountID: accountID)
         } catch VaultStorageError.notFound {
             _ = await sessionActor.setState(.signedOut)
             throw VaultCoreError.accountNotFound
@@ -268,8 +271,8 @@ extension VaultContainer {
         epoch: UInt64
     ) async throws -> AccountInfo {
         let sessionActor = engine.sessionActor
-        guard await sessionActor.isCurrent(epoch: epoch) else {
-            throw VaultCoreError.locked
+        guard !Task.isCancelled, await sessionActor.isCurrent(epoch: epoch) else {
+            throw Task.isCancelled ? CancellationError() : VaultCoreError.locked
         }
 
         let lease = AccountSessionLease(
@@ -279,19 +282,22 @@ extension VaultContainer {
             issuedAt: now()
         )
         await refreshProviderPolicy()
+        guard !Task.isCancelled, await sessionActor.isCurrent(epoch: epoch) else {
+            throw Task.isCancelled ? CancellationError() : VaultCoreError.locked
+        }
         try await sessionActor.installLease(lease, epoch: epoch)
         await engine.clearInMemoryIndex()
         await authMiddleware.registerLease(accountID: accountRow.id, lease: lease)
 
-        guard await sessionActor.isCurrent(epoch: epoch) else {
-            throw VaultCoreError.locked
+        guard !Task.isCancelled, await sessionActor.isCurrent(epoch: epoch) else {
+            throw Task.isCancelled ? CancellationError() : VaultCoreError.locked
         }
 
         await invalidateSummaryCache(accountID: accountRow.id)
         _ = try? await writeOnlyBox.ensureKeyPair(accountID: accountRow.id, keyring: keyring)
 
-        guard await sessionActor.isCurrent(epoch: epoch) else {
-            throw VaultCoreError.locked
+        guard !Task.isCancelled, await sessionActor.isCurrent(epoch: epoch) else {
+            throw Task.isCancelled ? CancellationError() : VaultCoreError.locked
         }
 
         var unlockTargets: Set<DerivedProjectionTarget> = [.osCredentialStore]
@@ -306,8 +312,8 @@ extension VaultContainer {
             targets: unlockTargets
         )
 
-        guard await sessionActor.isCurrent(epoch: epoch) else {
-            throw VaultCoreError.locked
+        guard !Task.isCancelled, await sessionActor.isCurrent(epoch: epoch) else {
+            throw Task.isCancelled ? CancellationError() : VaultCoreError.locked
         }
 
         try? await publishAutoFillLeaseIfAvailable(
@@ -315,29 +321,42 @@ extension VaultContainer {
             sessionID: session.sessionID,
             setAsActive: session.isActive
         )
-        guard await sessionActor.isCurrent(epoch: epoch) else {
+        guard !Task.isCancelled, await sessionActor.isCurrent(epoch: epoch) else {
             try? await autoFillLease.revokeIfMatching(
                 accountID: accountRow.id,
                 sessionID: session.sessionID
             )
-            throw VaultCoreError.locked
+            throw Task.isCancelled ? CancellationError() : VaultCoreError.locked
         }
 
-        guard await sessionActor.isCurrent(epoch: epoch) else {
+        let info = try await buildAccountInfo(accountRow: accountRow, sessionRow: session)
+
+        guard !Task.isCancelled, await sessionActor.isCurrent(epoch: epoch) else {
             try? await autoFillLease.revokeIfMatching(
                 accountID: accountRow.id,
                 sessionID: session.sessionID
             )
-            throw VaultCoreError.locked
+            throw Task.isCancelled ? CancellationError() : VaultCoreError.locked
         }
 
         let unlockedEpoch = await sessionActor.setState(.unlocked)
-        guard await sessionActor.isCurrent(epoch: unlockedEpoch) else {
-            throw VaultCoreError.locked
+        guard !Task.isCancelled, await sessionActor.isCurrent(epoch: unlockedEpoch) else {
+            if await sessionActor.isCurrent(epoch: unlockedEpoch) {
+                await sessionActor.revokeLease(epoch: unlockedEpoch)
+                await keyring.lock(accountID: accountRow.id)
+                await teardownRuntimeForLock(engine: engine)
+                await authMiddleware.revoke(accountID: accountRow.id)
+                try? await autoFillLease.revokeIfMatching(
+                    accountID: accountRow.id,
+                    sessionID: session.sessionID
+                )
+                _ = await sessionActor.setState(.locked)
+            }
+            throw Task.isCancelled ? CancellationError() : VaultCoreError.locked
         }
 
         emit(.unlocked(accountID: accountRow.id))
-        return try await buildAccountInfo(accountRow: accountRow, sessionRow: session)
+        return info
     }
 
     func loadUnlockMaterials(

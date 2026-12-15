@@ -354,6 +354,42 @@ final class SQLiteReadPool: Sendable {
     }
 
     private func release(_ conn: ReaderConnection) {
+        var poisoned = false
+        if let handle = try? conn.requireHandle(), sqlite3_get_autocommit(handle) == 0 {
+            try? conn.exec("ROLLBACK;")
+            if sqlite3_get_autocommit(handle) == 0 {
+                poisoned = true
+            }
+        }
+
+        if poisoned {
+            conn.close()
+            let (drainers, failedWaiters): ([CheckedContinuation<Void, Never>], [Waiter]) = state.withLock { s in
+                s.checkedOutCount = max(0, s.checkedOutCount - 1)
+                if s.isSuspended {
+                    guard s.checkedOutCount == 0 else { return ([], []) }
+                    let ready = s.drainContinuations
+                    s.drainContinuations.removeAll(keepingCapacity: false)
+                    return (ready, [])
+                }
+                if s.checkedOutCount == 0 && s.idle.isEmpty && !s.waiters.isEmpty {
+                    let stuck = s.waiters
+                    s.waiters.removeAll(keepingCapacity: false)
+                    return ([], stuck)
+                }
+                return ([], [])
+            }
+            for drainer in drainers {
+                drainer.resume()
+            }
+            for waiter in failedWaiters {
+                waiter.continuation.resume(
+                    throwing: VaultStorageError.stepFailed("SQLite read pool connection poisoned with open transaction")
+                )
+            }
+            return
+        }
+
         enum Action {
             case handoff(CheckedContinuation<ReaderConnection, Error>)
             case closeWhileSuspended
@@ -428,7 +464,9 @@ final class SQLiteReadPool: Sendable {
             let message: String
             if let handle {
                 message = SQLiteError.message(handle)
-                sqlite3_close_v2(handle)
+                SQLCipherProcessExitGuard.performUnlessExiting {
+                    sqlite3_close_v2(handle)
+                }
             } else if let errStr = sqlite3_errstr(openRC) {
                 message = String(cString: errStr)
             } else {
@@ -446,7 +484,9 @@ final class SQLiteReadPool: Sendable {
             try VaultDatabase.exec(handle, "PRAGMA busy_timeout = 5000;")
             return ReaderConnection(handle: handle)
         } catch {
-            sqlite3_close_v2(handle)
+            SQLCipherProcessExitGuard.performUnlessExiting {
+                sqlite3_close_v2(handle)
+            }
             throw error
         }
     }
