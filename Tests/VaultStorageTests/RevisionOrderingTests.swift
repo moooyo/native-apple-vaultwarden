@@ -21,7 +21,6 @@ struct RevisionOrderingTests {
         let rows = versions.enumerated().map { TestDBFactory.makeCipher(id: "c\($0.offset)", revisionDate: $0.element) }
         try await db.upsertCiphers(Array(rows.reversed()))
         try await db.reopen(passphrase: key)
-        try await db.activateWriter(lease)
         #expect(try await db.ciphers(accountID: account.id).map(\.revisionDate) == versions)
         #expect(try await db.ciphers(accountID: account.id).map(\.id) == rows.map(\.id))
         try await db.suspendAndClose()

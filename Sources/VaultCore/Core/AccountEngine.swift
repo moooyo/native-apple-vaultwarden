@@ -187,7 +187,7 @@ public actor AccountEngine {
 
     func installSyncEngine(_ engine: SyncEngine, environment: ServerEnvironment) throws -> SyncEngine {
         guard apiClient?.environment == environment, sessionLease != nil else { throw VaultCoreError.locked }
-        if let current = currentSyncEngine(for: environment), current.route == engine.route { return current }
+        if let current = currentSyncEngine(for: environment) { return current }
         syncEngine = (environment, engine)
         return engine
     }

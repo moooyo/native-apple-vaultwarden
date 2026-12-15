@@ -32,9 +32,9 @@ final class SeededRandomSource: RandomSource, @unchecked Sendable {
     }
 }
 
-/// Full in-memory `VaultCoreServicing` + `ServerRelocationServicing` mock supporting multicast
+/// Full in-memory `VaultCoreServicing` mock supporting multicast
 /// event streaming, controllable async hooks for race/fencing tests, and call recording.
-actor MockVaultCoreService: VaultCoreServicing, ServerRelocationServicing {
+actor MockVaultCoreService: VaultCoreServicing {
     // MARK: - Event Stream
 
     private var continuations: [UUID: AsyncStream<VaultSessionEvent>.Continuation] = [:]
@@ -113,12 +113,6 @@ actor MockVaultCoreService: VaultCoreServicing, ServerRelocationServicing {
     var signInRequests: [LoginRequest] = []
     var deviceLoginRequestCount = 0
     var deviceLoginPollCount = 0
-    var previewServerRelocationCalls: [(accountID: String, serverURL: String, identityURL: String?, apiURL: String?)] = []
-    var confirmServerRelocationCalls: [(preview: ServerRelocationPreview, request: LoginRequest)] = []
-    var cancelServerRelocationCalls: [ServerRelocationPreview] = []
-    var previewServerRelocationHandler: (@Sendable (String, String, String?, String?) async throws -> ServerRelocationPreview)?
-    var confirmServerRelocationHandler: (@Sendable (ServerRelocationPreview, LoginRequest) async throws -> LoginOutcome)?
-    var cancelServerRelocationHandler: (@Sendable (ServerRelocationPreview) async -> Void)?
     var pendingDeviceLoginToReturn: PendingDeviceLoginRequest?
     var deviceLoginPollOutcomes: [DeviceLoginPollOutcome] = [.pending]
     var cancelledDeviceLoginIDs: [String] = []
@@ -288,96 +282,6 @@ actor MockVaultCoreService: VaultCoreServicing, ServerRelocationServicing {
 
     func setDeleteSendHandler(_ handler: (@Sendable (String, String) async throws -> Void)?) {
         deleteSendHandler = handler
-    }
-
-    func setPreviewServerRelocationHandler(
-        _ handler: (@Sendable (String, String, String?, String?) async throws -> ServerRelocationPreview)?
-    ) {
-        previewServerRelocationHandler = handler
-    }
-
-    func setConfirmServerRelocationHandler(
-        _ handler: (@Sendable (ServerRelocationPreview, LoginRequest) async throws -> LoginOutcome)?
-    ) {
-        confirmServerRelocationHandler = handler
-    }
-
-    func setCancelServerRelocationHandler(
-        _ handler: (@Sendable (ServerRelocationPreview) async -> Void)?
-    ) {
-        cancelServerRelocationHandler = handler
-    }
-
-    // MARK: - ServerRelocationServicing
-
-    func previewServerRelocation(
-        accountID: String,
-        serverURL: String,
-        identityURL: String?,
-        apiURL: String?
-    ) async throws -> ServerRelocationPreview {
-        previewServerRelocationCalls.append(
-            (accountID: accountID, serverURL: serverURL, identityURL: identityURL, apiURL: apiURL)
-        )
-        if let previewServerRelocationHandler {
-            return try await previewServerRelocationHandler(accountID, serverURL, identityURL, apiURL)
-        }
-        let trimmed = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            throw VaultCoreError.invalidInput("Destination server URL is required.")
-        }
-        let base = trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed
-        let sourceURL = storedAccounts.first(where: { $0.id == accountID })?.serverURL ?? "https://old.example.com"
-        return ServerRelocationPreview(
-            accountID: accountID,
-            sourceURL: sourceURL,
-            destinationURL: base,
-            identityURL: identityURL ?? "\(base)/identity",
-            apiURL: apiURL ?? "\(base)/api",
-            otherAccountsOnSource: max(0, storedAccounts.filter { $0.serverURL == sourceURL && $0.id != accountID }.count),
-            queuedChanges: 0,
-            blockedChanges: 0,
-            stagedEvents: 0,
-            unfinishedImports: 0,
-            pendingUploads: 0
-        )
-    }
-
-    func confirmServerRelocation(
-        _ preview: ServerRelocationPreview,
-        request: LoginRequest
-    ) async throws -> LoginOutcome {
-        confirmServerRelocationCalls.append((preview: preview, request: request))
-        if let confirmServerRelocationHandler {
-            return try await confirmServerRelocationHandler(preview, request)
-        }
-        let updated = AccountInfo(
-            id: preview.accountID,
-            email: request.email,
-            serverURL: preview.destinationURL,
-            kdfType: .argon2id,
-            kdfIterations: 3,
-            kdfMemory: 64,
-            kdfParallelism: 4,
-            isActive: true,
-            isUnlocked: true,
-            biometricEnabled: false,
-            isKdfBelowRecommendation: false
-        )
-        if let idx = storedAccounts.firstIndex(where: { $0.id == preview.accountID }) {
-            storedAccounts[idx] = updated
-        } else {
-            storedAccounts.append(updated)
-        }
-        activeAccountID = updated.id
-        return .authenticated(updated)
-    }
-
-    func cancelServerRelocation(_ preview: ServerRelocationPreview) async {
-        cancelServerRelocationCalls.append(preview)
-        if let cancelServerRelocationHandler {
-            await cancelServerRelocationHandler(preview)
-        }
     }
 
     // MARK: - VaultCoreServicing: Events & Accounts

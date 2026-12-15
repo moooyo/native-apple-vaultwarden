@@ -129,9 +129,7 @@ extension VaultDatabase {
     /// ciphers, visibility/classification updates,
     /// attachments, blind indexes, sends, and sync watermark) inside a single atomic
     /// `BEGIN IMMEDIATE` transaction. Any failure rolls back the entire batch cleanly.
-    func applySyncBatch(_ batch: SyncBatch, permit: SyncWritePermit, coverage: InventoryCoverage?) throws {
-        try requireSyncPermit(permit)
-        guard permit.accountID == batch.accountID else { throw VaultCoreError.locked }
+    func applySyncBatch(_ batch: SyncBatch, coverage: InventoryCoverage?) throws {
         if let coverage {
             try coverage.validate(batch)
         } else {
@@ -144,9 +142,8 @@ extension VaultDatabase {
         try commitSyncRows(batch)
     }
 
-    /// Isolated storage fixtures cannot mutate a signed-in store.
+    /// Commits a `SyncBatch` directly without inventory coverage validation (for isolated tests).
     package func applySyncBatch(_ batch: SyncBatch) throws {
-        try requireSyncPermit(.isolatedStore(batch.accountID))
         try commitSyncRows(batch)
     }
 

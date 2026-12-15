@@ -8,7 +8,7 @@ extension VaultContainer {
     public nonisolated func requiresFullRefresh(accountID: String) async throws -> Bool {
         let lease = try await activeLease(for: accountID)
         let state = try await database.syncState(accountID: accountID)
-        try await database.requireSyncPermit(.session(lease))
+        try await requireActiveLease(lease)
         return state != nil && state?.lastRevisionDate == nil
     }
 

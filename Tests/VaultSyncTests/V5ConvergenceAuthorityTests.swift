@@ -8,7 +8,6 @@ struct V5ConvergenceAuthorityTests {
     private func managed(_ h: SyncTestHarness) async throws -> SyncEngine {
         try await h.database.upsertAccount(AccountRow(id: h.accountID, encUserKey: h.protectedUserKey.stringValue))
         try await h.database.upsertSession(AccountSessionRow(accountID: h.accountID, sessionID: h.lease.sessionID))
-        try await h.database.activateWriter(h.lease)
         return SyncEngine(api: h.api, database: h.database, keyring: h.keyring,
                           managedProjections: true, boundSubject: h.accountID)
     }
@@ -77,7 +76,6 @@ struct V5ConvergenceAuthorityTests {
             if ["folders", "page"].contains(mode) { #expect(try await db.folders(accountID: id).count == 1) }
             try await db.suspendAndClose()
             try await db.reopen(passphrase: Data(repeating: 0x5A, count: 32))
-            try await db.activateWriter(h.lease)
             #expect(try await db.syncState(accountID: id)?.lastRevisionDate == nil)
             let complete = ProfileResponse(id: id, email: "fixture@example.test", key: h.protectedUserKey)
             await h.api.setSyncHandler { _, _, _ in SyncResponse(profile: complete) }
@@ -121,9 +119,8 @@ struct V5ConvergenceAuthorityTests {
                                              itemsReady: false, collectionsReady: false)
             let invalid = SyncBatch(accountID: h.accountID, deleteCipherIDs: ["fixture"])
             await #expect(throws: VaultStorageError.self) {
-                try await h.database.applySyncBatch(invalid, permit: .session(h.lease), coverage: evidence)
+                try await h.database.applySyncBatch(invalid, coverage: evidence)
             }
-            await #expect(throws: VaultCoreError.locked) { try await h.database.applySyncBatch(invalid) }
         } catch { await h.cleanup(); throw error }
         await h.cleanup()
     }
@@ -156,22 +153,18 @@ struct V5ConvergenceAuthorityTests {
         #expect(throws: DecodingError.self) { try BitwardenJSON.decoder(preservingSyncScopes: true).decode(SyncResponse.self, from: data) }
     }
 
-    @Test(arguments: [false, true])
-    func r9ChangedKeyRequiresCurrentWriter(_ retire: Bool) async throws {
+    @Test func r9ChangedKeyReportedWithoutOverwritingLocalState() async throws {
         let h = try await SyncTestHarness()
         do {
             let engine = try await managed(h)
-            let db = h.database, id = h.accountID
+            let id = h.accountID
             let profile = ProfileResponse(id: id, email: "fixture@example.test",
                                           key: try SymmetricCrypto.encrypt("fixture", using: h.userKey))
             await h.api.setSyncHandler { _, _, _ in
-                if retire { await db.fenceWriter(accountID: id) }
-                return SyncResponse(profile: profile)
+                SyncResponse(profile: profile)
             }
-            do {
-                let result = try await engine.syncIfNeeded(accountID: id, lease: h.lease, forceFullSync: true)
-                #expect(!retire && result.accountKeyChanged)
-            } catch VaultCoreError.locked { #expect(retire) }
+            let result = try await engine.syncIfNeeded(accountID: id, lease: h.lease, forceFullSync: true)
+            #expect(result.accountKeyChanged)
         } catch { await h.cleanup(); throw error }
         await h.cleanup()
     }

@@ -107,7 +107,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     let apiClientFactory: VaultAPIClientFactory
     let policyGate = VaultMutationCoordinator()
     let networkConfigGate = VaultMutationCoordinator()
-    let projectionCoordinator: ProjectionCoordinator
     let now: @Sendable () -> Date
 
     // MARK: - Actor State
@@ -149,9 +148,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         }
     }
 
-    var relocationTickets: [String: RelocationTicket] = [:]
-    var relocationAttempts: Set<UUID> = []
-    var removalAssessments: [String: (assessment: RemovalAssessment, lease: AccountSessionLease, revision: UInt64)] = [:]
     var pendingDeviceLogins: [String: EphemeralDeviceLoginSession] = [:]
     var inFlightDeviceLoginPolls: Set<String> = []
 
@@ -250,7 +246,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
             onAccountIdentitiesCommitted: { [database, now] accountID, identities in
                 guard let lease = IdentityPublicationContext.lease,
                       lease.accountID == accountID else { throw VaultCoreError.locked }
-                try await database.withSyncPermit(.session(lease)) { db in
+                try await database.inTransaction { db in
                     try db.savePublishedCredentialIdentities(accountID: accountID, identities: identities, at: now())
                 }
             },
@@ -270,7 +266,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
                 authMiddleware: auth
             )
         }
-        self.projectionCoordinator = ProjectionCoordinator(database: database, now: now)
         self.now = now
         let directory = exportStagingDirectory()
         _ = TransferExportStagingRegistry.shared.sweepInterrupted(in: directory)
@@ -434,8 +429,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     // MARK: - Background Lifecycle
 
     public func suspendForBackground() async throws {
-        relocationTickets.removeAll()
-        await database.fenceAllWriters()
         for runtime in allAccountEngines() {
             _ = TransferExportStagingRegistry.shared.releaseAll(accountID: runtime.accountID)
         }
@@ -464,7 +457,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
                 let generation = try await keyring.renewGeneration(accountID: id, expected: old.generation)
                 let lease = AccountSessionLease(accountID: id, sessionID: old.sessionID,
                                                 generation: generation, issuedAt: now())
-                try await database.activateWriter(lease)
                 await engine.setSessionLease(lease)
                 await authMiddleware.registerLease(accountID: id, lease: lease)
             }
@@ -663,7 +655,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
                 guard try db.session(accountID: accountID)?.sessionID == sessionID else {
                     throw VaultCoreError.notAuthenticated
                 }
-                try db.recoverRetiredWriter(accountID: accountID)
                 try db.setPreferenceJSON(json, forKey: key, at: date)
             }
         } catch {
@@ -766,14 +757,12 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     }
 
     nonisolated func syncEngine(for accountID: String) async throws -> SyncEngine {
-        // Capture the runtime before any suspension. A delayed route lookup
-        // cannot install a client into a replacement runtime after relocation.
         let acctEngine = accountEngine(for: accountID)
-        let route = try await database.syncRoute(accountID: accountID)
+        let subject = try? await database.remoteUserID(for: accountID)
         let accountRow = try await requireAccountRow(accountID: accountID)
         let environment = try await serverEnvironment(for: accountRow)
 
-        if let cached = await acctEngine.currentSyncEngine(for: environment), cached.route == route {
+        if let cached = await acctEngine.currentSyncEngine(for: environment) {
             return cached
         }
 
@@ -785,11 +774,15 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
             mutationCoordinator: acctEngine.mutationCoordinator,
             identityPublisher: identityCoordinator.publisher(for: accountID),
             managedProjections: true,
-            route: route,
+            boundSubject: subject,
+            accountID: accountID,
             hostGate: acctEngine.syncGate,
+            sessionValidator: { [weak self] lease in
+                guard let self else { return false }
+                return await self.isLeaseActive(lease)
+            },
             now: now
         )
-        guard try await database.syncRoute(accountID: accountID) == route else { throw VaultCoreError.locked }
         return try await acctEngine.installSyncEngine(engine, environment: environment)
     }
 
@@ -847,6 +840,15 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         }
     }
 
+    nonisolated func isLeaseActive(_ lease: AccountSessionLease) async -> Bool {
+        guard let engine = existingAccountEngine(for: lease.accountID) else { return false }
+        return await engine.currentSessionLease()?.matches(lease) == true
+    }
+
+    nonisolated func requireActiveLease(_ lease: AccountSessionLease) async throws {
+        guard await isLeaseActive(lease) else { throw VaultCoreError.locked }
+    }
+
     nonisolated func activeLease(for accountID: String) async throws -> AccountSessionLease {
         // Strictly refuse to issue or reuse a session lease for a locked account so actor
         // reentrancy across slow KDF or network awaits can never resurrect a revoked lease.
@@ -870,7 +872,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
             generation: postGeneration,
             issuedAt: now()
         )
-        guard try await database.accepts(lease) else { throw VaultCoreError.locked }
         await engine.setSessionLease(lease)
         await authMiddleware.registerLease(accountID: accountID, lease: lease)
         return lease

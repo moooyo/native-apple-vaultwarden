@@ -168,6 +168,13 @@ public protocol VaultSendServicing: Sendable {
 
 /// Transfer screens cannot access account credentials, audit data or generator history.
 public protocol VaultTransferServicing: Sendable {
+    func previewImport(
+        accountID: String,
+        data: Data,
+        format: TransferImportFormat,
+        password: String?,
+        destinationFolderID: String?
+    ) async throws -> TransferImportPreview
     func importVault(
         accountID: String,
         data: Data,
@@ -181,6 +188,19 @@ public protocol VaultTransferServicing: Sendable {
         format: TransferExportFormat,
         exportPassword: String?
     ) async throws -> TransferExportPayload
+}
+
+public extension VaultTransferServicing {
+    func previewImport(
+        accountID: String,
+        data: Data,
+        format: TransferImportFormat,
+        password: String?,
+        destinationFolderID: String?
+    ) async throws -> TransferImportPreview {
+        _ = (accountID, data, format, password, destinationFolderID)
+        throw VaultCoreError.invalidInput("Import preview is unavailable.")
+    }
 }
 
 /// Import/export, generator history, and AutoFill policy tools.

@@ -32,13 +32,6 @@ public struct TwoFactorChallenge: Equatable, Sendable {
 public final class LoginViewModel {
     private static let recentServersKey = "openvault.login.recentServers"
     private static let maxRecentServers = 8
-    /// Lifetime of a local `ServerRelocationPreview` ticket (5 minutes).
-    public static let relocationPreviewLifetime: Duration = .seconds(300)
-
-    /// Account ID bound to server relocation mode, or `nil` for standard sign-in.
-    public let relocationAccountID: String?
-    /// `true` when this ViewModel is strictly bound to per-account server relocation.
-    public var isRelocationMode: Bool { relocationAccountID != nil }
 
     public var serverURL: String
     public var identityURL: String = ""
@@ -53,12 +46,6 @@ public final class LoginViewModel {
     public var email: String = ""
     public var password: String = ""
     public private(set) var recentServers: [String]
-    public private(set) var relocationPreview: ServerRelocationPreview?
-    public private(set) var isPreviewingRelocation: Bool = false
-    /// Explicit user confirmation that the reviewed preview endpoints belong to the moved server.
-    public var hasConfirmedRelocation: Bool = false
-    /// `true` after a failed or expired relocation attempt invalidated the preview ticket.
-    public private(set) var didInvalidateRelocationPreviewAfterError: Bool = false
     public private(set) var twoFactorChallenge: TwoFactorChallenge?
     public var twoFactorProvider: TwoFactorProvider?
     public var twoFactorCode: String = ""
@@ -73,43 +60,17 @@ public final class LoginViewModel {
     public private(set) var passwordHintMessage: String?
     public private(set) var authenticatedAccount: AccountInfo?
 
-    /// `true` when the active relocation preview ticket has exceeded its 5-minute lifetime.
-    public var isRelocationPreviewExpired: Bool {
-        guard let createdAt = relocationPreviewCreatedAt else { return false }
-        return nowProvider() >= createdAt.advanced(by: Self.relocationPreviewLifetime)
-    }
-
-    /// `true` when a local server relocation preview can be requested.
-    public var canPreviewRelocation: Bool {
-        isRelocationMode
-            && !isPreviewingRelocation
-            && !isSubmitting
-            && !serverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
     /// True when the form has the minimum non-empty fields needed to attempt sign-in.
     public var canSubmit: Bool {
-        guard !isSubmitting, !isPreviewingRelocation else { return false }
+        guard !isSubmitting else { return false }
         let hasEmail = !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        guard hasEmail else { return false }
-
-        if isRelocationMode {
-            guard let preview = relocationPreview,
-                  preview.accountID == relocationAccountID,
-                  preview.canRelocate,
-                  !isRelocationPreviewExpired,
-                  hasConfirmedRelocation else {
-                return false
-            }
-        } else {
-            let hasServer = !serverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            guard hasServer else { return false }
-        }
+        let hasServer = !serverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard hasEmail, hasServer else { return false }
 
         if twoFactorChallenge != nil {
             let hasPassword = !password.isEmpty
                 || pendingTwoFactorPassword != nil
-                || (!isRelocationMode && pendingDeviceLogin != nil)
+                || pendingDeviceLogin != nil
             let hasProvider = twoFactorProvider != nil
             let normalizedCode = Self.normalizedTwoFactorCode(twoFactorCode, provider: twoFactorProvider)
             let hasValidCode: Bool
@@ -124,9 +85,7 @@ public final class LoginViewModel {
     }
 
     private let core: any VaultSessionServicing
-    private let relocationService: (any ServerRelocationServicing)?
     private let defaults: UserDefaults?
-    @ObservationIgnored private let nowProvider: @Sendable () -> ContinuousClock.Instant
     /// Ephemeral password retained privately only while completing an active 2FA challenge
     /// so the observable `password` text field remains cleared immediately on submit.
     private var pendingTwoFactorPassword: String?
@@ -139,67 +98,20 @@ public final class LoginViewModel {
     @ObservationIgnored private var stagedClientCertificatePKCS12: Data?
     /// Private optional passphrase unlocking `stagedClientCertificatePKCS12`.
     @ObservationIgnored private var stagedClientCertificatePassword: String?
-    /// Monotonic creation instant for the active `relocationPreview` ticket.
-    @ObservationIgnored private var relocationPreviewCreatedAt: ContinuousClock.Instant?
-    /// Monotonic token incremented whenever relocation is previewed, cancelled, or scrubbed
-    /// so late async responses cannot resurrect stale previews or secrets.
-    private var relocationGeneration: UInt64 = 0
-    @ObservationIgnored private var reviewedNetworkConfig: HomelabNetworkConfigPatch?
     /// Monotonic token incremented whenever device-login flow is started, cancelled, or reset
     /// so late `requestDeviceLogin()` / `pollDeviceLogin()` completions cannot resurrect stale state.
     private var deviceLoginGeneration: UInt64 = 0
 
     public init(
         core: any VaultSessionServicing,
-        relocationService: (any ServerRelocationServicing)? = nil,
         defaults: UserDefaults? = OpenVaultConstants.Preference.defaults,
         initialServerURL: String = OpenVaultConstants.defaultServerURL
     ) {
         self.core = core
-        self.relocationService = relocationService ?? (core as? any ServerRelocationServicing)
         self.defaults = defaults
-        self.relocationAccountID = nil
-        self.nowProvider = { ContinuousClock().now }
         let stored = defaults?.stringArray(forKey: Self.recentServersKey) ?? []
         self.recentServers = stored
         self.serverURL = initialServerURL.isEmpty ? (stored.first ?? "") : initialServerURL
-    }
-
-    /// Creates a fresh ViewModel strictly scoped to per-account server relocation.
-    /// Never reads `UserDefaults`, recent servers, old credentials, or previous Homelab settings.
-    public init(
-        core: any VaultSessionServicing,
-        relocationService: (any ServerRelocationServicing)? = nil,
-        relocationAccountID: String,
-        initialEmail: String = "",
-        now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock().now }
-    ) {
-        self.core = core
-        self.relocationService = relocationService ?? (core as? any ServerRelocationServicing)
-        self.defaults = nil
-        self.relocationAccountID = relocationAccountID
-        self.nowProvider = now
-        self.recentServers = []
-        self.serverURL = ""
-        self.email = initialEmail
-    }
-
-    /// Factory creating a fresh pre-login `LoginViewModel` bound to server relocation
-    /// (`defaults: nil`, `initialServerURL: ""`, no old credentials, headers, or defaults).
-    public static func forServerRelocation(
-        core: any VaultSessionServicing,
-        relocationService: (any ServerRelocationServicing)? = nil,
-        accountID: String,
-        email: String = "",
-        now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock().now }
-    ) -> LoginViewModel {
-        LoginViewModel(
-            core: core,
-            relocationService: relocationService,
-            relocationAccountID: accountID,
-            initialEmail: email,
-            now: now
-        )
     }
 
     public var isWebAuthnTwoFactorActive: Bool {
@@ -236,9 +148,6 @@ public final class LoginViewModel {
         apiURL: String? = nil,
         patch: HomelabNetworkConfigPatch
     ) {
-        if isRelocationMode && relocationPreview != nil {
-            return
-        }
         if let identityURL {
             self.identityURL = identityURL.trimmingCharacters(in: .whitespacesAndNewlines)
         }
@@ -301,166 +210,10 @@ public final class LoginViewModel {
     /// Parsed WebAuthn 2FA challenge for the active sign-in flow, if available.
     public var activeWebAuthnChallenge: WebAuthnTwoFactorChallenge? {
         guard isWebAuthnTwoFactorActive else { return nil }
-        let fallbackURL = relocationPreview?.destinationURL
-            ?? serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackURL = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
         return twoFactorChallenge?.webAuthnChallenge(
             fallbackServerURL: fallbackURL
         )
-    }
-
-    // MARK: - Server Relocation
-
-    /// Performs a purely local relocation preview for the bound account without contacting either server.
-    @discardableResult
-    public func previewRelocation() async -> ServerRelocationPreview? {
-        guard isRelocationMode, let accountID = relocationAccountID else { return nil }
-        guard !isPreviewingRelocation, !isSubmitting else { return nil }
-
-        let trimmedServer = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let explicitIdentity = resolvedIdentityURL()
-        let explicitAPI = resolvedAPIURL()
-        let networkConfig = effectiveHomelabConfigPatch(forTwoFactorContinuation: false)
-
-        password = ""
-        customHeadersText = ""
-        errorMessage = nil
-        emailCodeSentMessage = nil
-        passwordHintMessage = nil
-        didInvalidateRelocationPreviewAfterError = false
-
-        guard let relocationService else {
-            errorMessage = VaultCoreError.invalidInput("Server relocation is unavailable.").localizedDescription
-            return nil
-        }
-
-        // Cancel any previously active preview ticket and clear prior confirmation/2FA state.
-        let previousPreview = relocationPreview
-        relocationPreview = nil
-        reviewedNetworkConfig = nil
-        relocationPreviewCreatedAt = nil
-        hasConfirmedRelocation = false
-        pendingTwoFactorPassword = nil
-        pendingTwoFactorHomelabConfig = nil
-        twoFactorChallenge = nil
-        twoFactorProvider = nil
-        twoFactorCode = ""
-        rememberTwoFactor = false
-
-        relocationGeneration &+= 1
-        let capturedGeneration = relocationGeneration
-        isPreviewingRelocation = true
-        defer {
-            if relocationGeneration == capturedGeneration {
-                isPreviewingRelocation = false
-            }
-        }
-
-        if let previousPreview {
-            await relocationService.cancelServerRelocation(previousPreview)
-            guard relocationGeneration == capturedGeneration else { return nil }
-        }
-
-        do {
-            let preview = try await relocationService.previewServerRelocation(
-                accountID: accountID,
-                serverURL: trimmedServer,
-                identityURL: explicitIdentity,
-                apiURL: explicitAPI
-            )
-            guard relocationGeneration == capturedGeneration else {
-                await relocationService.cancelServerRelocation(preview)
-                return nil
-            }
-            guard preview.accountID == accountID else {
-                await relocationService.cancelServerRelocation(preview)
-                errorMessage = VaultCoreError.conflict("Relocation preview does not match the active account.").localizedDescription
-                return nil
-            }
-            reviewedNetworkConfig = networkConfig
-            relocationPreview = preview
-            relocationPreviewCreatedAt = nowProvider()
-            hasConfirmedRelocation = false
-            errorMessage = nil
-            return preview
-        } catch {
-            guard relocationGeneration == capturedGeneration else { return nil }
-            errorMessage = error.localizedDescription
-            return nil
-        }
-    }
-
-    /// Cancels the active relocation preview ticket so the user can edit the destination URL or
-    /// Homelab overrides and generate a fresh preview. Clears credentials and 2FA state.
-    public func cancelRelocationPreview() async {
-        guard isRelocationMode else { return }
-        relocationGeneration &+= 1
-        let stalePreview = relocationPreview
-        relocationPreview = nil
-        reviewedNetworkConfig = nil
-        relocationPreviewCreatedAt = nil
-        isPreviewingRelocation = false
-        hasConfirmedRelocation = false
-        didInvalidateRelocationPreviewAfterError = false
-        password = ""
-        pendingTwoFactorPassword = nil
-        pendingTwoFactorHomelabConfig = nil
-        twoFactorChallenge = nil
-        twoFactorProvider = nil
-        twoFactorCode = ""
-        rememberTwoFactor = false
-        emailCodeSentMessage = nil
-        passwordHintMessage = nil
-        errorMessage = nil
-        if let stalePreview, let relocationService {
-            await relocationService.cancelServerRelocation(stalePreview)
-        }
-    }
-
-    /// Cancels any active relocation preview and scrubs all destination inputs, credentials,
-    /// 2FA state, and staged Homelab secrets.
-    public func cancelRelocation() async {
-        guard isRelocationMode else { return }
-        let stalePreview = beginRelocationScrub()
-        if let stalePreview, let relocationService {
-            await relocationService.cancelServerRelocation(stalePreview)
-        }
-    }
-
-    /// Synchronously scrubs all relocation inputs, credentials, 2FA state, and staged Homelab
-    /// secrets (for cancel, account switch, lock, dismissal, or background lifecycle events)
-    /// and asynchronously cancels any active preview ticket in Core.
-    public func scrubRelocationState() {
-        guard isRelocationMode else { return }
-        let stalePreview = beginRelocationScrub()
-        if let stalePreview, let relocationService {
-            Task {
-                await relocationService.cancelServerRelocation(stalePreview)
-            }
-        }
-    }
-
-    private func beginRelocationScrub() -> ServerRelocationPreview? {
-        relocationGeneration &+= 1
-        let stalePreview = relocationPreview
-        relocationPreview = nil
-        reviewedNetworkConfig = nil
-        relocationPreviewCreatedAt = nil
-        isPreviewingRelocation = false
-        hasConfirmedRelocation = false
-        didInvalidateRelocationPreviewAfterError = false
-        serverURL = ""
-        password = ""
-        pendingTwoFactorPassword = nil
-        clearHomelabNetworkConfiguration()
-        twoFactorChallenge = nil
-        twoFactorProvider = nil
-        twoFactorCode = ""
-        rememberTwoFactor = false
-        errorMessage = nil
-        emailCodeSentMessage = nil
-        passwordHintMessage = nil
-        authenticatedAccount = nil
-        return stalePreview
     }
 
     /// Submits a completed Bitwarden WebAuthn 2FA assertion token JSON string.
@@ -479,18 +232,12 @@ public final class LoginViewModel {
     /// redacted handle + 5-word fingerprint phrase.
     @discardableResult
     public func startDeviceLogin() async -> PendingDeviceLoginRequest? {
-        if isRelocationMode {
-            password = ""
-            customHeadersText = ""
-            errorMessage = VaultCoreError.invalidInput("Login with device is not available during server relocation.").localizedDescription
-            return nil
-        }
         guard !isRequestingDeviceLogin, !isSubmitting else { return nil }
         let trimmedServer = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveIdentity = resolvedIdentityURL()
         let effectiveAPI = resolvedAPIURL()
-        let capturedHomelabConfig = isRelocationMode ? reviewedNetworkConfig : effectiveHomelabConfigPatch(forTwoFactorContinuation: false)
+        let capturedHomelabConfig = effectiveHomelabConfigPatch(forTwoFactorContinuation: false)
         password = ""
         customHeadersText = ""
         errorMessage = nil
@@ -535,7 +282,6 @@ public final class LoginViewModel {
     /// Polls the currently active Login with Device request once.
     @discardableResult
     public func pollPendingDeviceLogin() async -> DeviceLoginPollOutcome? {
-        guard !isRelocationMode else { return nil }
         guard let pending = pendingDeviceLogin else { return nil }
         do {
             let outcome = try await core.pollDeviceLogin(
@@ -587,19 +333,17 @@ public final class LoginViewModel {
         await core.cancelDeviceLogin(requestID: pending.requestID)
     }
 
-    /// Submits credentials (or the active two-factor response) to `core.signIn(_:)`,
-    /// or strictly to `ServerRelocationServicing.confirmServerRelocation(_:request:)` in relocation mode.
+    /// Submits credentials (or the active two-factor response) to `core.signIn(_:)`.
     ///
     /// Clears `password = ""` immediately before any async suspension point.
     @discardableResult
     public func submit() async -> LoginOutcome? {
-        guard !isSubmitting, !isPreviewingRelocation else { return nil }
+        guard !isSubmitting else { return nil }
 
-        let preview = relocationPreview
-        let trimmedServer = preview?.destinationURL ?? serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedServer = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveIdentity = preview?.identityURL ?? resolvedIdentityURL()
-        let effectiveAPI = preview?.apiURL ?? resolvedAPIURL()
+        let effectiveIdentity = resolvedIdentityURL()
+        let effectiveAPI = resolvedAPIURL()
         let isTwoFactorStep = twoFactorChallenge != nil
 
         let capturedPassword: String
@@ -611,7 +355,7 @@ public final class LoginViewModel {
             capturedPassword = ""
         }
 
-        let capturedHomelabConfig = isRelocationMode ? reviewedNetworkConfig : effectiveHomelabConfigPatch(
+        let capturedHomelabConfig = effectiveHomelabConfigPatch(
             forTwoFactorContinuation: isTwoFactorStep
         )
 
@@ -622,16 +366,6 @@ public final class LoginViewModel {
         emailCodeSentMessage = nil
         passwordHintMessage = nil
 
-        if let accountID = relocationAccountID {
-            guard let preview, preview.accountID == accountID, preview.canRelocate, hasConfirmedRelocation else {
-                errorMessage = VaultCoreError.invalidInput("Confirm the reviewed destination endpoints before signing in.").localizedDescription
-                return nil
-            }
-            if isRelocationPreviewExpired {
-                await expireRelocationPreview()
-                return nil
-            }
-        }
         guard !trimmedServer.isEmpty else {
             errorMessage = VaultCoreError.invalidInput("Server URL is required.").localizedDescription
             return nil
@@ -640,7 +374,7 @@ public final class LoginViewModel {
             errorMessage = VaultCoreError.invalidInput("Email address is required.").localizedDescription
             return nil
         }
-        let activeDeviceLoginID = !isRelocationMode && isTwoFactorStep ? pendingDeviceLogin?.requestID : nil
+        let activeDeviceLoginID = isTwoFactorStep ? pendingDeviceLogin?.requestID : nil
         if activeDeviceLoginID == nil {
             guard !capturedPassword.isEmpty else {
                 errorMessage = VaultCoreError.invalidInput("Master password is required.").localizedDescription
@@ -724,32 +458,14 @@ public final class LoginViewModel {
             homelabConfig: capturedHomelabConfig
         )
 
-        let capturedGeneration = relocationGeneration
         isSubmitting = true
         defer { isSubmitting = false }
 
         do {
-            let outcome: LoginOutcome
-            if isRelocationMode {
-                guard let preview, let service = relocationService else {
-                    throw VaultCoreError.invalidInput("Server relocation is unavailable.")
-                }
-                outcome = try await service.confirmServerRelocation(preview, request: request)
-                guard relocationGeneration == capturedGeneration else { return nil }
-            } else {
-                outcome = try await core.signIn(request)
-            }
+            let outcome = try await core.signIn(request)
             switch outcome {
             case .authenticated(let account):
-                if isRelocationMode {
-                    relocationPreview = nil
-                    reviewedNetworkConfig = nil
-                    relocationPreviewCreatedAt = nil
-                    hasConfirmedRelocation = false
-                    didInvalidateRelocationPreviewAfterError = false
-                } else {
-                    recordRecentServer(trimmedServer)
-                }
+                recordRecentServer(trimmedServer)
                 pendingTwoFactorPassword = nil
                 pendingTwoFactorHomelabConfig = nil
                 wipeStagedHomelabSecrets()
@@ -775,10 +491,7 @@ public final class LoginViewModel {
                 return outcome
             }
         } catch {
-            if isRelocationMode {
-                guard relocationGeneration == capturedGeneration else { return nil }
-                invalidateRelocationPreview()
-            } else if !isTwoFactorStep {
+            if !isTwoFactorStep {
                 pendingTwoFactorPassword = nil
                 pendingTwoFactorHomelabConfig = nil
             }
@@ -787,63 +500,17 @@ public final class LoginViewModel {
         }
     }
 
-    private func invalidateRelocationPreview() {
-        relocationGeneration &+= 1
-        relocationPreview = nil
-        reviewedNetworkConfig = nil
-        relocationPreviewCreatedAt = nil
-        hasConfirmedRelocation = false
-        didInvalidateRelocationPreviewAfterError = true
-        password = ""
-        pendingTwoFactorPassword = nil
-        pendingTwoFactorHomelabConfig = nil
-        twoFactorChallenge = nil
-        twoFactorProvider = nil
-        twoFactorCode = ""
-        rememberTwoFactor = false
-    }
-
-    func expireRelocationPreview() async {
-        guard let preview = relocationPreview, isRelocationPreviewExpired, !isSubmitting else { return }
-        invalidateRelocationPreview()
-        errorMessage = VaultCoreError.invalidInput("Relocation preview expired. Review the destination again before confirming.").localizedDescription
-        await relocationService?.cancelServerRelocation(preview)
-    }
-
     /// Requests a two-factor verification email code from the server.
     public func requestEmailCode() async {
         guard !isRequestingEmailCode else { return }
 
-        let trimmedServer: String
-        let effectiveIdentity: String?
-        let effectiveAPI: String?
-        if isRelocationMode {
-            // Never send an email code request unless the user is inside an active,
-            // confirmed, unexpired relocation 2FA challenge for the reviewed endpoints.
-            guard let accountID = relocationAccountID,
-                  let preview = relocationPreview,
-                  preview.accountID == accountID,
-                  preview.canRelocate,
-                  !isRelocationPreviewExpired,
-                  hasConfirmedRelocation,
-                  twoFactorChallenge != nil else {
-                password = ""
-                customHeadersText = ""
-                errorMessage = VaultCoreError.invalidInput("Preview and confirm server relocation before requesting a verification email.").localizedDescription
-                return
-            }
-            trimmedServer = preview.destinationURL
-            effectiveIdentity = preview.identityURL
-            effectiveAPI = preview.apiURL
-        } else {
-            trimmedServer = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            effectiveIdentity = resolvedIdentityURL()
-            effectiveAPI = resolvedAPIURL()
-        }
+        let trimmedServer = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveIdentity = resolvedIdentityURL()
+        let effectiveAPI = resolvedAPIURL()
 
         let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectivePassword = !password.isEmpty ? password : (pendingTwoFactorPassword ?? "")
-        let capturedHomelabConfig = isRelocationMode ? reviewedNetworkConfig : effectiveHomelabConfigPatch(
+        let capturedHomelabConfig = effectiveHomelabConfigPatch(
             forTwoFactorContinuation: twoFactorChallenge != nil
         )
 
@@ -858,7 +525,6 @@ public final class LoginViewModel {
             return
         }
 
-        let capturedRelocationGeneration = relocationGeneration
         isRequestingEmailCode = true
         defer { isRequestingEmailCode = false }
 
@@ -871,10 +537,8 @@ public final class LoginViewModel {
                 password: effectivePassword,
                 homelabConfig: capturedHomelabConfig
             )
-            guard !isRelocationMode || relocationGeneration == capturedRelocationGeneration else { return }
             emailCodeSentMessage = "Verification code sent to your email."
         } catch {
-            guard !isRelocationMode || relocationGeneration == capturedRelocationGeneration else { return }
             errorMessage = error.localizedDescription
         }
     }
@@ -882,18 +546,13 @@ public final class LoginViewModel {
     /// Requests the server to email the account's master password hint (§5.1, §6.1, §7.1).
     @discardableResult
     public func requestPasswordHint(email overrideEmail: String? = nil) async -> Bool {
-        if isRelocationMode {
-            customHeadersText = ""
-            errorMessage = VaultCoreError.invalidInput("Password hints are not available during server relocation.").localizedDescription
-            return false
-        }
         guard !isRequestingPasswordHint else { return false }
 
         let trimmedServer = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveIdentity = resolvedIdentityURL()
         let effectiveAPI = resolvedAPIURL()
         let trimmedEmail = (overrideEmail ?? email).trimmingCharacters(in: .whitespacesAndNewlines)
-        let capturedHomelabConfig = isRelocationMode ? reviewedNetworkConfig : effectiveHomelabConfigPatch(
+        let capturedHomelabConfig = effectiveHomelabConfigPatch(
             forTwoFactorContinuation: twoFactorChallenge != nil
         )
 
@@ -956,7 +615,6 @@ public final class LoginViewModel {
     /// Switching to a different server clears staged Homelab overrides and credentials so one
     /// server's trust policy, headers, or mTLS certificate is never sent to another host.
     public func selectRecentServer(_ url: String) {
-        guard !isRelocationMode else { return }
         let currentTrimmed = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let nextTrimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
         if !currentTrimmed.isEmpty && currentTrimmed.caseInsensitiveCompare(nextTrimmed) != .orderedSame {
@@ -967,17 +625,12 @@ public final class LoginViewModel {
 
     /// Removes a server URL from `recentServers`.
     public func removeRecentServer(_ url: String) {
-        guard !isRelocationMode else { return }
         recentServers.removeAll { $0 == url }
         persistRecentServers()
     }
 
     /// Resets transient form credentials, staged Homelab overrides, and error state.
     public func reset() {
-        if isRelocationMode {
-            scrubRelocationState()
-            return
-        }
         deviceLoginGeneration &+= 1
         if let staleDeviceLogin = pendingDeviceLogin {
             pendingDeviceLogin = nil

@@ -649,7 +649,7 @@ extension VaultContainer {
         return try await engine.indexWriteGate.run { [self] in
             for _ in 0..<5 {
                 try Task.checkCancellation()
-                guard try await database.accepts(lease) else { throw VaultCoreError.locked }
+                try await requireActiveLease(lease)
 
                 let revision = try await database.searchRequiredRevision(accountID: accountID)
                 let currentState = await engine.currentMemoryIndexState()
@@ -715,7 +715,7 @@ extension VaultContainer {
                 index.apply(upserts: upserts, removingCipherIDs: removedIDs)
 
                 try Task.checkCancellation()
-                guard try await database.accepts(lease) else { throw VaultCoreError.locked }
+                try await requireActiveLease(lease)
                 guard try await database.searchRequiredRevision(accountID: accountID) == revision else {
                     continue
                 }

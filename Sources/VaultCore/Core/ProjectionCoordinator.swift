@@ -176,7 +176,6 @@ public actor ProjectionCoordinator {
         var snapshotPublishedInThisPass = false
 
         for target in orderedTargets {
-            if let lease, (try? await database.accepts(lease)) != true { return }
             if let allowedTargets, !allowedTargets.contains(target) {
                 continue
             }

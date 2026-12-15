@@ -312,7 +312,7 @@ extension VaultDatabase {
         guard !accountID.isEmpty else { return }
         try transaction {
             if let lease {
-                guard lease.accountID == accountID, try accepts(lease) else { throw VaultStorageError.notFound }
+                guard lease.accountID == accountID else { throw VaultStorageError.notFound }
             }
             let required = try vaultRevisionState(accountID: accountID).requiredRevision(for: target)
             let boundedApplied = min(appliedRevision, required)

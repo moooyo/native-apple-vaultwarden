@@ -170,56 +170,7 @@ struct V5ConvergenceTransferTests {
         #expect(Self.directoryFileNames(at: harness.container.exportStagingDirectory()).isEmpty)
     }
 
-    @Test("V5Convergence H2: Import byte limits split batches below row ceilings and reject oversized records explicitly")
-    func importByteLimitsAndOversizedRecordRejection() async throws {
-        let harness = try VaultCoreTestHarness()
-        defer { harness.cleanup() }
-
-        let (account, _) = try await signInAccount(in: harness, email: "h2-bytelimits@example.test")
-
-        // 1. Oversized import record is rejected explicitly without mutating the vault.
-        let oversizedImport = Self.makeSyntheticCSV(
-            count: 2,
-            prefix: "TooBig",
-            notePadding: String(repeating: "X", count: 4_000)
-        )
-        await #expect(throws: VaultCoreError.self) {
-            _ = try await harness.container.importVaultWithReport(
-                accountID: account.id,
-                data: oversizedImport,
-                format: .browserCSV,
-                password: nil,
-                destinationFolderID: nil,
-                batchSize: 250,
-                maxBatchBytes: 8_192,
-                maxRecordBytes: 1_024
-            )
-        }
-        #expect(try await harness.database.ciphers(accountID: account.id).isEmpty)
-
-        // 2. Byte-bounded import splits 12 items into multiple batches even though 12 << 250.
-        let mediumImport = Self.makeSyntheticCSV(
-            count: 12,
-            prefix: "Sized",
-            notePadding: String(repeating: "M", count: 600)
-        )
-        let importReport = try await harness.container.importVaultWithReport(
-            accountID: account.id,
-            data: mediumImport,
-            format: .browserCSV,
-            password: nil,
-            destinationFolderID: nil,
-            batchSize: 250,
-            maxBatchBytes: 2_500,
-            maxRecordBytes: 2_000
-        )
-        #expect(importReport.totalCommittedCipherCount == 12)
-        #expect(importReport.metrics.batchesCommitted >= 3)
-        #expect(importReport.metrics.maxBufferedBatchRows < 12)
-        #expect(importReport.metrics.maxBufferedBatchBytes <= 2_500)
-    }
-
-    @Test("V5Convergence H4: Lock, sign-out, and account removal reject exports and release staged export files for that account")
+    @Test("V5Convergence H4: Lock and sign-out reject exports and release staged export files for that account")
     func lockSignOutAndAccountRemovalCleanUpStagedExports() async throws {
         let harness = try VaultCoreTestHarness()
         defer { harness.cleanup() }
@@ -386,8 +337,8 @@ struct V5ConvergenceTransferTests {
         #expect(Self.directoryFileNames(at: tempDir).isEmpty)
     }
 
-    @Test("V5Convergence H7: Preview and import enforce destination folder, checkpoint identity, and durable SQLCipher receipts before resumption")
-    func previewAndImportEnforceDestinationIdentityAndReceipts() async throws {
+    @Test("Preview and single-pass import enforce destination folder ownership")
+    func previewAndImportEnforceDestinationFolderOwnership() async throws {
         let harness = try VaultCoreTestHarness()
         defer { harness.cleanup() }
 
@@ -398,14 +349,14 @@ struct V5ConvergenceTransferTests {
 
         let csv = Self.makeSyntheticCSV(count: 15, prefix: "ReceiptRow")
 
-        // 1. Missing or cross-account destination folder must fail closed in both review and import.
+        // Missing or cross-account destination folder must fail closed in both preview and import.
         await #expect(throws: VaultCoreError.self) {
-            _ = try await harness.container.reviewImport(
+            _ = try await harness.container.previewImport(
                 accountID: accountA.id,
                 data: csv,
                 format: .browserCSV,
                 password: nil,
-                destination: "non-existent-folder"
+                destinationFolderID: "non-existent-folder"
             )
         }
         await #expect(throws: VaultCoreError.self) {
@@ -419,75 +370,24 @@ struct V5ConvergenceTransferTests {
         }
         #expect(try await harness.database.ciphers(accountID: accountA.id).isEmpty)
 
-        // 2. Cancel after batch 1 (5 rows) into valid folderA; accepted batch is preserved.
-        let firstPass = Task {
-            try await harness.container.importVaultWithReport(
-                accountID: accountA.id,
-                data: csv,
-                format: .browserCSV,
-                password: nil,
-                destinationFolderID: folderA.id,
-                batchSize: 5,
-                resumeIfAvailable: true,
-                onProgress: { progress in
-                    if progress.completedBatchesInRun == 1 {
-                        withUnsafeCurrentTask { $0?.cancel() }
-                    }
-                }
-            )
-        }
-        await #expect(throws: CancellationError.self) {
-            _ = try await firstPass.value
-        }
-
-        let ckpt = try #require(harness.container.incompleteImportCheckpoints(accountID: accountA.id).first)
-        #expect(ckpt.committedCipherCount == 5)
-        #expect(ckpt.destinationFolderID == folderA.id)
-
-        // 3. Simulate crash window where batch 2 (rows 5..<10) wrote SQLCipher receipts before checkpoint updated.
-        let plan = try TransferImportPlan.build(
-            from: csv,
-            format: .browserCSV,
-            destinationFolderID: folderA.id,
-            batchSize: 5
-        )
-        let batch2Slice = plan.rows[5..<10]
-        try await harness.container.commitImportedCiphers(
-            accountID: accountA.id,
-            drafts: batch2Slice.map { plan.resolvedDraft(for: $0, folderIDMap: [:]) },
-            rowReceiptIDs: batch2Slice.map { TransferImportRunner.rowReceiptID(jobID: ckpt.jobID, rowID: $0.rowID) }
-        )
-
-        // 4. reviewImport must reconcile SQLCipher receipts and report 10 previouslyCommitted (not stale 5).
-        let review = try await harness.container.reviewImport(
+        let preview = try await harness.container.previewImport(
             accountID: accountA.id,
             data: csv,
             format: .browserCSV,
             password: nil,
-            destination: folderA.id
+            destinationFolderID: folderA.id
         )
-        #expect(review.items == 15)
-        #expect(review.previouslyCommitted == 10)
-        #expect(review.sourceFingerprint == plan.sourceFingerprint)
-        #expect(review.format == .browserCSV)
-        #expect(review.destinationFolderID == folderA.id)
+        #expect(preview.itemCount == 15)
+        #expect(preview.folderCount == 0)
 
-        // 5. Resuming commits ONLY the remaining 5 rows (1 batch), never re-committing batch 2.
-        let resumed = try await harness.container.importVaultWithReport(
+        let summary = try await harness.container.importVault(
             accountID: accountA.id,
             data: csv,
             format: .browserCSV,
             password: nil,
-            destinationFolderID: folderA.id,
-            batchSize: 5,
-            resumeIfAvailable: true
+            destinationFolderID: folderA.id
         )
-        #expect(resumed.resumedFromCheckpoint == true)
-        #expect(resumed.previouslyCommittedCipherCount == 10)
-        #expect(resumed.newlyCommittedCipherCount == 5)
-        #expect(resumed.totalCommittedCipherCount == 15)
-        #expect(resumed.batchesCommittedInRun == 1)
-
+        #expect(summary.importedCipherCount == 15)
         let finalItems = try await harness.container.vaultSnapshot(accountID: accountA.id, scope: .active)
         #expect(finalItems.summaries.count == 15)
         #expect(finalItems.summaries.allSatisfy { $0.folderID == folderA.id })

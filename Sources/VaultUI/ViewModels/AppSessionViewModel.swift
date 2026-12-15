@@ -57,18 +57,10 @@ public final class AppSessionViewModel {
     @ObservationIgnored public var onVaultChanged: (@MainActor () -> Void)?
 
     private let core: any VaultSessionServicing
-    private let removalService: (any AccountRemovalServicing)?
-    private let relocationService: (any ServerRelocationServicing)?
     private var eventTask: Task<Void, Never>?
 
-    public init(
-        core: any VaultSessionServicing,
-        removalService: (any AccountRemovalServicing)? = nil,
-        relocationService: (any ServerRelocationServicing)? = nil
-    ) {
+    public init(core: any VaultSessionServicing) {
         self.core = core
-        self.removalService = removalService ?? (core as? any AccountRemovalServicing)
-        self.relocationService = relocationService ?? (core as? any ServerRelocationServicing)
     }
 
     isolated deinit {
@@ -164,38 +156,6 @@ public final class AppSessionViewModel {
         } catch {
             lastError = error.localizedDescription
         }
-    }
-
-    var canRemoveFromDevice: Bool { removalService != nil }
-
-    /// `true` when the underlying core supports per-account server relocation.
-    public var canRelocateServer: Bool { relocationService != nil }
-
-    /// Creates a fresh pre-login `LoginViewModel` bound strictly to relocating `account`
-    /// (`defaults: nil`, `initialServerURL: ""`, no old credentials, headers, or defaults).
-    public func makeServerRelocationLoginViewModel(for account: AccountInfo) -> LoginViewModel {
-        LoginViewModel.forServerRelocation(
-            core: core,
-            relocationService: relocationService,
-            accountID: account.id,
-            email: account.email
-        )
-    }
-
-    func assessRemoval(accountID: String) async -> RemovalAssessment? {
-        guard let service = removalService else { return nil }
-        lastError = nil
-        do { return try await service.assessRemoval(accountID: accountID) }
-        catch { lastError = error.localizedDescription; return nil }
-    }
-
-    func removeFromDevice(_ assessment: RemovalAssessment) async {
-        guard let service = removalService,
-              activeAccount?.id == assessment.accountID else { return }
-        do {
-            try await service.removeFromDevice(assessment)
-            await refreshAccounts()
-        } catch { lastError = error.localizedDescription }
     }
 
     // MARK: - Event Handling

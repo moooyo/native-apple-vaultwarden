@@ -424,7 +424,6 @@ struct V5ConvergenceDerivedCoverageTests {
 
         let lease1 = AccountSessionLease(accountID: accountID, sessionID: sessionID, generation: 1)
         let lease2 = AccountSessionLease(accountID: accountID, sessionID: sessionID, generation: 2)
-        try await db.activateWriter(lease1)
         try await db.bumpVaultRevision(accountID: accountID, dirtyTargets: [.autofillSnapshot])
 
         actor Barrier {
@@ -488,8 +487,8 @@ struct V5ConvergenceDerivedCoverageTests {
         }
         await barrier.waitForArrival()
 
-        // Rotate writer lease to lease2 and enqueue a coalesced reconcile with freshHandlers.
-        try await db.activateWriter(lease2)
+        // Bump revision while the first pass is in flight, then enqueue a coalesced reconcile with freshHandlers.
+        try await db.bumpVaultRevision(accountID: accountID, dirtyTargets: [.autofillSnapshot])
         let second = Task {
             await coordinator.reconcile(
                 accountID: accountID,

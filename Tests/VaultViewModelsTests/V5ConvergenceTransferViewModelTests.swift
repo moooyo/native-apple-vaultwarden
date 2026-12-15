@@ -6,13 +6,13 @@ import VaultPrimitives
 
 @Suite("V5Convergence — Package H TransferViewModel Protected File Handoff & Cleanup")
 struct V5ConvergenceTransferViewModelTests {
-    private actor FileExportMockCore: VaultTransferServicing, TransferExportServicing, ImportReviewServicing {
+    private actor FileExportMockCore: VaultTransferServicing, TransferExportServicing {
         var releasedFileIDs: [UUID] = []
         var sweepCallCount: Int = 0
         var sweepReturnCount: Int = 0
         var exportFileHandler: (@Sendable (String, String, TransferExportFormat, String?) async throws -> TransferExportFile)?
-        var reviewHandler: (@Sendable (String, Data, TransferImportFormat, String?, String?) async throws -> ImportReview)?
-        var importProgressCalls: [(accountID: String, format: TransferImportFormat, destination: String?)] = []
+        var reviewHandler: (@Sendable (String, Data, TransferImportFormat, String?, String?) async throws -> TransferImportPreview)?
+        var importCalls: [(accountID: String, format: TransferImportFormat, destination: String?)] = []
 
         func setExportFileHandler(
             _ handler: @escaping @Sendable (String, String, TransferExportFormat, String?) async throws -> TransferExportFile
@@ -21,7 +21,7 @@ struct V5ConvergenceTransferViewModelTests {
         }
 
         func setReviewHandler(
-            _ handler: @escaping @Sendable (String, Data, TransferImportFormat, String?, String?) async throws -> ImportReview
+            _ handler: @escaping @Sendable (String, Data, TransferImportFormat, String?, String?) async throws -> TransferImportPreview
         ) {
             reviewHandler = handler
         }
@@ -53,47 +53,34 @@ struct V5ConvergenceTransferViewModelTests {
             return sweepReturnCount
         }
 
-        // MARK: ImportReviewServicing
-        func reviewImport(
+        // MARK: VaultTransferServicing
+        func previewImport(
             accountID: String,
             data: Data,
             format: TransferImportFormat,
             password: String?,
-            destination: String?
-        ) async throws -> ImportReview {
+            destinationFolderID: String?
+        ) async throws -> TransferImportPreview {
             if let reviewHandler {
-                return try await reviewHandler(accountID, data, format, password, destination)
+                return try await reviewHandler(accountID, data, format, password, destinationFolderID)
             }
-            return ImportReview(
-                items: 3,
-                folders: 1,
-                skipped: 0,
-                organizationBindingsRemoved: 0,
-                previouslyCommitted: 0,
-                sourceFingerprint: "fp-demo",
-                format: format,
-                destinationFolderID: destination
+            return TransferImportPreview(
+                itemCount: 3,
+                folderCount: 1,
+                skippedCount: 0,
+                organizationBindingsRemoved: 0
             )
         }
 
-        func unfinishedImports(accountID: String) async throws -> [UnfinishedImport] { [] }
-        func forgetImport(accountID: String, jobID: String) async throws {}
-        func importWithProgress(
+        func importVault(
             accountID: String,
             data: Data,
             format: TransferImportFormat,
             password: String?,
-            destination: String?,
-            progress: @escaping @Sendable (Int, Int) async -> Void
+            destinationFolderID: String?
         ) async throws -> TransferImportSummary {
-            importProgressCalls.append((accountID, format, destination))
-            await progress(3, 3)
+            importCalls.append((accountID, format, destinationFolderID))
             return TransferImportSummary(importedFolderCount: 1, importedCipherCount: 3)
-        }
-
-        func importVault(accountID: String, data: Data, format: TransferImportFormat, password: String?,
-                         destinationFolderID: String?) async throws -> TransferImportSummary {
-            throw VaultCoreError.invalidInput("Expected reviewed import")
         }
 
         func exportVault(accountID: String, masterPassword: String, format: TransferExportFormat,
@@ -221,18 +208,18 @@ struct V5ConvergenceTransferViewModelTests {
         vm.selectedImportFormat = .browserCSV
         vm.destinationFolderID = "f-1"
         try await vm.prepareReview(accountID: "acct-ui-3", data: Data("name,url,username,password\nA,https://a.test,u,p\n".utf8))
-        #expect(vm.review?.destinationFolderID == "f-1")
-        #expect(vm.review?.format == .browserCSV)
+        #expect(vm.review?.itemCount == 3)
+        #expect(vm.review?.folderCount == 1)
 
         // Changing destination before confirm must refuse to import!
         vm.destinationFolderID = "f-other"
         await vm.confirmReview(accountID: "acct-ui-3")
-        #expect(await mock.importProgressCalls.isEmpty)
+        #expect(await mock.importCalls.isEmpty)
 
         // Restoring matching destination allows confirmReview to proceed.
         vm.destinationFolderID = "f-1"
         await vm.confirmReview(accountID: "acct-ui-3")
-        let calls = await mock.importProgressCalls
+        let calls = await mock.importCalls
         #expect(calls.count == 1)
         #expect(calls.first?.destination == "f-1")
         #expect(calls.first?.format == .browserCSV)
