@@ -19,47 +19,92 @@ public enum CSVTransfer {
         "login_totp",
     ]
 
-    // MARK: - RFC-4180 Parser & Writer
+    // MARK: - RFC-4180 UTF-8 Byte-Stream Parser & Writer
 
     /// Parses UTF-8 CSV data per RFC 4180 (handling UTF-8 BOM, CRLF/LF, quoted commas,
-    /// escaped `""` quotes, and embedded multiline fields).
+    /// escaped `""` quotes, and embedded multiline fields) by scanning raw UTF-8 bytes
+    /// directly without materializing a `[Unicode.Scalar]` copy.
     public static func parseCSV(_ data: Data) throws -> [[String]] {
         guard data.count <= TransferLimits.maxPayloadBytes else {
             throw TransferError.fileTooLarge
         }
-        let cleaned = TransferHelpers.strippingUTF8BOM(data)
-        guard let text = String(data: cleaned, encoding: .utf8) else {
-            throw TransferError.invalidFormat("CSV file is not valid UTF-8.")
+        return try data.withUnsafeBytes { rawBuffer in
+            let bytes = rawBuffer.bindMemory(to: UInt8.self)
+            return try parseCSVUTF8Bytes(bytes)
         }
-        return try parseCSVString(text)
     }
 
-    /// Parses a CSV string per RFC 4180.
+    /// Parses a CSV string per RFC 4180 by scanning its UTF-8 byte storage directly.
     public static func parseCSVString(_ input: String) throws -> [[String]] {
-        // Also strip a Unicode BOM scalar if callers passed a String directly.
-        let source: Substring = input.hasPrefix("\u{FEFF}") ? input.dropFirst() : input[...]
-        guard !source.isEmpty else { return [] }
+        var mutable = input
+        return try mutable.withUTF8 { bytes in
+            try parseCSVUTF8Bytes(bytes)
+        }
+    }
 
-        let scalars = Array(source.unicodeScalars)
-        let count = scalars.count
+    private static func parseCSVUTF8Bytes(_ bytes: UnsafeBufferPointer<UInt8>) throws -> [[String]] {
+        let count = bytes.count
+        guard count > 0 else { return [] }
+
+        // Strip leading UTF-8 BOM (EF BB BF) if present.
         var index = 0
+        if count >= 3, bytes[0] == 0xEF, bytes[1] == 0xBB, bytes[2] == 0xBF {
+            index = 3
+        }
+        guard index < count else { return [] }
+
+        let quoteByte: UInt8 = 0x22  // '"'
+        let commaByte: UInt8 = 0x2C  // ','
+        let crByte: UInt8 = 0x0D     // '\r'
+        let lfByte: UInt8 = 0x0A     // '\n'
 
         var rows: [[String]] = []
         var currentRow: [String] = []
-        var fieldScalars: [Unicode.Scalar] = []
+        var scratch: [UInt8] = []
         var inQuotes = false
         var fieldStart = true
         var sawFieldContent = false
 
-        func finishField() {
-            currentRow.append(String(String.UnicodeScalarView(fieldScalars)))
-            fieldScalars.removeAll(keepingCapacity: true)
-            fieldStart = true
-            sawFieldContent = false
+        // Track contiguous slice bounds for zero-copy fast path (no escaped quotes).
+        var sliceStart = index
+        var sliceEnd = index
+        var usingScratch = false
+
+        func decodeUTF8Field(_ slice: UnsafeBufferPointer<UInt8>) throws -> String {
+            guard !slice.isEmpty else { return "" }
+            guard let str = String(bytes: slice, encoding: .utf8) else {
+                throw TransferError.invalidFormat("CSV file is not valid UTF-8.")
+            }
+            return str
         }
 
-        func finishRow() {
-            finishField()
+        func finishField() throws {
+            let decoded: String
+            if usingScratch {
+                guard let str = String(bytes: scratch, encoding: .utf8) else {
+                    throw TransferError.invalidFormat("CSV file is not valid UTF-8.")
+                }
+                decoded = str
+                scratch.removeAll(keepingCapacity: true)
+                usingScratch = false
+            } else if sliceEnd > sliceStart, let base = bytes.baseAddress {
+                let fieldSlice = UnsafeBufferPointer(
+                    start: base.advanced(by: sliceStart),
+                    count: sliceEnd - sliceStart
+                )
+                decoded = try decodeUTF8Field(fieldSlice)
+            } else {
+                decoded = ""
+            }
+            currentRow.append(decoded)
+            fieldStart = true
+            sawFieldContent = false
+            sliceStart = index
+            sliceEnd = index
+        }
+
+        func finishRow() throws {
+            try finishField()
             // Skip completely empty blank lines (single empty string).
             if !(currentRow.count == 1 && currentRow[0].isEmpty) {
                 rows.append(currentRow)
@@ -67,21 +112,36 @@ public enum CSVTransfer {
             currentRow.removeAll(keepingCapacity: true)
         }
 
+        func spillSliceToScratch() {
+            if !usingScratch {
+                usingScratch = true
+                if sliceEnd > sliceStart, let base = bytes.baseAddress {
+                    scratch.append(
+                        contentsOf: UnsafeBufferPointer(
+                            start: base.advanced(by: sliceStart),
+                            count: sliceEnd - sliceStart
+                        )
+                    )
+                }
+            }
+        }
+
         while index < count {
-            let scalar = scalars[index]
+            let byte = bytes[index]
 
             if inQuotes {
-                if scalar == "\"" {
-                    if index + 1 < count, scalars[index + 1] == "\"" {
-                        fieldScalars.append("\"")
+                if byte == quoteByte {
+                    if index + 1 < count, bytes[index + 1] == quoteByte {
+                        spillSliceToScratch()
+                        scratch.append(quoteByte)
                         index += 2
                     } else {
                         inQuotes = false
                         index += 1
                         // After a closing quote, only delimiter, line break, or EOF is valid.
                         if index < count {
-                            let next = scalars[index]
-                            if next != "," && next != "\r" && next != "\n" {
+                            let next = bytes[index]
+                            if next != commaByte && next != crByte && next != lfByte {
                                 throw TransferError.invalidFormat(
                                     "Unexpected character after closing quote in CSV."
                                 )
@@ -89,31 +149,46 @@ public enum CSVTransfer {
                         }
                     }
                 } else {
-                    fieldScalars.append(scalar)
+                    if usingScratch {
+                        scratch.append(byte)
+                    } else {
+                        sliceEnd = index + 1
+                    }
                     index += 1
                 }
             } else {
-                if scalar == "\"" && fieldStart {
+                if byte == quoteByte && fieldStart {
                     inQuotes = true
                     fieldStart = false
                     sawFieldContent = true
                     index += 1
-                } else if scalar == "," {
-                    finishField()
+                    sliceStart = index
+                    sliceEnd = index
+                } else if byte == commaByte {
+                    try finishField()
                     sawFieldContent = true
                     index += 1
-                } else if scalar == "\r" {
-                    if index + 1 < count, scalars[index + 1] == "\n" {
+                    sliceStart = index
+                    sliceEnd = index
+                } else if byte == crByte {
+                    if index + 1 < count, bytes[index + 1] == lfByte {
                         index += 2
                     } else {
                         index += 1
                     }
-                    finishRow()
-                } else if scalar == "\n" {
+                    try finishRow()
+                    sliceStart = index
+                    sliceEnd = index
+                } else if byte == lfByte {
                     index += 1
-                    finishRow()
+                    try finishRow()
+                    sliceStart = index
+                    sliceEnd = index
                 } else {
-                    fieldScalars.append(scalar)
+                    if fieldStart {
+                        sliceStart = index
+                    }
+                    sliceEnd = index + 1
                     fieldStart = false
                     sawFieldContent = true
                     index += 1
@@ -126,7 +201,7 @@ public enum CSVTransfer {
         }
 
         if sawFieldContent || !currentRow.isEmpty {
-            finishRow()
+            try finishRow()
         }
 
         return rows
@@ -353,9 +428,14 @@ public enum CSVTransfer {
                 folderID = nil
             }
 
-            let name = nameRaw ?? fallbackItemName(url: uris.first?.uri, username: username)
+            let name = nameRaw ?? TransferHelpers.fallbackItemTitle(
+                urls: uris.first.map { [$0.uri] } ?? [],
+                username: username
+            )
             let favorite = parseBitwardenBool(favoriteRaw)
             let reprompt = parseBitwardenReprompt(repromptRaw)
+
+            try TransferHelpers.enforceItemLimit(currentCount: ciphers.count)
 
             let cipher: PlaintextCipher
             if cipherType == .secureNote {
@@ -448,7 +528,12 @@ public enum CSVTransfer {
             }
 
             let uris = url.map { [PlaintextUri(uri: $0)] } ?? []
-            let name = title ?? fallbackItemName(url: url, username: username)
+            let name = title ?? TransferHelpers.fallbackItemTitle(
+                urls: url.map { [$0] } ?? [],
+                username: username
+            )
+
+            try TransferHelpers.enforceItemLimit(currentCount: ciphers.count)
 
             ciphers.append(
                 PlaintextCipher(
@@ -530,7 +615,12 @@ public enum CSVTransfer {
             }
 
             let uris = url.map { [PlaintextUri(uri: $0)] } ?? []
-            let name = rawName ?? fallbackItemName(url: url, username: username)
+            let name = rawName ?? TransferHelpers.fallbackItemTitle(
+                urls: url.map { [$0] } ?? [],
+                username: username
+            )
+
+            try TransferHelpers.enforceItemLimit(currentCount: ciphers.count)
 
             ciphers.append(
                 PlaintextCipher(
@@ -654,21 +744,5 @@ public enum CSVTransfer {
                 if name.isEmpty && value.isEmpty { return nil }
                 return PlaintextField(type: .text, name: name.isEmpty ? nil : name, value: value)
             }
-    }
-
-    private static func fallbackItemName(url: String?, username: String?) -> String {
-        if let url {
-            if let host = URL(string: url)?.host, !host.isEmpty {
-                return host
-            }
-            if let host = URL(string: "https://\(url)")?.host, !host.isEmpty {
-                return host
-            }
-            return url
-        }
-        if let username = TransferHelpers.nonEmptyTrimmed(username) {
-            return username
-        }
-        return "Untitled"
     }
 }

@@ -1,6 +1,9 @@
 import CryptoKit
 import Darwin
 import Foundation
+#if os(macOS)
+import Security
+#endif
 import Testing
 @testable import VaultCore
 import VaultPrimitives
@@ -788,6 +791,415 @@ struct SSHAgentServerIntegrationTests {
             #expect(try SSHSigningKey.verifySignature(sigBlob, for: payload, publicKeyBlob: edFixture.publicKeyBlob))
             #expect(await prompter.promptCount == 1)
             #expect(await ctx.keyring.isUnlocked(accountID: ctx.accountID) == false)
+        } catch {
+            await server.stop()
+            await ctx.cleanup()
+            throw error
+        }
+
+        await server.stop()
+        await ctx.cleanup()
+    }
+
+    @Test("stop() immediately cancels queued withSerializedPrompt waiters instead of stalling for approvalTimeout")
+    func stopImmediatelyCancelsQueuedPromptWaiters() async throws {
+        let ctx = try await TestVaultContext.make()
+        let edFixture = try SSHTestKeyFixtures.generateEd25519(comment: "cancel-test@example")
+        try await ctx.insertSSHKeyCipher(id: "ssh-cancel", name: "Cancel Key", fixture: edFixture)
+
+        actor BlockingPrompter: SSHApprovalPrompter {
+            private let startedCont: AsyncStream<Void>.Continuation
+            private var promptCount = 0
+
+            init(startedCont: AsyncStream<Void>.Continuation) {
+                self.startedCont = startedCont
+            }
+
+            func count() -> Int { promptCount }
+
+            func requestApproval(_ request: SSHApprovalRequest) async -> SSHApprovalDecision {
+                promptCount += 1
+                startedCont.yield()
+                // Sleep until cancelled (much longer than test budget).
+                try? await Task.sleep(for: .seconds(60))
+                return .denied
+            }
+        }
+
+        let (startedStream, startedCont) = AsyncStream<Void>.makeStream()
+        let prompter = BlockingPrompter(startedCont: startedCont)
+        let server = SSHAgentServer(
+            configuration: SSHAgentConfiguration(
+                socketPath: ctx.socketPath,
+                approvalTimeout: .seconds(60)
+            ),
+            database: ctx.database,
+            keyring: ctx.keyring,
+            prompter: prompter
+        )
+
+        try await server.start()
+
+        let signReq = SSHSignRequest(
+            keyBlob: edFixture.publicKeyBlob,
+            data: Data("queued-payload".utf8),
+            flags: 0
+        )
+
+        // Client 1 enters the prompter and holds the prompt slot.
+        let client1 = try POSIXAgentClient(socketPath: ctx.socketPath)
+        let client1Task = Task.detached {
+            _ = try? client1.send(.signRequest(signReq))
+        }
+        for await _ in startedStream { break }
+
+        // Client 2 queues behind Client 1 in `withSerializedPrompt`.
+        let client2 = try POSIXAgentClient(socketPath: ctx.socketPath)
+        let client2Task = Task.detached {
+            _ = try? client2.send(.signRequest(signReq))
+        }
+        try await Task.sleep(for: .milliseconds(100))
+
+        // `stop()` must unblock both active and queued prompt waiters quickly (< 3s, not 60s).
+        let stopStart = ContinuousClock.now
+        await server.stop()
+        let elapsed = stopStart.duration(to: .now)
+
+        client1.close()
+        client2.close()
+        await client1Task.value
+        await client2Task.value
+        await ctx.cleanup()
+
+        #expect(elapsed < .seconds(3))
+        #expect(await prompter.count() == 1)
+    }
+
+    @Test("Stale SSH identity cache refreshes when cipher revisionDate changes on rename")
+    func staleIdentityCacheRefreshesOnRevisionChange() async throws {
+        let ctx = try await TestVaultContext.make()
+        let edFixture = try SSHTestKeyFixtures.generateEd25519(comment: "rename@example")
+        try await ctx.insertSSHKeyCipher(id: "ssh-rename", name: "Original Key Name", fixture: edFixture)
+
+        let prompter = MockPrompter(decision: .approved(duration: .once))
+        let server = SSHAgentServer(
+            configuration: SSHAgentConfiguration(socketPath: ctx.socketPath),
+            database: ctx.database,
+            keyring: ctx.keyring,
+            prompter: prompter
+        )
+        try await server.start()
+
+        do {
+            let client = try POSIXAgentClient(socketPath: ctx.socketPath)
+            defer { client.close() }
+
+            // 1. Prime cache with original name.
+            let resp1 = try client.send(.requestIdentities)
+            guard case .identitiesAnswer(let ids1) = resp1 else {
+                Issue.record("Expected identitiesAnswer, got \(resp1)")
+                await server.stop()
+                await ctx.cleanup()
+                return
+            }
+            #expect(ids1.count == 1)
+            #expect(ids1[0].comment == "Original Key Name")
+
+            // 2. Rename cipher with a newer revisionDate (same cipherID!).
+            let renamedPlaintext = PlaintextCipher(
+                id: "ssh-rename",
+                type: .sshKey,
+                name: "Renamed Prod Key",
+                sshKey: PlaintextSshKey(
+                    privateKey: edFixture.openSSHPEM,
+                    publicKey: edFixture.authorizedPublicKeyLine,
+                    keyFingerprint: edFixture.fingerprint
+                )
+            )
+            let encrypted = try await ctx.keyring.encryptCipher(
+                accountID: ctx.accountID,
+                plaintext: renamedPlaintext,
+                generatePerItemKey: true
+            )
+            let newerISO = BitwardenJSON.formatISO8601Date(Date().addingTimeInterval(60))
+            let updatedRow = CipherRow(
+                id: "ssh-rename",
+                accountID: ctx.accountID,
+                type: CipherType.sshKey.rawValue,
+                revisionDate: newerISO,
+                creationDate: newerISO,
+                encName: encrypted.encName.stringValue,
+                encNotes: encrypted.encNotes?.stringValue,
+                encBlob: try encrypted.payload.encodedJSON(),
+                encCipherKey: encrypted.encCipherKey?.stringValue
+            )
+            try await ctx.database.upsertCiphers([updatedRow])
+
+            // 3. REQUEST_IDENTITIES must detect revisionDate change and return the new name.
+            let resp2 = try client.send(.requestIdentities)
+            guard case .identitiesAnswer(let ids2) = resp2 else {
+                Issue.record("Expected identitiesAnswer, got \(resp2)")
+                await server.stop()
+                await ctx.cleanup()
+                return
+            }
+            #expect(ids2.count == 1)
+            #expect(ids2[0].comment == "Renamed Prod Key")
+
+            // 4. Rename again without calling REQUEST_IDENTITIES first, then SIGN_REQUEST directly:
+            //    prompt must receive the fresh name from the refreshed cache.
+            let thirdPlaintext = PlaintextCipher(
+                id: "ssh-rename",
+                type: .sshKey,
+                name: "Third Key Name",
+                sshKey: PlaintextSshKey(
+                    privateKey: edFixture.openSSHPEM,
+                    publicKey: edFixture.authorizedPublicKeyLine,
+                    keyFingerprint: edFixture.fingerprint
+                )
+            )
+            let encrypted3 = try await ctx.keyring.encryptCipher(
+                accountID: ctx.accountID,
+                plaintext: thirdPlaintext,
+                generatePerItemKey: true
+            )
+            let newestISO = BitwardenJSON.formatISO8601Date(Date().addingTimeInterval(120))
+            try await ctx.database.upsertCiphers([CipherRow(
+                id: "ssh-rename",
+                accountID: ctx.accountID,
+                type: CipherType.sshKey.rawValue,
+                revisionDate: newestISO,
+                creationDate: newestISO,
+                encName: encrypted3.encName.stringValue,
+                encNotes: encrypted3.encNotes?.stringValue,
+                encBlob: try encrypted3.payload.encodedJSON(),
+                encCipherKey: encrypted3.encCipherKey?.stringValue
+            )])
+
+            let signResp = try client.send(.signRequest(SSHSignRequest(
+                keyBlob: edFixture.publicKeyBlob,
+                data: Data("sign-after-rename".utf8),
+                flags: 0
+            )))
+            guard case .signResponse = signResp else {
+                Issue.record("Expected signResponse, got \(signResp)")
+                await server.stop()
+                await ctx.cleanup()
+                return
+            }
+            let prompts = await prompter.receivedRequests
+            #expect(prompts.last?.itemName == "Third Key Name")
+        } catch {
+            await server.stop()
+            await ctx.cleanup()
+            throw error
+        }
+
+        await server.stop()
+        await ctx.cleanup()
+    }
+
+    @Test("Ineligible trashed or archived SSH key in public cache is rejected BEFORE prompting")
+    func ineligibleTrashedOrArchivedKeyRejectedBeforePrompt() async throws {
+        let ctx = try await TestVaultContext.make()
+        let trashedKey = try SSHTestKeyFixtures.generateEd25519(comment: "trashed@example")
+        let archivedKey = try SSHTestKeyFixtures.generateEd25519(comment: "archived@example")
+        try await ctx.insertSSHKeyCipher(id: "ssh-trashed", name: "Trashed Key", fixture: trashedKey)
+        try await ctx.insertSSHKeyCipher(id: "ssh-archived", name: "Archived Key", fixture: archivedKey)
+
+        // Seed stale rows in ssh_public_identities as if cached before trash/archive.
+        try await ctx.database.replaceSSHPublicIdentities([
+            SSHPublicIdentityRow(
+                accountID: ctx.accountID,
+                cipherID: "ssh-trashed",
+                name: "Trashed Key",
+                publicKey: trashedKey.authorizedPublicKeyLine
+            ),
+            SSHPublicIdentityRow(
+                accountID: ctx.accountID,
+                cipherID: "ssh-archived",
+                name: "Archived Key",
+                publicKey: archivedKey.authorizedPublicKeyLine
+            ),
+        ], accountID: ctx.accountID)
+
+        // Now mark one trashed and one archived in the cipher table while leaving cache stale.
+        let nowISO = BitwardenJSON.formatISO8601Date(Date().addingTimeInterval(30))
+        if let trashedRow = try await ctx.database.cipher(id: "ssh-trashed", accountID: ctx.accountID) {
+            try await ctx.database.upsertCiphers([CipherRow(
+                id: trashedRow.id,
+                accountID: trashedRow.accountID,
+                type: trashedRow.type,
+                revisionDate: nowISO,
+                creationDate: trashedRow.creationDate,
+                deletedDate: nowISO,
+                encName: trashedRow.encName,
+                encNotes: trashedRow.encNotes,
+                encBlob: trashedRow.encBlob,
+                encCipherKey: trashedRow.encCipherKey
+            )])
+        }
+        if let archivedRow = try await ctx.database.cipher(id: "ssh-archived", accountID: ctx.accountID) {
+            try await ctx.database.upsertCiphers([CipherRow(
+                id: archivedRow.id,
+                accountID: archivedRow.accountID,
+                type: archivedRow.type,
+                revisionDate: nowISO,
+                creationDate: archivedRow.creationDate,
+                archivedDate: nowISO,
+                encName: archivedRow.encName,
+                encNotes: archivedRow.encNotes,
+                encBlob: archivedRow.encBlob,
+                encCipherKey: archivedRow.encCipherKey
+            )])
+        }
+
+        let prompter = MockPrompter(decision: .approved(duration: .once))
+        let server = SSHAgentServer(
+            configuration: SSHAgentConfiguration(socketPath: ctx.socketPath),
+            database: ctx.database,
+            keyring: ctx.keyring,
+            prompter: prompter
+        )
+        try await server.start()
+
+        do {
+            let client = try POSIXAgentClient(socketPath: ctx.socketPath)
+            defer { client.close() }
+
+            let respTrashed = try client.send(.signRequest(SSHSignRequest(
+                keyBlob: trashedKey.publicKeyBlob,
+                data: Data("should-not-prompt".utf8),
+                flags: 0
+            )))
+            #expect(respTrashed == .failure)
+
+            let respArchived = try client.send(.signRequest(SSHSignRequest(
+                keyBlob: archivedKey.publicKeyBlob,
+                data: Data("should-not-prompt-archived".utf8),
+                flags: 0
+            )))
+            #expect(respArchived == .failure)
+
+            // Crucially, the user must NEVER have been prompted for either ineligible key.
+            #expect(await prompter.receivedRequests.isEmpty)
+        } catch {
+            await server.stop()
+            await ctx.cleanup()
+            throw error
+        }
+
+        await server.stop()
+        await ctx.cleanup()
+    }
+
+    @Test("Peers with disabled library validation are clamped to .once and ineligible for approval caching")
+    func libraryValidationDisabledPeersClampedToOnce() async throws {
+        #if os(macOS)
+        // Verify pure entitlement / status evaluation helper directly.
+        #expect(SSHPeerIdentity.evaluateLibraryValidation(
+            staticFlags: SSHPeerIdentity.csHardenedRuntime,
+            dynamicStatus: SecCodeStatus.valid.rawValue | SSHPeerIdentity.csRequireLibraryValidation,
+            entitlements: nil,
+            isApplePlatformAnchor: false
+        ) == true)
+
+        #expect(SSHPeerIdentity.evaluateLibraryValidation(
+            staticFlags: SSHPeerIdentity.csHardenedRuntime,
+            dynamicStatus: SecCodeStatus.valid.rawValue,
+            entitlements: ["com.apple.security.cs.disable-library-validation": true],
+            isApplePlatformAnchor: false
+        ) == false)
+
+        #expect(SSHPeerIdentity.evaluateLibraryValidation(
+            staticFlags: SSHPeerIdentity.csHardenedRuntime,
+            dynamicStatus: SecCodeStatus.valid.rawValue,
+            entitlements: ["com.apple.security.cs.allow-dyld-environment-variables": true],
+            isApplePlatformAnchor: true
+        ) == false)
+
+        #expect(SSHPeerIdentity.evaluateLibraryValidation(
+            staticFlags: SSHPeerIdentity.csHardenedRuntime,
+            dynamicStatus: SecCodeStatus.valid.rawValue | SecCodeStatus.debugged.rawValue,
+            entitlements: nil,
+            isApplePlatformAnchor: false
+        ) == false)
+        #endif
+
+        // End-to-end: a signed peer with `isLibraryValidationEnforced == false` must NOT cache `.untilLock`.
+        let ctx = try await TestVaultContext.make()
+        let edFixture = try SSHTestKeyFixtures.generateEd25519(comment: "lv@example")
+        try await ctx.insertSSHKeyCipher(id: "ssh-lv", name: "LV Key", fixture: edFixture)
+
+        let injectablePeer = SSHPeerIdentity(
+            uid: Darwin.geteuid(),
+            pid: 9999,
+            signingIdentifier: "com.example.injectable",
+            teamIdentifier: "TEAM123456",
+            executablePath: "/Applications/Injectable.app/Contents/MacOS/Injectable",
+            displayName: "Injectable",
+            isCodeSigned: true,
+            isLibraryValidationEnforced: false
+        )
+        #expect(injectablePeer.canCacheApproval == false)
+
+        let prompter = MockPrompter(decision: .approved(duration: .untilLock))
+        let server = SSHAgentServer(
+            configuration: SSHAgentConfiguration(socketPath: ctx.socketPath),
+            database: ctx.database,
+            keyring: ctx.keyring,
+            prompter: prompter,
+            peerResolver: { _ in injectablePeer }
+        )
+        try await server.start()
+
+        do {
+            let client = try POSIXAgentClient(socketPath: ctx.socketPath)
+            defer { client.close() }
+
+            // Bind session so caching WOULD normally apply if peer were eligible.
+            let hostFixture = try SSHTestKeyFixtures.generateEd25519(comment: "host@example")
+            let sessionID = Data(repeating: 0x33, count: 32)
+            let hostSigningKey = try SSHSigningKey.parse(privateKeyPEM: hostFixture.openSSHPEM)
+            let bindSig = try hostSigningKey.sign(data: sessionID)
+            let bindResp = try client.send(.sessionBind(SSHSessionBindRequest(
+                hostKeyBlob: hostFixture.publicKeyBlob,
+                sessionID: sessionID,
+                signatureBlob: bindSig,
+                forwardingFlag: 0
+            )))
+            #expect(bindResp == .success)
+
+            let userAuthData = SSHUserAuthRequest(
+                sessionID: sessionID,
+                userName: "alice",
+                serviceName: "ssh-connection",
+                methodName: SSHAgentProtocol.hostBoundMethodName,
+                hasSignature: true,
+                algorithmName: "ssh-ed25519",
+                publicKeyBlob: edFixture.publicKeyBlob,
+                hostKeyBlob: hostFixture.publicKeyBlob
+            ).encode()
+
+            // Sign twice: both requests MUST prompt because the peer is clamped to .once.
+            let resp1 = try client.send(.signRequest(SSHSignRequest(
+                keyBlob: edFixture.publicKeyBlob,
+                data: userAuthData,
+                flags: 0
+            )))
+            let resp2 = try client.send(.signRequest(SSHSignRequest(
+                keyBlob: edFixture.publicKeyBlob,
+                data: userAuthData,
+                flags: 0
+            )))
+            guard case .signResponse = resp1, case .signResponse = resp2 else {
+                Issue.record("Expected both signs to succeed, got \(resp1), \(resp2)")
+                await server.stop()
+                await ctx.cleanup()
+                return
+            }
+            #expect(await prompter.receivedRequests.count == 2)
+            #expect(await server.approvalCache.activeCount() == 0)
         } catch {
             await server.stop()
             await ctx.cleanup()

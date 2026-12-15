@@ -56,6 +56,11 @@ public actor SSHAgentServer {
         let publicKeyBlob: Data
     }
 
+    private struct PromptWaiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Bool, Never>
+    }
+
     public let configuration: SSHAgentConfiguration
     public let approvalCache: SSHApprovalCache
 
@@ -69,6 +74,11 @@ public actor SSHAgentServer {
         label: "dev.moooyo.openvault.ssh-agent.io",
         qos: .userInitiated
     )
+    private let peerResolutionQueue = DispatchQueue(
+        label: "dev.moooyo.openvault.ssh-agent.peer-auth",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
 
     private var listenFD: Int32 = -1
     private var acceptSource: DispatchSourceRead?
@@ -77,9 +87,14 @@ public actor SSHAgentServer {
     private var activeConnections: [UUID: Task<Void, Never>] = [:]
     private var isStarted = false
 
-    // FIFO approval prompt serialization queue.
+    // Per-account snapshot of `[cipherID: revisionDate]` captured when `ssh_public_identities`
+    // was last refreshed while unlocked, detecting item renames and key rotations.
+    private var cachedIdentityRevisions: [String: [String: String]] = [:]
+
+    // FIFO approval prompt serialization queue with cancellation support.
     private var promptBusy = false
-    private var promptWaiters: [CheckedContinuation<Void, Never>] = []
+    private var promptWaiters: [PromptWaiter] = []
+    private var cancelledPromptWaiterIDs: Set<UUID> = []
 
     public var isRunning: Bool { isStarted }
     public var activeConnectionCount: Int { activeConnections.count }
@@ -146,6 +161,9 @@ public actor SSHAgentServer {
         let fd = try Self.createAndBindListeningSocket(at: socketPath)
         do {
             let boundIdentity = try Self.verifyBoundSocketIdentity(at: socketPath)
+            // Assign immediately so any subsequent startup failure preserves `dev:ino` verification
+            // when unlinking the newly bound socket.
+            self.boundSocketIdentity = boundIdentity
             let symlinkPath: String?
             if let requestedSymlink = configuration.compatibilitySymlinkPath {
                 try Self.installCompatibilitySymlink(
@@ -161,7 +179,6 @@ public actor SSHAgentServer {
             await approvalCache.subscribe(to: keyring)
 
             self.listenFD = fd
-            self.boundSocketIdentity = boundIdentity
             self.createdSymlinkPath = symlinkPath
             self.isStarted = true
 
@@ -177,6 +194,7 @@ public actor SSHAgentServer {
         } catch {
             _ = Darwin.close(fd)
             Self.unlinkSocketIfOwned(at: socketPath, expectedIdentity: boundSocketIdentity)
+            self.boundSocketIdentity = nil
             throw error
         }
     }
@@ -205,6 +223,14 @@ public actor SSHAgentServer {
             _ = Darwin.close(fdToClose)
         }
 
+        // Immediately release any queued prompt waiters before awaiting tasks so stop() never stalls.
+        let queuedWaiters = promptWaiters
+        promptWaiters.removeAll()
+        for waiter in queuedWaiters {
+            waiter.continuation.resume(returning: false)
+        }
+        cancelledPromptWaiterIDs.removeAll()
+
         let tasks = Array(activeConnections.values)
         for task in tasks {
             task.cancel()
@@ -213,6 +239,7 @@ public actor SSHAgentServer {
             await task.value
         }
         activeConnections.removeAll()
+        cachedIdentityRevisions.removeAll()
 
         await approvalCache.stopObserving()
         await approvalCache.clearAll()
@@ -259,10 +286,11 @@ public actor SSHAgentServer {
 
             do {
                 try Self.configureAcceptedClientSocket(clientFD)
-                let peer = try peerResolver(clientFD)
                 let connectionID = UUID()
                 let socket = AsyncUnixSocket(fd: clientFD, queue: ioQueue)
                 let config = configuration
+                let resolver = peerResolver
+                let resolutionQueue = peerResolutionQueue
 
                 let task = Task { [weak self] in
                     guard let self else {
@@ -272,16 +300,47 @@ public actor SSHAgentServer {
                     defer {
                         socket.close()
                     }
-                    await self.runConnection(
-                        socket: socket,
-                        peer: peer,
-                        configuration: config
-                    )
+                    // Offload blocking Security.framework code-signing resolution off the
+                    // actor executor and Swift cooperative thread pool.
+                    let peer: SSHPeerIdentity
+                    do {
+                        peer = try await Self.resolvePeerOffActor(
+                            socketFD: clientFD,
+                            queue: resolutionQueue,
+                            resolver: resolver
+                        )
+                    } catch {
+                        await self.connectionDidFinish(id: connectionID)
+                        return
+                    }
+                    if !Task.isCancelled {
+                        await self.runConnection(
+                            socket: socket,
+                            peer: peer,
+                            configuration: config
+                        )
+                    }
                     await self.connectionDidFinish(id: connectionID)
                 }
                 activeConnections[connectionID] = task
             } catch {
                 _ = Darwin.close(clientFD)
+            }
+        }
+    }
+
+    private nonisolated static func resolvePeerOffActor(
+        socketFD: Int32,
+        queue: DispatchQueue,
+        resolver: @escaping @Sendable (Int32) throws -> SSHPeerIdentity
+    ) async throws -> SSHPeerIdentity {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                do {
+                    continuation.resume(returning: try resolver(socketFD))
+                } catch {
+                    continuation.resume(throwing: error)
+                }
             }
         }
     }
@@ -470,11 +529,12 @@ public actor SSHAgentServer {
         let fingerprint = SSHKeyEncoding.fingerprint(forPublicKeyBlob: request.keyBlob)
         let hostKeyFP = sessionBinding?.hostKeyFingerprint
 
-        // 4. Fast path: unlocked vault + code-signed peer + valid cached approval for (account, cipher, hostKey, peer).
-        // M-9: Unsigned or ad-hoc peers are never eligible for cached approvals.
+        // 4. Fast path: unlocked vault + cache-eligible peer (validly signed & library validation
+        // enforced) + valid cached approval for (account, cipher, hostKey, peer).
+        // M-9: Unsigned, ad-hoc, or library-validation-disabled peers are never eligible for cached approvals.
         let unlockedBeforePrompt = await keyring.isUnlocked(accountID: accountID)
         let hasCachedApproval: Bool
-        if unlockedBeforePrompt && peer.isCodeSigned {
+        if unlockedBeforePrompt && peer.canCacheApproval {
             hasCachedApproval = await approvalCache.isApproved(
                 accountID: accountID,
                 cipherID: matched.cipherID,
@@ -542,7 +602,7 @@ public actor SSHAgentServer {
 
             // Re-check cache after waiting in FIFO queue (an earlier prompt may have cached approval).
             if unlockedNow,
-               peer.isCodeSigned,
+               peer.canCacheApproval,
                await approvalCache.isApproved(
                    accountID: accountID,
                    cipherID: matched.cipherID,
@@ -581,9 +641,9 @@ public actor SSHAgentServer {
                 guard await keyring.isUnlocked(accountID: accountID) else {
                     return nil
                 }
-                // M-9: Never cache approvals for unsigned or ad-hoc peers; clamp to `.once` so
-                // replacing an executable at a user-writable path can never inherit approval.
-                let effectiveDuration: SSHApprovalDuration = peer.isCodeSigned ? duration : .once
+                // M-9: Never cache approvals for unsigned, ad-hoc, or library-validation-disabled
+                // peers; clamp to `.once`.
+                let effectiveDuration: SSHApprovalDuration = peer.canCacheApproval ? duration : .once
                 await approvalCache.recordApproval(
                     accountID: accountID,
                     cipherID: matched.cipherID,
@@ -597,26 +657,64 @@ public actor SSHAgentServer {
     }
 
     private func withSerializedPrompt<T: Sendable>(
-        _ body: () async -> T
-    ) async -> T {
+        _ body: () async -> T?
+    ) async -> T? {
+        guard !Task.isCancelled else {
+            return nil
+        }
+
         if promptBusy {
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                promptWaiters.append(continuation)
+            let waiterID = UUID()
+            let acquired = await withTaskCancellationHandler {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                    if Task.isCancelled || cancelledPromptWaiterIDs.remove(waiterID) != nil {
+                        continuation.resume(returning: false)
+                        return
+                    }
+                    promptWaiters.append(PromptWaiter(id: waiterID, continuation: continuation))
+                }
+            } onCancel: {
+                Task { [weak self] in
+                    await self?.cancelPromptWaiter(id: waiterID)
+                }
+            }
+            guard acquired, !Task.isCancelled else {
+                if acquired {
+                    releasePromptSlot()
+                }
+                return nil
             }
         } else {
             promptBusy = true
         }
 
         defer {
-            if !promptWaiters.isEmpty {
-                let next = promptWaiters.removeFirst()
-                next.resume()
-            } else {
-                promptBusy = false
-            }
+            releasePromptSlot()
         }
 
         return await body()
+    }
+
+    private func cancelPromptWaiter(id: UUID) {
+        if let index = promptWaiters.firstIndex(where: { $0.id == id }) {
+            let waiter = promptWaiters.remove(at: index)
+            waiter.continuation.resume(returning: false)
+            return
+        }
+        cancelledPromptWaiterIDs.insert(id)
+        if cancelledPromptWaiterIDs.count > 64 {
+            cancelledPromptWaiterIDs.removeAll(keepingCapacity: false)
+            cancelledPromptWaiterIDs.insert(id)
+        }
+    }
+
+    private func releasePromptSlot() {
+        while !promptWaiters.isEmpty {
+            let next = promptWaiters.removeFirst()
+            next.continuation.resume(returning: true)
+            return
+        }
+        promptBusy = false
     }
 
     private nonisolated func promptWithTimeout(
@@ -643,11 +741,16 @@ public actor SSHAgentServer {
         let activeCiphers = (try? await database.ciphers(accountID: accountID, scope: .active)) ?? []
         let eligibleCiphers = activeCiphers.filter(Self.isEligibleSSHCipher)
         let eligibleIDs = Set(eligibleCiphers.map(\.id))
+        let currentRevisions = Dictionary(
+            uniqueKeysWithValues: eligibleCiphers.map { ($0.id, $0.revisionDate) }
+        )
 
         let cachedRows = (try? await database.sshPublicIdentities(accountID: accountID)) ?? []
         let cachedIDs = Set(cachedRows.map(\.cipherID))
 
-        if !eligibleIDs.isEmpty && cachedIDs == eligibleIDs {
+        if !eligibleIDs.isEmpty
+            && cachedIDs == eligibleIDs
+            && cachedIdentityRevisions[accountID] == currentRevisions {
             var resolved: [ResolvedSSHIdentity] = []
             resolved.reserveCapacity(cachedRows.count)
             var allValid = true
@@ -734,7 +837,8 @@ public actor SSHAgentServer {
             )
         }
 
-        // Best-effort update of the public identity cache (ignored if DB is read-only).
+        // Record observed revisions and best-effort update the public identity cache.
+        cachedIdentityRevisions[accountID] = currentRevisions
         try? await database.replaceSSHPublicIdentities(rowsToPersist, accountID: accountID)
         return resolved
     }
@@ -743,10 +847,21 @@ public actor SSHAgentServer {
         forPublicKeyBlob keyBlob: Data,
         accountID: String
     ) async -> ResolvedSSHIdentity? {
+        let isUnlocked = await keyring.isUnlocked(accountID: accountID)
         let cachedRows = (try? await database.sshPublicIdentities(accountID: accountID)) ?? []
+
         for row in cachedRows {
             if let parsed = try? SSHKeyEncoding.parseAuthorizedPublicKey(row.publicKey),
                parsed.blob == keyBlob {
+                // Verify the backing cipher is still eligible (not trashed, archived, reprompted,
+                // or hidden) BEFORE prompting the user / Touch ID.
+                guard let cipherRow = try? await database.cipher(id: row.cipherID, accountID: accountID),
+                      Self.isEligibleSSHCipher(cipherRow) else {
+                    continue
+                }
+                if isUnlocked, cachedIdentityRevisions[accountID]?[row.cipherID] != cipherRow.revisionDate {
+                    break
+                }
                 return ResolvedSSHIdentity(
                     cipherID: row.cipherID,
                     itemName: row.name,
@@ -755,8 +870,8 @@ public actor SSHAgentServer {
             }
         }
 
-        // If unlocked and cache missed, refresh from encrypted cipher rows.
-        guard await keyring.isUnlocked(accountID: accountID) else {
+        // If unlocked and cache missed or revision changed, refresh from encrypted cipher rows.
+        guard isUnlocked else {
             return nil
         }
         let refreshed = await loadOrRefreshUnlockedIdentities(accountID: accountID)

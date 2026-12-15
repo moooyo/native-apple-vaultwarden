@@ -545,6 +545,236 @@ struct Phase2HomelabNetworkAndSignalRTests {
         return derSequence(derSet(atv))
     }
 
+    @Test("ServerEnvironment.validateTLSConfiguration rejects corrupt DER CA and corrupt or wrong-password PKCS#12")
+    func validateTLSConfigurationStrictness() throws {
+        let caKey = P256.Signing.PrivateKey()
+        let validCADER = try Self.makeX509CertificateDER(
+            subjectCN: "Valid Homelab CA",
+            issuerCN: "Valid Homelab CA",
+            subjectPublicKey: caKey.publicKey,
+            signingKey: caKey,
+            isCA: true,
+            sanDNS: nil
+        )
+
+        // Valid CA with no mTLS passes.
+        try ServerEnvironment.validateTLSConfiguration(
+            customRootCADER: [validCADER],
+            clientCertificatePKCS12: nil,
+            clientCertificatePassword: nil
+        )
+
+        // Second entry corrupt DER must fail with exact index 1 (no silent drop).
+        #expect(throws: TLSConfigurationError.invalidRootCADER(index: 1)) {
+            try ServerEnvironment.validateTLSConfiguration(
+                customRootCADER: [validCADER, Data([0xDE, 0xAD, 0xBE, 0xEF])],
+                clientCertificatePKCS12: nil,
+                clientCertificatePassword: nil
+            )
+        }
+
+        // Empty DER must fail with index 0.
+        #expect(throws: TLSConfigurationError.invalidRootCADER(index: 0)) {
+            try ServerEnvironment.validateTLSConfiguration(
+                customRootCADER: [Data()],
+                clientCertificatePKCS12: nil,
+                clientCertificatePassword: nil
+            )
+        }
+
+        // Corrupt PKCS#12 bytes must throw invalidClientCertificatePKCS12.
+        do {
+            try ServerEnvironment.validateTLSConfiguration(
+                customRootCADER: [validCADER],
+                clientCertificatePKCS12: Data("not-a-pkcs12-archive".utf8),
+                clientCertificatePassword: "secret"
+            )
+            Issue.record("Expected invalidClientCertificatePKCS12 for corrupt PKCS#12")
+        } catch TLSConfigurationError.invalidClientCertificatePKCS12 {
+            // expected
+        }
+
+        #if os(macOS)
+        // Generate a real password-protected PKCS#12 via openssl to test valid vs wrong passphrase.
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ov-p12-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let keyPath = tempDir.appendingPathComponent("client.key").path
+        let certPath = tempDir.appendingPathComponent("client.crt").path
+        let p12Path = tempDir.appendingPathComponent("client.p12").path
+
+        let gen = Process()
+        gen.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
+        gen.arguments = [
+            "req", "-x509", "-newkey", "rsa:2048",
+            "-keyout", keyPath, "-out", certPath, "-days", "1", "-nodes",
+            "-subj", "/CN=client.homelab.local",
+        ]
+        gen.standardOutput = Pipe()
+        gen.standardError = Pipe()
+        try gen.run()
+        gen.waitUntilExit()
+
+        if gen.terminationStatus == 0 {
+            let export = Process()
+            export.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
+            export.arguments = [
+                "pkcs12", "-export", "-inkey", keyPath, "-in", certPath,
+                "-out", p12Path, "-passout", "pass:correct-pass",
+            ]
+            export.standardOutput = Pipe()
+            export.standardError = Pipe()
+            try export.run()
+            export.waitUntilExit()
+
+            if export.terminationStatus == 0, let p12Data = try? Data(contentsOf: URL(fileURLWithPath: p12Path)) {
+                // Correct passphrase succeeds.
+                try ServerEnvironment.validateTLSConfiguration(
+                    customRootCADER: [validCADER],
+                    clientCertificatePKCS12: p12Data,
+                    clientCertificatePassword: "correct-pass"
+                )
+                // Wrong passphrase throws invalidClientCertificatePKCS12.
+                do {
+                    try ServerEnvironment.validateTLSConfiguration(
+                        customRootCADER: [validCADER],
+                        clientCertificatePKCS12: p12Data,
+                        clientCertificatePassword: "wrong-password"
+                    )
+                    Issue.record("Expected invalidClientCertificatePKCS12 for wrong passphrase")
+                } catch TLSConfigurationError.invalidClientCertificatePKCS12 {
+                    // expected
+                }
+            }
+        }
+        #endif
+    }
+
+    @Test("DirectHTTPDelegate distinguishes custom-CA trust failure from SPKI pinning failure")
+    func customCATrustVsPinningFailureDistinction() throws {
+        let caKey = P256.Signing.PrivateKey()
+        let otherCAKey = P256.Signing.PrivateKey()
+        let leafKey = P256.Signing.PrivateKey()
+
+        let otherCADER = try Self.makeX509CertificateDER(
+            subjectCN: "Other Root CA",
+            issuerCN: "Other Root CA",
+            subjectPublicKey: otherCAKey.publicKey,
+            signingKey: otherCAKey,
+            isCA: true,
+            sanDNS: nil
+        )
+        let leafDER = try Self.makeX509CertificateDER(
+            subjectCN: "vault.homelab.local",
+            issuerCN: "Real Root CA",
+            subjectPublicKey: leafKey.publicKey,
+            signingKey: caKey,
+            isCA: false,
+            sanDNS: "vault.homelab.local"
+        )
+        let leafCert = try #require(SecCertificateCreateWithData(nil, leafDER as CFData))
+
+        // 1. Custom CA only (empty pins) + untrusted leaf -> .customCATrustFailed (NOT .pinningFailed).
+        do {
+            let policy = SecPolicyCreateSSL(true, "vault.homelab.local" as CFString)
+            var trustRef: SecTrust?
+            #expect(SecTrustCreateWithCertificates([leafCert] as CFArray, policy, &trustRef) == errSecSuccess)
+            let trust = try #require(trustRef)
+            let outcome = DirectHTTPDelegate.evaluateServerTrustResult(
+                trust,
+                pinnedSPKISHA256: [],
+                customRootCADER: [otherCADER]
+            )
+            #expect(outcome == .customCATrustFailed)
+        }
+
+        // 2. Corrupt DER mixed with valid DER in customRootCADER -> .customCATrustFailed (never silently dropped).
+        do {
+            let validCADER = try Self.makeX509CertificateDER(
+                subjectCN: "Real Root CA",
+                issuerCN: "Real Root CA",
+                subjectPublicKey: caKey.publicKey,
+                signingKey: caKey,
+                isCA: true,
+                sanDNS: nil
+            )
+            let policy = SecPolicyCreateSSL(true, "vault.homelab.local" as CFString)
+            var trustRef: SecTrust?
+            #expect(SecTrustCreateWithCertificates([leafCert] as CFArray, policy, &trustRef) == errSecSuccess)
+            let trust = try #require(trustRef)
+            let outcome = DirectHTTPDelegate.evaluateServerTrustResult(
+                trust,
+                pinnedSPKISHA256: [],
+                customRootCADER: [validCADER, Data([0x01, 0x02])]
+            )
+            #expect(outcome == .customCATrustFailed)
+        }
+
+        // 3. Explicit pin mismatch -> .pinningFailed.
+        do {
+            let policy = SecPolicyCreateSSL(true, "vault.homelab.local" as CFString)
+            var trustRef: SecTrust?
+            #expect(SecTrustCreateWithCertificates([leafCert] as CFArray, policy, &trustRef) == errSecSuccess)
+            let trust = try #require(trustRef)
+            let outcome = DirectHTTPDelegate.evaluateServerTrustResult(
+                trust,
+                pinnedSPKISHA256: [Data(repeating: 0xAA, count: 32)],
+                customRootCADER: []
+            )
+            #expect(outcome == .pinningFailed)
+        }
+    }
+
+    @Test("ServerEnvironment strips Host, Content-Length, Transfer-Encoding, Cookie, Authorization, and Content-Type custom headers")
+    func forbiddenCustomHeadersStripped() throws {
+        let sanitized = ServerEnvironment.sanitizeCustomHeaders([
+            "Host": "evil.example.com",
+            "content-length": "9999",
+            "Transfer-Encoding": "chunked",
+            "Cookie": "session=hijack",
+            "Authorization": "Bearer evil",
+            "Content-Type": "text/plain",
+            "X-Allowed-Proxy": "tailnet-ok",
+        ])
+        #expect(sanitized == ["X-Allowed-Proxy": "tailnet-ok"])
+    }
+
+    @Test("DirectHTTPDelegate extracts Ed25519 SPKI DER and falls back to X.509 DER SPKI extraction")
+    func ed25519SPKIExtraction() throws {
+        let edKey = Curve25519.Signing.PrivateKey()
+        let rawPub = edKey.publicKey.rawRepresentation
+        let spki = try #require(DirectHTTPDelegate.spkiDERForEd25519RawPublicKey(rawPub))
+        #expect(spki.count == 44)
+        // RFC 8410 Ed25519 SubjectPublicKeyInfo prefix (OID 1.3.101.112 = 2B 65 70)
+        #expect(Array(spki.prefix(12)) == [0x30, 0x2A, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70, 0x03, 0x21, 0x00])
+        #expect(Data(spki.suffix(32)) == rawPub)
+        #expect(DirectHTTPDelegate.spkiDERForEd25519RawPublicKey(Data(count: 16)) == nil)
+
+        // Build a minimal DER X.509 v3 certificate carrying that exact Ed25519 SPKI and verify
+        // `spkiDER(fromCertificateDER:)` extracts it bit-for-bit.
+        let version = Self.derTLV(tag: 0xA0, content: Self.derInteger(Data([0x02])))
+        let serial = Self.derInteger(Data([0x01]))
+        let sigAlg = Self.derSequence(Self.derOID([1, 3, 101, 112]))
+        let name = Self.derName(commonName: "ed25519.homelab.local")
+        let validity = Self.derSequence(
+            Self.derTLV(tag: 0x17, content: Data("250101000000Z".utf8))
+                + Self.derTLV(tag: 0x17, content: Data("350101000000Z".utf8))
+        )
+        let tbs = Self.derSequence(version + serial + sigAlg + name + validity + name + spki)
+        let signature = try edKey.signature(for: tbs)
+        let certDER = Self.derSequence(tbs + sigAlg + Self.derBitString(signature))
+
+        let extractedSPKI = try #require(DirectHTTPDelegate.spkiDER(fromCertificateDER: certDER))
+        #expect(extractedSPKI == spki)
+
+        if let secCert = SecCertificateCreateWithData(nil, certDER as CFData) {
+            let digest = try #require(DirectHTTPDelegate.spkiSHA256(for: secCert))
+            #expect(digest == Data(SHA256.hash(data: spki)))
+        }
+    }
+
     private static func derExtension(oid: [UInt64], critical: Bool, value: Data) -> Data {
         var content = derOID(oid)
         if critical {

@@ -2,6 +2,28 @@
 import Darwin
 #endif
 import Foundation
+import Security
+
+/// Validation errors thrown by `ServerEnvironment.validateTLSConfiguration`.
+public enum TLSConfigurationError: Error, Equatable, Sendable, LocalizedError {
+    /// A DER-encoded Root CA certificate at `index` could not be parsed by `SecCertificateCreateWithData`.
+    case invalidRootCADER(index: Int)
+    /// The supplied PKCS#12 client identity could not be imported (corrupt archive or wrong passphrase).
+    case invalidClientCertificatePKCS12(status: OSStatus)
+    /// The imported PKCS#12 archive did not contain a client `SecIdentity`.
+    case missingClientIdentity
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidRootCADER(let index):
+            return "Invalid DER-encoded Root CA certificate at index \(index)."
+        case .invalidClientCertificatePKCS12(let status):
+            return "Failed to import PKCS#12 client certificate (OSStatus \(status))."
+        case .missingClientIdentity:
+            return "PKCS#12 archive does not contain a client identity."
+        }
+    }
+}
 
 /// Validated Bitwarden / Vaultwarden server environment supporting both single-origin
 /// self-hosted deployments and split-origin Bitwarden Cloud deployments.
@@ -163,11 +185,15 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
     private static let forbiddenCustomHeaderNames: Set<String> = [
         "authorization",
         "content-type",
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "cookie",
     ]
 
     /// Sanitizes user-configured custom headers by trimming names, skipping empty or malformed
     /// names/values (including CR/LF header-injection attempts), and stripping protected headers
-    /// (`Authorization`, `Content-Type`).
+    /// (`Authorization`, `Content-Type`, `Host`, `Content-Length`, `Transfer-Encoding`, `Cookie`).
     public static func sanitizeCustomHeaders(_ headers: [String: String]) -> [String: String] {
         var sanitized: [String: String] = [:]
         sanitized.reserveCapacity(headers.count)
@@ -186,12 +212,52 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
     }
 
     /// Injects sanitized custom headers onto `request` without overwriting headers already set
-    /// explicitly on the request and never overriding `Authorization` or `Content-Type`.
+    /// explicitly on the request and never overriding protected headers.
     public static func applyCustomHeaders(_ headers: [String: String], to request: inout URLRequest) {
         guard !headers.isEmpty else { return }
-        for (name, value) in sanitizeCustomHeaders(headers) {
+        applySanitizedCustomHeaders(sanitizeCustomHeaders(headers), to: &request)
+    }
+
+    /// Injects already-sanitized custom headers onto `request` without re-running sanitization.
+    static func applySanitizedCustomHeaders(_ headers: [String: String], to request: inout URLRequest) {
+        guard !headers.isEmpty else { return }
+        for (name, value) in headers {
             if request.value(forHTTPHeaderField: name) == nil {
                 request.setValue(value, forHTTPHeaderField: name)
+            }
+        }
+    }
+
+    /// Strictly validates custom Root CA DER certificates and an optional PKCS#12 mTLS client
+    /// identity upfront so invalid DER blobs, corrupt PKCS#12 archives, or wrong passphrases fail
+    /// immediately rather than being silently ignored during a TLS handshake.
+    public static func validateTLSConfiguration(
+        customRootCADER: [Data],
+        clientCertificatePKCS12: Data?,
+        clientCertificatePassword: String?
+    ) throws {
+        for (index, der) in customRootCADER.enumerated() {
+            guard !der.isEmpty, SecCertificateCreateWithData(nil, der as CFData) != nil else {
+                throw TLSConfigurationError.invalidRootCADER(index: index)
+            }
+        }
+
+        if let pkcs12 = clientCertificatePKCS12 {
+            guard !pkcs12.isEmpty else {
+                throw TLSConfigurationError.invalidClientCertificatePKCS12(status: errSecParam)
+            }
+            let options: [CFString: Any] = [
+                kSecImportExportPassphrase: clientCertificatePassword ?? "",
+            ]
+            var rawItems: CFArray?
+            let status = SecPKCS12Import(pkcs12 as CFData, options as CFDictionary, &rawItems)
+            guard status == errSecSuccess else {
+                throw TLSConfigurationError.invalidClientCertificatePKCS12(status: status)
+            }
+            guard let items = rawItems as? [[CFString: Any]],
+                  let first = items.first,
+                  first[kSecImportItemIdentity] != nil else {
+                throw TLSConfigurationError.missingClientIdentity
             }
         }
     }
@@ -275,8 +341,6 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
         )
     }
 
-    /// Builds the SignalR notifications WebSocket URL (`wss://.../hub`, or `ws://` for an
-    /// explicit loopback HTTP test override) without embedding credentials in the query string.
     /// Validates an external URL (for example, a server-issued Azure Blob upload or download URL)
     /// against this environment's transport security policy and SSRF host restrictions.
     public func validateExternalURL(_ url: URL) throws -> URL {

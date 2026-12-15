@@ -14,6 +14,18 @@ public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
     public let executablePath: String?
     public let displayName: String
     public let isCodeSigned: Bool
+    /// `true` when the peer process enforces macOS library validation (no
+    /// `disable-library-validation` or `allow-dyld-environment-variables` entitlement,
+    /// not dynamically debugged, and hardened/platform library validation active).
+    /// Peers without library validation can have arbitrary dylibs injected into them
+    /// and are therefore clamped to `.once` approvals.
+    public let isLibraryValidationEnforced: Bool
+
+    /// `true` only when the peer is validly code-signed against Apple's trust root AND
+    /// enforces library validation, making it eligible for cached signing approvals.
+    public var canCacheApproval: Bool {
+        isCodeSigned && isLibraryValidationEnforced
+    }
 
     public init(
         uid: uid_t,
@@ -22,7 +34,8 @@ public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
         teamIdentifier: String? = nil,
         executablePath: String? = nil,
         displayName: String,
-        isCodeSigned: Bool
+        isCodeSigned: Bool,
+        isLibraryValidationEnforced: Bool = true
     ) {
         self.uid = uid
         self.pid = pid
@@ -31,6 +44,7 @@ public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
         self.executablePath = executablePath
         self.displayName = displayName
         self.isCodeSigned = isCodeSigned
+        self.isLibraryValidationEnforced = isCodeSigned ? isLibraryValidationEnforced : false
     }
 
     /// Stable identity key used to scope cached signing approvals to a single calling app:
@@ -55,7 +69,8 @@ public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
     ///
     /// Always verifies `getpeereid` UID matches `geteuid()`. On macOS, extracts the peer's
     /// kernel `audit_token_t` via `LOCAL_PEERTOKEN` and resolves its validated code signing
-    /// identity via `SecCodeCopyGuestWithAttributes` + `SecCodeCopySigningInformation`.
+    /// identity via `SecCodeCopyGuestWithAttributes` + `SecCodeCopySigningInformation` +
+    /// a single `SecCodeCheckValidity` call.
     public static func resolve(socketFD fd: Int32) throws -> SSHPeerIdentity {
         var peerUID: uid_t = 0
         var peerGID: gid_t = 0
@@ -80,12 +95,73 @@ public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
             teamIdentifier: nil,
             executablePath: nil,
             displayName: peerPID > 0 ? "PID \(peerPID)" : "Local Process",
-            isCodeSigned: false
+            isCodeSigned: false,
+            isLibraryValidationEnforced: false
         )
         #endif
     }
 
     #if os(macOS)
+    /// XNU `CS_REQUIRE_LV` bit (`0x2000`) indicating active library validation enforcement.
+    static let csRequireLibraryValidation: UInt32 = 0x0000_2000
+    /// XNU `CS_RUNTIME` bit (`0x10000`) indicating hardened runtime.
+    static let csHardenedRuntime: UInt32 = 0x0001_0000
+
+    /// Evaluates whether a validated signed peer enforces library validation and is safe for
+    /// cached SSH signing approvals.
+    static func evaluateLibraryValidation(
+        staticFlags: UInt32,
+        dynamicStatus: UInt32?,
+        entitlements: [String: Any]?,
+        isApplePlatformAnchor: Bool
+    ) -> Bool {
+        if let entitlements {
+            if isTrueEntitlement(entitlements["com.apple.security.cs.disable-library-validation"]) {
+                return false
+            }
+            if isTrueEntitlement(entitlements["com.apple.security.cs.allow-dyld-environment-variables"]) {
+                return false
+            }
+        }
+
+        if let dynamicStatus {
+            // Reject dynamically invalid or debugger-attached processes.
+            if (dynamicStatus & SecCodeStatus.valid.rawValue) == 0 {
+                return false
+            }
+            if (dynamicStatus & SecCodeStatus.debugged.rawValue) != 0 {
+                return false
+            }
+            if (dynamicStatus & csRequireLibraryValidation) != 0 {
+                return true
+            }
+            if (dynamicStatus & SecCodeStatus.platform.rawValue) != 0 {
+                return true
+            }
+        }
+
+        // Apple platform binaries (`anchor apple`) enforce platform library validation unless
+        // explicitly opted out via the entitlements checked above.
+        if isApplePlatformAnchor {
+            return true
+        }
+
+        // Third-party binaries must opt into library validation or hardened runtime.
+        let hasStaticLV = (staticFlags & csRequireLibraryValidation) != 0
+        let hasHardenedRuntime = (staticFlags & csHardenedRuntime) != 0
+        return hasStaticLV || hasHardenedRuntime
+    }
+
+    private static func isTrueEntitlement(_ value: Any?) -> Bool {
+        if let boolVal = value as? Bool {
+            return boolVal
+        }
+        if let numVal = value as? NSNumber {
+            return numVal.boolValue
+        }
+        return false
+    }
+
     private static func resolveMacOS(
         socketFD fd: Int32,
         peerUID: uid_t,
@@ -118,6 +194,7 @@ public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
         var signingID: String?
         var teamID: String?
         var isCodeSigned = false
+        var isLibraryValidationEnforced = false
 
         if hasAuditToken {
             let tokenData = withUnsafeBytes(of: &auditToken) { Data($0) }
@@ -132,12 +209,6 @@ public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
                 &guestCode
             )
             if copyStatus == errSecSuccess, let guestCode {
-                // Only treat the peer as trusted code-signed if its signature is valid,
-                // NOT ad-hoc signed, and anchored to Apple's trust root:
-                // - Binaries with a Team ID must satisfy `anchor apple generic`.
-                // - Platform binaries without a Team ID must satisfy `anchor apple` so a
-                //   self-signed binary cannot spoof `platform:<signingID>` and hijack approvals.
-                let validStatus = SecCodeCheckValidity(guestCode, SecCSFlags(), nil)
                 var staticCode: SecStaticCode?
                 let staticStatus = SecCodeCopyStaticCode(guestCode, SecCSFlags(), &staticCode)
 
@@ -147,18 +218,32 @@ public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
                        let pathURL = pathCF as URL? {
                         executablePath = pathURL.path
                     }
-                }
 
-                if validStatus == errSecSuccess,
-                   staticStatus == errSecSuccess,
-                   let staticCode {
+                    // Extract static signing info + entitlements, and dynamic runtime status.
                     var infoCF: CFDictionary?
-                    let infoStatus = SecCodeCopySigningInformation(
-                        staticCode,
-                        SecCSFlags(rawValue: kSecCSSigningInformation),
-                        &infoCF
-                    )
+                    let infoFlags = SecCSFlags(rawValue: kSecCSSigningInformation | kSecCSDynamicInformation)
+                    let infoStatus = SecCodeCopySigningInformation(staticCode, infoFlags, &infoCF)
+
+                    // Query dynamic status (`kSecCodeInfoStatus`) directly from the live `SecCode`
+                    // object when available (`SecCode` is toll-free subtype of `SecStaticCode` in CF).
+                    var dynamicStatusValue: UInt32?
+                    var dynamicInfoCF: CFDictionary?
+                    let guestAsStatic = unsafeBitCast(guestCode, to: SecStaticCode.self)
+                    if SecCodeCopySigningInformation(
+                        guestAsStatic,
+                        SecCSFlags(rawValue: kSecCSDynamicInformation),
+                        &dynamicInfoCF
+                    ) == errSecSuccess,
+                       let dynamicInfo = dynamicInfoCF as? [String: Any],
+                       let statusNum = dynamicInfo[kSecCodeInfoStatus as String] as? NSNumber {
+                        dynamicStatusValue = statusNum.uint32Value
+                    }
+
                     if infoStatus == errSecSuccess, let info = infoCF as? [String: Any] {
+                        if dynamicStatusValue == nil,
+                           let statusNum = info[kSecCodeInfoStatus as String] as? NSNumber {
+                            dynamicStatusValue = statusNum.uint32Value
+                        }
                         let rawFlags = (info[kSecCodeInfoFlags as String] as? NSNumber)?.uint32Value ?? 0
                         let isAdHoc = (rawFlags & SecCodeSignatureFlags.adhoc.rawValue) != 0
                         if !isAdHoc,
@@ -166,9 +251,13 @@ public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
                            !identifier.isEmpty {
                             let rawTeam = info[kSecCodeInfoTeamIdentifier as String] as? String
                             let resolvedTeam = (rawTeam?.isEmpty == false) ? rawTeam : nil
-                            let requirementString = resolvedTeam != nil
-                                ? "anchor apple generic"
-                                : "anchor apple"
+                            let isApplePlatformAnchor = (resolvedTeam == nil)
+                            let requirementString = isApplePlatformAnchor
+                                ? "anchor apple"
+                                : "anchor apple generic"
+
+                            // Single `SecCodeCheckValidity` call verifying both the full
+                            // static/dynamic signature and the Apple trust root requirement.
                             var anchorRequirement: SecRequirement?
                             if SecRequirementCreateWithString(
                                 requirementString as CFString,
@@ -180,6 +269,13 @@ public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
                                 signingID = identifier
                                 teamID = resolvedTeam
                                 isCodeSigned = true
+                                let entitlements = info[kSecCodeInfoEntitlementsDict as String] as? [String: Any]
+                                isLibraryValidationEnforced = Self.evaluateLibraryValidation(
+                                    staticFlags: rawFlags,
+                                    dynamicStatus: dynamicStatusValue,
+                                    entitlements: entitlements,
+                                    isApplePlatformAnchor: isApplePlatformAnchor
+                                )
                             }
                         }
                     }
@@ -208,7 +304,8 @@ public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
             teamIdentifier: teamID,
             executablePath: executablePath,
             displayName: displayName,
-            isCodeSigned: isCodeSigned
+            isCodeSigned: isCodeSigned,
+            isLibraryValidationEnforced: isLibraryValidationEnforced
         )
     }
 

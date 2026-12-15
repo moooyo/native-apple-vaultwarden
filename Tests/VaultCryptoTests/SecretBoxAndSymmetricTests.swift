@@ -119,8 +119,24 @@ struct SecretBoxAndSymmetricTests {
             _ = try SymmetricCryptoKey(encKey: Data(count: 16), macKey: mac)
         }
 
+        let liveEnc = try fromParts.withLiveEncryptionBytes { Data($0) }
+        let liveMac = try fromParts.withLiveAuthenticationBytes { Data($0) }
+        let liveCombined = try fromParts.withLiveCombinedBytes { Data($0) }
+        #expect(liveEnc == enc)
+        #expect(liveMac == mac)
+        #expect(liveCombined == combined)
+
         key1.erase()
         #expect(key1 != key2)
+        #expect(throws: CryptoError.keyErased) {
+            _ = try key1.withLiveEncryptionBytes { Data($0) }
+        }
+        #expect(throws: CryptoError.keyErased) {
+            _ = try key1.withLiveAuthenticationBytes { Data($0) }
+        }
+        #expect(throws: CryptoError.keyErased) {
+            _ = try key1.withLiveCombinedBytes { Data($0) }
+        }
         let allZero = key1.withCombinedBytes { $0.allSatisfy { $0 == 0 } }
         #expect(allZero)
     }

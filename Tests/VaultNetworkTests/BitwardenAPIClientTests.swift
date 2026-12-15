@@ -505,12 +505,10 @@ struct BitwardenAPIClientTests {
         try await client.deleteAttachment(cipherID: "c-1", attachmentID: "att-1", accountID: "acct-1", lease: lease)
     }
 
-    @Test("Account security endpoints (2FA, Device Approval, Emergency Access) and 429 Retry-After")
+    @Test("Account security endpoints (2FA, Device Approval) and 429 Retry-After")
     func accountSecurityAndRetryAfter() async throws {
         let host = TestFixtures.uniqueHost()
         defer { StubURLProtocol.unregister(host: host) }
-
-        let enc = makeEncString("EA")
 
         StubURLProtocol.register(host: host) { request, _ in
             let method = request.httpMethod ?? ""
@@ -529,13 +527,6 @@ struct BitwardenAPIClientTests {
                 return .response(statusCode: 200, body: Data(#"{"data":[{"id":"ar-1","publicKey":"pk-b64","requestDeviceType":7}]}"#.utf8))
             case ("PUT", "/api/auth-requests/ar-1"):
                 return .response(statusCode: 200, body: Data(#"{"id":"ar-1","publicKey":"pk-b64","requestApproved":true}"#.utf8))
-            case ("GET", "/api/emergency-access/trusted"):
-                return .response(statusCode: 200, body: Data(#"{"data":[{"id":"ea-1","email":"trusted@example.com","type":0,"status":2,"waitTimeDays":7}]}"#.utf8))
-            case ("GET", "/api/emergency-access/granted"):
-                return .response(statusCode: 200, body: Data(#"{"data":[{"id":"ea-2","email":"grantor@example.com","type":0,"status":4,"waitTimeDays":3}]}"#.utf8))
-            case ("POST", "/api/emergency-access/ea-2/view"):
-                let viewJSON = #"{"keyEncrypted":"\#(enc.stringValue)","ciphers":[]}"#
-                return .response(statusCode: 200, body: Data(viewJSON.utf8))
             case ("GET", "/api/alive"):
                 return .response(
                     statusCode: 429,
@@ -588,17 +579,6 @@ struct BitwardenAPIClientTests {
         )
         #expect(responded.requestApproved == true)
 
-        let trusted = try await client.emergencyAccessTrusted(accountID: "acct-1", lease: lease)
-        #expect(trusted.count == 1)
-        #expect(trusted[0].status == .confirmed)
-
-        let granted = try await client.emergencyAccessGranted(accountID: "acct-1", lease: lease)
-        #expect(granted.count == 1)
-        #expect(granted[0].status == .recoveryApproved)
-
-        let eaView = try await client.emergencyAccessView(id: "ea-2", accountID: "acct-1", lease: lease)
-        #expect(eaView.keyEncrypted == enc)
-
         // 429 Retry-After parsing
         await #expect(throws: NetworkingError.httpStatus(429, message: "Slow down", retryAfter: 45)) {
             try await client.alive()
@@ -613,18 +593,15 @@ struct BitwardenAPIClientTests {
             apiURL: URL(string: "https://api.bitwarden.com")!
         )
 
-        #expect(BitwardenAPIClient.shouldApplyServerPin(
-            for: URL(string: "https://api.bitwarden.com/uploads/blob-1")!,
-            environment: splitEnv
-        ) == true)
-        #expect(BitwardenAPIClient.shouldApplyServerPin(
-            for: URL(string: "https://VAULT.BITWARDEN.COM./uploads/blob-1")!,
-            environment: splitEnv
-        ) == true)
-        #expect(BitwardenAPIClient.shouldApplyServerPin(
-            for: URL(string: "https://account.blob.core.windows.net/container/blob")!,
-            environment: splitEnv
-        ) == false)
+        #expect(try splitEnv.validateDownloadURL(
+            URL(string: "https://api.bitwarden.com/uploads/blob-1")!
+        ).isSameOrigin == true)
+        #expect(try splitEnv.validateDownloadURL(
+            URL(string: "https://VAULT.BITWARDEN.COM./uploads/blob-1")!
+        ).isSameOrigin == true)
+        #expect(try splitEnv.validateDownloadURL(
+            URL(string: "https://account.blob.core.windows.net/container/blob")!
+        ).isSameOrigin == false)
 
         let host = TestFixtures.uniqueHost()
         defer { StubURLProtocol.unregister(host: host) }
@@ -657,6 +634,201 @@ struct BitwardenAPIClientTests {
                 accountID: "acct-1",
                 lease: lease
             )
+        }
+    }
+
+    @Test("Non-idempotent POST/mutation endpoints never retry on HTTP 401")
+    func nonIdempotentMutationsDoNotRetryOn401() async throws {
+        let host = TestFixtures.uniqueHost()
+        defer { StubURLProtocol.unregister(host: host) }
+
+        let attempts = OSAllocatedUnfairLock<[String: Int]>(initialState: [:])
+        let refreshCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+        StubURLProtocol.register(host: host) { request, _ in
+            let key = "\(request.httpMethod ?? "") \(request.url?.path ?? "")"
+            attempts.withLock { $0[key, default: 0] += 1 }
+            return .response(statusCode: 401, body: Data(#"{"message":"Token rejected"}"#.utf8))
+        }
+
+        let (client, lease) = try await makeClient(host: host) { _, _ in
+            refreshCalls.withLock { $0 += 1 }
+            return AccessGrant(token: "refreshed-tok", expiresIn: 3600)
+        }
+
+        let enc = makeEncString("secret")
+        let tempFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("no-retry-401-\(UUID().uuidString).bin")
+        try Data("encrypted-payload".utf8).write(to: tempFile)
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+
+        let textSendReq = SendRequest(type: .text, key: enc, name: enc, deletionDate: Date(timeIntervalSinceNow: 3600))
+        let fileSendReq = SendRequest(type: .file, key: enc, name: enc, deletionDate: Date(timeIntervalSinceNow: 3600))
+
+        await #expect(throws: NetworkingError.unauthorized(message: "Token rejected")) {
+            _ = try await client.createFolder(FolderRequest(name: enc), accountID: "acct-1", lease: lease)
+        }
+        await #expect(throws: NetworkingError.unauthorized(message: "Token rejected")) {
+            _ = try await client.createTextSend(textSendReq, accountID: "acct-1", lease: lease)
+        }
+        await #expect(throws: NetworkingError.unauthorized(message: "Token rejected")) {
+            _ = try await client.createFileSend(fileSendReq, accountID: "acct-1", lease: lease)
+        }
+        await #expect(throws: NetworkingError.unauthorized(message: "Token rejected")) {
+            _ = try await client.createAttachment(
+                cipherID: "c-1",
+                request: AttachmentUploadRequest(key: enc, fileName: enc, fileSize: 17),
+                accountID: "acct-1",
+                lease: lease
+            )
+        }
+        await #expect(throws: NetworkingError.unauthorized(message: "Token rejected")) {
+            try await client.uploadAttachment(
+                cipherID: "c-1",
+                attachmentID: "att-1",
+                fileURL: tempFile,
+                uploadType: .direct,
+                accountID: "acct-1",
+                lease: lease
+            )
+        }
+        await #expect(throws: NetworkingError.unauthorized(message: "Token rejected")) {
+            try await client.changeMasterPassword(
+                ChangeMasterPasswordRequest(
+                    masterPasswordHash: "old-hash",
+                    newMasterPasswordHash: "new-hash",
+                    masterPasswordHint: nil,
+                    key: enc.stringValue
+                ),
+                accountID: "acct-1",
+                lease: lease
+            )
+        }
+        let kdfSpec = KDFSpecPayload(kdfType: KdfType.argon2id.rawValue, iterations: 3, memory: 64, parallelism: 4)
+        await #expect(throws: NetworkingError.unauthorized(message: "Token rejected")) {
+            try await client.changeKDF(
+                ChangeKDFRequest(
+                    masterPasswordHash: "old-hash",
+                    authenticationData: KDFAuthenticationDataPayload(
+                        kdf: kdfSpec,
+                        masterPasswordAuthenticationHash: "new-hash",
+                        salt: "user@example.com"
+                    ),
+                    unlockData: KDFUnlockDataPayload(
+                        kdf: kdfSpec,
+                        masterKeyWrappedUserKey: enc.stringValue,
+                        salt: "user@example.com"
+                    )
+                ),
+                accountID: "acct-1",
+                lease: lease
+            )
+        }
+        await #expect(throws: NetworkingError.unauthorized(message: "Token rejected")) {
+            _ = try await client.enableAuthenticator(
+                TwoFactorAuthenticatorRequest(token: "123456", key: "BASE32", masterPasswordHash: "hash"),
+                accountID: "acct-1",
+                lease: lease
+            )
+        }
+
+        let recorded = attempts.withLock { $0 }
+        #expect(recorded["POST /api/folders"] == 1)
+        #expect(recorded["POST /api/sends"] == 1)
+        #expect(recorded["POST /api/sends/file/v2"] == 1)
+        #expect(recorded["POST /api/ciphers/c-1/attachment/v2"] == 1)
+        #expect(recorded["POST /api/ciphers/c-1/attachment/att-1"] == 1)
+        #expect(recorded["POST /api/accounts/password"] == 1)
+        #expect(recorded["POST /api/accounts/kdf"] == 1)
+        #expect(recorded["PUT /api/two-factor/authenticator"] == 1)
+        #expect(refreshCalls.withLock { $0 } == 0)
+    }
+
+    @Test("Bounded 429 Retry-After retries idempotent GET once when delay <= 5s and never retries POST or large delays")
+    func bounded429RetryAfterBehavior() async throws {
+        let host = TestFixtures.uniqueHost()
+        defer { StubURLProtocol.unregister(host: host) }
+
+        let revAttempts = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let folderPostAttempts = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let profileAttempts = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+        StubURLProtocol.register(host: host) { request, _ in
+            switch (request.httpMethod, request.url?.path) {
+            case ("GET", "/api/accounts/revision-date"):
+                let n = revAttempts.withLock { c -> Int in c += 1; return c }
+                if n == 1 {
+                    return .response(
+                        statusCode: 429,
+                        headers: ["Retry-After": "0"],
+                        body: Data(#"{"message":"Rate limited"}"#.utf8)
+                    )
+                }
+                return .response(statusCode: 200, body: Data("1733702400000".utf8))
+            case ("GET", "/api/accounts/profile"):
+                profileAttempts.withLock { $0 += 1 }
+                return .response(
+                    statusCode: 429,
+                    headers: ["Retry-After": "30"],
+                    body: Data(#"{"message":"Too long"}"#.utf8)
+                )
+            case ("POST", "/api/folders"):
+                folderPostAttempts.withLock { $0 += 1 }
+                return .response(
+                    statusCode: 429,
+                    headers: ["Retry-After": "0"],
+                    body: Data(#"{"message":"Write limited"}"#.utf8)
+                )
+            default:
+                return .response(statusCode: 404)
+            }
+        }
+
+        let (client, lease) = try await makeClient(host: host)
+
+        // Idempotent GET with Retry-After: 0 retries once and succeeds.
+        let rev = try await client.revisionDate(accountID: "acct-1", lease: lease)
+        #expect(rev.rawMilliseconds == 1_733_702_400_000)
+        #expect(revAttempts.withLock { $0 } == 2)
+
+        // Idempotent GET with Retry-After: 30 (> 5s cap) fails immediately with 1 attempt.
+        await #expect(throws: NetworkingError.httpStatus(429, message: "Too long", retryAfter: 30)) {
+            _ = try await client.profile(accountID: "acct-1", lease: lease)
+        }
+        #expect(profileAttempts.withLock { $0 } == 1)
+
+        // Non-idempotent POST never retries even when Retry-After is 0.
+        let enc = makeEncString("Folder")
+        await #expect(throws: NetworkingError.httpStatus(429, message: "Write limited", retryAfter: 0)) {
+            _ = try await client.createFolder(FolderRequest(name: enc), accountID: "acct-1", lease: lease)
+        }
+        #expect(folderPostAttempts.withLock { $0 } == 1)
+    }
+
+    @Test("BitwardenAPIClient.invalidateAndCancel cancels in-flight requests")
+    func invalidateAndCancelCancelsInFlightRequest() async throws {
+        let host = TestFixtures.uniqueHost()
+        defer { StubURLProtocol.unregister(host: host) }
+
+        let requestStarted = AsyncStream<Void>.makeStream()
+        let releaseStub = DispatchSemaphore(value: 0)
+        StubURLProtocol.register(host: host) { _, _ in
+            requestStarted.continuation.yield()
+            _ = releaseStub.wait(timeout: .now() + 5.0)
+            return .response(statusCode: 200, body: Data("{}".utf8))
+        }
+        defer { releaseStub.signal() }
+
+        let (client, _) = try await makeClient(host: host)
+        let inFlight = Task {
+            try await client.alive()
+        }
+
+        for await _ in requestStarted.stream { break }
+        client.invalidateAndCancel()
+
+        await #expect(throws: NetworkingError.cancelled) {
+            try await inFlight.value
         }
     }
 }

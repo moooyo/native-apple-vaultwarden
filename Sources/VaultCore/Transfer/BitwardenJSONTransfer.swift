@@ -49,14 +49,17 @@ public enum BitwardenJSONTransfer {
                 warnings.append("Skipped folder with missing name.")
                 continue
             }
-            let folderID = TransferHelpers.nonEmptyTrimmed(rawFolder.id) ?? UUID().uuidString.lowercased()
-            if seenFolderIDs.insert(folderID).inserted {
-                folders.append(PlaintextFolder(id: folderID, name: name))
-            }
+            TransferHelpers.appendUniqueFolder(
+                id: rawFolder.id,
+                name: name,
+                into: &folders,
+                seenIDs: &seenFolderIDs
+            )
         }
 
         var ciphers: [PlaintextCipher] = []
         for (index, itemResult) in (document.items ?? []).enumerated() {
+            try TransferHelpers.enforceItemLimit(currentCount: ciphers.count)
             guard let rawItem = itemResult.value else {
                 skippedCount += 1
                 warnings.append("Skipped malformed item at index \(index).")
@@ -70,11 +73,11 @@ public enum BitwardenJSONTransfer {
 
             let cipherName = TransferHelpers.nonEmptyTrimmed(rawItem.name) ?? "Untitled"
             let cipher = mapItemToCipher(rawItem, type: cipherType, name: cipherName)
-            if cipher.type == .sshKey && !(cipher.sshKey?.isComplete ?? false) {
-                skippedCount += 1
-                warnings.append(
-                    "Skipped incomplete SSH key item '\(cipher.name)' (missing private key, public key, or fingerprint)."
-                )
+            guard TransferHelpers.acceptOrSkipIncompleteSSHKey(
+                cipher,
+                skippedCount: &skippedCount,
+                warnings: &warnings
+            ) else {
                 continue
             }
             ciphers.append(cipher)
@@ -211,14 +214,17 @@ public enum BitwardenJSONTransfer {
                 warnings.append("Skipped folder at index \(index) with empty decrypted name.")
                 continue
             }
-            let folderID = TransferHelpers.nonEmptyTrimmed(rawFolder.id) ?? UUID().uuidString.lowercased()
-            if seenFolderIDs.insert(folderID).inserted {
-                folders.append(PlaintextFolder(id: folderID, name: name))
-            }
+            TransferHelpers.appendUniqueFolder(
+                id: rawFolder.id,
+                name: name,
+                into: &folders,
+                seenIDs: &seenFolderIDs
+            )
         }
 
         var ciphers: [PlaintextCipher] = []
         for (index, itemResult) in (document.items ?? []).enumerated() {
+            try TransferHelpers.enforceItemLimit(currentCount: ciphers.count)
             guard let rawItem = itemResult.value else {
                 skippedCount += 1
                 warnings.append("Skipped malformed item at index \(index).")
@@ -260,11 +266,11 @@ public enum BitwardenJSONTransfer {
 
             let cipherName = TransferHelpers.nonEmptyTrimmed(decryptedItem.name) ?? "Untitled"
             let cipher = mapItemToCipher(decryptedItem, type: cipherType, name: cipherName)
-            if cipher.type == .sshKey && !(cipher.sshKey?.isComplete ?? false) {
-                skippedCount += 1
-                warnings.append(
-                    "Skipped incomplete SSH key item '\(cipher.name)' (missing private key, public key, or fingerprint)."
-                )
+            guard TransferHelpers.acceptOrSkipIncompleteSSHKey(
+                cipher,
+                skippedCount: &skippedCount,
+                warnings: &warnings
+            ) else {
                 continue
             }
             ciphers.append(cipher)
@@ -360,6 +366,36 @@ public enum BitwardenJSONTransfer {
             excludedAttachmentsCount: excludedAttachmentsCount,
             excludedTrashCount: excludedTrashCount
         )
+    }
+
+    // MARK: - Streaming Single-Record Encoders
+
+    static func makeExportEncoder(prettyPrinted: Bool) -> JSONEncoder {
+        let encoder = BitwardenJSON.encoder(sortedKeys: true)
+        encoder.outputFormatting = prettyPrinted
+            ? [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+            : [.sortedKeys, .withoutEscapingSlashes]
+        return encoder
+    }
+
+    /// Encodes a single `PlaintextFolder` into Bitwarden JSON wire bytes.
+    static func encodeStreamingFolder(
+        _ folder: PlaintextFolder,
+        using encoder: JSONEncoder
+    ) throws -> Data {
+        try encoder.encode(ExportFolder(id: folder.id, name: folder.name))
+    }
+
+    /// Encodes a single non-trashed `PlaintextCipher` into Bitwarden JSON wire bytes.
+    static func encodeStreamingCipher(
+        _ cipher: PlaintextCipher,
+        using encoder: JSONEncoder
+    ) throws -> Data {
+        try encoder.encode(mapCipherToItem(cipher))
+    }
+
+    static func mapCryptoError(_ error: PasswordProtectedExportError) -> TransferError {
+        mapExportCryptoError(error)
     }
 
     // MARK: - Mapping Helpers

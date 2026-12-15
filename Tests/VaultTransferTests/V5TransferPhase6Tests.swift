@@ -157,4 +157,142 @@ struct V5TransferPhase6Tests {
         let roundTripped = try TransferEngine.importData(try Data(contentsOf: finalURL), format: .bitwardenJSON)
         #expect(roundTripped.ciphers.count == 10)
     }
+
+    @Test("StreamingCSVExportWriter and StreamingBitwardenJSONExportWriter match in-memory export bit-for-bit")
+    func streamingExportWritersBitForBitParity() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ov-streaming-parity-\(UUID().uuidString.lowercased())", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let folders = [
+            PlaintextFolder(id: "f-work", name: "Work & Ops"),
+            PlaintextFolder(id: "f-dup", name: "Personal"),
+            PlaintextFolder(id: "f-dup", name: "Duplicate Should Be Ignored"),
+        ]
+
+        let fixedDate = Date(timeIntervalSince1970: 1_760_000_000)
+        let ciphers: [PlaintextCipher] = [
+            PlaintextCipher(
+                id: "c-login",
+                type: .login,
+                name: "GitHub \"Main\"",
+                notes: "Line 1\nLine 2 with \"quotes\" and /slashes/",
+                folderID: "f-work",
+                favorite: true,
+                reprompt: 1,
+                login: PlaintextLogin(
+                    username: "dev@example.com",
+                    password: "P@ss,word\"123",
+                    totp: "otpauth://totp/GitHub:dev?secret=JBSWY3DPEHPK3PXP",
+                    uris: [
+                        PlaintextUri(uri: "https://github.com/login", match: .domain),
+                        PlaintextUri(uri: "https://api.github.com"),
+                    ]
+                ),
+                fields: [
+                    PlaintextField(type: .text, name: "Region", value: "us-east-1"),
+                    PlaintextField(type: .hidden, name: "Recovery", value: "abc-def"),
+                ],
+                attachments: [
+                    PlaintextAttachment(id: "att-1", fileName: "key.txt", size: "42"),
+                ],
+                revisionDate: fixedDate,
+                creationDate: fixedDate
+            ),
+            PlaintextCipher(
+                id: "c-note",
+                type: .secureNote,
+                name: "Recovery Note 笔记",
+                notes: "Multiline\nnote body",
+                folderID: "f-dup",
+                secureNote: PlaintextSecureNote(type: .generic)
+            ),
+            PlaintextCipher(
+                id: "c-card",
+                type: .card,
+                name: "Corporate Card",
+                card: PlaintextCard(
+                    cardholderName: "Alice",
+                    brand: "Visa",
+                    number: "4111111111111111",
+                    expMonth: "12",
+                    expYear: "2029",
+                    code: "123"
+                )
+            ),
+            PlaintextCipher(
+                id: "c-trashed",
+                type: .login,
+                name: "Deleted Item",
+                login: PlaintextLogin(username: "old", password: "old"),
+                deletedDate: fixedDate
+            ),
+        ]
+
+        // 1. Streaming CSV bit-for-bit parity with CSVTransfer.exportBitwardenCSV.
+        let inMemoryCSV = try CSVTransfer.exportBitwardenCSV(ciphers: ciphers, folders: folders)
+        let csvWriter = try StreamingCSVExportWriter(directoryURL: tempDir, folders: folders)
+        // Append in multiple incremental pages.
+        try csvWriter.append(contentsOf: Array(ciphers.prefix(2)))
+        try csvWriter.append(contentsOf: Array(ciphers.dropFirst(2)))
+        let stagedCSV = try csvWriter.finish()
+        defer { stagedCSV.cleanup() }
+
+        let streamedCSVBytes = try Data(contentsOf: stagedCSV.fileURL)
+        #expect(streamedCSVBytes == inMemoryCSV.data)
+        #expect(stagedCSV.metadata.byteCount == inMemoryCSV.data.count)
+        #expect(stagedCSV.metadata.excludedTrashCount == inMemoryCSV.excludedTrashCount)
+        #expect(stagedCSV.metadata.excludedAttachmentsCount == inMemoryCSV.excludedAttachmentsCount)
+        #expect(stagedCSV.metadata.excludedUnsupportedTypesCount == inMemoryCSV.excludedUnsupportedTypesCount)
+
+        // 2. Streaming Unencrypted Bitwarden JSON bit-for-bit parity (populated vault).
+        let inMemoryJSON = try BitwardenJSONTransfer.exportUnencrypted(ciphers: ciphers, folders: folders)
+        let jsonWriter = try StreamingBitwardenJSONExportWriter(
+            directoryURL: tempDir,
+            folders: folders,
+            mode: .unencrypted
+        )
+        for cipher in ciphers {
+            try jsonWriter.append(cipher)
+        }
+        let stagedJSON = try jsonWriter.finish()
+        defer { stagedJSON.cleanup() }
+
+        let streamedJSONBytes = try Data(contentsOf: stagedJSON.fileURL)
+        #expect(streamedJSONBytes == inMemoryJSON.data)
+        #expect(stagedJSON.metadata.byteCount == inMemoryJSON.data.count)
+        #expect(stagedJSON.metadata.excludedTrashCount == inMemoryJSON.excludedTrashCount)
+        #expect(stagedJSON.metadata.excludedAttachmentsCount == inMemoryJSON.excludedAttachmentsCount)
+
+        // 3. Streaming Unencrypted Bitwarden JSON bit-for-bit parity (empty vault).
+        let inMemoryEmptyJSON = try BitwardenJSONTransfer.exportUnencrypted(ciphers: [], folders: [])
+        let emptyJSONWriter = try StreamingBitwardenJSONExportWriter(
+            directoryURL: tempDir,
+            folders: [],
+            mode: .unencrypted
+        )
+        let stagedEmptyJSON = try emptyJSONWriter.finish()
+        defer { stagedEmptyJSON.cleanup() }
+        #expect(try Data(contentsOf: stagedEmptyJSON.fileURL) == inMemoryEmptyJSON.data)
+
+        // 4. Streaming Encrypted Bitwarden JSON staging round-trips through BitwardenJSONTransfer.importEncrypted.
+        let encWriter = try StreamingBitwardenJSONExportWriter(
+            directoryURL: tempDir,
+            folders: folders,
+            mode: .encrypted(password: "strong-export-pass!", kdf: .pbkdf2(iterations: 100_000))
+        )
+        try encWriter.append(contentsOf: ciphers)
+        let stagedEncrypted = try encWriter.finish()
+        defer { stagedEncrypted.cleanup() }
+
+        #expect(stagedEncrypted.metadata.isEncrypted == true)
+        let encryptedData = try Data(contentsOf: stagedEncrypted.fileURL)
+        let imported = try BitwardenJSONTransfer.importEncrypted(
+            encryptedData,
+            password: "strong-export-pass!"
+        )
+        #expect(imported.folders.count == 2)
+        #expect(imported.ciphers.count == 3)
+        #expect(imported.ciphers.first?.name == "GitHub \"Main\"")
+    }
 }
