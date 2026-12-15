@@ -19,7 +19,7 @@ extension VaultContainer {
         let accountID = lease.accountID
         return try await withPinnedEngineIfPresent(for: accountID) { runtime in
             try await runtime.run { runtime in
-                guard runtime.currentSessionLease()?.matches(lease) == true else { throw VaultCoreError.locked }
+                guard runtime.matchesActiveLease(lease) else { throw VaultCoreError.locked }
                 let engine = try await self.syncEngine(for: accountID)
 
                 do {

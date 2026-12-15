@@ -16,7 +16,7 @@ extension VaultContainer {
 
         try await sessionRegistry.waitUntilLockAllIdle()
         return try await sessionRegistry.withEngineWhenLockAllIdle(for: accountID, createIfMissing: true) { engine in
-            try await engine.sessionActor.runSerializedTransition(priority: .normal) { [self] _ in
+            try await engine.runSerializedTransition(priority: .normal) { [self] _ in
                 try await self.performUnlockWithMasterPassword(
                     accountID: accountID,
                     password: password,
@@ -31,8 +31,7 @@ extension VaultContainer {
         password: String,
         engine: AccountEngine
     ) async throws -> AccountInfo {
-        let sessionActor = engine.sessionActor
-        let epoch = await sessionActor.setState(.unlocking)
+        let epoch = await engine.setState(.unlocking)
         var unlockedKeyringInThisAttempt = false
         do {
             let accountRow = try await requireAccountRow(accountID: accountID)
@@ -58,7 +57,7 @@ extension VaultContainer {
             defer { userKey.erase() }
 
             try Task.checkCancellation()
-            guard await sessionActor.isCurrent(epoch: epoch) else {
+            guard await engine.isCurrent(epoch: epoch) else {
                 throw VaultCoreError.locked
             }
 
@@ -75,7 +74,7 @@ extension VaultContainer {
             }
             unlockedKeyringInThisAttempt = true
 
-            let stillCurrent = await sessionActor.isCurrent(epoch: epoch)
+            let stillCurrent = await engine.isCurrent(epoch: epoch)
             if Task.isCancelled || !stillCurrent {
                 await keyring.lock(accountID: accountID)
                 throw Task.isCancelled ? CancellationError() : VaultCoreError.locked
@@ -106,7 +105,7 @@ extension VaultContainer {
     ) async throws -> AccountInfo {
         try await sessionRegistry.waitUntilLockAllIdle()
         return try await sessionRegistry.withEngineWhenLockAllIdle(for: accountID, createIfMissing: true) { engine in
-            try await engine.sessionActor.runSerializedTransition(priority: .normal) { [self] _ in
+            try await engine.runSerializedTransition(priority: .normal) { [self] _ in
                 try await self.performUnlockWithBiometrics(
                     accountID: accountID,
                     reason: reason,
@@ -121,8 +120,7 @@ extension VaultContainer {
         reason: String,
         engine: AccountEngine
     ) async throws -> AccountInfo {
-        let sessionActor = engine.sessionActor
-        let epoch = await sessionActor.setState(.unlocking)
+        let epoch = await engine.setState(.unlocking)
         var unlockedKeyringInThisAttempt = false
         do {
             let accountRow = try await requireAccountRow(accountID: accountID)
@@ -138,7 +136,7 @@ extension VaultContainer {
             defer { userKey.erase() }
 
             try Task.checkCancellation()
-            guard await sessionActor.isCurrent(epoch: epoch) else {
+            guard await engine.isCurrent(epoch: epoch) else {
                 throw VaultCoreError.locked
             }
 
@@ -155,7 +153,7 @@ extension VaultContainer {
             }
             unlockedKeyringInThisAttempt = true
 
-            let stillCurrent = await sessionActor.isCurrent(epoch: epoch)
+            let stillCurrent = await engine.isCurrent(epoch: epoch)
             if Task.isCancelled || !stillCurrent {
                 await keyring.lock(accountID: accountID)
                 throw Task.isCancelled ? CancellationError() : VaultCoreError.locked
@@ -185,10 +183,9 @@ extension VaultContainer {
         epoch: UInt64,
         unlockedKeyringInThisAttempt: Bool
     ) async {
-        let sessionActor = engine.sessionActor
         if unlockedKeyringInThisAttempt {
-            if await sessionActor.isCurrent(epoch: epoch) {
-                await sessionActor.revokeLease(epoch: epoch)
+            if await engine.isCurrent(epoch: epoch) {
+                await engine.revokeLease(epoch: epoch)
                 await keyring.lock(accountID: accountID)
                 await teardownRuntimeForLock(engine: engine)
                 await authMiddleware.revoke(accountID: accountID)
@@ -201,19 +198,19 @@ extension VaultContainer {
                 if !keepIndependentLease {
                     try? await autoFillLease.revokeIfMatching(accountID: accountID)
                 }
-                _ = await sessionActor.setState(.locked)
-            } else if sessionActor.currentLeaseSync() == nil {
+                _ = await engine.setState(.locked)
+            } else if engine.currentLeaseSync() == nil {
                 await keyring.lock(accountID: accountID)
             }
-        } else if await sessionActor.isCurrent(epoch: epoch) {
+        } else if await engine.isCurrent(epoch: epoch) {
             let isStillUnlocked = await keyring.isUnlocked(accountID: accountID)
-            _ = await sessionActor.setState(isStillUnlocked ? .unlocked : .locked)
+            _ = await engine.setState(isStillUnlocked ? .unlocked : .locked)
         }
     }
 
     public func enableBiometricUnlock(accountID: String) async throws {
         try await sessionRegistry.withEngine(for: accountID, createIfMissing: true) { engine in
-            try await engine.sessionActor.runSerializedTransition { [self] _ in
+            try await engine.runSerializedTransition { [self] _ in
                 try await self.performEnableBiometricUnlock(accountID: accountID)
             }
         }
@@ -244,7 +241,7 @@ extension VaultContainer {
 
     public func disableBiometricUnlock(accountID: String) async throws {
         try await sessionRegistry.withEngine(for: accountID, createIfMissing: true) { engine in
-            try await engine.sessionActor.runSerializedTransition { [self] _ in
+            try await engine.runSerializedTransition { [self] _ in
                 try await self.performDisableBiometricUnlock(accountID: accountID)
             }
         }
@@ -285,7 +282,7 @@ extension VaultContainer {
 
         if let targetAccountID {
             try await sessionRegistry.withEngine(for: targetAccountID, createIfMissing: true) { engine in
-                try await engine.sessionActor.runSerializedTransition { [self] _ in
+                try await engine.runSerializedTransition { [self] _ in
                     try await self.performSetAutoFillIndependentBiometric(
                         enabled,
                         accountID: targetAccountID
@@ -348,7 +345,7 @@ extension VaultContainer {
     @discardableResult
     public func lock(accountID: String) async -> LockResult {
         await sessionRegistry.withEngineNonThrowing(for: accountID) { engine in
-            await engine.sessionActor.runSerializedNonThrowingTransition(priority: .lock) { [self] epoch in
+            await engine.runSerializedNonThrowingTransition(priority: .lock) { [self] epoch in
                 await self.performLock(accountID: accountID, engine: engine, epoch: epoch)
             }
         }
@@ -357,7 +354,7 @@ extension VaultContainer {
     func lockForRemoteChange(lease: AccountSessionLease, changedKey: Bool) async throws {
         let id = lease.accountID
         try await sessionRegistry.withEngine(for: id, createIfMissing: true) { engine in
-            try await engine.sessionActor.runSerializedTransition(priority: .lock, cancellable: false) { [self] epoch in
+            try await engine.runSerializedTransition(priority: .lock, cancellable: false) { [self] epoch in
                 try await requireActiveLease(lease)
                 if changedKey { await keychain.disableBiometricUnlock(accountID: id) }
                 _ = await self.performLock(accountID: id, engine: engine, epoch: epoch)
@@ -370,11 +367,10 @@ extension VaultContainer {
         engine: AccountEngine,
         epoch: UInt64
     ) async -> LockResult {
-        let sessionActor = engine.sessionActor
-        let wasSignedOut = await sessionActor.currentState() == .signedOut
-        await sessionActor.revokeLease(epoch: epoch)
+        let wasSignedOut = await engine.currentState() == .signedOut
+        await engine.revokeLease(epoch: epoch)
         if !wasSignedOut {
-            _ = await sessionActor.setState(.locking)
+            _ = await engine.setState(.locking)
         }
         await keyring.lock(accountID: accountID)
         await teardownRuntimeForLock(engine: engine)
@@ -391,9 +387,9 @@ extension VaultContainer {
         }
         let hasPersistedSession = (try? await database.session(accountID: accountID)) != nil
         if wasSignedOut && !hasPersistedSession {
-            _ = await sessionActor.setState(.signedOut)
+            _ = await engine.setState(.signedOut)
         } else {
-            _ = await sessionActor.setState(.locked)
+            _ = await engine.setState(.locked)
         }
         emit(.locked(accountID: accountID))
         return await buildLockResult()
@@ -408,12 +404,12 @@ extension VaultContainer {
         let pinned = sessionRegistry.beginLockAll(additionalAccountIDs: additionalIDs)
         defer { sessionRegistry.endLockAll(pinned: pinned) }
         let engines = pinned.map(\.engine)
-        return await runAcrossSessionActors(engines) { [self] epochs in
+        return await runAcrossAccountRuntimes(engines) { [self] epochs in
             await self.performLockAll(engines: engines, epochs: epochs)
         }
     }
 
-    private func runAcrossSessionActors<T: Sendable>(
+    private func runAcrossAccountRuntimes<T: Sendable>(
         _ engines: [AccountEngine],
         index: Int = 0,
         collectedEpochs: [UInt64] = [],
@@ -422,11 +418,10 @@ extension VaultContainer {
         guard index < engines.count else {
             return await body(collectedEpochs)
         }
-        let actor = engines[index].sessionActor
-        return await actor.runSerializedNonThrowingTransition(priority: .lock) { epoch in
+        return await engines[index].runSerializedNonThrowingTransition(priority: .lock) { epoch in
             var nextEpochs = collectedEpochs
             nextEpochs.append(epoch)
-            return await self.runAcrossSessionActors(
+            return await self.runAcrossAccountRuntimes(
                 engines,
                 index: index + 1,
                 collectedEpochs: nextEpochs,
@@ -438,13 +433,12 @@ extension VaultContainer {
     private func performLockAll(engines: [AccountEngine], epochs: [UInt64]) async -> LockResult {
         var signedOutIndices: Set<Int> = []
         for (idx, engine) in engines.enumerated() {
-            let actor = engine.sessionActor
-            let wasSignedOut = await actor.currentState() == .signedOut
-            await actor.revokeLease(epoch: epochs[idx])
+            let wasSignedOut = await engine.currentState() == .signedOut
+            await engine.revokeLease(epoch: epochs[idx])
             if wasSignedOut {
                 signedOutIndices.insert(idx)
             } else {
-                _ = await actor.setState(.locking)
+                _ = await engine.setState(.locking)
             }
         }
         let unlockedIDs = await keyring.unlockedAccountIDs()
@@ -474,9 +468,9 @@ extension VaultContainer {
         let liveSessionIDs = Set(((try? await database.allSessions()) ?? []).map(\.accountID))
         for (idx, engine) in engines.enumerated() {
             if signedOutIndices.contains(idx) && !liveSessionIDs.contains(engine.accountID) {
-                _ = await engine.sessionActor.setState(.signedOut)
+                _ = await engine.setState(.signedOut)
             } else {
-                _ = await engine.sessionActor.setState(.locked)
+                _ = await engine.setState(.locked)
             }
         }
         for accountID in unlockedIDs {

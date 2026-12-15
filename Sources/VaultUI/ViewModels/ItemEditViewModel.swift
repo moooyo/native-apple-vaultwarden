@@ -454,26 +454,7 @@ public final class ItemEditViewModel {
                 code: nonEmptyTrimmed(cardCode)
             )
         case .identity:
-            identityPayload = PlaintextIdentity(
-                title: nonEmptyTrimmed(identityTitle),
-                firstName: nonEmptyTrimmed(identityFirstName),
-                middleName: nonEmptyTrimmed(identityMiddleName),
-                lastName: nonEmptyTrimmed(identityLastName),
-                address1: nonEmptyTrimmed(identityAddress1),
-                address2: nonEmptyTrimmed(identityAddress2),
-                address3: nonEmptyTrimmed(identityAddress3),
-                city: nonEmptyTrimmed(identityCity),
-                state: nonEmptyTrimmed(identityState),
-                postalCode: nonEmptyTrimmed(identityPostalCode),
-                country: nonEmptyTrimmed(identityCountry),
-                company: nonEmptyTrimmed(identityCompany),
-                email: nonEmptyTrimmed(identityEmail),
-                phone: nonEmptyTrimmed(identityPhone),
-                ssn: nonEmptyTrimmed(identitySSN),
-                username: nonEmptyTrimmed(identityUsername),
-                passportNumber: nonEmptyTrimmed(identityPassportNumber),
-                licenseNumber: nonEmptyTrimmed(identityLicenseNumber)
-            )
+            identityPayload = buildIdentityPayload()
         case .sshKey:
             sshKeyPayload = PlaintextSshKey(
                 privateKey: sshPrivateKey.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -572,26 +553,7 @@ public final class ItemEditViewModel {
                     : secretPatch(nonEmptyTrimmed(cardCode))
             )
         case .identity:
-            patch.identity = IdentityPatch(
-                title: secretPatch(nonEmptyTrimmed(identityTitle)),
-                firstName: secretPatch(nonEmptyTrimmed(identityFirstName)),
-                middleName: secretPatch(nonEmptyTrimmed(identityMiddleName)),
-                lastName: secretPatch(nonEmptyTrimmed(identityLastName)),
-                address1: secretPatch(nonEmptyTrimmed(identityAddress1)),
-                address2: secretPatch(nonEmptyTrimmed(identityAddress2)),
-                address3: secretPatch(nonEmptyTrimmed(identityAddress3)),
-                city: secretPatch(nonEmptyTrimmed(identityCity)),
-                state: secretPatch(nonEmptyTrimmed(identityState)),
-                postalCode: secretPatch(nonEmptyTrimmed(identityPostalCode)),
-                country: secretPatch(nonEmptyTrimmed(identityCountry)),
-                company: secretPatch(nonEmptyTrimmed(identityCompany)),
-                email: secretPatch(nonEmptyTrimmed(identityEmail)),
-                phone: secretPatch(nonEmptyTrimmed(identityPhone)),
-                ssn: secretPatch(nonEmptyTrimmed(identitySSN)),
-                username: secretPatch(nonEmptyTrimmed(identityUsername)),
-                passportNumber: secretPatch(nonEmptyTrimmed(identityPassportNumber)),
-                licenseNumber: secretPatch(nonEmptyTrimmed(identityLicenseNumber))
-            )
+            patch.identity = buildIdentityPayload()
         case .sshKey:
             patch.sshKey = SSHKeyPatch(
                 privateKey: (isSSHPrivateKeyRedacted || !canViewPassword)
@@ -741,6 +703,29 @@ public final class ItemEditViewModel {
     }
 
     // MARK: - Private Helpers
+
+    private func buildIdentityPayload() -> PlaintextIdentity {
+        PlaintextIdentity(
+            title: nonEmptyTrimmed(identityTitle),
+            firstName: nonEmptyTrimmed(identityFirstName),
+            middleName: nonEmptyTrimmed(identityMiddleName),
+            lastName: nonEmptyTrimmed(identityLastName),
+            address1: nonEmptyTrimmed(identityAddress1),
+            address2: nonEmptyTrimmed(identityAddress2),
+            address3: nonEmptyTrimmed(identityAddress3),
+            city: nonEmptyTrimmed(identityCity),
+            state: nonEmptyTrimmed(identityState),
+            postalCode: nonEmptyTrimmed(identityPostalCode),
+            country: nonEmptyTrimmed(identityCountry),
+            company: nonEmptyTrimmed(identityCompany),
+            email: nonEmptyTrimmed(identityEmail),
+            phone: nonEmptyTrimmed(identityPhone),
+            ssn: nonEmptyTrimmed(identitySSN),
+            username: nonEmptyTrimmed(identityUsername),
+            passportNumber: nonEmptyTrimmed(identityPassportNumber),
+            licenseNumber: nonEmptyTrimmed(identityLicenseNumber)
+        )
+    }
 
     private func normalizedURIs() -> [PlaintextUri] {
         loginURIs.compactMap { entry in

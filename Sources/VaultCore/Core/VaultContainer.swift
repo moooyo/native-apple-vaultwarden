@@ -1,8 +1,92 @@
+import Darwin
 import Foundation
 import os
 import VaultPrimitives
 import VaultAutoFillEngine
 import VaultCoreAPI
+
+/// Shared stateless security & cryptographic utility helpers used across `VaultCore` services.
+enum VaultCoreHelpers {
+    /// Creates an owner-only (`0o600`), non-symlink temporary file (`O_EXCL | O_NOFOLLOW | O_CLOEXEC`)
+    /// with `NSFileProtectionComplete` on iOS.
+    static func createPrivateAttachmentTempFile(prefix: String) throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(prefix)-\(UUID().uuidString.lowercased()).tmp", isDirectory: false)
+        let fd = Darwin.open(
+            url.path,
+            O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+            0o600
+        )
+        guard fd >= 0 else {
+            throw VaultCoreError.storage("Unable to create temporary file for attachment processing.")
+        }
+        _ = Darwin.close(fd)
+        #if os(iOS)
+        do {
+            try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: url.path)
+        } catch {
+            try? FileManager.default.removeItem(at: url)
+            throw VaultCoreError.storage("Could not protect the temporary encrypted file.")
+        }
+        #endif
+        return url
+    }
+
+    /// Validates and builds `KdfParameters` from raw Bitwarden wire integers.
+    static func makeKdfParameters(
+        kdfTypeRaw: Int,
+        iterations: Int,
+        memory: Int?,
+        parallelism: Int?
+    ) throws -> KdfParameters {
+        guard let kdfType = KdfType(rawValue: kdfTypeRaw) else {
+            throw VaultCoreError.crypto("Unsupported KDF type \(kdfTypeRaw).")
+        }
+        let parameters: KdfParameters
+        switch kdfType {
+        case .pbkdf2:
+            parameters = .pbkdf2(iterations: iterations)
+        case .argon2id:
+            guard let memory, let parallelism else {
+                throw VaultCoreError.crypto("Missing Argon2id memory or parallelism parameters.")
+            }
+            parameters = .argon2id(
+                iterations: iterations,
+                memoryMiB: memory,
+                parallelism: parallelism
+            )
+        }
+        do {
+            try KDF.validate(parameters)
+        } catch {
+            throw VaultCoreError.crypto("Invalid KDF parameters: \(error)")
+        }
+        return parameters
+    }
+
+    /// Extracts the `sub` claim from a JWT access token without verifying its signature
+    /// (used strictly as a fallback when `/api/accounts/profile` returns 404).
+    static func extractJWTSubject(from token: String) -> String? {
+        let parts = token.split(separator: ".")
+        guard parts.count >= 2,
+              let payloadData = Base64URL.decode(String(parts[1])),
+              let json = try? JSONSerialization.jsonObject(with: payloadData) as? [String: Any],
+              let sub = json["sub"] as? String,
+              !sub.isEmpty else {
+            return nil
+        }
+        return sub
+    }
+}
+
+/// Global coordinator serializing `CorePolicySnapshot` mutations and provider policy publication.
+final class CorePolicyCoordinator: Sendable {
+    private let gate = VaultMutationCoordinator()
+
+    func run<T: Sendable>(_ operation: @Sendable () async throws -> T) async throws -> T {
+        try await gate.run(operation)
+    }
+}
 
 /// Source-compatible alias preserving `VaultContainer` naming across host apps and tests.
 public typealias VaultContainer = VaultHub
@@ -114,8 +198,8 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
 
     // MARK: - Registry & Event Stream
 
-    /// Unified per-account registry owning `AccountRuntime` + `AccountSessionActor` instances,
-    /// reference-counted safe eviction on sign-out, and the `lockAll()` barrier.
+    /// Unified per-account registry owning `AccountRuntime` instances (including their inline
+    /// session FSM), reference-counted safe eviction on sign-out, and the `lockAll()` barrier.
     package let sessionRegistry = AccountSessionRegistry()
     private let eventsLock = OSAllocatedUnfairLock<[UUID: AsyncStream<VaultSessionEvent>.Continuation]>(initialState: [:])
 
@@ -152,33 +236,6 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
             throw VaultCoreError.locked
         }
         return result
-    }
-
-    /// Runs `body` with a pinned, lease-fenced `AccountExecutionContext` so `signOut` cannot
-    /// evict the account's `AccountRuntime` while a domain service operation is in flight.
-    func withExecutionContext<T: Sendable>(
-        for accountID: String,
-        _ body: @Sendable (AccountExecutionContext) async throws -> T
-    ) async throws -> T {
-        try await withPinnedEngineIfPresent(for: accountID) { runtime in
-            try await self.requireUnlocked(accountID: accountID)
-            let lease = try await self.activeLease(for: accountID)
-            let context = AccountExecutionContext(
-                accountID: accountID,
-                lease: lease,
-                runtime: runtime,
-                resolveAPIClient: { [self] in
-                    try await self.apiClient(for: accountID)
-                },
-                resolveAccountRow: { [self] in
-                    try await self.requireAccountRow(accountID: accountID)
-                },
-                verifyUnlocked: { [self] in
-                    try await self.requireUnlocked(accountID: accountID)
-                }
-            )
-            return try await body(context)
-        }
     }
 
     /// Inspection helper verifying whether `accountID` currently has a live `AccountRuntime` entry.
@@ -225,11 +282,11 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
             onAccountIdentitiesCommitted: { [database, now, registry] accountID, identities, lease in
                 guard let lease,
                       lease.accountID == accountID,
-                      registry.existingEngine(for: accountID)?.sessionActor.matchesActiveLease(lease) == true else {
+                      registry.existingEngine(for: accountID)?.matchesActiveLease(lease) == true else {
                     throw VaultCoreError.locked
                 }
                 try await database.inTransaction { db in
-                    guard registry.existingEngine(for: accountID)?.sessionActor.matchesActiveLease(lease) == true,
+                    guard registry.existingEngine(for: accountID)?.matchesActiveLease(lease) == true,
                           try db.session(accountID: accountID)?.sessionID == lease.sessionID else {
                         throw VaultCoreError.locked
                     }
@@ -371,10 +428,6 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
         "\(autoFillAccessModePreferenceKeyPrefix)\(accountID)"
     }
 
-    package func sessionActor(for accountID: String) -> AccountSessionActor {
-        sessionRegistry.engine(for: accountID).sessionActor
-    }
-
     /// Resolves the AutoFill access mode strictly scoped to `accountID`.
     package func autoFillAccessMode(for accountID: String) async -> AutoFillAccessMode {
         if let engine = existingAccountEngine(for: accountID),
@@ -432,8 +485,8 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
             _ = try await sessionRegistry.withEngineIfPresent(for: id) { engine in
                 await engine.syncSupervisor.cancelAll(throwing: VaultCoreError.locked)
                 await engine.invalidateSearchIndex()
-                try await engine.sessionActor.runSerializedTransition(cancellable: false) { [self] epoch in
-                    guard let old = engine.sessionActor.currentLeaseSync(),
+                try await engine.runSerializedTransition(cancellable: false) { [self] epoch in
+                    guard let old = engine.currentLeaseSync(),
                           await keyring.isUnlocked(accountID: id),
                           try await database.session(accountID: id)?.sessionID == old.sessionID else { return }
                     let generation = try await keyring.renewGeneration(accountID: id, expected: old.generation)
@@ -443,7 +496,7 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
                         generation: generation,
                         issuedAt: now()
                     )
-                    try await engine.sessionActor.installLease(lease, epoch: epoch)
+                    try await engine.installLease(lease, epoch: epoch)
                     await engine.clearInMemoryIndex()
                     await sendService.clearCache(accountID: id)
                     await authMiddleware.registerLease(accountID: id, lease: lease)
@@ -472,7 +525,7 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
     ) async throws -> HomelabNetworkConfig {
         let session = try await requireSessionRow(accountID: accountID)
         return try await sessionRegistry.withEngine(for: accountID, createIfMissing: true) { runtime in
-            try await runtime.networkConfigGate.run { [self] in
+            try await runtime.localCommitGate.run { [self] in
                 try await applyNetworkPatch(accountID: accountID, session: session, patch: patch, runtime: runtime)
             }
         }
@@ -687,11 +740,11 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
     }
 
     func currentLeaseSync(for accountID: String) -> AccountSessionLease? {
-        existingAccountEngine(for: accountID)?.sessionActor.currentLeaseSync()
+        existingAccountEngine(for: accountID)?.currentLeaseSync()
     }
 
     func isLeaseActiveSync(_ lease: AccountSessionLease) -> Bool {
-        existingAccountEngine(for: lease.accountID)?.sessionActor.matchesActiveLease(lease) == true
+        existingAccountEngine(for: lease.accountID)?.matchesActiveLease(lease) == true
     }
 
     func isLeaseActive(_ lease: AccountSessionLease) async -> Bool {
@@ -702,16 +755,16 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
         guard isLeaseActiveSync(lease) else { throw VaultCoreError.locked }
     }
 
-    /// Non-mutating O(1) active lease lookup reading `AccountSessionActor`'s atomic shadow
+    /// Non-mutating O(1) active lease lookup reading `AccountRuntime`'s atomic shadow
     /// and verifying keyring generation consistency. Never lazily mints or resurrects a lease.
     func activeLease(for accountID: String) async throws -> AccountSessionLease {
         guard let engine = existingAccountEngine(for: accountID),
-              let lease = engine.sessionActor.currentLeaseSync() else {
+              let lease = engine.currentLeaseSync() else {
             throw VaultCoreError.locked
         }
         guard let generation = await keyring.generation(for: accountID),
               generation == lease.generation,
-              engine.sessionActor.matchesActiveLease(lease) else {
+              engine.matchesActiveLease(lease) else {
             throw VaultCoreError.locked
         }
         return lease
