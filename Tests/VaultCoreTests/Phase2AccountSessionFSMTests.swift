@@ -898,4 +898,62 @@ struct Phase2AccountSessionFSMTests {
         #expect(storedRefresh == rotatedRefresh)
         #expect(failingStore.rotationAttempts == 4)
     }
+
+    // MARK: - 6. Atomic Lease Shadow, Epoch Fencing & Priority Preemption
+
+    @Test("AccountSessionActor atomic lease shadow enforces epoch-fenced install/revoke and idle sign-out detection")
+    func accountSessionActorAtomicLeaseShadowAndEpochFencing() async throws {
+        let actor = AccountSessionActor(accountID: "acct-shadow")
+        #expect(actor.currentLeaseSync() == nil)
+        #expect(actor.isSignedOutAndIdleSync() == true)
+
+        let lease1 = AccountSessionLease(
+            accountID: "acct-shadow",
+            sessionID: UUID(),
+            generation: 1,
+            issuedAt: Date(timeIntervalSince1970: 100)
+        )
+        let lease1DifferentIssuedAt = AccountSessionLease(
+            accountID: "acct-shadow",
+            sessionID: lease1.sessionID,
+            generation: 1,
+            issuedAt: Date(timeIntervalSince1970: 5_000)
+        )
+        #expect(lease1 == lease1DifferentIssuedAt)
+        #expect(lease1.hashValue == lease1DifferentIssuedAt.hashValue)
+
+        // Cannot install a lease while signedOut.
+        let initialEpoch = await actor.currentEpoch()
+        await #expect(throws: VaultCoreError.locked) {
+            try await actor.installLease(lease1, epoch: initialEpoch)
+        }
+        #expect(actor.currentLeaseSync() == nil)
+
+        // Install inside a serialized transition during .unlocking, then move to .unlocked.
+        try await actor.runSerializedTransition(priority: .normal) { _ in
+            #expect(actor.isSignedOutAndIdleSync() == false)
+            let unlockEpoch = await actor.setState(.unlocking)
+            try await actor.installLease(lease1, epoch: unlockEpoch)
+            #expect(actor.currentLeaseSync() == lease1)
+            #expect(actor.matchesActiveLease(lease1DifferentIssuedAt) == true)
+
+            // Stale epoch must not revoke or overwrite the installed lease.
+            await actor.revokeLease(epoch: unlockEpoch - 1)
+            #expect(actor.currentLeaseSync() == lease1)
+
+            _ = await actor.setState(.unlocked)
+            #expect(actor.currentLeaseSync() == lease1)
+        }
+        #expect(actor.isSignedOutAndIdleSync() == false)
+        #expect(actor.matchesActiveLease(lease1) == true)
+
+        // Transitioning to .locking / .locked / .signedOut automatically clears the lease shadow.
+        await actor.runSerializedNonThrowingTransition(priority: .signOut) { epoch in
+            await actor.revokeLease(epoch: epoch)
+            #expect(actor.currentLeaseSync() == nil)
+            _ = await actor.setState(.signedOut)
+        }
+        #expect(actor.currentLeaseSync() == nil)
+        #expect(actor.isSignedOutAndIdleSync() == true)
+    }
 }

@@ -5,27 +5,26 @@ import VaultCoreAPI
 
 extension VaultContainer {
     public func signOut(accountID: String) async throws {
-        let actor = borrowSessionActor(for: accountID)
-        var didCompleteSignOut = false
-        defer {
-            releaseSessionActor(for: accountID, actor: actor, evictIfIdle: didCompleteSignOut)
+        try await sessionRegistry.withEngine(for: accountID, createIfMissing: true) { engine in
+            try await engine.sessionActor.runSerializedTransition(priority: .signOut, cancellable: false) { [self] epoch in
+                try await self.performSignOut(accountID: accountID, engine: engine, epoch: epoch)
+            }
         }
-        try await actor.runSerializedTransition(priority: .lock) { [self] _ in
-            try await self.performSignOut(accountID: accountID, sessionActor: actor)
-        }
-        didCompleteSignOut = true
     }
 
     func performSignOut(
         accountID: String,
-        sessionActor: AccountSessionActor
+        engine: AccountEngine,
+        epoch: UInt64
     ) async throws {
+        let sessionActor = engine.sessionActor
+        await sessionActor.revokeLease(epoch: epoch)
         _ = await sessionActor.setState(.locking)
         let wasActive = (try? await database.activeSession()?.accountID) == accountID
 
         await keyring.lock(accountID: accountID)
         await authMiddleware.revoke(accountID: accountID)
-        let detachedSyncEngine = await teardownAndRemoveRuntimeForSignOut(accountID: accountID)
+        let detachedSyncEngine = await teardownRuntimeForSignOut(engine: engine)
 
         if let detachedSyncEngine {
             await detachedSyncEngine.clearPublishedIdentities(accountID: accountID)
@@ -105,8 +104,7 @@ extension VaultContainer {
         accountID: String,
         lease: AccountSessionLease
     ) async throws -> AccessGrant {
-        guard let currentLease = await existingAccountEngine(for: accountID)?.currentSessionLease(),
-              currentLease.matches(lease) else {
+        guard existingAccountEngine(for: accountID)?.sessionActor.matchesActiveLease(lease) == true else {
             throw NetworkingError.accessTokenUnavailable
         }
 
@@ -266,9 +264,10 @@ extension VaultContainer {
         accountRow: AccountRow,
         session: AccountSessionRow,
         generation: UInt64,
-        sessionActor: AccountSessionActor,
+        engine: AccountEngine,
         epoch: UInt64
     ) async throws -> AccountInfo {
+        let sessionActor = engine.sessionActor
         guard await sessionActor.isCurrent(epoch: epoch) else {
             throw VaultCoreError.locked
         }
@@ -280,7 +279,8 @@ extension VaultContainer {
             issuedAt: now()
         )
         await refreshProviderPolicy()
-        await accountEngine(for: accountRow.id).setSessionLease(lease)
+        try await sessionActor.installLease(lease, epoch: epoch)
+        await engine.clearInMemoryIndex()
         await authMiddleware.registerLease(accountID: accountRow.id, lease: lease)
 
         guard await sessionActor.isCurrent(epoch: epoch) else {

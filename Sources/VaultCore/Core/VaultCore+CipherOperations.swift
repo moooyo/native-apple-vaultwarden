@@ -885,7 +885,7 @@ extension VaultContainer {
         let accountID = lease.accountID
         guard let runtime = existingAccountEngine(for: accountID) else { throw VaultCoreError.locked }
         try await runtime.mutationCoordinator.run { [database] in
-            guard await runtime.currentSessionLease()?.matches(lease) == true else { throw VaultCoreError.locked }
+            guard runtime.sessionActor.matchesActiveLease(lease) else { throw VaultCoreError.locked }
             try await database.inTransaction { db in
                 for id in receipts {
                     try db.completePasskeyImport(id: id, accountID: accountID)
@@ -946,7 +946,7 @@ extension VaultContainer {
         guard !confirmed.isEmpty else { return [] }
         guard let runtime = existingAccountEngine(for: accountID) else { throw VaultCoreError.locked }
         try await runtime.mutationCoordinator.run { [database, confirmed] in
-            guard await runtime.currentSessionLease()?.matches(lease) == true else { throw VaultCoreError.locked }
+            guard runtime.sessionActor.matchesActiveLease(lease) else { throw VaultCoreError.locked }
             try await database.inTransaction { db in
                 try db.upsertCiphersInCurrentTransaction(confirmed)
             }
@@ -990,7 +990,7 @@ extension VaultContainer {
         changedCipherIDs: [String]
     ) async {
         guard let runtime = existingAccountEngine(for: accountID),
-              await runtime.currentSessionLease() != nil else { return }
+              runtime.currentSessionLease() != nil else { return }
         await runtime.runNonThrowing { _ in
             await self.patchSummaryCache(accountID: accountID, changedCipherIDs: changedCipherIDs)
             await self.refreshDerivedProjections(accountID: accountID, targets: DerivedProjectionTarget.all)
@@ -1006,7 +1006,7 @@ extension VaultContainer {
         expectedLease: AccountSessionLease? = nil
     ) async {
         guard let runtime = existingAccountEngine(for: accountID),
-              let lease = await runtime.currentSessionLease(),
+              let lease = runtime.currentSessionLease(),
               expectedLease?.matches(lease) != false else { return }
         let handlers = DerivedProjectionRefresher.Handlers(
             publishAutoFillSnapshot: { [weak self] acctID in

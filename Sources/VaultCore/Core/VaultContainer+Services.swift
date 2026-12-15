@@ -26,7 +26,7 @@ extension VaultContainer {
             },
             isLeaseActive: { [weak self] accountID in
                 guard let self else { return nil }
-                return await self.existingAccountEngine(for: accountID)?.currentSessionLease()
+                return self.currentLeaseSync(for: accountID)
             },
             onEphemeralRelock: { [weak self] accountID in
                 guard let self else { return }
@@ -50,7 +50,7 @@ extension VaultContainer {
             persistPolicy: nil,
             isLeaseActive: { [weak self] accountID in
                 guard let self else { return nil }
-                return await self.existingAccountEngine(for: accountID)?.currentSessionLease()
+                return self.currentLeaseSync(for: accountID)
             },
             onEphemeralRelock: { [weak self] accountID in
                 guard let self else { return }
@@ -65,7 +65,7 @@ extension VaultContainer {
             accountID: accountID,
             activeLeaseProvider: { [weak self] id in
                 guard let self else { return nil }
-                return await self.existingAccountEngine(for: id)?.currentSessionLease()
+                return self.currentLeaseSync(for: id)
             }
         )
     }
@@ -302,29 +302,30 @@ extension VaultContainer {
             return .twoFactorRequired(providers: providers, details: details)
         case .approved(let payload):
             defer { payload.unwrappedUserKey.erase() }
-            let actor = borrowSessionActor(for: payload.accountID)
-            defer { releaseSessionActor(for: payload.accountID, actor: actor) }
-            let outcome = try await actor.runSerializedTransition { [self] _ in
-                try await self.performSignInCommit(
-                    accountID: payload.accountID,
-                    request: payload.loginRequest,
-                    normalizedEmail: payload.normalizedEmail,
-                    environment: payload.environment,
-                    client: payload.client,
-                    tokenResponse: payload.tokenResponse,
-                    accessGrant: payload.accessGrant,
-                    profile: payload.profile,
-                    protectedUserKey: payload.protectedUserKey,
-                    protectedPrivateKey: payload.protectedPrivateKey,
-                    protectedOrgKeys: payload.protectedOrgKeys,
-                    effectiveKdfType: payload.effectiveKdfType,
-                    effectiveIterations: payload.effectiveIterations,
-                    effectiveMemory: payload.effectiveMemory,
-                    effectiveParallelism: payload.effectiveParallelism,
-                    effectiveKdfParameters: payload.effectiveKdfParameters,
-                    sessionActor: actor,
-                    preUnwrappedUserKey: payload.unwrappedUserKey
-                )
+            try await sessionRegistry.waitUntilLockAllIdle()
+            let outcome = try await sessionRegistry.withEngineWhenLockAllIdle(for: payload.accountID, createIfMissing: true) { engine in
+                try await engine.sessionActor.runSerializedTransition(priority: .normal) { [self] _ in
+                    try await self.performSignInCommit(
+                        accountID: payload.accountID,
+                        request: payload.loginRequest,
+                        normalizedEmail: payload.normalizedEmail,
+                        environment: payload.environment,
+                        client: payload.client,
+                        tokenResponse: payload.tokenResponse,
+                        accessGrant: payload.accessGrant,
+                        profile: payload.profile,
+                        protectedUserKey: payload.protectedUserKey,
+                        protectedPrivateKey: payload.protectedPrivateKey,
+                        protectedOrgKeys: payload.protectedOrgKeys,
+                        effectiveKdfType: payload.effectiveKdfType,
+                        effectiveIterations: payload.effectiveIterations,
+                        effectiveMemory: payload.effectiveMemory,
+                        effectiveParallelism: payload.effectiveParallelism,
+                        effectiveKdfParameters: payload.effectiveKdfParameters,
+                        engine: engine,
+                        preUnwrappedUserKey: payload.unwrappedUserKey
+                    )
+                }
             }
             switch outcome {
             case .authenticated(let info):

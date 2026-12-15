@@ -14,22 +14,24 @@ extension VaultContainer {
             throw VaultCoreError.invalidCredentials
         }
 
-        let actor = borrowSessionActor(for: accountID)
-        defer { releaseSessionActor(for: accountID, actor: actor) }
-        return try await actor.runSerializedTransition { [self] _ in
-            try await self.performUnlockWithMasterPassword(
-                accountID: accountID,
-                password: password,
-                sessionActor: actor
-            )
+        try await sessionRegistry.waitUntilLockAllIdle()
+        return try await sessionRegistry.withEngineWhenLockAllIdle(for: accountID, createIfMissing: true) { engine in
+            try await engine.sessionActor.runSerializedTransition(priority: .normal) { [self] _ in
+                try await self.performUnlockWithMasterPassword(
+                    accountID: accountID,
+                    password: password,
+                    engine: engine
+                )
+            }
         }
     }
 
     private func performUnlockWithMasterPassword(
         accountID: String,
         password: String,
-        sessionActor: AccountSessionActor
+        engine: AccountEngine
     ) async throws -> AccountInfo {
+        let sessionActor = engine.sessionActor
         let epoch = await sessionActor.setState(.unlocking)
         do {
             let accountRow = try await requireAccountRow(accountID: accountID)
@@ -47,11 +49,14 @@ extension VaultContainer {
                         protectedUserKey: protectedUserKey
                     )
                 }
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 throw VaultCoreError.map(error)
             }
             defer { userKey.erase() }
 
+            try Task.checkCancellation()
             guard await sessionActor.isCurrent(epoch: epoch) else {
                 throw VaultCoreError.locked
             }
@@ -68,12 +73,18 @@ extension VaultContainer {
                 throw VaultCoreError.map(error)
             }
 
-            await accountEngine(for: accountID).bumpMasterPasswordUnlockGeneration()
+            let stillCurrent = await sessionActor.isCurrent(epoch: epoch)
+            if Task.isCancelled || !stillCurrent {
+                await keyring.lock(accountID: accountID)
+                throw Task.isCancelled ? CancellationError() : VaultCoreError.locked
+            }
+
+            await engine.bumpMasterPasswordUnlockGeneration()
             return try await finishUnlock(
                 accountRow: accountRow,
                 session: session,
                 generation: generation,
-                sessionActor: sessionActor,
+                engine: engine,
                 epoch: epoch
             )
         } catch {
@@ -89,22 +100,24 @@ extension VaultContainer {
         accountID: String,
         reason: String
     ) async throws -> AccountInfo {
-        let actor = borrowSessionActor(for: accountID)
-        defer { releaseSessionActor(for: accountID, actor: actor) }
-        return try await actor.runSerializedTransition { [self] _ in
-            try await self.performUnlockWithBiometrics(
-                accountID: accountID,
-                reason: reason,
-                sessionActor: actor
-            )
+        try await sessionRegistry.waitUntilLockAllIdle()
+        return try await sessionRegistry.withEngineWhenLockAllIdle(for: accountID, createIfMissing: true) { engine in
+            try await engine.sessionActor.runSerializedTransition(priority: .normal) { [self] _ in
+                try await self.performUnlockWithBiometrics(
+                    accountID: accountID,
+                    reason: reason,
+                    engine: engine
+                )
+            }
         }
     }
 
     private func performUnlockWithBiometrics(
         accountID: String,
         reason: String,
-        sessionActor: AccountSessionActor
+        engine: AccountEngine
     ) async throws -> AccountInfo {
+        let sessionActor = engine.sessionActor
         let epoch = await sessionActor.setState(.unlocking)
         do {
             let accountRow = try await requireAccountRow(accountID: accountID)
@@ -119,6 +132,7 @@ extension VaultContainer {
             )
             defer { userKey.erase() }
 
+            try Task.checkCancellation()
             guard await sessionActor.isCurrent(epoch: epoch) else {
                 throw VaultCoreError.locked
             }
@@ -135,11 +149,17 @@ extension VaultContainer {
                 throw VaultCoreError.map(error)
             }
 
+            let stillCurrent = await sessionActor.isCurrent(epoch: epoch)
+            if Task.isCancelled || !stillCurrent {
+                await keyring.lock(accountID: accountID)
+                throw Task.isCancelled ? CancellationError() : VaultCoreError.locked
+            }
+
             return try await finishUnlock(
                 accountRow: accountRow,
                 session: session,
                 generation: generation,
-                sessionActor: sessionActor,
+                engine: engine,
                 epoch: epoch
             )
         } catch {
@@ -152,9 +172,10 @@ extension VaultContainer {
     }
 
     public func enableBiometricUnlock(accountID: String) async throws {
-        let actor = sessionActor(for: accountID)
-        try await actor.runSerializedTransition { [self] _ in
-            try await self.performEnableBiometricUnlock(accountID: accountID)
+        try await sessionRegistry.withEngine(for: accountID, createIfMissing: true) { engine in
+            try await engine.sessionActor.runSerializedTransition { [self] _ in
+                try await self.performEnableBiometricUnlock(accountID: accountID)
+            }
         }
     }
 
@@ -182,9 +203,10 @@ extension VaultContainer {
     }
 
     public func disableBiometricUnlock(accountID: String) async throws {
-        let actor = sessionActor(for: accountID)
-        try await actor.runSerializedTransition { [self] _ in
-            try await self.performDisableBiometricUnlock(accountID: accountID)
+        try await sessionRegistry.withEngine(for: accountID, createIfMissing: true) { engine in
+            try await engine.sessionActor.runSerializedTransition { [self] _ in
+                try await self.performDisableBiometricUnlock(accountID: accountID)
+            }
         }
     }
 
@@ -222,12 +244,13 @@ extension VaultContainer {
         }
 
         if let targetAccountID {
-            let actor = sessionActor(for: targetAccountID)
-            try await actor.runSerializedTransition { [self] _ in
-                try await self.performSetAutoFillIndependentBiometric(
-                    enabled,
-                    accountID: targetAccountID
-                )
+            try await sessionRegistry.withEngine(for: targetAccountID, createIfMissing: true) { engine in
+                try await engine.sessionActor.runSerializedTransition { [self] _ in
+                    try await self.performSetAutoFillIndependentBiometric(
+                        enabled,
+                        accountID: targetAccountID
+                    )
+                }
             }
         } else {
             if enabled {
@@ -284,31 +307,37 @@ extension VaultContainer {
 
     @discardableResult
     public func lock(accountID: String) async -> LockResult {
-        let actor = borrowSessionActor(for: accountID)
-        defer { releaseSessionActor(for: accountID, actor: actor) }
-        return await actor.runSerializedNonThrowingTransition { [self] _ in
-            await self.performLock(accountID: accountID, sessionActor: actor)
+        await sessionRegistry.withEngineNonThrowing(for: accountID) { engine in
+            await engine.sessionActor.runSerializedNonThrowingTransition(priority: .lock) { [self] epoch in
+                await self.performLock(accountID: accountID, engine: engine, epoch: epoch)
+            }
         }
     }
 
     func lockForRemoteChange(lease: AccountSessionLease, changedKey: Bool) async throws {
         let id = lease.accountID
-        let actor = borrowSessionActor(for: id)
-        defer { releaseSessionActor(for: id, actor: actor) }
-        try await actor.runSerializedTransition(priority: .lock) { [self] _ in
-            try await requireActiveLease(lease)
-            if changedKey { await keychain.disableBiometricUnlock(accountID: id) }
-            _ = await self.performLock(accountID: id, sessionActor: actor)
+        try await sessionRegistry.withEngine(for: id, createIfMissing: true) { engine in
+            try await engine.sessionActor.runSerializedTransition(priority: .lock, cancellable: false) { [self] epoch in
+                try await requireActiveLease(lease)
+                if changedKey { await keychain.disableBiometricUnlock(accountID: id) }
+                _ = await self.performLock(accountID: id, engine: engine, epoch: epoch)
+            }
         }
     }
 
     private func performLock(
         accountID: String,
-        sessionActor: AccountSessionActor
+        engine: AccountEngine,
+        epoch: UInt64
     ) async -> LockResult {
-        _ = await sessionActor.setState(.locking)
+        let sessionActor = engine.sessionActor
+        let wasSignedOut = await sessionActor.currentState() == .signedOut
+        await sessionActor.revokeLease(epoch: epoch)
+        if !wasSignedOut {
+            _ = await sessionActor.setState(.locking)
+        }
         await keyring.lock(accountID: accountID)
-        await teardownRuntimeForLock(accountID: accountID)
+        await teardownRuntimeForLock(engine: engine)
         await authMiddleware.revoke(accountID: accountID)
         await conditionalTicketStore.clear(accountID: accountID)
         let keepIndependentLease: Bool
@@ -320,48 +349,66 @@ extension VaultContainer {
         if !keepIndependentLease {
             try? await autoFillLease.revokeIfMatching(accountID: accountID)
         }
-        _ = await sessionActor.setState(.locked)
+        let hasPersistedSession = (try? await database.session(accountID: accountID)) != nil
+        if wasSignedOut && !hasPersistedSession {
+            _ = await sessionActor.setState(.signedOut)
+        } else {
+            _ = await sessionActor.setState(.locked)
+        }
         emit(.locked(accountID: accountID))
         return await buildLockResult()
     }
 
     @discardableResult
     public func lockAll() async -> LockResult {
-        let actors = await sortedSessionActorsForAllAccounts()
-        return await runAcrossSessionActors(actors) { [self] in
-            await self.performLockAll(sessionActors: actors)
-        }
-    }
-
-    private func sortedSessionActorsForAllAccounts() async -> [AccountSessionActor] {
-        var ids = Set(allKnownSessionAccountIDs())
-        ids.formUnion(await keyring.unlockedAccountIDs())
+        var additionalIDs = Set(await keyring.unlockedAccountIDs())
         if let rows = try? await database.allSessions() {
-            ids.formUnion(rows.map(\.accountID))
+            additionalIDs.formUnion(rows.map(\.accountID))
         }
-        return ids.sorted().map { sessionActor(for: $0) }
+        let pinned = sessionRegistry.beginLockAll(additionalAccountIDs: additionalIDs)
+        defer { sessionRegistry.endLockAll(pinned: pinned) }
+        let engines = pinned.map(\.engine)
+        return await runAcrossSessionActors(engines) { [self] epochs in
+            await self.performLockAll(engines: engines, epochs: epochs)
+        }
     }
 
     private func runAcrossSessionActors<T: Sendable>(
-        _ actors: [AccountSessionActor],
+        _ engines: [AccountEngine],
         index: Int = 0,
-        body: @escaping @Sendable () async -> T
+        collectedEpochs: [UInt64] = [],
+        body: @escaping @Sendable ([UInt64]) async -> T
     ) async -> T {
-        guard index < actors.count else {
-            return await body()
+        guard index < engines.count else {
+            return await body(collectedEpochs)
         }
-        let actor = actors[index]
-        return await actor.runSerializedNonThrowingTransition { _ in
-            await self.runAcrossSessionActors(actors, index: index + 1, body: body)
+        let actor = engines[index].sessionActor
+        return await actor.runSerializedNonThrowingTransition(priority: .lock) { epoch in
+            var nextEpochs = collectedEpochs
+            nextEpochs.append(epoch)
+            return await self.runAcrossSessionActors(
+                engines,
+                index: index + 1,
+                collectedEpochs: nextEpochs,
+                body: body
+            )
         }
     }
 
-    private func performLockAll(sessionActors: [AccountSessionActor]) async -> LockResult {
-        for actor in sessionActors {
-            _ = await actor.setState(.locking)
+    private func performLockAll(engines: [AccountEngine], epochs: [UInt64]) async -> LockResult {
+        var signedOutIndices: Set<Int> = []
+        for (idx, engine) in engines.enumerated() {
+            let actor = engine.sessionActor
+            let wasSignedOut = await actor.currentState() == .signedOut
+            await actor.revokeLease(epoch: epochs[idx])
+            if wasSignedOut {
+                signedOutIndices.insert(idx)
+            } else {
+                _ = await actor.setState(.locking)
+            }
         }
         let unlockedIDs = await keyring.unlockedAccountIDs()
-        await teardownAllRuntimesForLock()
+        await teardownAllRuntimesForLock(engines: engines)
         await keyring.lockAll()
         await authMiddleware.revokeAll()
         await conditionalTicketStore.clear()
@@ -384,8 +431,13 @@ extension VaultContainer {
             }
         }
 
-        for actor in sessionActors {
-            _ = await actor.setState(.locked)
+        let liveSessionIDs = Set(((try? await database.allSessions()) ?? []).map(\.accountID))
+        for (idx, engine) in engines.enumerated() {
+            if signedOutIndices.contains(idx) && !liveSessionIDs.contains(engine.accountID) {
+                _ = await engine.sessionActor.setState(.signedOut)
+            } else {
+                _ = await engine.sessionActor.setState(.locked)
+            }
         }
         for accountID in unlockedIDs {
             emit(.locked(accountID: accountID))

@@ -205,6 +205,16 @@ public struct AccountSessionLease: Codable, Sendable, Equatable, Hashable {
             && sessionID == other.sessionID
             && generation == other.generation
     }
+
+    public static func == (lhs: AccountSessionLease, rhs: AccountSessionLease) -> Bool {
+        lhs.matches(rhs)
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(accountID)
+        hasher.combine(sessionID)
+        hasher.combine(generation)
+    }
 }
 
 /// Opaque, account-bound `ASCredentialIdentity.recordIdentifier` v4 codec.
