@@ -1024,4 +1024,85 @@ struct VaultKeyringCipherAndBatchTests {
         }
         #expect(observedGenerationMismatchLock)
     }
+
+    @Test("decryptIdentityProjections validates TOTP URIs/seeds and standard Base64/Base64URL FIDO2 PKCS#8 keys directly over zeroized UTF-8 bytes")
+    func decryptIdentityProjectionsByteLevelSecretValidation() async throws {
+        let (keyring, userKey) = try await Self.makeUnlockedKeyring(accountID: "acct-zero-secret")
+        defer { userKey.erase() }
+
+        let keyURL = try CredentialKey.generate(algorithm: .es256)
+        let keyStdB64 = try CredentialKey.generate(algorithm: .es256)
+        let pkcs8Base64URL = Base64URL.encode(keyURL.pkcs8Representation)
+        let pkcs8StdBase64 = keyStdB64.pkcs8Representation.base64EncodedString()
+
+        let validLogin = PlaintextCipher(
+            id: "c-valid-proj",
+            type: .login,
+            name: "Valid Projection",
+            login: PlaintextLogin(
+                username: "alice@example.com",
+                password: "pw",
+                totp: "  otpauth://totp/Example:alice?secret=JBSWY3DPEHPK3PXP&digits=6&period=30  ",
+                uris: [PlaintextUri(uri: "https://example.com")],
+                passkeys: [
+                    PlaintextPasskey(
+                        credentialID: Base64URL.encode(Data([1, 2, 3, 4])),
+                        keyValue: "  \(pkcs8Base64URL)\n",
+                        rpID: "example.com",
+                        userHandle: Base64URL.encode(Data("u1".utf8)),
+                        userName: "alice",
+                        discoverable: "true"
+                    ),
+                    PlaintextPasskey(
+                        credentialID: Base64URL.encode(Data([5, 6, 7, 8])),
+                        keyValue: "  \(pkcs8StdBase64)  ",
+                        rpID: "example.com",
+                        userHandle: Base64URL.encode(Data("u2".utf8)),
+                        userName: "alice-std",
+                        discoverable: "true"
+                    ),
+                    PlaintextPasskey(
+                        credentialID: Base64URL.encode(Data([9, 10, 11, 12])),
+                        keyValue: "not-a-valid-pkcs8-key!!!",
+                        rpID: "example.com",
+                        userHandle: Base64URL.encode(Data("u3".utf8)),
+                        userName: "alice-bad",
+                        discoverable: "true"
+                    ),
+                ]
+            )
+        )
+        let invalidTOTPLogin = PlaintextCipher(
+            id: "c-invalid-totp",
+            type: .login,
+            name: "Invalid TOTP",
+            login: PlaintextLogin(
+                username: "bob@example.com",
+                password: "",
+                totp: "otpauth://totp/Broken?secret=INVALID0189&digits=99",
+                uris: [PlaintextUri(uri: "https://broken.example.com")]
+            )
+        )
+
+        let encValid = try await keyring.encryptCipher(accountID: "acct-zero-secret", plaintext: validLogin)
+        let encInvalid = try await keyring.encryptCipher(accountID: "acct-zero-secret", plaintext: invalidTOTPLogin)
+
+        let recValid = try Self.makeRecord(id: "c-valid-proj", accountID: "acct-zero-secret", plaintext: validLogin, encrypted: encValid)
+        let recInvalid = try Self.makeRecord(id: "c-invalid-totp", accountID: "acct-zero-secret", plaintext: invalidTOTPLogin, encrypted: encInvalid)
+
+        let projections = try await keyring.decryptIdentityProjections(
+            accountID: "acct-zero-secret",
+            records: [recValid, recInvalid]
+        )
+        #expect(projections.count == 2)
+
+        let pValid = try #require(projections.first { $0.cipherID == "c-valid-proj" })
+        #expect(pValid.hasPassword == true)
+        #expect(pValid.hasValidTOTP == true)
+        #expect(pValid.passkeys.map(\.hasValidPrivateKey) == [true, true, false])
+
+        let pInvalid = try #require(projections.first { $0.cipherID == "c-invalid-totp" })
+        #expect(pInvalid.hasPassword == false)
+        #expect(pInvalid.hasValidTOTP == false)
+    }
 }

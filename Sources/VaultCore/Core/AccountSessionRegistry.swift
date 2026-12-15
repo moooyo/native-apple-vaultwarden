@@ -100,6 +100,18 @@ package final class AccountSessionRegistry: Sendable {
         return try await body(handle.engine)
     }
 
+    /// Non-throwing variant of `withEngineIfPresent(for:_:)` returning `nil` if not registered.
+    package func withEngineIfPresentNonThrowing<T: Sendable>(
+        for accountID: String,
+        _ body: @Sendable (AccountEngine) async -> T
+    ) async -> T? {
+        guard let handle = pinEngine(for: accountID, createIfMissing: false) else {
+            return nil
+        }
+        defer { releaseEngine(handle) }
+        return await body(handle.engine)
+    }
+
     /// Atomically waits until `lockAllDepth == 0` and pins `accountID`'s `AccountEngine` under
     /// the same lock acquisition, preventing a concurrent `beginLockAll` from starting between
     /// the barrier check and engine registration.

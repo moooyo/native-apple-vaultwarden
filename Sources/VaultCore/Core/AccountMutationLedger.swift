@@ -27,17 +27,21 @@ public final class AccountMutationLedger: Sendable {
         public let upsertedFolders: [String: String]
         /// Folder IDs deleted locally since `beginPull()` (and not subsequently re-upserted).
         public let deletedFolderIDs: Set<String>
+        /// Number of ledgered DB transactions that bumped `searchRequiredRevision` since `beginPull()`.
+        public let commitCount: Int
 
         public init(
             upsertedCiphers: [String: String] = [:],
             deletedCipherIDs: Set<String> = [],
             upsertedFolders: [String: String] = [:],
-            deletedFolderIDs: Set<String> = []
+            deletedFolderIDs: Set<String> = [],
+            commitCount: Int = 0
         ) {
             self.upsertedCiphers = upsertedCiphers
             self.deletedCipherIDs = deletedCipherIDs
             self.upsertedFolders = upsertedFolders
             self.deletedFolderIDs = deletedFolderIDs
+            self.commitCount = commitCount
         }
 
         /// Cipher IDs touched locally during the pull that must be excluded from server omission deletes.
@@ -69,6 +73,7 @@ public final class AccountMutationLedger: Sendable {
     private struct LogEntry {
         let sequence: UInt64
         let kind: EntryKind
+        let countsAsCommit: Bool
     }
 
     private struct State {
@@ -93,34 +98,61 @@ public final class AccountMutationLedger: Sendable {
     }
 
     /// Records a committed local cipher upsert. Call strictly while holding `localCommitGate`.
-    public func recordCipherUpsert(id: String, revisionOrderKey: String) {
-        record(.cipherUpsert(id: id, revisionOrderKey: revisionOrderKey))
+    public func recordCipherUpsert(id: String, revisionOrderKey: String, countsAsCommit: Bool = true) {
+        record(.cipherUpsert(id: id, revisionOrderKey: revisionOrderKey), countsAsCommit: countsAsCommit)
+    }
+
+    /// Records a batch of cipher upserts committed in a single database transaction (counted as 1 commit).
+    public func recordCipherUpserts(_ items: [(id: String, revisionOrderKey: String)]) {
+        guard !items.isEmpty else { return }
+        state.withLock { s in
+            for (index, item) in items.enumerated() {
+                let seq = s.nextSequence
+                s.nextSequence &+= 1
+                guard !s.activePulls.isEmpty else { continue }
+                s.entries.append(
+                    LogEntry(
+                        sequence: seq,
+                        kind: .cipherUpsert(id: item.id, revisionOrderKey: item.revisionOrderKey),
+                        countsAsCommit: index == 0
+                    )
+                )
+            }
+        }
     }
 
     /// Records a committed local cipher hard-delete. Call strictly while holding `localCommitGate`.
-    public func recordCipherDelete(id: String) {
-        record(.cipherDelete(id: id))
+    public func recordCipherDelete(id: String, countsAsCommit: Bool = true) {
+        record(.cipherDelete(id: id), countsAsCommit: countsAsCommit)
     }
 
     /// Records a committed local folder upsert. Call strictly while holding `localCommitGate`.
-    public func recordFolderUpsert(id: String, revisionOrderKey: String) {
-        record(.folderUpsert(id: id, revisionOrderKey: revisionOrderKey))
+    public func recordFolderUpsert(id: String, revisionOrderKey: String, countsAsCommit: Bool = true) {
+        record(.folderUpsert(id: id, revisionOrderKey: revisionOrderKey), countsAsCommit: countsAsCommit)
     }
 
     /// Records a committed local folder delete. Call strictly while holding `localCommitGate`.
-    public func recordFolderDelete(id: String) {
-        record(.folderDelete(id: id))
+    public func recordFolderDelete(id: String, countsAsCommit: Bool = true) {
+        record(.folderDelete(id: id), countsAsCommit: countsAsCommit)
     }
 
-    /// Computes the folded delta of all local mutations recorded since `token` began.
-    public func delta(since token: PullToken) -> DeltaSincePull {
+    /// Computes the folded delta of all local mutations recorded since `token` began,
+    /// returning `nil` if `token` was invalidated (e.g. by `reset()` on sign-out teardown).
+    public func delta(since token: PullToken) -> DeltaSincePull? {
         state.withLock { s in
+            guard s.activePulls[token.id] != nil else {
+                return nil
+            }
             var upsertedCiphers: [String: String] = [:]
             var deletedCipherIDs = Set<String>()
             var upsertedFolders: [String: String] = [:]
             var deletedFolderIDs = Set<String>()
+            var commitCount = 0
 
             for entry in s.entries where entry.sequence >= token.startSequence {
+                if entry.countsAsCommit {
+                    commitCount += 1
+                }
                 switch entry.kind {
                 case .cipherUpsert(let id, let key):
                     deletedCipherIDs.remove(id)
@@ -153,7 +185,8 @@ public final class AccountMutationLedger: Sendable {
                 upsertedCiphers: upsertedCiphers,
                 deletedCipherIDs: deletedCipherIDs,
                 upsertedFolders: upsertedFolders,
-                deletedFolderIDs: deletedFolderIDs
+                deletedFolderIDs: deletedFolderIDs,
+                commitCount: commitCount
             )
         }
     }
@@ -183,12 +216,12 @@ public final class AccountMutationLedger: Sendable {
         state.withLock { ($0.activePulls.count, $0.entries.count) }
     }
 
-    private func record(_ kind: EntryKind) {
+    private func record(_ kind: EntryKind, countsAsCommit: Bool) {
         state.withLock { s in
             let seq = s.nextSequence
             s.nextSequence &+= 1
             guard !s.activePulls.isEmpty else { return }
-            s.entries.append(LogEntry(sequence: seq, kind: kind))
+            s.entries.append(LogEntry(sequence: seq, kind: kind, countsAsCommit: countsAsCommit))
         }
     }
 }

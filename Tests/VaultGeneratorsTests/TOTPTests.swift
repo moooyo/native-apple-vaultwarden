@@ -173,4 +173,62 @@ struct TOTPTests {
         #expect(TOTP.secondsRemaining(for: maxPeriodConfig, at: Date(timeIntervalSince1970: -0.5)) == 1)
         #expect(TOTP.secondsRemaining(for: maxPeriodConfig, at: Date(timeIntervalSince1970: 0)) == Int.max)
     }
+
+    @Test("Byte-level isValidConfiguration(utf8Bytes:) matches TOTP.parse across otpauth://, steam://, raw Base32, and invalid inputs")
+    func byteLevelIsValidConfigurationMatchesParse() {
+        let cases: [String] = [
+            // Valid raw Base32
+            "JBSWY3DPEHPK3PXP",
+            "  gezd-gnbv gy3t-qojq gezd-gnbv gy3t-qojq \n",
+            "MY======",
+            "MY",
+            // Valid steam://
+            "steam://GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+            "STEAM://jbsw-y3dp-ehpk-3pxp/",
+            "  steam://  JBSWY3DPEHPK3PXP///  ",
+            // Valid otpauth://
+            "otpauth://totp/Acme%20Corp:alice@example.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=Acme&algorithm=SHA256&digits=8&period=60",
+            "otpauth://totp/Steam:player?secret=JBSWY3DPEHPK3PXP&encoder=steam",
+            "otpauth://hotp/Example:bob?secret=JBSWY3DPEHPK3PXP&counter=42&algorithm=SHA-512&digits=7",
+            "OTPAUTH://TOTP/Test?SECRET=JBSWY3DPEHPK3PXP%3D%3D&ALGORITHM=sha-1&DIGITS=6&PERIOD=30",
+            "otpauth://totp/Test?secret=INVALID0189&secret=JBSWY3DPEHPK3PXP",
+            // Invalid inputs
+            "",
+            "   \t\r\n  ",
+            "====",
+            "A",
+            "INVALID0189",
+            "https://example.com",
+            "steam://",
+            "steam://///",
+            "steam://INVALID0189",
+            "otpauth://unknown/Test?secret=JBSWY3DPEHPK3PXP",
+            "otpauth://totp/Test?issuer=Acme",
+            "otpauth://totp/Test?secret=",
+            "otpauth://totp/Test?secret====",
+            "otpauth://totp/Test?secret=INVALID0189",
+            "otpauth://totp/Test?secret=JBSWY3DPEHPK3PXP&algorithm=MD5",
+            "otpauth://totp/Test?secret=JBSWY3DPEHPK3PXP&digits=0",
+            "otpauth://totp/Test?secret=JBSWY3DPEHPK3PXP&digits=10",
+            "otpauth://totp/Test?secret=JBSWY3DPEHPK3PXP&digits=abc",
+            "otpauth://totp/Test?secret=JBSWY3DPEHPK3PXP&period=0",
+            "otpauth://totp/Test?secret=JBSWY3DPEHPK3PXP&period=-30",
+            "otpauth://totp/Test?secret=JBSWY3DPEHPK3PXP&period=nope",
+            "otpauth://hotp/Test?secret=JBSWY3DPEHPK3PXP&counter=-1",
+            "otpauth://hotp/Test?secret=JBSWY3DPEHPK3PXP&counter=abc",
+            "otpauth://totp/Test",
+        ]
+
+        for input in cases {
+            let parseSucceeded = (try? TOTP.parse(input)) != nil
+            let byteValid = Data(input.utf8).withUnsafeBytes { raw in
+                TOTP.isValidConfiguration(utf8Bytes: raw)
+            }
+            #expect(byteValid == parseSucceeded, "Mismatch for input: \(input)")
+        }
+
+        // Empty raw buffer pointer must return false.
+        let emptyResult = Data().withUnsafeBytes { TOTP.isValidConfiguration(utf8Bytes: $0) }
+        #expect(emptyResult == false)
+    }
 }

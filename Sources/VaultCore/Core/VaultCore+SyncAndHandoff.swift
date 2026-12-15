@@ -17,22 +17,23 @@ extension VaultContainer {
     /// a new lease on behalf of a wake-up from the previous server.
     func sync(lease: AccountSessionLease, forceFullSync: Bool) async throws -> SyncOutcome {
         let accountID = lease.accountID
-        guard let runtime = existingAccountEngine(for: accountID) else { throw VaultCoreError.locked }
-        return try await runtime.run { runtime in
-            guard runtime.currentSessionLease()?.matches(lease) == true else { throw VaultCoreError.locked }
-            let engine = try await self.syncEngine(for: accountID)
+        return try await withPinnedEngineIfPresent(for: accountID) { runtime in
+            try await runtime.run { runtime in
+                guard runtime.currentSessionLease()?.matches(lease) == true else { throw VaultCoreError.locked }
+                let engine = try await self.syncEngine(for: accountID)
 
-            do {
-                let outcome = try await engine.syncIfNeeded(
-                    accountID: accountID, lease: lease, forceFullSync: forceFullSync
-                )
-                try await self.finishSync(outcome, lease: lease)
-                return outcome
-            } catch {
-                if await self.isLeaseActive(lease) {
-                    await self.refreshDerivedProjections(accountID: accountID, targets: [], expectedLease: lease)
+                do {
+                    let outcome = try await engine.syncIfNeeded(
+                        accountID: accountID, lease: lease, forceFullSync: forceFullSync
+                    )
+                    try await self.finishSync(outcome, lease: lease)
+                    return outcome
+                } catch {
+                    if await self.isLeaseActive(lease) {
+                        await self.refreshDerivedProjections(accountID: accountID, targets: [], expectedLease: lease)
+                    }
+                    throw VaultCoreError.map(error)
                 }
-                throw VaultCoreError.map(error)
             }
         }
     }
@@ -60,9 +61,10 @@ extension VaultContainer {
     }
 
     public func drainPasskeyHandoffs(accountID: String) async throws -> Int {
-        let runtime = accountEngine(for: accountID)
-        return try await runtime.handoffDrainGate.run { [self] in
-            try await self.drainPasskeyHandoffsSerialized(accountID: accountID)
+        try await withPinnedEngineIfPresent(for: accountID) { runtime in
+            try await runtime.handoffDrainGate.run { [self] in
+                try await self.drainPasskeyHandoffsSerialized(accountID: accountID)
+            }
         }
     }
 

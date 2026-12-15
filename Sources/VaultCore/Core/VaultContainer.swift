@@ -143,35 +143,49 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
         sessionRegistry.allEngines()
     }
 
-    /// Returns the per-account FIFO `VaultMutationCoordinator` (`localCommitGate`) owned by `accountID`'s `AccountRuntime`.
-    func mutationCoordinator(for accountID: String) -> VaultMutationCoordinator {
-        accountEngine(for: accountID).localCommitGate
-    }
-
-    /// Returns the per-account `DerivedProjectionRefresher` owned by `accountID`'s `AccountRuntime`.
+    /// Inspection helper returning the per-account `DerivedProjectionRefresher` if registered
+    /// without lazily creating an unpinned `AccountRuntime` entry.
     func projectionRefresher(for accountID: String) -> DerivedProjectionRefresher {
-        accountEngine(for: accountID).projectionRefresher
+        existingAccountEngine(for: accountID)?.projectionRefresher
+            ?? DerivedProjectionRefresher(accountID: accountID)
     }
 
-    /// Builds a lease-fenced `AccountExecutionContext` for calling extracted domain services.
-    func makeExecutionContext(for accountID: String) async throws -> AccountExecutionContext {
-        try await requireUnlocked(accountID: accountID)
-        let lease = try await activeLease(for: accountID)
-        let runtime = accountEngine(for: accountID)
-        return AccountExecutionContext(
-            accountID: accountID,
-            lease: lease,
-            runtime: runtime,
-            resolveAPIClient: { [self] in
-                try await self.apiClient(for: accountID)
-            },
-            resolveAccountRow: { [self] in
-                try await self.requireAccountRow(accountID: accountID)
-            },
-            verifyUnlocked: { [self] in
-                try await self.requireUnlocked(accountID: accountID)
-            }
-        )
+    /// Pins `accountID`'s existing `AccountRuntime` across `body`, throwing `.locked` if absent.
+    func withPinnedEngineIfPresent<T: Sendable>(
+        for accountID: String,
+        _ body: @Sendable (AccountRuntime) async throws -> T
+    ) async throws -> T {
+        guard let result = try await sessionRegistry.withEngineIfPresent(for: accountID, body) else {
+            throw VaultCoreError.locked
+        }
+        return result
+    }
+
+    /// Runs `body` with a pinned, lease-fenced `AccountExecutionContext` so `signOut` cannot
+    /// evict the account's `AccountRuntime` while a domain service operation is in flight.
+    func withExecutionContext<T: Sendable>(
+        for accountID: String,
+        _ body: @Sendable (AccountExecutionContext) async throws -> T
+    ) async throws -> T {
+        try await withPinnedEngineIfPresent(for: accountID) { runtime in
+            try await self.requireUnlocked(accountID: accountID)
+            let lease = try await self.activeLease(for: accountID)
+            let context = AccountExecutionContext(
+                accountID: accountID,
+                lease: lease,
+                runtime: runtime,
+                resolveAPIClient: { [self] in
+                    try await self.apiClient(for: accountID)
+                },
+                resolveAccountRow: { [self] in
+                    try await self.requireAccountRow(accountID: accountID)
+                },
+                verifyUnlocked: { [self] in
+                    try await self.requireUnlocked(accountID: accountID)
+                }
+            )
+            return try await body(context)
+        }
     }
 
     /// Inspection helper verifying whether `accountID` currently has a live `AccountRuntime` entry.
@@ -209,15 +223,23 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
         self.conditionalTicketStore = conditionalTicketStore
             ?? ConditionalPasskeyUpgradeTicketStore(keychain: keychain)
         self.identityPublisher = identityPublisher
+        let registry = self.sessionRegistry
         self.identityCoordinator = MultiAccountIdentityCoordinator(
             underlying: identityPublisher,
             coldLaunchSeedProvider: { [database] in
                 try await database.loadAllPublishedCredentialIdentities()
             },
-            onAccountIdentitiesCommitted: { [database, now] accountID, identities, lease in
+            onAccountIdentitiesCommitted: { [database, now, registry] accountID, identities, lease in
                 guard let lease,
-                      lease.accountID == accountID else { throw VaultCoreError.locked }
+                      lease.accountID == accountID,
+                      registry.existingEngine(for: accountID)?.sessionActor.matchesActiveLease(lease) == true else {
+                    throw VaultCoreError.locked
+                }
                 try await database.inTransaction { db in
+                    guard registry.existingEngine(for: accountID)?.sessionActor.matchesActiveLease(lease) == true,
+                          try db.session(accountID: accountID)?.sessionID == lease.sessionID else {
+                        throw VaultCoreError.locked
+                    }
                     try db.savePublishedCredentialIdentities(accountID: accountID, identities: identities, at: now())
                 }
             },
@@ -225,12 +247,8 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
                 try await database.clearPublishedCredentialIdentities(accountID: accountID)
             },
             onAllIdentitiesCleared: { [database] in
-                let persisted = try await database.loadAllPublishedCredentialIdentities()
-                guard !persisted.isEmpty else { return }
                 try await database.inTransaction { db in
-                    for accountID in persisted.keys {
-                        try db.clearPublishedCredentialIdentities(accountID: accountID)
-                    }
+                    try db.clearAllPublishedCredentialIdentities()
                 }
             }
         )
@@ -312,11 +330,11 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
     // MARK: - Search Index & Metadata Cache Management
 
     func invalidateMetadataCache(accountID: String) async {
-        await accountEngine(for: accountID).invalidateMetadata()
+        await existingAccountEngine(for: accountID)?.invalidateMetadata()
     }
 
     func invalidateSummaryCache(accountID: String) async {
-        await accountEngine(for: accountID).invalidateSearchIndex()
+        await existingAccountEngine(for: accountID)?.invalidateSearchIndex()
     }
 
     func clearAllSummaryCaches() async {
@@ -385,15 +403,15 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
 
     /// Resolves the AutoFill access mode strictly scoped to `accountID`.
     package func autoFillAccessMode(for accountID: String) async -> AutoFillAccessMode {
-        let engine = accountEngine(for: accountID)
-        if let cached = await engine.currentAutoFillAccessMode() {
+        if let engine = existingAccountEngine(for: accountID),
+           let cached = await engine.currentAutoFillAccessMode() {
             return cached
         }
         let key = Self.autoFillAccessModePreferenceKey(for: accountID)
         do {
             guard let raw = try await database.preferenceJSON(forKey: key) else { return configuration.autoFillAccessMode }
             let mode = try JSONDecoder().decode(AutoFillAccessMode.self, from: Data(raw.utf8))
-            await engine.setAutoFillAccessMode(mode)
+            await existingAccountEngine(for: accountID)?.setAutoFillAccessMode(mode)
             return mode
         } catch {
             return .activeAppSession
@@ -404,7 +422,7 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
         let key = Self.autoFillAccessModePreferenceKey(for: accountID)
         let json = String(decoding: try JSONEncoder().encode(mode), as: UTF8.self)
         try await database.setPreferenceJSON(json, forKey: key, at: now())
-        await accountEngine(for: accountID).setAutoFillAccessMode(mode)
+        await existingAccountEngine(for: accountID)?.setAutoFillAccessMode(mode)
     }
 
     func resetAutoFillAccessModeOnSignOut(for accountID: String) async {
@@ -433,9 +451,12 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
             throw VaultCoreError.map(error)
         }
 
+        await sendService.clearAllCaches()
+
         // Renew session leases for any accounts that remained unlocked across backgrounding.
         for id in sessionRegistry.allAccountIDs().sorted() {
             _ = try await sessionRegistry.withEngineIfPresent(for: id) { engine in
+                await engine.syncSupervisor.cancelAll(throwing: VaultCoreError.locked)
                 await engine.invalidateSearchIndex()
                 try await engine.sessionActor.runSerializedTransition(cancellable: false) { [self] epoch in
                     guard let old = engine.sessionActor.currentLeaseSync(),
@@ -450,6 +471,7 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
                     )
                     try await engine.sessionActor.installLease(lease, epoch: epoch)
                     await engine.clearInMemoryIndex()
+                    await sendService.clearCache(accountID: id)
                     await authMiddleware.registerLease(accountID: id, lease: lease)
                 }
             }
@@ -495,14 +517,15 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
     ) async throws -> HomelabNetworkConfig {
         // A patch queued behind a relocation must not inherit the new session.
         let session = try await requireSessionRow(accountID: accountID)
-        let runtime = accountEngine(for: accountID)
-        return try await runtime.networkConfigGate.run { [self] in
-            try await applyNetworkPatch(accountID: accountID, session: session, patch: patch)
+        return try await sessionRegistry.withEngine(for: accountID, createIfMissing: true) { runtime in
+            try await runtime.networkConfigGate.run { [self] in
+                try await applyNetworkPatch(accountID: accountID, session: session, patch: patch, runtime: runtime)
+            }
         }
     }
 
     private func applyNetworkPatch(
-        accountID: String, session: AccountSessionRow, patch: HomelabNetworkConfigPatch
+        accountID: String, session: AccountSessionRow, patch: HomelabNetworkConfigPatch, runtime: AccountRuntime
     ) async throws -> HomelabNetworkConfig {
         guard try await database.session(accountID: accountID)?.sessionID == session.sessionID else {
             throw VaultCoreError.notAuthenticated
@@ -589,8 +612,7 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
         )
 
         // Recycle cached network clients.
-        let engine = accountEngine(for: accountID)
-        await engine.invalidateNetworkClients()
+        await runtime.invalidateNetworkClients()
 
         return HomelabNetworkConfig(
             pinnedSPKISHA256: publicConfig.pinnedSPKISHA256,
@@ -735,51 +757,53 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
     }
 
     func apiClient(for accountID: String) async throws -> BitwardenAPIClient {
-        // Capture the runtime before any suspension. A delayed route lookup
+        // Pin the runtime before any suspension. A delayed route lookup
         // cannot install a client into a replacement runtime after relocation.
-        let engine = accountEngine(for: accountID)
-        let accountRow = try await requireAccountRow(accountID: accountID)
-        let environment = try await serverEnvironment(for: accountRow)
+        try await withPinnedEngineIfPresent(for: accountID) { engine in
+            let accountRow = try await self.requireAccountRow(accountID: accountID)
+            let environment = try await self.serverEnvironment(for: accountRow)
 
-        if let cached = await engine.currentAPIClient(for: environment) {
-            return cached
+            if let cached = await engine.currentAPIClient(for: environment) {
+                return cached
+            }
+
+            let client = self.apiClientFactory(environment, self.authMiddleware)
+            await self.wireRefreshHandler(on: client)
+            return try await engine.installClientIfAbsent(client, environment: environment)
         }
-
-        let client = apiClientFactory(environment, authMiddleware)
-        await wireRefreshHandler(on: client)
-        return try await engine.installClientIfAbsent(client, environment: environment)
     }
 
     func syncEngine(for accountID: String) async throws -> SyncEngine {
-        let acctEngine = accountEngine(for: accountID)
-        let subject = try? await database.remoteUserID(for: accountID)
-        let accountRow = try await requireAccountRow(accountID: accountID)
-        let environment = try await serverEnvironment(for: accountRow)
+        try await withPinnedEngineIfPresent(for: accountID) { acctEngine in
+            let subject = try? await self.database.remoteUserID(for: accountID)
+            let accountRow = try await self.requireAccountRow(accountID: accountID)
+            let environment = try await self.serverEnvironment(for: accountRow)
 
-        if let cached = await acctEngine.currentSyncEngine(for: environment) {
-            return cached
+            if let cached = await acctEngine.currentSyncEngine(for: environment) {
+                return cached
+            }
+
+            let client = try await self.apiClient(for: accountID)
+            let engine = SyncEngine(
+                api: client,
+                database: self.database,
+                keyring: self.keyring,
+                mutationCoordinator: acctEngine.localCommitGate,
+                mutationLedger: acctEngine.mutationLedger,
+                identityCoordinator: self.identityCoordinator,
+                publishIdentitiesOnPull: false,
+                boundSubject: subject,
+                accountID: accountID,
+                hostGate: acctEngine.syncGate,
+                supervisor: acctEngine.syncSupervisor,
+                sessionValidator: { [weak self] lease in
+                    guard let self else { return false }
+                    return await self.isLeaseActive(lease)
+                },
+                now: self.now
+            )
+            return try await acctEngine.installSyncEngine(engine, environment: environment)
         }
-
-        let client = try await apiClient(for: accountID)
-        let engine = SyncEngine(
-            api: client,
-            database: database,
-            keyring: keyring,
-            mutationCoordinator: acctEngine.localCommitGate,
-            mutationLedger: acctEngine.mutationLedger,
-            identityCoordinator: identityCoordinator,
-            publishIdentitiesOnPull: false,
-            boundSubject: subject,
-            accountID: accountID,
-            hostGate: acctEngine.syncGate,
-            supervisor: acctEngine.syncSupervisor,
-            sessionValidator: { [weak self] lease in
-                guard let self else { return false }
-                return await self.isLeaseActive(lease)
-            },
-            now: now
-        )
-        return try await acctEngine.installSyncEngine(engine, environment: environment)
     }
 
     func wireRefreshHandler(on client: BitwardenAPIClient) async {

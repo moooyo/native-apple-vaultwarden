@@ -16,10 +16,17 @@ actor SendService {
         var responses: [String: SendResponse]
     }
 
+    private struct CacheVersion: Equatable {
+        let accountVersion: UInt64
+        let globalClearVersion: UInt64
+    }
+
     private let keyring: VaultKeyring
     private let computePool: NonCooperativeWorkerPool
     private let maximumSendFileBytes: Int
     private var ciphertextCache: [String: AccountSendCache] = [:]
+    private var cacheMutationVersions: [String: UInt64] = [:]
+    private var globalClearVersion: UInt64 = 0
 
     init(
         keyring: VaultKeyring,
@@ -31,11 +38,24 @@ actor SendService {
         self.maximumSendFileBytes = maximumSendFileBytes
     }
 
+    private func currentCacheVersion(for accountID: String) -> CacheVersion {
+        CacheVersion(
+            accountVersion: cacheMutationVersions[accountID] ?? 0,
+            globalClearVersion: globalClearVersion
+        )
+    }
+
+    private func bumpCacheMutationVersion(for accountID: String) {
+        cacheMutationVersions[accountID] = (cacheMutationVersions[accountID] ?? 0) &+ 1
+    }
+
     func clearCache(accountID: String) {
+        bumpCacheMutationVersion(for: accountID)
         ciphertextCache.removeValue(forKey: accountID)
     }
 
     func clearAllCaches() {
+        globalClearVersion &+= 1
         ciphertextCache.removeAll(keepingCapacity: false)
     }
 
@@ -44,6 +64,7 @@ actor SendService {
         let client = try await context.apiClient()
         let vaultBaseURL = accountRow.serverURL.flatMap(URL.init(string:))
 
+        let versionBeforeFetch = currentCacheVersion(for: context.accountID)
         let responses = try await fetchAllRemoteSends(
             accountID: context.accountID,
             lease: context.lease,
@@ -54,7 +75,8 @@ actor SendService {
             accountID: context.accountID,
             lease: context.lease,
             vaultBaseURL: vaultBaseURL,
-            responses: responses
+            responses: responses,
+            expectedVersion: versionBeforeFetch
         )
 
         var summaries: [SendSummary] = []
@@ -470,6 +492,7 @@ actor SendService {
             throw VaultCoreError.map(error)
         }
         try context.requireActiveLease()
+        bumpCacheMutationVersion(for: context.accountID)
         if var cached = ciphertextCache[context.accountID], cached.lease == context.lease {
             cached.responses.removeValue(forKey: sendID)
             ciphertextCache[context.accountID] = cached
@@ -507,8 +530,12 @@ actor SendService {
         accountID: String,
         lease: AccountSessionLease,
         vaultBaseURL: URL?,
-        responses: [SendResponse]
+        responses: [SendResponse],
+        expectedVersion: CacheVersion
     ) {
+        guard currentCacheVersion(for: accountID) == expectedVersion else {
+            return
+        }
         let map = Dictionary(responses.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         ciphertextCache[accountID] = AccountSendCache(
             lease: lease,
@@ -523,6 +550,7 @@ actor SendService {
         lease: AccountSessionLease,
         vaultBaseURL: URL?
     ) {
+        bumpCacheMutationVersion(for: accountID)
         if var existing = ciphertextCache[accountID], existing.lease == lease {
             existing.vaultBaseURL = vaultBaseURL
             existing.responses[response.id] = response
@@ -577,6 +605,7 @@ actor SendService {
         client: BitwardenAPIClient,
         context: AccountExecutionContext
     ) async throws -> SendResponse {
+        let versionBeforeFetch = currentCacheVersion(for: accountID)
         let remote = try await fetchAllRemoteSends(
             accountID: accountID,
             lease: lease,
@@ -587,7 +616,8 @@ actor SendService {
             accountID: accountID,
             lease: lease,
             vaultBaseURL: vaultBaseURL,
-            responses: remote
+            responses: remote,
+            expectedVersion: versionBeforeFetch
         )
         guard let found = remote.first(where: { $0.id == sendID }) else {
             throw VaultCoreError.invalidInput("Send \(sendID) was not found.")

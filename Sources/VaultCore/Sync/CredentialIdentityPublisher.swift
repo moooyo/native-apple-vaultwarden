@@ -289,10 +289,24 @@ public actor MultiAccountIdentityCoordinator {
     }
 
     private func performRemoveTemporaryIdentities(_ identities: [PublishedCredentialIdentity]) async {
-        try? await hydrateColdLaunchSeedIfNeeded()
+        do {
+            try await hydrateColdLaunchSeedIfNeeded()
+        } catch {
+            // Abort if cold-launch hydration failed so sibling accounts are never wiped.
+            return
+        }
         let allTracked = Set(Self.sortedUnion(of: identitiesByAccount))
         let removable = Set(identities).subtracting(allTracked)
         guard !removable.isEmpty else { return }
+        if !hasInitializedStore {
+            let succeeded = await underlying.replaceAllReturningSuccess(
+                Self.sortedUnion(of: identitiesByAccount)
+            )
+            if succeeded {
+                hasInitializedStore = true
+            }
+            return
+        }
         let succeeded = await underlying.applyIncrementalReturningSuccess(
             add: [],
             remove: Self.sorted(removable)
@@ -330,38 +344,49 @@ public actor MultiAccountIdentityCoordinator {
 
         // Persist clear in SQLite BEFORE mutating the OS store or in-memory map.
         try await onAccountIdentitiesCleared?(accountID)
+
+        // SQLite has committed the removal of `accountID`: unconditionally drop it from the
+        // in-memory map so subsequent sibling publishes can NEVER resurrect a signed-out account,
+        // even if the OS credential store is disabled or transiently fails.
+        let removedForAccount = identitiesByAccount.removeValue(forKey: accountID) ?? []
         guard (accountEpochs[accountID] ?? 0) == expectedEpoch else {
+            hasInitializedStore = false
             return false
         }
 
-        let removedForAccount = identitiesByAccount[accountID] ?? []
-        let hasOtherAccounts = identitiesByAccount.keys.contains { $0 != accountID }
+        let hasOtherAccounts = !identitiesByAccount.isEmpty
 
         if !hasOtherAccounts {
             let succeeded = await underlying.removeAllReturningSuccess()
-            guard succeeded else {
-                hasInitializedStore = false
-                return false
-            }
-            guard (accountEpochs[accountID] ?? 0) == expectedEpoch else {
-                hasInitializedStore = false
-                return false
-            }
-            identitiesByAccount.removeValue(forKey: accountID)
             hasInitializedStore = false
-            return true
+            guard (accountEpochs[accountID] ?? 0) == expectedEpoch else {
+                return false
+            }
+            return succeeded
         }
 
         let remainingUnion = Self.unionExcluding(accountID, from: identitiesByAccount)
         let effectiveRemoved = removedForAccount.subtracting(remainingUnion)
         if effectiveRemoved.isEmpty {
-            identitiesByAccount.removeValue(forKey: accountID)
             return true
         }
-        let succeeded = await underlying.applyIncrementalReturningSuccess(
-            add: [],
-            remove: Self.sorted(effectiveRemoved)
-        )
+        let succeeded: Bool
+        if !hasInitializedStore {
+            succeeded = await underlying.replaceAllReturningSuccess(
+                Self.sortedUnion(of: identitiesByAccount)
+            )
+            if succeeded && (accountEpochs[accountID] ?? 0) == expectedEpoch {
+                hasInitializedStore = true
+            } else {
+                hasInitializedStore = false
+            }
+            return succeeded && (accountEpochs[accountID] ?? 0) == expectedEpoch
+        } else {
+            succeeded = await underlying.applyIncrementalReturningSuccess(
+                add: [],
+                remove: Self.sorted(effectiveRemoved)
+            )
+        }
         guard succeeded else {
             hasInitializedStore = false
             return false
@@ -370,7 +395,6 @@ public actor MultiAccountIdentityCoordinator {
             hasInitializedStore = false
             return false
         }
-        identitiesByAccount.removeValue(forKey: accountID)
         return true
     }
 

@@ -39,9 +39,19 @@ extension SyncEngine {
         try Task.checkCancellation()
         try await requireActiveSession(lease)
 
-        let (pullToken, preSyncRevision): (AccountMutationLedger.PullToken, UInt64) = try await mutationCoordinator.run { [database, mutationLedger] in
+        let requirePersistedSession = sessionValidator != nil
+        let (pullToken, preSyncSearchRevision): (AccountMutationLedger.PullToken, UInt64) = try await mutationCoordinator.run { [database, mutationLedger, requirePersistedSession] in
+            try Task.checkCancellation()
             try await self.requireActiveSession(lease)
             return try await database.inTransaction { db in
+                let persistedSession = try db.session(accountID: accountID)
+                if requirePersistedSession {
+                    guard persistedSession?.sessionID == lease.sessionID else {
+                        throw VaultCoreError.locked
+                    }
+                } else if let persistedSession, persistedSession.sessionID != lease.sessionID {
+                    throw VaultCoreError.locked
+                }
                 let state = try db.syncState(accountID: accountID)
                 if try (state == nil && db.account(id: accountID) != nil) || state?.lastRevisionDate != nil {
                     try db.setSyncStateInCurrentTransaction(SyncStateRow(
@@ -50,7 +60,7 @@ extension SyncEngine {
                     ))
                 }
                 let token = mutationLedger.beginPull()
-                return (token, db.currentRevision(accountID: accountID))
+                return (token, db.searchRequiredRevision(accountID: accountID))
             }
         }
         defer { mutationLedger.endPull(pullToken) }
@@ -244,12 +254,14 @@ extension SyncEngine {
             lastFullSyncAt: droppedMessages.isEmpty ? BitwardenJSON.formatISO8601Date(nowProvider()) : existingSyncState?.lastFullSyncAt
         )
 
+        try Task.checkCancellation()
         try await requireActiveSession(lease)
         let commitMetrics = try await mutationCoordinator.run { [
             database,
             mutationLedger,
             pullToken,
-            preSyncRevision,
+            preSyncSearchRevision,
+            requirePersistedSession,
             preparedCiphersByID,
             attachmentsByCipherID,
             folderRowsByID,
@@ -266,7 +278,18 @@ extension SyncEngine {
             syncedFolders: Int,
             committedRevisionDate: String?
         ) in
-            try await database.inTransaction { db in
+            try Task.checkCancellation()
+            try await self.requireActiveSession(lease)
+            return try await database.inTransaction { db in
+                let persistedSession = try db.session(accountID: accountID)
+                if requirePersistedSession {
+                    guard persistedSession?.sessionID == lease.sessionID else {
+                        throw VaultCoreError.locked
+                    }
+                } else if let persistedSession, persistedSession.sessionID != lease.sessionID {
+                    throw VaultCoreError.locked
+                }
+
                 let latestAccount = try db.account(id: accountID)
                 if Self.didAccountKeyChange(
                     storedKey: latestAccount?.encUserKey,
@@ -275,9 +298,17 @@ extension SyncEngine {
                     return (true, 0, 0, 0, nil)
                 }
 
-                let delta = mutationLedger.delta(since: pullToken)
-                let hadUntrackedDBMutation = !delta.hadConcurrentMutations
-                    && (db.currentRevision(accountID: accountID) != preSyncRevision)
+                guard let delta = mutationLedger.delta(since: pullToken) else {
+                    throw VaultCoreError.locked
+                }
+                let currentSearchRevision = db.searchRequiredRevision(accountID: accountID)
+                let hadUntrackedDBMutation: Bool
+                if currentSearchRevision < preSyncSearchRevision {
+                    hadUntrackedDBMutation = true
+                } else {
+                    let observedSearchDelta = currentSearchRevision - preSyncSearchRevision
+                    hadUntrackedDBMutation = observedSearchDelta > UInt64(delta.commitCount)
+                }
                 let hadConcurrentMutations = delta.hadConcurrentMutations || hadUntrackedDBMutation
 
                 let existingCipherIDs = try db.inventoryIDs(accountID: accountID, kind: .cipher)
@@ -297,7 +328,32 @@ extension SyncEngine {
                            localOrderKey >= RevisionTimestamp.orderingKey(remoteRow.revisionDate) {
                             continue
                         }
-                        keptCiphers.append(remoteRow)
+                        let adjustedRow: CipherRow
+                        if let folderID = remoteRow.folderID,
+                           delta.deletedFolderIDs.contains(folderID) {
+                            adjustedRow = CipherRow(
+                                id: remoteRow.id,
+                                accountID: remoteRow.accountID,
+                                type: remoteRow.type,
+                                folderID: nil,
+                                organizationID: remoteRow.organizationID,
+                                favorite: remoteRow.favorite,
+                                reprompt: remoteRow.reprompt,
+                                edit: remoteRow.edit,
+                                viewPassword: remoteRow.viewPassword,
+                                revisionDate: remoteRow.revisionDate,
+                                creationDate: remoteRow.creationDate,
+                                deletedDate: remoteRow.deletedDate,
+                                archivedDate: remoteRow.archivedDate,
+                                encName: remoteRow.encName,
+                                encNotes: remoteRow.encNotes,
+                                encBlob: remoteRow.encBlob,
+                                encCipherKey: remoteRow.encCipherKey
+                            )
+                        } else {
+                            adjustedRow = remoteRow
+                        }
+                        keptCiphers.append(adjustedRow)
                         if let attachments = attachmentsByCipherID[cipherID] {
                             keptAttachments[cipherID] = attachments
                         }
