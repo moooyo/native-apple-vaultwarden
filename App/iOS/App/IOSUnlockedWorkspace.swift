@@ -217,7 +217,7 @@ struct IOSUnlockedWorkspace: View {
 
             TabSection("Types") {
                 ForEach([CipherType.login, .card, .identity, .secureNote, .sshKey], id: \.self) { cipherType in
-                    Tab(Self.typeTitle(for: cipherType), systemImage: Self.typeSymbol(for: cipherType), value: IOSDestination.type(cipherType)) {
+                    Tab(cipherType.pluralLocalizationKey, systemImage: cipherType.symbolName, value: IOSDestination.type(cipherType)) {
                         IOSVaultTab(
                             core: core,
                             account: account,
@@ -226,7 +226,7 @@ struct IOSUnlockedWorkspace: View {
                             vaultListModel: vaultListModel,
                             syncModel: syncModel,
                             commandCoordinator: commandCoordinator,
-                            forcedTitleKey: Self.typeTitle(for: cipherType),
+                            forcedTitleKey: cipherType.pluralLocalizationKey,
                             editCommandTrigger: selectedTab == .type(cipherType) ? editCommandTrigger : 0,
                             deletedFolderID: lastDeletedFolderID,
                             permanentlyDeletedCipherIDs: lastPermanentlyDeletedCipherIDs,
@@ -523,28 +523,14 @@ struct IOSUnlockedWorkspace: View {
             .presentationSizing(.page)
         }
         .environment(\.vaultToastCoordinator, toastCoordinator)
-        .onChange(of: vaultListModel.undoBanner?.id) { _, _ in
-            guard let banner = vaultListModel.undoBanner else { return }
-            let message = IOSLocalized.undoBannerMessage(banner.kind, locale: locale)
-            let bannerID = banner.id
-            toastCoordinator.show(
-                message: message,
-                id: bannerID,
-                undoTitle: "Undo",
-                onUndo: {
-                    Task {
-                        try? await vaultListModel.performUndo(accountID: account.id)
-                        if selectedTab == .search {
-                            await searchListModel.search(accountID: account.id)
-                        }
-                    }
-                },
-                onDismiss: {
-                    if vaultListModel.undoBanner?.id == bannerID {
-                        vaultListModel.dismissUndoBanner()
-                    }
-                }
-            )
+        .vaultUndoBannerToast(
+            vaultListModel: vaultListModel,
+            toastCoordinator: toastCoordinator,
+            accountID: account.id
+        ) {
+            if selectedTab == .search {
+                await searchListModel.search(accountID: account.id)
+            }
         }
         .focusedSceneValue(\.iosWorkspaceCommands, workspaceCommandActions)
         .vaultHaptic(.lightImpact, trigger: commandCopyHapticTrigger)
@@ -753,26 +739,6 @@ struct IOSUnlockedWorkspace: View {
             }
         case .codes, .send, .generator, .search, .archived, .trashed:
             break
-        }
-    }
-
-    private static func typeTitle(for type: CipherType) -> LocalizedStringKey {
-        switch type {
-        case .login: "Logins"
-        case .card: "Cards"
-        case .identity: "Identities"
-        case .secureNote: "Secure Notes"
-        case .sshKey: "SSH Keys"
-        }
-    }
-
-    private static func typeSymbol(for type: CipherType) -> String {
-        switch type {
-        case .login: "key.fill"
-        case .card: "creditcard.fill"
-        case .identity: "person.text.rectangle.fill"
-        case .secureNote: "note.text"
-        case .sshKey: "terminal.fill"
         }
     }
 }

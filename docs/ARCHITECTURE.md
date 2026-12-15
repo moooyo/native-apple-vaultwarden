@@ -1,16 +1,17 @@
 # OpenVault Architecture
 
-OpenVault is a native Swift 6.2 personal Vaultwarden / Bitwarden-compatible client for macOS 26.0, iOS 26.0, and iPadOS 26.0. It follows an **online-first** host architecture paired with a **zero-network, zero-SQLCipher AutoFill extension**.
+OpenVault is a native Swift 6.2 personal Vaultwarden / Bitwarden-compatible client for macOS 26.0, iOS 26.0, and iPadOS 26.0 with **zero third-party SwiftPM dependencies**. It follows an **online-first** host architecture paired with a **zero-network, zero-SQLite AutoFill extension**.
 
 ---
 
 ## 1. Module Topology
 
-OpenVault is organized into six SwiftPM libraries (plus one vendored C library) and four XcodeGen targets (`project.yml`).
+OpenVault is organized into six SwiftPM libraries (plus vendored `CArgon2` and tiny `CDarwinIO` C shims) and four XcodeGen targets (`project.yml`).
 
 ```mermaid
 flowchart LR
     CArgon2["CArgon2 (C)"] --> VaultPrimitives
+    CDarwinIO["CDarwinIO (C)"] --> VaultAutoFillEngine
     VaultPrimitives --> VaultCoreAPI
     VaultPrimitives --> VaultAutoFillEngine
     VaultCoreAPI --> VaultCore
@@ -29,12 +30,13 @@ flowchart LR
 | Target | Responsibility | Key Dependencies |
 | --- | --- | --- |
 | `CArgon2` | Vendored `phc-winner-argon2` (`20190702`) for Argon2id KDF. | None |
-| `VaultPrimitives` | Cryptography (`SecretBox`, `SymmetricCrypto`, `RSACrypto`, `KDF`, `KeyStretch`, `TOTP`, `BlindIndex` domain normalization, `PublicSuffixList`), Bitwarden wire protocol models (`CipherPayload`, `EncString`, `CipherResponse`, `SyncResponse`, `SendResponse`), FIDO2/WebAuthn (`CBOR`, `Fido2Authenticator`, `CredentialKey`), and password/passphrase/username generators. | `CArgon2` |
-| `VaultCoreAPI` | Domain capability protocols (`VaultSessionServicing`, `VaultItemServicing`, `VaultSyncServicing`, `VaultSendServicing`, `VaultTransferServicing`, `VaultToolsServicing`, `VaultSSHAgentServicing`) and redacted host/UI boundary models (`CipherSummary`, `CipherDetailView`, `CipherEditDraft`, `CipherPatch`, `SendSummary`, `SendDetailView`, `SendEditDraft`, `SyncOutcome`, `SyncStatusReport`, `TransferImportFormat`, `TransferExportFormat`, `TransferImportPreview`, `TransferExportFile`). Never exposes `PlaintextCipher` or `PlaintextSend`. | `VaultPrimitives` |
-| `VaultAutoFillEngine` | Least-privilege AutoFill engine: `VaultKeyring`, `VaultReader` (with single-flight `ensureUnlocked(reason:targetAccountID:)` and `CredentialUpdateTargetResolver`), paged `.ovsnap` v5 `AutoFillSnapshotStore`, `LockFreeAutoFillLease`, lock-free `AutoFillEventInbox`, `AutoFillWriteOnlyBox`, `ConditionalPasskeyUpgradeTicketStore`, and `KeychainBridge`. **Never imports `VaultCore` or `SQLCipher`, and never hosts `DatabaseKeyProvider`, `SessionTokenStore`, or Send/Attachment crypto.** | `VaultPrimitives` |
-| `VaultCore` | Host runtime: `HostContainerBootstrap`, `DatabaseKeyProvider`, `SessionTokenStore`, `VaultKeyring+SendsAndAttachments`, lock-free `VaultHub` (`VaultContainer`) + per-account `AccountRuntime` (`AccountEngine`, `AccountSessionActor`, `AccountMutationLedger`, `DerivedProjectionRefresher`, incremental `InMemoryVaultIndexStore`), dedicated domain services (`SSHAgentController`, `TwoFactorService`, `DeviceApprovalService`, lease-fenced `SendService`, streaming `TransferService`), `SyncEngine`, single-owner `MultiAccountIdentityCoordinator`, `BitwardenAPIClient` + Homelab `HTTPTransport`, and SQLCipher `VaultDatabase` with `SQLiteReadPool`. | `VaultPrimitives`, `VaultCoreAPI`, `VaultAutoFillEngine`, `SQLCipher` |
-| `VaultDesignSystem` | Zero-dependency pure SwiftUI design tokens (`VaultTokens`, `VaultMotion`, `GlassResolution`, `MotionComponents`, `Components`, `OTPRingMath`, `PasswordStrengthStyle`) shared cleanly by both host apps and `OpenVaultAutoFill.appex`. | None |
-| `VaultUI` | Host-only shared SwiftUI views, `HostSessionCoordinator`, `SessionTimeoutCoordinator`, `WorkspaceCommandCoordinator`, `VaultEventDispatcher`, and focused `@MainActor @Observable` ViewModels consuming `VaultCoreAPI` and re-exporting `VaultDesignSystem`. Never linked into `OpenVaultAutoFill.appex`. | `VaultDesignSystem`, `VaultPrimitives`, `VaultCoreAPI` |
+| `CDarwinIO` | Non-variadic C wrapper for Darwin `open_dprotected_np` (Class A file creation). | None |
+| `VaultPrimitives` | Cryptography (`SecretBox`, `ErasableBuffer`, `SymmetricCrypto`, `RSACrypto`, shared `ASN1DER` & `StrictBase64`, `KDF`, `KeyStretch`, `TOTP`, `BlindIndex` domain normalization, `PublicSuffixList`), Bitwarden wire protocol models (`CipherPayload`, `EncString`, `CipherResponse`, `SyncResponse`, `SendResponse`), FIDO2/WebAuthn (`CBOR` with native `Float16`, `Fido2Authenticator`, `CredentialKey`), and password/passphrase/username generators. | `CArgon2` |
+| `VaultCoreAPI` | Domain capability protocols (`VaultSessionServicing`, `VaultItemServicing`, `VaultSyncServicing`, `VaultSendServicing`, `VaultToolsServicing`, `VaultSSHAgentServicing`) and redacted host/UI boundary models (`CipherSummary`, `CipherDetailView`, `CipherEditDraft`, `CipherPatch`, `SendSummary`, `SendDetailView`, `SendEditDraft`, `SyncOutcome`, `SyncStatusReport`). Never exposes `PlaintextCipher` or `PlaintextSend`. | `VaultPrimitives` |
+| `VaultAutoFillEngine` | Least-privilege AutoFill engine: `VaultKeyring` (JIT `decryptDetail` only), `VaultReader` (with single-flight `ensureUnlocked` and `CredentialUpdateTargetResolver`), 2-part encrypted `.ovsnap` v6 `AutoFillSnapshotStore`, `LockFreeAutoFillLease`, lock-free `AutoFillEventInbox`, single-keypair `AutoFillWriteOnlyBox`, `ConditionalPasskeyUpgradeTicketStore`, and `KeychainBridge`. **Never imports `VaultCore` or `SQLite3`, and never hosts `SessionTokenStore` or host encryption/indexing/Send/Attachment crypto.** | `VaultPrimitives`, `CDarwinIO` |
+| `VaultCore` | Host runtime: `HostContainerBootstrap`, `SessionTokenStore`, `VaultKeyring+HostCiphers`, `VaultKeyring+SendsAndAttachments`, `VaultHub` (`VaultContainer`) + per-account `AccountRuntime` (`AccountSessionActor`, `DerivedProjectionRefresher`, incremental `InMemoryVaultIndexStore`), dedicated domain services (`SSHAgentController`, `TwoFactorService`, `DeviceApprovalService`, lease-fenced `SendService`), `SyncEngine`, `MultiAccountIdentityCoordinator`, `BitwardenAPIClient` + `HTTPTransport`, and single-connection system `SQLite3` `VaultDatabase`. | `VaultPrimitives`, `VaultCoreAPI`, `VaultAutoFillEngine` |
+| `VaultDesignSystem` | Zero-dependency pure SwiftUI design tokens (`VaultTokens`, `VaultMotion`, `GlassResolution`, `MotionComponents`, `Components`, `OTPRingMath`, `PasswordStrengthStyle`) shared by both host apps and `OpenVaultAutoFill.appex`. | None |
+| `VaultUI` | Host-only shared SwiftUI views, shared `WebAuthnTwoFactorAssertionSession`, `HostSessionCoordinator`, `SessionTimeoutCoordinator`, `WorkspaceCommandCoordinator`, `VaultEventDispatcher`, and focused `@MainActor @Observable` ViewModels consuming `VaultCoreAPI` and re-exporting `VaultDesignSystem`. Never linked into `OpenVaultAutoFill.appex`. | `VaultDesignSystem`, `VaultPrimitives`, `VaultCoreAPI` |
 
 ---
 
@@ -42,56 +44,57 @@ flowchart LR
 
 Vaultwarden is the single source of truth for all vault entities.
 
-- **Direct online mutations:** Creating, editing, trashing, restoring, archiving, permanently deleting, or moving ciphers; creating/renaming/deleting folders; uploading/downloading/deleting attachments; and creating/updating/deleting text or file Sends call `BitwardenAPIClient` directly. On server confirmation, `VaultContainer` updates the local SQLCipher cache, patches `InMemoryVaultIndex`, and triggers a per-account derived projection refresh. Offline host writes fail closed without mutating cached rows.
-- **Optimistic concurrency:** Updates submit `lastKnownRevision`. On server conflict (`revisionDate` mismatch), the host surfaces a conflict error so the user can refresh and re-apply intentionally.
-- **Foreground & manual sync:** `SyncEngine.syncIfNeeded` checks `GET /api/accounts/revision-date` before issuing a full `GET /api/sync`. Full pulls validate response completeness (`InventoryCoverage`) and commit account, organizations, collections, folders, ciphers, attachments, equivalent domains, and sync watermark inside one atomic `BEGIN IMMEDIATE` SQLCipher transaction (`SyncCommitStore`). Sends are online-only and queried directly from Vaultwarden without a local SQLite cache.
-- **Strict modern cryptography & unknown remote field protection:** Vaultwarden Type 2 (`AES-256-CBC + HMAC-SHA256`) symmetric envelopes and RSA-OAEP Type 3/4 keys are enforced end to end. Unknown or unsupported Bitwarden encryption types (such as Type 7 `COSE_Encrypt0`) parse on the wire without crashing sync and fail closed as read-only / unsupported rather than overwriting remote data.
+- **Direct online mutations:** Creating, editing, trashing, restoring, archiving, permanently deleting, or moving ciphers; creating/renaming/deleting folders; uploading/downloading/deleting attachments; and creating/updating/deleting text or file Sends call `BitwardenAPIClient` directly. On server confirmation, `VaultContainer` updates the local SQLite cache, patches `InMemoryVaultIndex`, and triggers a per-account derived projection refresh. Offline host writes fail closed without mutating cached rows.
+- **Optimistic concurrency & stale-pull guard:** Updates submit `lastKnownRevision`. Full sync pulls capture `searchRequiredRevision` prior to `GET /api/sync`; if a local online write commits while a pull is in flight, `SyncEngine` discards the stale response and re-pulls (up to 2 retries) rather than overwriting newer local state.
+- **Foreground & manual sync:** `SyncEngine.syncIfNeeded` checks `GET /api/accounts/revision-date` before issuing a full `GET /api/sync`. Full pulls validate response completeness (`InventoryCoverage`) and commit account, organizations, collections, folders, ciphers, attachments, equivalent domains, and sync watermark inside one atomic `BEGIN IMMEDIATE` transaction (`SyncCommitStore`). Sends are online-only without a local SQLite cache.
+- **Strict modern cryptography & unknown remote field protection:** Vaultwarden Type 2 (`AES-256-CBC + HMAC-SHA256`) symmetric envelopes and RSA-OAEP Type 3/4 keys are enforced end to end. Unknown or unsupported Bitwarden encryption types parse on the wire without crashing sync and fail closed as read-only rather than overwriting remote data.
 
 ---
 
-## 3. SQLCipher Encrypted Cache (`VaultDatabase`)
+## 3. Single-Connection System SQLite Cache (`VaultDatabase`)
 
-Local storage (`Sources/VaultCore/Storage/`) is a rebuildable SQLCipher cache encrypted with a device-Keychain-wrapped 256-bit key (`DatabaseKeyProvider`) and `PRAGMA secure_delete = ON`. `VaultDatabase` executes all write transactions on a dedicated non-cooperative `DispatchSerialQueue` writer executor (`SQLITE_OPEN_NOMUTEX`) and routes concurrent read queries through a bounded WAL read-only connection pool (`SQLiteReadPool`, 2 readers on iOS and 2–4 on macOS, draining all readers prior to `wal_checkpoint(TRUNCATE)` on background suspension). Both `cipher` and `folder` store an indexed canonical `revision_order_key` (`RevisionTimestamp.orderingKey`) so scope and folder queries satisfy `ORDER BY revision_order_key DESC, id ASC` directly from `idx_cipher_scope` / `idx_folder_order` with zero UDFs or temp B-tree sorts.
+Local storage (`Sources/VaultCore/Storage/`) is a rebuildable single-connection system `SQLite3` cache stored in the app-private Application Support directory under `FileProtectionType.complete` (iOS) / FileVault (macOS), `0o600`, `isExcludedFromBackup = true`, and `PRAGMA secure_delete = ON`. Vault payloads (`cipher`, `folder`, `organization`, `collection`, `attachment`) remain end-to-end encrypted with Bitwarden Type 2 envelopes (`EncString`). `VaultDatabase` runs on a dedicated non-cooperative `DispatchSerialQueue` custom actor executor (`SQLITE_OPEN_NOMUTEX`) with liveness-guarded statement caching (`StatementCacheLiveness`) and automatic rebuild if an unreadable legacy file (`SQLITE_NOTADB`) is encountered on startup.
 
 `SchemaMigrations.currentVersion` is `1`, defining 17 active tables in a single baseline DDL:
 
-- **Account & isolation:** `account`, `account_session` (enforcing a single active account), `server_profile`, `account_binding` (scoping local account IDs by `(profile_id, remote_id)` with `forget_binding` cleanup trigger).
+- **Account & isolation:** `account`, `account_session`, `server_profile`, `account_binding`.
 - **Vault entities:** `cipher`, `folder`, `organization`, `collection`, `attachment`, `sync_state`.
-- **Host auxiliary state:** `passkey_import_receipt`, `recent_use`, `generator_history`, `ssh_agent_public_identity` (with invalidation triggers on `cipher` and `organization` updates), `app_preference`, `published_credential_identities` (for multi-account OS QuickType preservation), `account_equivalent_domains`.
+- **Host auxiliary state:** `passkey_import_receipt`, `recent_use`, `generator_history`, `ssh_agent_public_identity`, `app_preference`, `published_credential_identities`, `account_equivalent_domains`.
 
-No plaintext OAuth refresh tokens, biometric envelopes, or FTS5 search tables exist in `VaultDatabase`.
+No OAuth refresh tokens, biometric envelopes, or plaintext FTS5 search tables exist in `VaultDatabase`.
 
 ---
 
 ## 4. Per-Account Concurrency, Search & Derived Refresh
 
-- **De-actored `VaultHub`, per-account `AccountRuntime` & `AccountSessionRegistry`:** `VaultHub` (`typealias VaultContainer = VaultHub`) is a lock-free `final class: Sendable` router eliminating global actor serialization across accounts. Each signed-in account owns an isolated `AccountRuntime` (`typealias AccountEngine = AccountRuntime`) registered in `AccountSessionRegistry` (reference-counted eviction + `lockAll()` barrier), hosting its `AccountSessionActor` (priority-preempting `.signOut > .lock > .normal` transition queue + cancellable waiters + monotonic `sessionEpoch` + atomic lock-free lease shadow), consolidated per-account gates (`localCommitGate`, `syncGate`, `importGate`, `handoffDrainGate`, `networkConfigGate`), `AccountMutationLedger` (protecting concurrent local mutations against stale `api.sync()` pulls alongside SQL `revision_order_key` fences), `AccountSyncSupervisor`, `DerivedProjectionRefresher`, `BitwardenAPIClient`, `SyncEngine`, and reference-backed `InMemoryVaultIndexStore`. Dedicated domain services consume `AccountExecutionContext` cleanly with zero global actor contention.
-- **Atomic in-memory lease fencing:** Active sessions mint and install `AccountSessionLease` (equatable by `(accountID, sessionID, generation)`) strictly inside `AccountSessionActor` transitions and revoke it first on lock/sign-out. Locking or signing out immediately invalidates the lease, cancels in-flight syncs and `HTTPTransport` sessions, wipes `VaultKeyring` key material, and drops `InMemoryVaultIndexStore`.
-- **Immediate sign-out wipe:** `AuthCoordinator.performSignOut` deletes the account's Keychain tokens, biometric unlock envelope, Homelab secrets, AutoFill lease, conditional passkey upgrade tickets, `AutoFillWriteOnlyBox` keypair, `snapshot.ovsnap`, `AutoFillEventInbox` files, OS credential identities, SSH approval cache, staged export files, per-account preferences, and the SQLCipher `account` row (cascading all cached vault rows).
-- **Incremental zero-secret search (`InMemoryVaultIndexStore`):** Reference-backed index owned inside `AccountRuntime` (zero CoW duplication), built lazily from decrypted display metadata only (never passwords, TOTP seeds, private keys, hidden fields, or reprompt-protected notes) and patched incrementally in place on mutations (`applyDelta`) with O(1) overview counters, pre-sorted views, and O(log N) binary-search keyset cursors.
-- **Target-selective coalesced derived refresh (`DerivedProjectionRefresher`):** Single-flight per-account refresher (debounced in host apps, cancelling in-flight passes on lock/sign-out) routing updates by mutated `CipherType` across three derived outputs:
-  1. Single-file paged `snapshot.ovsnap` v5 publication (`AutoFillSnapshotStore`).
-  2. Multi-account `ASCredentialIdentityStore` publication via zero-secret `VaultKeyring.decryptIdentityProjections` and atomic SQLite-first `MultiAccountIdentityCoordinator`.
+- **Per-account `AccountRuntime` & `AccountSessionRegistry`:** `VaultHub` (`VaultContainer`) routes per-account operations to isolated `AccountRuntime` actors hosting `AccountSessionActor` (priority-preempting `.signOut > .lock > .normal` transition queue + monotonic `sessionEpoch`), `AccountSyncSupervisor`, cancellable `DerivedProjectionRefresher`, `BitwardenAPIClient` (sharing bounded `NonCooperativeWorkerPool.shared`), `SyncEngine`, and reference-backed `InMemoryVaultIndexStore`.
+- **Atomic in-memory lease fencing:** Active sessions mint `AccountSessionLease` inside `AccountSessionActor` transitions and revoke it first on lock/sign-out, immediately cancelling in-flight syncs and `HTTPTransport` sessions, wiping `VaultKeyring` key material, and dropping `InMemoryVaultIndexStore`.
+- **Immediate sign-out wipe:** `AuthCoordinator.performSignOut` deletes the account's Keychain tokens, biometric unlock envelope, custom HTTP headers, AutoFill lease, conditional passkey upgrade tickets, `AutoFillWriteOnlyBox` keypair, `snapshot.ovsnap`, `AutoFillEventInbox` files, OS credential identities, SSH approval cache, per-account preferences, and the SQLite `account` row (cascading all cached vault rows).
+- **Batched zero-secret search (`InMemoryVaultIndexStore`):** Built from a single consistent `database.readSnapshot` turn and batched `VaultKeyring.decryptSearchDocuments` / `decryptFolderNames` / `decryptCollectionNames` (3 actor hops total on unlock) over display metadata only (never passwords, TOTP seeds, private keys, hidden fields, or reprompt-protected notes), then patched incrementally on mutations.
+- **Target-selective coalesced derived refresh (`DerivedProjectionRefresher`):** Single-flight per-account refresher with cancellable waiters routing updates by mutated `CipherType` across:
+  1. 2-part encrypted `snapshot.ovsnap` v6 publication (`AutoFillSnapshotStore`).
+  2. Multi-account `ASCredentialIdentityStore` publication via zero-secret `VaultKeyring.decryptIdentityProjections` and `MultiAccountIdentityCoordinator`.
   3. macOS SSH public identity refresh (`ssh_agent_public_identity` + in-process `SSHAgentServer`).
-  Failed targets remain marked dirty in memory and retry automatically on the next sync or unlock.
 
 ---
 
-## 5. Zero-SQLCipher AutoFill & Passkey Extension
+## 5. Zero-SQLite AutoFill & Passkey Extension
 
-`OpenVaultAutoFill.appex` runs inside a strict memory budget with zero network entitlements and zero SQLCipher dependency.
+`OpenVaultAutoFill.appex` runs inside a strict memory budget with zero network entitlements and zero SQLite dependency.
 
-- **Paged blind-indexed encrypted snapshot (`snapshot.ovsnap`, format v5):** Published atomically (`open_dprotected_np` with `PROTECTION_CLASS_COMPLETE` on iOS, `0o600`, `isExcludedFromBackup = true`, `fsync(fd)` + `rename` + `fsync(dirFD)`) under `<AppGroup>/snapshots/<accountTag>/snapshot.ovsnap`. Uses a 64-byte authenticated header (`magic "OVSN"`, version `5`, monotonic `generation`, `accountTag`, 32-byte per-publish CSPRNG salt), HKDF-SHA256-derived per-file encryption/blind-index/nonce-base keys, a sealed section directory (`0x0000` with fence pointers and exact `totalFileBytes`), sorted 28-byte blind-index pages (`0x0010`–`0x0014` for cipher ID, base domain, host, RP ID, credential ID) plus special URI rules (`0x0015`), 32 KiB zero-secret display-metadata pages (`0x0020`), and 64 KiB encrypted-blob pages (`0x0030`) with per-page 46-byte AAD and per-account Keychain anti-rollback watermark (`SnapshotGenerationWatermarkStore`). Strictly excludes SSH keys and trashed/archived items.
-- **O(1) `pread` lookup & JIT secret decryption (`VaultReader`):** Validates per-account `LockFreeAutoFillLease` before and after biometric `UserKey` unwrap, opens `snapshot.ovsnap` (`O_RDONLY | O_NOFOLLOW | O_CLOEXEC`), and performs offset-based `pread` lookups through a 4-page bounded `ErasableBuffer` LRU cache (evicted on `didReceiveMemoryWarning()`). Passwords, TOTP codes, and FIDO2 private keys remain Bitwarden-encrypted inside `0x0030` until JIT decryption for a single chosen credential. URI regex rules use Swift's native `Regex` guarded against oversized patterns, lookarounds, backreferences, and nested quantifiers.
-- **Race-free extension-to-host handoff (`AutoFillEventInbox`):** Newly saved passwords, registered passkeys, monotonic WebAuthn `signCount` updates (with 64 reserved inbox slots and fail-closed staging), relying-party credential update reports, and background conditional passkey upgrades (unidirectional host-provisioned `AutoFillWriteOnlyBox` P-256 ECIES + per-account/domain `ConditionalPasskeyUpgradeTicket` with atomic `SecItemAdd` single-use claim) are written via `renamex_np(RENAME_EXCL)` + `fsync(dirFD)`. The extension inspects events via zero-side-effect `inspectPendingSnapshot`; only the host executes `drainAndCompact` (quarantine, compaction, and stale `.tmp` sweeping), records completion receipts in `passkey_import_receipt`, updates the local cache, and acknowledges drained files.
+- **2-Part encrypted snapshot (`snapshot.ovsnap`, format v6):** Published atomically via `DurableAtomicFileIO` (`open_dprotected_np` with `PROTECTION_CLASS_COMPLETE` on iOS, `0o600`, `isExcludedFromBackup = true`, `fsync(fd)` + `rename` + `fsync(dirFD)`) under `<AppGroup>/snapshots/<accountTag>/snapshot.ovsnap`:
+  - **68-byte authenticated prefix:** `magic ("OVSN")`, version `6`, monotonic `generation`, `accountTag`, 32-byte per-publish CSPRNG salt, and `indexCiphertextLen`, with per-file HKDF-SHA256 `fileEncKey` and `nonceBase12` plus Keychain anti-rollback watermark (`SnapshotGenerationWatermarkStore`).
+  - **Part 1 (Sealed Index):** Single AES-256-GCM sealed JSON payload (AAD binding `prefix68 || totalFileBytes`) holding metadata, zero-secret display records with real `(blobOffset, blobLength)` locators, normalized lookup maps (`cipherID`, `baseDomain`, `host`, `rpID`, `credentialID`), special URI rules, and recent login indices. Decrypted once on open and wiped on close.
+  - **Part 2 (Per-Cipher Blobs):** Individually AES-256-GCM sealed `AutoFillSnapshotCipher` blobs read strictly on demand via single `Darwin.pread` + JIT decryption for the chosen credential (`O_RDONLY | O_NOFOLLOW | O_CLOEXEC`, `activeReads` refcount). Strictly excludes SSH keys and trashed/archived items.
+- **Race-free extension-to-host handoff (`AutoFillEventInbox`):** Newly saved passwords, registered passkeys, WebAuthn `signCount` updates, relying-party credential update reports (protected by `performExpiringActivity` on iOS), and background conditional passkey upgrades (single active host-provisioned `AutoFillWriteOnlyBox` P-256 ECIES keypair + single-item expiring `ConditionalPasskeyUpgradeTicket`) are written via `renamex_np(RENAME_EXCL)` + `fsync(dirFD)` under a flat 256-file cap. Scanning and draining unwrap the write-only private key once per pass.
 
 ---
 
-## 6. Transfer, Homelab Networking & macOS SSH Agent
+## 6. Networking & macOS SSH Agent
 
-- **Single-pass Transfer (`TransferEngine`):** Supports importing Bitwarden JSON, Bitwarden Encrypted JSON, Bitwarden/Apple/browser CSV, 1Password `.1pux` ZIP archives, and Credential Exchange Format (CXF), and exporting personal items to Bitwarden JSON, Encrypted JSON, and CSV via `0o600` staged temporary files. Import performs an in-memory parse preview (`previewImport`) followed by a single-pass online folder creation + 50-item batched online cipher creation + one aggregated derived projection refresh.
-- **Homelab networking:** Per-account custom base/identity/API endpoints, custom Root CA DER certificates, SPKI SHA-256 pins, client PKCS#12 certificates (mTLS), and custom HTTP headers. Public endpoints/CAs/pins live in `app_preference`; header values and client certificate credentials live strictly in the host-private Keychain (`SessionTokenStore`).
-- **macOS SSH Agent:** `SSHAgentServer` runs inside the sandboxed macOS host over an App Group Unix domain socket, serving public identities from `ssh_agent_public_identity` and gating private-key signing behind `MacSSHApprovalPanel` + JIT decryption.
+- **Custom endpoints & reverse-proxy headers:** Supports single-origin Vaultwarden `baseURL`, optional split `identityURL` / `apiURL` overrides, loopback HTTP ports for local integration tests, and per-account custom HTTP headers (such as Cloudflare Access service tokens) stored in a single host-private Keychain item and strictly scoped to the configured server origin. Ephemeral `URLSession` enforces zero cookies, zero HTTP caching, and strict redirect blocking.
+- **macOS SSH Agent:** `SSHAgentServer` runs inside the sandboxed macOS host over an App Group Unix domain socket, serving public identities from `ssh_agent_public_identity` and gating Ed25519/ECDSA/RSA-SHA2 private-key signing behind `MacSSHApprovalPanel` + Touch ID + JIT decryption.
+- **Bulk migration / backups:** Handled directly via Vaultwarden's Web Vault; OpenVault stays focused on daily vault access, AutoFill/Passkeys, Sends, Attachments, and macOS SSH signing.
 
 ---
 
@@ -100,7 +103,8 @@ No plaintext OAuth refresh tokens, biometric envelopes, or FTS5 search tables ex
 Static and bundle-level invariants enforced by `./Scripts/verify-security-boundaries.sh`:
 
 - Zero `com.apple.security.temporary-exception.*` or `disable-library-validation` entitlements on any app or extension target.
-- `OpenVaultAutoFill.appex` carries zero network entitlements and never links `VaultCore` or `SQLCipher`.
-- Process-private Keychain access group for OAuth tokens and Homelab secrets; separate shared App Group Keychain for biometric unlock envelopes, `LockFreeAutoFillLease`, and snapshot watermarks.
+- Zero `SQLCipher` or `swift-syntax` dependencies in `Package.swift`.
+- `OpenVaultAutoFill.appex` carries zero network entitlements and never links `VaultCore`, `VaultUI`, `VaultCoreAPI`, or `SQLite3`.
+- Process-private Keychain access group for OAuth tokens and custom HTTP header values; separate shared App Group Keychain for biometric unlock envelopes, `LockFreeAutoFillLease`, and snapshot watermarks.
 - Thin UI shell invariant: non-composition-root files under `App/` never import `VaultCore` directly.
 - `VaultDatabase` baseline schema never defines `refresh_token`, `remembered_device`, `biometric_envelope`, or plaintext search tables.

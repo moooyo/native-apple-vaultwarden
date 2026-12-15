@@ -87,82 +87,17 @@ public struct SendSummary: Identifiable, Codable, Sendable, Equatable, Hashable 
             hasConfirmedShareLink: send.hasConfirmedShareLink
         )
     }
-
-    enum CodingKeys: String, CodingKey {
-        case id
-        case type
-        case name
-        case fileName
-        case fileSizeName
-        case hasText
-        case hasNotes
-        case textHidden
-        case hasPassword
-        case maxAccessCount
-        case accessCount
-        case disabled
-        case hideEmail
-        case revisionDate
-        case expirationDate
-        case deletionDate
-        case publicationState
-        case hasConfirmedShareLink
-    }
-
-    public init(from decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        let id = try container.decode(String.self, forKey: .id)
-        let type = try container.decode(SendType.self, forKey: .type)
-        let name = try container.decode(String.self, forKey: .name)
-        let fileName = try container.decodeIfPresent(String.self, forKey: .fileName)
-        let fileSizeName = try container.decodeIfPresent(String.self, forKey: .fileSizeName)
-        let hasText = try container.decodeIfPresent(Bool.self, forKey: .hasText) ?? false
-        let hasNotes = try container.decodeIfPresent(Bool.self, forKey: .hasNotes) ?? false
-        let textHidden = try container.decodeIfPresent(Bool.self, forKey: .textHidden) ?? false
-        let hasPassword = try container.decodeIfPresent(Bool.self, forKey: .hasPassword) ?? false
-        let maxAccessCount = try container.decodeIfPresent(Int.self, forKey: .maxAccessCount)
-        let accessCount = try container.decodeIfPresent(Int.self, forKey: .accessCount) ?? 0
-        let disabled = try container.decodeIfPresent(Bool.self, forKey: .disabled) ?? false
-        let hideEmail = try container.decodeIfPresent(Bool.self, forKey: .hideEmail) ?? false
-        let revisionDate = try container.decode(Date.self, forKey: .revisionDate)
-        let expirationDate = try container.decodeIfPresent(Date.self, forKey: .expirationDate)
-        let deletionDate = try container.decode(Date.self, forKey: .deletionDate)
-        let publicationState = try container.decodeIfPresent(SendPublicationState.self, forKey: .publicationState)
-            ?? .published
-        let hasConfirmedShareLink = try container.decodeIfPresent(Bool.self, forKey: .hasConfirmedShareLink) ?? false
-
-        self.init(
-            id: id,
-            type: type,
-            name: name,
-            fileName: fileName,
-            fileSizeName: fileSizeName,
-            hasText: hasText,
-            hasNotes: hasNotes,
-            textHidden: textHidden,
-            hasPassword: hasPassword,
-            maxAccessCount: maxAccessCount,
-            accessCount: accessCount,
-            disabled: disabled,
-            hideEmail: hideEmail,
-            revisionDate: revisionDate,
-            expirationDate: expirationDate,
-            deletionDate: deletionDate,
-            publicationState: publicationState,
-            hasConfirmedShareLink: hasConfirmedShareLink
-        )
-    }
 }
 
 /// Secret field identifier for just-in-time Send secret reveal/copy operations.
-public enum SendSecretFieldKind: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
+public enum SendSecretFieldKind: String, Sendable, Equatable, Hashable, CaseIterable {
     case shareURL
     case text
     case notes
 }
 
 /// Redacted read-only detail projection of a single Bitwarden Send safe for UI state.
-public struct SendDetailView: Identifiable, Codable, Sendable, Equatable {
+public struct SendDetailView: Identifiable, Sendable, Equatable {
     public let summary: SendSummary
     public let fileSize: String?
     public let textLength: Int?
@@ -192,7 +127,7 @@ public struct SendDetailView: Identifiable, Codable, Sendable, Equatable {
 }
 
 /// Ephemeral just-in-time editable draft loaded strictly while `SendEditorSheet` is open.
-public struct SendEditDraft: Identifiable, Codable, Sendable, Equatable {
+public struct SendEditDraft: Identifiable, Sendable, Equatable {
     public let id: String
     public let type: SendType
     public var name: String

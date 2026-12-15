@@ -502,7 +502,7 @@ public final class ItemEditViewModel {
     }
 
     /// Validates and builds a tri-state `CipherPatch` for updating an existing cipher.
-    /// Redacted fields are always emitted as `.unchanged` so restricted secrets never cross XPC.
+    /// Redacted fields are always emitted as `.unchanged` so restricted secrets are never overwritten.
     public func buildPatch() throws -> CipherPatch {
         try validate()
         guard let existingCipherID, !existingCipherID.isEmpty else {

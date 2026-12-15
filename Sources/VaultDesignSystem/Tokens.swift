@@ -51,8 +51,10 @@ public enum VaultTokens: Sendable {
         max(compactRadius, outer - max(0, inset))
     }
 
-    /// Dynamic-Type-scaling typography roles aligned with platform HIG scales
-    /// (macOS uses 13pt body/sidebar, 11pt captions, 15pt toolbar title, 22pt detail heading).
+    /// Typography roles aligned with platform HIG scales: iOS/iPadOS roles scale with Dynamic Type,
+    /// while macOS uses fixed desktop-density sizes for display/chrome roles (22pt title, 15pt
+    /// section title, 13pt subheadline, 11pt footnote/caption) alongside semantic text styles for
+    /// `largeTitle`, `headline`, `body`, and monospaced roles.
     public enum Typography: Sendable {
         public static let largeTitle: Font = .largeTitle.weight(.bold)
         public static var title: Font {

@@ -912,3 +912,69 @@ struct CopyableFieldRow: View {
         }
     }
 }
+
+// MARK: - Shared View Modifiers
+
+private struct OptionalLocaleModifier: ViewModifier {
+    @Environment(\.locale) private var systemLocale
+    let locale: Locale?
+
+    func body(content: Content) -> some View {
+        content.environment(\.locale, locale ?? systemLocale)
+    }
+}
+
+private struct VaultUndoBannerToastModifier: ViewModifier {
+    @Environment(\.locale) private var locale
+    let vaultListModel: VaultListViewModel
+    let toastCoordinator: VaultToastCoordinator
+    let accountID: String
+    let onAfterUndo: (@MainActor @Sendable () async -> Void)?
+
+    func body(content: Content) -> some View {
+        content.onChange(of: vaultListModel.undoBanner?.id) { _, _ in
+            guard let banner = vaultListModel.undoBanner else { return }
+            let bannerID = banner.id
+            toastCoordinator.show(
+                message: VaultFeedbackFormatter.undoBannerMessage(banner.kind, locale: locale),
+                id: bannerID,
+                undoTitle: VaultFeedbackFormatter.localized("Undo", locale: locale),
+                onUndo: {
+                    Task {
+                        try? await vaultListModel.performUndo(accountID: accountID)
+                        await onAfterUndo?()
+                    }
+                },
+                onDismiss: {
+                    if vaultListModel.undoBanner?.id == bannerID {
+                        vaultListModel.dismissUndoBanner()
+                    }
+                }
+            )
+        }
+    }
+}
+
+public extension View {
+    /// Applies `locale` when non-nil, otherwise preserves the inherited environment locale.
+    func optionalLocale(_ locale: Locale?) -> some View {
+        modifier(OptionalLocaleModifier(locale: locale))
+    }
+
+    /// Observes `vaultListModel.undoBanner` and presents an undo toast via `toastCoordinator`.
+    func vaultUndoBannerToast(
+        vaultListModel: VaultListViewModel,
+        toastCoordinator: VaultToastCoordinator,
+        accountID: String,
+        onAfterUndo: (@MainActor @Sendable () async -> Void)? = nil
+    ) -> some View {
+        modifier(
+            VaultUndoBannerToastModifier(
+                vaultListModel: vaultListModel,
+                toastCoordinator: toastCoordinator,
+                accountID: accountID,
+                onAfterUndo: onAfterUndo
+            )
+        )
+    }
+}

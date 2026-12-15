@@ -124,25 +124,11 @@ struct MacMainWorkspaceView: View {
         }
         .environment(\.vaultToastCoordinator, appState.toastCoordinator)
         .vaultToastHost(coordinator: appState.toastCoordinator)
-        .onChange(of: appState.vaultListModel.undoBanner?.id) { _, _ in
-            guard let banner = appState.vaultListModel.undoBanner else { return }
-            let bannerID = banner.id
-            appState.toastCoordinator.show(
-                message: appState.undoBannerMessage(banner.kind),
-                id: bannerID,
-                undoTitle: appState.localized("Undo"),
-                onUndo: {
-                    Task {
-                        try? await appState.vaultListModel.performUndo(accountID: account.id)
-                    }
-                },
-                onDismiss: {
-                    if appState.vaultListModel.undoBanner?.id == bannerID {
-                        appState.vaultListModel.dismissUndoBanner()
-                    }
-                }
-            )
-        }
+        .vaultUndoBannerToast(
+            vaultListModel: appState.vaultListModel,
+            toastCoordinator: appState.toastCoordinator,
+            accountID: account.id
+        )
         .workspaceAlertsAndReprompt(
             coordinator: appState.commandCoordinator,
             accountID: account.id

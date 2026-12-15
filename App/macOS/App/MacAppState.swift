@@ -385,10 +385,6 @@ final class MacAppState {
         return String(localized: key, bundle: .main)
     }
 
-    func undoBannerMessage(_ kind: UndoActionKind) -> String {
-        VaultFeedbackFormatter.undoBannerMessage(kind, locale: localeOverride)
-    }
-
     func startIfNeeded(appDelegate: OpenVaultAppDelegate) async {
         appDelegate.clipboard = clipboard
         appDelegate.activityAdapter = activityAdapter

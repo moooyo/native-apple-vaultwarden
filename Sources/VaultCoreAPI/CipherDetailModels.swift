@@ -3,7 +3,7 @@ import VaultPrimitives
 
 // MARK: - Read-Only Redacted Detail Projection
 
-/// Read-only detail projection safe to hold in long-lived UI memory and transmit over XPC.
+/// Read-only detail projection safe to hold in long-lived UI memory.
 ///
 /// Never carries passwords, TOTP seeds, notes, CVVs, raw card numbers, SSNs, passport/license
 /// numbers, hidden custom field values, SSH private keys, FIDO2 passkey private keys, or

@@ -440,7 +440,6 @@ public struct ColoredSecretText: View {
 /// Inline `"Copied"` receipt that automatically dismisses after 1.6 seconds.
 public struct InlineCopyBadge: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.layoutDirection) private var layoutDirection
     @Environment(\.locale) private var locale
 
     @Binding private var isPresented: Bool
@@ -476,12 +475,7 @@ public struct InlineCopyBadge: View {
                 .padding(.horizontal, VaultTokens.Spacing.sm)
                 .padding(.vertical, VaultTokens.Spacing.xxs)
                 .background(VaultTokens.Colors.subtleFill, in: Capsule())
-                .transition(
-                    VaultMotion.receiptTransition(
-                        reduceMotion: reduceMotion,
-                        layoutDirection: layoutDirection
-                    )
-                )
+                .transition(VaultMotion.receiptTransition(reduceMotion: reduceMotion))
                 .accessibilityElement(children: .combine)
             }
         }

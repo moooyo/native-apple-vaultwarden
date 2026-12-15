@@ -4,7 +4,7 @@ import Foundation
 ///
 /// Preserves HTTP status codes, conflict boundaries, biometric outcomes, and authentication
 /// states rather than flattening errors into unstructured strings.
-public enum VaultCoreError: Error, Equatable, Sendable, LocalizedError, Codable {
+public enum VaultCoreError: Error, Equatable, Sendable, LocalizedError {
     case locked
     case notAuthenticated
     case accountNotFound

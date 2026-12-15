@@ -42,11 +42,6 @@ public final class AppSessionViewModel {
     public private(set) var contentGeneration: UUID = UUID()
     public var lastError: String?
     public private(set) var vaultChangeRevision: UInt64 = 0
-    public private(set) var deviceApprovalRevision: UInt64 = 0
-
-    /// Optional hook invoked synchronously whenever `phase` changes, allowing app-lifetime
-    /// coordinators to react to lock/unlock/sign-out transitions even when no main scene is mounted.
-    @ObservationIgnored public var onPhaseChanged: (@MainActor (_ oldPhase: SessionPhase, _ newPhase: SessionPhase) -> Void)?
 
     /// Shared reactive event dispatcher driving session and vault invalidation updates.
     @ObservationIgnored public let dispatcher: VaultEventDispatcher
@@ -123,7 +118,7 @@ public final class AppSessionViewModel {
     }
 
     /// Locks the currently active account and applies the returned `LockResult` snapshot
-    /// directly without issuing follow-up `accounts()` RPCs (avoiding macOS XPC respawn).
+    /// directly without issuing follow-up `accounts()` calls.
     public func lock() async {
         guard let current = activeAccount else { return }
         lastError = nil
@@ -234,15 +229,10 @@ public final class AppSessionViewModel {
         case .syncCompleted:
             await refreshAccounts()
 
-        case .vaultChanged, .sendsChanged:
+        case .vaultChanged, .sendsChanged, .deviceApprovalRequested:
             // Coalesced vault invalidation is applied via `.vaultContentInvalidated`;
-            // Send writes do not invalidate the vault cipher list.
+            // Send writes and device approval requests are handled by their dedicated ViewModels.
             break
-
-        case .deviceApprovalRequested(let accountID, _):
-            if activeAccount?.id == accountID {
-                deviceApprovalRevision &+= 1
-            }
         }
     }
 
@@ -269,7 +259,6 @@ public final class AppSessionViewModel {
             rotateContentGeneration()
         }
         self.phase = nextPhase
-        onPhaseChanged?(previousPhase, nextPhase)
         dispatcher.publish(.phaseChanged(old: previousPhase, new: nextPhase))
     }
 

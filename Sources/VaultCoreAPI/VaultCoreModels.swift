@@ -2,7 +2,7 @@ import Foundation
 import VaultPrimitives
 
 /// UI-safe account metadata and runtime lock/biometric status.
-public struct AccountInfo: Identifiable, Codable, Sendable, Equatable, Hashable {
+public struct AccountInfo: Identifiable, Sendable, Equatable, Hashable {
     public let id: String
     public let email: String
     public let serverURL: String
@@ -48,7 +48,7 @@ public struct AccountInfo: Identifiable, Codable, Sendable, Equatable, Hashable 
 /// Redacted per-account custom HTTP header configuration safe for UI display.
 /// Sensitive header values (such as Cloudflare Access credentials) never leave Core's
 /// private Keychain and are surfaced only as header names.
-public struct HomelabNetworkConfig: Codable, Sendable, Equatable, Hashable {
+public struct HomelabNetworkConfig: Sendable, Equatable, Hashable {
     public let customHeaderNames: [String]
 
     public var hasCustomConfiguration: Bool {
@@ -62,7 +62,7 @@ public struct HomelabNetworkConfig: Codable, Sendable, Equatable, Hashable {
 
 /// Write-only patch updating per-account custom HTTP headers.
 /// Omitted (`nil`) properties preserve existing stored values.
-public struct HomelabNetworkConfigPatch: Codable, Sendable, Equatable {
+public struct HomelabNetworkConfigPatch: Sendable, Equatable {
     public let customHeaders: [String: String]?
 
     public init(customHeaders: [String: String]? = nil) {
@@ -71,7 +71,7 @@ public struct HomelabNetworkConfigPatch: Codable, Sendable, Equatable {
 }
 
 /// Credentials and endpoint configuration required to sign in to a Bitwarden or Vaultwarden account.
-public struct LoginRequest: Codable, Sendable, Equatable {
+public struct LoginRequest: Sendable, Equatable {
     public let serverURL: String
     public let identityURL: String?
     public let apiURL: String?
@@ -106,14 +106,14 @@ public struct LoginRequest: Codable, Sendable, Equatable {
 }
 
 /// Outcome of a `signIn(_:)` attempt.
-public enum LoginOutcome: Codable, Sendable, Equatable {
+public enum LoginOutcome: Sendable, Equatable {
     case authenticated(AccountInfo)
     case twoFactorRequired(providers: [TwoFactorProvider], details: [String: String])
 }
 
 /// Redacted handle returned when initiating Login with Device (`POST /api/auth-requests`).
 /// The ephemeral RSA-2048 private key and access code remain strictly inside `VaultContainer`.
-public struct PendingDeviceLoginRequest: Codable, Sendable, Equatable {
+public struct PendingDeviceLoginRequest: Sendable, Equatable {
     public let requestID: String
     public let email: String
     public let fingerprintPhrase: String
@@ -133,7 +133,7 @@ public struct PendingDeviceLoginRequest: Codable, Sendable, Equatable {
 }
 
 /// Result of polling an active Login with Device request.
-public enum DeviceLoginPollOutcome: Codable, Sendable, Equatable {
+public enum DeviceLoginPollOutcome: Sendable, Equatable {
     case pending
     case denied
     case expired
@@ -142,7 +142,7 @@ public enum DeviceLoginPollOutcome: Codable, Sendable, Equatable {
 }
 
 /// UI-safe summary of a pending Login with Device approval request for an unlocked account.
-public struct PendingDeviceApproval: Identifiable, Codable, Sendable, Equatable {
+public struct PendingDeviceApproval: Identifiable, Sendable, Equatable {
     public let id: String
     public let fingerprintPhrase: String
     public let requestDeviceType: String?
@@ -168,7 +168,7 @@ public struct PendingDeviceApproval: Identifiable, Codable, Sendable, Equatable 
 }
 
 /// Configured two-factor authentication provider status for an unlocked account.
-public struct TwoFactorProviderStatus: Identifiable, Codable, Sendable, Equatable {
+public struct TwoFactorProviderStatus: Identifiable, Sendable, Equatable {
     public let provider: TwoFactorProvider
     public let enabled: Bool
 
@@ -181,8 +181,8 @@ public struct TwoFactorProviderStatus: Identifiable, Codable, Sendable, Equatabl
 }
 
 /// Ephemeral TOTP authenticator setup payload returned by Core after verifying master password.
-/// Note: server `userVerificationToken` JWTs remain strictly inside `VaultCore` and never cross XPC.
-public struct AuthenticatorTwoFactorSetup: Codable, Sendable, Equatable {
+/// Note: server `userVerificationToken` JWTs remain strictly inside `VaultCore` and are never exposed to UI.
+public struct AuthenticatorTwoFactorSetup: Sendable, Equatable {
     public let enabled: Bool
     public let secretKey: String
     public let otpauthURI: String
@@ -199,7 +199,7 @@ public struct AuthenticatorTwoFactorSetup: Codable, Sendable, Equatable {
 }
 
 /// Ephemeral two-factor recovery code returned by Core after verifying master password.
-public struct TwoFactorRecoveryCode: Codable, Sendable, Equatable {
+public struct TwoFactorRecoveryCode: Sendable, Equatable {
     public let code: String
 
     public init(code: String) {
@@ -208,7 +208,7 @@ public struct TwoFactorRecoveryCode: Codable, Sendable, Equatable {
 }
 
 /// Result returned after changing master password or KDF parameters on the server.
-public struct AccountCredentialChangeResult: Codable, Sendable, Equatable {
+public struct AccountCredentialChangeResult: Sendable, Equatable {
     public let account: AccountInfo
     /// `true` when the server rotated the security stamp and silent token refresh could not
     /// re-establish OAuth tokens (e.g. account has 2FA enabled without a remembered device token),
@@ -222,7 +222,7 @@ public struct AccountCredentialChangeResult: Codable, Sendable, Equatable {
 }
 
 /// Multicast session and vault lifecycle events broadcast by `VaultCoreServicing.events()`.
-public enum VaultSessionEvent: Codable, Sendable, Equatable {
+public enum VaultSessionEvent: Sendable, Equatable {
     case signedIn(AccountInfo)
     case unlocked(accountID: String)
     case locked(accountID: String)
@@ -235,7 +235,7 @@ public enum VaultSessionEvent: Codable, Sendable, Equatable {
 }
 
 /// Post-lock account snapshot returned atomically by `lock(accountID:)` and `lockAll()`.
-public struct LockResult: Codable, Sendable, Equatable {
+public struct LockResult: Sendable, Equatable {
     public let accounts: [AccountInfo]
     public let activeAccountID: String?
     public let anyAccountRemainsUnlocked: Bool
@@ -256,7 +256,7 @@ public struct LockResult: Codable, Sendable, Equatable {
 
 /// Summary-first snapshot of an unlocked account's vault metadata.
 /// Contains zero secret fields (passwords, notes, TOTP seeds, CVVs, SSNs, or private keys).
-public struct VaultSnapshot: Codable, Sendable, Equatable {
+public struct VaultSnapshot: Sendable, Equatable {
     public let accountID: String
     public let summaries: [CipherSummary]
     public let folders: [FolderSummary]
@@ -285,7 +285,7 @@ public struct VaultSnapshot: Codable, Sendable, Equatable {
 }
 
 /// Sort order for SQL-backed paginated summary queries.
-public enum SummarySortOrder: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
+public enum SummarySortOrder: String, Sendable, Equatable, Hashable, CaseIterable {
     case name
     case modifiedDate
     case type
@@ -310,7 +310,7 @@ public enum SummaryPageCursor: Codable, Sendable, Equatable, Hashable {
 }
 
 /// Bounded filter, sort, search, and pagination descriptor for `querySummaries(accountID:request:)`.
-public struct SummaryQueryRequest: Codable, Sendable, Equatable, Hashable {
+public struct SummaryQueryRequest: Sendable, Equatable, Hashable {
     public static let defaultPageSize = 100
     public static let maximumPageSize = 500
 
@@ -360,7 +360,7 @@ public struct SummaryQueryRequest: Codable, Sendable, Equatable, Hashable {
 }
 
 /// Bounded page of UI-safe `CipherSummary` items returned by `querySummaries(accountID:request:)`.
-public struct SummaryPageResponse: Codable, Sendable, Equatable {
+public struct SummaryPageResponse: Sendable, Equatable {
     public let items: [CipherSummary]
     public let nextCursor: SummaryPageCursor?
     public let totalMatchedCount: Int
@@ -383,9 +383,7 @@ public struct SummaryPageResponse: Codable, Sendable, Equatable {
 }
 
 /// Decrypted cipher attachment payload returned by `downloadAttachment(...)`.
-/// Over macOS XPC, `data` is streamed out-of-band via an anonymous unlinked `FileHandle`
-/// so large attachments never hit the 4 MiB OVRP binary-plist frame cap.
-public struct DownloadedAttachment: Codable, Sendable, Equatable {
+public struct DownloadedAttachment: Sendable, Equatable {
     public let id: String
     public let fileName: String
     public let data: Data
@@ -397,9 +395,9 @@ public struct DownloadedAttachment: Codable, Sendable, Equatable {
     }
 }
 
-/// Compact (~1–2 KiB) SQL-aggregated sidebar/overview snapshot for an unlocked account.
-/// Eliminates transferring the entire vault summary list across XPC on unlock and sync.
-public struct VaultOverview: Codable, Sendable, Equatable {
+/// Compact sidebar/overview snapshot for an unlocked account.
+/// Avoids loading the entire vault summary list into UI memory on unlock and sync.
+public struct VaultOverview: Sendable, Equatable {
     public let accountID: String
     public let totalActiveCount: Int
     public let pinnedCount: Int
@@ -446,7 +444,7 @@ public struct VaultOverview: Codable, Sendable, Equatable {
 }
 
 /// Identifies a single secret field to decrypt just-in-time on explicit user request.
-public enum SecretFieldKind: Codable, Sendable, Equatable, Hashable {
+public enum SecretFieldKind: Sendable, Equatable, Hashable {
     case password
     case totp
     case notes
@@ -461,7 +459,7 @@ public enum SecretFieldKind: Codable, Sendable, Equatable, Hashable {
 }
 
 /// Point-in-time TOTP verification code generated for a login cipher.
-public struct TOTPCodeSnapshot: Identifiable, Codable, Sendable, Equatable, Hashable {
+public struct TOTPCodeSnapshot: Identifiable, Sendable, Equatable, Hashable {
     public var id: String { cipherID }
     public let cipherID: String
     public let code: String
@@ -482,7 +480,7 @@ public struct TOTPCodeSnapshot: Identifiable, Codable, Sendable, Equatable, Hash
 }
 
 /// Runtime status of the embedded OpenSSH agent socket server.
-public struct SSHAgentStatus: Codable, Sendable, Equatable, Hashable {
+public struct SSHAgentStatus: Sendable, Equatable, Hashable {
     public let isEnabled: Bool
     public let isRunning: Bool
     public let socketPath: String
@@ -504,8 +502,8 @@ public struct SSHAgentStatus: Codable, Sendable, Equatable, Hashable {
     }
 }
 
-/// Serializable draft input for creating or updating a Bitwarden Send.
-public struct SendDraftInput: Codable, Sendable, Equatable {
+/// Draft input for creating or updating a Bitwarden Send.
+public struct SendDraftInput: Sendable, Equatable {
     public var type: SendType
     public var name: String
     public var notes: String?
@@ -572,7 +570,7 @@ public enum SSHApprovalPolicyPreference: String, Codable, Sendable, Equatable, H
     case untilVaultLocks
 }
 
-/// Core-owned policy preferences stored in SQLCipher `app_preference` and mirrored to the
+/// Core-owned policy preferences stored in SQLite `app_preference` and mirrored to the
 /// shared App Group `UserDefaults` for `OpenVaultAutoFill.appex`.
 public struct CorePolicySnapshot: Codable, Sendable, Equatable {
     public var version: UInt64 = 0
@@ -605,7 +603,7 @@ public struct CorePolicySnapshot: Codable, Sendable, Equatable {
 }
 
 /// Partial update patch for `CorePolicySnapshot`.
-public struct CorePolicyPatch: Codable, Sendable, Equatable {
+public struct CorePolicyPatch: Sendable, Equatable {
     public var expectedVersion: UInt64?
     public var autoFillIndependentBiometric: Bool?
     public var conditionalPasskeyUpgradeEnabled: Bool?

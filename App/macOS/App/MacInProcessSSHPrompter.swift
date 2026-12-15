@@ -95,9 +95,7 @@ final class MacInProcessSSHPrompter: SSHApprovalPrompter, Sendable {
         }
 
         let hostSuffix: String
-        if let host = request.verifiedHostName, !host.isEmpty {
-            hostSuffix = " on \(host)"
-        } else if let fp = request.verifiedHostKeyFingerprint, !fp.isEmpty {
+        if let fp = request.verifiedHostKeyFingerprint, !fp.isEmpty {
             hostSuffix = " on \(fp)"
         } else {
             hostSuffix = ""
