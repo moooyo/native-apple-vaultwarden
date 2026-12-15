@@ -63,6 +63,11 @@ final class TestSecureEnclaveKeyStore: SecureEnclaveKeyStore, @unchecked Sendabl
     private var keys: [KeyID: SymmetricKey] = [:]
     private var nextUnwrapError: SecurityBridgeError?
     private var onBeforeUnwrap: (@Sendable () async -> Void)?
+    private var _unwrapCount: Int = 0
+
+    var unwrapCount: Int {
+        lock.withLock { _unwrapCount }
+    }
 
     func createBiometricKey(tag: String, accessGroup: String) throws {
         lock.withLock {
@@ -97,6 +102,7 @@ final class TestSecureEnclaveKeyStore: SecureEnclaveKeyStore, @unchecked Sendabl
 
     func unwrap(_ ciphertext: Data, tag: String, accessGroup: String, reason: String) async throws -> Data {
         let (key, error, hook): (SymmetricKey?, SecurityBridgeError?, (@Sendable () async -> Void)?) = lock.withLock {
+            _unwrapCount += 1
             let err = nextUnwrapError
             nextUnwrapError = nil
             let h = onBeforeUnwrap
