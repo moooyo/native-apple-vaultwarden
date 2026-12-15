@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 import VaultPrimitives
 import VaultAutoFillEngine
@@ -432,14 +433,38 @@ struct SyncEngineCoreTests {
             forceFullSync: true
         )
 
+        let updatedExisting = try await harness.makeEncryptedLoginCipher(
+            id: "c-existing",
+            name: "Newer Title",
+            revisionDate: newerDate
+        )
+        let createdNew = try await harness.makeEncryptedLoginCipher(
+            id: "c-new",
+            name: "Brand New",
+            revisionDate: newerDate
+        )
+
         let syncEntered = AsyncStream<Void>.makeStream()
         let allowSyncReturn = AsyncStream<Void>.makeStream()
+        let syncCallCount = OSAllocatedUnfairLock<Int>(initialState: 0)
 
+        await harness.api.setRevisionDateHandler { _, _ in
+            let calls = syncCallCount.withLock { $0 }
+            return RevisionDateResponse(milliseconds: calls == 0 ? 1_767_261_600_000 : 1_767_261_900_000)
+        }
         await harness.api.setSyncHandler { _, _, _ in
-            syncEntered.continuation.yield()
-            for await _ in allowSyncReturn.stream { break }
-            // Stale server snapshot: contains only `c-existing` at `olderRev`, missing `c-new`.
-            return SyncResponse(profile: profile, ciphers: [existingOlder])
+            let attempt = syncCallCount.withLock { count -> Int in
+                count += 1
+                return count
+            }
+            if attempt == 1 {
+                syncEntered.continuation.yield()
+                for await _ in allowSyncReturn.stream { break }
+                // Stale server snapshot: contains only `c-existing` at `olderRev`, missing `c-new`.
+                return SyncResponse(profile: profile, ciphers: [existingOlder])
+            }
+            // Retry pull observes the post-mutation server state reflecting the concurrent online mutations.
+            return SyncResponse(profile: profile, ciphers: [updatedExisting, createdNew])
         }
 
         let pullTask = Task {
@@ -453,17 +478,7 @@ struct SyncEngineCoreTests {
         for await _ in syncEntered.stream { break }
 
         // Simulate concurrent online create (`c-new`) and update (`c-existing` at `newerRev`)
-        // committing to SQLCipher while `GET /api/sync` is in flight.
-        let updatedExisting = try await harness.makeEncryptedLoginCipher(
-            id: "c-existing",
-            name: "Newer Title",
-            revisionDate: newerDate
-        )
-        let createdNew = try await harness.makeEncryptedLoginCipher(
-            id: "c-new",
-            name: "Brand New",
-            revisionDate: newerDate
-        )
+        // committing to SQLite while `GET /api/sync` is in flight.
         try await harness.database.inTransaction { db in
             _ = try db.upsertCiphersInCurrentTransaction([
                 CipherRow(
@@ -487,16 +502,56 @@ struct SyncEngineCoreTests {
 
         allowSyncReturn.continuation.yield()
         allowSyncReturn.continuation.finish()
-        _ = try await pullTask.value
+        let outcome = try await pullTask.value
 
-        // Both concurrent mutations must survive and sync_state must remain unpinned for follow-up sync.
+        // Attempt 1 was discarded as stale and re-pulled once to converge cleanly.
+        #expect(syncCallCount.withLock { $0 } == 2)
         let persistedNew = try await harness.database.cipher(id: "c-new", accountID: harness.accountID)
         let persistedExisting = try await harness.database.cipher(id: "c-existing", accountID: harness.accountID)
-        let syncState = try await harness.database.syncState(accountID: harness.accountID)
-
         #expect(persistedNew != nil)
         #expect(persistedExisting?.revisionDate == newerRev)
         #expect(persistedExisting?.encName == updatedExisting.name.stringValue)
+        #expect(outcome.deletedCiphers == 0)
+
+        // Part 2: When concurrent local mutations race with ALL 3 pull attempts, pull skips commit
+        // without throwing or deleting/clobbering local state and leaves lastRevisionDate cleared.
+        let retryExhaustionCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+        await harness.api.setSyncHandler { [db = harness.database, accountID = harness.accountID] _, _, _ in
+            let attempt = retryExhaustionCount.withLock { c -> Int in
+                c += 1
+                return c
+            }
+            // Commit a local mutation while every pull attempt is in flight.
+            try await db.inTransaction { tx in
+                _ = try tx.upsertCiphersInCurrentTransaction([
+                    CipherRow(
+                        id: "c-race-\(attempt)",
+                        accountID: accountID,
+                        type: CipherType.login.rawValue,
+                        revisionDate: newerRev,
+                        creationDate: newerRev,
+                        encName: createdNew.name.stringValue
+                    )
+                ])
+            }
+            // Stale response omitting all local creations and holding older revision of c-existing.
+            return SyncResponse(profile: profile, ciphers: [existingOlder])
+        }
+
+        let raceOutcome = try await harness.engine.syncIfNeeded(
+            accountID: harness.accountID,
+            lease: harness.lease,
+            forceFullSync: true
+        )
+        #expect(retryExhaustionCount.withLock { $0 } == 3)
+        #expect(raceOutcome.revisionDate == nil)
+        #expect(raceOutcome.deletedCiphers == 0)
+        let syncState = try await harness.database.syncState(accountID: harness.accountID)
         #expect(syncState?.lastRevisionDate == nil)
+        #expect(try await harness.database.cipher(id: "c-new", accountID: harness.accountID) != nil)
+        #expect(try await harness.database.cipher(id: "c-race-3", accountID: harness.accountID) != nil)
+        let stillNewer = try await harness.database.cipher(id: "c-existing", accountID: harness.accountID)
+        #expect(stillNewer?.revisionDate == newerRev)
+        #expect(stillNewer?.encName == updatedExisting.name.stringValue)
     }
 }

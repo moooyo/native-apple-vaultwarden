@@ -1,7 +1,6 @@
 #if canImport(Darwin)
 import Darwin
 #endif
-import Dispatch
 import Foundation
 import os
 import VaultPrimitives
@@ -12,23 +11,12 @@ import VaultPrimitives
 public final class BitwardenAPIClient: Sendable {
     static let unauthenticatedMaximumResponseBytes = HTTPTransport.defaultUploadMaximumResponseBytes
 
-    /// Payloads larger than 64 KiB (and all `SyncResponse` payloads) are decoded on a
-    /// non-cooperative concurrent queue so large JSON parses never stall Swift's cooperative pool.
+    /// Payloads larger than 64 KiB (and all `SyncResponse` payloads) are decoded on
+    /// `NonCooperativeWorkerPool.shared` so large JSON parses never stall Swift's cooperative pool.
     private static let decodingOffloadThresholdBytes = 64 * 1024
 
     /// Maximum `Retry-After` delay (seconds) honored automatically for a single idempotent-GET retry.
     static let maxRetryAfterBackoffSeconds: TimeInterval = 5.0
-
-    private static let decodingQueue = DispatchQueue(
-        label: "dev.moooyo.openvault.network.json-decode",
-        qos: .userInitiated,
-        attributes: .concurrent
-    )
-
-    private static let stagingQueue = DispatchQueue(
-        label: "dev.moooyo.openvault.network.multipart-staging",
-        qos: .utility
-    )
 
     public let environment: ServerEnvironment
     public let transport: HTTPTransport
@@ -264,22 +252,23 @@ public final class BitwardenAPIClient: Sendable {
     }
 
     /// Decodes JSON responses, offloading `SyncResponse` and payloads larger than 64 KiB
-    /// onto a dedicated concurrent `DispatchQueue` so large parses never occupy Swift's
+    /// onto `NonCooperativeWorkerPool.shared` so large parses never occupy Swift's
     /// cooperative thread pool.
     func decodeJSON<T: Decodable & Sendable>(_ type: T.Type, from data: Data) async throws -> T {
         let preserveSyncScopes = (T.self == SyncResponse.self)
         if preserveSyncScopes || data.count > Self.decodingOffloadThresholdBytes {
-            return try await withCheckedThrowingContinuation { continuation in
-                Self.decodingQueue.async {
+            do {
+                return try await NonCooperativeWorkerPool.shared.run {
                     do {
-                        let decoded = try BitwardenJSON
+                        return try BitwardenJSON
                             .decoder(preservingSyncScopes: preserveSyncScopes)
                             .decode(T.self, from: data)
-                        continuation.resume(returning: decoded)
                     } catch {
-                        continuation.resume(throwing: NetworkingError.decodingFailed(String(describing: error)))
+                        throw NetworkingError.decodingFailed(String(describing: error))
                     }
                 }
+            } catch is CancellationError {
+                throw NetworkingError.cancelled
             }
         }
 
@@ -482,25 +471,29 @@ public final class BitwardenAPIClient: Sendable {
         boundary: String,
         fileName: String = "data"
     ) async throws -> URL {
-        let cancelFlag = OSAllocatedUnfairLock<Bool>(initialState: Task.isCancelled)
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                Self.stagingQueue.async {
-                    do {
-                        let stagedURL = try Self.writeMultipartTempFileSync(
-                            from: fileURL,
-                            boundary: boundary,
-                            fileName: fileName,
-                            isCancelled: { cancelFlag.withLock { $0 } }
-                        )
-                        continuation.resume(returning: stagedURL)
-                    } catch {
-                        continuation.resume(throwing: error)
-                    }
+        let stagedBox = OSAllocatedUnfairLock<URL?>(initialState: nil)
+        do {
+            let url = try await NonCooperativeWorkerPool.shared.run { context in
+                let stagedURL = try Self.writeMultipartTempFileSync(
+                    from: fileURL,
+                    boundary: boundary,
+                    fileName: fileName,
+                    isCancelled: { context.isCancelled }
+                )
+                if context.isCancelled {
+                    try? FileManager.default.removeItem(at: stagedURL)
+                    throw NetworkingError.cancelled
                 }
+                stagedBox.withLock { $0 = stagedURL }
+                return stagedURL
             }
-        } onCancel: {
-            cancelFlag.withLock { $0 = true }
+            stagedBox.withLock { $0 = nil }
+            return url
+        } catch is CancellationError {
+            if let leakedURL = stagedBox.withLock({ let u = $0; $0 = nil; return u }) {
+                try? FileManager.default.removeItem(at: leakedURL)
+            }
+            throw NetworkingError.cancelled
         }
     }
 

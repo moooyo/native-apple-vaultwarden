@@ -667,12 +667,6 @@ extension VaultContainer {
                         return (prevRev, applied, nextRev, applied.first ?? patched)
                     }
                 }
-                for row in result.1 {
-                    runtime.mutationLedger.recordCipherUpsert(
-                        id: row.id,
-                        revisionOrderKey: RevisionTimestamp.orderingKey(row.revisionDate)
-                    )
-                }
                 let delta = CommittedCipherDelta(
                     previousSearchRevision: result.0,
                     committedSearchRevision: result.2,
@@ -791,12 +785,6 @@ extension VaultContainer {
                         return (prevRev, [refreshed], nextRev)
                     }
                 }
-                for row in result.1 {
-                    runtime.mutationLedger.recordCipherUpsert(
-                        id: row.id,
-                        revisionOrderKey: RevisionTimestamp.orderingKey(row.revisionDate)
-                    )
-                }
                 return CommittedCipherDelta(
                     previousSearchRevision: result.0,
                     committedSearchRevision: result.2,
@@ -871,19 +859,16 @@ extension VaultContainer {
             delta = try await withPinnedEngineIfPresent(for: accountID) { runtime in
                 try await runtime.mutationCoordinator.run { [database] () async throws -> CommittedCipherDelta in
                     try await self.requireActiveLease(lease)
-                    let (prevRev, nextRev, didDeleteRow) = try await database.inTransaction { db -> (UInt64, UInt64, Bool) in
+                    let (prevRev, nextRev) = try await database.inTransaction { db -> (UInt64, UInt64) in
                         let prev = db.searchRequiredRevision(accountID: accountID)
-                        let deleted: Bool
                         do {
                             try db.deleteCipher(id: cipherID, accountID: accountID)
-                            deleted = true
                         } catch VaultStorageError.notFound {
-                            deleted = false
+                            // Already removed locally.
                         }
                         let next = db.searchRequiredRevision(accountID: accountID)
-                        return (prev, next, deleted)
+                        return (prev, next)
                     }
-                    runtime.mutationLedger.recordCipherDelete(id: cipherID, countsAsCommit: didDeleteRow)
                     return CommittedCipherDelta(
                         previousSearchRevision: prevRev,
                         committedSearchRevision: nextRev,
@@ -1038,12 +1023,6 @@ extension VaultContainer {
                     let applied = try db.upsertCiphersInCurrentTransaction([row])
                     let nextRev = db.searchRequiredRevision(accountID: accountID)
                     return (prevRev, applied, nextRev)
-                }
-                for appliedRow in result.1 {
-                    runtime.mutationLedger.recordCipherUpsert(
-                        id: appliedRow.id,
-                        revisionOrderKey: RevisionTimestamp.orderingKey(appliedRow.revisionDate)
-                    )
                 }
                 return CommittedCipherDelta(
                     previousSearchRevision: result.0,

@@ -40,6 +40,10 @@ public final class NonCooperativeWorkerPool: Sendable {
         var waiters: [Waiter] = []
     }
 
+    /// Shared bounded worker pool for non-cooperative CPU and I/O work (JSON decoding,
+    /// multipart file staging, KDF, and transfer parsing).
+    public static let shared = NonCooperativeWorkerPool()
+
     public let maxConcurrency: Int
     private let queue: DispatchQueue
     private let state = OSAllocatedUnfairLock<State>(initialState: State())

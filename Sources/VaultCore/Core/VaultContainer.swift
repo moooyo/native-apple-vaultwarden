@@ -141,9 +141,8 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
 
     /// Inspection helper returning the per-account `DerivedProjectionRefresher` if registered
     /// without lazily creating an unpinned `AccountRuntime` entry.
-    func projectionRefresher(for accountID: String) -> DerivedProjectionRefresher {
+    func projectionRefresher(for accountID: String) -> DerivedProjectionRefresher? {
         existingAccountEngine(for: accountID)?.projectionRefresher
-            ?? DerivedProjectionRefresher(accountID: accountID)
     }
 
     /// Pins `accountID`'s existing `AccountRuntime` across `body`, throwing `.locked` if absent.
@@ -633,7 +632,6 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
                 database: self.database,
                 keyring: self.keyring,
                 mutationCoordinator: acctEngine.localCommitGate,
-                mutationLedger: acctEngine.mutationLedger,
                 identityCoordinator: self.identityCoordinator,
                 publishIdentitiesOnPull: false,
                 boundSubject: subject,

@@ -82,7 +82,7 @@ public actor DerivedProjectionRefresher {
     private var needsRerun = false
     private var pendingTargets: Set<DerivedProjectionTarget> = []
     private var pendingHandlers: Handlers?
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     private var debounceTask: Task<Void, Never>?
     private var activePassTask: Task<Void, Never>?
     private var generation: UInt64 = 0
@@ -126,7 +126,7 @@ public actor DerivedProjectionRefresher {
         pendingHandlers = nil
         needsRerun = false
         inFlight = false
-        let waiting = waiters
+        let waiting = Array(waiters.values)
         waiters.removeAll(keepingCapacity: false)
         for waiter in waiting {
             waiter.resume()
@@ -160,8 +160,8 @@ public actor DerivedProjectionRefresher {
     }
 
     /// Immediately runs a single-flight coalesced refresh for `targets` unioned with any
-    /// previously failed `dirtyTargets`. Concurrent callers wait for completion and coalesce
-    /// into at most one trailing rerun.
+    /// previously failed `dirtyTargets`. Concurrent callers wait for completion (waking
+    /// immediately if their task is cancelled) and coalesce into at most one trailing rerun.
     public func refresh(
         targets: Set<DerivedProjectionTarget>,
         handlers: Handlers
@@ -175,28 +175,45 @@ public actor DerivedProjectionRefresher {
         let requested = dirtyTargets
         guard !requested.isEmpty else { return }
 
+        let passGeneration: UInt64
         if inFlight {
             needsRerun = true
             pendingTargets.formUnion(requested)
             pendingHandlers = handlers
-            await withCheckedContinuation { continuation in
-                waiters.append(continuation)
+            passGeneration = generation
+        } else {
+            inFlight = true
+            passGeneration = generation
+            activePassTask = Task { [weak self] in
+                guard let self else { return }
+                await self.runPassLoop(initialHandlers: handlers, passGeneration: passGeneration)
             }
-            return
         }
 
-        inFlight = true
-        let passGeneration = generation
-        activePassTask = Task { [weak self] in
-            guard let self else { return }
-            await self.runPassLoop(initialHandlers: handlers, passGeneration: passGeneration)
-        }
-        await withCheckedContinuation { continuation in
-            if !inFlight || generation != passGeneration {
-                continuation.resume()
-            } else {
-                waiters.append(continuation)
+        await waitForActivePass(passGeneration: passGeneration)
+    }
+
+    private func waitForActivePass(passGeneration: UInt64) async {
+        guard !Task.isCancelled, inFlight, generation == passGeneration else { return }
+        let waiterID = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled || !inFlight || generation != passGeneration {
+                    continuation.resume()
+                    return
+                }
+                waiters[waiterID] = continuation
             }
+        } onCancel: {
+            Task { [weak self] in
+                await self?.cancelWaiter(id: waiterID)
+            }
+        }
+    }
+
+    private func cancelWaiter(id: UUID) {
+        if let continuation = waiters.removeValue(forKey: id) {
+            continuation.resume()
         }
     }
 
@@ -236,7 +253,7 @@ public actor DerivedProjectionRefresher {
             guard passGeneration == generation else { return }
             inFlight = false
             activePassTask = nil
-            let completedWaiters = waiters
+            let completedWaiters = Array(waiters.values)
             waiters.removeAll(keepingCapacity: false)
             for waiter in completedWaiters {
                 waiter.resume()
@@ -253,10 +270,9 @@ public typealias AccountEngine = AccountRuntime
 ///
 /// Gives every signed-in account its own independent Swift concurrency executor, its own
 /// `AccountSessionActor` FSM, its own consolidated per-account FIFO gates (`localCommitGate`,
-/// `syncGate`, `importGate`, `handoffDrainGate`, `networkConfigGate`), its own
-/// `AccountMutationLedger`, `AccountSyncSupervisor`, `DerivedProjectionRefresher`, and all
-/// per-account handles (`SyncEngine`, `BitwardenAPIClient`, reference-backed `InMemoryVaultIndexStore`,
-/// and metadata cache).
+/// `syncGate`, `handoffDrainGate`, `networkConfigGate`), its own `AccountSyncSupervisor`,
+/// `DerivedProjectionRefresher`, and all per-account handles (`SyncEngine`, `BitwardenAPIClient`,
+/// reference-backed `InMemoryVaultIndexStore`, and metadata cache).
 ///
 /// Per-account work is scheduled independently. The writer and compute budgets are
 /// shared, so interference must be measured under concurrent workloads.
@@ -269,7 +285,6 @@ public actor AccountRuntime {
     public nonisolated let sessionActor: AccountSessionActor
     public nonisolated let localCommitGate: VaultMutationCoordinator
     public nonisolated var mutationCoordinator: VaultMutationCoordinator { localCommitGate }
-    public nonisolated let mutationLedger = AccountMutationLedger()
     public nonisolated let projectionRefresher: DerivedProjectionRefresher
     nonisolated let syncGate = VaultMutationCoordinator()
     nonisolated let handoffDrainGate = VaultMutationCoordinator()
@@ -523,7 +538,6 @@ public actor AccountRuntime {
     func detachResourcesForSignOut() async -> DetachedSignOutResources {
         await syncSupervisor.cancelAll(throwing: VaultCoreError.locked)
         await projectionRefresher.reset()
-        mutationLedger.reset()
         clearInMemoryIndex()
         let detachedEngine = syncEngine?.engine
         apiClient?.client.invalidateAndCancel()

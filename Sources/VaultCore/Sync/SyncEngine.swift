@@ -8,7 +8,6 @@ public actor SyncEngine {
     let database: VaultDatabase
     let keyring: VaultKeyring
     let mutationCoordinator: VaultMutationCoordinator
-    let mutationLedger: AccountMutationLedger
     let identityCoordinator: MultiAccountIdentityCoordinator
     let publishIdentitiesOnPull: Bool
     private let boundAccountID: String?
@@ -23,7 +22,6 @@ public actor SyncEngine {
         database: VaultDatabase,
         keyring: VaultKeyring,
         mutationCoordinator: VaultMutationCoordinator = VaultMutationCoordinator(),
-        mutationLedger: AccountMutationLedger = AccountMutationLedger(),
         identityCoordinator: MultiAccountIdentityCoordinator? = nil,
         identityPublisher: any CredentialIdentityPublishing = NoopCredentialIdentityPublisher(),
         publishIdentitiesOnPull: Bool = true,
@@ -38,7 +36,6 @@ public actor SyncEngine {
         self.database = database
         self.keyring = keyring
         self.mutationCoordinator = mutationCoordinator
-        self.mutationLedger = mutationLedger
         self.identityCoordinator = identityCoordinator ?? MultiAccountIdentityCoordinator(underlying: identityPublisher)
         self.publishIdentitiesOnPull = publishIdentitiesOnPull
         self.boundAccountID = accountID

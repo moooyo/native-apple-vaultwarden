@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import VaultAutoFillEngine
 import VaultCoreAPI
 import VaultPrimitives
 @testable import VaultCore
@@ -216,5 +217,220 @@ struct InMemoryVaultIndexTests {
         // Lock immediately wipes the in-memory index.
         await h.container.lock(accountID: account.id)
         #expect(await h.container.hasLoadedInMemoryIndex(accountID: account.id) == false)
+    }
+
+    @Test("VaultKeyring.decryptSearchDocuments batches mixed valid and unreadable records and matches single-item decryptSearchDocument")
+    func batchDecryptSearchDocumentsAndCollectionNames() async throws {
+        let accountID = "acct-batch-search"
+        let keyring = VaultKeyring()
+        let userKey = try SymmetricCryptoKey.random()
+        let orgKey = try SymmetricCryptoKey.random()
+        defer {
+            userKey.erase()
+            orgKey.erase()
+        }
+
+        let rsaPair = try RSACrypto.generateKeyPair()
+        var pkcs8 = rsaPair.privateKeyPKCS8.withUnsafeBytes { Data($0) }
+        defer { pkcs8.withUnsafeMutableBytes(SecureBytes.erase) }
+        let protectedPriv = try SymmetricCrypto.encrypt(pkcs8, using: userKey)
+        let encOrgKey = try RSACrypto.encrypt(
+            try orgKey.withLiveCombinedBytes { Data($0) },
+            publicKeySPKI: rsaPair.publicKeySPKI,
+            type: .rsa2048_OaepSha1_B64
+        )
+        _ = try await keyring.unlock(
+            accountID: accountID,
+            userKey: userKey,
+            protectedPrivateKey: protectedPriv,
+            protectedOrgKeys: ["org-known": encOrgKey]
+        )
+
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let corruptEnc = EncString(
+            type: .aesCbc256_HmacSha256_B64,
+            iv: Data(repeating: 0x11, count: 16),
+            ciphertext: Data(repeating: 0x22, count: 32),
+            mac: Data(repeating: 0x33, count: 32)
+        )
+
+        // 1. Build diverse valid records (personal per-item key login, card with reprompt, org note).
+        let loginEncrypted = try await keyring.encryptCipher(
+            accountID: accountID,
+            plaintext: PlaintextCipher(
+                id: "valid-login",
+                type: .login,
+                name: "Primary Login",
+                notes: "Searchable note",
+                favorite: true,
+                reprompt: 0,
+                login: PlaintextLogin(
+                    username: "alice@example.test",
+                    password: "never-indexed-password",
+                    totp: "JBSWY3DPEHPK3PXP",
+                    uris: [PlaintextUri(uri: "https://app.example.test/dashboard", match: .domain)]
+                ),
+                fields: [
+                    PlaintextField(type: .text, name: "Team", value: "Platform"),
+                    PlaintextField(type: .hidden, name: "Secret", value: "hidden-val"),
+                ]
+            ),
+            generatePerItemKey: true
+        )
+        let validLoginRecord = CipherRecordInput(
+            id: "valid-login",
+            accountID: accountID,
+            type: .login,
+            favorite: true,
+            reprompt: 0,
+            revisionDate: now,
+            encName: loginEncrypted.encName,
+            encNotes: loginEncrypted.encNotes,
+            encBlob: try loginEncrypted.payload.encodedJSON(),
+            encCipherKey: loginEncrypted.encCipherKey
+        )
+
+        let cardEncrypted = try await keyring.encryptCipher(
+            accountID: accountID,
+            plaintext: PlaintextCipher(
+                id: "valid-card",
+                type: .card,
+                name: "Corporate Card",
+                notes: "Excluded because reprompt == 1",
+                reprompt: 1,
+                card: PlaintextCard(
+                    cardholderName: "Alice Example",
+                    brand: "Visa",
+                    number: "4111-2222-3333-4242",
+                    code: "999"
+                )
+            ),
+            generatePerItemKey: false
+        )
+        let validCardRecord = CipherRecordInput(
+            id: "valid-card",
+            accountID: accountID,
+            type: .card,
+            reprompt: 1,
+            revisionDate: now,
+            encName: cardEncrypted.encName,
+            encNotes: cardEncrypted.encNotes,
+            encBlob: try cardEncrypted.payload.encodedJSON()
+        )
+
+        let orgEncrypted = try await keyring.encryptCipher(
+            accountID: accountID,
+            plaintext: PlaintextCipher(
+                id: "valid-org-note",
+                type: .secureNote,
+                name: "Shared Runbook",
+                notes: "Org recovery steps",
+                organizationID: "org-known",
+                collectionIDs: ["col-1"],
+                secureNote: PlaintextSecureNote(type: .generic)
+            ),
+            generatePerItemKey: true
+        )
+        let validOrgRecord = CipherRecordInput(
+            id: "valid-org-note",
+            accountID: accountID,
+            type: .secureNote,
+            organizationID: "org-known",
+            revisionDate: now,
+            encName: orgEncrypted.encName,
+            encNotes: orgEncrypted.encNotes,
+            encBlob: try orgEncrypted.payload.encodedJSON(),
+            encCipherKey: orgEncrypted.encCipherKey
+        )
+
+        // 2. Unreadable records: missing org key, corrupt encName, and corrupt encBlob JSON.
+        let missingOrgRecord = CipherRecordInput(
+            id: "unreadable-missing-org",
+            accountID: accountID,
+            type: .login,
+            organizationID: "org-missing",
+            revisionDate: now,
+            encName: validLoginRecord.encName
+        )
+        let corruptNameRecord = CipherRecordInput(
+            id: "unreadable-corrupt-name",
+            accountID: accountID,
+            type: .secureNote,
+            revisionDate: now,
+            encName: corruptEnc
+        )
+        let corruptBlobRecord = CipherRecordInput(
+            id: "unreadable-corrupt-blob",
+            accountID: accountID,
+            type: .login,
+            revisionDate: now,
+            encName: validLoginRecord.encName,
+            encBlob: "{not-valid-json"
+        )
+
+        // Small batch (< concurrent threshold): skips unreadable rows and matches single-item API.
+        let smallValid = [validLoginRecord, validCardRecord, validOrgRecord]
+        let smallMixed = [
+            validLoginRecord,
+            missingOrgRecord,
+            validCardRecord,
+            corruptNameRecord,
+            validOrgRecord,
+            corruptBlobRecord,
+        ]
+        let smallBatchDocs = try await keyring.decryptSearchDocuments(accountID: accountID, records: smallMixed)
+        #expect(smallBatchDocs.count == smallValid.count)
+        #expect(smallBatchDocs["unreadable-missing-org"] == nil)
+        #expect(smallBatchDocs["unreadable-corrupt-name"] == nil)
+        #expect(smallBatchDocs["unreadable-corrupt-blob"] == nil)
+
+        for record in smallValid {
+            let single = try await keyring.decryptSearchDocument(accountID: accountID, record: record)
+            #expect(smallBatchDocs[record.id] == single)
+        }
+
+        // Large batch (>= 64 records) exercises the concurrent TaskGroup chunking path too.
+        var largeMixed = smallMixed
+        var extraValid: [CipherRecordInput] = []
+        extraValid.reserveCapacity(66)
+        for i in 0..<66 {
+            let encName = try SymmetricCrypto.encrypt("Batch Login \(i)", using: userKey)
+            let encUser = try SymmetricCrypto.encrypt("user\(i)@example.test", using: userKey)
+            let blob = try CipherPayload(login: LoginModel(username: encUser)).encodedJSON()
+            let rec = CipherRecordInput(
+                id: "extra-\(i)",
+                accountID: accountID,
+                type: .login,
+                revisionDate: now.addingTimeInterval(Double(i)),
+                encName: encName,
+                encBlob: blob
+            )
+            extraValid.append(rec)
+            largeMixed.append(rec)
+        }
+
+        let largeBatchDocs = try await keyring.decryptSearchDocuments(accountID: accountID, records: largeMixed)
+        #expect(largeBatchDocs.count == smallValid.count + extraValid.count)
+        #expect(largeBatchDocs["unreadable-missing-org"] == nil)
+        #expect(largeBatchDocs["unreadable-corrupt-name"] == nil)
+        #expect(largeBatchDocs["unreadable-corrupt-blob"] == nil)
+
+        for record in smallValid + [extraValid[0], extraValid[32], extraValid[65]] {
+            let single = try await keyring.decryptSearchDocument(accountID: accountID, record: record)
+            #expect(largeBatchDocs[record.id] == single)
+        }
+
+        // Verify batch collection-name decryption in a single actor hop.
+        let validColEncName = try SymmetricCrypto.encrypt("Engineering", using: orgKey).stringValue
+        let colNames = try await keyring.decryptCollectionNames(
+            accountID: accountID,
+            items: [
+                (id: "col-valid", organizationID: "org-known", encName: validColEncName),
+                (id: "col-missing-org", organizationID: "org-missing", encName: validColEncName),
+                (id: "col-corrupt", organizationID: "org-known", encName: corruptEnc.stringValue),
+                (id: "col-nil", organizationID: "org-known", encName: nil),
+            ]
+        )
+        #expect(colNames == ["col-valid": "Engineering"])
     }
 }
