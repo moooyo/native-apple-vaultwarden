@@ -583,9 +583,23 @@ public struct InMemoryVaultIndex: Sendable {
 }
 
 extension VaultDatabase {
-    func allCiphers(accountID: String) throws -> [CipherRow] {
-        let stmt = try prepare("\(Self.cipherSelectColumns) WHERE account_id = ?1 ORDER BY id;")
+    static func fetchAllCiphers(
+        accountID: String,
+        prepare: (String) throws -> SQLiteStatement
+    ) throws -> [CipherRow] {
+        let stmt = try prepare("\(cipherSelectColumns) WHERE account_id = ?1 ORDER BY id;")
         try stmt.bind(accountID, at: 1)
         return try collectCipherRows(from: stmt)
+    }
+
+    nonisolated func allCiphers(accountID: String) async throws -> [CipherRow] {
+        try await performRead { prepare in
+            try Self.fetchAllCiphers(accountID: accountID, prepare: prepare)
+        }
+    }
+
+    @_disfavoredOverload
+    func allCiphers(accountID: String) throws -> [CipherRow] {
+        try Self.fetchAllCiphers(accountID: accountID, prepare: prepare)
     }
 }

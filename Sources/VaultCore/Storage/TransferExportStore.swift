@@ -11,11 +11,11 @@ struct PersonalExportSnapshot: Sendable {
 }
 
 extension VaultDatabase {
-    /// Reads all folders and non-trashed personal cipher rows for `accountID` in one
-    /// atomic database turn, excluding organization items and counting trashed personal items.
-    func loadPersonalExportSnapshot(accountID: String) throws -> PersonalExportSnapshot {
-        let sourceRevision = currentRevision(accountID: accountID)
-
+    private static func fetchPersonalExportSnapshot(
+        accountID: String,
+        sourceRevision: UInt64,
+        prepare: (String) throws -> SQLiteStatement
+    ) throws -> PersonalExportSnapshot {
         let folderStmt = try prepare("""
             SELECT id, account_id, enc_name, revision_date
             FROM folder
@@ -34,7 +34,7 @@ extension VaultDatabase {
         }
 
         let cipherStmt = try prepare("""
-            \(Self.cipherSelectColumns)
+            \(cipherSelectColumns)
             WHERE account_id = ?1
               AND (organization_id IS NULL OR organization_id = '')
               AND deleted_date IS NULL
@@ -61,8 +61,36 @@ extension VaultDatabase {
         )
     }
 
+    /// Reads all folders and non-trashed personal cipher rows for `accountID` in one
+    /// consistent `BEGIN DEFERRED` WAL read snapshot, excluding organization items and
+    /// counting trashed personal items.
+    nonisolated func loadPersonalExportSnapshot(accountID: String) async throws -> PersonalExportSnapshot {
+        try await performConsistentRead { prepare in
+            let sourceRevision = self.committedRevisionSync(accountID: accountID)
+            return try Self.fetchPersonalExportSnapshot(
+                accountID: accountID,
+                sourceRevision: sourceRevision,
+                prepare: prepare
+            )
+        }
+    }
+
+    @_disfavoredOverload
+    func loadPersonalExportSnapshot(accountID: String) throws -> PersonalExportSnapshot {
+        try Self.fetchPersonalExportSnapshot(
+            accountID: accountID,
+            sourceRevision: currentRevision(accountID: accountID),
+            prepare: prepare
+        )
+    }
+
     /// Validates that a destination folder exists and belongs to `accountID`.
+    nonisolated func validateImportDestinationFolder(accountID: String, folderID: String) async throws -> Bool {
+        try await folder(id: folderID, accountID: accountID) != nil
+    }
+
+    @_disfavoredOverload
     func validateImportDestinationFolder(accountID: String, folderID: String) throws -> Bool {
-        try folder(id: folderID, accountID: accountID) != nil
+        try Self.fetchFolder(id: folderID, accountID: accountID, prepare: prepare) != nil
     }
 }

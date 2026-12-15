@@ -41,10 +41,24 @@ extension VaultDatabase {
         }
     }
 
-    func remoteUserID(for accountID: String) throws -> String {
+    static func fetchRemoteUserID(
+        for accountID: String,
+        prepare: (String) throws -> SQLiteStatement
+    ) throws -> String {
         let stmt = try prepare("SELECT remote_id FROM account_binding WHERE local_id = ?;")
         try stmt.bind(accountID, at: 1)
         if try stmt.step() == .row, let subject = stmt.text(at: 0) { return subject }
         throw VaultStorageError.notFound
+    }
+
+    nonisolated func remoteUserID(for accountID: String) async throws -> String {
+        try await performRead { prepare in
+            try Self.fetchRemoteUserID(for: accountID, prepare: prepare)
+        }
+    }
+
+    @_disfavoredOverload
+    func remoteUserID(for accountID: String) throws -> String {
+        try Self.fetchRemoteUserID(for: accountID, prepare: prepare)
     }
 }

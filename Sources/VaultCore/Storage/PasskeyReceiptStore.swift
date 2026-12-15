@@ -2,8 +2,11 @@ import Foundation
 import VaultPrimitives
 
 extension VaultDatabase {
-    /// Returns `true` if an AutoFill handoff or import receipt has been durably completed for `accountID`.
-    public func isPasskeyImportCompleted(id: String, accountID: String) throws -> Bool {
+    static func fetchIsPasskeyImportCompleted(
+        id: String,
+        accountID: String,
+        prepare: (String) throws -> SQLiteStatement
+    ) throws -> Bool {
         let stmt = try prepare("""
         SELECT completed
         FROM passkey_import_receipt
@@ -14,6 +17,18 @@ extension VaultDatabase {
         try stmt.bind(accountID, at: 2)
         guard try stmt.step() == .row else { return false }
         return stmt.bool(at: 0) ?? false
+    }
+
+    /// Returns `true` if an AutoFill handoff or import receipt has been durably completed for `accountID`.
+    public nonisolated func isPasskeyImportCompleted(id: String, accountID: String) async throws -> Bool {
+        try await performRead { prepare in
+            try Self.fetchIsPasskeyImportCompleted(id: id, accountID: accountID, prepare: prepare)
+        }
+    }
+
+    @_disfavoredOverload
+    public func isPasskeyImportCompleted(id: String, accountID: String) throws -> Bool {
+        try Self.fetchIsPasskeyImportCompleted(id: id, accountID: accountID, prepare: prepare)
     }
 
     /// Marks an AutoFill handoff or import receipt as completed.

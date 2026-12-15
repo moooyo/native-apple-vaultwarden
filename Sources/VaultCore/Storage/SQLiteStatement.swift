@@ -1,26 +1,44 @@
+import Darwin
 import Foundation
 import SQLCipher
-import VaultPrimitives
+
+/// Coordinates SQLCipher handle teardown with process `exit()` so background tasks
+/// never invoke `sqlite3_close_v2` concurrently with or after SQLCipher's `atexit`
+/// `sqlcipher_extra_shutdown()` destructor.
+enum SQLCipherProcessExitGuard {
+    private nonisolated(unsafe) static let lock: UnsafeMutablePointer<pthread_rwlock_t> = {
+        let ptr = UnsafeMutablePointer<pthread_rwlock_t>.allocate(capacity: 1)
+        pthread_rwlock_init(ptr, nil)
+        return ptr
+    }()
+
+    private nonisolated(unsafe) static var isExiting: Bool = false
+    private static let registered: Void = {
+        Darwin.atexit {
+            pthread_rwlock_wrlock(SQLCipherProcessExitGuard.lock)
+            SQLCipherProcessExitGuard.isExiting = true
+            pthread_rwlock_unlock(SQLCipherProcessExitGuard.lock)
+        }
+    }()
+
+    /// Registers the shutdown barrier strictly after SQLCipher has initialized so LIFO
+    /// `atexit` execution drains in-flight handle closes before `sqlcipher_extra_shutdown()`.
+    static func ensureRegisteredAfterSQLCipherInit() {
+        _ = registered
+    }
+
+    /// Executes `body` while preventing process-exit SQLCipher teardown from racing it,
+    /// or returns without running `body` if process `exit()` has already begun.
+    static func performUnlessExiting(_ body: () -> Void) {
+        pthread_rwlock_rdlock(lock)
+        defer { pthread_rwlock_unlock(lock) }
+        guard !isExiting else { return }
+        body()
+    }
+}
 
 /// SQLite destructor sentinel telling SQLite to copy bound memory immediately.
 private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-
-extension VaultDatabase {
-    /// Raw ISO timestamps with mixed offsets and fractional widths cannot be
-    /// ordered lexically. The same key must drive the cursor and the ORDER BY.
-    static func registerRevisionOrder(_ db: OpaquePointer) throws {
-        let rc = sqlite3_create_function_v2(db, "revision_order", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, nil,
-            { context, _, values in
-                guard let value = values?[0], let text = sqlite3_value_text(value) else {
-                    sqlite3_result_null(context)
-                    return
-                }
-                let key = RevisionTimestamp.orderingKey(String(cString: text))
-                sqlite3_result_text(context, key, -1, sqliteTransient)
-            }, nil, nil, nil)
-        guard rc == SQLITE_OK else { throw SQLiteError.classify(rc: rc, db: db) }
-    }
-}
 
 /// Shared SQLite error classification helpers.
 enum SQLiteError {
@@ -109,13 +127,27 @@ final class SQLiteStatementCache: @unchecked Sendable {
 
     /// Finalizes every cached prepared statement. Must be called before `sqlite3_close_v2`.
     func finalizeAll() {
-        for stmt in entries.values {
-            _ = sqlite3_reset(stmt)
-            sqlite3_finalize(stmt)
+        SQLCipherProcessExitGuard.performUnlessExiting {
+            finalizeAllUnchecked()
         }
+    }
+
+    /// Finalizes every cached prepared statement when the caller already holds
+    /// `SQLCipherProcessExitGuard.performUnlessExiting`.
+    func finalizeAllUnchecked() {
+        guard !entries.isEmpty else {
+            lruOrder.removeAll(keepingCapacity: false)
+            checkedOut.removeAll(keepingCapacity: false)
+            return
+        }
+        let statements = Array(entries.values)
         entries.removeAll(keepingCapacity: false)
         lruOrder.removeAll(keepingCapacity: false)
         checkedOut.removeAll(keepingCapacity: false)
+        for stmt in statements {
+            _ = sqlite3_reset(stmt)
+            sqlite3_finalize(stmt)
+        }
     }
 
     private func touchLRU(_ sql: String) {
@@ -181,12 +213,17 @@ final class SQLiteStatement {
     }
 
     deinit {
-        if ownsStatement {
-            sqlite3_finalize(stmt)
-        } else {
-            _ = sqlite3_reset(stmt)
-            _ = sqlite3_clear_bindings(stmt)
-            onRelease?(stmt)
+        let owns = ownsStatement
+        let stmtPtr = stmt
+        let release = onRelease
+        SQLCipherProcessExitGuard.performUnlessExiting {
+            if owns {
+                sqlite3_finalize(stmtPtr)
+            } else {
+                _ = sqlite3_reset(stmtPtr)
+                _ = sqlite3_clear_bindings(stmtPtr)
+                release?(stmtPtr)
+            }
         }
     }
 
