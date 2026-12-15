@@ -469,15 +469,21 @@ public actor SSHAgentServer {
 
         let isUnlocked = await keyring.isUnlocked(accountID: accountID)
         if !isUnlocked {
-            // Locked mode: serve ONLY public key blobs from the public identity cache
+            // Locked mode: serve ONLY public key blobs from the public identity cache whose
+            // backing cipher is still eligible (not trashed, archived, reprompted, or hidden),
             // with strictly empty comments so vault item names are never leaked.
             let rows = (try? await database.sshPublicIdentities(accountID: accountID)) ?? []
-            return rows.compactMap { row in
-                guard let parsed = try? SSHKeyEncoding.parseAuthorizedPublicKey(row.publicKey) else {
-                    return nil
+            var identities: [SSHAgentIdentity] = []
+            identities.reserveCapacity(rows.count)
+            for row in rows {
+                guard let cipherRow = try? await database.cipher(id: row.cipherID, accountID: accountID),
+                      Self.isEligibleSSHCipher(cipherRow),
+                      let parsed = try? SSHKeyEncoding.parseAuthorizedPublicKey(row.publicKey) else {
+                    continue
                 }
-                return SSHAgentIdentity(publicKeyBlob: parsed.blob, comment: "")
+                identities.append(SSHAgentIdentity(publicKeyBlob: parsed.blob, comment: ""))
             }
+            return identities
         }
 
         // Unlocked mode: serve indexed public keys together with item names.
@@ -547,22 +553,24 @@ public actor SSHAgentServer {
 
         // 5. Slow path: FIFO-serialized interactive approval prompt.
         var approvedDuration: SSHApprovalDuration?
+        var wasLockedAtPrompt = false
         if !hasCachedApproval {
-            approvedDuration = await requestSerializedApproval(
+            guard let approval = await requestSerializedApproval(
                 accountID: accountID,
                 matched: matched,
                 publicKeyFingerprint: fingerprint,
                 peer: peer,
                 sessionBinding: sessionBinding
-            )
-            guard approvedDuration != nil else {
+            ) else {
                 return .failure
             }
+            approvedDuration = approval.duration
+            wasLockedAtPrompt = approval.wasLockedAtPrompt
         }
 
-        // When the vault was locked before this request and approved strictly `.once`
+        // When the vault was locked at the time this prompt ran and approved strictly `.once`
         // (e.g. headless Touch ID while locked), immediately re-lock after signing.
-        let shouldRelockEphemerally = !unlockedBeforePrompt && approvedDuration == .once
+        let shouldRelockEphemerally = wasLockedAtPrompt && approvedDuration == .once
 
         // 6. Verify vault is unlocked and perform single-item JIT decrypt + sign + wipe.
         guard await keyring.isUnlocked(accountID: accountID) else {
@@ -595,10 +603,11 @@ public actor SSHAgentServer {
         publicKeyFingerprint: String,
         peer: SSHPeerIdentity,
         sessionBinding: SSHSessionBinding?
-    ) async -> SSHApprovalDuration? {
+    ) async -> (duration: SSHApprovalDuration, wasLockedAtPrompt: Bool)? {
         await withSerializedPrompt {
             let hostKeyFP = sessionBinding?.hostKeyFingerprint
             let unlockedNow = await keyring.isUnlocked(accountID: accountID)
+            let wasLockedAtPrompt = !unlockedNow
 
             // Re-check cache after waiting in FIFO queue (an earlier prompt may have cached approval).
             if unlockedNow,
@@ -609,7 +618,7 @@ public actor SSHAgentServer {
                    verifiedHostKeyFingerprint: hostKeyFP,
                    peer: peer
                ) {
-                return .untilLock
+                return (duration: .untilLock, wasLockedAtPrompt: false)
             }
 
             let verifiedHostName: String? = sessionBinding.flatMap { binding in
@@ -624,7 +633,7 @@ public actor SSHAgentServer {
                 peer: peer,
                 verifiedHostKeyFingerprint: hostKeyFP,
                 verifiedHostName: verifiedHostName,
-                isVaultLocked: !unlockedNow,
+                isVaultLocked: wasLockedAtPrompt,
                 deadline: deadline
             )
 
@@ -651,7 +660,7 @@ public actor SSHAgentServer {
                     peer: peer,
                     duration: effectiveDuration
                 )
-                return effectiveDuration
+                return (duration: effectiveDuration, wasLockedAtPrompt: wasLockedAtPrompt)
             }
         }
     }

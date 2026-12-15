@@ -57,6 +57,8 @@ public enum CSVTransfer {
         let commaByte: UInt8 = 0x2C  // ','
         let crByte: UInt8 = 0x0D     // '\r'
         let lfByte: UInt8 = 0x0A     // '\n'
+        let maxColumnsPerRow = 256
+        let maxRows = TransferLimits.maxItemCount + 1_024
 
         var rows: [[String]] = []
         var currentRow: [String] = []
@@ -79,6 +81,11 @@ public enum CSVTransfer {
         }
 
         func finishField() throws {
+            guard currentRow.count < maxColumnsPerRow else {
+                throw TransferError.invalidFormat(
+                    "CSV row exceeds maximum supported column count (\(maxColumnsPerRow))."
+                )
+            }
             let decoded: String
             if usingScratch {
                 guard let str = String(bytes: scratch, encoding: .utf8) else {
@@ -107,6 +114,11 @@ public enum CSVTransfer {
             try finishField()
             // Skip completely empty blank lines (single empty string).
             if !(currentRow.count == 1 && currentRow[0].isEmpty) {
+                guard rows.count < maxRows else {
+                    throw TransferError.invalidFormat(
+                        "CSV exceeds maximum supported row count (\(maxRows))."
+                    )
+                }
                 rows.append(currentRow)
             }
             currentRow.removeAll(keepingCapacity: true)
@@ -661,12 +673,23 @@ public enum CSVTransfer {
         if protectFormulas, let firstScalar = value.unicodeScalars.first, isFormulaPrefix(firstScalar) {
             value = "'" + value
         }
-        let needsQuoting = value.contains { ch in
-            ch == "," || ch == "\"" || ch == "\n" || ch == "\r" || ch == "\r\n"
+        // Inspect raw UTF-8 bytes rather than grapheme clusters so combining marks
+        // following `,`, `"`, `\n`, or `\r` never bypass RFC-4180 quoting or escaping.
+        let needsQuoting = value.utf8.contains { byte in
+            byte == 0x2C || byte == 0x22 || byte == 0x0A || byte == 0x0D
         }
         guard needsQuoting else { return value }
-        let escaped = value.replacingOccurrences(of: "\"", with: "\"\"")
-        return "\"\(escaped)\""
+        var escapedBytes: [UInt8] = []
+        escapedBytes.reserveCapacity(value.utf8.count + 4)
+        escapedBytes.append(0x22)
+        for byte in value.utf8 {
+            if byte == 0x22 {
+                escapedBytes.append(0x22)
+            }
+            escapedBytes.append(byte)
+        }
+        escapedBytes.append(0x22)
+        return String(decoding: escapedBytes, as: UTF8.self)
     }
 
     private static func isFormulaPrefix(_ scalar: UnicodeScalar) -> Bool {

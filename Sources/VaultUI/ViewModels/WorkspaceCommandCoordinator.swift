@@ -279,16 +279,29 @@ public final class WorkspaceCommandCoordinator {
 
     // MARK: - Copy, Edit & Clone with Unified Reprompt
 
+    private func isSessionActive(accountID: String, generation: UUID) -> Bool {
+        guard sessionModel.contentGeneration == generation,
+              case .unlocked(let current) = sessionModel.phase,
+              current.id == accountID else {
+            return false
+        }
+        return true
+    }
+
     public func copyUsername(
         accountID: String,
         cipherID: String,
         context: String = "command.username"
     ) async {
+        let generation = sessionModel.contentGeneration
+        guard isSessionActive(accountID: accountID, generation: generation) else { return }
         if let detail = try? await core.cipherDetail(accountID: accountID, cipherID: cipherID),
            let username = detail.login?.username,
            !username.isEmpty {
+            guard isSessionActive(accountID: accountID, generation: generation) else { return }
             platformBridge.copySecret(username, lifetime: settingsModel.clipboardLifetime.timeInterval)
             try? await core.recordUse(accountID: accountID, cipherID: cipherID, context: context)
+            guard isSessionActive(accountID: accountID, generation: generation) else { return }
             onSecretCopied?()
             showToast(localized("Copied username"))
         }
@@ -299,13 +312,18 @@ public final class WorkspaceCommandCoordinator {
         cipherID: String,
         context: String = "command.totp"
     ) async {
+        let generation = sessionModel.contentGeneration
+        guard isSessionActive(accountID: accountID, generation: generation) else { return }
         do {
             let snapshot = try await core.totpCode(accountID: accountID, cipherID: cipherID, at: Date())
+            guard isSessionActive(accountID: accountID, generation: generation) else { return }
             platformBridge.copySecret(snapshot.code, lifetime: settingsModel.clipboardLifetime.timeInterval)
             try? await core.recordUse(accountID: accountID, cipherID: cipherID, context: context)
+            guard isSessionActive(accountID: accountID, generation: generation) else { return }
             onSecretCopied?()
             showToast(localized("Copied verification code"))
         } catch {
+            guard isSessionActive(accountID: accountID, generation: generation) else { return }
             showToast(error.localizedDescription)
         }
     }
@@ -328,18 +346,23 @@ public final class WorkspaceCommandCoordinator {
             )
             return
         }
+        let generation = sessionModel.contentGeneration
         Task { @MainActor in
+            guard isSessionActive(accountID: accountID, generation: generation) else { return }
             do {
                 let secret = try await core.revealSecret(
                     accountID: accountID,
                     cipherID: cipherID,
                     field: field
                 )
+                guard isSessionActive(accountID: accountID, generation: generation) else { return }
                 platformBridge.copySecret(secret, lifetime: settingsModel.clipboardLifetime.timeInterval)
                 try? await core.recordUse(accountID: accountID, cipherID: cipherID, context: context)
+                guard isSessionActive(accountID: accountID, generation: generation) else { return }
                 onSecretCopied?()
                 showToast(toastMessage)
             } catch {
+                guard isSessionActive(accountID: accountID, generation: generation) else { return }
                 showToast(error.localizedDescription)
             }
         }
@@ -355,18 +378,22 @@ public final class WorkspaceCommandCoordinator {
             pendingRepromptAction = .editCipher(accountID: accountID, cipherID: summary.id)
             return
         }
+        let generation = sessionModel.contentGeneration
         Task { @MainActor in
+            guard isSessionActive(accountID: accountID, generation: generation) else { return }
             do {
                 let detail = try await core.cipherDetail(accountID: accountID, cipherID: summary.id)
+                guard isSessionActive(accountID: accountID, generation: generation) else { return }
                 guard detail.edit, detail.deletedDate == nil else { return }
                 let draft = try await core.cipherEditDraft(
                     accountID: accountID,
                     cipherID: summary.id,
                     repromptPassword: nil
                 )
-                guard case .unlocked(let current) = sessionModel.phase, current.id == accountID else { return }
+                guard isSessionActive(accountID: accountID, generation: generation) else { return }
                 onEditDraftLoaded?(draft, nil)
             } catch {
+                guard isSessionActive(accountID: accountID, generation: generation) else { return }
                 showToast(error.localizedDescription)
             }
         }
@@ -382,7 +409,9 @@ public final class WorkspaceCommandCoordinator {
             pendingRepromptAction = .cloneCipher(accountID: accountID, cipherID: summary.id)
             return
         }
+        let generation = sessionModel.contentGeneration
         Task { @MainActor in
+            guard isSessionActive(accountID: accountID, generation: generation) else { return }
             await performClone(accountID: accountID, cipherID: summary.id, repromptPassword: nil)
         }
     }
@@ -392,15 +421,19 @@ public final class WorkspaceCommandCoordinator {
         cipherID: String,
         repromptPassword: String?
     ) async {
+        let generation = sessionModel.contentGeneration
+        guard isSessionActive(accountID: accountID, generation: generation) else { return }
         do {
             let cloned = try await vaultListModel.cloneCipher(
                 accountID: accountID,
                 cipherID: cipherID,
                 repromptPassword: repromptPassword
             )
+            guard isSessionActive(accountID: accountID, generation: generation) else { return }
             onCipherCloned?(cloned)
             showToast(localized("Cloned \"\(cloned.name)\""))
         } catch {
+            guard isSessionActive(accountID: accountID, generation: generation) else { return }
             showToast(error.localizedDescription)
         }
     }
@@ -411,61 +444,74 @@ public final class WorkspaceCommandCoordinator {
         _ action: WorkspaceRepromptAction,
         password: String
     ) async throws {
+        let generation = sessionModel.contentGeneration
         switch action {
         case .copySecret(_, let accountID, let cipherID, let field, let context, let toastMessage):
+            guard isSessionActive(accountID: accountID, generation: generation) else { return }
             let secret = try await core.revealSecret(
                 accountID: accountID,
                 cipherID: cipherID,
                 field: field,
                 repromptPassword: password
             )
+            guard isSessionActive(accountID: accountID, generation: generation) else { return }
             platformBridge.copySecret(secret, lifetime: settingsModel.clipboardLifetime.timeInterval)
             try? await core.recordUse(accountID: accountID, cipherID: cipherID, context: context)
+            guard isSessionActive(accountID: accountID, generation: generation) else { return }
             pendingRepromptAction = nil
             onSecretCopied?()
             showToast(toastMessage)
 
         case .revealSecret(_, let accountID, let cipherID, let field):
+            guard isSessionActive(accountID: accountID, generation: generation) else { return }
             let secret = try await core.revealSecret(
                 accountID: accountID,
                 cipherID: cipherID,
                 field: field,
                 repromptPassword: password
             )
+            guard isSessionActive(accountID: accountID, generation: generation) else { return }
             pendingRepromptAction = nil
             onSecretRevealed?(cipherID, field, secret)
 
         case .editCipher(_, let accountID, let cipherID):
+            guard isSessionActive(accountID: accountID, generation: generation) else { return }
             let draft = try await core.cipherEditDraft(
                 accountID: accountID,
                 cipherID: cipherID,
                 repromptPassword: password
             )
+            guard isSessionActive(accountID: accountID, generation: generation) else { return }
             pendingRepromptAction = nil
             onEditDraftLoaded?(draft, draft.reprompt != 0 ? password : nil)
 
         case .cloneCipher(_, let accountID, let cipherID):
+            guard isSessionActive(accountID: accountID, generation: generation) else { return }
             let cloned = try await vaultListModel.cloneCipher(
                 accountID: accountID,
                 cipherID: cipherID,
                 repromptPassword: password
             )
+            guard isSessionActive(accountID: accountID, generation: generation) else { return }
             pendingRepromptAction = nil
             onCipherCloned?(cloned)
             showToast(localized("Cloned \"\(cloned.name)\""))
 
         case .deletePasskey(_, let accountID, let cipherID, let credentialID):
+            guard isSessionActive(accountID: accountID, generation: generation) else { return }
             let updated = try await core.deletePasskey(
                 accountID: accountID,
                 cipherID: cipherID,
                 credentialID: credentialID,
                 repromptPassword: password
             )
+            guard isSessionActive(accountID: accountID, generation: generation) else { return }
             pendingRepromptAction = nil
             onDetailUpdated?(updated)
             showToast(localized("Passkey deleted"))
 
         case .uploadAttachment(_, let accountID, let cipherID, let fileURL, let fileName):
+            guard isSessionActive(accountID: accountID, generation: generation) else { return }
             let updated = try await core.uploadAttachment(
                 accountID: accountID,
                 cipherID: cipherID,
@@ -473,27 +519,32 @@ public final class WorkspaceCommandCoordinator {
                 fileName: fileName,
                 repromptPassword: password
             )
+            guard isSessionActive(accountID: accountID, generation: generation) else { return }
             pendingRepromptAction = nil
             onDetailUpdated?(updated)
             showToast(localized("Attachment uploaded"))
 
         case .downloadAttachment(_, let accountID, let cipherID, let attachmentID, _):
+            guard isSessionActive(accountID: accountID, generation: generation) else { return }
             let downloaded = try await core.downloadAttachment(
                 accountID: accountID,
                 cipherID: cipherID,
                 attachmentID: attachmentID,
                 repromptPassword: password
             )
+            guard isSessionActive(accountID: accountID, generation: generation) else { return }
             pendingRepromptAction = nil
             await onAttachmentDownloaded?(downloaded)
 
         case .deleteAttachment(_, let accountID, let cipherID, let attachmentID):
+            guard isSessionActive(accountID: accountID, generation: generation) else { return }
             let updated = try await core.deleteAttachment(
                 accountID: accountID,
                 cipherID: cipherID,
                 attachmentID: attachmentID,
                 repromptPassword: password
             )
+            guard isSessionActive(accountID: accountID, generation: generation) else { return }
             pendingRepromptAction = nil
             onDetailUpdated?(updated)
             showToast(localized("Attachment deleted"))

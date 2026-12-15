@@ -147,7 +147,7 @@ public final class ItemEditViewModel {
     @ObservationIgnored private let passwordGenerator: @Sendable () throws -> String
     @ObservationIgnored private let originalLoginTOTP: String?
     @ObservationIgnored private var originalCollectionIDs: Set<String>
-    @ObservationIgnored private var patchAlreadyCommittedForCurrentEdit: Bool = false
+    @ObservationIgnored private var lastCommittedPatch: CipherPatch?
     @ObservationIgnored private let preservedViewPassword: Bool
     @ObservationIgnored private let existingReprompt: Int
     @ObservationIgnored private var repromptPassword: String? {
@@ -614,15 +614,23 @@ public final class ItemEditViewModel {
                     && selectedCollectionIDs != originalCollectionIDs
                     && !selectedCollectionIDs.isEmpty
 
-                if !patchAlreadyCommittedForCurrentEdit {
-                    let patch = try buildPatch()
-                    summary = try await service.patchCipher(accountID: accountID, patch: patch)
+                let currentPatch = try buildPatch()
+                if lastCommittedPatch != currentPatch {
+                    summary = try await service.patchCipher(accountID: accountID, patch: currentPatch)
                     guard generation == opGeneration else {
                         throw VaultCoreError.locked
                     }
-                    patchAlreadyCommittedForCurrentEdit = true
+                    // Our own commit updated the stored cipher hash, so clear `baseVersion` and
+                    // normalize `expectedVersion` before recording `lastCommittedPatch`:
+                    // - Retrying without further edits matches `lastCommittedPatch` and skips re-patching.
+                    // - Retrying after further edits builds a different patch and submits cleanly.
+                    baseVersion = nil
+                    var committedPatch = currentPatch
+                    committedPatch.expectedVersion = nil
+                    lastCommittedPatch = committedPatch
                 } else {
-                    // Retry path after a prior `patchCipher` succeeded and only collection reassignment failed.
+                    // Retry path after a prior `patchCipher` succeeded with the identical patch
+                    // and only collection reassignment failed.
                     let detail = try await service.cipherDetail(accountID: accountID, cipherID: cipherID)
                     summary = CipherSummary(
                         id: detail.id,
@@ -652,7 +660,7 @@ public final class ItemEditViewModel {
                     }
                     originalCollectionIDs = Set(sortedIDs)
                 }
-                patchAlreadyCommittedForCurrentEdit = false
+                lastCommittedPatch = nil
             } else {
                 let draft = try buildCreateInput()
                 summary = try await service.createCipher(accountID: accountID, draft: draft)
@@ -680,7 +688,8 @@ public final class ItemEditViewModel {
         organizationID = nil
         selectedCollectionIDs = []
         originalCollectionIDs = []
-        patchAlreadyCommittedForCurrentEdit = false
+        lastCommittedPatch = nil
+        baseVersion = nil
         favorite = false
         reprompt = false
         fields = []

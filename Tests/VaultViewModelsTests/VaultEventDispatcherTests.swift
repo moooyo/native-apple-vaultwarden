@@ -338,6 +338,89 @@ struct VaultEventDispatcherTests {
 
         #expect(observedPolicies == [.minutes(5), .immediately])
     }
+
+    @Test("VaultEventDispatcher preserves non-incremental SyncOutcome and sticky accountKeyChanged when coalescing")
+    func dispatcherMergesCoalescedSyncOutcomes() async {
+        let mock = MockVaultCoreService()
+        let dispatcher = VaultEventDispatcher(core: mock)
+        await dispatcher.start()
+        defer { dispatcher.stop() }
+
+        var invalidatedOutcomes: [SyncOutcome?] = []
+        let sub = dispatcher.subscribe(accountID: "acct-1") { event in
+            if case .vaultContentInvalidated(_, let outcome) = event {
+                invalidatedOutcomes.append(outcome)
+            }
+        }
+        defer { sub.cancel() }
+
+        // Emit a full sync with accountKeyChanged=true followed immediately by an incremental sync.
+        let fullOutcome = SyncOutcome(
+            skippedUnchanged: false,
+            syncedCiphers: 10,
+            deletedCiphers: 2,
+            syncedFolders: 3,
+            accountKeyChanged: true,
+            revisionDate: "2026-01-01T00:00:00Z",
+            isIncremental: false
+        )
+        let incrementalOutcome = SyncOutcome(
+            skippedUnchanged: false,
+            syncedCiphers: 1,
+            accountKeyChanged: false,
+            revisionDate: "2026-01-01T00:00:05Z",
+            isIncremental: true
+        )
+        await mock.emitBurst([
+            .syncCompleted(accountID: "acct-1", outcome: fullOutcome),
+            .syncCompleted(accountID: "acct-1", outcome: incrementalOutcome),
+        ])
+
+        let received = await waitUntil { invalidatedOutcomes.count == 1 }
+        #expect(received)
+        let merged = invalidatedOutcomes.first ?? nil
+        #expect(merged?.isIncremental == false)
+        #expect(merged?.accountKeyChanged == true)
+        #expect(merged?.syncedCiphers == 11)
+        #expect(merged?.deletedCiphers == 2)
+        #expect(merged?.revisionDate == "2026-01-01T00:00:05Z")
+    }
+
+    @Test("VaultEventDispatcher clears streamTask when underlying stream finishes naturally so start() can re-subscribe")
+    func dispatcherRestartsAfterNaturalStreamCompletion() async {
+        final class StreamCounter: @unchecked Sendable {
+            var count = 0
+        }
+        let counter = StreamCounter()
+        let dispatcher = VaultEventDispatcher {
+            counter.count += 1
+            let current = counter.count
+            return AsyncStream { continuation in
+                continuation.yield(.vaultChanged(accountID: "acct-\(current)"))
+                continuation.finish()
+            }
+        }
+
+        var seenAccounts: [String] = []
+        let sub = dispatcher.subscribe { event in
+            if case .session(.vaultChanged(let acct)) = event {
+                seenAccounts.append(acct)
+            }
+        }
+        defer { sub.cancel() }
+
+        await dispatcher.start()
+        let firstDone = await waitUntil { seenAccounts == ["acct-1"] }
+        #expect(firstDone)
+
+        // Wait a beat for the stream loop to finish and clear streamTask, then call start() again.
+        try? await Task.sleep(for: .milliseconds(30))
+        await dispatcher.start()
+        let secondDone = await waitUntil { seenAccounts == ["acct-1", "acct-2"] }
+        #expect(secondDone)
+        #expect(counter.count == 2)
+        dispatcher.stop()
+    }
 }
 
 private extension MockVaultCoreService {

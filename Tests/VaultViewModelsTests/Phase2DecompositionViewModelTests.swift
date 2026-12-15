@@ -671,4 +671,86 @@ struct Phase2DecompositionViewModelTests {
             Issue.record("Expected invalidTOTPSeed validation error, got \(String(describing: vm.validationError))")
         }
     }
+
+    // MARK: - 10. Sibling-Account Invalidation Isolation & Homelab Load Fencing
+
+    @Test("VaultOverviewStore ignores sibling-account invalidations and locks while loading Account B")
+    func vaultOverviewStoreIgnoresSiblingAccountDuringSwitch() async throws {
+        let mock = MockVaultCoreService()
+        let itemA = MockFixtures.summary(id: "a-1", accountID: "acct-A", type: .login, name: "Account A Item")
+        let itemB1 = MockFixtures.summary(id: "b-1", accountID: "acct-B", type: .login, name: "Account B Item 1")
+        let itemB2 = MockFixtures.summary(id: "b-2", accountID: "acct-B", type: .secureNote, name: "Account B Item 2")
+
+        await mock.setSnapshotHandler { accountID, _ in
+            if accountID == "acct-B" {
+                try await Task.sleep(for: .milliseconds(80))
+                return VaultSnapshot(
+                    accountID: "acct-B",
+                    summaries: [itemB1, itemB2],
+                    folders: [],
+                    organizations: [],
+                    collections: []
+                )
+            }
+            return VaultSnapshot(
+                accountID: "acct-A",
+                summaries: [itemA],
+                folders: [],
+                organizations: [],
+                collections: []
+            )
+        }
+
+        let dispatcher = VaultEventDispatcher(core: mock)
+        await dispatcher.start()
+        defer { dispatcher.stop() }
+
+        let overviewStore = VaultOverviewStore(core: mock, dispatcher: dispatcher)
+        _ = await overviewStore.load(accountID: "acct-A")
+        #expect(overviewStore.loadedAccountID == "acct-A")
+        #expect(overviewStore.totalActiveCount == 1)
+
+        // Switch to Account B: during B's in-flight load, loadedAccountID is nil and inFlightAccountID is "acct-B".
+        let loadBTask = Task { @MainActor in
+            await overviewStore.load(accountID: "acct-B")
+        }
+        try await Task.sleep(for: .milliseconds(20))
+
+        // Emit sibling Account A invalidation AND lock events while B is loading -> must NOT hijack or clear B.
+        dispatcher.publish(.vaultContentInvalidated(accountID: "acct-A", syncOutcome: nil))
+        dispatcher.publish(.session(.locked(accountID: "acct-A")))
+
+        let overviewB = await loadBTask.value
+        #expect(overviewB?.accountID == "acct-B")
+        #expect(overviewStore.loadedAccountID == "acct-B")
+        #expect(overviewStore.totalActiveCount == 2)
+    }
+
+    @Test("HomelabNetworkViewModel fences stale loadHomelabConfig responses and resets on clearTransientSessionState")
+    func homelabLoadFencingAndTransientReset() async throws {
+        let mock = MockVaultCoreService()
+        await mock.setHomelabNetworkConfigHandler { accountID in
+            if accountID == "acct-slow" {
+                try await Task.sleep(for: .milliseconds(90))
+                return HomelabNetworkConfig(pinnedSPKISHA256: ["pin-slow"])
+            }
+            return HomelabNetworkConfig(pinnedSPKISHA256: ["pin-fast"])
+        }
+
+        let settings = SettingsViewModel(core: mock, preferences: InMemoryPreferencesStore())
+        let slowTask = Task { @MainActor in
+            await settings.loadHomelabConfig(accountID: "acct-slow")
+        }
+        try await Task.sleep(for: .milliseconds(20))
+        await settings.loadHomelabConfig(accountID: "acct-fast")
+        #expect(settings.homelabConfig.pinnedSPKISHA256 == ["pin-fast"])
+
+        // When the older slow load finishes, it must NOT overwrite acct-fast's config.
+        await slowTask.value
+        #expect(settings.homelabConfig.pinnedSPKISHA256 == ["pin-fast"])
+
+        // Clearing transient session state must reset loaded homelab config too.
+        settings.clearTransientSessionState()
+        #expect(settings.homelabConfig == HomelabNetworkConfig())
+    }
 }

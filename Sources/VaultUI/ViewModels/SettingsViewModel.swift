@@ -543,6 +543,7 @@ public final class SettingsViewModel {
     public func clearTransientSessionState() {
         deviceApprovals.clear()
         accountSecurity.clear()
+        homelab.resetLoadedConfig()
         errorMessage = nil
     }
 

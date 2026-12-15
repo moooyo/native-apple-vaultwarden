@@ -140,6 +140,9 @@ public final class VaultEventDispatcher {
                     guard !Task.isCancelled, let self else { break }
                     self.ingest(event)
                 }
+                if let self, self.startGeneration == token {
+                    self.streamTask = nil
+                }
             }
         }
         startTask = task
@@ -244,8 +247,12 @@ public final class VaultEventDispatcher {
 
     private func recordVaultInvalidation(accountID: String, syncOutcome: SyncOutcome?) {
         var pending = pendingVaultInvalidations[accountID] ?? PendingVaultInvalidation(syncOutcome: nil)
-        if let syncOutcome {
-            pending.syncOutcome = syncOutcome
+        if let incoming = syncOutcome {
+            if let existing = pending.syncOutcome {
+                pending.syncOutcome = Self.mergeSyncOutcomes(existing, incoming)
+            } else {
+                pending.syncOutcome = incoming
+            }
         }
         pendingVaultInvalidations[accountID] = pending
 
@@ -253,6 +260,24 @@ public final class VaultEventDispatcher {
             return
         }
         scheduleVaultInvalidationFlush(for: accountID)
+    }
+
+    private static func mergeSyncOutcomes(
+        _ existing: SyncOutcome,
+        _ incoming: SyncOutcome
+    ) -> SyncOutcome {
+        SyncOutcome(
+            skippedUnchanged: existing.skippedUnchanged && incoming.skippedUnchanged,
+            syncedCiphers: existing.syncedCiphers + incoming.syncedCiphers,
+            deletedCiphers: existing.deletedCiphers + incoming.deletedCiphers,
+            syncedFolders: existing.syncedFolders + incoming.syncedFolders,
+            syncedOrganizations: existing.syncedOrganizations + incoming.syncedOrganizations,
+            syncedCollections: existing.syncedCollections + incoming.syncedCollections,
+            droppedMessages: existing.droppedMessages + incoming.droppedMessages,
+            accountKeyChanged: existing.accountKeyChanged || incoming.accountKeyChanged,
+            revisionDate: incoming.revisionDate ?? existing.revisionDate,
+            isIncremental: existing.isIncremental && incoming.isIncremental
+        )
     }
 
     private func finishMutationBatch(for accountID: String) {

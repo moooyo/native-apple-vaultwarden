@@ -237,4 +237,88 @@ struct WorkspaceCommandCoordinatorTests {
         let subtitle = VaultFeedbackFormatter.hiddenSubtitle(for: trashedInFolder, folderNamesByID: ["f-1": "Work"], locale: locale)
         #expect(subtitle?.contains("Was in Work") == true)
     }
+
+    @Test("WorkspaceCommandCoordinator discards copy and edit completions when contentGeneration rotates mid-await")
+    func discardsCopyAndEditCompletionsWhenContentGenerationRotatesMidAwait() async throws {
+        let h = try await Self.makeHarness()
+        defer { h.session.stop() }
+
+        let cipher = PlaintextCipher(
+            id: "c-secret",
+            type: .login,
+            name: "Protected Bank",
+            reprompt: 1,
+            login: PlaintextLogin(username: "alice", password: "super-secret-password")
+        )
+        await h.mock.setCipherDetail(cipher, id: "c-secret")
+        await h.mock.setSecret("super-secret-password", cipherID: "c-secret", field: .password)
+        await h.mock.setRevealSecretDelay(.milliseconds(80))
+        await h.mock.setCipherEditDraftDelay(.milliseconds(80))
+
+        var loadedDrafts: [(CipherEditDraft, String?)] = []
+        var revealedSecrets: [String] = []
+        h.coordinator.onEditDraftLoaded = { draft, repromptPassword in
+            loadedDrafts.append((draft, repromptPassword))
+        }
+        h.coordinator.onSecretRevealed = { _, _, value in
+            revealedSecrets.append(value)
+        }
+
+        // 1. Non-reprompt copySecret rotates contentGeneration (lockAll) mid-await -> must NOT copy to clipboard.
+        h.coordinator.requestCopySecret(
+            accountID: "acct-1",
+            cipherID: "c-secret",
+            reprompt: 0,
+            field: .password,
+            context: "test.copy",
+            toastMessage: "Copied"
+        )
+        try await Task.sleep(for: .milliseconds(20))
+        await h.session.lockAll()
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(h.bridge.copiedSecrets.isEmpty)
+
+        // Unlock again to test reprompt edit & reveal fencing.
+        let unlockedAccount = AccountInfo(
+            id: "acct-1",
+            email: "alice@example.test",
+            serverURL: "https://vault.example.test",
+            kdfType: .argon2id,
+            kdfIterations: 3,
+            isActive: true,
+            isUnlocked: true,
+            biometricEnabled: false,
+            isKdfBelowRecommendation: false,
+            lastSyncedAt: nil
+        )
+        await h.mock.setAccounts([unlockedAccount], activeID: "acct-1")
+        await h.session.refreshAccounts()
+        #expect(h.session.phase.isUnlocked == true)
+
+        // 2. Reprompt editCipher locks mid-await -> must NOT deliver draft or master password to onEditDraftLoaded.
+        let editTask = Task { @MainActor in
+            try? await h.coordinator.performPendingRepromptAction(
+                .editCipher(accountID: "acct-1", cipherID: "c-secret"),
+                password: "master-password"
+            )
+        }
+        try await Task.sleep(for: .milliseconds(20))
+        await h.session.lockAll()
+        await editTask.value
+        #expect(loadedDrafts.isEmpty)
+
+        // 3. Re-unlock, start reprompt revealSecret, then lock mid-await -> must NOT invoke onSecretRevealed.
+        await h.mock.setAccounts([unlockedAccount], activeID: "acct-1")
+        await h.session.refreshAccounts()
+        let revealTask = Task { @MainActor in
+            try? await h.coordinator.performPendingRepromptAction(
+                .revealSecret(accountID: "acct-1", cipherID: "c-secret", field: .password),
+                password: "master-password"
+            )
+        }
+        try await Task.sleep(for: .milliseconds(20))
+        await h.session.lockAll()
+        await revealTask.value
+        #expect(revealedSecrets.isEmpty)
+    }
 }

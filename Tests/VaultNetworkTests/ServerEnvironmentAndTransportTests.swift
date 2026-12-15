@@ -445,6 +445,99 @@ struct ServerEnvironmentAndTransportTests {
             )
         }
     }
+
+    @Test("HTTPTransport.invalidateAndCancel() concurrent with perform/downloadToFile throws NetworkingError.cancelled without ObjC crash")
+    func invalidateAndCancelConcurrentWithPerformAndDownload() async throws {
+        let host = TestFixtures.uniqueHost()
+        StubURLProtocol.register(host: host) { _, _ in
+            .response(statusCode: 200, body: Data(repeating: 0x41, count: 64))
+        }
+        defer { StubURLProtocol.unregister(host: host) }
+
+        let transport = HTTPTransport(baseConfiguration: StubURLProtocol.makeStubSessionConfiguration())
+
+        let url = URL(string: "https://\(host)/api/ping")!
+        let destURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("http-invalidate-\(UUID().uuidString).bin")
+        FileManager.default.createFile(atPath: destURL.path, contents: nil)
+        defer { try? FileManager.default.removeItem(at: destURL) }
+
+        // Race invalidateAndCancel() against concurrent perform() and downloadToFile() calls.
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask {
+                transport.invalidateAndCancel()
+            }
+            for idx in 0..<16 {
+                group.addTask {
+                    if idx.isMultiple(of: 2) {
+                        _ = try? await transport.perform(URLRequest(url: url))
+                    } else {
+                        let tmp = FileManager.default.temporaryDirectory
+                            .appendingPathComponent("http-invalidate-\(idx)-\(UUID().uuidString).bin")
+                        FileManager.default.createFile(atPath: tmp.path, contents: nil)
+                        defer { try? FileManager.default.removeItem(at: tmp) }
+                        _ = try? await transport.downloadToFile(
+                            URLRequest(url: url),
+                            destinationURL: tmp,
+                            maximumResponseBytes: 1024
+                        )
+                    }
+                }
+            }
+        }
+
+        // After invalidation, subsequent perform(), uploadFile(), and downloadToFile() MUST throw `.cancelled`.
+        await #expect(throws: NetworkingError.cancelled) {
+            _ = try await transport.perform(URLRequest(url: url))
+        }
+        await #expect(throws: NetworkingError.cancelled) {
+            _ = try await transport.downloadToFile(
+                URLRequest(url: url),
+                destinationURL: destURL,
+                maximumResponseBytes: 1024
+            )
+        }
+        await #expect(throws: NetworkingError.cancelled) {
+            _ = try await transport.uploadFile(
+                URLRequest(url: url),
+                fileURL: destURL,
+                maximumResponseBytes: 1024
+            )
+        }
+    }
+
+    @Test("BitwardenAPIClient.parseRetryAfter rejects NaN, negative, and infinite numeric values")
+    func parseRetryAfterRejectsNonFiniteAndNegativeValues() {
+        let url = URL(string: "https://vault.example/api/sync")!
+        for invalid in ["NaN", "nan", "-5", "-0.1", "inf", "+inf", "-inf", "Infinity", "-Infinity"] {
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: 429,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Retry-After": invalid]
+            )!
+            #expect(
+                BitwardenAPIClient.parseRetryAfter(from: response) == nil,
+                "Expected nil for Retry-After=\(invalid)"
+            )
+        }
+
+        let zeroResponse = HTTPURLResponse(
+            url: url,
+            statusCode: 429,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Retry-After": "0"]
+        )!
+        #expect(BitwardenAPIClient.parseRetryAfter(from: zeroResponse) == 0)
+
+        let validResponse = HTTPURLResponse(
+            url: url,
+            statusCode: 429,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Retry-After": "2.5"]
+        )!
+        #expect(BitwardenAPIClient.parseRetryAfter(from: validResponse) == 2.5)
+    }
 }
 
 private final class DummyAuthChallengeSender: NSObject, URLAuthenticationChallengeSender {

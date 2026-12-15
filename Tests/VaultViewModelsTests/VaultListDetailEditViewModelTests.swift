@@ -849,4 +849,64 @@ struct ItemEditViewModelTests {
         #expect(vm.activeAttachmentID == nil)
         #expect(vm.cipher?.attachments.isEmpty == true)
     }
+
+    @Test("ItemEditViewModel re-submits modified patch after failed collection update while skipping identical retry")
+    func itemEditResubmitsModifiedPatchAfterFailedCollectionUpdate() async throws {
+        let mock = MockVaultCoreService()
+        let existingCipher = PlaintextCipher(
+            id: "org-item-1",
+            type: .login,
+            name: "Initial Name",
+            organizationID: "org-1",
+            collectionIDs: ["col-1"],
+            login: PlaintextLogin(username: "alice", password: "pw1")
+        )
+        await mock.setCipherDetail(existingCipher, id: "org-item-1")
+
+        final class CollectionFailureBox: @unchecked Sendable {
+            var remainingFailures = 2
+        }
+        let failureBox = CollectionFailureBox()
+        await mock.setUpdateCipherCollectionsHandler { accountID, cipherID, collectionIDs, _ in
+            if failureBox.remainingFailures > 0 {
+                failureBox.remainingFailures -= 1
+                throw VaultCoreError.storage("Simulated collection update failure")
+            }
+            return CipherSummary(
+                id: cipherID,
+                accountID: accountID,
+                type: .login,
+                name: "Modified Again",
+                organizationID: "org-1",
+                collectionIDs: collectionIDs,
+                revisionDate: Date()
+            )
+        }
+
+        var draft = CipherEditDraft(redacting: existingCipher, id: "org-item-1")
+        draft.baseVersion = Data([0x01, 0x02, 0x03, 0x04])
+        let vm = ItemEditViewModel(core: mock, existing: draft)
+
+        // 1. Edit name and collection -> patchCipher succeeds, updateCipherCollections fails.
+        vm.name = "First Edit"
+        vm.selectedCollectionIDs = ["col-2"]
+        await #expect(throws: Error.self) {
+            _ = try await vm.save(accountID: "acct-1")
+        }
+        #expect(await mock.patchedCiphers.count == 1)
+        #expect(await mock.patchedCiphers.last?.name == "First Edit")
+
+        // 2. Retry WITHOUT modifying fields -> skips redundant patchCipher, retries collection update (still fails).
+        await #expect(throws: Error.self) {
+            _ = try await vm.save(accountID: "acct-1")
+        }
+        #expect(await mock.patchedCiphers.count == 1)
+
+        // 3. Modify name again and save -> MUST call patchCipher with new name and then update collections.
+        vm.name = "Modified Again"
+        let saved = try await vm.save(accountID: "acct-1")
+        #expect(await mock.patchedCiphers.count == 2)
+        #expect(await mock.patchedCiphers.last?.name == "Modified Again")
+        #expect(saved.collectionIDs == ["col-2"])
+    }
 }

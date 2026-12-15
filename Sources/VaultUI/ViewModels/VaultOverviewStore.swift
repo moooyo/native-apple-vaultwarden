@@ -86,14 +86,12 @@ public final class VaultOverviewStore {
             guard let self else { return }
             switch event {
             case .vaultContentInvalidated(let accountID, _):
-                if self.loadedAccountID == nil || self.loadedAccountID == accountID {
+                if self.loadedAccountID == accountID || self.inFlightAccountID == accountID {
                     _ = self.startFetchTask(accountID: accountID)
                 }
             case .session(.locked(let accountID)),
                  .session(.signedOut(let accountID)):
-                if self.loadedAccountID == nil
-                    || self.loadedAccountID == accountID
-                    || self.inFlightAccountID == accountID {
+                if self.loadedAccountID == accountID || self.inFlightAccountID == accountID {
                     self.clear()
                 }
             default:

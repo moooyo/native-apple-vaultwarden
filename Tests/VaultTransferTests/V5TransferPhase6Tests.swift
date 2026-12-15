@@ -295,4 +295,35 @@ struct V5TransferPhase6Tests {
         #expect(imported.ciphers.count == 3)
         #expect(imported.ciphers.first?.name == "GitHub \"Main\"")
     }
+
+    @Test("StreamingBitwardenJSONExportWriter enforces caller maxBytes against final encrypted output size")
+    func streamingEncryptedJSONEnforcesCallerMaxBytesOnFinalCiphertext() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("openvault-streaming-enc-cap-\(UUID().uuidString.lowercased())", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let folders = [PlaintextFolder(id: "f-1", name: "Secret Folder")]
+        let cipher = PlaintextCipher(
+            id: "c-1",
+            type: .secureNote,
+            name: "Bounded Note",
+            notes: String(repeating: "x", count: 200),
+            folderID: "f-1",
+            secureNote: PlaintextSecureNote(type: .generic)
+        )
+
+        // Plaintext JSON is ~350 bytes, while PasswordProtectedExport encrypted envelope exceeds 600 bytes.
+        // Passing maxBytes: 500 lets plaintext stage succeed, then MUST fail with .fileTooLarge on final ciphertext.
+        let writer = try StreamingBitwardenJSONExportWriter(
+            directoryURL: tempDir,
+            folders: folders,
+            mode: .encrypted(password: "strong-pass!", kdf: .pbkdf2(iterations: 100_000)),
+            maxBytes: 500
+        )
+        try writer.append(cipher)
+        #expect(throws: TransferError.fileTooLarge) {
+            _ = try writer.finish()
+        }
+    }
 }
