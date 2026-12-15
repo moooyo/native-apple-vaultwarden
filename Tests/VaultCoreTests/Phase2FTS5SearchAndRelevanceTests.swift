@@ -631,7 +631,7 @@ struct Phase2FTS5SearchAndRelevanceTests {
             cfg.protocolClasses = [VaultCoreStubURLProtocol.self]
             return BitwardenAPIClient(
                 environment: env,
-                transport: HTTPTransport(pinnedSPKISHA256: env.pinnedSPKISHA256, baseConfiguration: cfg),
+                transport: HTTPTransport(environment: env, baseConfiguration: cfg),
                 authMiddleware: auth
             )
         }

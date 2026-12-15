@@ -41,7 +41,6 @@ extension VaultContainer {
         await sshAgentController.clearApprovals(accountID: accountID)
         try await engine.networkConfigGate.run { [self] in
             await sessionTokenStore.clearAccount(accountID: accountID)
-            await clearHomelabPublicConfigOnSignOut(accountID: accountID)
         }
         try? await autoFillLease.revokeIfMatching(accountID: accountID)
         await resetAutoFillAccessModeOnSignOut(for: accountID)
@@ -52,9 +51,8 @@ extension VaultContainer {
                     guard try db.removeSession(accountID: accountID) else { throw VaultStorageError.notFound }
                     try db.clearPublishedCredentialIdentities(accountID: accountID)
                     try db.deleteAccount(id: accountID)
-                    let prefs = try db.prepareWrite("DELETE FROM app_preference WHERE key IN (?, ?);")
+                    let prefs = try db.prepareWrite("DELETE FROM app_preference WHERE key = ?;")
                     try prefs.bind(Self.autoFillAccessModePreferenceKey(for: accountID), at: 1)
-                    try prefs.bind(Self.homelabConfigPreferenceKey(for: accountID), at: 2)
                     try prefs.stepDone()
                 }
                 await database.clearCommittedRevision(accountID: accountID)

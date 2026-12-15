@@ -20,7 +20,6 @@ public struct DenyAllSSHApprovalPrompter: SSHApprovalPrompter {
 /// Static runtime configuration for `VaultContainer`.
 public struct VaultContainerConfiguration: Sendable {
     public let deviceMetadata: DeviceMetadata
-    public let pinnedSPKISHA256: Set<Data>
     public let allowLoopbackHTTPPort: Int?
     public let sshAgentSocketPath: String
     public let sshAgentCompatSocketPath: String?
@@ -32,7 +31,6 @@ public struct VaultContainerConfiguration: Sendable {
 
     public init(
         deviceMetadata: DeviceMetadata = VaultContainerConfiguration.defaultDeviceMetadata(),
-        pinnedSPKISHA256: Set<Data> = [],
         allowLoopbackHTTPPort: Int? = nil,
         sshAgentSocketPath: String = VaultContainerConfiguration.defaultSSHAgentSocketPath(),
         sshAgentCompatSocketPath: String? = nil,
@@ -43,7 +41,6 @@ public struct VaultContainerConfiguration: Sendable {
         projectionDebounceDelay: Duration = .zero
     ) {
         self.deviceMetadata = deviceMetadata
-        self.pinnedSPKISHA256 = pinnedSPKISHA256
         self.allowLoopbackHTTPPort = allowLoopbackHTTPPort
         self.sshAgentSocketPath = sshAgentSocketPath
         self.sshAgentCompatSocketPath = sshAgentCompatSocketPath
@@ -116,7 +113,6 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
     let twoFactorService: TwoFactorService
     let deviceApprovalService: DeviceApprovalService
     let sendService: SendService
-    let transferService: TransferService
 
     // MARK: - Registry & Event Stream
 
@@ -284,11 +280,6 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
             keyring: keyring,
             computePool: self.computePool,
             maximumSendFileBytes: configuration.maximumSendFileBytes
-        )
-        self.transferService = TransferService(
-            database: database,
-            keyring: keyring,
-            computePool: self.computePool
         )
     }
 
@@ -478,44 +469,24 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
         }
     }
 
-    // MARK: - Homelab Per-Account Networking Configuration
+    // MARK: - Per-Account Custom HTTP Headers (e.g. Cloudflare Access)
 
-    struct StoredHomelabPublicConfig: Codable, Sendable, Equatable {
-        var version: UUID?
-        var alternateSlot = false
-        var requiresSecrets = false
-        var pinnedSPKISHA256: [String]
-        var customRootCADER: [Data]
-    }
-
-    static let homelabConfigPreferenceKeyPrefix = "homelabNetworkConfig."
-
-    static func homelabConfigPreferenceKey(for accountID: String) -> String {
-        "\(homelabConfigPreferenceKeyPrefix)\(accountID)"
-    }
-
-    /// Returns the redacted per-account Homelab networking configuration for UI display
-    /// (sensitive custom HTTP header values and mTLS PKCS#12 credentials remain strictly inside
-    /// Core's private Keychain).
+    /// Returns the redacted per-account custom HTTP header names for UI display
+    /// (header values remain strictly inside Core's private Keychain).
     public func homelabNetworkConfig(accountID: String) async throws -> HomelabNetworkConfig {
         _ = try await requireAccountRow(accountID: accountID)
-        let (publicConfig, secrets) = try await activeNetworkConfig(accountID: accountID)
+        let secrets = (try await sessionTokenStore.homelabSecrets(accountID: accountID)) ?? HomelabSecretBundle()
         return HomelabNetworkConfig(
-            pinnedSPKISHA256: publicConfig.pinnedSPKISHA256,
-            customRootCADER: publicConfig.customRootCADER,
-            customHeaderNames: secrets.customHeaders.keys.sorted(),
-            hasClientCertificate: secrets.clientCertificatePKCS12 != nil
+            customHeaderNames: secrets.customHeaders.keys.sorted()
         )
     }
 
-    /// Validates, persists, and live-applies per-account Homelab networking settings, storing
-    /// non-secret endpoints/CA certs/pins in SQLCipher and sensitive headers/mTLS PKCS#12 strictly
-    /// in Core's private Keychain, then recycling the account's cached network clients.
+    /// Validates, persists, and live-applies per-account custom HTTP headers in Core's private
+    /// Keychain, then recycles the account's cached network clients.
     public func updateHomelabNetworkConfig(
         accountID: String,
         patch: HomelabNetworkConfigPatch
     ) async throws -> HomelabNetworkConfig {
-        // A patch queued behind a relocation must not inherit the new session.
         let session = try await requireSessionRow(accountID: accountID)
         return try await sessionRegistry.withEngine(for: accountID, createIfMissing: true) { runtime in
             try await runtime.networkConfigGate.run { [self] in
@@ -535,25 +506,7 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
             throw VaultCoreError.invalidInput("Account is missing a server URL.")
         }
 
-        let (previous, existingSecrets) = try await activeNetworkConfig(accountID: accountID)
-        var publicConfig = previous
-        publicConfig.version = UUID()
-        publicConfig.alternateSlot = previous.version != nil && !previous.alternateSlot
-
-        if let nextPins = patch.pinnedSPKISHA256 {
-            let cleaned = nextPins
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
-            let decodedPins = ServerEnvironment.decodeSPKIPins(Set(cleaned))
-            if cleaned.count != decodedPins.count {
-                throw VaultCoreError.invalidInput("One or more SPKI SHA-256 certificate pins are invalid.")
-            }
-            publicConfig.pinnedSPKISHA256 = decodedPins.map { $0.base64EncodedString() }.sorted()
-        }
-        if let nextCAs = patch.customRootCADER {
-            publicConfig.customRootCADER = nextCAs.filter { !$0.isEmpty }
-        }
-
+        let existingSecrets = (try await sessionTokenStore.homelabSecrets(accountID: accountID)) ?? HomelabSecretBundle()
         let nextHeaders: [String: String]
         if let patchedHeaders = patch.customHeaders {
             var sanitized: [String: String] = [:]
@@ -572,112 +525,24 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
             nextHeaders = existingSecrets.customHeaders
         }
 
-        let nextP12: Data? = if let patchedP12 = patch.clientCertificatePKCS12 {
-            patchedP12.flatMap { $0.isEmpty ? nil : $0 }
-        } else {
-            existingSecrets.clientCertificatePKCS12
-        }
-        let nextP12Password: String? = if let patchedPass = patch.clientCertificatePassword {
-            patchedPass.flatMap { $0.isEmpty ? nil : $0 }
-        } else if nextP12 == nil {
-            nil
-        } else {
-            existingSecrets.clientCertificatePassword
-        }
-
-        let nextSecrets = HomelabSecretBundle(
-            version: publicConfig.version,
-            customHeaders: nextHeaders,
-            clientCertificatePKCS12: nextP12,
-            clientCertificatePassword: nextP12Password
-        )
+        let nextSecrets = HomelabSecretBundle(customHeaders: nextHeaders)
 
         // Validate the assembled ServerEnvironment BEFORE persisting anything.
         _ = try makeServerEnvironment(
             serverURL: serverURL,
             identityURL: accountRow.identityURL,
             apiURL: accountRow.apiURL,
-            pinnedSPKISHA256Strings: publicConfig.pinnedSPKISHA256,
-            customRootCADER: publicConfig.customRootCADER,
-            customHeaders: nextSecrets.customHeaders,
-            clientCertificatePKCS12: nextSecrets.clientCertificatePKCS12,
-            clientCertificatePassword: nextSecrets.clientCertificatePassword
+            customHeaders: nextSecrets.customHeaders
         )
 
-        publicConfig.requiresSecrets = !nextSecrets.isEmpty
-        try await persistHomelabConfig(
-            accountID: accountID, sessionID: session.sessionID,
-            publicConfig: publicConfig,
-            secrets: nextSecrets
-        )
+        try await sessionTokenStore.setHomelabSecrets(nextSecrets.isEmpty ? nil : nextSecrets, accountID: accountID)
 
         // Recycle cached network clients.
         await runtime.invalidateNetworkClients()
 
         return HomelabNetworkConfig(
-            pinnedSPKISHA256: publicConfig.pinnedSPKISHA256,
-            customRootCADER: publicConfig.customRootCADER,
-            customHeaderNames: nextSecrets.customHeaders.keys.sorted(),
-            hasClientCertificate: nextSecrets.clientCertificatePKCS12 != nil
+            customHeaderNames: nextSecrets.customHeaders.keys.sorted()
         )
-    }
-
-    func clearHomelabPublicConfigOnSignOut(accountID: String) async {
-        let key = Self.homelabConfigPreferenceKey(for: accountID)
-        let empty = StoredHomelabPublicConfig(
-            pinnedSPKISHA256: [],
-            customRootCADER: []
-        )
-        if let data = try? JSONEncoder().encode(empty),
-           let json = String(data: data, encoding: .utf8) {
-            try? await database.setPreferenceJSON(json, forKey: key, at: now())
-        }
-    }
-
-    private func activeNetworkConfig(
-        accountID: String
-    ) async throws -> (StoredHomelabPublicConfig, HomelabSecretBundle) {
-        let key = Self.homelabConfigPreferenceKey(for: accountID)
-        guard let raw = try await database.preferenceJSON(forKey: key) else {
-            return (StoredHomelabPublicConfig(pinnedSPKISHA256: [], customRootCADER: []), HomelabSecretBundle())
-        }
-        let config = try JSONDecoder().decode(StoredHomelabPublicConfig.self, from: Data(raw.utf8))
-        guard config.requiresSecrets else { return (config, HomelabSecretBundle()) }
-        let slot = config.alternateSlot ? accountID + ":network-alt" : accountID
-        guard let version = config.version, let secrets = try await sessionTokenStore.homelabSecrets(accountID: slot),
-              secrets.version == version, !secrets.isEmpty else {
-            throw VaultCoreError.storage("The active network settings could not be loaded.")
-        }
-        return (config, secrets)
-    }
-
-    /// Two bounded Keychain slots. An interruption before the SQL pointer switch leaves
-    /// the previous pair active; after it, only the newly verified version can be read.
-    private func persistHomelabConfig(
-        accountID: String, sessionID: UUID, publicConfig: StoredHomelabPublicConfig, secrets: HomelabSecretBundle
-    ) async throws {
-        let key = Self.homelabConfigPreferenceKey(for: accountID)
-        let json = String(decoding: try JSONEncoder().encode(publicConfig), as: UTF8.self)
-        let slot = publicConfig.alternateSlot ? accountID + ":network-alt" : accountID
-        let previous = publicConfig.alternateSlot ? accountID : accountID + ":network-alt"
-        let staged = secrets.isEmpty ? nil : secrets
-        try await sessionTokenStore.setHomelabSecrets(staged, accountID: slot)
-        do {
-            guard try await sessionTokenStore.homelabSecrets(accountID: slot) == staged else {
-                throw VaultCoreError.storage("Could not verify staged network settings.")
-            }
-            let date = now()
-            try await database.inTransaction { db in
-                guard try db.session(accountID: accountID)?.sessionID == sessionID else {
-                    throw VaultCoreError.notAuthenticated
-                }
-                try db.setPreferenceJSON(json, forKey: key, at: date)
-            }
-        } catch {
-            try? await sessionTokenStore.setHomelabSecrets(nil, accountID: slot)
-            throw VaultCoreError.map(error)
-        }
-        try? await sessionTokenStore.setHomelabSecrets(nil, accountID: previous)
     }
 
     // MARK: - Shared Account & Client Resolution Helpers
@@ -686,11 +551,7 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
         serverURL: String,
         identityURL: String? = nil,
         apiURL: String? = nil,
-        pinnedSPKISHA256Strings: [String] = [],
-        customRootCADER: [Data] = [],
-        customHeaders: [String: String] = [:],
-        clientCertificatePKCS12: Data? = nil,
-        clientCertificatePassword: String? = nil
+        customHeaders: [String: String] = [:]
     ) throws -> ServerEnvironment {
         let trimmedBase = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedBase.isEmpty, let base = URL(string: trimmedBase) else {
@@ -710,26 +571,13 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
         let parsedIdentity = try parseOptionalURL(identityURL, label: "identity URL")
         let parsedAPI = try parseOptionalURL(apiURL, label: "API URL")
 
-        var combinedPins = configuration.pinnedSPKISHA256
-        if !pinnedSPKISHA256Strings.isEmpty {
-            let decoded = ServerEnvironment.decodeSPKIPins(Set(pinnedSPKISHA256Strings))
-            if decoded.count != Set(pinnedSPKISHA256Strings.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }).count {
-                throw VaultCoreError.invalidInput("One or more SPKI SHA-256 certificate pins are invalid.")
-            }
-            combinedPins.formUnion(decoded)
-        }
-
         do {
             return try ServerEnvironment(
                 baseURL: base,
                 identityURL: parsedIdentity,
                 apiURL: parsedAPI,
-                pinnedSPKISHA256: combinedPins,
                 allowLoopbackHTTPPort: configuration.allowLoopbackHTTPPort,
-                customHeaders: customHeaders,
-                customRootCADER: customRootCADER,
-                clientCertificatePKCS12: clientCertificatePKCS12,
-                clientCertificatePassword: clientCertificatePassword
+                customHeaders: customHeaders
             )
         } catch {
             throw VaultCoreError.map(error)
@@ -740,7 +588,7 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
         guard let serverURL = accountRow.serverURL, !serverURL.isEmpty else {
             throw VaultCoreError.invalidInput("Account is missing a server URL.")
         }
-        let (publicConfig, secrets) = try await activeNetworkConfig(accountID: accountRow.id)
+        let secrets = (try await sessionTokenStore.homelabSecrets(accountID: accountRow.id)) ?? HomelabSecretBundle()
         guard let current = try await database.account(id: accountRow.id),
               current.serverURL == accountRow.serverURL, current.identityURL == accountRow.identityURL,
               current.apiURL == accountRow.apiURL else { throw VaultCoreError.notAuthenticated }
@@ -748,11 +596,7 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
             serverURL: serverURL,
             identityURL: accountRow.identityURL,
             apiURL: accountRow.apiURL,
-            pinnedSPKISHA256Strings: publicConfig.pinnedSPKISHA256,
-            customRootCADER: publicConfig.customRootCADER,
-            customHeaders: secrets.customHeaders,
-            clientCertificatePKCS12: secrets.clientCertificatePKCS12,
-            clientCertificatePassword: secrets.clientCertificatePassword
+            customHeaders: secrets.customHeaders
         )
     }
 
@@ -892,4 +736,4 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
     }
 }
 
-extension VaultHub: TransferHostDelegate, SSHAgentHostDelegate {}
+extension VaultHub: SSHAgentHostDelegate {}

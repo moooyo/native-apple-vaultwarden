@@ -474,11 +474,8 @@ struct Phase2DecompositionViewModelTests {
 
     // MARK: - 7. HomelabNetworkViewModel Pre-Login & Post-Login
 
-    @Test("HomelabNetworkViewModel parses pins/headers/endpoints and supports pre-login and post-login flows")
+    @Test("HomelabNetworkViewModel parses headers/endpoints and supports pre-login and post-login flows")
     func homelabNetworkViewModelPreAndPostLogin() async throws {
-        #expect(
-            HomelabNetworkViewModel.parseSPKIPins("  pinA , pinB \n pinC \n\n") == ["pinA", "pinB", "pinC"]
-        )
         #expect(
             HomelabNetworkViewModel.parseCustomHeaders(
                 "CF-Access-Client-Id: id-1\nX-Custom: a:b:c\nMalformedLine\n:missingKey"
@@ -492,29 +489,19 @@ struct Phase2DecompositionViewModelTests {
 
         // Pre-login staged flow
         let preLogin = HomelabNetworkViewModel(core: nil)
-        let caData = Data([0x30, 0x82, 0x01])
-        let p12Data = Data([0x30, 0x82, 0x02])
         preLogin.applyHomelabNetworkConfiguration(
             identityURL: " https://id.homelab.test ",
             apiURL: " https://api.homelab.test ",
             patch: HomelabNetworkConfigPatch(
-                pinnedSPKISHA256: ["pin-1"],
-                customRootCADER: [caData],
-                customHeaders: ["CF-Access-Client-Id": "secret-val"],
-                clientCertificatePKCS12: .some(p12Data),
-                clientCertificatePassword: .some("p12-pass")
+                customHeaders: ["CF-Access-Client-Id": "secret-val"]
             )
         )
         #expect(preLogin.hasCustomNetworkConfiguration == true)
         #expect(preLogin.stagedNetworkConfig.customHeaderNames == ["CF-Access-Client-Id"])
-        #expect(preLogin.stagedNetworkConfig.hasClientCertificate == true)
         #expect(preLogin.customHeadersText.isEmpty)
 
         let patch = preLogin.effectiveHomelabConfigPatch()
-        #expect(patch?.pinnedSPKISHA256 == ["pin-1"])
         #expect(patch?.customHeaders == ["CF-Access-Client-Id": "secret-val"])
-        #expect(patch?.clientCertificatePKCS12 == .some(p12Data))
-        #expect(patch?.clientCertificatePassword == .some("p12-pass"))
 
         preLogin.clearHomelabNetworkConfiguration()
         #expect(preLogin.hasCustomNetworkConfiguration == false)
@@ -526,11 +513,9 @@ struct Phase2DecompositionViewModelTests {
         let updated = try await postLogin.updateHomelabConfig(
             accountID: "acct-1",
             patch: HomelabNetworkConfigPatch(
-                pinnedSPKISHA256: ["pin-live"],
                 customHeaders: ["X-Edge-Auth": "edge-secret"]
             )
         )
-        #expect(updated.pinnedSPKISHA256 == ["pin-live"])
         #expect(updated.customHeaderNames == ["X-Edge-Auth"])
         #expect(postLogin.homelabConfig == updated)
 
@@ -538,7 +523,7 @@ struct Phase2DecompositionViewModelTests {
         #expect(postLogin.homelabConfig.hasCustomConfiguration == false)
 
         await postLogin.loadHomelabConfig(accountID: "acct-1")
-        #expect(postLogin.homelabConfig.pinnedSPKISHA256 == ["pin-live"])
+        #expect(postLogin.homelabConfig.customHeaderNames == ["X-Edge-Auth"])
     }
 
     // MARK: - 8. DeviceLoginController
@@ -732,9 +717,9 @@ struct Phase2DecompositionViewModelTests {
         await mock.setHomelabNetworkConfigHandler { accountID in
             if accountID == "acct-slow" {
                 try await Task.sleep(for: .milliseconds(90))
-                return HomelabNetworkConfig(pinnedSPKISHA256: ["pin-slow"])
+                return HomelabNetworkConfig(customHeaderNames: ["X-Slow"])
             }
-            return HomelabNetworkConfig(pinnedSPKISHA256: ["pin-fast"])
+            return HomelabNetworkConfig(customHeaderNames: ["X-Fast"])
         }
 
         let settings = SettingsViewModel(core: mock, preferences: InMemoryPreferencesStore())
@@ -743,11 +728,11 @@ struct Phase2DecompositionViewModelTests {
         }
         try await Task.sleep(for: .milliseconds(20))
         await settings.loadHomelabConfig(accountID: "acct-fast")
-        #expect(settings.homelabConfig.pinnedSPKISHA256 == ["pin-fast"])
+        #expect(settings.homelabConfig.customHeaderNames == ["X-Fast"])
 
         // When the older slow load finishes, it must NOT overwrite acct-fast's config.
         await slowTask.value
-        #expect(settings.homelabConfig.pinnedSPKISHA256 == ["pin-fast"])
+        #expect(settings.homelabConfig.customHeaderNames == ["X-Fast"])
 
         // Clearing transient session state must reset loaded homelab config too.
         settings.clearTransientSessionState()

@@ -1,5 +1,6 @@
 @preconcurrency import AuthenticationServices
 import Foundation
+import os
 import VaultPrimitives
 import VaultAutoFillEngine
 
@@ -82,6 +83,39 @@ final class AutoFillCredentialUpdateCoordinator {
         let env = host.environment
         let timeout = Self.writeTimeout
 
+        #if os(iOS)
+        // On iOS extensions, `beginActivity` does not extend process suspension lifetime;
+        // `performExpiringActivity(withReason:using:)` requests kernel background execution time
+        // and notifies us with `expired == true` if iOS reclaims the extension.
+        let taskHolder = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
+        let semaphore = DispatchSemaphore(value: 0)
+        ProcessInfo.processInfo.performExpiringActivity(
+            withReason: "Enqueue OpenVault AutoFill credential update report"
+        ) { expired in
+            if expired {
+                taskHolder.withLock { $0?.cancel() }
+                semaphore.signal()
+                return
+            }
+
+            let workTask = Task.detached(priority: .userInitiated) {
+                defer { semaphore.signal() }
+                await withTaskGroup(of: Void.self) { group in
+                    group.addTask(priority: .userInitiated) {
+                        await Self.writeCredentialUpdateReport(event: event, environment: env)
+                    }
+                    group.addTask(priority: .utility) {
+                        try? await Task.sleep(for: timeout)
+                    }
+                    _ = await group.next()
+                    group.cancelAll()
+                }
+            }
+            taskHolder.withLock { $0 = workTask }
+            _ = semaphore.wait(timeout: .now() + .milliseconds(2700))
+            workTask.cancel()
+        }
+        #else
         Task.detached(priority: .userInitiated) {
             let token = ProcessInfo.processInfo.beginActivity(
                 options: .userInitiated,
@@ -110,6 +144,7 @@ final class AutoFillCredentialUpdateCoordinator {
                 endActivityOnce()
             }
         }
+        #endif
     }
 
     private nonisolated static func writeCredentialUpdateReport(
@@ -196,16 +231,26 @@ final class AutoFillCredentialUpdateCoordinator {
             }
         }
 
+        guard let serviceIdentifier else {
+            return []
+        }
+
         var rawIdentities = await store.credentialIdentities(
             forService: serviceIdentifier,
             credentialIdentityTypes: types
         )
-        // Password identities with custom ports/paths may be stored as `.URL` service
-        // identifiers rather than `.domain`, so fall back to a type-scoped query when
-        // the domain-scoped lookup returns empty.
-        if rawIdentities.isEmpty, serviceIdentifier != nil, !Task.isCancelled {
+        // Password identities with explicit schemes/ports may be registered under a `.URL`
+        // service identifier rather than `.domain`; check the bounded HTTPS URL variant
+        // instead of loading every credential in the OS store into extension RAM.
+        if rawIdentities.isEmpty,
+           types == .password,
+           !Task.isCancelled {
+            let urlServiceIdentifier = ASCredentialServiceIdentifier(
+                identifier: "https://\(serviceIdentifier.identifier)",
+                type: .URL
+            )
             rawIdentities = await store.credentialIdentities(
-                forService: nil,
+                forService: urlServiceIdentifier,
                 credentialIdentityTypes: types
             )
         }

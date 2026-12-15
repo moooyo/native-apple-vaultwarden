@@ -212,7 +212,7 @@ enum MacReviewApp {
         Usage: OpenVault-MacReview [options]
           --output-dir <DIR>     Directory for light/, dark/, and manifest.json output
           --check-interactions   Run behavioral, clipboard, ViewModel, and localization checks
-          --capture-boards       Capture all 13 macOS design boards in Light and Dark appearance
+          --capture-boards       Capture all macOS design boards in Light and Dark appearance
           --check-all            Run both interaction checks and board captures (default)
           -h, --help             Show this help text
         """)

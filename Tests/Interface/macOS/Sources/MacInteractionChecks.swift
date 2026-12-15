@@ -269,35 +269,7 @@ final class MacInteractionChecks {
         _ = try await syncModel.sync(accountID: accountID, forceFullSync: true)
         try require(syncModel.statusReport.headline == .upToDate, "Expected clean sync status after full sync.")
 
-        // 8. TransferViewModel: master-password-gated export.
-        let transferModel = TransferViewModel(core: core)
-        transferModel.selectedExportFormat = .bitwardenJSON
-        transferModel.exportMasterPassword = ""
-        do {
-            _ = try await transferModel.exportVaultToFile(accountID: accountID)
-            throw CheckAssertionFailure(message: "Export with empty master password must throw.")
-        } catch is CheckAssertionFailure {
-            throw CheckAssertionFailure(message: "Export with empty master password must throw.")
-        } catch {
-            // Expected
-        }
-
-        transferModel.exportMasterPassword = "wrong"
-        do {
-            _ = try await transferModel.exportVaultToFile(accountID: accountID)
-            throw CheckAssertionFailure(message: "Export with wrong master password must throw.")
-        } catch let coreError as VaultCoreError {
-            try require(coreError == .invalidCredentials, "Expected invalidCredentials on wrong export master password.")
-        }
-        try require(transferModel.exportMasterPassword.isEmpty, "exportMasterPassword must clear after failed export.")
-
-        transferModel.exportMasterPassword = InterfaceFixtureCore.demoPassword
-        let exported = try await transferModel.exportVaultToFile(accountID: accountID)
-        defer { transferModel.releaseExportFile(exported) }
-        try require(exported.byteCount > 0, "Expected non-empty JSON export file.")
-        try require(transferModel.exportMasterPassword.isEmpty, "exportMasterPassword must clear after export.")
-
-        return "Verified session/login/unlock/list/detail/edit/sync/transfer flows (\(exported.byteCount) B export)."
+        return "Verified session/login/unlock/list/detail/edit/sync flows."
     }
 
     // MARK: - Check 3: Localization Bundles
@@ -310,7 +282,7 @@ final class MacInteractionChecks {
             ("Copy", "Copy", "拷贝"),
             ("Undo", "Undo", "撤销"),
             ("Settings", "Settings", "设置"),
-            ("Import & Export", "Import & Export", "导入与导出"),
+            ("Generator", "Generator", "生成器"),
             ("Sync Status", "Sync Status", "同步状态"),
             ("Sign In", "Sign In", "登录"),
         ]

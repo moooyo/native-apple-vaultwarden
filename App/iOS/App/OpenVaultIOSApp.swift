@@ -281,7 +281,6 @@ private struct IOSRootView: View {
                   let overviewStore = root.overviewStore,
                   let settingsModel = root.settingsModel,
                   let generatorModel = root.generatorModel,
-                  let transferModel = root.transferModel,
                   let syncModel = root.syncModel {
             IOSSessionRouterView(
                 root: root,
@@ -291,7 +290,6 @@ private struct IOSRootView: View {
                 overviewStore: overviewStore,
                 settingsModel: settingsModel,
                 generatorModel: generatorModel,
-                transferModel: transferModel,
                 syncModel: syncModel
             )
         } else {
@@ -351,7 +349,6 @@ private struct IOSSessionRouterView: View {
     let overviewStore: VaultOverviewStore
     let settingsModel: SettingsViewModel
     let generatorModel: GeneratorViewModel
-    let transferModel: TransferViewModel
     let syncModel: SyncStatusViewModel
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -368,7 +365,6 @@ private struct IOSSessionRouterView: View {
         overviewStore: VaultOverviewStore,
         settingsModel: SettingsViewModel,
         generatorModel: GeneratorViewModel,
-        transferModel: TransferViewModel,
         syncModel: SyncStatusViewModel
     ) {
         self.root = root
@@ -378,7 +374,6 @@ private struct IOSSessionRouterView: View {
         self.overviewStore = overviewStore
         self.settingsModel = settingsModel
         self.generatorModel = generatorModel
-        self.transferModel = transferModel
         self.syncModel = syncModel
     }
 
@@ -444,7 +439,6 @@ private struct IOSSessionRouterView: View {
                     overviewStore: overviewStore,
                     settingsModel: settingsModel,
                     generatorModel: generatorModel,
-                    transferModel: transferModel,
                     syncModel: syncModel
                 )
                 .id(sessionModel.contentGeneration)

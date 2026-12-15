@@ -163,15 +163,6 @@ private actor Phase7SyncMockCore: VaultCoreServicing {
     }
     func deleteSend(accountID: String, sendID: String) async throws { try await base.deleteSend(accountID: accountID, sendID: sendID) }
 
-    func previewImport(accountID: String, data: Data, format: TransferImportFormat, password: String?, destinationFolderID: String?) async throws -> TransferImportPreview {
-        try await base.previewImport(accountID: accountID, data: data, format: format, password: password, destinationFolderID: destinationFolderID)
-    }
-    func importVault(accountID: String, data: Data, format: TransferImportFormat, password: String?, destinationFolderID: String?) async throws -> TransferImportSummary {
-        try await base.importVault(accountID: accountID, data: data, format: format, password: password, destinationFolderID: destinationFolderID)
-    }
-    func exportVaultToFile(accountID: String, masterPassword: String, format: TransferExportFormat, exportPassword: String?) async throws -> TransferExportFile {
-        try await base.exportVaultToFile(accountID: accountID, masterPassword: masterPassword, format: format, exportPassword: exportPassword)
-    }
     func generatorHistory(accountID: String) async throws -> [GeneratorHistoryItem] { try await base.generatorHistory(accountID: accountID) }
     func recordGeneratedSecret(accountID: String, value: String) async throws { try await base.recordGeneratedSecret(accountID: accountID, value: value) }
     func clearGeneratorHistory(accountID: String) async throws { try await base.clearGeneratorHistory(accountID: accountID) }

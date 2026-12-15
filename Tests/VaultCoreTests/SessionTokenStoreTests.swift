@@ -41,10 +41,19 @@ struct SessionTokenStoreTests {
         #expect(try await store.rotateRefreshToken("rt-a-2", accountID: "acct-a", sessionID: sessionA, expectedToken: "rt-a-1") == true)
         #expect(try await store.refreshToken(accountID: "acct-a", sessionID: sessionA) == "rt-a-2")
 
-        // Remembered device round-trips and clears cleanly on sign-out.
+        // Remembered device and custom-header Homelab secrets round-trip in private Keychain and clear on sign-out.
+        let bundle = HomelabSecretBundle(customHeaders: ["CF-Access-Client-Id": "cf-id-1"])
+        try await store.setHomelabSecrets(bundle, accountID: "acct-a")
+        #expect(sharedItemStore.rawValue(
+            account: OpenVaultConstants.KeychainAccount.homelabSecrets(accountID: "acct-a"),
+            accessGroup: "shared.autofill.group"
+        ) == nil)
+        #expect(try await store.homelabSecrets(accountID: "acct-a") == bundle)
         #expect(try await store.rememberedDevice(accountID: "acct-a") == "dev-a-1")
+
         await store.clearAccount(accountID: "acct-a")
         #expect(try await store.refreshToken(accountID: "acct-a", sessionID: sessionA) == nil)
         #expect(try await store.rememberedDevice(accountID: "acct-a") == nil)
+        #expect(try await store.homelabSecrets(accountID: "acct-a") == nil)
     }
 }

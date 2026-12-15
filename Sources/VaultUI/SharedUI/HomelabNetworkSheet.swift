@@ -1,17 +1,14 @@
 import SwiftUI
-import UniformTypeIdentifiers
 import VaultCoreAPI
 import VaultPrimitives
 
-/// Shared sheet for inspecting and updating Homelab networking overrides
-/// (`identityURL` and `apiURL` before first login, plus
-/// SPKI SHA-256 certificate pins, custom Root CA DER/PEM certificates, custom HTTP headers,
-/// and mTLS PKCS#12 client certificates).
+/// Shared sheet for inspecting and updating custom server endpoints (`identityURL` and `apiURL`
+/// before first login) and custom HTTP headers (such as Cloudflare Access service tokens).
 ///
-/// Security: Existing custom HTTP header values and mTLS PKCS#12 credentials are never displayed
-/// back into the UI layer. Only header names and certificate presence are rendered; replacing them
-/// writes directly through `VaultCoreServicing` (for signed-in accounts) or private non-observable
-/// storage on `LoginViewModel` (for first login).
+/// Security: Existing custom HTTP header values are never displayed back into the UI layer.
+/// Only header names are rendered; replacing them writes directly through `VaultCoreServicing`
+/// (for signed-in accounts) or private non-observable storage on `HomelabNetworkViewModel`
+/// (for first login).
 struct HomelabNetworkSheet: View {
     @Environment(\.locale) private var locale
 
@@ -25,27 +22,10 @@ struct HomelabNetworkSheet: View {
 
     @State private var identityURL: String = ""
     @State private var apiURL: String = ""
-    @State private var pinnedSPKIText: String = ""
     @State private var replacementHeadersText: String = ""
     @State private var shouldReplaceHeaders: Bool = false
     @State private var shouldClearHeaders: Bool = false
-    @State private var pendingRootCADER: [Data]?
-    @State private var pendingClientCertPKCS12: Data??
-    @State private var clientCertPassword: String = ""
-    @State private var activeFileImport: FileImportKind?
     @State private var localError: String?
-
-    private enum FileImportKind: Identifiable {
-        case rootCA
-        case clientPKCS12
-
-        var id: Int {
-            switch self {
-            case .rootCA: 1
-            case .clientPKCS12: 2
-            }
-        }
-    }
 
     /// Account settings mode for inspecting and updating an already-signed-in account.
     init(
@@ -57,7 +37,7 @@ struct HomelabNetworkSheet: View {
         self.onDismiss = onDismiss
     }
 
-    /// Pre-login mode for staging Homelab networking overrides before first sign-in.
+    /// Pre-login mode for staging split endpoints and custom HTTP headers before first sign-in.
     init(
         loginViewModel: LoginViewModel,
         onDismiss: @escaping () -> Void
@@ -98,29 +78,11 @@ struct HomelabNetworkSheet: View {
         }
     }
 
-    private var effectiveCACount: Int {
-        (pendingRootCADER ?? currentConfig.customRootCADER).count
-    }
-
-    private var hasClientCertificate: Bool {
-        switch pendingClientCertPKCS12 {
-        case .some(.some):
-            return true
-        case .some(.none):
-            return false
-        case .none:
-            return currentConfig.hasClientCertificate
-        }
-    }
-
     private var hasAnyPreLoginDraftOverride: Bool {
         !identityURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !apiURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || !pinnedSPKIText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || effectiveCACount > 0
             || (!currentConfig.customHeaderNames.isEmpty && !shouldClearHeaders)
             || (shouldReplaceHeaders && !replacementHeadersText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            || hasClientCertificate
     }
 
     var body: some View {
@@ -135,9 +97,7 @@ struct HomelabNetworkSheet: View {
                 if isPreLoginMode {
                     splitEndpointsSection
                 }
-                tlsTrustAndPinningSection
                 customHeadersSection
-                mutualTLSSection
 
                 if isPreLoginMode && hasAnyPreLoginDraftOverride {
                     Section {
@@ -188,20 +148,10 @@ struct HomelabNetworkSheet: View {
             .onDisappear {
                 wipeTransientDraftSecrets()
             }
-            .fileImporter(
-                isPresented: Binding(
-                    get: { activeFileImport != nil },
-                    set: { if !$0 { activeFileImport = nil } }
-                ),
-                allowedContentTypes: allowedTypes(for: activeFileImport),
-                allowsMultipleSelection: false
-            ) { result in
-                handleFileImport(result)
-            }
         }
         #if os(macOS)
         .macScreenCaptureProtected()
-        .frame(minWidth: 460, minHeight: isPreLoginMode ? 580 : 520)
+        .frame(minWidth: 440, minHeight: isPreLoginMode ? 420 : 320)
         #else
         .presentationDragIndicator(.visible)
         #endif
@@ -247,60 +197,6 @@ struct HomelabNetworkSheet: View {
                 "Leave blank to derive identity and API endpoints from the server URL.",
                 bundle: .module
             )
-        }
-    }
-
-    private var tlsTrustAndPinningSection: some View {
-        Section {
-            TextField(
-                text: $pinnedSPKIText,
-                prompt: Text("Base64 or hex SHA-256 pins (one per line)", bundle: .module),
-                axis: .vertical
-            ) {
-                Text("SPKI SHA-256 Pins", bundle: .module)
-            }
-            .font(VaultTokens.Typography.footnote.monospaced())
-            .lineLimit(2...5)
-            .autocorrectionDisabled()
-            #if os(iOS)
-            .textInputAutocapitalization(.never)
-            #endif
-            .accessibilityIdentifier("homelab-spki-pins-field")
-
-            HStack {
-                Text("Custom Root CA", bundle: .module)
-                Spacer()
-                if effectiveCACount == 0 {
-                    Text("None", bundle: .module)
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text("\(effectiveCACount) installed", bundle: .module)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .accessibilityElement(children: .combine)
-
-            Button {
-                activeFileImport = .rootCA
-            } label: {
-                Label {
-                    Text("Import Root CA (.der / .cer / .pem)", bundle: .module)
-                } icon: {
-                    Image(systemName: "doc.badge.plus")
-                }
-            }
-            .accessibilityIdentifier("homelab-import-root-ca-button")
-
-            if effectiveCACount > 0 {
-                Button(role: .destructive) {
-                    pendingRootCADER = []
-                } label: {
-                    Text("Clear Custom Root CA", bundle: .module)
-                }
-                .accessibilityIdentifier("homelab-clear-root-ca-button")
-            }
-        } header: {
-            Text("TLS Trust & Pinning", bundle: .module)
         }
     }
 
@@ -371,66 +267,16 @@ struct HomelabNetworkSheet: View {
         }
     }
 
-    private var mutualTLSSection: some View {
-        Section {
-            HStack {
-                Text("mTLS Client Certificate", bundle: .module)
-                Spacer()
-                Text(hasClientCertificate ? "Configured" : "None", bundle: .module)
-                    .foregroundStyle(.secondary)
-            }
-            .accessibilityElement(children: .combine)
-
-            Button {
-                activeFileImport = .clientPKCS12
-            } label: {
-                Label {
-                    Text("Import PKCS#12 (.p12 / .pfx)", bundle: .module)
-                } icon: {
-                    Image(systemName: "key.horizontal")
-                }
-            }
-            .accessibilityIdentifier("homelab-import-mtls-button")
-
-            if case .some(.some) = pendingClientCertPKCS12 {
-                SecureField(
-                    text: $clientCertPassword,
-                    prompt: Text("Certificate Password (Optional)", bundle: .module)
-                ) {
-                    Text("Certificate Password", bundle: .module)
-                }
-                .autocorrectionDisabled()
-                .privacySensitive()
-                .accessibilityIdentifier("homelab-mtls-password-field")
-            }
-
-            if hasClientCertificate {
-                Button(role: .destructive) {
-                    pendingClientCertPKCS12 = .some(nil)
-                    clientCertPassword = ""
-                } label: {
-                    Text("Remove Client Certificate", bundle: .module)
-                }
-                .accessibilityIdentifier("homelab-remove-mtls-button")
-            }
-        } header: {
-            Text("Mutual TLS (mTLS)", bundle: .module)
-        }
-    }
-
-    // MARK: - Actions & File Import
+    // MARK: - Actions
 
     private func loadInitialDraft() {
         switch mode {
-        case .accountSettings(let homelabModel, _):
-            let current = homelabModel.homelabConfig
+        case .accountSettings:
             identityURL = ""
             apiURL = ""
-            pinnedSPKIText = current.pinnedSPKISHA256.joined(separator: "\n")
         case .preLogin(let homelabModel):
             identityURL = homelabModel.identityURL
             apiURL = homelabModel.apiURL
-            pinnedSPKIText = homelabModel.pinnedSPKISHA256Text
         }
     }
 
@@ -438,76 +284,13 @@ struct HomelabNetworkSheet: View {
         localError = nil
         identityURL = ""
         apiURL = ""
-        pinnedSPKIText = ""
-        pendingRootCADER = []
         shouldClearHeaders = true
         shouldReplaceHeaders = false
         replacementHeadersText = ""
-        pendingClientCertPKCS12 = .some(nil)
-        clientCertPassword = ""
     }
 
     private func wipeTransientDraftSecrets() {
         replacementHeadersText = ""
-        clientCertPassword = ""
-    }
-
-    private func allowedTypes(for kind: FileImportKind?) -> [UTType] {
-        switch kind {
-        case .rootCA:
-            return [
-                .x509Certificate,
-                UTType(filenameExtension: "pem"),
-                UTType(filenameExtension: "crt"),
-                .data,
-            ].compactMap { $0 }
-        case .clientPKCS12:
-            return [
-                .pkcs12,
-                UTType(filenameExtension: "pfx"),
-                .data,
-            ].compactMap { $0 }
-        case .none:
-            return [.data]
-        }
-    }
-
-    private func handleFileImport(_ result: Result<[URL], Error>) {
-        let kind = activeFileImport
-        activeFileImport = nil
-        localError = nil
-
-        switch result {
-        case .failure(let error):
-            localError = error.localizedDescription
-        case .success(let urls):
-            guard let url = urls.first else { return }
-            let accessed = url.startAccessingSecurityScopedResource()
-            defer {
-                if accessed {
-                    url.stopAccessingSecurityScopedResource()
-                }
-            }
-            do {
-                let data = try Data(contentsOf: url)
-                switch kind {
-                case .rootCA:
-                    let parsedCerts = try HomelabCertificateImport.parseRootCACertificates(from: data)
-                    var updated = pendingRootCADER ?? currentConfig.customRootCADER
-                    updated.append(contentsOf: parsedCerts)
-                    pendingRootCADER = updated
-                case .clientPKCS12:
-                    let validated = try HomelabCertificateImport.validatePKCS12Archive(data)
-                    pendingClientCertPKCS12 = .some(validated)
-                case .none:
-                    break
-                }
-            } catch let validationError as HomelabNetworkValidationError {
-                localError = validationError.localizedMessage(locale: locale)
-            } catch {
-                localError = error.localizedDescription
-            }
-        }
     }
 
     private func saveChanges() async {
@@ -518,17 +301,6 @@ struct HomelabNetworkSheet: View {
         let urlsToValidate = isPreLoginMode ? [trimmedIdentity, trimmedAPI] : []
         guard urlsToValidate.allSatisfy(HomelabNetworkValidation.isValidOptionalEndpointURL) else {
             localError = HomelabNetworkValidationError.invalidEndpointURL.localizedMessage(locale: locale)
-            return
-        }
-
-        let pins = HomelabNetworkViewModel.parseSPKIPins(pinnedSPKIText)
-        do {
-            try HomelabNetworkValidation.validateSPKIPins(pins)
-        } catch let validationError as HomelabNetworkValidationError {
-            localError = validationError.localizedMessage(locale: locale)
-            return
-        } catch {
-            localError = error.localizedDescription
             return
         }
 
@@ -549,26 +321,10 @@ struct HomelabNetworkSheet: View {
             headersPatch = nil
         }
 
-        let passwordPatch: String??
-        if case .some(.some) = pendingClientCertPKCS12 {
-            let trimmedPassword = clientCertPassword
-            passwordPatch = .some(trimmedPassword.isEmpty ? nil : trimmedPassword)
-        } else if case .some(.none) = pendingClientCertPKCS12 {
-            passwordPatch = .some(nil)
-        } else {
-            passwordPatch = nil
-        }
-
         // Clear sensitive draft strings immediately before saving / suspension.
         wipeTransientDraftSecrets()
 
-        let patch = HomelabNetworkConfigPatch(
-            pinnedSPKISHA256: pins,
-            customRootCADER: pendingRootCADER,
-            customHeaders: headersPatch,
-            clientCertificatePKCS12: pendingClientCertPKCS12,
-            clientCertificatePassword: passwordPatch
-        )
+        let patch = HomelabNetworkConfigPatch(customHeaders: headersPatch)
 
         switch mode {
         case .accountSettings(let homelabModel, let account):

@@ -31,7 +31,6 @@ final class IOSCompositionRoot {
     private(set) var overviewStore: VaultOverviewStore?
     private(set) var settingsModel: SettingsViewModel?
     private(set) var generatorModel: GeneratorViewModel?
-    private(set) var transferModel: TransferViewModel?
     private(set) var syncModel: SyncStatusViewModel?
 
     private(set) var bootstrapError: String?
@@ -644,7 +643,6 @@ final class IOSCompositionRoot {
         hostCoordinator?.cancelAutoSync()
         overviewStore?.clear()
         generatorModel?.clear()
-        transferModel?.clear()
         syncModel?.clear()
         settingsModel?.clearTransientSessionState()
         hasDeferredBackgroundHandoffs = false
@@ -770,7 +768,6 @@ final class IOSCompositionRoot {
             self.overviewStore = overview
             self.settingsModel = settings
             self.generatorModel = GeneratorViewModel(core: bootstrapped.container)
-            self.transferModel = TransferViewModel(core: bootstrapped.container)
             self.syncModel = sync
             self.hostCoordinator = HostSessionCoordinator(
                 sessionModel: session,

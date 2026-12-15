@@ -125,7 +125,6 @@ struct AccountExecutionContext: Sendable {
 
     var localCommitGate: VaultMutationCoordinator { runtime.localCommitGate }
     var syncGate: VaultMutationCoordinator { runtime.syncGate }
-    var importGate: VaultMutationCoordinator { runtime.importGate }
     var handoffDrainGate: VaultMutationCoordinator { runtime.handoffDrainGate }
     var networkConfigGate: VaultMutationCoordinator { runtime.networkConfigGate }
 
@@ -146,27 +145,6 @@ struct AccountExecutionContext: Sendable {
     func accountRow() async throws -> AccountRow {
         try await resolveAccountRow()
     }
-}
-
-/// Thin host delegate consumed by `TransferService` for vault folder/cipher commits and decryption.
-protocol TransferHostDelegate: Sendable {
-    func requireUnlocked(accountID: String) async throws
-    func createFolder(accountID: String, name: String) async throws -> FolderSummary
-    func commitImportedCiphers(
-        accountID: String,
-        drafts: [PlaintextCipher],
-        expectedLease: AccountSessionLease?,
-        refreshAfterCommit: Bool
-    ) async throws -> [String]
-    func postVaultMutationRefresh(
-        accountID: String,
-        changedCipherIDs: [String],
-        mutatedCipherTypes: [CipherType]?,
-        delta: CommittedCipherDelta?,
-        skipIndexPatch: Bool,
-        lease: AccountSessionLease?
-    ) async
-    func decryptSingleRow(accountID: String, row: CipherRow) async throws -> PlaintextCipher
 }
 
 /// Thin host delegate consumed by `SSHAgentController` for policy persistence, lease lookup,

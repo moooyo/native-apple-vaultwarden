@@ -21,7 +21,7 @@ struct MacSnapshotManifest: Codable, Sendable {
     let captures: [CapturedBoardMetrics]
 }
 
-/// Captures all 13 macOS design boards in both Light and Dark appearance using real
+/// Captures all macOS design boards in both Light and Dark appearance using real
 /// `VaultSharedUI` views, `VaultViewModels`, and `InterfaceFixtureCore`.
 @MainActor
 final class MacBoardSnapshots {
@@ -35,7 +35,6 @@ final class MacBoardSnapshots {
         MacBoardSpec(name: "Mac-Send", size: CGSize(width: 1280, height: 800)),
         MacBoardSpec(name: "Mac-Trash", size: CGSize(width: 1280, height: 800)),
         MacBoardSpec(name: "Mac-Settings", size: CGSize(width: 720, height: 520)),
-        MacBoardSpec(name: "Mac-Transfer", size: CGSize(width: 640, height: 540)),
         MacBoardSpec(name: "Mac-Sync", size: CGSize(width: 760, height: 560)),
         MacBoardSpec(name: "Mac-MenuBar", size: CGSize(width: 380, height: 560)),
     ]
@@ -51,7 +50,7 @@ final class MacBoardSnapshots {
         )
     }
 
-    /// Captures all 13 boards across the requested appearances and writes `<outputDir>/manifest.json`.
+    /// Captures all boards across the requested appearances and writes `<outputDir>/manifest.json`.
     func captureAll(
         outputDir: URL,
         locale: Locale? = nil,
@@ -193,20 +192,10 @@ final class MacBoardSnapshots {
             SettingsScreen(
                 settingsModel: fixture.settingsModel,
                 syncModel: fixture.syncModel,
-                transferModel: fixture.transferModel,
                 sessionModel: fixture.sessionModel,
                 account: fixture.activeAccount,
                 folders: fixture.activeListModel.folders
             )
-
-        case "Mac-Transfer":
-            NavigationStack {
-                TransferScreen(
-                    viewModel: fixture.transferModel,
-                    accountID: fixture.activeAccount.id,
-                    folders: fixture.activeListModel.folders
-                )
-            }
 
         case "Mac-Sync":
             NavigationStack {
@@ -245,7 +234,6 @@ private final class PreparedBoardFixtures {
     let editModel: ItemEditViewModel
     let sendModel: SendWorkspaceViewModel
     let settingsModel: SettingsViewModel
-    let transferModel: TransferViewModel
     let syncModel: SyncStatusViewModel
 
     private init(
@@ -262,7 +250,6 @@ private final class PreparedBoardFixtures {
         editModel: ItemEditViewModel,
         sendModel: SendWorkspaceViewModel,
         settingsModel: SettingsViewModel,
-        transferModel: TransferViewModel,
         syncModel: SyncStatusViewModel
     ) {
         self.activeAccount = activeAccount
@@ -278,7 +265,6 @@ private final class PreparedBoardFixtures {
         self.editModel = editModel
         self.sendModel = sendModel
         self.settingsModel = settingsModel
-        self.transferModel = transferModel
         self.syncModel = syncModel
     }
 
@@ -339,8 +325,6 @@ private final class PreparedBoardFixtures {
         let settingsModel = SettingsViewModel(core: unlockedCore, defaults: isolatedDefaults)
         await settingsModel.loadStatus(for: activeAccount)
 
-        let transferModel = TransferViewModel(core: unlockedCore)
-
         let syncModel = SyncStatusViewModel(core: unlockedCore)
         await syncModel.loadStatus(accountID: activeAccount.id)
 
@@ -358,7 +342,6 @@ private final class PreparedBoardFixtures {
             editModel: editModel,
             sendModel: sendModel,
             settingsModel: settingsModel,
-            transferModel: transferModel,
             syncModel: syncModel
         )
     }

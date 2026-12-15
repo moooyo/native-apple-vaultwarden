@@ -2,28 +2,18 @@ import Foundation
 import VaultAutoFillEngine
 import VaultPrimitives
 
-/// Sensitive per-account Homelab networking secrets stored strictly inside Core's private
-/// Keychain access group (inaccessible to AutoFill extensions and never stored in SQLCipher).
+/// Sensitive per-account custom HTTP headers (e.g. Cloudflare Access) stored strictly inside
+/// Core's private Keychain access group (inaccessible to AutoFill extensions and never stored
+/// in the local database).
 public struct HomelabSecretBundle: Codable, Sendable, Equatable {
-    public let version: UUID?
     public let customHeaders: [String: String]
-    public let clientCertificatePKCS12: Data?
-    public let clientCertificatePassword: String?
 
     public var isEmpty: Bool {
-        customHeaders.isEmpty && clientCertificatePKCS12 == nil && (clientCertificatePassword?.isEmpty ?? true)
+        customHeaders.isEmpty
     }
 
-    public init(
-        version: UUID? = nil,
-        customHeaders: [String: String] = [:],
-        clientCertificatePKCS12: Data? = nil,
-        clientCertificatePassword: String? = nil
-    ) {
-        self.version = version
+    public init(customHeaders: [String: String] = [:]) {
         self.customHeaders = customHeaders
-        self.clientCertificatePKCS12 = clientCertificatePKCS12
-        self.clientCertificatePassword = clientCertificatePassword
     }
 }
 

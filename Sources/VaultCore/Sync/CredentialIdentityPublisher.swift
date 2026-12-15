@@ -542,11 +542,16 @@ public final class ASCredentialIdentityPublisher: CredentialIdentityPublishing, 
             return false
         }
 
+        let publishable = identities.filter(Self.isConvertible)
+        if publishable.count < identities.count {
+            logger.warning("Skipping \(identities.count - publishable.count, privacy: .public) unconvertible AutoFill credential identity record(s).")
+        }
+
         do {
-            let publishedCount = try await storeClient.replaceCredentialIdentities(identities)
-            guard publishedCount == identities.count else { return false }
+            let publishedCount = try await storeClient.replaceCredentialIdentities(publishable)
+            guard publishedCount == publishable.count else { return false }
             cachedIdentities.withLock { cached in
-                cached = Set(identities)
+                cached = Set(publishable)
             }
             logger.notice("Published \(publishedCount, privacy: .public) credential identities to ASCredentialIdentityStore.")
             return true
@@ -568,7 +573,13 @@ public final class ASCredentialIdentityPublisher: CredentialIdentityPublishing, 
         add: [PublishedCredentialIdentity],
         remove: [PublishedCredentialIdentity]
     ) async -> Bool {
-        guard !add.isEmpty || !remove.isEmpty else { return true }
+        let publishableAdd = add.filter(Self.isConvertible)
+        let publishableRemove = remove.filter(Self.isConvertible)
+        if publishableAdd.count < add.count || publishableRemove.count < remove.count {
+            let skipped = (add.count - publishableAdd.count) + (remove.count - publishableRemove.count)
+            logger.warning("Skipping \(skipped, privacy: .public) unconvertible AutoFill credential identity record(s) during incremental update.")
+        }
+        guard !publishableAdd.isEmpty || !publishableRemove.isEmpty else { return true }
 
         let state = await storeClient.state()
         guard state.isEnabled else {
@@ -578,19 +589,19 @@ public final class ASCredentialIdentityPublisher: CredentialIdentityPublishing, 
 
         let candidateSnapshot = cachedIdentities.withLock { current -> Set<PublishedCredentialIdentity> in
             var next = current
-            next.subtract(remove)
-            next.formUnion(add)
+            next.subtract(publishableRemove)
+            next.formUnion(publishableAdd)
             return next
         }
 
         do {
             if state.supportsIncrementalUpdates {
-                let removedCount = try await storeClient.removeCredentialIdentities(remove)
-                let addedCount = try await storeClient.saveCredentialIdentities(add)
-                guard addedCount == add.count, removedCount == remove.count else { return false }
+                let removedCount = try await storeClient.removeCredentialIdentities(publishableRemove)
+                let addedCount = try await storeClient.saveCredentialIdentities(publishableAdd)
+                guard addedCount == publishableAdd.count, removedCount == publishableRemove.count else { return false }
                 cachedIdentities.withLock { current in
-                    current.subtract(remove)
-                    current.formUnion(add)
+                    current.subtract(publishableRemove)
+                    current.formUnion(publishableAdd)
                 }
                 logger.notice("Applied incremental AutoFill update (+\(addedCount, privacy: .public), -\(removedCount, privacy: .public)).")
             } else {
@@ -627,6 +638,22 @@ public final class ASCredentialIdentityPublisher: CredentialIdentityPublishing, 
         } catch {
             logger.error("Failed to clear AutoFill credential identities: \(LogRedaction.redact(error.localizedDescription), privacy: .public)")
             return false
+        }
+    }
+
+    private static func isConvertible(_ identity: PublishedCredentialIdentity) -> Bool {
+        switch identity.kind {
+        case .password, .oneTimeCode:
+            return true
+        case .passkey:
+            guard let rpID = identity.rpID,
+                  !rpID.isEmpty,
+                  let credentialID = identity.credentialID,
+                  !credentialID.isEmpty,
+                  identity.userHandle != nil else {
+                return false
+            }
+            return true
         }
     }
 

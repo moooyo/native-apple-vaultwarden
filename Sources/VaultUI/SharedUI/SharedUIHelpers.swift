@@ -245,52 +245,6 @@ extension UsernameStrategy {
     }
 }
 
-extension TransferImportFormat {
-    var localizationKey: LocalizedStringKey {
-        switch self {
-        case .bitwardenJSON:
-            return "Bitwarden JSON"
-        case .bitwardenEncryptedJSON:
-            return "Encrypted JSON"
-        case .bitwardenCSV:
-            return "Bitwarden CSV"
-        case .applePasswordsCSV:
-            return "Apple Passwords CSV"
-        case .browserCSV:
-            return "Browser CSV"
-        case .onePassword1PUX:
-            return "1Password 1PUX"
-        case .credentialExchangeJSON:
-            return "Credential Exchange (CXF)"
-        }
-    }
-
-    var labelText: Text {
-        Text(localizationKey, bundle: .module)
-    }
-}
-
-extension TransferExportFormat {
-    var localizationKey: LocalizedStringKey {
-        switch self {
-        case .bitwardenJSON:
-            return "Bitwarden JSON"
-        case .bitwardenEncryptedJSON:
-            return "Encrypted JSON"
-        case .bitwardenCSV:
-            return "Bitwarden CSV"
-        }
-    }
-
-    var isUnencrypted: Bool {
-        self != .bitwardenEncryptedJSON
-    }
-
-    var labelText: Text {
-        Text(localizationKey, bundle: .module)
-    }
-}
-
 extension ClipboardLifetime {
     var localizationKey: LocalizedStringKey {
         switch self {

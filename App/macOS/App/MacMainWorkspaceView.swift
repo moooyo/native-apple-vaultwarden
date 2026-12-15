@@ -186,33 +186,6 @@ struct MacMainWorkspaceView: View {
             }
             .frame(width: 560, height: 614)
         }
-        // Dedicated Import / Export modal sheet (§7.10)
-        .sheet(item: $appState.transferSheetMode) { mode in
-            let isTransferBusy = appState.transferModel.isImporting || appState.transferModel.isExporting
-            NavigationStack {
-                TransferScreen(
-                    viewModel: appState.transferModel,
-                    accountID: account.id,
-                    folders: appState.vaultListModel.folders,
-                    lockedMode: mode == .importVault ? .importVault : .exportVault,
-                    accountEmail: account.email,
-                    itemCount: appState.vaultListModel.totalActiveCount
-                )
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("Close") {
-                            appState.transferSheetMode = nil
-                        }
-                        .keyboardShortcut(.cancelAction)
-                        .disabled(isTransferBusy)
-                    }
-                }
-            }
-            .interactiveDismissDisabled(isTransferBusy)
-            .macScreenCaptureProtected()
-            .frame(width: 560)
-            .frame(minHeight: mode == .importVault ? 420 : 520, idealHeight: mode == .importVault ? 460 : 560)
-        }
         .onChange(of: appState.sidebarSelection) { _, newValue in
             guard let destination = newValue else { return }
             Task {

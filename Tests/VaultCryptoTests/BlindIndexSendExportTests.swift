@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import VaultPrimitives
 
-@Suite("BlindIndex, SendCryptography, and PasswordProtectedExport")
+@Suite("BlindIndex and SendCryptography")
 struct BlindIndexSendExportTests {
     // MARK: - BlindIndex
 
@@ -439,124 +439,6 @@ struct BlindIndexSendExportTests {
                 using: erasedKey,
                 maximumBytes: 200_000
             )
-        }
-    }
-
-    // MARK: - PasswordProtectedExport
-
-    @Test("PasswordProtectedExport independent PBKDF2 vector and error cases")
-    func exportPBKDF2VectorAndErrors() throws {
-        let password = " Backup-\u{2603}! "
-        let plaintext = Data(#"{"encrypted":false,"folders":[],"items":[]}"#.utf8)
-        let validation = "2.ICEiIyQlJicoKSorLC0uLw==|2NdHvOU3rfL0zMz8qhUTHhOU5Ww7X4ucwMnMKRlhWXChylx+FJkFrJ+PTAgyx4kh|d7ekK0fo0z1R2hPaJKQRD+q6cc1Hzwdr168PkX8B+tM="
-        let payload = "2.MDEyMzQ1Njc4OTo7PD0+Pw==|9AcvaXsM+85/jajoY9VINRKTsa6gqY2niHecS96hMPXQ3CdIVzSa0GM2Ht/WO+H2|zqUxfOLTKmtNm9fXg+FNzvtdqNtEc9KHJ2BU7ICX95M="
-        let fields: [String: Any] = [
-            "encrypted": true,
-            "passwordProtected": true,
-            "salt": "ABEiM0RVZneImaq7zN3u/w==",
-            "kdfType": 0,
-            "kdfIterations": 5_000,
-            "encKeyValidation_DO_NOT_EDIT": validation,
-            "data": payload,
-        ]
-        func fixture(_ overrides: [String: Any] = [:]) throws -> Data {
-            try JSONSerialization.data(withJSONObject: fields.merging(overrides) { _, new in new })
-        }
-
-        #expect(try PasswordProtectedExport.decrypt(fixture(), password: password) == plaintext)
-
-        // PBKDF2 round-trip with explicit low cost for test speed.
-        let exported = try PasswordProtectedExport.encrypt(
-            plaintext,
-            password: password,
-            kdf: .pbkdf2(iterations: 5_000)
-        )
-        let envelope = try JSONSerialization.jsonObject(with: exported) as? [String: Any]
-        #expect(envelope?["kdfType"] as? Int == 0)
-        #expect(envelope?["kdfIterations"] as? Int == 5_000)
-        #expect(envelope?["passwordProtected"] as? Bool == true)
-        #expect(try PasswordProtectedExport.decrypt(exported, password: password) == plaintext)
-
-        // Error cases
-        #expect(throws: PasswordProtectedExportError.authenticationFailed) {
-            _ = try PasswordProtectedExport.decrypt(fixture(), password: password.trimmingCharacters(in: .whitespaces))
-        }
-        #expect(throws: PasswordProtectedExportError.authenticationFailed) {
-            let altered = payload.replacingOccurrences(of: "|zqU", with: "|AqU")
-            _ = try PasswordProtectedExport.decrypt(fixture(["data": altered]), password: password)
-        }
-        #expect(throws: PasswordProtectedExportError.authenticationFailed) {
-            _ = try PasswordProtectedExport.decrypt(fixture(["encKeyValidation_DO_NOT_EDIT": payload]), password: password)
-        }
-        #expect(throws: PasswordProtectedExportError.unsupportedFormat) {
-            let account = Data(#"{"encrypted":true,"folders":[],"items":[]}"#.utf8)
-            _ = try PasswordProtectedExport.decrypt(account, password: password)
-        }
-        #expect(throws: PasswordProtectedExportError.unsupportedKDF) {
-            _ = try PasswordProtectedExport.decrypt(fixture(["kdfType": 99]), password: password)
-        }
-        for iterations in [4_999, 2_000_001, Int.max] {
-            #expect(throws: PasswordProtectedExportError.unsupportedIterations) {
-                _ = try PasswordProtectedExport.decrypt(fixture(["kdfIterations": iterations]), password: password)
-            }
-        }
-        #expect(throws: PasswordProtectedExportError.invalidEnvelope) {
-            _ = try PasswordProtectedExport.decrypt(
-                fixture(["data": "2." + String(repeating: "|", count: 5_000)]),
-                password: password
-            )
-        }
-        #expect(throws: PasswordProtectedExportError.emptyPassword) {
-            _ = try PasswordProtectedExport.encrypt(plaintext, password: "   ")
-        }
-    }
-
-    @Test("PasswordProtectedExport Argon2id round-trip and parameter validation")
-    func exportArgon2idRoundTrip() throws {
-        let password = "Argon2-Export-Password!"
-        let plaintext = Data(#"{"encrypted":false,"folders":[],"items":[{"name":"Vault Item"}]}"#.utf8)
-
-        let kdf = KdfParameters.argon2id(iterations: 2, memoryMiB: 16, parallelism: 2)
-        let exported = try PasswordProtectedExport.encrypt(plaintext, password: password, kdf: kdf)
-
-        let json = try JSONSerialization.jsonObject(with: exported) as? [String: Any]
-        #expect(json?["encrypted"] as? Bool == true)
-        #expect(json?["passwordProtected"] as? Bool == true)
-        #expect(json?["kdfType"] as? Int == 1)
-        #expect(json?["kdfIterations"] as? Int == 2)
-        #expect(json?["kdfMemory"] as? Int == 16)
-        #expect(json?["kdfParallelism"] as? Int == 2)
-
-        #expect(try PasswordProtectedExport.decrypt(exported, password: password) == plaintext)
-
-        #expect(throws: PasswordProtectedExportError.authenticationFailed) {
-            _ = try PasswordProtectedExport.decrypt(exported, password: "wrong-password")
-        }
-
-        // Missing Argon2id memory/parallelism is rejected as invalidEnvelope.
-        var missingMemory = json!
-        missingMemory.removeValue(forKey: "kdfMemory")
-        let missingMemoryData = try JSONSerialization.data(withJSONObject: missingMemory)
-        #expect(throws: PasswordProtectedExportError.invalidEnvelope) {
-            _ = try PasswordProtectedExport.decrypt(missingMemoryData, password: password)
-        }
-
-        // Out-of-bounds Argon2id memory is rejected as unsupportedIterations.
-        var badMemory = json!
-        badMemory["kdfMemory"] = 14
-        let badMemoryData = try JSONSerialization.data(withJSONObject: badMemory)
-        #expect(throws: PasswordProtectedExportError.unsupportedIterations) {
-            _ = try PasswordProtectedExport.decrypt(badMemoryData, password: password)
-        }
-
-        // Excessive combined Argon2id work (iterations * memory > 4096 MiB-passes) maps to
-        // PasswordProtectedExportError.unsupportedIterations rather than leaking raw CryptoError.
-        var excessiveWork = json!
-        excessiveWork["kdfIterations"] = 100
-        excessiveWork["kdfMemory"] = 100
-        let excessiveWorkData = try JSONSerialization.data(withJSONObject: excessiveWork)
-        #expect(throws: PasswordProtectedExportError.unsupportedIterations) {
-            _ = try PasswordProtectedExport.decrypt(excessiveWorkData, password: password)
         }
     }
 }

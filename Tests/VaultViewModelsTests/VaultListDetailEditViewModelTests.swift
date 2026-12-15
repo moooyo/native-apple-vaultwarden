@@ -766,6 +766,60 @@ struct ItemEditViewModelTests {
         #expect(saved.name == "Prod Deploy Key")
     }
 
+    @Test("Editing a redacted organization SSH key (viewPassword == false) validates cleanly and emits privateKey == .unchanged")
+    func redactedOrganizationSSHKeyEditPreservesPrivateKey() async throws {
+        let mock = MockVaultCoreService()
+        let originalPrivateKey = "-----BEGIN OPENSSH PRIVATE KEY-----\nsecret-org-key\n-----END OPENSSH PRIVATE KEY-----"
+        let publicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOrgKeyTest"
+        let fingerprint = "SHA256:orgKeyFingerprint123"
+
+        let orgSSHCipher = PlaintextCipher(
+            id: "ssh-org-1",
+            type: .sshKey,
+            name: "Org Bastion Key",
+            organizationID: "org-1",
+            collectionIDs: ["col-1"],
+            viewPassword: false,
+            sshKey: PlaintextSshKey(
+                privateKey: originalPrivateKey,
+                publicKey: publicKey,
+                keyFingerprint: fingerprint
+            )
+        )
+        await mock.setCipherDetail(orgSSHCipher, id: "ssh-org-1")
+
+        let draft = CipherEditDraft(redacting: orgSSHCipher, id: "ssh-org-1")
+        #expect(draft.sshKey?.privateKey == .redacted)
+
+        let vm = ItemEditViewModel(core: mock, existing: draft)
+        #expect(vm.canViewPassword == false)
+        #expect(vm.isSSHPrivateKeyRedacted == true)
+        #expect(vm.sshPrivateKey.isEmpty)
+
+        // Renaming without supplying a private key must pass validation.
+        vm.name = "Org Bastion Key (Renamed)"
+        #expect(throws: Never.self) {
+            try vm.validate()
+        }
+        #expect(vm.isValid)
+
+        let patch = try vm.buildPatch()
+        let sshPatch = try #require(patch.sshKey)
+        #expect(sshPatch.privateKey == .unchanged)
+        #expect(sshPatch.publicKey == .replace(publicKey))
+        #expect(sshPatch.keyFingerprint == .replace(fingerprint))
+
+        // Saving through core preserves the original private key.
+        let saved = try await vm.save(accountID: "acct-1")
+        #expect(saved.name == "Org Bastion Key (Renamed)")
+        let updated = try #require(await mock.updatedCiphers.last)
+        #expect(updated.sshKey?.privateKey == originalPrivateKey)
+
+        // Clearing publicKey or fingerprint must still fail validation with .incompleteSSHKey.
+        vm.sshKeyFingerprint = ""
+        #expect(vm.validationError == .incompleteSSHKey)
+    }
+
     @Test("hideSecret and hideAllSecrets invalidate in-flight async revealSecret calls")
     func revealSecretInvalidatedByHideBeforeCompletion() async throws {
         let mock = MockVaultCoreService()

@@ -21,7 +21,6 @@ struct WorkspaceCommandCoordinatorTests {
         func clearClipboardIfOwned() {
             clearClipboardCount += 1
         }
-        func pickImportFile() async throws -> (data: Data, fileName: String)? { nil }
         func saveExportFile(_ data: Data, suggestedName: String) async throws -> Bool { false }
         func pickSendFileURL() async throws -> URL? { nil }
     }

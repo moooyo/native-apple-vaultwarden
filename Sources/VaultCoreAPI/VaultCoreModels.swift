@@ -45,56 +45,28 @@ public struct AccountInfo: Identifiable, Codable, Sendable, Equatable, Hashable 
     }
 }
 
-/// Redacted per-account Homelab networking configuration safe for UI display.
-/// Sensitive custom HTTP header values, mTLS PKCS#12 archives, and passphrases never leave
-/// Core's private Keychain and are surfaced only as header names and `hasClientCertificate`.
+/// Redacted per-account custom HTTP header configuration safe for UI display.
+/// Sensitive header values (such as Cloudflare Access credentials) never leave Core's
+/// private Keychain and are surfaced only as header names.
 public struct HomelabNetworkConfig: Codable, Sendable, Equatable, Hashable {
-    public let pinnedSPKISHA256: [String]
-    public let customRootCADER: [Data]
     public let customHeaderNames: [String]
-    public let hasClientCertificate: Bool
 
     public var hasCustomConfiguration: Bool {
-        !pinnedSPKISHA256.isEmpty
-            || !customRootCADER.isEmpty
-            || !customHeaderNames.isEmpty
-            || hasClientCertificate
+        !customHeaderNames.isEmpty
     }
 
-    public init(
-        pinnedSPKISHA256: [String] = [],
-        customRootCADER: [Data] = [],
-        customHeaderNames: [String] = [],
-        hasClientCertificate: Bool = false
-    ) {
-        self.pinnedSPKISHA256 = pinnedSPKISHA256
-        self.customRootCADER = customRootCADER
+    public init(customHeaderNames: [String] = []) {
         self.customHeaderNames = customHeaderNames
-        self.hasClientCertificate = hasClientCertificate
     }
 }
 
-/// Write-only patch updating per-account Homelab networking configuration.
+/// Write-only patch updating per-account custom HTTP headers.
 /// Omitted (`nil`) properties preserve existing stored values.
 public struct HomelabNetworkConfigPatch: Codable, Sendable, Equatable {
-    public let pinnedSPKISHA256: [String]?
-    public let customRootCADER: [Data]?
     public let customHeaders: [String: String]?
-    public let clientCertificatePKCS12: Data??
-    public let clientCertificatePassword: String??
 
-    public init(
-        pinnedSPKISHA256: [String]? = nil,
-        customRootCADER: [Data]? = nil,
-        customHeaders: [String: String]? = nil,
-        clientCertificatePKCS12: Data?? = nil,
-        clientCertificatePassword: String?? = nil
-    ) {
-        self.pinnedSPKISHA256 = pinnedSPKISHA256
-        self.customRootCADER = customRootCADER
+    public init(customHeaders: [String: String]? = nil) {
         self.customHeaders = customHeaders
-        self.clientCertificatePKCS12 = clientCertificatePKCS12
-        self.clientCertificatePassword = clientCertificatePassword
     }
 }
 
@@ -470,26 +442,6 @@ public struct VaultOverview: Codable, Sendable, Equatable {
         self.collections = collections
         self.pinnedSummaries = pinnedSummaries
         self.recentActiveSummaries = recentActiveSummaries
-    }
-}
-
-/// Redacted preview summary produced before committing a single-pass vault import.
-public struct TransferImportPreview: Sendable, Equatable {
-    public let itemCount: Int
-    public let folderCount: Int
-    public let skippedCount: Int
-    public let organizationBindingsRemoved: Int
-
-    public init(
-        itemCount: Int,
-        folderCount: Int,
-        skippedCount: Int,
-        organizationBindingsRemoved: Int = 0
-    ) {
-        self.itemCount = itemCount
-        self.folderCount = folderCount
-        self.skippedCount = skippedCount
-        self.organizationBindingsRemoved = organizationBindingsRemoved
     }
 }
 

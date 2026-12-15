@@ -2,28 +2,6 @@
 import Darwin
 #endif
 import Foundation
-import Security
-
-/// Validation errors thrown by `ServerEnvironment.validateTLSConfiguration`.
-public enum TLSConfigurationError: Error, Equatable, Sendable, LocalizedError {
-    /// A DER-encoded Root CA certificate at `index` could not be parsed by `SecCertificateCreateWithData`.
-    case invalidRootCADER(index: Int)
-    /// The supplied PKCS#12 client identity could not be imported (corrupt archive or wrong passphrase).
-    case invalidClientCertificatePKCS12(status: OSStatus)
-    /// The imported PKCS#12 archive did not contain a client `SecIdentity`.
-    case missingClientIdentity
-
-    public var errorDescription: String? {
-        switch self {
-        case .invalidRootCADER(let index):
-            return "Invalid DER-encoded Root CA certificate at index \(index)."
-        case .invalidClientCertificatePKCS12(let status):
-            return "Failed to import PKCS#12 client certificate (OSStatus \(status))."
-        case .missingClientIdentity:
-            return "PKCS#12 archive does not contain a client identity."
-        }
-    }
-}
 
 /// Validated Bitwarden / Vaultwarden server environment supporting both single-origin
 /// self-hosted deployments and split-origin Bitwarden Cloud deployments.
@@ -31,23 +9,11 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
     public let baseURL: URL
     public let identityBaseURL: URL
     public let apiBaseURL: URL
-    public let pinnedSPKISHA256: Set<Data>
     public let allowLoopbackHTTPPort: Int?
     /// Per-account sanitized custom HTTP headers injected onto outgoing server requests
     /// (for example, Cloudflare Access or homelab reverse-proxy headers). Never overrides
     /// `Authorization` or `Content-Type`.
     public let customHeaders: [String: String]
-    /// Additional DER-encoded private/homelab Root CA certificates trusted alongside system roots.
-    public let customRootCADER: [Data]
-    /// Optional PKCS#12 identity archive used for mutual TLS (mTLS) client certificate auth.
-    public let clientCertificatePKCS12: Data?
-    /// Optional passphrase unlocking `clientCertificatePKCS12`.
-    public let clientCertificatePassword: String?
-
-    /// Base64-encoded view of `pinnedSPKISHA256` digests.
-    public var pinnedSPKISHA256Strings: Set<String> {
-        Set(pinnedSPKISHA256.map { $0.base64EncodedString() })
-    }
 
     /// Initializes a single-origin Vaultwarden / self-hosted Bitwarden environment.
     ///
@@ -56,47 +22,15 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
     /// - API: `<baseURL>/api`
     public init(
         baseURL: URL,
-        pinnedSPKISHA256: Set<Data> = [],
         allowLoopbackHTTPPort: Int? = nil,
-        customHeaders: [String: String] = [:],
-        customRootCADER: [Data] = [],
-        clientCertificatePKCS12: Data? = nil,
-        clientCertificatePassword: String? = nil
+        customHeaders: [String: String] = [:]
     ) throws {
         try self.init(
             baseURL: baseURL,
             identityURL: nil,
             apiURL: nil,
-            pinnedSPKISHA256: pinnedSPKISHA256,
             allowLoopbackHTTPPort: allowLoopbackHTTPPort,
-            customHeaders: customHeaders,
-            customRootCADER: customRootCADER,
-            clientCertificatePKCS12: clientCertificatePKCS12,
-            clientCertificatePassword: clientCertificatePassword
-        )
-    }
-
-    /// Convenience single-origin initializer accepting Base64 (optional `sha256/` prefix) or
-    /// 64-character hex SPKI SHA-256 pin strings.
-    public init(
-        baseURL: URL,
-        pinnedSPKISHA256: Set<String>,
-        allowLoopbackHTTPPort: Int? = nil,
-        customHeaders: [String: String] = [:],
-        customRootCADER: [Data] = [],
-        clientCertificatePKCS12: Data? = nil,
-        clientCertificatePassword: String? = nil
-    ) throws {
-        try self.init(
-            baseURL: baseURL,
-            identityURL: nil,
-            apiURL: nil,
-            pinnedSPKISHA256: Self.decodeSPKIPins(pinnedSPKISHA256),
-            allowLoopbackHTTPPort: allowLoopbackHTTPPort,
-            customHeaders: customHeaders,
-            customRootCADER: customRootCADER,
-            clientCertificatePKCS12: clientCertificatePKCS12,
-            clientCertificatePassword: clientCertificatePassword
+            customHeaders: customHeaders
         )
     }
 
@@ -107,12 +41,8 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
         baseURL: URL,
         identityURL: URL?,
         apiURL: URL?,
-        pinnedSPKISHA256: Set<Data> = [],
         allowLoopbackHTTPPort: Int? = nil,
-        customHeaders: [String: String] = [:],
-        customRootCADER: [Data] = [],
-        clientCertificatePKCS12: Data? = nil,
-        clientCertificatePassword: String? = nil
+        customHeaders: [String: String] = [:]
     ) throws {
         if let port = allowLoopbackHTTPPort, !(1...65535).contains(port) {
             throw NetworkingError.invalidServerURL
@@ -146,41 +76,11 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
         self.baseURL = normalizedBase
         self.identityBaseURL = normalizedIdentity
         self.apiBaseURL = normalizedAPI
-        self.pinnedSPKISHA256 = pinnedSPKISHA256
         self.allowLoopbackHTTPPort = allowLoopbackHTTPPort
         self.customHeaders = Self.sanitizeCustomHeaders(customHeaders)
-        self.customRootCADER = customRootCADER
-        self.clientCertificatePKCS12 = clientCertificatePKCS12
-        self.clientCertificatePassword = clientCertificatePassword
     }
 
-    /// Convenience split-origin initializer accepting Base64 (optional `sha256/` prefix) or
-    /// 64-character hex SPKI SHA-256 pin strings.
-    public init(
-        baseURL: URL,
-        identityURL: URL?,
-        apiURL: URL?,
-        pinnedSPKISHA256: Set<String>,
-        allowLoopbackHTTPPort: Int? = nil,
-        customHeaders: [String: String] = [:],
-        customRootCADER: [Data] = [],
-        clientCertificatePKCS12: Data? = nil,
-        clientCertificatePassword: String? = nil
-    ) throws {
-        try self.init(
-            baseURL: baseURL,
-            identityURL: identityURL,
-            apiURL: apiURL,
-            pinnedSPKISHA256: Self.decodeSPKIPins(pinnedSPKISHA256),
-            allowLoopbackHTTPPort: allowLoopbackHTTPPort,
-            customHeaders: customHeaders,
-            customRootCADER: customRootCADER,
-            clientCertificatePKCS12: clientCertificatePKCS12,
-            clientCertificatePassword: clientCertificatePassword
-        )
-    }
-
-    // MARK: - Homelab Header & SPKI Pin Helpers
+    // MARK: - Custom Header Helpers
 
     public static let forbiddenCustomHeaderNames: Set<String> = [
         "authorization",
@@ -226,71 +126,6 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
                 request.setValue(value, forHTTPHeaderField: name)
             }
         }
-    }
-
-    /// Strictly validates custom Root CA DER certificates and an optional PKCS#12 mTLS client
-    /// identity upfront so invalid DER blobs, corrupt PKCS#12 archives, or wrong passphrases fail
-    /// immediately rather than being silently ignored during a TLS handshake.
-    public static func validateTLSConfiguration(
-        customRootCADER: [Data],
-        clientCertificatePKCS12: Data?,
-        clientCertificatePassword: String?
-    ) throws {
-        for (index, der) in customRootCADER.enumerated() {
-            guard !der.isEmpty, SecCertificateCreateWithData(nil, der as CFData) != nil else {
-                throw TLSConfigurationError.invalidRootCADER(index: index)
-            }
-        }
-
-        if let pkcs12 = clientCertificatePKCS12 {
-            guard !pkcs12.isEmpty else {
-                throw TLSConfigurationError.invalidClientCertificatePKCS12(status: errSecParam)
-            }
-            let options: [CFString: Any] = [
-                kSecImportExportPassphrase: clientCertificatePassword ?? "",
-            ]
-            var rawItems: CFArray?
-            let status = SecPKCS12Import(pkcs12 as CFData, options as CFDictionary, &rawItems)
-            guard status == errSecSuccess else {
-                throw TLSConfigurationError.invalidClientCertificatePKCS12(status: status)
-            }
-            guard let items = rawItems as? [[CFString: Any]],
-                  let first = items.first,
-                  first[kSecImportItemIdentity] != nil else {
-                throw TLSConfigurationError.missingClientIdentity
-            }
-        }
-    }
-
-    /// Decodes a single Base64 (with optional `sha256/` prefix) or 64-char hex SPKI SHA-256 pin.
-    public static func decodeSPKIPin(_ raw: String) -> Data? {
-        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        if trimmed.lowercased().hasPrefix("sha256/") {
-            trimmed = String(trimmed.dropFirst("sha256/".count))
-        }
-        if let decoded = Data(base64Encoded: trimmed), decoded.count == 32 {
-            return decoded
-        }
-        let hexClean = trimmed.replacingOccurrences(of: ":", with: "")
-        if hexClean.count == 64 {
-            var bytes = Data()
-            bytes.reserveCapacity(32)
-            var index = hexClean.startIndex
-            while index < hexClean.endIndex {
-                let next = hexClean.index(index, offsetBy: 2)
-                guard let byte = UInt8(hexClean[index..<next], radix: 16) else { return nil }
-                bytes.append(byte)
-                index = next
-            }
-            return bytes
-        }
-        return nil
-    }
-
-    /// Decodes a set of string SPKI SHA-256 pins into 32-byte `Data` digests.
-    public static func decodeSPKIPins(_ pins: Set<String>) -> Set<Data> {
-        Set(pins.compactMap(decodeSPKIPin))
     }
 
     private static func isValidHeaderName(_ name: String) -> Bool {

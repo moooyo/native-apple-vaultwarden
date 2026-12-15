@@ -171,7 +171,7 @@ SRC_DIR="$WORK_DIR/src"
 mkdir -p "$SRC_DIR"
 GIT_ATTR_NOSYSTEM=1 git --no-replace-objects archive HEAD | tar -x -C "$SRC_DIR"
 
-SPEC_FILE="Config/project.yml"
+SPEC_FILE="project.yml"
 echo "==> Generating Xcode project from $SPEC_FILE..."
 (
   cd "$SRC_DIR"

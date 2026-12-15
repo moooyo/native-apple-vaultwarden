@@ -464,69 +464,14 @@ struct SendWorkspaceViewModelTests {
     }
 }
 
-@Suite("Transfer, Audit, Sync & Settings ViewModel Tests")
+@Suite("Sync & Settings ViewModel Tests")
 @MainActor
-struct TransferAuditSyncSettingsViewModelTests {
+struct SyncAndSettingsViewModelTests {
     private func ephemeralDefaults() -> UserDefaults {
         let suite = "openvault.tests.settings.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
         return defaults
-    }
-
-    @Test("TransferViewModel gates export on master password and clears secrets before suspension")
-    func transferImportAndExport() async throws {
-        let mock = MockVaultCoreService()
-        let vm = TransferViewModel(core: mock)
-
-        // Encrypted JSON import requires password
-        vm.selectedImportFormat = .bitwardenEncryptedJSON
-        await #expect(throws: VaultCoreError.self) {
-            try await vm.importVault(accountID: "acct-1", data: Data("{}".utf8))
-        }
-
-        // Plain JSON import succeeds and clears password
-        vm.selectedImportFormat = .bitwardenJSON
-        vm.destinationFolderID = "folder-1"
-        _ = try await vm.importVault(accountID: "acct-1", data: Data("{}".utf8))
-        #expect(vm.lastImportResult != nil)
-
-        // Export rejects empty master password
-        await #expect(throws: VaultCoreError.self) {
-            try await vm.exportVaultToFile(accountID: "acct-1")
-        }
-
-        // Master-password-gated encrypted export clears passwords before suspension
-        let gate = AsyncGate()
-        let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("test-enc-export-\(UUID().uuidString).json")
-        defer { try? FileManager.default.removeItem(at: tempURL) }
-        await mock.setExportHandler { _, _, _ in
-            await gate.enterAndWaitForRelease()
-            try Data("encrypted".utf8).write(to: tempURL)
-            return TransferExportFile(
-                fileURL: tempURL,
-                suggestedFileExtension: "json",
-                isEncrypted: true,
-                excludedAttachmentsCount: 1,
-                excludedTrashCount: 2,
-                byteCount: 9
-            )
-        }
-
-        vm.selectedExportFormat = .bitwardenEncryptedJSON
-        vm.exportMasterPassword = "MasterPassword123!"
-        vm.exportEncryptionPassword = "ExportPassword456!"
-
-        let exportTask = Task { try await vm.exportVaultToFile(accountID: "acct-1") }
-        await gate.waitUntilStarted()
-        #expect(vm.exportMasterPassword == "")
-        #expect(vm.exportEncryptionPassword == "")
-
-        await gate.release()
-        let exportedFile = try await exportTask.value
-        defer { vm.releaseExportFile(exportedFile) }
-        #expect(exportedFile.isEncrypted == true)
-        #expect(vm.activeExportFile == exportedFile)
     }
 
     @Test("SyncStatusViewModel syncs and drains passkey handoffs")
@@ -703,37 +648,11 @@ struct TransferAuditSyncSettingsViewModelTests {
         #expect(vm.generatedValue == passphrase)
     }
 
-    @Test("Transfer, Audit, Generator, Settings, and ItemEdit enforce clear fencing, timeout recomputation, option clamping, and linkedID hygiene")
+    @Test("SessionTimeout, Generator, Settings, and ItemEdit enforce timeout recomputation, option clamping, and linkedID hygiene")
     func batch3ViewModelHardening() async throws {
-        // 1. TransferViewModel clear() fences in-flight export and clears destinationFolderID
         let mock = MockVaultCoreService()
-        let gate = AsyncGate()
-        let lateURL = FileManager.default.temporaryDirectory.appendingPathComponent("late-export-\(UUID().uuidString).json")
-        defer { try? FileManager.default.removeItem(at: lateURL) }
-        await mock.setExportHandler { _, _, _ in
-            await gate.enterAndWaitForRelease()
-            try Data("plaintext-secret".utf8).write(to: lateURL)
-            return TransferExportFile(
-                fileURL: lateURL,
-                suggestedFileExtension: "json",
-                isEncrypted: false,
-                excludedAttachmentsCount: 0,
-                excludedTrashCount: 0,
-                byteCount: 16
-            )
-        }
-        let transferVM = TransferViewModel(core: mock)
-        transferVM.destinationFolderID = "folder-acct-a"
-        transferVM.exportMasterPassword = "MasterPassword123!"
-        let exportTask = Task { try await transferVM.exportVaultToFile(accountID: "acct-a") }
-        await gate.waitUntilStarted()
-        transferVM.clear()
-        #expect(transferVM.destinationFolderID == nil)
-        await gate.release()
-        _ = try? await exportTask.value
-        #expect(transferVM.activeExportFile == nil)
 
-        // 2. SessionTimeoutCoordinator clears stale deadlines when SettingsViewModel changes autoLockPolicy
+        // 1. SessionTimeoutCoordinator clears stale deadlines when SettingsViewModel changes autoLockPolicy
         let dispatcher = VaultEventDispatcher(core: mock)
         let sessionVM = AppSessionViewModel(core: mock, dispatcher: dispatcher)
         let defaults = UserDefaults(suiteName: "SettingsPolicyChange-\(UUID().uuidString)")!

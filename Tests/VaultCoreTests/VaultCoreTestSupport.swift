@@ -1805,7 +1805,7 @@ struct VaultCoreTestHarness {
             let sessionConfig = URLSessionConfiguration.ephemeral
             sessionConfig.protocolClasses = [VaultCoreStubURLProtocol.self]
             let transport = HTTPTransport(
-                pinnedSPKISHA256: env.pinnedSPKISHA256,
+                environment: env,
                 baseConfiguration: sessionConfig
             )
             return BitwardenAPIClient(

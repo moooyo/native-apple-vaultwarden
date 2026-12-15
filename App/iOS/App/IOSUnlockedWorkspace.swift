@@ -28,7 +28,6 @@ struct IOSUnlockedWorkspace: View {
     let overviewStore: VaultOverviewStore
     let settingsModel: SettingsViewModel
     let generatorModel: GeneratorViewModel
-    let transferModel: TransferViewModel
     let syncModel: SyncStatusViewModel
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -65,7 +64,6 @@ struct IOSUnlockedWorkspace: View {
         overviewStore: VaultOverviewStore,
         settingsModel: SettingsViewModel,
         generatorModel: GeneratorViewModel,
-        transferModel: TransferViewModel,
         syncModel: SyncStatusViewModel
     ) {
         self.root = root
@@ -76,7 +74,6 @@ struct IOSUnlockedWorkspace: View {
         self.overviewStore = overviewStore
         self.settingsModel = settingsModel
         self.generatorModel = generatorModel
-        self.transferModel = transferModel
         self.syncModel = syncModel
         let vaultList = VaultListViewModel(
             core: core,
@@ -465,7 +462,6 @@ struct IOSUnlockedWorkspace: View {
                 SettingsScreen(
                     settingsModel: settingsModel,
                     syncModel: syncModel,
-                    transferModel: transferModel,
                     sessionModel: sessionModel,
                     account: account,
                     folders: vaultListModel.folders,

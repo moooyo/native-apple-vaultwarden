@@ -169,32 +169,8 @@ public protocol VaultSendServicing: Sendable {
     func deleteSend(accountID: String, sendID: String) async throws
 }
 
-/// Import and protected-file export operations.
-public protocol VaultTransferServicing: Sendable {
-    func previewImport(
-        accountID: String,
-        data: Data,
-        format: TransferImportFormat,
-        password: String?,
-        destinationFolderID: String?
-    ) async throws -> TransferImportPreview
-    func importVault(
-        accountID: String,
-        data: Data,
-        format: TransferImportFormat,
-        password: String?,
-        destinationFolderID: String?
-    ) async throws -> TransferImportSummary
-    func exportVaultToFile(
-        accountID: String,
-        masterPassword: String,
-        format: TransferExportFormat,
-        exportPassword: String?
-    ) async throws -> TransferExportFile
-}
-
-/// Import/export, generator history, account security management, and AutoFill policy tools.
-public protocol VaultToolsServicing: VaultTransferServicing {
+/// Generator history, account security management, custom headers, and AutoFill policy tools.
+public protocol VaultToolsServicing: Sendable {
     func generatorHistory(accountID: String) async throws -> [GeneratorHistoryItem]
     func recordGeneratedSecret(accountID: String, value: String) async throws
     func clearGeneratorHistory(accountID: String) async throws

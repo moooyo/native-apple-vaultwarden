@@ -3859,19 +3859,19 @@
         }
       }
     },
-    "Default TLS & endpoints": {
+    "Default endpoints & headers": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Default TLS & endpoints"
+            "value": "Default endpoints & headers"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "默认 TLS 与端点"
+            "value": "默认端点与请求头"
           }
         }
       }

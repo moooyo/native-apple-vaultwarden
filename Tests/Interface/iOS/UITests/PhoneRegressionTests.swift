@@ -137,7 +137,7 @@ final class PhoneRegressionTests: XCTestCase {
         captureBoard("iPhone-Trash", from: app)
     }
 
-    func testSearchCodesGeneratorSendSettingsAndTransferBoards() {
+    func testSearchCodesGeneratorSendAndSettingsBoards() {
         let app = launchFixtureApp(mode: .unlocked, appearance: .light)
         waitForVaultHome(in: app)
 
@@ -187,23 +187,6 @@ final class PhoneRegressionTests: XCTestCase {
         XCTAssertTrue(app.navigationBars["Settings"].firstMatch.waitForExistence(timeout: 6))
         XCTAssertTrue(app.staticTexts["alex@example.test"].firstMatch.waitForExistence(timeout: 6))
         captureBoard("iPhone-Settings", from: app)
-
-        // Navigate into Import & Export (TransferScreen).
-        let settingsContainer = app.collectionViews.firstMatch.exists ? app.collectionViews.firstMatch : app
-        let transferLink = app.buttons["Import & Export"].firstMatch
-        let transferCell = app.staticTexts["Import & Export"].firstMatch
-        if !scrollUntilHittable(transferLink, in: settingsContainer) {
-            XCTAssertTrue(
-                scrollUntilHittable(transferCell, in: settingsContainer),
-                "Expected Import & Export row in Settings."
-            )
-            transferCell.tap()
-        } else {
-            transferLink.tap()
-        }
-
-        XCTAssertTrue(app.navigationBars["Import & Export"].firstMatch.waitForExistence(timeout: 8))
-        captureBoard("iPhone-Transfer", from: app)
     }
 
     func testAutoFillPreviewBoard() {

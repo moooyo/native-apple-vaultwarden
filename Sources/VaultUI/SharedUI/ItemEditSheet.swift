@@ -1198,15 +1198,22 @@ public struct ItemEditSheet: View {
                     .font(VaultTokens.Typography.caption)
                     .foregroundStyle(.secondary)
                     .accessibilityHidden(true)
-                TextEditor(text: $viewModel.sshPrivateKey)
-                    .font(VaultTokens.Typography.monospacedSecret)
-                    .privacySensitive()
-                    .frame(minHeight: 96)
-                    .autocorrectionDisabled()
-                    #if os(iOS)
-                    .textInputAutocapitalization(.never)
-                    #endif
-                    .accessibilityLabel(Text("Private Key", bundle: .module))
+                if viewModel.isSSHPrivateKeyRedacted || !viewModel.canViewPassword {
+                    Text("Hidden by organization policy", bundle: .module)
+                        .font(VaultTokens.Typography.footnote)
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, VaultTokens.Spacing.xs)
+                } else {
+                    TextEditor(text: $viewModel.sshPrivateKey)
+                        .font(VaultTokens.Typography.monospacedSecret)
+                        .privacySensitive()
+                        .frame(minHeight: 96)
+                        .autocorrectionDisabled()
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        #endif
+                        .accessibilityLabel(Text("Private Key", bundle: .module))
+                }
             }
 
             VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {

@@ -70,10 +70,6 @@ final class IOSFixturePlatformBridge: PlatformBridge {
         copiedPlaintexts.append(value)
     }
 
-    func pickImportFile() async throws -> (data: Data, fileName: String)? {
-        nil
-    }
-
     func saveExportFile(_ data: Data, suggestedName: String) async throws -> Bool {
         true
     }
@@ -100,7 +96,6 @@ final class IOSFixtureRoot {
     let codesModel: CodesViewModel
     let sendModel: SendWorkspaceViewModel
     let generatorModel: GeneratorViewModel
-    let transferModel: TransferViewModel
     let syncModel: SyncStatusViewModel
 
     private var hasStarted = false
@@ -138,7 +133,6 @@ final class IOSFixtureRoot {
         self.codesModel = CodesViewModel(core: fixtureCore)
         self.sendModel = SendWorkspaceViewModel(core: fixtureCore)
         self.generatorModel = GeneratorViewModel(core: fixtureCore)
-        self.transferModel = TransferViewModel(core: fixtureCore)
         self.syncModel = SyncStatusViewModel(core: fixtureCore)
     }
 
@@ -155,7 +149,6 @@ final class IOSFixtureRoot {
         codesModel.clear()
         sendModel.clear()
         generatorModel.clear()
-        transferModel.clear()
         syncModel.clear()
     }
 }
@@ -519,7 +512,6 @@ private struct IOSFixtureUnlockedWorkspace: View {
                 SettingsScreen(
                     settingsModel: root.settingsModel,
                     syncModel: root.syncModel,
-                    transferModel: root.transferModel,
                     sessionModel: root.sessionModel,
                     account: account,
                     folders: root.vaultListModel.folders

@@ -28,9 +28,6 @@ extension VaultCoreError {
         if let cryptoError = error as? CryptoError {
             return .crypto(LogRedaction.redact(String(describing: cryptoError)))
         }
-        if let transferError = error as? TransferError {
-            return .transfer(LogRedaction.redact(transferError.errorDescription ?? String(describing: transferError)))
-        }
         if let sshError = error as? SSHAgentError {
             if sshError == .vaultLocked {
                 return .locked
@@ -92,8 +89,6 @@ extension VaultCoreError {
             return .invalidInput("Invalid path component: \(LogRedaction.redact(component))")
         case .redirectBlocked:
             return .network(statusCode: nil, message: "HTTP redirect was blocked.")
-        case .pinningFailed:
-            return .network(statusCode: nil, message: "TLS certificate pinning failed.")
         case .cipherCreateUnconfirmed:
             return .conflict("Cipher creation could not be confirmed after transmission.")
         case .decodingFailed(let detail):

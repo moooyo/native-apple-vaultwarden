@@ -6,7 +6,7 @@ OpenVault is a native Swift 6.2 personal Vaultwarden / Bitwarden-compatible clie
 
 ## 1. Module Topology
 
-OpenVault is organized into six SwiftPM libraries (plus one vendored C library) and four XcodeGen targets (`Config/project.yml`).
+OpenVault is organized into six SwiftPM libraries (plus one vendored C library) and four XcodeGen targets (`project.yml`).
 
 ```mermaid
 flowchart LR

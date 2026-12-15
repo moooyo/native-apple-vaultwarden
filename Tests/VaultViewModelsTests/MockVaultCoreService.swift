@@ -144,8 +144,6 @@ actor MockVaultCoreService: VaultCoreServicing {
     var attachmentDeleteCalls: [(cipherID: String, attachmentID: String, repromptPassword: String?)] = []
     var biometricUnlockCallCount = 0
     var syncCalls: [(accountID: String, forceFullSync: Bool)] = []
-    var exportCalls: [(masterPassword: String, format: TransferExportFormat, exportPassword: String?)] = []
-    var importCalls: [(format: TransferImportFormat, password: String?, destinationFolderID: String?)] = []
 
     var signInHandler: (@Sendable (LoginRequest) async throws -> LoginOutcome)?
     var unlockPasswordHandler: (@Sendable (String, String) async throws -> AccountInfo)?
@@ -155,8 +153,6 @@ actor MockVaultCoreService: VaultCoreServicing {
     var detailHandler: (@Sendable (String, String) async throws -> CipherDetailView)?
     var activeTOTPHandler: (@Sendable (String, Date) async throws -> [TOTPCodeSnapshot])?
     var totpCodeHandler: (@Sendable (String, String, Date) async throws -> TOTPCodeSnapshot)?
-    var importHandler: (@Sendable (Data, TransferImportFormat, String?, String?) async throws -> TransferImportSummary)?
-    var exportHandler: (@Sendable (String, TransferExportFormat, String?) async throws -> TransferExportFile)?
     var generatorHistoryHandler: (@Sendable (String) async throws -> [GeneratorHistoryItem])?
     var recordGeneratedSecretHandler: (@Sendable (String, String) async throws -> Void)?
     var createSendHandler: (@Sendable (String, SendDraftInput, URL?) async throws -> SendSummary)?
@@ -287,14 +283,6 @@ actor MockVaultCoreService: VaultCoreServicing {
 
     func setTOTPCodeHandler(_ handler: (@Sendable (String, String, Date) async throws -> TOTPCodeSnapshot)?) {
         totpCodeHandler = handler
-    }
-
-    func setImportHandler(_ handler: (@Sendable (Data, TransferImportFormat, String?, String?) async throws -> TransferImportSummary)?) {
-        importHandler = handler
-    }
-
-    func setExportHandler(_ handler: (@Sendable (String, TransferExportFormat, String?) async throws -> TransferExportFile)?) {
-        exportHandler = handler
     }
 
     func setGeneratorHistoryHandler(_ handler: (@Sendable (String) async throws -> [GeneratorHistoryItem])?) {
@@ -564,17 +552,6 @@ actor MockVaultCoreService: VaultCoreServicing {
         return TwoFactorRecoveryCode(code: storedRecoveryCode)
     }
 
-    func previewImport(
-        accountID: String,
-        data: Data,
-        format: TransferImportFormat,
-        password: String?,
-        destinationFolderID: String?
-    ) async throws -> TransferImportPreview {
-        _ = (accountID, data, format, password, destinationFolderID)
-        return TransferImportPreview(itemCount: 0, folderCount: 0, skippedCount: 0)
-    }
-
     var storedHomelabConfig = HomelabNetworkConfig()
     var updatedHomelabPatches: [HomelabNetworkConfigPatch] = []
     var vaultOverviewCallCount: Int = 0
@@ -592,21 +569,8 @@ actor MockVaultCoreService: VaultCoreServicing {
     ) async throws -> HomelabNetworkConfig {
         _ = accountID
         updatedHomelabPatches.append(patch)
-        let pins = patch.pinnedSPKISHA256 ?? storedHomelabConfig.pinnedSPKISHA256
-        let cas = patch.customRootCADER ?? storedHomelabConfig.customRootCADER
         let headerNames = patch.customHeaders.map { $0.keys.sorted() } ?? storedHomelabConfig.customHeaderNames
-        let hasClientCert: Bool
-        if let p12 = patch.clientCertificatePKCS12 {
-            hasClientCert = (p12 != nil && !(p12?.isEmpty ?? true))
-        } else {
-            hasClientCert = storedHomelabConfig.hasClientCertificate
-        }
-        storedHomelabConfig = HomelabNetworkConfig(
-            pinnedSPKISHA256: pins,
-            customRootCADER: cas,
-            customHeaderNames: headerNames,
-            hasClientCertificate: hasClientCert
-        )
+        storedHomelabConfig = HomelabNetworkConfig(customHeaderNames: headerNames)
         return storedHomelabConfig
     }
 
@@ -1337,46 +1301,7 @@ actor MockVaultCoreService: VaultCoreServicing {
         sends.removeAll { $0.id == sendID }
     }
 
-    // MARK: - VaultCoreServicing: Transfer & Security Tools
-
-    func importVault(
-        accountID: String,
-        data: Data,
-        format: TransferImportFormat,
-        password: String?,
-        destinationFolderID: String?
-    ) async throws -> TransferImportSummary {
-        importCalls.append((format, password, destinationFolderID))
-        if let importHandler {
-            return try await importHandler(data, format, password, destinationFolderID)
-        }
-        return TransferImportSummary(importedFolderCount: 0, importedCipherCount: 0, skippedCount: 0, warnings: [])
-    }
-
-    func exportVaultToFile(
-        accountID: String,
-        masterPassword: String,
-        format: TransferExportFormat,
-        exportPassword: String?
-    ) async throws -> TransferExportFile {
-        exportCalls.append((masterPassword, format, exportPassword))
-        if let exportHandler {
-            return try await exportHandler(masterPassword, format, exportPassword)
-        }
-        let id = UUID()
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("mock-export-\(id.uuidString.lowercased()).json")
-        try Data("{}".utf8).write(to: url)
-        return TransferExportFile(
-            id: id,
-            fileURL: url,
-            suggestedFileExtension: "json",
-            isEncrypted: format == .bitwardenEncryptedJSON,
-            excludedAttachmentsCount: 0,
-            excludedTrashCount: 0,
-            byteCount: 2
-        )
-    }
+    // MARK: - VaultCoreServicing: Security Tools
 
     func generatorHistory(accountID: String) async throws -> [GeneratorHistoryItem] {
         if let generatorHistoryHandler {
