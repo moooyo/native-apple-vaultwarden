@@ -8,7 +8,6 @@ import VaultAutoFillEngine
 /// lock-free Keychain lease, and never imports SQLCipher, VaultStorage, networking, or sync.
 actor AutoFillExtensionEnvironment {
     private var reader: VaultReader?
-    private var inFlightUnlock: Task<VaultReader, Error>?
 
     private nonisolated func sharedKeychain() -> KeychainBridge {
         KeychainBridge(
@@ -72,23 +71,19 @@ actor AutoFillExtensionEnvironment {
         return created
     }
 
-    /// Single-flight biometric unlock: coalesces concurrent unlock callers (e.g. rapid category
-    /// or search changes in `AutoFillTextInsertView`) onto one biometric prompt.
-    func ensureUnlocked(reason: String) async throws -> VaultReader {
+    /// Single-flight biometric unlock: coalesces concurrent unlock callers targeting the same
+    /// account onto one biometric prompt and cleanly supersedes an in-flight unlock if
+    /// `targetAccountID` changes.
+    func ensureUnlocked(
+        reason: String,
+        targetAccountID: String? = nil
+    ) async throws -> VaultReader {
         let currentReader = try await makeReader()
-        if await currentReader.isUnlocked {
-            return currentReader
-        }
-        if let existing = inFlightUnlock {
-            return try await existing.value
-        }
-        let task = Task<VaultReader, Error> {
-            _ = try await currentReader.unlockWithBiometrics(reason: reason)
-            return currentReader
-        }
-        inFlightUnlock = task
-        defer { inFlightUnlock = nil }
-        return try await task.value
+        _ = try await currentReader.ensureUnlocked(
+            reason: reason,
+            targetAccountID: targetAccountID
+        )
+        return currentReader
     }
 
     func handleMemoryWarning() async {
@@ -98,8 +93,6 @@ actor AutoFillExtensionEnvironment {
     }
 
     func lockAndReset() async {
-        inFlightUnlock?.cancel()
-        inFlightUnlock = nil
         if let reader {
             await reader.lock()
         }

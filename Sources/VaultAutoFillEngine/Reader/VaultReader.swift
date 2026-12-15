@@ -27,11 +27,18 @@ public actor VaultReader {
     let lease: LockFreeAutoFillLease
     let eventInbox: AutoFillEventInbox
 
+    private struct InFlightUnlock {
+        let id: UUID
+        let targetAccountID: String?
+        let task: Task<String, Error>
+    }
+
     private var unlockedLease: AutoFillLeaseRecord?
     private var activeSnapshot: AutoFillSnapshotReader?
     private var activeEquivalentDomains: EquivalentDomainMatcher = EquivalentDomainMatcher(equivalentDomains: [])
     private var cachedInboxSnapshot: AutoFillInboxSnapshot?
     private var cachedInboxAccountID: String?
+    private var inFlightUnlock: InFlightUnlock?
 
     /// Creates a `VaultReader` backed by an immutable `.ovsnap` `AutoFillSnapshotStore`.
     public init(
@@ -68,6 +75,51 @@ public actor VaultReader {
         (try? await lease.allActiveLeases().map(\.accountID)) ?? []
     }
 
+    /// Single-flight biometric unlock: returns immediately if already unlocked for
+    /// `targetAccountID` (or any unlocked session when `targetAccountID == nil`), coalesces
+    /// concurrent unlock requests targeting the same account onto one biometric prompt, and
+    /// cleanly supersedes an in-flight unlock when `targetAccountID` changes.
+    @discardableResult
+    public func ensureUnlocked(
+        reason: String,
+        targetAccountID: String? = nil
+    ) async throws -> String {
+        if let activeLease = unlockedLease,
+           activeSnapshot != nil,
+           await keyring.isUnlocked(accountID: activeLease.accountID) {
+            if targetAccountID == nil || activeLease.accountID == targetAccountID {
+                return activeLease.accountID
+            }
+        }
+
+        if let existing = inFlightUnlock {
+            if existing.targetAccountID == targetAccountID {
+                return try await existing.task.value
+            }
+            existing.task.cancel()
+            inFlightUnlock = nil
+        }
+
+        let unlockID = UUID()
+        let task = Task<String, Error> {
+            try await self.unlockWithBiometrics(
+                reason: reason,
+                targetAccountID: targetAccountID
+            )
+        }
+        inFlightUnlock = InFlightUnlock(
+            id: unlockID,
+            targetAccountID: targetAccountID,
+            task: task
+        )
+        defer {
+            if inFlightUnlock?.id == unlockID {
+                inFlightUnlock = nil
+            }
+        }
+        return try await task.value
+    }
+
     /// Validates the cross-process AutoFill lease for `targetAccountID` (or the default active
     /// account when `nil`), unwraps the account's `UserKey` via biometrics, re-validates the
     /// lease to close cross-process account-switch/lock races, unlocks `VaultKeyring`, opens
@@ -78,10 +130,12 @@ public actor VaultReader {
         reason: String,
         targetAccountID: String? = nil
     ) async throws -> String {
+        try Task.checkCancellation()
         let initialLease = try await validateLeaseOrFail(
             expectedAccountID: targetAccountID,
             expectedSessionID: nil
         )
+        try Task.checkCancellation()
 
         let userKey: SymmetricCryptoKey
         do {
@@ -89,12 +143,16 @@ public actor VaultReader {
                 reason: reason,
                 accountID: initialLease.accountID
             )
+        } catch is CancellationError {
+            throw CancellationError()
         } catch let bridgeError as SecurityBridgeError {
             throw Self.mapBiometricError(bridgeError)
         } catch {
             throw VaultReaderError.biometricUnavailable
         }
         defer { userKey.erase() }
+
+        try Task.checkCancellation()
 
         // Re-validate lease after the interactive biometric prompt to fence against
         // cross-process lock, sign-out, expiry, or (for untargeted active-account unlock)
@@ -107,6 +165,7 @@ public actor VaultReader {
             await lock()
             throw VaultReaderError.leaseRevoked
         }
+        try Task.checkCancellation()
 
         activeSnapshot?.close()
         activeSnapshot = nil
@@ -140,10 +199,26 @@ public actor VaultReader {
             throw Self.mapStorageError(error)
         }
 
+        if Task.isCancelled {
+            snapshot.close()
+            if unlockedLease?.accountID != confirmedLease.accountID {
+                await keyring.lock(accountID: confirmedLease.accountID)
+            }
+            throw CancellationError()
+        }
+
         await installOrganizationKeysBestEffort(
             accountID: confirmedLease.accountID,
             metadata: snapshot.metadata
         )
+
+        if Task.isCancelled {
+            snapshot.close()
+            if unlockedLease?.accountID != confirmedLease.accountID {
+                await keyring.lock(accountID: confirmedLease.accountID)
+            }
+            throw CancellationError()
+        }
 
         activeSnapshot = snapshot
         activeEquivalentDomains = EquivalentDomainMatcher(
@@ -156,6 +231,8 @@ public actor VaultReader {
     /// Immediately closes the snapshot file descriptor, erases cached pages & all in-memory
     /// key material in `VaultKeyring`, and clears active session state.
     public func lock() async {
+        inFlightUnlock?.task.cancel()
+        inFlightUnlock = nil
         activeSnapshot?.close()
         activeSnapshot = nil
         activeEquivalentDomains = EquivalentDomainMatcher(equivalentDomains: [])

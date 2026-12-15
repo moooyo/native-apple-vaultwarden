@@ -1,0 +1,244 @@
+@preconcurrency import AuthenticationServices
+import Foundation
+import VaultPrimitives
+import VaultAutoFillEngine
+
+/// Coordinates non-UI relying-party credential update reports (`SupportsCredentialUpdate`).
+///
+/// Routes each report strictly to the owning account(s) (never broadcasting cross-account
+/// metadata across sibling signed-in accounts), binds every inbox write to the target lease
+/// and `expectedSessionID`, and enforces a bounded 2500ms timeout around the OS activity token.
+@MainActor
+final class AutoFillCredentialUpdateCoordinator {
+    private static let writeTimeout: Duration = .milliseconds(2500)
+
+    private unowned let host: any AutoFillExtensionHost
+
+    init(host: any AutoFillExtensionHost) {
+        self.host = host
+    }
+
+    func reportPublicKeyCredentialUpdate(
+        forRelyingParty relyingParty: String,
+        userHandle: Data,
+        newName: String
+    ) {
+        enqueueCredentialUpdateReport(
+            .passkeyUserNameUpdated(
+                rpID: relyingParty,
+                userHandle: userHandle,
+                newName: newName,
+                reportedAt: Date()
+            )
+        )
+    }
+
+    func reportUnknownPublicKeyCredential(
+        forRelyingParty relyingParty: String,
+        credentialID: Data
+    ) {
+        enqueueCredentialUpdateReport(
+            .unknownPasskey(
+                rpID: relyingParty,
+                credentialID: credentialID,
+                reportedAt: Date()
+            )
+        )
+    }
+
+    func reportAllAcceptedPublicKeyCredentials(
+        forRelyingParty relyingParty: String,
+        userHandle: Data,
+        acceptedCredentialIDs: [Data]
+    ) {
+        enqueueCredentialUpdateReport(
+            .allAcceptedPasskeys(
+                rpID: relyingParty,
+                userHandle: userHandle,
+                acceptedCredentialIDs: acceptedCredentialIDs,
+                reportedAt: Date()
+            )
+        )
+    }
+
+    func reportUnusedPasswordCredential(
+        forDomain domain: String,
+        userName: String
+    ) {
+        enqueueCredentialUpdateReport(
+            .unusedPassword(
+                domain: domain,
+                userName: userName,
+                reportedAt: Date()
+            )
+        )
+    }
+
+    private func enqueueCredentialUpdateReport(_ event: AutoFillCredentialUpdateEvent) {
+        // `report*` callbacks are synchronous void hooks with no `extensionContext.complete*`
+        // counterpart. Track them as background work so they never cancel interactive UI tasks,
+        // and race the write against a strict 2500ms deadline so the OS activity token is never
+        // held past the bound.
+        let env = host.environment
+        let timeout = Self.writeTimeout
+
+        host.taskTracker.runBackground(priority: .userInitiated) {
+            let token = ProcessInfo.processInfo.beginActivity(
+                options: .userInitiated,
+                reason: "Enqueue OpenVault AutoFill credential update report"
+            )
+            var activityEnded = false
+            let endActivityOnce = {
+                if !activityEnded {
+                    activityEnded = true
+                    ProcessInfo.processInfo.endActivity(token)
+                }
+            }
+            defer { endActivityOnce() }
+
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask(priority: .userInitiated) {
+                    await Self.writeCredentialUpdateReport(event: event, environment: env)
+                }
+                group.addTask(priority: .utility) {
+                    try? await Task.sleep(for: timeout)
+                }
+                _ = await group.next()
+                group.cancelAll()
+                // Release the OS activity token as soon as either the write completes or the
+                // deadline fires so a stuck Keychain/IO call cannot hold the activity open.
+                endActivityOnce()
+            }
+        }
+    }
+
+    private nonisolated static func writeCredentialUpdateReport(
+        event: AutoFillCredentialUpdateEvent,
+        environment: AutoFillExtensionEnvironment
+    ) async {
+        guard !Task.isCancelled else { return }
+
+        let lease = await environment.makeLease()
+        guard let activeLeases = try? await lease.allActiveLeases(),
+              !activeLeases.isEmpty,
+              !Task.isCancelled else {
+            return
+        }
+
+        let targetLeases: [AutoFillLeaseRecord]
+        if activeLeases.count == 1 {
+            targetLeases = activeLeases
+        } else {
+            let activeAccountLease = try? await lease.activeLease()
+            guard !Task.isCancelled else { return }
+
+            let storedIdentities = await fetchStoredIdentities(for: event)
+            guard !Task.isCancelled else { return }
+
+            targetLeases = CredentialUpdateTargetResolver.resolveTargetLeases(
+                for: event,
+                activeLeases: activeLeases,
+                activeAccountLease: activeAccountLease,
+                storedIdentities: storedIdentities
+            )
+        }
+
+        guard !targetLeases.isEmpty,
+              !Task.isCancelled,
+              let inbox = try? await environment.makeEventInbox() else {
+            return
+        }
+
+        for targetLease in targetLeases {
+            guard !Task.isCancelled else { return }
+            let staged = StagedCredentialUpdate(accountID: targetLease.accountID, event: event)
+            try? await inbox.append(
+                .credentialUpdated(staged),
+                lease: lease,
+                expectedSessionID: targetLease.sessionID
+            )
+        }
+    }
+
+    private nonisolated static func fetchStoredIdentities(
+        for event: AutoFillCredentialUpdateEvent
+    ) async -> [StoredCredentialIdentityDescriptor] {
+        guard !Task.isCancelled else { return [] }
+        let store = ASCredentialIdentityStore.shared
+        let state = await store.state()
+        guard state.isEnabled, !Task.isCancelled else { return [] }
+
+        let types: ASCredentialIdentityStore.IdentityTypes
+        let serviceIdentifier: ASCredentialServiceIdentifier?
+        switch event {
+        case .passkeyUserNameUpdated(let rpID, _, _, _),
+             .unknownPasskey(let rpID, _, _),
+             .allAcceptedPasskeys(let rpID, _, _, _):
+            types = .passkey
+            if let normalizedRPID = BlindIndex.normalizeRPID(rpID) {
+                serviceIdentifier = ASCredentialServiceIdentifier(
+                    identifier: normalizedRPID,
+                    type: .domain
+                )
+            } else {
+                serviceIdentifier = nil
+            }
+
+        case .unusedPassword(let domain, _, _):
+            types = .password
+            if let normalizedHost = BlindIndex.normalizeDomain(domain)?.host {
+                serviceIdentifier = ASCredentialServiceIdentifier(
+                    identifier: normalizedHost,
+                    type: .domain
+                )
+            } else {
+                serviceIdentifier = nil
+            }
+        }
+
+        var rawIdentities = await store.credentialIdentities(
+            forService: serviceIdentifier,
+            credentialIdentityTypes: types
+        )
+        // Password identities with custom ports/paths may be stored as `.URL` service
+        // identifiers rather than `.domain`, so fall back to a type-scoped query when
+        // the domain-scoped lookup returns empty.
+        if rawIdentities.isEmpty, serviceIdentifier != nil, !Task.isCancelled {
+            rawIdentities = await store.credentialIdentities(
+                forService: nil,
+                credentialIdentityTypes: types
+            )
+        }
+
+        guard !Task.isCancelled else { return [] }
+        return rawIdentities.compactMap(Self.descriptor(from:))
+    }
+
+    private nonisolated static func descriptor(
+        from identity: any ASCredentialIdentity
+    ) -> StoredCredentialIdentityDescriptor? {
+        if let passkey = identity as? ASPasskeyCredentialIdentity,
+           let recordID = passkey.recordIdentifier,
+           !recordID.isEmpty {
+            return StoredCredentialIdentityDescriptor(
+                kind: .passkey,
+                serviceIdentifier: passkey.relyingPartyIdentifier,
+                user: passkey.userName,
+                recordIdentifier: recordID,
+                credentialID: passkey.credentialID,
+                userHandle: passkey.userHandle
+            )
+        }
+        if let password = identity as? ASPasswordCredentialIdentity,
+           let recordID = password.recordIdentifier,
+           !recordID.isEmpty {
+            return StoredCredentialIdentityDescriptor(
+                kind: .password,
+                serviceIdentifier: password.serviceIdentifier.identifier,
+                user: password.user,
+                recordIdentifier: recordID
+            )
+        }
+        return nil
+    }
+}
