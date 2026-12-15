@@ -141,6 +141,7 @@ final class MacAppState {
     let transferModel: TransferViewModel
     let syncModel: SyncStatusViewModel
     let settingsModel: SettingsViewModel
+    let hostCoordinator: HostSessionCoordinator
     let timeoutMonitor: MacSessionTimeoutMonitor
     let globalHotKeyManager = MacGlobalHotKeyManager()
     let inboxWatcher: MacInboxDirectoryWatcher
@@ -149,8 +150,6 @@ final class MacAppState {
 
     private var cachedUnlockModel: UnlockViewModel?
     private var hasStarted: Bool = false
-    private var autoSyncTask: Task<Void, Never>?
-    private var lastAutoSyncedGeneration: UUID?
     private var lastActiveAccountID: String?
     private var phaseTransitionTask: Task<Void, Never>?
     private var vaultChangeTask: Task<Void, Never>?
@@ -168,21 +167,9 @@ final class MacAppState {
     var deletingFolder: FolderSummary?
     var archivedCount: Int { vaultListModel.archivedCount }
     var trashedCount: Int { vaultListModel.trashedCount }
-    var pendingAutoFillSaveCount: Int { syncModel.pendingAutoFillStatus.pendingEventCount }
+    var pendingAutoFillSaveCount: Int { hostCoordinator.pendingAutoFillSaveCount }
     var pendingAutoFillPromptMessage: String? {
-        if syncModel.isAutoFillStatusIndeterminate {
-            return localized("Unable to verify staged AutoFill saves. Open and unlock to review.")
-        }
-        if syncModel.pendingAutoFillStatus.hasPendingEvents {
-            if case .unlocked = sessionModel.phase {
-                return localized("Saved by AutoFill on this device. Importing into your vault.")
-            }
-            return localized("Open and unlock to finish saving.")
-        }
-        if syncModel.pendingAutoFillStatus.hasQuarantinedEvents {
-            return localized("Staged AutoFill data needs attention.")
-        }
-        return nil
+        hostCoordinator.pendingAutoFillPromptMessage(locale: localeOverride)
     }
     var resultToastMessage: String?
     var editCommandTrigger: Int = 0
@@ -224,9 +211,15 @@ final class MacAppState {
         self.codesModel = CodesViewModel(core: core)
         self.generatorModel = GeneratorViewModel(core: core)
         self.sendModel = SendWorkspaceViewModel(core: core)
+        let syncModel = SyncStatusViewModel(core: core)
         self.transferModel = TransferViewModel(core: core)
-        self.syncModel = SyncStatusViewModel(core: core)
+        self.syncModel = syncModel
         self.settingsModel = settingsModel
+        self.hostCoordinator = HostSessionCoordinator(
+            sessionModel: sessionModel,
+            settingsModel: settingsModel,
+            syncModel: syncModel
+        )
 
         self.timeoutMonitor = MacSessionTimeoutMonitor(
             sessionModel: sessionModel,
@@ -326,14 +319,10 @@ final class MacAppState {
         queueSyncAfterImport: Bool,
         showToast: Bool
     ) async {
-        guard case .unlocked(let account) = sessionModel.phase,
-              account.id == accountID else {
-            return
-        }
-        let drained = (try? await syncModel.drainPasskeyHandoffs(
+        let (drained, _) = await hostCoordinator.drainAutoFillHandoffsIfUnlocked(
             accountID: accountID,
             queueSyncAfterImport: queueSyncAfterImport
-        )) ?? 0
+        )
         guard drained > 0,
               case .unlocked(let current) = sessionModel.phase,
               current.id == accountID else {
@@ -361,14 +350,7 @@ final class MacAppState {
     }
 
     var localeOverride: Locale? {
-        switch settingsModel.language {
-        case .system:
-            return nil
-        case .english:
-            return Locale(identifier: "en")
-        case .simplifiedChinese:
-            return Locale(identifier: "zh-Hans")
-        }
+        settingsModel.language.localeOverride
     }
 
     func localized(_ key: String.LocalizationValue) -> String {
@@ -434,11 +416,9 @@ final class MacAppState {
         inboxWatcher.stop()
 
         cachedUnlockModel = nil
-        autoSyncTask?.cancel()
-        autoSyncTask = nil
+        hostCoordinator.cancelAutoSync()
         vaultChangeTask?.cancel()
         vaultChangeTask = nil
-        lastAutoSyncedGeneration = nil
         activeEditModel?.clear()
         activeEditModel = nil
         transferSheetMode = nil
@@ -512,13 +492,11 @@ final class MacAppState {
             }
             lastActiveAccountID = account.id
             globalHotKeyManager.unregister()
-            autoSyncTask?.cancel()
-            autoSyncTask = nil
-            lastAutoSyncedGeneration = nil
+            hostCoordinator.cancelAutoSync()
             _ = unlockViewModel(for: account)
             await settingsModel.loadStatus(for: account)
-            _ = await syncModel.refreshPendingAutoFillHandoffs(
-                accountID: account.id,
+            _ = await hostCoordinator.refreshPendingAutoFillStatus(
+                for: account.id,
                 isAccountLocked: true
             )
 
@@ -529,29 +507,21 @@ final class MacAppState {
                 sidebarSelection = .allItems
             }
             globalHotKeyManager.unregister()
-            autoSyncTask?.cancel()
-            autoSyncTask = nil
-            lastAutoSyncedGeneration = nil
+            hostCoordinator.cancelAutoSync()
             cachedUnlockModel = nil
             await settingsModel.loadStatus(for: nil)
         }
     }
 
     private func scheduleAutoSyncIfNeeded(for account: AccountInfo) {
-        let generation = sessionModel.contentGeneration
-        guard lastAutoSyncedGeneration != generation else { return }
-        lastAutoSyncedGeneration = generation
-        autoSyncTask?.cancel()
-
-        let forceFullSync = (account.lastSyncedAt == nil)
         let accountID = account.id
-        autoSyncTask = Task { [weak self] in
-            guard let self else { return }
-            let outcome = await self.syncModel.syncIfNeeded(
-                accountID: accountID,
-                forceFullSync: forceFullSync
-            )
-            guard !Task.isCancelled,
+        hostCoordinator.scheduleAutoSyncIfNeeded(
+            for: account,
+            generation: sessionModel.contentGeneration,
+            drainBeforeSync: false,
+            drainAfterSync: false
+        ) { [weak self] outcome in
+            guard let self,
                   outcome != nil,
                   case .unlocked(let current) = self.sessionModel.phase,
                   current.id == accountID else {

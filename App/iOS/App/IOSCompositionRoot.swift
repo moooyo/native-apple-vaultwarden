@@ -1,5 +1,4 @@
 import BackgroundTasks
-import Darwin
 import Foundation
 import Observation
 import os
@@ -13,20 +12,19 @@ import VaultUI
 
 /// Signed-only composition root for the iOS/iPadOS application shell.
 ///
-/// Composes the in-process `VaultContainer`, coordinates SQLCipher lifecycle on background
-/// entry, and evaluates monotonic `ContinuousClock` auto-lock timeouts before lifting the
-/// privacy shield on foreground return.
+/// Composes `HostContainerBootstrap` and `HostSessionCoordinator`, coordinates SQLCipher
+/// lifecycle on background entry (`0xdead10cc` prevention), and schedules `BGProcessingTask`
+/// AutoFill inbox draining.
 @MainActor
 @Observable
 final class IOSCompositionRoot {
-    private static let databaseFileName = "openvault.sqlite"
-    private static let passkeyHandoffDirectoryName = "passkey-handoff"
     private static let deviceIdentifierDefaultsKey = "dev.moooyo.openvault.ios.device-identifier"
 
     // MARK: - Observable State
 
     private(set) var container: VaultContainer?
     var coreService: (any VaultCoreServicing)? { container }
+    private(set) var hostCoordinator: HostSessionCoordinator?
     private(set) var sessionModel: AppSessionViewModel?
     private(set) var settingsModel: SettingsViewModel?
     private(set) var generatorModel: GeneratorViewModel?
@@ -38,32 +36,22 @@ final class IOSCompositionRoot {
     /// and monotonic auto-lock evaluation are still running on foreground return.
     private(set) var foregroundReady: Bool = false
     /// Non-sensitive account-level counts of staged AutoFill inbox files awaiting host import.
-    /// Safe to read while locked; never exposes item names, domains, or secrets.
-    private(set) var pendingAutoFillStatus: PendingAutoFillHandoffStatus = PendingAutoFillHandoffStatus()
-    /// True when the AutoFill inbox directory could not be enumerated (unknown is never treated as zero).
-    private(set) var isAutoFillStatusIndeterminate: Bool = false
+    var pendingAutoFillStatus: PendingAutoFillHandoffStatus {
+        hostCoordinator?.pendingAutoFillStatus ?? PendingAutoFillHandoffStatus()
+    }
+    var isAutoFillStatusIndeterminate: Bool {
+        hostCoordinator?.isAutoFillStatusIndeterminate ?? false
+    }
     /// True when background handoff drain or post-import sync was deferred (e.g. locked, expired, or offline).
     private(set) var hasDeferredBackgroundHandoffs: Bool = false
 
     var pendingAutoFillSaveCount: Int {
-        pendingAutoFillStatus.pendingEventCount
+        hostCoordinator?.pendingAutoFillSaveCount ?? 0
     }
 
     /// Truthful, non-sensitive next-action prompt for pending AutoFill saves (safe while locked).
     var pendingAutoFillPromptMessage: String? {
-        if isAutoFillStatusIndeterminate {
-            return String(localized: "Unable to verify staged AutoFill saves. Open and unlock to review.")
-        }
-        if pendingAutoFillStatus.hasPendingEvents {
-            if case .unlocked = sessionModel?.phase {
-                return String(localized: "Saved by AutoFill on this device. Importing into your vault.")
-            }
-            return String(localized: "Open and unlock to finish saving.")
-        }
-        if pendingAutoFillStatus.hasQuarantinedEvents {
-            return String(localized: "Staged AutoFill data needs attention.")
-        }
-        return nil
+        hostCoordinator?.pendingAutoFillPromptMessage()
     }
 
     // MARK: - Private Lifecycle State
@@ -85,14 +73,12 @@ final class IOSCompositionRoot {
     private var scenePhases: [UUID: ScenePhase] = [:]
     private var bootstrapTask: Task<Void, Never>?
     private var lifecycleTask: Task<Void, Never>?
-    private var autoSyncTask: Task<Void, Never>?
     private var foregroundTimeoutTask: Task<Void, Never>?
-    private var lastAutoSyncedGeneration: UUID?
     private var notificationObservers: [any NSObjectProtocol] = []
     private var hasRegisteredBackgroundInboxTask: Bool = false
 
     init() {
-        Self.cleanupTemporaryStagingDirectories()
+        HostContainerBootstrap.cleanupTemporaryStagingDirectories()
         registerBackgroundInboxDrainTaskIfNeeded()
         notificationObservers = [
             NotificationCenter.default.addObserver(
@@ -311,12 +297,6 @@ final class IOSCompositionRoot {
         case periodic
         case soon(requiresNetwork: Bool)
         case cancel
-    }
-
-    private enum SharedInboxPresence {
-        case none
-        case present
-        case indeterminate
     }
 
     private func registerBackgroundInboxDrainTaskIfNeeded() {
@@ -732,8 +712,6 @@ final class IOSCompositionRoot {
         case .locked(let account):
             _ = await refreshPendingAutoFillStatus(for: account.id, isAccountLocked: true)
         case .signedOut, .loading:
-            pendingAutoFillStatus = PendingAutoFillHandoffStatus()
-            isAutoFillStatusIndeterminate = false
             hasDeferredBackgroundHandoffs = false
         }
     }
@@ -747,18 +725,14 @@ final class IOSCompositionRoot {
         foregroundTimeoutTask?.cancel()
         foregroundTimeoutTask = nil
         lastActivityRecordedAt = nil
-        autoSyncTask?.cancel()
-        autoSyncTask = nil
-        lastAutoSyncedGeneration = nil
+        hostCoordinator?.cancelAutoSync()
         generatorModel?.clear()
         transferModel?.clear()
         syncModel?.clear()
         settingsModel?.clearTransientSessionState()
-        pendingAutoFillStatus = PendingAutoFillHandoffStatus()
-        isAutoFillStatusIndeterminate = false
         hasDeferredBackgroundHandoffs = false
 
-        Self.cleanupTemporaryStagingDirectories()
+        HostContainerBootstrap.cleanupTemporaryStagingDirectories()
 
         if let sessionModel, case .locked(let lockedAccount) = sessionModel.phase {
             let lockedAccountID = lockedAccount.id
@@ -771,70 +745,29 @@ final class IOSCompositionRoot {
         }
     }
 
-    /// Removes orphaned plaintext Send and export staging directories from `tmp/`.
-    private static func cleanupTemporaryStagingDirectories() {
-        let tempDir = FileManager.default.temporaryDirectory
-        for directoryName in ["openvault-send-staging", "openvault-export-staging"] {
-            let directoryURL = tempDir.appendingPathComponent(directoryName, isDirectory: true)
-            try? FileManager.default.removeItem(at: directoryURL)
-        }
-    }
-
     /// Refreshes non-sensitive AutoFill inbox file counts without decrypting or requiring unlock.
     @discardableResult
     func refreshPendingAutoFillStatus(
         for accountID: String,
         isAccountLocked: Bool
     ) async -> PendingAutoFillHandoffStatus? {
-        if let syncModel {
-            let status = await syncModel.refreshPendingAutoFillHandoffs(
-                accountID: accountID,
-                isAccountLocked: isAccountLocked
-            )
-            pendingAutoFillStatus = syncModel.pendingAutoFillStatus
-            isAutoFillStatusIndeterminate = syncModel.isAutoFillStatusIndeterminate
-            return status
-        }
-        guard let container else { return nil }
-        do {
-            let status = try await container.pendingAutoFillHandoffStatus(accountID: accountID)
-            pendingAutoFillStatus = status
-            isAutoFillStatusIndeterminate = false
-            return status
-        } catch {
-            isAutoFillStatusIndeterminate = true
-            return nil
-        }
+        await hostCoordinator?.refreshPendingAutoFillStatus(
+            for: accountID,
+            isAccountLocked: isAccountLocked
+        )
     }
 
     /// Triggers a single best-effort vault sync whenever an unlocked session generation begins
-    /// (draining staged AutoFill handoffs first so newly imported saves flush in the same sync pass).
+    /// (draining staged AutoFill handoffs before and after sync).
     func autoSyncIfNeeded(for account: AccountInfo, generation: UUID) {
-        guard lastAutoSyncedGeneration != generation,
-              let syncModel else {
-            return
-        }
-        lastAutoSyncedGeneration = generation
-        autoSyncTask?.cancel()
-
-        let forceFullSync = (account.lastSyncedAt == nil)
-        let accountID = account.id
-        autoSyncTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            // Drain staged AutoFill saves directly to Vaultwarden BEFORE syncing so they
-            // upload immediately (or remain staged in the inbox if offline).
-            await self.drainPasskeyHandoffsIfUnlocked(
-                accountID: accountID,
-                queueSyncAfterImport: false
-            )
-            guard !Task.isCancelled else { return }
-            _ = await syncModel.syncIfNeeded(accountID: accountID, forceFullSync: forceFullSync)
-            guard !Task.isCancelled else { return }
-            // Catch any handoffs staged while initial sync was in flight and queue follow-up sync.
-            await self.drainPasskeyHandoffsIfUnlocked(
-                accountID: accountID,
-                queueSyncAfterImport: true
-            )
+        hostCoordinator?.scheduleAutoSyncIfNeeded(
+            for: account,
+            generation: generation,
+            drainBeforeSync: true,
+            drainAfterSync: true
+        ) { [weak self] _ in
+            guard let self, let syncModel = self.syncModel else { return }
+            self.hasDeferredBackgroundHandoffs = syncModel.hasPendingAutoFillHandoffs
         }
     }
 
@@ -844,30 +777,16 @@ final class IOSCompositionRoot {
         accountID: String,
         queueSyncAfterImport: Bool = true
     ) async {
-        guard let syncModel,
-              let sessionModel,
-              case .unlocked(let active) = sessionModel.phase,
-              active.id == accountID else {
-            return
-        }
-        do {
-            let count = try await syncModel.drainPasskeyHandoffs(
-                accountID: accountID,
-                queueSyncAfterImport: queueSyncAfterImport
-            )
-            pendingAutoFillStatus = syncModel.pendingAutoFillStatus
-            isAutoFillStatusIndeterminate = syncModel.isAutoFillStatusIndeterminate
-            hasDeferredBackgroundHandoffs = syncModel.hasPendingAutoFillHandoffs
-            if count > 0 {
-                logger.notice("Drained \(count, privacy: .public) staged AutoFill handoff(s).")
-            }
-        } catch {
-            pendingAutoFillStatus = syncModel.pendingAutoFillStatus
-            isAutoFillStatusIndeterminate = syncModel.isAutoFillStatusIndeterminate
-            hasDeferredBackgroundHandoffs = true
-            logger.error(
-                "AutoFill handoff drain failed: \(LogRedaction.redact(error.localizedDescription), privacy: .public)"
-            )
+        guard let hostCoordinator, let syncModel else { return }
+        let (count, failed) = await hostCoordinator.drainAutoFillHandoffsIfUnlocked(
+            accountID: accountID,
+            queueSyncAfterImport: queueSyncAfterImport
+        )
+        hasDeferredBackgroundHandoffs = failed || syncModel.hasPendingAutoFillHandoffs
+        if failed {
+            logger.error("AutoFill handoff drain failed.")
+        } else if count > 0 {
+            logger.notice("Drained \(count, privacy: .public) staged AutoFill handoff(s).")
         }
     }
 
@@ -995,80 +914,28 @@ final class IOSCompositionRoot {
 
     private func performBootstrap() async {
         do {
-            let privateDataDirectory = try Self.resolvePrivateDatabaseDirectory()
-            let sharedGroupDirectory = try Self.resolveSharedGroupDirectory()
-            let dbURL = privateDataDirectory.appendingPathComponent(Self.databaseFileName, isDirectory: false)
-
-            let accessGroup = OpenVaultConstants.keychainAccessGroup
-            let privateAccessGroup = OpenVaultConstants.privateKeychainAccessGroup
-            let service = OpenVaultConstants.keychainService
-            let keychain = KeychainBridge(
-                configuration: .dataProtection(
-                    accessGroup: accessGroup,
-                    service: service
+            let model = UIDevice.current.model.trimmingCharacters(in: .whitespacesAndNewlines)
+            let deviceName = model.isEmpty ? "OpenVault iOS" : "OpenVault (\(model))"
+            let bootstrapped = try await HostContainerBootstrap.bootstrap(
+                HostContainerBootstrap.Options(
+                    deviceIdentifierDefaultsKey: Self.deviceIdentifierDefaultsKey,
+                    deviceType: DeviceMetadata.DeviceType.iOS,
+                    deviceName: deviceName,
+                    applyCompleteFileProtection: true,
+                    appGroupID: OpenVaultConstants.appGroupID,
+                    sharedGroupSubdirectory: nil,
+                    failWhenConfiguredAppGroupUnavailable: false
                 )
             )
-            // App-private Keychain bound exclusively to OpenVault-iOS's own application-identifier
-            // access group (never granted to OpenVaultAutoFill-iOS).
-            let privateKeychain = KeychainBridge(
-                configuration: .dataProtection(
-                    accessGroup: privateAccessGroup,
-                    service: service + ".app-session"
-                )
-            )
-            let sessionTokenStore = KeychainSessionTokenStore(keychain: privateKeychain)
-            // SQLCipher master passphrase lives strictly in the host app's private Keychain.
-            let keyProvider = DatabaseKeyProvider(
-                storage: .shared(accessGroup: privateAccessGroup, service: service + ".app-db")
-            )
 
-            var passphrase = try await keyProvider.loadOrCreate(for: dbURL)
-            defer { passphrase.withUnsafeMutableBytes(SecureBytes.erase) }
-
-            let database = try VaultDatabase(
-                databaseURL: dbURL,
-                passphrase: passphrase,
-                mode: .readWrite
-            )
-
-            let keyring = VaultKeyring()
-            let autoFillLease = LockFreeAutoFillLease(keychain: keychain)
-            let watermarkStore = SnapshotGenerationWatermarkStore(keychain: keychain)
-            let snapshotsDirectory = sharedGroupDirectory.appendingPathComponent("snapshots", isDirectory: true)
-            let snapshotStore = AutoFillSnapshotStore(
-                directoryURL: snapshotsDirectory,
-                watermarkStore: watermarkStore
-            )
-            let inboxDirectory = sharedGroupDirectory.appendingPathComponent("inbox", isDirectory: true)
-            let eventInbox = AutoFillEventInbox(
-                directoryURL: inboxDirectory,
-                keychain: keychain
-            )
-            let identityPublisher = ASCredentialIdentityPublisher()
-            let configuration = VaultContainerConfiguration(
-                deviceMetadata: Self.persistentDeviceMetadata(),
-                autoFillAccessMode: .activeAppSession
-            )
-
-            let builtContainer = VaultContainer(
-                database: database,
-                keyring: keyring,
-                keychain: keychain,
-                sessionTokenStore: sessionTokenStore,
-                autoFillLease: autoFillLease,
-                snapshotStore: snapshotStore,
-                eventInbox: eventInbox,
-                identityPublisher: identityPublisher,
-                configuration: configuration
-            )
-
-            self.databaseKeyProvider = keyProvider
-            self.databaseURL = dbURL
-            self.container = builtContainer
+            self.databaseKeyProvider = bootstrapped.databaseKeyProvider
+            self.databaseURL = bootstrapped.databaseURL
+            self.container = bootstrapped.container
             self.isDatabaseSuspended = false
 
-            let session = AppSessionViewModel(core: builtContainer)
-            let settings = SettingsViewModel(core: builtContainer)
+            let session = AppSessionViewModel(core: bootstrapped.container)
+            let settings = SettingsViewModel(core: bootstrapped.container)
+            let sync = SyncStatusViewModel(core: bootstrapped.container)
             session.onContentGenerationRotated = { [weak self] in
                 self?.clearUnlockedViewModels()
             }
@@ -1078,9 +945,14 @@ final class IOSCompositionRoot {
             }
             self.sessionModel = session
             self.settingsModel = settings
-            self.generatorModel = GeneratorViewModel(core: builtContainer)
-            self.transferModel = TransferViewModel(core: builtContainer)
-            self.syncModel = SyncStatusViewModel(core: builtContainer)
+            self.generatorModel = GeneratorViewModel(core: bootstrapped.container)
+            self.transferModel = TransferViewModel(core: bootstrapped.container)
+            self.syncModel = sync
+            self.hostCoordinator = HostSessionCoordinator(
+                sessionModel: session,
+                settingsModel: settings,
+                syncModel: sync
+            )
 
             await session.start()
             await settings.loadStatus(for: session.activeAccount)
@@ -1113,150 +985,36 @@ final class IOSCompositionRoot {
         accountID: String,
         backgroundEnteredAt: ContinuousClock.Instant?,
         now: ContinuousClock.Instant,
-        settingsModel: SettingsViewModel
+        settingsModel _: SettingsViewModel
     ) -> Bool {
-        if backgroundEnteredAt != nil, settingsModel.shouldTriggerTimeout(for: .background) {
-            return true
-        }
-
-        if let limit = settingsModel.timeoutDuration(), let enteredAt = backgroundEnteredAt {
-            let elapsed = enteredAt.duration(to: now)
-            if elapsed >= limit {
-                return true
-            }
-        }
-
-        if settingsModel.autoLockPolicy != .immediately || backgroundEnteredAt != nil {
-            if settingsModel.isSessionExpired(for: accountID, at: now) {
-                return true
-            }
-        }
-
-        return false
+        hostCoordinator?.shouldExpireUnlockedSession(
+            accountID: accountID,
+            backgroundEnteredAt: backgroundEnteredAt,
+            now: now
+        ) ?? false
     }
 
     private func enforceTimeoutAction(
         for accountID: String,
-        settingsModel: SettingsViewModel,
-        sessionModel: AppSessionViewModel
+        settingsModel _: SettingsViewModel,
+        sessionModel _: AppSessionViewModel
     ) async {
-        settingsModel.clearAllTimeouts()
-        clearUnlockedViewModels()
-
-        switch settingsModel.timeoutAction {
-        case .lock:
-            await sessionModel.lockAll()
-        case .signOut:
-            await sessionModel.signOut(accountID: accountID)
+        await hostCoordinator?.enforceTimeoutAction(for: accountID) { [weak self] in
+            self?.clearUnlockedViewModels()
         }
     }
 
-    private static func resolvePrivateDatabaseDirectory() throws -> URL {
-        let appSupportURL = try FileManager.default.url(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask,
-            appropriateFor: nil,
-            create: true
-        )
-        let directory = appSupportURL.appendingPathComponent("OpenVault", isDirectory: true)
-        try FileManager.default.createDirectory(
-            at: directory,
-            withIntermediateDirectories: true,
-            attributes: [
-                .posixPermissions: NSNumber(value: 0o700),
-                .protectionKey: FileProtectionType.complete,
-            ]
-        )
-        var mutableDirectory = directory
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try? mutableDirectory.setResourceValues(values)
-        return directory
-    }
-
-    private static func resolveSharedGroupDirectory() throws -> URL {
-        if let groupURL = FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: OpenVaultConstants.appGroupID
-        ) {
-            return groupURL
-        }
-        return try resolvePrivateDatabaseDirectory()
-    }
-
-    /// Non-sensitive cold-launch filesystem probe checking whether any `.ovevt` files are staged
-    /// under the shared App Group inbox directory without opening SQLCipher or decrypting payloads.
-    private static func stagedInboxFilePresenceInSharedGroup() -> SharedInboxPresence {
-        guard let groupURL = try? resolveSharedGroupDirectory() else {
+    private static func stagedInboxFilePresenceInSharedGroup() -> HostContainerBootstrap.SharedInboxPresence {
+        guard let privateDir = try? HostContainerBootstrap.resolvePrivateDatabaseDirectory(applyCompleteFileProtection: true),
+              let sharedDir = try? HostContainerBootstrap.resolveSharedGroupDirectory(
+                appGroupID: OpenVaultConstants.appGroupID,
+                subdirectory: nil,
+                failWhenUnavailable: false,
+                fallbackPrivateDirectory: privateDir
+              ) else {
             return .indeterminate
         }
-        let inboxDir = groupURL.appendingPathComponent("inbox", isDirectory: true)
-        if isSymlink(inboxDir) {
-            return .indeterminate
-        }
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: inboxDir.path) else {
-            return .none
-        }
-        let accountDirs: [URL]
-        do {
-            accountDirs = try fm.contentsOfDirectory(
-                at: inboxDir,
-                includingPropertiesForKeys: [.isDirectoryKey],
-                options: [.skipsSubdirectoryDescendants]
-            )
-        } catch {
-            return .indeterminate
-        }
-
-        for dir in accountDirs where !dir.lastPathComponent.hasPrefix(".") {
-            if isSymlink(dir) {
-                return .indeterminate
-            }
-            guard (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
-                continue
-            }
-            let files: [URL]
-            do {
-                files = try fm.contentsOfDirectory(
-                    at: dir,
-                    includingPropertiesForKeys: nil,
-                    options: [.skipsSubdirectoryDescendants]
-                )
-            } catch {
-                return .indeterminate
-            }
-            if files.contains(where: { !$0.lastPathComponent.hasPrefix(".") && $0.pathExtension == AutoFillEventInbox.fileExtension }) {
-                return .present
-            }
-        }
-        return .none
-    }
-
-    private static func isSymlink(_ url: URL) -> Bool {
-        var st = stat()
-        guard Darwin.lstat(url.path, &st) == 0 else { return false }
-        return (st.st_mode & S_IFMT) == S_IFLNK
-    }
-
-    private static func persistentDeviceMetadata() -> DeviceMetadata {
-        let defaults = OpenVaultConstants.Preference.defaults
-        let identifier: String
-        if let existing = defaults.string(forKey: deviceIdentifierDefaultsKey), !existing.isEmpty {
-            identifier = existing
-        } else {
-            let generated = UUID().uuidString.lowercased()
-            defaults.set(generated, forKey: deviceIdentifierDefaultsKey)
-            identifier = generated
-        }
-
-        let model = UIDevice.current.model.trimmingCharacters(in: .whitespacesAndNewlines)
-        let deviceName = model.isEmpty ? "OpenVault iOS" : "OpenVault (\(model))"
-
-        return DeviceMetadata(
-            type: DeviceMetadata.DeviceType.iOS,
-            identifier: identifier,
-            name: deviceName
-        )
+        return HostContainerBootstrap.stagedInboxFilePresence(in: sharedDir)
     }
 }
 

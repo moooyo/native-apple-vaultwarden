@@ -22,14 +22,7 @@ struct OpenVaultIOSApp: App {
     }
 
     private var resolvedLocale: Locale? {
-        switch root.settingsModel?.language ?? .system {
-        case .system:
-            return nil
-        case .english:
-            return Locale(identifier: "en")
-        case .simplifiedChinese:
-            return Locale(identifier: "zh-Hans")
-        }
+        root.settingsModel?.language.localeOverride
     }
 }
 
