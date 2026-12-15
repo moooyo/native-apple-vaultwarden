@@ -268,8 +268,8 @@ struct ProtocolParserFuzzTests {
         }
     }
 
-    @Test("Fuzz .ovsnap v2 & recents.ovrec v2 binary files: mutated/corrupt files always fail closed without crashing")
-    func fuzzAutoFillSnapshotAndRecentsV2BinaryFiles() async throws {
+    @Test("Fuzz single-file .ovsnap v4 binary files: mutated/corrupt files always fail closed without crashing")
+    func fuzzAutoFillSnapshotV4BinaryFiles() async throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("openvault-ovsnap-fuzz-\(UUID().uuidString.lowercased())")
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -299,37 +299,23 @@ struct ProtocolParserFuzzTests {
                     revisionDate: "2026-12-14T00:00:00Z",
                     encName: "2.a|b|c"
                 ),
-            ],
-            blindEntries: [
-                AutoFillSnapshotBlindEntry(
-                    cipherID: "c-1",
-                    scope: .domain,
-                    tokenHash: Data(repeating: 0x42, count: 16)
-                ),
             ]
         )
 
         _ = try await store.publish(buildInput, snapshotKey: snapshotKey)
-        try await store.publishRecents(
-            accountID: "acct-fuzz",
-            recentCipherIDs: ["c-1"],
-            snapshotKey: snapshotKey
-        )
 
         let files = (FileManager.default.enumerator(at: tempDir, includingPropertiesForKeys: nil)?
             .allObjects as? [URL]) ?? []
         let snapPath = try #require(files.first { $0.pathExtension == "ovsnap" })
-        let recentsPath = try #require(files.first { $0.lastPathComponent == "recents.ovrec" })
         let validSnapBytes = try Data(contentsOf: snapPath)
-        let validRecentsBytes = try Data(contentsOf: recentsPath)
 
         var mutator = FuzzMutator(seed: 0xF008_0008)
 
-        // Mutate the on-disk `.ovsnap` v2 file 100 times (every single byte of the 96-byte
-        // authenticated v2 header + random body/tag mutations): MUST fail closed cleanly.
+        // Mutate the on-disk `.ovsnap` v4 file 100 times (every single byte of the 64-byte
+        // authenticated header + random body/tag mutations): MUST fail closed cleanly.
         for i in 0..<100 {
             var corrupted = validSnapBytes
-            if i < 96 && i < corrupted.count {
+            if i < 64 && i < corrupted.count {
                 corrupted[i] ^= 0x01
             } else {
                 corrupted = mutator.mutateBytes([validSnapBytes, Data("OVSN".utf8)], maxLength: validSnapBytes.count + 64)
@@ -339,24 +325,7 @@ struct ProtocolParserFuzzTests {
             await #expect(throws: (any Error).self) {
                 let reader = try await store.openSnapshot(accountID: "acct-fuzz", snapshotKey: snapshotKey)
                 defer { reader.close() }
-                try reader.forEachCipherPage { _ in true }
-            }
-        }
-
-        // Restore valid `.ovsnap` and systematically mutate `recents.ovrec` v2 (including every byte of
-        // its 56-byte authenticated prefix): every tampered recents file MUST fail closed.
-        try validSnapBytes.write(to: snapPath, options: .atomic)
-        for i in 0..<80 {
-            var corrupted = validRecentsBytes
-            if i < 56 && i < corrupted.count {
-                corrupted[i] ^= 0x01
-            } else {
-                corrupted = mutator.mutateBytes([validRecentsBytes, Data("OVRC".utf8)], maxLength: validRecentsBytes.count + 64)
-            }
-            if corrupted == validRecentsBytes { continue }
-            try corrupted.write(to: recentsPath, options: .atomic)
-            await #expect(throws: (any Error).self) {
-                _ = try await store.readRecents(accountID: "acct-fuzz", snapshotKey: snapshotKey)
+                _ = try reader.allCiphers()
             }
         }
     }

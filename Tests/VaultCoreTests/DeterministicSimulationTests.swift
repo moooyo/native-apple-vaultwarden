@@ -40,44 +40,24 @@ struct DeterministicRNG: Sendable {
 @Suite("Step 4: Deterministic Simulation Testing (DST)")
 struct DeterministicSimulationTests {
 
-    @Test("DST: ProjectionCoordinator preserves single-flight exclusion, cursor monotonicity under faults, and self-heals on recovery")
-    func projectionCoordinatorFaultInjectionAndCrashRecoveryDST() async throws {
+    @Test("DST: DerivedProjectionRefresher preserves single-flight exclusion under faults and self-heals on recovery")
+    func derivedProjectionRefresherFaultInjectionAndRecoveryDST() async throws {
         let seeds: [UInt64] = [0xA11C_0001, 0xA11C_0002, 0xA11C_0003, 0xA11C_0004]
 
         for seed in seeds {
             var rng = DeterministicRNG(seed: seed)
-            let tempDir = FileManager.default.temporaryDirectory
-                .appendingPathComponent("openvault-proj-dst-\(seed)-\(UUID().uuidString.lowercased())")
-            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-            defer { try? FileManager.default.removeItem(at: tempDir) }
-
-            let db = try VaultDatabase(
-                databaseURL: tempDir.appendingPathComponent("proj.sqlite"),
-                passphrase: Data("projection-dst-passphrase-32byte".utf8),
-                mode: .readWrite
-            )
             let accountID = "acct-proj-\(seed)"
-            try await db.upsertAccount(
-                AccountRow(
-                    id: accountID,
-                    email: "proj@example.com",
-                    serverURL: "https://vault.example.com",
-                    kdfType: 0,
-                    kdfIterations: 600_000
-                )
-            )
-
-            let coordinator = ProjectionCoordinator(database: db)
+            let refresher = DerivedProjectionRefresher(accountID: accountID)
 
             struct HandlerState: Sendable {
-                var activeByTarget: [ProjectionTarget: Int] = [:]
+                var activeByTarget: [DerivedProjectionTarget: Int] = [:]
                 var concurrencyViolation: Bool = false
                 var failRatePercent: Int = 55
                 var rng: DeterministicRNG
             }
             let handlerLock = OSAllocatedUnfairLock(initialState: HandlerState(rng: DeterministicRNG(seed: seed ^ 0x55AA)))
 
-            func makeHandler(for target: ProjectionTarget) -> @Sendable (String) async -> Bool {
+            func makeHandler(for target: DerivedProjectionTarget) -> @Sendable (String) async -> Bool {
                 { _ in
                     handlerLock.withLock { s in
                         let next = (s.activeByTarget[target] ?? 0) + 1
@@ -95,70 +75,34 @@ struct DeterministicSimulationTests {
                 }
             }
 
-            let handlers = ProjectionCoordinator.Handlers(
+            let handlers = DerivedProjectionRefresher.Handlers(
                 publishAutoFillSnapshot: makeHandler(for: .autofillSnapshot),
-                publishAutoFillRecents: makeHandler(for: .autofillRecents),
                 publishSSHIdentities: makeHandler(for: .sshIdentities),
                 publishOSCredentialStore: makeHandler(for: .osCredentialStore)
             )
 
-            for step in 0..<50 {
-                let roll = rng.nextInt(upperBound: 100)
-                if roll < 45 {
-                    let ts = "2026-12-14T00:00:\(String(format: "%02d", step % 60))Z"
-                    let cipherRow = CipherRow(
-                        id: "c-\(rng.nextInt(upperBound: 8))",
-                        accountID: accountID,
-                        type: rng.nextBool(probabilityPercent: 30) ? CipherType.sshKey.rawValue : CipherType.login.rawValue,
-                        revisionDate: ts,
-                        creationDate: ts,
-                        encName: "2.a|b|c"
-                    )
-                    try await db.upsertCiphers([cipherRow])
-                } else if roll < 70 {
-                    try await db.recordUse(
-                        of: "c-\(rng.nextInt(upperBound: 8))",
-                        accountID: accountID,
-                        context: "dst",
-                        at: Date(timeIntervalSince1970: TimeInterval(1_760_000_000 + step))
-                    )
-                }
+            for _ in 0..<50 {
+                let targets: Set<DerivedProjectionTarget> = rng.nextBool(probabilityPercent: 60)
+                    ? DerivedProjectionTarget.all
+                    : [.autofillSnapshot]
 
                 await withTaskGroup(of: Void.self) { group in
                     for _ in 0..<3 {
                         group.addTask {
-                            await coordinator.reconcile(accountID: accountID, handlers: handlers)
+                            await refresher.refresh(targets: targets, handlers: handlers)
                         }
                     }
-                }
-
-                let rev = try await db.vaultRevisionState(accountID: accountID)
-                let cursors = try await db.projectionCursors(accountID: accountID)
-                for target in ProjectionTarget.allCases {
-                    let applied = cursors[target] ?? 0
-                    let required = rev.requiredRevision(for: target)
-                    #expect(
-                        applied <= required,
-                        "Seed \(seed) step \(step): \(target) applied (\(applied)) > required (\(required))"
-                    )
                 }
             }
 
             handlerLock.withLock { $0.failRatePercent = 0 }
-            await coordinator.reconcile(accountID: accountID, handlers: handlers)
+            await refresher.refresh(targets: [], handlers: handlers)
 
-            let finalRev = try await db.vaultRevisionState(accountID: accountID)
-            let finalCursors = try await db.projectionCursors(accountID: accountID)
-            for target in ProjectionTarget.allCases {
-                let applied = finalCursors[target] ?? 0
-                let required = finalRev.requiredRevision(for: target)
-                #expect(
-                    applied == required,
-                    "Seed \(seed): \(target) failed to self-heal (applied=\(applied), required=\(required))"
-                )
-            }
+            let remaining = await refresher.pendingDirtyTargets()
+            #expect(remaining.isEmpty, "Seed \(seed): failed to self-heal remaining targets \(remaining)")
+
             let violated = handlerLock.withLock { $0.concurrencyViolation }
-            #expect(!violated, "Seed \(seed): ProjectionCoordinator violated single-flight exclusion")
+            #expect(!violated, "Seed \(seed): DerivedProjectionRefresher violated single-flight exclusion")
         }
     }
 }

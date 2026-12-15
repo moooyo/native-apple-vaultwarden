@@ -30,7 +30,7 @@ extension VaultContainer {
                 return outcome
             } catch {
                 if await self.isLeaseActive(lease) {
-                    await self.reconcileProjections(accountID: accountID, expectedLease: lease)
+                    await self.refreshDerivedProjections(accountID: accountID, targets: [], expectedLease: lease)
                 }
                 throw VaultCoreError.map(error)
             }
@@ -50,8 +50,11 @@ extension VaultContainer {
             await invalidateSummaryCache(accountID: id)
             try await requireActiveLease(lease)
             emit(.vaultChanged(accountID: id))
+            await refreshDerivedProjections(accountID: id, targets: DerivedProjectionTarget.all, expectedLease: lease)
+        } else {
+            // Retry any previously failed projections without redundantly republishing unchanged state.
+            await refreshDerivedProjections(accountID: id, targets: [], expectedLease: lease)
         }
-        await reconcileProjections(accountID: id, expectedLease: lease)
         try await requireActiveLease(lease)
         emit(.syncCompleted(accountID: id, outcome: outcome))
     }
@@ -525,21 +528,14 @@ extension VaultContainer {
         password: String
     ) async throws -> Bool {
         guard !normalizedHost.isEmpty else { return false }
-        let tokens = try await keyring.blindTokens(
-            accountID: accountID,
-            scope: .domain,
-            values: [normalizedHost]
-        )
-        guard !tokens.isEmpty else { return false }
-        let rows = try await database.ciphersMatchingBlindTokens(
-            accountID: accountID,
-            scope: .domain,
-            tokenHashes: tokens,
-            scopeFilter: .active
-        )
+        let rows = try await database.ciphers(accountID: accountID, scope: .active)
         for row in rows where row.type == CipherType.login.rawValue {
-            let detail = try await decryptSingleRow(accountID: accountID, row: row)
-            guard let login = detail.login else { continue }
+            guard let detail = try? await decryptSingleRow(accountID: accountID, row: row),
+                  let login = detail.login else { continue }
+            let matchesHost = login.uris.contains { uri in
+                uri.match != .never && BlindIndex.normalizeDomain(uri.uri)?.host == normalizedHost
+            }
+            guard matchesHost else { continue }
             let existingUser = (login.username ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if existingUser == username && login.password == password {
                 return true
@@ -799,21 +795,22 @@ extension VaultContainer {
         accountID: String,
         normalizedRPID: String
     ) async throws -> [CipherRow] {
-        let tokens = try await keyring.blindTokens(
-            accountID: accountID,
-            scope: .rpID,
-            values: [normalizedRPID]
-        )
-        guard !tokens.isEmpty else {
-            return []
+        let rows = try await database.ciphers(accountID: accountID, scope: .active)
+            .filter { $0.type == CipherType.login.rawValue }
+        var matched: [CipherRow] = []
+        for row in rows {
+            guard let detail = try? await decryptSingleRow(accountID: accountID, row: row),
+                  let passkeys = detail.login?.passkeys else {
+                continue
+            }
+            let hasMatchingPasskey = passkeys.contains { passkey in
+                passkey.rpID.flatMap(BlindIndex.normalizeRPID) == normalizedRPID
+            }
+            if hasMatchingPasskey {
+                matched.append(row)
+            }
         }
-        let rows = try await database.ciphersMatchingBlindTokens(
-            accountID: accountID,
-            scope: .rpID,
-            tokenHashes: tokens,
-            scopeFilter: .active
-        )
-        return rows.filter { $0.type == CipherType.login.rawValue }
+        return matched
     }
 
     private static func passkeyCredentialIDMatches(
@@ -897,20 +894,12 @@ extension VaultContainer {
             }
 
             let encrypted: EncryptedCipherResult
-            let blindEntries: [BlindIndexEntry]
             do {
                 encrypted = try await keyring.encryptCipher(
                     accountID: accountID,
                     plaintext: detail,
                     generatePerItemKey: true
                 )
-                let rawBlind = try await keyring.computeCipherBlindIndexes(
-                    accountID: accountID,
-                    payload: encrypted.payload,
-                    encCipherKey: encrypted.encCipherKey,
-                    organizationID: nil
-                )
-                blindEntries = rawBlind.map { BlindIndexEntry(scope: $0.scope, tokenHash: $0.tokenHash) }
             } catch {
                 skippedCount += 1
                 continue
@@ -946,7 +935,6 @@ extension VaultContainer {
                             throw VaultCoreError.conflict("Item changed during upgrade. Sync again.")
                         }
                         try db.upsertCiphersInCurrentTransaction([serverRow])
-                        try db.replaceBlindIndexesInCurrentTransaction(accountID: accountID, cipherID: serverRow.id, entries: blindEntries)
                     }
                 }
                 upgradedCount += 1

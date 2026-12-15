@@ -289,20 +289,12 @@ extension VaultContainer {
         draft.collectionIDs = normalizedCollections
 
         let encrypted: EncryptedCipherResult
-        let blindEntries: [BlindIndexEntry]
         do {
             encrypted = try await keyring.encryptCipher(
                 accountID: accountID,
                 plaintext: draft,
                 generatePerItemKey: true
             )
-            let rawBlind = try await keyring.computeCipherBlindIndexes(
-                accountID: accountID,
-                payload: encrypted.payload,
-                encCipherKey: encrypted.encCipherKey,
-                organizationID: draft.organizationID
-            )
-            blindEntries = rawBlind.map { BlindIndexEntry(scope: $0.scope, tokenHash: $0.tokenHash) }
         } catch {
             throw VaultCoreError.map(error)
         }
@@ -348,7 +340,6 @@ extension VaultContainer {
         let serverRow = try Self.makeCipherRow(from: created, accountID: accountID)
         try await commitServerCipherWrite(
             serverRow,
-            blindEntries: blindEntries,
             lease: lease,
             receipts: receipts
         )
@@ -380,7 +371,6 @@ extension VaultContainer {
         let existingAttachments = existing.encBlob.flatMap { try? CipherPayload.decode(from: $0).attachments }
 
         let encrypted: EncryptedCipherResult
-        let blindEntries: [BlindIndexEntry]
         do {
             encrypted = try await keyring.encryptCipher(
                 accountID: accountID,
@@ -389,13 +379,6 @@ extension VaultContainer {
                 existingEncCipherKey: existingEncCipherKey,
                 existingAttachments: existingAttachments
             )
-            let rawBlind = try await keyring.computeCipherBlindIndexes(
-                accountID: accountID,
-                payload: encrypted.payload,
-                encCipherKey: encrypted.encCipherKey,
-                organizationID: cipher.organizationID
-            )
-            blindEntries = rawBlind.map { BlindIndexEntry(scope: $0.scope, tokenHash: $0.tokenHash) }
         } catch {
             throw VaultCoreError.map(error)
         }
@@ -435,7 +418,6 @@ extension VaultContainer {
         let serverRow = try Self.makeCipherRow(from: updated, accountID: accountID)
         try await commitServerCipherWrite(
             serverRow,
-            blindEntries: blindEntries,
             lease: lease,
             receipts: receipts
         )
@@ -663,7 +645,6 @@ extension VaultContainer {
             try await self.requireActiveLease(lease)
             try await database.inTransaction { db in
                 try db.upsertCiphersInCurrentTransaction([updatedRow])
-                try db.bumpVaultRevisionInCurrentTransaction(accountID: accountID, dirtyTargets: .allCipherProjections)
             }
         }
 
@@ -742,7 +723,6 @@ extension VaultContainer {
             try await self.requireActiveLease(lease)
             try await database.inTransaction { db in
                 try db.upsertCiphersInCurrentTransaction([updated])
-                try db.bumpVaultRevisionInCurrentTransaction(accountID: accountID, dirtyTargets: .allCipherProjections)
             }
         }
         await postVaultMutationRefresh(accountID: accountID, changedCipherIDs: [existing.id])
@@ -865,7 +845,7 @@ extension VaultContainer {
         } catch {
             throw VaultCoreError.map(error)
         }
-        await reconcileProjections(accountID: accountID, targets: [.autofillRecents])
+        await refreshDerivedProjections(accountID: accountID, targets: [.autofillSnapshot])
     }
 
     // MARK: - Internal Helpers
@@ -906,7 +886,6 @@ extension VaultContainer {
 
     private nonisolated func commitServerCipherWrite(
         _ row: CipherRow,
-        blindEntries: [BlindIndexEntry],
         lease: AccountSessionLease,
         receipts: [String] = []
     ) async throws {
@@ -919,15 +898,6 @@ extension VaultContainer {
                     try db.completePasskeyImport(id: id, accountID: accountID)
                 }
                 try db.upsertCiphersInCurrentTransaction([row])
-                try db.replaceBlindIndexesInCurrentTransaction(
-                    accountID: accountID,
-                    cipherID: row.id,
-                    entries: blindEntries
-                )
-                try db.bumpVaultRevisionInCurrentTransaction(
-                    accountID: accountID,
-                    dirtyTargets: .allCipherProjections
-                )
             }
         }
     }
@@ -945,7 +915,7 @@ extension VaultContainer {
         let client = try await apiClient(for: accountID)
         let encryptedFor = try? await database.remoteUserID(for: accountID)
 
-        var confirmed: [(row: CipherRow, entries: [BlindIndexEntry])] = []
+        var confirmed: [CipherRow] = []
         confirmed.reserveCapacity(drafts.count)
 
         for draft in drafts {
@@ -956,10 +926,6 @@ extension VaultContainer {
 
             let encrypted = try await keyring.encryptCipher(
                 accountID: accountID, plaintext: draft, generatePerItemKey: true
-            )
-            let blind = try await keyring.computeCipherBlindIndexes(
-                accountID: accountID, payload: encrypted.payload,
-                encCipherKey: encrypted.encCipherKey, organizationID: nil
             )
             let request = CipherRequest(
                 type: draft.type,
@@ -981,11 +947,7 @@ extension VaultContainer {
             } catch {
                 throw VaultCoreError.map(error)
             }
-            let serverRow = try Self.makeCipherRow(from: created, accountID: accountID)
-            confirmed.append((
-                row: serverRow,
-                entries: blind.map { BlindIndexEntry(scope: $0.scope, tokenHash: $0.tokenHash) }
-            ))
+            confirmed.append(try Self.makeCipherRow(from: created, accountID: accountID))
         }
 
         guard !confirmed.isEmpty else { return [] }
@@ -993,19 +955,10 @@ extension VaultContainer {
         try await runtime.mutationCoordinator.run { [database, confirmed] in
             guard await runtime.currentSessionLease()?.matches(lease) == true else { throw VaultCoreError.locked }
             try await database.inTransaction { db in
-                for item in confirmed {
-                    try db.upsertCiphersInCurrentTransaction([item.row])
-                    try db.replaceBlindIndexesInCurrentTransaction(
-                        accountID: accountID, cipherID: item.row.id, entries: item.entries
-                    )
-                }
-                try db.bumpVaultRevisionInCurrentTransaction(
-                    accountID: accountID,
-                    dirtyTargets: .allCipherProjections
-                )
+                try db.upsertCiphersInCurrentTransaction(confirmed)
             }
         }
-        let ids = confirmed.map(\.row.id)
+        let ids = confirmed.map(\.id)
         if refreshAfterCommit {
             await postVaultMutationRefresh(accountID: accountID, changedCipherIDs: ids)
         }
@@ -1047,30 +1000,25 @@ extension VaultContainer {
               await runtime.currentSessionLease() != nil else { return }
         await runtime.runNonThrowing { _ in
             await self.patchSummaryCache(accountID: accountID, changedCipherIDs: changedCipherIDs)
-            await self.reconcileProjections(accountID: accountID)
+            await self.refreshDerivedProjections(accountID: accountID, targets: DerivedProjectionTarget.all)
             self.emit(.vaultChanged(accountID: accountID))
         }
     }
 
-    /// Reconciles all out-of-date external projections for `accountID` through that account's
-    /// dedicated single-flight, revision-driven `ProjectionCoordinator` on `AccountEngine`.
-    nonisolated func reconcileProjections(
+    /// Runs a single-flight coalesced refresh for derived projections of `accountID`
+    /// (`snapshot.ovsnap`, `ASCredentialIdentityStore`, and macOS SSH public identities).
+    nonisolated func refreshDerivedProjections(
         accountID: String,
-        targets: Set<ProjectionTarget>? = nil,
-        forceTargets: Set<ProjectionTarget> = [],
+        targets: Set<DerivedProjectionTarget>,
         expectedLease: AccountSessionLease? = nil
     ) async {
         guard let runtime = existingAccountEngine(for: accountID),
               let lease = await runtime.currentSessionLease(),
               expectedLease?.matches(lease) != false else { return }
-        let handlers = ProjectionCoordinator.Handlers(
+        let handlers = DerivedProjectionRefresher.Handlers(
             publishAutoFillSnapshot: { [weak self] acctID in
                 guard let self, await self.isLeaseActive(lease) else { return false }
                 return await self.performAutoFillSnapshotPublish(accountID: acctID)
-            },
-            publishAutoFillRecents: { [weak self] acctID in
-                guard let self, await self.isLeaseActive(lease) else { return false }
-                return await self.performAutoFillRecentsPublish(accountID: acctID)
             },
             publishSSHIdentities: { [weak self] acctID in
                 guard let self, await self.isLeaseActive(lease) else { return false }
@@ -1083,37 +1031,7 @@ extension VaultContainer {
                 }
             }
         )
-        await runtime.projectionCoordinator.reconcile(
-            accountID: accountID,
-            targets: targets,
-            forceTargets: forceTargets,
-            handlers: handlers,
-            lease: lease
-        )
-    }
-
-    private nonisolated func performAutoFillRecentsPublish(accountID: String) async -> Bool {
-        guard let snapshotStore else { return true }
-        guard await keyring.isUnlocked(accountID: accountID),
-              let snapshotKey = try? await keyring.deriveAutoFillSnapshotKey(accountID: accountID) else {
-            return false
-        }
-        defer { snapshotKey.erase() }
-
-        guard let recentIDs = try? await database.recentItemIDs(accountID: accountID, limit: 100) else { return false }
-        do {
-            try await snapshotStore.publishRecents(
-                accountID: accountID,
-                recentCipherIDs: recentIDs,
-                snapshotKey: snapshotKey
-            )
-            return true
-        } catch SecurityBridgeError.notFound {
-            // No `.ovsnap` exists yet — publish a full snapshot instead so recents is captured.
-            return await performAutoFillSnapshotPublish(accountID: accountID)
-        } catch {
-            return false
-        }
+        await runtime.projectionRefresher.refresh(targets: targets, handlers: handlers)
     }
 
     private func performSSHIdentitiesProjectionPublish(accountID: String) async -> Bool {

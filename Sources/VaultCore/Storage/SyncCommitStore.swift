@@ -43,7 +43,6 @@ public struct SyncBatch: Sendable, Equatable {
     public let classificationUpdates: [SyncCipherClassificationUpdate]
     public let deleteCipherIDs: [String]
     public let attachmentsByCipherID: [String: [AttachmentRow]]
-    public let blindIndexesByCipherID: [String: [BlindIndexEntry]]
     /// When non-nil, replaces the account's complete Send listing cache.
     public let sends: [SendResponse]?
     /// When non-nil, replaces the account's persisted Bitwarden equivalent-domain groups.
@@ -62,7 +61,6 @@ public struct SyncBatch: Sendable, Equatable {
         classificationUpdates: [SyncCipherClassificationUpdate] = [],
         deleteCipherIDs: [String] = [],
         attachmentsByCipherID: [String: [AttachmentRow]] = [:],
-        blindIndexesByCipherID: [String: [BlindIndexEntry]] = [:],
         sends: [SendResponse]? = nil,
         equivalentDomains: [[String]]? = nil,
         syncState: SyncStateRow? = nil
@@ -78,7 +76,6 @@ public struct SyncBatch: Sendable, Equatable {
         self.classificationUpdates = classificationUpdates
         self.deleteCipherIDs = deleteCipherIDs
         self.attachmentsByCipherID = attachmentsByCipherID
-        self.blindIndexesByCipherID = blindIndexesByCipherID
         self.sends = sends
         self.equivalentDomains = equivalentDomains
         self.syncState = syncState
@@ -202,10 +199,6 @@ extension VaultDatabase {
             }
 
             if !batch.deleteCipherIDs.isEmpty {
-                let recent = try recentUseCipherIDsInCurrentTransaction(accountID: batch.accountID)
-                if !recent.isDisjoint(with: batch.deleteCipherIDs) {
-                    try bumpVaultRevisionInCurrentTransaction(accountID: batch.accountID, dirtyTargets: [.autofillRecents])
-                }
                 let deleteCipherStmt = try prepareWrite("""
                 DELETE FROM cipher WHERE account_id = ?1 AND id = ?2;
                 """)
@@ -232,14 +225,6 @@ extension VaultDatabase {
                 }
             }
 
-            for (cipherID, entries) in batch.blindIndexesByCipherID {
-                try replaceBlindIndexesInCurrentTransaction(
-                    accountID: batch.accountID,
-                    cipherID: cipherID,
-                    entries: entries
-                )
-            }
-
             if let sends = batch.sends {
                 _ = try cacheSendsInCurrentTransaction(
                     sends,
@@ -260,20 +245,15 @@ extension VaultDatabase {
                 try setSyncStateInCurrentTransaction(syncState)
             }
 
-            let touchedProjectionData = !batch.upsertCiphers.isEmpty
+            let touchedSearchData = !batch.upsertCiphers.isEmpty
                 || !batch.deleteCipherIDs.isEmpty
                 || !batch.visibilityUpdates.isEmpty
                 || !batch.classificationUpdates.isEmpty
-                || !batch.blindIndexesByCipherID.isEmpty
+                || !batch.attachmentsByCipherID.isEmpty
                 || batch.organizations != nil
-            if !touchedProjectionData && (!batch.attachmentsByCipherID.isEmpty || batch.collections != nil) {
-                try bumpSourceRevisionInCurrentTransaction(accountID: batch.accountID)
-            }
-            if touchedProjectionData {
-                try bumpVaultRevisionInCurrentTransaction(
-                    accountID: batch.accountID,
-                    dirtyTargets: .allCipherProjections
-                )
+                || batch.collections != nil
+            if touchedSearchData {
+                bumpRevisionInCurrentTransaction(accountID: batch.accountID, affectsSearch: true)
             }
         }
     }

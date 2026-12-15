@@ -176,43 +176,6 @@ struct SyncEngineCoreTests {
         #expect(storedCollections.map(\.id) == [collectionID])
         #expect(storedFolders.map(\.id) == [folderID])
         #expect(Set(storedCiphers.map(\.id)) == ["cipher-personal", "cipher-org"])
-
-        // Verify blind index lookups work for BOTH personal and organization ciphers (including RP ID!).
-        let personalDomainTokens = try await harness.keyring.blindTokens(
-            accountID: harness.accountID,
-            scope: .etldPlusOne,
-            values: ["https://sub.example.org"]
-        )
-        let personalMatches = try await harness.database.ciphersMatchingBlindTokens(
-            accountID: harness.accountID,
-            scope: .etldPlusOne,
-            tokenHashes: personalDomainTokens
-        )
-        #expect(personalMatches.map(\.id) == ["cipher-personal"])
-
-        let orgDomainTokens = try await harness.keyring.blindTokens(
-            accountID: harness.accountID,
-            scope: .etldPlusOne,
-            values: ["https://other.acme.co.uk"]
-        )
-        let orgDomainMatches = try await harness.database.ciphersMatchingBlindTokens(
-            accountID: harness.accountID,
-            scope: .etldPlusOne,
-            tokenHashes: orgDomainTokens
-        )
-        #expect(orgDomainMatches.map(\.id) == ["cipher-org"])
-
-        let rpTokens = try await harness.keyring.blindTokens(
-            accountID: harness.accountID,
-            scope: .rpID,
-            values: ["auth.acme.co.uk"]
-        )
-        let rpMatches = try await harness.database.ciphersMatchingBlindTokens(
-            accountID: harness.accountID,
-            scope: .rpID,
-            tokenHashes: rpTokens
-        )
-        #expect(rpMatches.map(\.id) == ["cipher-org"])
     }
 
     @Test("Soft-fail corrupt or non-Type-2 cipher suppresses omission-based local deletions")

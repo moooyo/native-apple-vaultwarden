@@ -46,7 +46,7 @@ struct Phase0ReaderFixesTests {
         )
         defer { reader.close() }
 
-        #expect(reader.pageCount > 1)
+        #expect(reader.cipherCount == 90)
         let top6 = try reader.recentLoginCiphers(limit: 6)
         #expect(top6.map(\.id) == [
             "login-012",

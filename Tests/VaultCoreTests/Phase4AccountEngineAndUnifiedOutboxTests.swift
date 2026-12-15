@@ -64,7 +64,7 @@ struct Phase4AccountEngineAndUnifiedOutboxTests {
         let engineB = harness.container.accountEngine(for: acctB.id)
         #expect(engineA !== engineB)
         #expect(engineA.mutationCoordinator !== engineB.mutationCoordinator)
-        #expect(engineA.projectionCoordinator !== engineB.projectionCoordinator)
+        #expect(engineA.projectionRefresher !== engineB.projectionRefresher)
 
         _ = await harness.container.lock(accountID: acctB.id)
 

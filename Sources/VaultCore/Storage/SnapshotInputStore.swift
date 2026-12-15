@@ -16,9 +16,7 @@ extension VaultDatabase {
             equivalentDomains: equivalentDomains(accountID: accountID),
             recentCipherIDs: recentItemIDs(accountID: accountID, limit: 100),
             ciphers: ciphers(accountID: accountID, scope: .active).compactMap(\.snapshotItem),
-            blindEntries: allActiveBlindIndexes(accountID: accountID).map {
-                AutoFillSnapshotBlindEntry(cipherID: $0.cipherID, scope: $0.scope, tokenHash: $0.tokenHash)
-            }, publishedAt: date
+            publishedAt: date
         )
     }
 }

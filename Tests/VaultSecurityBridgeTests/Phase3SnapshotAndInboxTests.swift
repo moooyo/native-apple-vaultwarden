@@ -80,6 +80,10 @@ struct Phase3SnapshotAndInboxTests {
         #expect(gen1 == 1)
         #expect(try await watermarkStore.minimumGeneration(for: accountID) == 1)
 
+        let acctDir = try accountDirectory(in: dir)
+        let snapshotURL = acctDir.appendingPathComponent(AutoFillSnapshotStore.snapshotFileName)
+        let gen1Bytes = try Data(contentsOf: snapshotURL)
+
         let gen2 = try await store.publish(
             AutoFillSnapshotBuildInput(
                 accountID: accountID,
@@ -93,39 +97,16 @@ struct Phase3SnapshotAndInboxTests {
         #expect(gen2 == 2)
         #expect(try await watermarkStore.minimumGeneration(for: accountID) == 2)
 
-        // Verify base-1.ovsnap is still retained (current + 1 previous), then rewrite `manifest.json` back to gen 1.
-        let acctDir = try accountDirectory(in: dir)
-        let manifestURL = acctDir.appendingPathComponent("manifest.json")
-        let snap1URL = acctDir.appendingPathComponent("base-1.ovsnap")
-        #expect(FileManager.default.fileExists(atPath: snap1URL.path))
-
-        let rolledBackManifest = Data(
-            """
-            {"version":3,"baseGeneration":1,"generation":1,"baseFilename":"base-1.ovsnap","baseByteLength":1024,"deltas":[],"retainedDeltaFilenames":[]}
-            """.utf8
-        )
-        try rolledBackManifest.write(to: manifestURL, options: .atomic)
+        // Replace `snapshot.ovsnap` on disk with the older authentic gen-1 file.
+        try gen1Bytes.write(to: snapshotURL, options: .atomic)
 
         // openSnapshot MUST reject rolled-back generation 1 when watermark is 2.
         await #expect(throws: SecurityBridgeError.invalidHandoffEnvelope) {
             _ = try await store.openSnapshot(accountID: accountID, snapshotKey: snapKey)
         }
 
-        // Even if the attacker lies in `manifest.json` claiming generation 2 while pointing to base-1.ovsnap,
-        // authenticated header generation (1) != manifest baseGeneration (2) MUST be rejected.
-        let spoofedManifest = Data(
-            """
-            {"version":3,"baseGeneration":2,"generation":2,"baseFilename":"base-1.ovsnap","baseByteLength":1024,"deltas":[],"retainedDeltaFilenames":[]}
-            """.utf8
-        )
-        try spoofedManifest.write(to: manifestURL, options: .atomic)
-
-        await #expect(throws: SecurityBridgeError.invalidHandoffEnvelope) {
-            _ = try await store.openSnapshot(accountID: accountID, snapshotKey: snapKey)
-        }
-
-        // Deleting `manifest.json` must NEVER reset generation back to 1; next publish MUST advance to 3.
-        try FileManager.default.removeItem(at: manifestURL)
+        // Deleting `snapshot.ovsnap` must NEVER reset generation back to 1; next publish MUST advance to 3.
+        try FileManager.default.removeItem(at: snapshotURL)
         #expect(await store.hasSnapshot(accountID: accountID) == false)
 
         let gen3 = try await store.publish(
@@ -206,12 +187,12 @@ struct Phase3SnapshotAndInboxTests {
         }
     }
 
-    @Test(".ovsnap v2 uses distinct per-generation salts and authenticates the full 96-byte header")
-    func snapshotV2PerGenerationSaltAndAuthenticatedHeader() async throws {
-        let dir = try TempTestDirectory.make(prefix: "Step1-OVSnapV2Salt")
+    @Test(".ovsnap v4 uses distinct per-generation salts and authenticates the full 64-byte header")
+    func snapshotV4PerGenerationSaltAndAuthenticatedHeader() async throws {
+        let dir = try TempTestDirectory.make(prefix: "Step1-OVSnapV4Salt")
         defer { TempTestDirectory.remove(dir) }
 
-        let accountID = "acct-salt-v2"
+        let accountID = "acct-salt-v4"
         let store = AutoFillSnapshotStore(directoryURL: dir)
         let keyring = VaultKeyring()
         let userKey = try SymmetricCryptoKey.random()
@@ -226,168 +207,42 @@ struct Phase3SnapshotAndInboxTests {
             ciphers: [makeLoginCipher(id: "c-salt-1", accountID: accountID)]
         )
         let gen1 = try await store.publish(input, snapshotKey: snapKey)
-        let gen2 = try await store.publish(input, snapshotKey: snapKey)
         #expect(gen1 == 1)
-        #expect(gen2 == 2)
-
         let acctDir = try accountDirectory(in: dir)
-        let snap1Data = try Data(contentsOf: acctDir.appendingPathComponent("base-1.ovsnap"))
-        let snap2URL = acctDir.appendingPathComponent("base-2.ovsnap")
-        let snap2Data = try Data(contentsOf: snap2URL)
+        let snapshotURL = acctDir.appendingPathComponent(AutoFillSnapshotStore.snapshotFileName)
+        let snap1Data = try Data(contentsOf: snapshotURL)
 
-        #expect(snap1Data.count >= 96)
-        #expect(snap2Data.count >= 96)
-        let salt1 = snap1Data.subdata(in: 64..<96)
-        let salt2 = snap2Data.subdata(in: 64..<96)
+        let gen2 = try await store.publish(input, snapshotKey: snapKey)
+        #expect(gen2 == 2)
+        let snap2Data = try Data(contentsOf: snapshotURL)
+
+        #expect(snap1Data.count >= 64)
+        #expect(snap2Data.count >= 64)
+        let salt1 = snap1Data.subdata(in: 32..<64)
+        let salt2 = snap2Data.subdata(in: 32..<64)
         #expect(salt1 != salt2)
 
         // Tampering with reserved header bytes (offset 6) MUST fail header authentication.
         var tamperedReserved = snap2Data
         tamperedReserved[6] ^= 0x01
-        try tamperedReserved.write(to: snap2URL, options: .atomic)
+        try tamperedReserved.write(to: snapshotURL, options: .atomic)
         await #expect(throws: (any Error).self) {
             _ = try await store.openSnapshot(accountID: accountID, snapshotKey: snapKey)
         }
 
-        // Tampering with file salt byte (offset 64) MUST fail derived subkey/AAD authentication.
+        // Tampering with file salt byte (offset 32) MUST fail derived subkey/AAD authentication.
         var tamperedSalt = snap2Data
-        tamperedSalt[64] ^= 0x80
-        try tamperedSalt.write(to: snap2URL, options: .atomic)
+        tamperedSalt[32] ^= 0x80
+        try tamperedSalt.write(to: snapshotURL, options: .atomic)
         await #expect(throws: (any Error).self) {
             _ = try await store.openSnapshot(accountID: accountID, snapshotKey: snapKey)
         }
 
         // Restoring original bytes succeeds cleanly.
-        try snap2Data.write(to: snap2URL, options: .atomic)
+        try snap2Data.write(to: snapshotURL, options: .atomic)
         let reader = try await store.openSnapshot(accountID: accountID, snapshotKey: snapKey)
         defer { reader.close() }
         #expect(reader.generation == 2)
-    }
-
-    @Test("recents.ovrec v2 authenticates header prefix and rejects cross-generation replay")
-    func recentsV2HeaderAuthenticationAndReplayRejection() async throws {
-        let dir = try TempTestDirectory.make(prefix: "Step1-RecentsV2")
-        defer { TempTestDirectory.remove(dir) }
-
-        let accountID = "acct-recents-v2"
-        let store = AutoFillSnapshotStore(directoryURL: dir)
-        let keyring = VaultKeyring()
-        let userKey = try SymmetricCryptoKey.random()
-        defer { userKey.erase() }
-        _ = try await keyring.unlock(accountID: accountID, userKey: userKey)
-
-        let (snapKey, rawKeyData) = try await makeSnapshotKey(accountID: accountID, keyring: keyring)
-        defer { snapKey.erase() }
-
-        // Publishing recents before any snapshot exists must fail (no baseGeneration == 0 loophole).
-        await #expect(throws: SecurityBridgeError.notFound) {
-            try await store.publishRecents(accountID: accountID, recentCipherIDs: ["c-1"], snapshotKey: rawKeyData)
-        }
-
-        _ = try await store.publish(
-            AutoFillSnapshotBuildInput(
-                accountID: accountID,
-                recentCipherIDs: ["c-0"],
-                ciphers: [
-                    makeLoginCipher(id: "c-0", accountID: accountID),
-                    makeLoginCipher(id: "c-1", accountID: accountID),
-                ]
-            ),
-            snapshotKey: snapKey
-        )
-
-        try await store.publishRecents(accountID: accountID, recentCipherIDs: ["c-1"], snapshotKey: rawKeyData)
-        let acctDir = try accountDirectory(in: dir)
-        let recentsURL = acctDir.appendingPathComponent("recents.ovrec")
-        let gen1RecentsBytes = try Data(contentsOf: recentsURL)
-        #expect(gen1RecentsBytes.count >= 56 + 28)
-
-        // Tampering with baseGeneration in the 56-byte recents header prefix MUST fail GCM AAD check.
-        var tamperedRecents = gen1RecentsBytes
-        tamperedRecents[8] ^= 0x02
-        try tamperedRecents.write(to: recentsURL, options: .atomic)
-        await #expect(throws: (any Error).self) {
-            _ = try await store.readRecents(accountID: accountID, snapshotKey: rawKeyData)
-        }
-
-        // Publish generation 2, then replay the authentic gen-1 recents.ovrec file onto gen 2:
-        // openSnapshot MUST ignore the stale gen-1 recents sidecar!
-        _ = try await store.publish(
-            AutoFillSnapshotBuildInput(
-                accountID: accountID,
-                recentCipherIDs: ["c-0"],
-                ciphers: [
-                    makeLoginCipher(id: "c-0", accountID: accountID),
-                    makeLoginCipher(id: "c-1", accountID: accountID),
-                ]
-            ),
-            snapshotKey: snapKey
-        )
-        try gen1RecentsBytes.write(to: recentsURL, options: .atomic)
-
-        let reader2 = try await store.openSnapshot(accountID: accountID, snapshotKey: snapKey)
-        defer { reader2.close() }
-        #expect(reader2.generation == 2)
-        #expect(reader2.metadata.recentCipherIDs == ["c-0"])
-    }
-
-    @Test("publishRecents updates recent order via recents.ovrec without changing .ovsnap generation")
-    func recentsFastUpdateWithoutChangingSnapshotGeneration() async throws {
-        let dir = try TempTestDirectory.make(prefix: "Phase3-Recents")
-        defer { TempTestDirectory.remove(dir) }
-
-        let accountID = "acct-recents-1"
-        let store = AutoFillSnapshotStore(directoryURL: dir)
-
-        let keyring = VaultKeyring()
-        let userKey = try SymmetricCryptoKey.random()
-        defer { userKey.erase() }
-        _ = try await keyring.unlock(accountID: accountID, userKey: userKey)
-
-        let (snapKey, rawKeyData) = try await makeSnapshotKey(accountID: accountID, keyring: keyring)
-        defer { snapKey.erase() }
-
-        let gen1 = try await store.publish(
-            AutoFillSnapshotBuildInput(
-                accountID: accountID,
-                recentCipherIDs: ["cipher-00"],
-                ciphers: [
-                    makeLoginCipher(id: "cipher-00", accountID: accountID, revisionDate: "2026-12-13T00:00:00Z"),
-                    makeLoginCipher(id: "cipher-01", accountID: accountID, revisionDate: "2026-12-13T00:01:00Z"),
-                    makeLoginCipher(id: "cipher-02", accountID: accountID, revisionDate: "2026-12-13T00:02:00Z"),
-                    makeLoginCipher(id: "cipher-03", accountID: accountID, revisionDate: "2026-12-13T00:03:00Z"),
-                ]
-            ),
-            snapshotKey: snapKey
-        )
-        #expect(gen1 == 1)
-
-        // Initially there is no sidecar recents file.
-        #expect(try await store.readRecents(accountID: accountID, snapshotKey: rawKeyData) == nil)
-
-        // Update recents via hot `recents.ovrec` path without republishing `.ovsnap`.
-        try await store.publishRecents(
-            accountID: accountID,
-            recentCipherIDs: ["cipher-02", "cipher-01"],
-            snapshotKey: rawKeyData
-        )
-        let persistedRecents = try await store.readRecents(accountID: accountID, snapshotKey: rawKeyData)
-        #expect(persistedRecents == ["cipher-02", "cipher-01"])
-
-        // Wrong key must fail AES-GCM authentication on `recents.ovrec`.
-        let wrongKey = Data(repeating: 0xEE, count: 32)
-        await #expect(throws: (any Error).self) {
-            _ = try await store.readRecents(accountID: accountID, snapshotKey: wrongKey)
-        }
-
-        // Opening the snapshot overlays `recents.ovrec` while keeping `.ovsnap` generation unchanged at 1.
-        let reader = try await store.openSnapshot(accountID: accountID, snapshotKey: snapKey)
-        defer { reader.close() }
-        #expect(reader.generation == 1)
-        #expect(reader.metadata.recentCipherIDs == ["cipher-02", "cipher-01"])
-
-        let ordered = try reader.recentLoginCiphers(limit: 4)
-        #expect(ordered.map(\.id) == ["cipher-02", "cipher-01", "cipher-03", "cipher-00"])
     }
 
     @Test("600 consecutive passkeySignCount writes coalesce into 1 sc-*.ovevt file and never hit the 512 cap")

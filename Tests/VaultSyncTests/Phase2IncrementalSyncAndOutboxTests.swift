@@ -156,9 +156,6 @@ struct Phase2IncrementalSyncAndOutboxTests {
         #expect(attachments.count == 1)
         #expect(attachments[0].id == "att-1")
 
-        let activeBlind = try await harness.database.allActiveBlindIndexes(accountID: harness.accountID)
-        #expect(activeBlind.contains(where: { $0.cipherID == "c-inc-1" }))
-
         let events = await harness.publisher.events
         #expect(events.count == 1)
         if case .applyIncremental(let added, let removed) = events[0] {

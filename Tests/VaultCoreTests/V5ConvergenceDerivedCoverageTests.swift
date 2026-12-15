@@ -6,7 +6,7 @@ import VaultCoreAPI
 import VaultPrimitives
 @testable import VaultCore
 
-@Suite("V5Convergence derived coverage, lost notifications and oracles", .timeLimit(.minutes(1)))
+@Suite("Derived refresh, search index oracle, and multi-account credential union", .timeLimit(.minutes(1)))
 struct V5ConvergenceDerivedCoverageTests {
     private actor SpyIdentityPublisher: CredentialIdentityPublishing {
         private(set) var current: Set<PublishedCredentialIdentity> = []
@@ -92,7 +92,7 @@ struct V5ConvergenceDerivedCoverageTests {
             }()
             try await h.database.upsertCiphers(groupedRows)
             try await core.syncSearchIndex(accountID: id)
-            await core.reconcileProjections(accountID: id)
+            await core.refreshDerivedProjections(accountID: id, targets: DerivedProjectionTarget.all)
 
             let beforeRename = try await core.vaultOverview(accountID: id)
             #expect(beforeRename.folders.map(\.name) == ["Alpha Ops"])
@@ -101,15 +101,12 @@ struct V5ConvergenceDerivedCoverageTests {
             let beforeSearch = try await core.querySummaries(accountID: id, request: .init(searchQuery: "Alpha Ops", limit: 100))
             #expect(beforeSearch.totalMatchedCount == 70)
 
-            // Suppress ALL runtime notifications: rename the folder directly in SQLCipher.
+            // Rename folder directly in SQLCipher without runtime notifications.
             let encBeta = try await h.keyring.encryptString("Beta Finance", accountID: id).stringValue
             try await h.database.upsertFolders([
                 FolderRow(id: folderID, accountID: id, encName: encBeta, revisionDate: "2026-01-02T00:00:00.000Z"),
             ])
-            // Folder rename must not dirty external credential projections.
-            #expect(try await h.database.pendingProjectionTargets(accountID: id).isEmpty)
 
-            // Immediate read detects stale revision and serves fresh folder metadata and search hits.
             let immediateAfterRename = try await core.vaultOverview(accountID: id)
             #expect(immediateAfterRename.folders.map(\.name) == ["Beta Finance"])
             #expect(immediateAfterRename.folders.first?.itemCount == 70)
@@ -119,11 +116,8 @@ struct V5ConvergenceDerivedCoverageTests {
             let oldFolderHits = try await core.querySummaries(accountID: id, request: .init(searchQuery: "Alpha Ops", limit: 100))
             #expect(oldFolderHits.items.isEmpty)
 
-            // Suppress ALL runtime notifications again: delete the folder (detaching 70 > 64 items).
+            // Delete folder (detaching 70 > 64 items) and reopen database.
             try await h.database.deleteFolder(id: folderID, accountID: id)
-            #expect(try await h.database.pendingProjectionTargets(accountID: id).isEmpty)
-
-            // Simulate full close/reopen lifecycle with lost notifications.
             try await core.suspendForBackground()
             try await core.resumeFromBackground(passphrase: h.databasePassphrase)
 
@@ -153,143 +147,25 @@ struct V5ConvergenceDerivedCoverageTests {
         }
     }
 
-    @Test("Recent use only dirties autofillRecents without triggering search or credential rebuilds, while deleting a recent item dirties recents")
-    func recentUseOnlyDoesNotRebuildSearchOrCredentials() async throws {
+    @Test("Recent use does not trigger a full search index rebuild, while deleting a cipher updates search")
+    func recentUseOnlyDoesNotRebuildSearch() async throws {
         try await signInFixture { h, id in
             let core = h.container
             try await core.syncSearchIndex(accountID: id)
-            await core.reconcileProjections(accountID: id)
-            #expect(try await h.database.pendingProjectionTargets(accountID: id).isEmpty)
 
             let syncCountBefore = await core.searchIndexFullSyncCount(accountID: id)
             try await h.database.recordUse(of: "seed-0", accountID: id, context: "autofill")
-
-            let pendingAfterUse = try await h.database.pendingProjectionTargets(accountID: id)
-            #expect(Set(pendingAfterUse.keys) == [.autofillRecents])
 
             let page = try await core.querySummaries(accountID: id, request: .init(searchQuery: "Seed Item"))
             #expect(page.totalMatchedCount == 3)
             _ = try await core.vaultOverview(accountID: id)
             #expect(await core.searchIndexFullSyncCount(accountID: id) == syncCountBefore)
 
-            // Reconcile recents, then delete the recently-used item directly without notifications.
-            await core.reconcileProjections(accountID: id)
-            #expect(try await h.database.pendingProjectionTargets(accountID: id).isEmpty)
-
             try await h.database.deleteCipher(id: "seed-0", accountID: id)
-            let pendingAfterDelete = try await h.database.pendingProjectionTargets(accountID: id)
-            #expect(pendingAfterDelete[.autofillRecents] != nil)
-            #expect(pendingAfterDelete[.autofillSnapshot] != nil)
-            #expect(pendingAfterDelete[.osCredentialStore] != nil)
-
             let afterDelete = try await core.querySummaries(accountID: id, request: .init(searchQuery: "Seed Item"))
-            #expect(await core.searchIndexFullSyncCount(accountID: id) == syncCountBefore)
             #expect(afterDelete.totalMatchedCount == 2)
             #expect(afterDelete.items.map(\.id) == ["seed-1", "seed-2"])
         }
-    }
-
-    @Test("Cold sink requires full build, failed A at rev N followed by B at rev N+1 publishes both, and disabled compacted sink recovers with full rebuild across reopen")
-    func failedPrefixThenLaterEditAndColdSinkGuarantees() async throws {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("v5-conv-proj-\(UUID().uuidString.lowercased())", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: dir) }
-
-        let key = Data(repeating: 0x5A, count: 32)
-        let db = try VaultDatabase(databaseURL: dir.appendingPathComponent("proj.sqlite"), passphrase: key)
-        let accountID = "acct-proj"
-        try await db.upsertAccount(AccountRow(
-            id: accountID,
-            email: "proj@example.test",
-            serverURL: "https://vault.example.test",
-            kdfType: 0,
-            kdfIterations: 600_000
-        ))
-
-        struct State: Sendable {
-            var failOS: Bool = false
-            var fullCalls: [ProjectionTarget: Int] = [:]
-            var deltaBatches: [(ProjectionTarget, Set<String>)] = []
-        }
-        let state = OSAllocatedUnfairLock(initialState: State())
-        let coordinator = ProjectionCoordinator(database: db)
-
-        let handlers = ProjectionCoordinator.Handlers(
-            publishAutoFillSnapshot: { _ in
-                state.withLock { $0.fullCalls[.autofillSnapshot, default: 0] += 1 }
-                return true
-            },
-            publishAutoFillRecents: { _ in
-                state.withLock { $0.fullCalls[.autofillRecents, default: 0] += 1 }
-                return true
-            },
-            publishSSHIdentities: { _ in
-                state.withLock { $0.fullCalls[.sshIdentities, default: 0] += 1 }
-                return true
-            },
-            publishOSCredentialStore: { _ in
-                state.withLock { s in
-                    s.fullCalls[.osCredentialStore, default: 0] += 1
-                    return !s.failOS
-                }
-            }
-        )
-
-        func makeCipher(_ id: String, favorite: Bool = false) -> CipherRow {
-            CipherRow(
-                id: id,
-                accountID: accountID,
-                type: CipherType.login.rawValue,
-                favorite: favorite,
-                revisionDate: "2026-01-01T00:00:00.000Z",
-                creationDate: "2026-01-01T00:00:00.000Z",
-                encName: "2.a|b|c"
-            )
-        }
-
-        // Phase 1: Cold sink (applied == 0) runs a full publish and advances cursor to rev 1.
-        try await db.upsertCiphers([makeCipher("seed")])
-        await coordinator.reconcile(accountID: accountID, targets: [.osCredentialStore], handlers: handlers)
-        #expect(state.withLock { $0.fullCalls[.osCredentialStore] ?? 0 } == 1)
-        #expect(try await db.projectionCursors(accountID: accountID)[.osCredentialStore] == 1)
-
-        // Phase 2: Failed A at rev 2 followed by B at rev 3 stays behind until publish succeeds.
-        state.withLock { $0.failOS = true }
-        try await db.upsertCiphers([makeCipher("A")])
-        await coordinator.reconcile(accountID: accountID, targets: [.osCredentialStore], handlers: handlers)
-        #expect(try await db.projectionCursors(accountID: accountID)[.osCredentialStore] == 1)
-        #expect(try await db.pendingProjectionTargets(accountID: accountID)[.osCredentialStore] == 2)
-
-        state.withLock { $0.failOS = false }
-        try await db.upsertCiphers([makeCipher("B")])
-        await coordinator.reconcile(accountID: accountID, targets: [.osCredentialStore], handlers: handlers)
-        #expect(state.withLock { $0.fullCalls[.osCredentialStore] ?? 0 } == 3)
-        #expect(try await db.projectionCursors(accountID: accountID)[.osCredentialStore] == 3)
-        #expect(try await db.pendingProjectionTargets(accountID: accountID)[.osCredentialStore] == nil)
-
-        // Phase 3: Failed bulk mutations survive close/reopen and heal on next reconcile.
-        state.withLock { $0.failOS = true }
-        let fullCallsBeforeBulk = state.withLock { $0.fullCalls[.osCredentialStore] ?? 0 }
-        for n in 0..<70 {
-            try await db.upsertCiphers([makeCipher("bulk-\(n)")])
-        }
-        await coordinator.reconcile(accountID: accountID, targets: [.osCredentialStore], handlers: handlers)
-        #expect(try await db.projectionCursors(accountID: accountID)[.osCredentialStore] == 3)
-        #expect(try await db.pendingProjectionTargets(accountID: accountID)[.osCredentialStore] != nil)
-
-        try await db.suspendAndClose()
-        try await db.reopen(passphrase: key)
-
-        try await db.upsertCiphers([makeCipher("after-reopen")])
-        state.withLock { $0.failOS = false }
-        let fullBeforeRecovery = state.withLock { $0.fullCalls[.osCredentialStore] ?? 0 }
-        await coordinator.reconcile(accountID: accountID, targets: [.osCredentialStore], handlers: handlers)
-        let afterRecovery = state.withLock { $0.fullCalls[.osCredentialStore] ?? 0 }
-        #expect(afterRecovery == fullBeforeRecovery + 1)
-        #expect(afterRecovery > fullCallsBeforeBulk)
-        #expect(try await db.pendingProjectionTargets(accountID: accountID)[.osCredentialStore] == nil)
-        try await db.suspendAndClose()
     }
 
     @Test("Suppressed-notification organization access change invalidates incremental search and matches fresh build")
@@ -310,31 +186,23 @@ struct V5ConvergenceDerivedCoverageTests {
                 encCipherKey: sample.encCipherKey
             )
 
-            // Seed disabled org (no key) + org-owned item so initial index stores a placeholder.
             try await h.database.upsertOrganizations([
                 OrganizationRow(id: orgID, accountID: id, name: "Corp", encOrgKey: nil, status: 0, enabled: false),
             ])
             try await h.database.upsertCiphers([orgCipher])
             try await core.syncSearchIndex(accountID: id)
-            await core.reconcileProjections(accountID: id)
 
             let overviewBefore = try await core.vaultOverview(accountID: id)
             #expect(overviewBefore.organizations.first?.enabled == false)
 
-            // Suppress all runtime notifications: update organization status/enabled directly in SQLCipher.
             try await h.database.upsertOrganizations([
                 OrganizationRow(id: orgID, accountID: id, name: "Corp", encOrgKey: "2.org|key|mac", status: 2, enabled: true),
             ])
-            let pendingAfterOrg = try await h.database.pendingProjectionTargets(accountID: id)
-            #expect(pendingAfterOrg[.autofillSnapshot] != nil)
-            #expect(pendingAfterOrg[.osCredentialStore] != nil)
-            #expect(pendingAfterOrg[.sshIdentities] != nil)
 
             let incrementalOverview = try await core.vaultOverview(accountID: id)
             let incrementalPage = try await core.querySummaries(accountID: id, request: .init(limit: 50))
             #expect(incrementalOverview.organizations.first?.enabled == true)
 
-            // Compare against fresh rebuild from scratch.
             _ = await core.lock(accountID: id)
             _ = try await core.unlockWithMasterPassword(accountID: id, password: "test-only")
 
@@ -345,8 +213,8 @@ struct V5ConvergenceDerivedCoverageTests {
         }
     }
 
-    @Test("Cross-account OS credential union preserves Account B while reconciling suppressed-notification mutations on Account A")
-    func crossAccountOSUnionOracleAfterLostNotifications() async throws {
+    @Test("Cross-account OS credential union preserves Account B while refreshing Account A")
+    func crossAccountOSUnionPreservesSiblingAccount() async throws {
         let spy = SpyIdentityPublisher()
         let h = try VaultCoreTestHarness(identityPublisher: spy)
         defer { h.cleanup() }
@@ -377,22 +245,16 @@ struct V5ConvergenceDerivedCoverageTests {
             _ = try await h.container.sync(accountID: acctB.id, forceFullSync: true)
             try await h.container.syncSearchIndex(accountID: acctB.id)
             let bSyncsBefore = await h.container.searchIndexFullSyncCount(accountID: acctB.id)
-            let bRevBefore = try await h.database.vaultRevisionState(accountID: acctB.id).revision
+            let bRevBefore = await h.database.currentRevision(accountID: acctB.id)
 
             #expect(Set(await spy.current.map(\.user)) == Set(["alice1", "alice2", "bob1"]))
 
-            // Suppress notifications on Account A: delete a-2 directly in SQLCipher.
             try await h.database.deleteCipher(id: "a-2", accountID: acctA.id)
-            #expect(try await h.database.pendingProjectionTargets(accountID: acctA.id)[.osCredentialStore] != nil)
-            #expect(try await h.database.pendingProjectionTargets(accountID: acctB.id).isEmpty)
-
-            // Reconcile only Account A (simulating restart/unlock catch-up).
-            await h.container.reconcileProjections(accountID: acctA.id)
-            #expect(try await h.database.pendingProjectionTargets(accountID: acctA.id).isEmpty)
+            await h.container.refreshDerivedProjections(accountID: acctA.id, targets: DerivedProjectionTarget.all)
             #expect(Set(await spy.current.map(\.user)) == Set(["alice1", "bob1"]))
 
             // Account B's revisions and search index remain completely untouched.
-            #expect(try await h.database.vaultRevisionState(accountID: acctB.id).revision == bRevBefore)
+            #expect(await h.database.currentRevision(accountID: acctB.id) == bRevBefore)
             #expect(await h.container.searchIndexFullSyncCount(accountID: acctB.id) == bSyncsBefore)
 
             try await h.container.suspendForBackground()
@@ -402,30 +264,8 @@ struct V5ConvergenceDerivedCoverageTests {
         }
     }
 
-    @Test("Coalesced ProjectionCoordinator rerun pairs pendingLease with pendingHandlers instead of obsolete handlers")
-    func coalescedRerunPairsPendingLeaseAndHandlers() async throws {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("v5-conv-coalesce-\(UUID().uuidString.lowercased())", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: dir) }
-
-        let key = Data(repeating: 0x6B, count: 32)
-        let db = try VaultDatabase(databaseURL: dir.appendingPathComponent("coalesce.sqlite"), passphrase: key)
-        let accountID = "acct-coalesce"
-        try await db.upsertAccount(AccountRow(
-            id: accountID,
-            email: "coalesce@example.test",
-            serverURL: "https://vault.example.test",
-            kdfType: 0,
-            kdfIterations: 600_000
-        ))
-        let sessionID = UUID()
-        try await db.upsertSession(AccountSessionRow(accountID: accountID, sessionID: sessionID, isActive: true))
-
-        let lease1 = AccountSessionLease(accountID: accountID, sessionID: sessionID, generation: 1)
-        let lease2 = AccountSessionLease(accountID: accountID, sessionID: sessionID, generation: 2)
-        try await db.bumpVaultRevision(accountID: accountID, dirtyTargets: [.autofillSnapshot])
-
+    @Test("Coalesced DerivedProjectionRefresher rerun uses latest pendingHandlers instead of obsolete handlers")
+    func coalescedRerunUsesPendingHandlers() async throws {
         actor Barrier {
             private var enteredWaiter: CheckedContinuation<Void, Never>?
             private var releaseWaiter: CheckedContinuation<Void, Never>?
@@ -454,58 +294,42 @@ struct V5ConvergenceDerivedCoverageTests {
 
         let barrier = Barrier()
         let recordedTags = OSAllocatedUnfairLock<[String]>(initialState: [])
-        let coordinator = ProjectionCoordinator(database: db)
+        let refresher = DerivedProjectionRefresher(accountID: "acct-coalesce")
 
-        let staleHandlers = ProjectionCoordinator.Handlers(
+        let staleHandlers = DerivedProjectionRefresher.Handlers(
             publishAutoFillSnapshot: { _ in
-                recordedTags.withLock { $0.append("lease1") }
+                recordedTags.withLock { $0.append("pass1") }
                 await barrier.arriveAndWait()
                 return true
             },
-            publishAutoFillRecents: { _ in true },
             publishSSHIdentities: { _ in true },
             publishOSCredentialStore: { _ in true }
         )
 
-        let freshHandlers = ProjectionCoordinator.Handlers(
+        let freshHandlers = DerivedProjectionRefresher.Handlers(
             publishAutoFillSnapshot: { _ in
-                recordedTags.withLock { $0.append("lease2") }
+                recordedTags.withLock { $0.append("pass2") }
                 return true
             },
-            publishAutoFillRecents: { _ in true },
             publishSSHIdentities: { _ in true },
             publishOSCredentialStore: { _ in true }
         )
 
         let first = Task {
-            await coordinator.reconcile(
-                accountID: accountID,
-                targets: [.autofillSnapshot],
-                handlers: staleHandlers,
-                lease: lease1
-            )
+            await refresher.refresh(targets: [.autofillSnapshot], handlers: staleHandlers)
         }
         await barrier.waitForArrival()
 
-        // Bump revision while the first pass is in flight, then enqueue a coalesced reconcile with freshHandlers.
-        try await db.bumpVaultRevision(accountID: accountID, dirtyTargets: [.autofillSnapshot])
         let second = Task {
-            await coordinator.reconcile(
-                accountID: accountID,
-                targets: [.autofillSnapshot],
-                handlers: freshHandlers,
-                lease: lease2
-            )
+            await refresher.refresh(targets: [.autofillSnapshot], handlers: freshHandlers)
         }
-        // Let the second caller register in the in-flight slot before releasing the first pass.
         try await Task.sleep(for: .milliseconds(20))
         await barrier.release()
 
         await first.value
         await second.value
 
-        #expect(recordedTags.withLock { $0 } == ["lease1", "lease2"])
-        #expect(try await db.pendingProjectionTargets(accountID: accountID)[.autofillSnapshot] == nil)
-        try await db.suspendAndClose()
+        #expect(recordedTags.withLock { $0 } == ["pass1", "pass2"])
+        #expect(await refresher.pendingDirtyTargets().isEmpty)
     }
 }

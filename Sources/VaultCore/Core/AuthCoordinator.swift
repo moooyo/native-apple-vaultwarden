@@ -1316,16 +1316,16 @@ extension VaultContainer {
             throw VaultCoreError.locked
         }
 
-        var unlockForceTargets: Set<ProjectionTarget> = []
+        var unlockTargets: Set<DerivedProjectionTarget> = [.osCredentialStore]
         if let snapshotStore, !(await snapshotStore.hasSnapshot(accountID: accountRow.id)) {
-            unlockForceTargets.insert(.autofillSnapshot)
+            unlockTargets.insert(.autofillSnapshot)
         }
         if session.isActive, sshAgentEnabled {
-            unlockForceTargets.insert(.sshIdentities)
+            unlockTargets.insert(.sshIdentities)
         }
-        await reconcileProjections(
+        await refreshDerivedProjections(
             accountID: accountRow.id,
-            forceTargets: unlockForceTargets
+            targets: unlockTargets
         )
 
         guard await sessionActor.isCurrent(epoch: epoch) else {

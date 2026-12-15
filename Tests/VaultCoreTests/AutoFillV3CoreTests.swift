@@ -122,7 +122,7 @@ struct AutoFillV3CoreTests {
             snapshotKey: snapKey
         )
         #expect(afterCreate.generation == initialGen + 1)
-        #expect(try afterCreate.cipher(id: afterCreate.resolveCipherID(created.id)) != nil)
+        #expect(try afterCreate.cipher(id: created.id) != nil)
         afterCreate.close()
 
         // Delete (trash) the login -> publishes a fresh atomic snapshot omitting the trashed item.
@@ -132,7 +132,7 @@ struct AutoFillV3CoreTests {
             snapshotKey: snapKey
         )
         #expect(afterDelete.generation == initialGen + 2)
-        #expect(try afterDelete.cipher(id: afterDelete.resolveCipherID(created.id)) == nil)
+        #expect(try afterDelete.cipher(id: created.id) == nil)
         afterDelete.close()
     }
 
@@ -227,20 +227,20 @@ struct AutoFillV3CoreTests {
             )
         )
 
-        // Verify .osCredentialStore projection is still pending (cursor did NOT falsely advance!).
-        let pendingBefore = try await harness.database.pendingProjectionTargets(accountID: account.id)
-        #expect(pendingBefore[.osCredentialStore] != nil)
+        // Verify .osCredentialStore projection is still dirty (did NOT falsely clear on failure!).
+        let pendingBefore = await harness.container.projectionRefresher(for: account.id).pendingDirtyTargets()
+        #expect(pendingBefore.contains(.osCredentialStore))
 
         #expect(await publisher.failNextWrites < 20)
         await publisher.setFailNextWrites(0)
-        // Now trigger reconciliation with the sink available again.
-        await harness.container.reconcileProjections(
+        // Now trigger refresh with the sink available again.
+        await harness.container.refreshDerivedProjections(
             accountID: account.id,
-            targets: Set<ProjectionTarget>([.osCredentialStore])
+            targets: [.osCredentialStore]
         )
 
-        let pendingAfter = try await harness.database.pendingProjectionTargets(accountID: account.id)
-        #expect(pendingAfter[.osCredentialStore] == nil)
+        let pendingAfter = await harness.container.projectionRefresher(for: account.id).pendingDirtyTargets()
+        #expect(!pendingAfter.contains(.osCredentialStore))
 
         let incCalls = await publisher.incrementalCalls
         let repCalls = await publisher.replaceAllCalls
@@ -267,10 +267,10 @@ struct AutoFillV3CoreTests {
         #expect(attempts < 20)
         _ = try await h.container.sync(accountID: a.id, forceFullSync: true)
         #expect(await publisher.failNextWrites < attempts)
-        #expect(try await h.database.pendingProjectionTargets(accountID: a.id)[.osCredentialStore] != nil)
+        #expect(await h.container.projectionRefresher(for: a.id).pendingDirtyTargets().contains(.osCredentialStore))
         await publisher.setFailNextWrites(0)
         _ = try await h.container.sync(accountID: a.id, forceFullSync: false)
-        #expect(try await h.database.pendingProjectionTargets(accountID: a.id)[.osCredentialStore] == nil)
+        #expect(!(await h.container.projectionRefresher(for: a.id).pendingDirtyTargets().contains(.osCredentialStore)))
         let added = await publisher.incrementalCalls.flatMap(\.add) + publisher.replaceAllCalls.flatMap { $0 }
         #expect(added.contains { $0.user == "first" })
     }
@@ -283,11 +283,11 @@ struct AutoFillV3CoreTests {
         let a = try await signInAccount(in: h)
         await publisher.setFailNextWrites(20)
         _ = try await h.container.createCipher(accountID: a.id, draft: eligibleDraft("first"))
-        #expect(try await h.database.pendingProjectionTargets(accountID: a.id)[.osCredentialStore] != nil)
+        #expect(await h.container.projectionRefresher(for: a.id).pendingDirtyTargets().contains(.osCredentialStore))
         await publisher.setFailNextWrites(0)
         _ = try await h.container.createCipher(accountID: a.id, draft: eligibleDraft("second"))
         let users = await publisher.incrementalCalls.flatMap(\.add) + publisher.replaceAllCalls.flatMap { $0 }
         #expect(Set(users.map(\.user)) == ["first", "second"])
-        #expect(try await h.database.pendingProjectionTargets(accountID: a.id)[.osCredentialStore] == nil)
+        #expect(!(await h.container.projectionRefresher(for: a.id).pendingDirtyTargets().contains(.osCredentialStore)))
     }
 }
