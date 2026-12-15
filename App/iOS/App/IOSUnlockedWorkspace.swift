@@ -55,6 +55,7 @@ struct IOSUnlockedWorkspace: View {
     @State private var isSearchPresented: Bool = false
     @State private var toastCoordinator = VaultToastCoordinator()
     @State private var commandCopyHapticTrigger: Int = 0
+    @State private var pendingRepromptCopyCipher: CipherSummary?
 
     init(
         root: IOSCompositionRoot,
@@ -391,6 +392,26 @@ struct IOSUnlockedWorkspace: View {
             )
             .presentationSizing(.form)
         }
+        .sheet(item: $pendingRepromptCopyCipher) { summary in
+            RepromptPasswordSheet(
+                onVerify: { password in
+                    let secret = try await core.revealSecret(
+                        accountID: account.id,
+                        cipherID: summary.id,
+                        field: .password,
+                        repromptPassword: password
+                    )
+                    platformBridge.copySecret(secret, lifetime: settingsModel.clipboardLifetime.timeInterval)
+                    try? await core.recordUse(accountID: account.id, cipherID: summary.id, context: "keyboard.copy_password")
+                    commandCopyHapticTrigger &+= 1
+                    pendingRepromptCopyCipher = nil
+                    showCommandToast(IOSLocalized.text("Copied password", locale: locale))
+                },
+                onCancel: {
+                    pendingRepromptCopyCipher = nil
+                }
+            )
+        }
         .alert("New Folder", isPresented: $isCreatingSidebarFolder) {
             TextField("Folder name", text: $sidebarNewFolderName)
                 .onSubmit {
@@ -603,6 +624,10 @@ struct IOSUnlockedWorkspace: View {
             copyPassword: {
                 root.recordUserActivity()
                 guard let selected, selected.type == .login else { return }
+                if selected.reprompt != 0 {
+                    pendingRepromptCopyCipher = selected
+                    return
+                }
                 Task {
                     do {
                         let secret = try await core.revealSecret(

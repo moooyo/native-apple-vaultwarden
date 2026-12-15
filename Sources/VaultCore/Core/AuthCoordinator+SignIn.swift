@@ -274,7 +274,8 @@ extension VaultContainer {
         }
         let immutableOrgKeys = protectedOrgKeys
 
-        let actor = sessionActor(for: accountID)
+        let actor = borrowSessionActor(for: accountID)
+        defer { releaseSessionActor(for: accountID, actor: actor) }
         return try await actor.runSerializedTransition { [self] _ in
             try await self.performSignInCommit(
                 accountID: accountID,

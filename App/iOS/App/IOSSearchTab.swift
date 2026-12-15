@@ -23,6 +23,7 @@ struct IOSSearchTab: View {
     @Environment(\.vaultToastCoordinator) private var toastCoordinator
     @State private var searchPath: [String] = []
     @State private var editPresentation: IOSEditPresentation?
+    @State private var pendingRepromptCopyCipher: CipherSummary?
     @State private var chipHapticTrigger: Int = 0
     @State private var copyHapticTrigger: Int = 0
     @State private var trashHapticTrigger: Int = 0
@@ -129,6 +130,26 @@ struct IOSSearchTab: View {
                     }
                 )
                 .presentationSizing(.form)
+            }
+            .sheet(item: $pendingRepromptCopyCipher) { summary in
+                RepromptPasswordSheet(
+                    onVerify: { password in
+                        let secret = try await core.revealSecret(
+                            accountID: account.id,
+                            cipherID: summary.id,
+                            field: .password,
+                            repromptPassword: password
+                        )
+                        platformBridge.copySecret(secret, lifetime: settingsModel.clipboardLifetime.timeInterval)
+                        try? await core.recordUse(accountID: account.id, cipherID: summary.id, context: "search.swipe")
+                        copyHapticTrigger &+= 1
+                        pendingRepromptCopyCipher = nil
+                        showSearchToast(IOSLocalized.text("Copied password", locale: locale))
+                    },
+                    onCancel: {
+                        pendingRepromptCopyCipher = nil
+                    }
+                )
             }
         }
     }
@@ -256,16 +277,23 @@ struct IOSSearchTab: View {
     }
 
     private func copyPasswordFromSearch(_ summary: CipherSummary) {
+        if summary.reprompt != 0 {
+            pendingRepromptCopyCipher = summary
+            return
+        }
         Task {
-            if let secret = try? await core.revealSecret(
-                accountID: account.id,
-                cipherID: summary.id,
-                field: .password
-            ) {
+            do {
+                let secret = try await core.revealSecret(
+                    accountID: account.id,
+                    cipherID: summary.id,
+                    field: .password
+                )
                 platformBridge.copySecret(secret, lifetime: settingsModel.clipboardLifetime.timeInterval)
                 try? await core.recordUse(accountID: account.id, cipherID: summary.id, context: "search.swipe")
                 copyHapticTrigger &+= 1
                 showSearchToast(IOSLocalized.text("Copied password", locale: locale))
+            } catch {
+                showSearchToast(error.localizedDescription)
             }
         }
     }

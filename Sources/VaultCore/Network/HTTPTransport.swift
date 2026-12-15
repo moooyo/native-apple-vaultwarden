@@ -505,9 +505,6 @@ public final class HTTPTransport: Sendable {
                 description: "Unable to open destination file for download: \(error.localizedDescription)"
             )
         }
-        defer {
-            try? outputHandle.close()
-        }
 
         let dataTask = session.dataTask(with: sanitizedRequest)
         let (_, response) = try await executeBoundedTask(
@@ -664,8 +661,16 @@ private final class BoundedHTTPDelegate: NSObject, URLSessionDataDelegate, URLSe
         var buffer = Data()
         var bytesWritten: Int = 0
         var outputFileHandle: FileHandle?
+        var activeFileWrites: Int = 0
         var finished = false
         var cancelled = false
+
+        mutating func takeHandleToCloseIfIdle() -> FileHandle? {
+            guard activeFileWrites == 0, finished || cancelled else { return nil }
+            let handle = outputFileHandle
+            outputFileHandle = nil
+            return handle
+        }
     }
 
     private static let maxInitialBufferCapacity = 4 * 1024 * 1024
@@ -703,18 +708,28 @@ private final class BoundedHTTPDelegate: NSObject, URLSessionDataDelegate, URLSe
         super.init()
     }
 
+    deinit {
+        let handle = state.withLock { state -> FileHandle? in
+            let existing = state.outputFileHandle
+            state.outputFileHandle = nil
+            return existing
+        }
+        try? handle?.close()
+    }
+
     func start(
         task: URLSessionDataTask,
         continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>
     ) {
-        let shouldCancel = state.withLock { state -> Bool in
+        let (shouldCancel, handleToClose) = state.withLock { state -> (Bool, FileHandle?) in
             if state.cancelled || state.finished {
                 state.finished = true
-                return true
+                return (true, state.takeHandleToCloseIfIdle())
             }
             state.continuation = continuation
-            return false
+            return (false, nil)
         }
+        try? handleToClose?.close()
         if shouldCancel {
             task.cancel()
             continuation.resume(throwing: NetworkingError.cancelled)
@@ -724,27 +739,37 @@ private final class BoundedHTTPDelegate: NSObject, URLSessionDataDelegate, URLSe
     }
 
     func cancel(task: URLSessionDataTask) {
-        let continuationToResume = state.withLock { state -> CheckedContinuation<(Data, HTTPURLResponse), Error>? in
+        let (continuationToResume, handleToClose) = state.withLock {
+            state -> (CheckedContinuation<(Data, HTTPURLResponse), Error>?, FileHandle?) in
             state.cancelled = true
-            guard !state.finished else { return nil }
-            state.finished = true
-            let cont = state.continuation
-            state.continuation = nil
-            state.buffer.removeAll(keepingCapacity: false)
-            return cont
+            let cont: CheckedContinuation<(Data, HTTPURLResponse), Error>?
+            if !state.finished {
+                state.finished = true
+                cont = state.continuation
+                state.continuation = nil
+                state.buffer.removeAll(keepingCapacity: false)
+            } else {
+                cont = nil
+            }
+            return (cont, state.takeHandleToCloseIfIdle())
         }
+        try? handleToClose?.close()
         task.cancel()
         continuationToResume?.resume(throwing: NetworkingError.cancelled)
     }
 
-    private func claimContinuationForFailure() -> CheckedContinuation<(Data, HTTPURLResponse), Error>? {
+    private func claimContinuationForFailure() -> (CheckedContinuation<(Data, HTTPURLResponse), Error>?, FileHandle?) {
         state.withLock { state in
-            guard !state.finished else { return nil }
-            state.finished = true
-            let cont = state.continuation
-            state.continuation = nil
-            state.buffer.removeAll(keepingCapacity: false)
-            return cont
+            let cont: CheckedContinuation<(Data, HTTPURLResponse), Error>?
+            if !state.finished {
+                state.finished = true
+                cont = state.continuation
+                state.continuation = nil
+                state.buffer.removeAll(keepingCapacity: false)
+            } else {
+                cont = nil
+            }
+            return (cont, state.takeHandleToCloseIfIdle())
         }
     }
 
@@ -806,12 +831,14 @@ private final class BoundedHTTPDelegate: NSObject, URLSessionDataDelegate, URLSe
                 taskDelegate: securityDelegate
             )
         } catch let error as NetworkingError {
-            let cont = claimContinuationForFailure()
+            let (cont, handleToClose) = claimContinuationForFailure()
+            try? handleToClose?.close()
             completionHandler(.cancel)
             cont?.resume(throwing: error)
             return
         } catch {
-            let cont = claimContinuationForFailure()
+            let (cont, handleToClose) = claimContinuationForFailure()
+            try? handleToClose?.close()
             completionHandler(.cancel)
             cont?.resume(throwing: HTTPTransport.mapTransportError(
                 error,
@@ -822,7 +849,8 @@ private final class BoundedHTTPDelegate: NSObject, URLSessionDataDelegate, URLSe
         }
 
         if response.expectedContentLength > Int64(maximumResponseBytes) {
-            let cont = claimContinuationForFailure()
+            let (cont, handleToClose) = claimContinuationForFailure()
+            try? handleToClose?.close()
             completionHandler(.cancel)
             cont?.resume(throwing: Self.responseTooLargeError)
             return
@@ -842,7 +870,8 @@ private final class BoundedHTTPDelegate: NSObject, URLSessionDataDelegate, URLSe
         if shouldAllow {
             completionHandler(.allow)
         } else {
-            let cont = claimContinuationForFailure()
+            let (cont, handleToClose) = claimContinuationForFailure()
+            try? handleToClose?.close()
             completionHandler(.cancel)
             cont?.resume(throwing: NetworkingError.cancelled)
         }
@@ -855,7 +884,7 @@ private final class BoundedHTTPDelegate: NSObject, URLSessionDataDelegate, URLSe
     ) {
         enum Action {
             case none
-            case fail(CheckedContinuation<(Data, HTTPURLResponse), Error>, Error)
+            case fail(CheckedContinuation<(Data, HTTPURLResponse), Error>, Error, FileHandle?)
             case writeToFile(FileHandle)
         }
 
@@ -868,10 +897,13 @@ private final class BoundedHTTPDelegate: NSObject, URLSessionDataDelegate, URLSe
                     state.finished = true
                     let cont = state.continuation
                     state.continuation = nil
-                    return cont.map { .fail($0, Self.responseTooLargeError) } ?? .none
+                    let handleToClose = state.takeHandleToCloseIfIdle()
+                    return cont.map { .fail($0, Self.responseTooLargeError, handleToClose) } ?? .none
                 }
                 state.bytesWritten += data.count
-                return data.isEmpty ? .none : .writeToFile(handle)
+                if data.isEmpty { return .none }
+                state.activeFileWrites += 1
+                return .writeToFile(handle)
             }
 
             if data.count > maximumResponseBytes - state.buffer.count {
@@ -879,7 +911,7 @@ private final class BoundedHTTPDelegate: NSObject, URLSessionDataDelegate, URLSe
                 state.buffer.removeAll(keepingCapacity: false)
                 let cont = state.continuation
                 state.continuation = nil
-                return cont.map { .fail($0, Self.responseTooLargeError) } ?? .none
+                return cont.map { .fail($0, Self.responseTooLargeError, nil) } ?? .none
             }
             state.buffer.append(data)
             return .none
@@ -888,21 +920,31 @@ private final class BoundedHTTPDelegate: NSObject, URLSessionDataDelegate, URLSe
         switch action {
         case .none:
             break
-        case .fail(let cont, let error):
+        case .fail(let cont, let error, let handleToClose):
+            try? handleToClose?.close()
             dataTask.cancel()
             cont.resume(throwing: error)
         case .writeToFile(let handle):
-            // Perform blocking filesystem write outside the unfair lock. URLSession invokes
-            // `didReceive data` serially on its delegate queue, and `downloadToFile` keeps `handle`
-            // open until the task finishes or cancels.
+            // Perform blocking filesystem write outside the unfair lock while keeping
+            // `activeFileWrites > 0` so concurrent cancellation cannot close `handle` mid-write.
+            var writeError: Error?
             do {
                 try handle.write(contentsOf: data)
             } catch {
-                let cont = claimContinuationForFailure()
+                writeError = error
+            }
+            let handleToClose = state.withLock { state -> FileHandle? in
+                state.activeFileWrites -= 1
+                return state.takeHandleToCloseIfIdle()
+            }
+            try? handleToClose?.close()
+            if let writeError {
+                let (cont, deferredClose) = claimContinuationForFailure()
+                try? deferredClose?.close()
                 dataTask.cancel()
                 let mapped = NetworkingError.transport(
                     code: -1,
-                    description: "Unable to write downloaded response chunk: \(error.localizedDescription)"
+                    description: "Unable to write downloaded response chunk: \(writeError.localizedDescription)"
                 )
                 cont?.resume(throwing: mapped)
             }
@@ -916,14 +958,16 @@ private final class BoundedHTTPDelegate: NSObject, URLSessionDataDelegate, URLSe
     ) {
         let outcome = state.withLock { state -> (
             CheckedContinuation<(Data, HTTPURLResponse), Error>?,
-            Result<(Data, HTTPURLResponse), NetworkingError>
+            Result<(Data, HTTPURLResponse), NetworkingError>,
+            FileHandle?
         ) in
             guard !state.finished else {
-                return (nil, .failure(.cancelled))
+                return (nil, .failure(.cancelled), state.takeHandleToCloseIfIdle())
             }
             state.finished = true
             let cont = state.continuation
             state.continuation = nil
+            let handleToClose = state.takeHandleToCloseIfIdle()
 
             if let error {
                 state.buffer.removeAll(keepingCapacity: false)
@@ -932,34 +976,35 @@ private final class BoundedHTTPDelegate: NSObject, URLSessionDataDelegate, URLSe
                     isCipherCreate: isCipherCreate,
                     taskDelegate: securityDelegate
                 )
-                return (cont, .failure(mapped))
+                return (cont, .failure(mapped), handleToClose)
             }
 
             if securityDelegate.pinningDidFail {
                 state.buffer.removeAll(keepingCapacity: false)
-                return (cont, .failure(.pinningFailed))
+                return (cont, .failure(.pinningFailed), handleToClose)
             }
 
             if securityDelegate.redirectWasBlocked {
                 state.buffer.removeAll(keepingCapacity: false)
-                return (cont, .failure(.redirectBlocked))
+                return (cont, .failure(.redirectBlocked), handleToClose)
             }
 
             guard !state.cancelled else {
                 state.buffer.removeAll(keepingCapacity: false)
-                return (cont, .failure(.cancelled))
+                return (cont, .failure(.cancelled), handleToClose)
             }
 
             guard let httpResponse = state.httpResponse else {
                 state.buffer.removeAll(keepingCapacity: false)
-                return (cont, .failure(.transport(code: -1, description: "Non-HTTP response received.")))
+                return (cont, .failure(.transport(code: -1, description: "Non-HTTP response received.")), handleToClose)
             }
 
             let payload = state.buffer
             state.buffer.removeAll(keepingCapacity: false)
-            return (cont, .success((payload, httpResponse)))
+            return (cont, .success((payload, httpResponse)), handleToClose)
         }
 
+        try? outcome.2?.close()
         if let cont = outcome.0 {
             switch outcome.1 {
             case .success(let value):

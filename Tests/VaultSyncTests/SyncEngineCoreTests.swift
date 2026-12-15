@@ -400,4 +400,103 @@ struct SyncEngineCoreTests {
         #expect([outcome1.skippedUnchanged, outcome2.skippedUnchanged].contains(false))
         #expect(outcome1.revisionDate != nil && outcome1.revisionDate == outcome2.revisionDate)
     }
+
+    @Test("In-flight sync pull does not delete or overwrite concurrent online local mutations")
+    func inFlightPullDoesNotClobberConcurrentOnlineMutations() async throws {
+        let harness = try await SyncTestHarness()
+        defer { Task { await harness.cleanup() } }
+
+        let olderDate = Date(timeIntervalSince1970: 1_767_261_600)
+        let newerDate = Date(timeIntervalSince1970: 1_767_261_900)
+        let olderRev = BitwardenJSON.formatISO8601Date(olderDate)
+        let newerRev = BitwardenJSON.formatISO8601Date(newerDate)
+        let existingOlder = try await harness.makeEncryptedLoginCipher(
+            id: "c-existing",
+            name: "Old Title",
+            revisionDate: olderDate
+        )
+        let profile = ProfileResponse(
+            id: harness.accountID,
+            email: "alice@example.com",
+            key: harness.protectedUserKey
+        )
+
+        // Seed account and initial `c-existing` at `olderRev` via an initial sync.
+        await harness.api.setRevisionDateHandler { _, _ in RevisionDateResponse(milliseconds: 1_767_261_600_000) }
+        await harness.api.setSyncHandler { _, _, _ in
+            SyncResponse(profile: profile, ciphers: [existingOlder])
+        }
+        _ = try await harness.engine.syncIfNeeded(
+            accountID: harness.accountID,
+            lease: harness.lease,
+            forceFullSync: true
+        )
+
+        let syncEntered = AsyncStream<Void>.makeStream()
+        let allowSyncReturn = AsyncStream<Void>.makeStream()
+
+        await harness.api.setSyncHandler { _, _, _ in
+            syncEntered.continuation.yield()
+            for await _ in allowSyncReturn.stream { break }
+            // Stale server snapshot: contains only `c-existing` at `olderRev`, missing `c-new`.
+            return SyncResponse(profile: profile, ciphers: [existingOlder])
+        }
+
+        let pullTask = Task {
+            try await harness.engine.syncIfNeeded(
+                accountID: harness.accountID,
+                lease: harness.lease,
+                forceFullSync: true
+            )
+        }
+
+        for await _ in syncEntered.stream { break }
+
+        // Simulate concurrent online create (`c-new`) and update (`c-existing` at `newerRev`)
+        // committing to SQLCipher while `GET /api/sync` is in flight.
+        let updatedExisting = try await harness.makeEncryptedLoginCipher(
+            id: "c-existing",
+            name: "Newer Title",
+            revisionDate: newerDate
+        )
+        let createdNew = try await harness.makeEncryptedLoginCipher(
+            id: "c-new",
+            name: "Brand New",
+            revisionDate: newerDate
+        )
+        try await harness.database.inTransaction { db in
+            try db.upsertCiphersInCurrentTransaction([
+                CipherRow(
+                    id: "c-existing",
+                    accountID: harness.accountID,
+                    type: CipherType.login.rawValue,
+                    revisionDate: newerRev,
+                    creationDate: olderRev,
+                    encName: updatedExisting.name.stringValue
+                ),
+                CipherRow(
+                    id: "c-new",
+                    accountID: harness.accountID,
+                    type: CipherType.login.rawValue,
+                    revisionDate: newerRev,
+                    creationDate: newerRev,
+                    encName: createdNew.name.stringValue
+                ),
+            ])
+        }
+
+        allowSyncReturn.continuation.yield()
+        allowSyncReturn.continuation.finish()
+        _ = try await pullTask.value
+
+        // Both concurrent mutations must survive and sync_state must remain unpinned for follow-up sync.
+        let persistedNew = try await harness.database.cipher(id: "c-new", accountID: harness.accountID)
+        let persistedExisting = try await harness.database.cipher(id: "c-existing", accountID: harness.accountID)
+        let syncState = try await harness.database.syncState(accountID: harness.accountID)
+
+        #expect(persistedNew != nil)
+        #expect(persistedExisting?.revisionDate == newerRev)
+        #expect(persistedExisting?.encName == updatedExisting.name.stringValue)
+        #expect(syncState?.lastRevisionDate == nil)
+    }
 }

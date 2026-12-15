@@ -302,7 +302,8 @@ extension VaultContainer {
             return .twoFactorRequired(providers: providers, details: details)
         case .approved(let payload):
             defer { payload.unwrappedUserKey.erase() }
-            let actor = sessionActor(for: payload.accountID)
+            let actor = borrowSessionActor(for: payload.accountID)
+            defer { releaseSessionActor(for: payload.accountID, actor: actor) }
             let outcome = try await actor.runSerializedTransition { [self] _ in
                 try await self.performSignInCommit(
                     accountID: payload.accountID,

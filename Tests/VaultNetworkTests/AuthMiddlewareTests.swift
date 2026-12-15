@@ -366,4 +366,63 @@ struct AuthMiddlewareTests {
         #expect(try await task2.value == "single-flight-token")
         #expect(callCount.withLock { $0 } == 1)
     }
+
+    @Test("Cancelling sole refresh waiter does not cancel in-flight single-use token rotation")
+    func cancellingSoleWaiterPreservesTokenRotation() async throws {
+        let base = ContinuousClock.now
+        let middleware = AuthMiddleware(now: { base.advanced(by: .seconds(95)) })
+        let lease = AccountSessionLease(accountID: "acct-cancel", sessionID: UUID(), generation: 1)
+        await middleware.installGrant(
+            accountID: "acct-cancel",
+            lease: lease,
+            grant: AccessGrant(token: "tok-stale", expiresIn: 100, now: base)
+        )
+
+        let refreshStarted = AsyncStream<Void>.makeStream()
+        let allowFinish = AsyncStream<Void>.makeStream()
+        let refreshCompleted = OSAllocatedUnfairLock(initialState: false)
+        let sawCancellation = OSAllocatedUnfairLock(initialState: false)
+
+        let callerTask = Task {
+            try await middleware.validBearer(
+                accountID: "acct-cancel",
+                expectedLease: lease,
+                refreshHandler: { _, _ in
+                    refreshStarted.continuation.yield()
+                    for await _ in allowFinish.stream { break }
+                    if Task.isCancelled {
+                        sawCancellation.withLock { $0 = true }
+                    }
+                    refreshCompleted.withLock { $0 = true }
+                    return AccessGrant(token: "tok-rotated", expiresIn: 600, now: base.advanced(by: .seconds(95)))
+                }
+            )
+        }
+
+        for await _ in refreshStarted.stream { break }
+        callerTask.cancel()
+
+        await #expect(throws: CancellationError.self) {
+            _ = try await callerTask.value
+        }
+
+        // Let the shielded in-flight refresh finish and persist the rotated grant.
+        allowFinish.continuation.yield()
+        allowFinish.continuation.finish()
+        try await Task.sleep(for: .milliseconds(30))
+
+        #expect(sawCancellation.withLock { $0 } == false)
+        #expect(refreshCompleted.withLock { $0 } == true)
+
+        // Subsequent request immediately reuses the persisted rotated token without another refresh.
+        let reused = try await middleware.validBearer(
+            accountID: "acct-cancel",
+            expectedLease: lease,
+            refreshHandler: { _, _ in
+                Issue.record("Should reuse rotated grant instead of refreshing again")
+                return AccessGrant(token: "unexpected", expiresIn: 600)
+            }
+        )
+        #expect(reused == "tok-rotated")
+    }
 }

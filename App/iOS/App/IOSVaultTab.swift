@@ -67,6 +67,7 @@ struct IOSVaultTab: View {
     @State private var renameFolderName: String = ""
     @State private var deletingFolder: FolderSummary?
     @State private var pendingPermanentDeleteCipherID: String?
+    @State private var pendingRepromptCopyCipher: CipherSummary?
     @State private var copyHapticTrigger: Int = 0
     @State private var trashHapticTrigger: Int = 0
     @State private var chipHapticTrigger: Int = 0
@@ -357,6 +358,26 @@ struct IOSVaultTab: View {
             }
         } message: {
             Text("This item will be permanently destroyed and cannot be recovered.")
+        }
+        .sheet(item: $pendingRepromptCopyCipher) { summary in
+            RepromptPasswordSheet(
+                onVerify: { password in
+                    let secret = try await core.revealSecret(
+                        accountID: account.id,
+                        cipherID: summary.id,
+                        field: .password,
+                        repromptPassword: password
+                    )
+                    platformBridge.copySecret(secret, lifetime: settingsModel.clipboardLifetime.timeInterval)
+                    try? await core.recordUse(accountID: account.id, cipherID: summary.id, context: "list.swipe")
+                    copyHapticTrigger &+= 1
+                    pendingRepromptCopyCipher = nil
+                    showResultToast(IOSLocalized.text("Copied password", locale: locale))
+                },
+                onCancel: {
+                    pendingRepromptCopyCipher = nil
+                }
+            )
         }
     }
 
@@ -1261,16 +1282,23 @@ struct IOSVaultTab: View {
     }
 
     private func copyPasswordFromList(summary: CipherSummary) {
+        if summary.reprompt != 0 {
+            pendingRepromptCopyCipher = summary
+            return
+        }
         Task {
-            if let secret = try? await core.revealSecret(
-                accountID: account.id,
-                cipherID: summary.id,
-                field: .password
-            ) {
+            do {
+                let secret = try await core.revealSecret(
+                    accountID: account.id,
+                    cipherID: summary.id,
+                    field: .password
+                )
                 platformBridge.copySecret(secret, lifetime: settingsModel.clipboardLifetime.timeInterval)
                 try? await core.recordUse(accountID: account.id, cipherID: summary.id, context: "list.swipe")
                 copyHapticTrigger &+= 1
                 showResultToast(IOSLocalized.text("Copied password", locale: locale))
+            } catch {
+                showResultToast(error.localizedDescription)
             }
         }
     }

@@ -14,7 +14,8 @@ extension VaultContainer {
             throw VaultCoreError.invalidCredentials
         }
 
-        let actor = sessionActor(for: accountID)
+        let actor = borrowSessionActor(for: accountID)
+        defer { releaseSessionActor(for: accountID, actor: actor) }
         return try await actor.runSerializedTransition { [self] _ in
             try await self.performUnlockWithMasterPassword(
                 accountID: accountID,
@@ -88,7 +89,8 @@ extension VaultContainer {
         accountID: String,
         reason: String
     ) async throws -> AccountInfo {
-        let actor = sessionActor(for: accountID)
+        let actor = borrowSessionActor(for: accountID)
+        defer { releaseSessionActor(for: accountID, actor: actor) }
         return try await actor.runSerializedTransition { [self] _ in
             try await self.performUnlockWithBiometrics(
                 accountID: accountID,
@@ -282,7 +284,8 @@ extension VaultContainer {
 
     @discardableResult
     public func lock(accountID: String) async -> LockResult {
-        let actor = sessionActor(for: accountID)
+        let actor = borrowSessionActor(for: accountID)
+        defer { releaseSessionActor(for: accountID, actor: actor) }
         return await actor.runSerializedNonThrowingTransition { [self] _ in
             await self.performLock(accountID: accountID, sessionActor: actor)
         }
@@ -290,7 +293,8 @@ extension VaultContainer {
 
     func lockForRemoteChange(lease: AccountSessionLease, changedKey: Bool) async throws {
         let id = lease.accountID
-        let actor = sessionActor(for: id)
+        let actor = borrowSessionActor(for: id)
+        defer { releaseSessionActor(for: id, actor: actor) }
         try await actor.runSerializedTransition(priority: .lock) { [self] _ in
             try await requireActiveLease(lease)
             if changedKey { await keychain.disableBiometricUnlock(accountID: id) }
@@ -303,8 +307,8 @@ extension VaultContainer {
         sessionActor: AccountSessionActor
     ) async -> LockResult {
         _ = await sessionActor.setState(.locking)
-        await teardownRuntimeForLock(accountID: accountID)
         await keyring.lock(accountID: accountID)
+        await teardownRuntimeForLock(accountID: accountID)
         await authMiddleware.revoke(accountID: accountID)
         await conditionalTicketStore.clear(accountID: accountID)
         let keepIndependentLease: Bool
