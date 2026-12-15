@@ -1160,6 +1160,9 @@ enum ZipArchiveReader {
             let extraLen = Int(readUInt16LE(archive, at: cursor + 30))
             let commentLen = Int(readUInt16LE(archive, at: cursor + 32))
             let diskNumberStart16 = readUInt16LE(archive, at: cursor + 34)
+            guard diskNumberStart16 == 0 || diskNumberStart16 == 0xFFFF else {
+                throw TransferError.unsupportedArchive("Multi-disk ZIP entries are not supported.")
+            }
             let localHeaderOffset32 = readUInt32LE(archive, at: cursor + 42)
 
             let nameStart = cursor + 46
@@ -1317,6 +1320,12 @@ enum ZipArchiveReader {
         }
         guard readUInt32LE(archive, at: lfhOffset) == localFileHeaderSignature else {
             throw TransferError.unsupportedArchive("Invalid ZIP Local File Header signature.")
+        }
+        let lfhCompressionMethod = readUInt16LE(archive, at: lfhOffset + 8)
+        guard lfhCompressionMethod == entry.compressionMethod else {
+            throw TransferError.unsupportedArchive(
+                "ZIP Local File Header compression method (\(lfhCompressionMethod)) does not match Central Directory (\(entry.compressionMethod))."
+            )
         }
 
         let nameLen = Int(readUInt16LE(archive, at: lfhOffset + 26))

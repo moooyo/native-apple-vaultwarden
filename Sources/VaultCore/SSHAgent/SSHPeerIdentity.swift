@@ -102,6 +102,8 @@ public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
     }
 
     #if os(macOS)
+    /// XNU `CS_GET_TASK_ALLOW` bit (`0x0004`) permitting debugger / task-port attachment.
+    static let csGetTaskAllow: UInt32 = 0x0000_0004
     /// XNU `CS_REQUIRE_LV` bit (`0x2000`) indicating active library validation enforcement.
     static let csRequireLibraryValidation: UInt32 = 0x0000_2000
     /// XNU `CS_RUNTIME` bit (`0x10000`) indicating hardened runtime.
@@ -122,14 +124,27 @@ public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
             if isTrueEntitlement(entitlements["com.apple.security.cs.allow-dyld-environment-variables"]) {
                 return false
             }
+            if isTrueEntitlement(entitlements["com.apple.security.get-task-allow"]) {
+                return false
+            }
+            if isTrueEntitlement(entitlements["com.apple.security.cs.debugger"]) {
+                return false
+            }
+        }
+
+        if (staticFlags & csGetTaskAllow) != 0 {
+            return false
         }
 
         if let dynamicStatus {
-            // Reject dynamically invalid or debugger-attached processes.
+            // Reject dynamically invalid, task-port-attachable, or debugger-attached processes.
             if (dynamicStatus & SecCodeStatus.valid.rawValue) == 0 {
                 return false
             }
             if (dynamicStatus & SecCodeStatus.debugged.rawValue) != 0 {
+                return false
+            }
+            if (dynamicStatus & csGetTaskAllow) != 0 {
                 return false
             }
             if (dynamicStatus & csRequireLibraryValidation) != 0 {

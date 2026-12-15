@@ -498,6 +498,7 @@ public final class HTTPTransport: Sendable {
     public let clientCertificatePassword: String?
     private let cachedClientCredential: CachedClientCredential?
     private let session: URLSession
+    private let lifecycleLock = OSAllocatedUnfairLock<Bool>(initialState: false)
 
     /// Exposes a snapshot of the session's active `URLSessionConfiguration` for verification.
     public var sessionConfiguration: URLSessionConfiguration {
@@ -564,7 +565,28 @@ public final class HTTPTransport: Sendable {
 
     /// Explicitly invalidates the underlying `URLSession` and cancels in-flight requests.
     public func invalidateAndCancel() {
+        lifecycleLock.withLock { isInvalidated in
+            isInvalidated = true
+        }
         session.invalidateAndCancel()
+    }
+
+    private func makeDataTask(with request: URLRequest) throws -> URLSessionDataTask {
+        try lifecycleLock.withLock { isInvalidated in
+            guard !isInvalidated else {
+                throw NetworkingError.cancelled
+            }
+            return session.dataTask(with: request)
+        }
+    }
+
+    private func makeUploadTask(with request: URLRequest, fromFile fileURL: URL) throws -> URLSessionUploadTask {
+        try lifecycleLock.withLock { isInvalidated in
+            guard !isInvalidated else {
+                throw NetworkingError.cancelled
+            }
+            return session.uploadTask(with: request, fromFile: fileURL)
+        }
     }
 
     /// Builds a hardened `.ephemeral` `URLSessionConfiguration` that never persists cookies,
@@ -611,7 +633,7 @@ public final class HTTPTransport: Sendable {
         sanitizedRequest.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         ServerEnvironment.applySanitizedCustomHeaders(customHeaders, to: &sanitizedRequest)
 
-        let dataTask = session.dataTask(with: sanitizedRequest)
+        let dataTask = try makeDataTask(with: sanitizedRequest)
         return try await executeBoundedTask(
             dataTask,
             expectedURL: expectedURL,
@@ -645,7 +667,7 @@ public final class HTTPTransport: Sendable {
             ServerEnvironment.applySanitizedCustomHeaders(customHeaders, to: &sanitizedRequest)
         }
 
-        let uploadTask = session.uploadTask(with: sanitizedRequest, fromFile: fileURL)
+        let uploadTask = try makeUploadTask(with: sanitizedRequest, fromFile: fileURL)
         return try await executeBoundedTask(
             uploadTask,
             expectedURL: expectedURL,
@@ -671,6 +693,9 @@ public final class HTTPTransport: Sendable {
         guard let expectedURL = request.url else {
             throw NetworkingError.invalidServerURL
         }
+        guard !lifecycleLock.withLock({ $0 }) else {
+            throw NetworkingError.cancelled
+        }
         var sanitizedRequest = request
         sanitizedRequest.httpShouldHandleCookies = false
         sanitizedRequest.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
@@ -689,7 +714,13 @@ public final class HTTPTransport: Sendable {
             )
         }
 
-        let dataTask = session.dataTask(with: sanitizedRequest)
+        let dataTask: URLSessionDataTask
+        do {
+            dataTask = try makeDataTask(with: sanitizedRequest)
+        } catch {
+            try? outputHandle.close()
+            throw error
+        }
         let (_, response) = try await executeBoundedTask(
             dataTask,
             expectedURL: expectedURL,
@@ -849,6 +880,7 @@ public final class HTTPTransport: Sendable {
 private final class BoundedHTTPDelegate: NSObject, URLSessionDataDelegate, URLSessionTaskDelegate, Sendable {
     private struct State: @unchecked Sendable {
         var continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>?
+        var pendingCancelContinuation: CheckedContinuation<(Data, HTTPURLResponse), Error>?
         var httpResponse: HTTPURLResponse?
         var buffer = Data()
         var bytesWritten: Int = 0
@@ -939,9 +971,18 @@ private final class BoundedHTTPDelegate: NSObject, URLSessionDataDelegate, URLSe
             let cont: CheckedContinuation<(Data, HTTPURLResponse), Error>?
             if !state.finished {
                 state.finished = true
-                cont = state.continuation
+                let existing = state.continuation
                 state.continuation = nil
                 state.buffer.removeAll(keepingCapacity: false)
+                if state.activeFileWrites > 0 {
+                    // Defer resuming the cancellation continuation until in-flight file writes
+                    // complete and `outputFileHandle` is closed so callers never unlink/reuse
+                    // `destinationURL` mid-write.
+                    state.pendingCancelContinuation = existing
+                    cont = nil
+                } else {
+                    cont = existing
+                }
             } else {
                 cont = nil
             }
@@ -1127,11 +1168,25 @@ private final class BoundedHTTPDelegate: NSObject, URLSessionDataDelegate, URLSe
             } catch {
                 writeError = error
             }
-            let handleToClose = state.withLock { state -> FileHandle? in
+            let (handleToClose, deferredCancelContinuation) = state.withLock {
+                state -> (FileHandle?, CheckedContinuation<(Data, HTTPURLResponse), Error>?) in
                 state.activeFileWrites -= 1
-                return state.takeHandleToCloseIfIdle()
+                let handle = state.takeHandleToCloseIfIdle()
+                let pendingCancel: CheckedContinuation<(Data, HTTPURLResponse), Error>?
+                if state.activeFileWrites == 0 {
+                    pendingCancel = state.pendingCancelContinuation
+                    state.pendingCancelContinuation = nil
+                } else {
+                    pendingCancel = nil
+                }
+                return (handle, pendingCancel)
             }
             try? handleToClose?.close()
+            if let deferredCancelContinuation {
+                dataTask.cancel()
+                deferredCancelContinuation.resume(throwing: NetworkingError.cancelled)
+                return
+            }
             if let writeError {
                 let (cont, deferredClose) = claimContinuationForFailure()
                 try? deferredClose?.close()

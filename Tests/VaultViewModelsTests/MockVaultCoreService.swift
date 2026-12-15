@@ -168,6 +168,35 @@ actor MockVaultCoreService: VaultCoreServicing {
     var passwordHintError: (any Error)?
     var biometricToggleError: (any Error)?
     var sshToggleError: (any Error)?
+    var signOutHandler: (@Sendable (String) async throws -> Void)?
+    var lockAllDelay: Duration = .zero
+    var cipherEditDraftDelay: Duration = .zero
+    var updateCipherCollectionsHandler: (@Sendable (String, String, [String], String?) async throws -> CipherSummary)?
+    var homelabNetworkConfigHandler: (@Sendable (String) async throws -> HomelabNetworkConfig)?
+
+    func setSignOutHandler(_ handler: (@Sendable (String) async throws -> Void)?) {
+        signOutHandler = handler
+    }
+
+    func setLockAllDelay(_ delay: Duration) {
+        lockAllDelay = delay
+    }
+
+    func setCipherEditDraftDelay(_ delay: Duration) {
+        cipherEditDraftDelay = delay
+    }
+
+    func setUpdateCipherCollectionsHandler(
+        _ handler: (@Sendable (String, String, [String], String?) async throws -> CipherSummary)?
+    ) {
+        updateCipherCollectionsHandler = handler
+    }
+
+    func setHomelabNetworkConfigHandler(
+        _ handler: (@Sendable (String) async throws -> HomelabNetworkConfig)?
+    ) {
+        homelabNetworkConfigHandler = handler
+    }
 
     // MARK: - Mutators for Tests
 
@@ -551,7 +580,9 @@ actor MockVaultCoreService: VaultCoreServicing {
     var vaultOverviewCallCount: Int = 0
 
     func homelabNetworkConfig(accountID: String) async throws -> HomelabNetworkConfig {
-        _ = accountID
+        if let homelabNetworkConfigHandler {
+            return try await homelabNetworkConfigHandler(accountID)
+        }
         return storedHomelabConfig
     }
 
@@ -687,6 +718,9 @@ actor MockVaultCoreService: VaultCoreServicing {
 
     @discardableResult
     func lockAll() async -> LockResult {
+        if lockAllDelay > .zero {
+            try? await Task.sleep(for: lockAllDelay)
+        }
         for account in storedAccounts {
             setAccountUnlocked(account.id, isUnlocked: false)
             emit(.locked(accountID: account.id))
@@ -700,6 +734,10 @@ actor MockVaultCoreService: VaultCoreServicing {
     }
 
     func signOut(accountID: String) async throws {
+        if let signOutHandler {
+            try await signOutHandler(accountID)
+            return
+        }
         storedAccounts.removeAll { $0.id == accountID }
         if activeAccountID == accountID {
             activeAccountID = storedAccounts.first?.id
@@ -889,6 +927,9 @@ actor MockVaultCoreService: VaultCoreServicing {
         repromptPassword: String?
     ) async throws -> CipherEditDraft {
         _ = repromptPassword
+        if cipherEditDraftDelay > .zero {
+            try await Task.sleep(for: cipherEditDraftDelay)
+        }
         guard let cipher = ciphersByID[cipherID] else {
             throw VaultCoreError.storage("Cipher not found")
         }
@@ -954,6 +995,9 @@ actor MockVaultCoreService: VaultCoreServicing {
         repromptPassword: String?
     ) async throws -> CipherSummary {
         updatedCipherCollections.append((cipherID: cipherID, collectionIDs: collectionIDs, repromptPassword: repromptPassword))
+        if let updateCipherCollectionsHandler {
+            return try await updateCipherCollectionsHandler(accountID, cipherID, collectionIDs, repromptPassword)
+        }
         var existing = ciphersByID[cipherID] ?? PlaintextCipher(id: cipherID, name: "Item")
         existing.collectionIDs = collectionIDs
         ciphersByID[cipherID] = existing

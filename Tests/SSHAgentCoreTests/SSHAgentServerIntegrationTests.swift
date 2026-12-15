@@ -1209,4 +1209,278 @@ struct SSHAgentServerIntegrationTests {
         await server.stop()
         await ctx.cleanup()
     }
+
+    @Test("SSHPeerIdentity.evaluateLibraryValidation rejects get-task-allow, CS_GET_TASK_ALLOW, and cs.debugger")
+    func evaluateLibraryValidationRejectsGetTaskAllowAndDebugger() {
+        #if os(macOS)
+        // Entitlement `com.apple.security.get-task-allow` must be rejected even with hardened runtime + LV.
+        #expect(SSHPeerIdentity.evaluateLibraryValidation(
+            staticFlags: SSHPeerIdentity.csHardenedRuntime | SSHPeerIdentity.csRequireLibraryValidation,
+            dynamicStatus: SecCodeStatus.valid.rawValue | SSHPeerIdentity.csRequireLibraryValidation,
+            entitlements: ["com.apple.security.get-task-allow": true],
+            isApplePlatformAnchor: false
+        ) == false)
+
+        // Entitlement `com.apple.security.cs.debugger` must be rejected even for Apple platform anchors.
+        #expect(SSHPeerIdentity.evaluateLibraryValidation(
+            staticFlags: SSHPeerIdentity.csHardenedRuntime | SSHPeerIdentity.csRequireLibraryValidation,
+            dynamicStatus: SecCodeStatus.valid.rawValue | SecCodeStatus.platform.rawValue,
+            entitlements: ["com.apple.security.cs.debugger": true],
+            isApplePlatformAnchor: true
+        ) == false)
+
+        // Static `CS_GET_TASK_ALLOW` flag must be rejected.
+        #expect(SSHPeerIdentity.evaluateLibraryValidation(
+            staticFlags: SSHPeerIdentity.csHardenedRuntime | SSHPeerIdentity.csGetTaskAllow,
+            dynamicStatus: SecCodeStatus.valid.rawValue | SSHPeerIdentity.csRequireLibraryValidation,
+            entitlements: nil,
+            isApplePlatformAnchor: false
+        ) == false)
+
+        // Dynamic `CS_GET_TASK_ALLOW` status bit must be rejected.
+        #expect(SSHPeerIdentity.evaluateLibraryValidation(
+            staticFlags: SSHPeerIdentity.csHardenedRuntime,
+            dynamicStatus: SecCodeStatus.valid.rawValue
+                | SSHPeerIdentity.csRequireLibraryValidation
+                | SSHPeerIdentity.csGetTaskAllow,
+            entitlements: nil,
+            isApplePlatformAnchor: false
+        ) == false)
+        #endif
+    }
+
+    @Test("Locked handleRequestIdentities excludes trashed and archived keys even when cached in ssh_public_identities")
+    func lockedRequestIdentitiesExcludesTrashedAndArchivedKeys() async throws {
+        let ctx = try await TestVaultContext.make()
+        let activeKey = try SSHTestKeyFixtures.generateEd25519(comment: "active@example")
+        let trashedKey = try SSHTestKeyFixtures.generateEd25519(comment: "trashed@example")
+        let archivedKey = try SSHTestKeyFixtures.generateEd25519(comment: "archived@example")
+
+        try await ctx.insertSSHKeyCipher(id: "ssh-active", name: "Active Key", fixture: activeKey)
+        try await ctx.insertSSHKeyCipher(id: "ssh-trashed", name: "Trashed Key", fixture: trashedKey)
+        try await ctx.insertSSHKeyCipher(id: "ssh-archived", name: "Archived Key", fixture: archivedKey)
+
+        // Populate ssh_public_identities with all three keys (simulating pre-trash/archive cache).
+        try await ctx.database.replaceSSHPublicIdentities([
+            SSHPublicIdentityRow(
+                accountID: ctx.accountID,
+                cipherID: "ssh-active",
+                name: "Active Key",
+                publicKey: activeKey.authorizedPublicKeyLine
+            ),
+            SSHPublicIdentityRow(
+                accountID: ctx.accountID,
+                cipherID: "ssh-trashed",
+                name: "Trashed Key",
+                publicKey: trashedKey.authorizedPublicKeyLine
+            ),
+            SSHPublicIdentityRow(
+                accountID: ctx.accountID,
+                cipherID: "ssh-archived",
+                name: "Archived Key",
+                publicKey: archivedKey.authorizedPublicKeyLine
+            ),
+        ], accountID: ctx.accountID)
+
+        // Now mark the two ciphers trashed/archived in SQL without clearing ssh_public_identities.
+        let nowISO = BitwardenJSON.formatISO8601Date(Date())
+        let trashedRow = try #require(try await ctx.database.cipher(id: "ssh-trashed", accountID: ctx.accountID))
+        try await ctx.database.upsertCiphers([CipherRow(
+            id: trashedRow.id,
+            accountID: trashedRow.accountID,
+            type: trashedRow.type,
+            revisionDate: nowISO,
+            creationDate: trashedRow.creationDate,
+            deletedDate: nowISO,
+            encName: trashedRow.encName,
+            encNotes: trashedRow.encNotes,
+            encBlob: trashedRow.encBlob,
+            encCipherKey: trashedRow.encCipherKey
+        )])
+
+        let archivedRow = try #require(try await ctx.database.cipher(id: "ssh-archived", accountID: ctx.accountID))
+        try await ctx.database.upsertCiphers([CipherRow(
+            id: archivedRow.id,
+            accountID: archivedRow.accountID,
+            type: archivedRow.type,
+            revisionDate: nowISO,
+            creationDate: archivedRow.creationDate,
+            archivedDate: nowISO,
+            encName: archivedRow.encName,
+            encNotes: archivedRow.encNotes,
+            encBlob: archivedRow.encBlob,
+            encCipherKey: archivedRow.encCipherKey
+        )])
+
+        // Lock the vault and query REQUEST_IDENTITIES.
+        await ctx.keyring.lock(accountID: ctx.accountID)
+
+        let prompter = MockPrompter(decision: .denied)
+        let server = SSHAgentServer(
+            configuration: SSHAgentConfiguration(socketPath: ctx.socketPath),
+            database: ctx.database,
+            keyring: ctx.keyring,
+            prompter: prompter
+        )
+        try await server.start()
+
+        do {
+            let client = try POSIXAgentClient(socketPath: ctx.socketPath)
+            defer { client.close() }
+
+            let response = try client.send(.requestIdentities)
+            guard case .identitiesAnswer(let identities) = response else {
+                Issue.record("Expected identitiesAnswer, got \(response)")
+                await server.stop()
+                await ctx.cleanup()
+                return
+            }
+            #expect(identities.count == 1)
+            #expect(identities.first?.publicKeyBlob == activeKey.publicKeyBlob)
+            #expect(identities.first?.comment == "")
+        } catch {
+            await server.stop()
+            await ctx.cleanup()
+            throw error
+        }
+
+        await server.stop()
+        await ctx.cleanup()
+    }
+
+    @Test("Queued signing request R2 preserves vault unlocked by R1 with .untilLock instead of ephemerally re-locking")
+    func queuedSignRequestPreservesUnlockedVaultAfterFirstRequestUnlocksUntilLock() async throws {
+        let ctx = try await TestVaultContext.make()
+        let key1 = try SSHTestKeyFixtures.generateEd25519(comment: "key1@example")
+        let key2 = try SSHTestKeyFixtures.generateEd25519(comment: "key2@example")
+        try await ctx.insertSSHKeyCipher(id: "ssh-k1", name: "Key 1", fixture: key1)
+        try await ctx.insertSSHKeyCipher(id: "ssh-k2", name: "Key 2", fixture: key2)
+
+        // Seed public identity cache while unlocked, then lock the vault.
+        try await ctx.database.replaceSSHPublicIdentities([
+            SSHPublicIdentityRow(
+                accountID: ctx.accountID,
+                cipherID: "ssh-k1",
+                name: "Key 1",
+                publicKey: key1.authorizedPublicKeyLine
+            ),
+            SSHPublicIdentityRow(
+                accountID: ctx.accountID,
+                cipherID: "ssh-k2",
+                name: "Key 2",
+                publicKey: key2.authorizedPublicKeyLine
+            ),
+        ], accountID: ctx.accountID)
+        await ctx.keyring.lock(accountID: ctx.accountID)
+
+        actor SequencedUnlockPrompter: SSHApprovalPrompter {
+            let keyring: VaultKeyring
+            let userKey: SymmetricCryptoKey
+            let accountID: String
+            var calls: [SSHApprovalRequest] = []
+
+            init(keyring: VaultKeyring, userKey: SymmetricCryptoKey, accountID: String) {
+                self.keyring = keyring
+                self.userKey = userKey
+                self.accountID = accountID
+            }
+
+            func requestApproval(_ request: SSHApprovalRequest) async -> SSHApprovalDecision {
+                calls.append(request)
+                if calls.count == 1 {
+                    // Hold prompt slot briefly so R2 enters `handleSignRequest` while vault is still locked.
+                    try? await Task.sleep(for: .milliseconds(80))
+                    _ = try? await keyring.unlock(accountID: accountID, userKey: userKey)
+                    return .approved(duration: .untilLock)
+                }
+                // R2 runs after R1 unlocked the vault, and approves `.once`.
+                return .approved(duration: .once)
+            }
+        }
+
+        actor RelockCounter {
+            var count = 0
+            func record() { count += 1 }
+        }
+
+        let prompter = SequencedUnlockPrompter(
+            keyring: ctx.keyring,
+            userKey: ctx.userKey,
+            accountID: ctx.accountID
+        )
+        let relockCounter = RelockCounter()
+        let signedPeer = SSHPeerIdentity(
+            uid: Darwin.geteuid(),
+            pid: 4242,
+            signingIdentifier: "com.apple.ssh",
+            teamIdentifier: nil,
+            executablePath: "/usr/bin/ssh",
+            displayName: "ssh",
+            isCodeSigned: true,
+            isLibraryValidationEnforced: true
+        )
+        let server = SSHAgentServer(
+            configuration: SSHAgentConfiguration(socketPath: ctx.socketPath),
+            database: ctx.database,
+            keyring: ctx.keyring,
+            prompter: prompter,
+            peerResolver: { _ in signedPeer },
+            ephemeralRelockHandler: { accountID in
+                await relockCounter.record()
+                await ctx.keyring.lock(accountID: accountID)
+            }
+        )
+        try await server.start()
+
+        do {
+            let socketPath = ctx.socketPath
+            let req1 = SSHAgentRequest.signRequest(SSHSignRequest(
+                keyBlob: key1.publicKeyBlob,
+                data: Data("sign-r1".utf8),
+                flags: 0
+            ))
+            let req2 = SSHAgentRequest.signRequest(SSHSignRequest(
+                keyBlob: key2.publicKeyBlob,
+                data: Data("sign-r2".utf8),
+                flags: 0
+            ))
+
+            async let r1Task: SSHAgentResponse = Task.detached {
+                let c = try POSIXAgentClient(socketPath: socketPath)
+                defer { c.close() }
+                return try c.send(req1)
+            }.value
+
+            // Give R1 a moment to enter prompt slot while vault is still locked before R2 arrives.
+            try await Task.sleep(for: .milliseconds(25))
+
+            async let r2Task: SSHAgentResponse = Task.detached {
+                let c = try POSIXAgentClient(socketPath: socketPath)
+                defer { c.close() }
+                return try c.send(req2)
+            }.value
+
+            let (resp1, resp2) = try await (r1Task, r2Task)
+            guard case .signResponse = resp1, case .signResponse = resp2 else {
+                Issue.record("Expected both R1 and R2 to sign successfully, got \(resp1), \(resp2)")
+                await server.stop()
+                await ctx.cleanup()
+                return
+            }
+
+            let promptCalls = await prompter.calls
+            #expect(promptCalls.count == 2)
+            #expect(promptCalls[0].isVaultLocked == true)
+            #expect(promptCalls[1].isVaultLocked == false)
+            #expect(await relockCounter.count == 0)
+            #expect(await ctx.keyring.isUnlocked(accountID: ctx.accountID) == true)
+        } catch {
+            await server.stop()
+            await ctx.cleanup()
+            throw error
+        }
+
+        await server.stop()
+        await ctx.cleanup()
+    }
 }

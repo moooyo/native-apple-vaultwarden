@@ -166,7 +166,8 @@ final class IOSCompositionRoot {
         bootstrapError = nil
         await bootstrapIfNeeded()
         if container != nil, hasActiveScene {
-            await prepareForeground()
+            let task = enqueuePrepareForeground()
+            await task.value
         }
     }
 
@@ -227,12 +228,15 @@ final class IOSCompositionRoot {
     }
 
     /// Serializes a foreground transition onto the lifecycle queue.
-    private func enqueuePrepareForeground() {
+    @discardableResult
+    private func enqueuePrepareForeground() -> Task<Void, Never> {
         let previous = lifecycleTask
-        lifecycleTask = Task { @MainActor [weak self] in
+        let task = Task { @MainActor [weak self] in
             await previous?.value
             await self?.prepareForeground()
         }
+        lifecycleTask = task
+        return task
     }
 
     /// Records the monotonic background timestamp and immediately checkpoints and closes

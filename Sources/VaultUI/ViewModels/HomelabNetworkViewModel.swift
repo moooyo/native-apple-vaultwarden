@@ -31,6 +31,7 @@ public final class HomelabNetworkViewModel {
     public private(set) var hasClientCertificate: Bool = false
 
     @ObservationIgnored private let core: (any VaultToolsServicing)?
+    @ObservationIgnored private var loadGeneration: UInt64 = 0
     @ObservationIgnored private var pendingTwoFactorHomelabConfig: HomelabNetworkConfigPatch?
     @ObservationIgnored private var stagedCustomHeaders: [String: String] = [:]
     @ObservationIgnored private var stagedClientCertificatePKCS12: Data?
@@ -45,10 +46,15 @@ public final class HomelabNetworkViewModel {
     /// Loads the redacted per-account Homelab networking configuration from Core.
     public func loadHomelabConfig(accountID: String) async {
         guard let core else { return }
+        loadGeneration &+= 1
+        let capturedGeneration = loadGeneration
         do {
-            homelabConfig = try await core.homelabNetworkConfig(accountID: accountID)
+            let loaded = try await core.homelabNetworkConfig(accountID: accountID)
+            guard loadGeneration == capturedGeneration else { return }
+            homelabConfig = loaded
             homelabConfigErrorMessage = nil
         } catch {
+            guard loadGeneration == capturedGeneration else { return }
             homelabConfigErrorMessage = error.localizedDescription
         }
     }
@@ -62,23 +68,34 @@ public final class HomelabNetworkViewModel {
         guard let core else {
             throw VaultCoreError.invalidInput("Account Homelab service is unavailable.")
         }
+        loadGeneration &+= 1
+        let capturedGeneration = loadGeneration
         isUpdatingHomelabConfig = true
         homelabConfigErrorMessage = nil
-        defer { isUpdatingHomelabConfig = false }
+        defer {
+            if loadGeneration == capturedGeneration {
+                isUpdatingHomelabConfig = false
+            }
+        }
         do {
             let updated = try await core.updateHomelabNetworkConfig(accountID: accountID, patch: patch)
+            guard loadGeneration == capturedGeneration else { return updated }
             homelabConfig = updated
             return updated
         } catch {
-            homelabConfigErrorMessage = error.localizedDescription
+            if loadGeneration == capturedGeneration {
+                homelabConfigErrorMessage = error.localizedDescription
+            }
             throw error
         }
     }
 
     /// Resets the loaded post-login account configuration snapshot (e.g. when signed out).
     public func resetLoadedConfig() {
+        loadGeneration &+= 1
         homelabConfig = HomelabNetworkConfig()
         homelabConfigErrorMessage = nil
+        isUpdatingHomelabConfig = false
     }
 
     // MARK: - Pre-Login Staged Override Projections & Actions

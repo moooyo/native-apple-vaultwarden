@@ -6,6 +6,7 @@ import VaultPrimitives
 
 struct SendEditorSheet: View {
     @Environment(\.platformBridge) private var platformBridge
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
     #if os(macOS)
@@ -396,6 +397,11 @@ struct SendEditorSheet: View {
                     }
                 }
             }
+            .onChange(of: scenePhase) { _, phase in
+                if phase != .active {
+                    password = ""
+                }
+            }
             .onDisappear {
                 textContent = ""
                 notes = ""
@@ -500,7 +506,8 @@ struct SendEditorSheet: View {
                            accountID: accountID,
                            sendID: created.id,
                            field: .shareURL
-                       ) {
+                       ),
+                       scenePhase == .active {
                         platformBridge.copySecret(shareLink, lifetime: clipboardLifetime)
                     }
                 }

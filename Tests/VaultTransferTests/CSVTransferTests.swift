@@ -289,4 +289,51 @@ struct CSVTransferTests {
             _ = try CSVTransfer.parseCSVString("\"unterminated")
         }
     }
+
+    @Test("CSV parser rejects rows exceeding 256 columns and payloads exceeding 51,024 rows immediately")
+    func csvParserEnforcesColumnAndRowBounds() {
+        // 257 columns in a single row -> rejected immediately.
+        let tooManyColumns = Array(repeating: "a", count: 257).joined(separator: ",")
+        do {
+            _ = try CSVTransfer.parseCSVString(tooManyColumns)
+            Issue.record("Expected invalidFormat for > 256 columns")
+        } catch TransferError.invalidFormat(let message) {
+            #expect(message.contains("256"))
+        } catch {
+            Issue.record("Unexpected error: \(error)")
+        }
+
+        // Exactly 256 columns is allowed.
+        let maxColumns = Array(repeating: "a", count: 256).joined(separator: ",")
+        let parsed256 = try? CSVTransfer.parseCSVString(maxColumns)
+        #expect(parsed256?.count == 1)
+        #expect(parsed256?.first?.count == 256)
+
+        // 51,025 non-empty rows (> TransferLimits.maxItemCount + 1_024) -> rejected immediately.
+        var tooManyRows = Data()
+        tooManyRows.reserveCapacity(51_025 * 2)
+        for _ in 0..<51_025 {
+            tooManyRows.append(contentsOf: [0x61, 0x0A]) // "a\n"
+        }
+        do {
+            _ = try CSVTransfer.parseCSV(tooManyRows)
+            Issue.record("Expected invalidFormat for > 51,024 rows")
+        } catch TransferError.invalidFormat(let message) {
+            #expect(message.contains("51024"))
+        } catch {
+            Issue.record("Unexpected error: \(error)")
+        }
+    }
+
+    @Test("CSV encode/parse round-trips combining marks immediately following comma or quote")
+    func csvRoundTripsCombiningMarksAfterDelimiters() throws {
+        let rows: [[String]] = [
+            ["name", "password", "notes"],
+            ["item", ",\u{0301}", "\"\u{0301}and,\u{0301}tail"],
+            ["newline", "\n\u{0301}", "\r\u{0301}"],
+        ]
+        let encoded = CSVTransfer.encodeCSV(rows)
+        let decoded = try CSVTransfer.parseCSV(encoded)
+        #expect(decoded == rows)
+    }
 }

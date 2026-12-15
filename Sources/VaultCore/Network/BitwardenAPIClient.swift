@@ -434,13 +434,16 @@ public final class BitwardenAPIClient: Sendable {
         return nil
     }
 
-    private static func parseRetryAfter(from response: HTTPURLResponse) -> TimeInterval? {
+    static func parseRetryAfter(from response: HTTPURLResponse) -> TimeInterval? {
         guard let raw = response.value(forHTTPHeaderField: "Retry-After")?.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty else {
             return nil
         }
         if let seconds = TimeInterval(raw) {
-            return max(0, seconds)
+            guard seconds.isFinite, seconds >= 0 else {
+                return nil
+            }
+            return seconds
         }
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")

@@ -37,12 +37,18 @@ final class MacInProcessSSHPrompter: SSHApprovalPrompter, Sendable {
             return verified ? .approved(duration: duration) : .denied
         }
 
-        // Case 2: Vault is locked & biometric unlock is enabled -> attempt headless Touch ID
-        // unlock directly in-process. `SSHAgentServer` re-locks ephemerally right after signing
-        // because `.once` is returned for locked-vault headless approvals.
+        // Case 2: Vault is locked, biometric unlock is enabled, peer is validly signed with
+        // library validation enforced, and the signing request is bound to a verified host key ->
+        // attempt headless Touch ID unlock directly in-process. `SSHAgentServer` re-locks
+        // ephemerally right after signing because `.once` is returned for locked-vault headless
+        // approvals. Unsigned, library-validation-disabled, or unbound signing requests always
+        // route through `MacSSHApprovalPresenter` (Case 3) so M-9/M-10 warnings are shown.
         let accounts = (try? await container.accounts()) ?? []
         let targetAccount = accounts.first(where: { $0.id == request.accountID })
-        if targetAccount?.biometricEnabled == true {
+        if targetAccount?.biometricEnabled == true,
+           request.peer.canCacheApproval,
+           let hostKeyFingerprint = request.verifiedHostKeyFingerprint,
+           !hostKeyFingerprint.isEmpty {
             let reason = Self.localizedReason(for: request)
             do {
                 _ = try await container.unlockWithBiometrics(
@@ -65,10 +71,10 @@ final class MacInProcessSSHPrompter: SSHApprovalPrompter, Sendable {
             }
         }
 
-        // Case 3: Vault is locked without biometrics (or user tapped "Use Master Password") ->
-        // present the interactive approval panel directly in-process. The panel invokes
-        // `onUnlockWithMasterPassword` or `onUnlockWithBiometrics` on `container`, so no
-        // secondary Touch ID prompt is needed once unlocked.
+        // Case 3: Vault is locked without biometrics (or user tapped "Use Master Password", or
+        // peer/request requires visible M-9/M-10 warnings) -> present the interactive approval
+        // panel directly in-process. The panel invokes `onUnlockWithMasterPassword` or
+        // `onUnlockWithBiometrics` on `container`, so no secondary Touch ID prompt is needed once unlocked.
         let panelDecision = await presenter.present(request, defaultPolicy: defaultPolicy)
         guard case .approved(let duration) = panelDecision else {
             return .denied
@@ -80,16 +86,23 @@ final class MacInProcessSSHPrompter: SSHApprovalPrompter, Sendable {
         return .approved(duration: duration)
     }
 
-    private static func localizedReason(for request: SSHApprovalRequest) -> String {
+    static func localizedReason(for request: SSHApprovalRequest) -> String {
+        let peerDescription: String
+        if let executablePath = request.peer.executablePath, !executablePath.isEmpty {
+            peerDescription = "\(request.peer.displayName) (\(executablePath))"
+        } else {
+            peerDescription = request.peer.displayName
+        }
+
         let hostSuffix: String
         if let host = request.verifiedHostName, !host.isEmpty {
-            hostSuffix = " (\(host))"
+            hostSuffix = " on \(host)"
         } else if let fp = request.verifiedHostKeyFingerprint, !fp.isEmpty {
-            hostSuffix = " (\(fp))"
+            hostSuffix = " on \(fp)"
         } else {
             hostSuffix = ""
         }
-        return "Sign SSH request for \(request.peer.displayName)\(hostSuffix) using \"\(request.itemName)\""
+        return "Sign SSH request for \(peerDescription)\(hostSuffix) using \"\(request.itemName)\" (\(request.publicKeyFingerprint))"
     }
 
     private final class SendableLAContext: @unchecked Sendable {

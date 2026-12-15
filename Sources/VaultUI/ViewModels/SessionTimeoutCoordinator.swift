@@ -68,6 +68,7 @@ public final class SessionTimeoutCoordinator {
     private var isForegroundActive: Bool = true
     private var isRunning: Bool = false
     private var isExecutingTimeoutAction: Bool = false
+    private var timeoutActionWaiters: [CheckedContinuation<Void, Never>] = []
 
     private var watchdogTask: Task<Void, Never>?
     private var eventSubscription: VaultEventSubscription?
@@ -366,17 +367,25 @@ public final class SessionTimeoutCoordinator {
         let now = timestamp ?? nowProvider()
         let enteredAt = inactiveEnteredAt
         inactiveEnteredAt = nil
+
+        await waitForActiveTimeoutActionIfNeeded()
+
         let screenLocked = pendingScreenLockEnforcement
         pendingScreenLockEnforcement = false
-        let deferredSignOutAccountID = pendingDeferredSignOutAccountID
-        pendingDeferredSignOutAccountID = nil
 
-        if let deferredSignOutAccountID {
+        if let deferredSignOutAccountID = pendingDeferredSignOutAccountID {
+            pendingDeferredSignOutAccountID = nil
             await enforceTimeoutAction(
                 for: deferredSignOutAccountID,
                 action: .signOut,
                 allowDeferredSignOut: false
             )
+            if sessionModel.accounts.contains(where: { $0.id == deferredSignOutAccountID }) {
+                pendingDeferredSignOutAccountID = deferredSignOutAccountID
+                if case .unlocked = sessionModel.phase {
+                    await sessionModel.lockAll()
+                }
+            }
             return
         }
 
@@ -482,7 +491,14 @@ public final class SessionTimeoutCoordinator {
     ) async {
         guard !isExecutingTimeoutAction else { return }
         isExecutingTimeoutAction = true
-        defer { isExecutingTimeoutAction = false }
+        defer {
+            isExecutingTimeoutAction = false
+            let waiters = timeoutActionWaiters
+            timeoutActionWaiters.removeAll()
+            for waiter in waiters {
+                waiter.resume()
+            }
+        }
 
         let resolvedAction = action ?? settingsModel.timeoutAction
         clearAllDeadlines()
@@ -504,6 +520,14 @@ public final class SessionTimeoutCoordinator {
             await sessionModel.lockAll()
         case .signOut:
             await sessionModel.signOut(accountID: accountID)
+        }
+    }
+
+    private func waitForActiveTimeoutActionIfNeeded() async {
+        while isExecutingTimeoutAction {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                timeoutActionWaiters.append(continuation)
+            }
         }
     }
 

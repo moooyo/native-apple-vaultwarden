@@ -340,6 +340,7 @@ public final class StreamingBitwardenJSONExportWriter {
     private let directoryURL: URL
     private let mode: Mode
     private let prettyPrinted: Bool
+    private let callerMaxBytes: Int?
     private let encoder: JSONEncoder
     private let sink: PrivateStreamingFileSink
     private var itemCount = 0
@@ -370,6 +371,7 @@ public final class StreamingBitwardenJSONExportWriter {
         self.directoryURL = directoryURL
         self.mode = mode
         self.prettyPrinted = pretty
+        self.callerMaxBytes = maxBytes
         self.encoder = BitwardenJSONTransfer.makeExportEncoder(prettyPrinted: pretty)
         self.sink = try PrivateStreamingFileSink(
             in: directoryURL,
@@ -488,6 +490,10 @@ public final class StreamingBitwardenJSONExportWriter {
                 )
             }
 
+            if let callerMaxBytes, encryptedData.count > callerMaxBytes {
+                throw TransferError.fileTooLarge
+            }
+
             let (exportID, encryptedURL) = try TransferExportStaging.writePrivateFile(
                 data: encryptedData,
                 in: directoryURL,
@@ -535,8 +541,11 @@ public final class StreamingBitwardenJSONExportWriter {
                     if index > 0 {
                         try sink.writeASCII(",\n")
                     }
-                    let encodedFolder = try BitwardenJSONTransfer.encodeStreamingFolder(folder, using: encoder)
-                    try sink.write(Self.indentLines(encodedFolder, prefix: "    "))
+                    var encodedFolder = try BitwardenJSONTransfer.encodeStreamingFolder(folder, using: encoder)
+                    defer { encodedFolder.withUnsafeMutableBytes(SecureBytes.erase) }
+                    var indentedFolder = Self.indentLines(encodedFolder, prefix: "    ")
+                    defer { indentedFolder.withUnsafeMutableBytes(SecureBytes.erase) }
+                    try sink.write(indentedFolder)
                 }
                 try sink.writeASCII("\n  ],\n  \"items\" : [")
             }
@@ -546,7 +555,8 @@ public final class StreamingBitwardenJSONExportWriter {
                 if index > 0 {
                     try sink.writeASCII(",")
                 }
-                let encodedFolder = try BitwardenJSONTransfer.encodeStreamingFolder(folder, using: encoder)
+                var encodedFolder = try BitwardenJSONTransfer.encodeStreamingFolder(folder, using: encoder)
+                defer { encodedFolder.withUnsafeMutableBytes(SecureBytes.erase) }
                 try sink.write(encodedFolder)
             }
             try sink.writeASCII("],\"items\":[")

@@ -26,6 +26,7 @@ public struct SendWorkspaceScreen: View {
     @State private var isPresentingCreateSheet = false
     @State private var lastHandledCreateTrigger: Int = 0
     @State private var editingDraft: SendEditDraft?
+    @State private var lifecycleEpoch: UInt64 = 0
     @State private var pendingDeleteSend: SendSummary?
     @State private var copiedSendID: String?
     @State private var copyHapticTrigger = 0
@@ -195,10 +196,19 @@ public struct SendWorkspaceScreen: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active {
+                lifecycleEpoch &+= 1
+                editingDraft = nil
                 viewModel.hideAllSecrets()
             }
         }
+        .onChange(of: accountID) { _, _ in
+            lifecycleEpoch &+= 1
+            editingDraft = nil
+            viewModel.hideAllSecrets()
+        }
         .onDisappear {
+            lifecycleEpoch &+= 1
+            editingDraft = nil
             viewModel.hideAllSecrets()
         }
         .onAppear {
@@ -351,12 +361,19 @@ public struct SendWorkspaceScreen: View {
     // MARK: - Actions
 
     private func copySendSecret(sendID: String, field: SendSecretFieldKind, markRowCopied: Bool) {
+        let capturedEpoch = lifecycleEpoch
+        let capturedAccountID = accountID
         Task {
             guard let secret = try? await viewModel.fetchSecretForCopy(
-                accountID: accountID,
+                accountID: capturedAccountID,
                 sendID: sendID,
                 field: field
             ) else {
+                return
+            }
+            guard lifecycleEpoch == capturedEpoch,
+                  scenePhase == .active,
+                  accountID == capturedAccountID else {
                 return
             }
             platformBridge.copySecret(secret, lifetime: clipboardLifetime)
@@ -368,8 +385,15 @@ public struct SendWorkspaceScreen: View {
     }
 
     private func openEditSheet(sendID: String) {
+        let capturedEpoch = lifecycleEpoch
+        let capturedAccountID = accountID
         Task {
-            if let draft = try? await viewModel.loadEditDraft(accountID: accountID, sendID: sendID) {
+            if let draft = try? await viewModel.loadEditDraft(accountID: capturedAccountID, sendID: sendID) {
+                guard lifecycleEpoch == capturedEpoch,
+                      scenePhase == .active,
+                      accountID == capturedAccountID else {
+                    return
+                }
                 editingDraft = draft
             }
         }

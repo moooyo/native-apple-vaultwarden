@@ -592,4 +592,40 @@ struct OnePasswordTransferTests {
             #expect(detail.contains("maximum supported entry count"))
         }
     }
+
+    @Test("1PUX ZIP reader rejects non-zero diskNumberStart16 and Local File Header compression mismatch")
+    func rejectsNonZeroDiskNumberStartAndLFHCompressionMismatch() throws {
+        let validJSON = Data(#"{"accounts":[{"vaults":[]}]}"#.utf8)
+        let baseArchive = Self.buildZipArchive(entries: [
+            try SyntheticZipEntry(name: "export.data", payload: validJSON, deflate: false),
+        ])
+
+        // 1. Mutate Central Directory `diskNumberStart16` (offset 34 inside CD header) to 1.
+        let cdSig = Data([0x50, 0x4B, 0x01, 0x02])
+        let cdRange = try #require(baseArchive.range(of: cdSig))
+        var multiDiskArchive = baseArchive
+        let diskOffset = multiDiskArchive.distance(from: multiDiskArchive.startIndex, to: cdRange.lowerBound) + 34
+        multiDiskArchive[multiDiskArchive.index(multiDiskArchive.startIndex, offsetBy: diskOffset)] = 1
+        multiDiskArchive[multiDiskArchive.index(multiDiskArchive.startIndex, offsetBy: diskOffset + 1)] = 0
+
+        do {
+            _ = try OnePasswordTransfer.import1PUX(multiDiskArchive)
+            Issue.record("Expected unsupportedArchive for non-zero diskNumberStart16")
+        } catch TransferError.unsupportedArchive(let detail) {
+            #expect(detail.contains("Multi-disk"))
+        }
+
+        // 2. Mutate Local File Header `compressionMethod` (offset 8 from start) from 0 (stored) to 8 (deflate)
+        // while leaving Central Directory compressionMethod as 0.
+        var mismatchedArchive = baseArchive
+        mismatchedArchive[mismatchedArchive.index(mismatchedArchive.startIndex, offsetBy: 8)] = 8
+        mismatchedArchive[mismatchedArchive.index(mismatchedArchive.startIndex, offsetBy: 9)] = 0
+
+        do {
+            _ = try OnePasswordTransfer.import1PUX(mismatchedArchive)
+            Issue.record("Expected unsupportedArchive for LFH/CD compression method mismatch")
+        } catch TransferError.unsupportedArchive(let detail) {
+            #expect(detail.contains("compression method"))
+        }
+    }
 }
