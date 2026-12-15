@@ -256,6 +256,106 @@ struct Phase7HandoffSyncStatusViewModelTests {
         #expect(vm.isAutoFillStatusIndeterminate == false)
         #expect(vm.lastHandoffOutcome == nil)
     }
+
+    @Test("pendingAutoFillPromptMessage reflects locked, unlocked, quarantined, and indeterminate states")
+    func pendingAutoFillPromptMessages() async {
+        let mock = Phase7SyncMockCore()
+        let lockedAccount = MockFixtures.account(id: "acct-1", isUnlocked: false)
+        let unlockedAccount = MockFixtures.account(id: "acct-1", isUnlocked: true)
+        let sync = Self.makeViewModel(core: mock)
+
+        #expect(sync.pendingAutoFillPromptMessage(phase: .locked(lockedAccount)) == nil)
+
+        // Pending events while locked -> prompt to open & unlock.
+        await mock.setPendingStatusResult(.success(PendingAutoFillHandoffStatus(pendingEventCount: 2)))
+        _ = await sync.refreshPendingAutoFillHandoffs(accountID: lockedAccount.id, isAccountLocked: true)
+        #expect(sync.pendingAutoFillSaveCount == 2)
+        #expect(
+            sync.pendingAutoFillPromptMessage(phase: .locked(lockedAccount), locale: Locale(identifier: "en"))
+                == "Open and unlock to finish saving."
+        )
+        #expect(
+            sync.pendingAutoFillPromptMessage(phase: .unlocked(unlockedAccount), locale: Locale(identifier: "en"))
+                == "Saved by AutoFill on this device. Importing into your vault."
+        )
+
+        // Quarantined only -> needs attention.
+        await mock.setPendingStatusResult(
+            .success(PendingAutoFillHandoffStatus(pendingEventCount: 0, quarantinedEventCount: 1))
+        )
+        _ = await sync.refreshPendingAutoFillHandoffs(accountID: lockedAccount.id, isAccountLocked: true)
+        #expect(
+            sync.pendingAutoFillPromptMessage(phase: .locked(lockedAccount), locale: Locale(identifier: "en"))
+                == "Staged AutoFill data needs attention."
+        )
+
+        // Indeterminate error -> unable to verify.
+        await mock.setPendingStatusResult(.failure(VaultCoreError.storage("unavailable")))
+        _ = await sync.refreshPendingAutoFillHandoffs(accountID: lockedAccount.id, isAccountLocked: true)
+        #expect(sync.isAutoFillStatusIndeterminate == true)
+        #expect(
+            sync.pendingAutoFillPromptMessage(phase: .locked(lockedAccount), locale: Locale(identifier: "en"))
+                == "Unable to verify staged AutoFill saves. Open and unlock to review."
+        )
+    }
+
+    @Test("scheduleAutoSyncIfNeeded deduplicates per generation and drains before syncing")
+    func autoSyncGenerationDeduplication() async throws {
+        let mock = MockVaultCoreService()
+        let unlockedAccount = AccountInfo(
+            id: "acct-1",
+            email: "host@example.test",
+            serverURL: "https://vault.example.test",
+            kdfType: .argon2id,
+            kdfIterations: 3,
+            isActive: true,
+            isUnlocked: true,
+            biometricEnabled: false,
+            isKdfBelowRecommendation: false,
+            lastSyncedAt: nil
+        )
+        await mock.setAccounts([unlockedAccount], activeID: unlockedAccount.id)
+        await mock.setDrainedPasskeyCount(2)
+
+        let session = AppSessionViewModel(core: mock)
+        let sync = SyncStatusViewModel(core: mock)
+        await session.start()
+        defer { session.stop() }
+
+        let generation = UUID()
+        var completedCount = 0
+        sync.scheduleAutoSyncIfNeeded(
+            for: unlockedAccount,
+            generation: generation,
+            phaseProvider: { session.phase },
+            drainBeforeSync: true,
+            drainAfterSync: false
+        ) { _ in
+            completedCount += 1
+        }
+        // Duplicate call with same generation must be ignored.
+        sync.scheduleAutoSyncIfNeeded(
+            for: unlockedAccount,
+            generation: generation,
+            phaseProvider: { session.phase },
+            drainBeforeSync: true,
+            drainAfterSync: false
+        ) { _ in
+            completedCount += 1
+        }
+
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(completedCount == 1)
+        #expect(sync.lastDrainedPasskeyCount == 2)
+        #expect(sync.lastOutcome != nil)
+    }
+
+    @Test("AppLanguage.localeOverride maps system, English, and Simplified Chinese cleanly")
+    func localeOverrides() {
+        #expect(AppLanguage.system.localeOverride == nil)
+        #expect(AppLanguage.english.localeOverride == Locale(identifier: "en"))
+        #expect(AppLanguage.simplifiedChinese.localeOverride == Locale(identifier: "zh-Hans"))
+    }
 }
 
 private actor CounterBox {

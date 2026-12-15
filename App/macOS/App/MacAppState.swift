@@ -103,7 +103,6 @@ final class MacAppState {
     let sendModel: SendWorkspaceViewModel
     let syncModel: SyncStatusViewModel
     let settingsModel: SettingsViewModel
-    let hostCoordinator: HostSessionCoordinator
     let timeoutCoordinator: SessionTimeoutCoordinator
     let activityAdapter: MacSystemActivityAdapter
     let commandCoordinator: WorkspaceCommandCoordinator
@@ -125,9 +124,9 @@ final class MacAppState {
     var isPresentingAddAccountSheet: Bool = false
     var archivedCount: Int { overviewStore.archivedCount }
     var trashedCount: Int { overviewStore.trashedCount }
-    var pendingAutoFillSaveCount: Int { hostCoordinator.pendingAutoFillSaveCount }
+    var pendingAutoFillSaveCount: Int { syncModel.pendingAutoFillSaveCount }
     var pendingAutoFillPromptMessage: String? {
-        hostCoordinator.pendingAutoFillPromptMessage(locale: localeOverride)
+        syncModel.pendingAutoFillPromptMessage(phase: sessionModel.phase, locale: localeOverride)
     }
     var editCommandTrigger: Int = 0
     var infoCommandTrigger: Int = 0
@@ -178,11 +177,6 @@ final class MacAppState {
         let syncModel = SyncStatusViewModel(core: core, dispatcher: eventDispatcher)
         self.syncModel = syncModel
         self.settingsModel = settingsModel
-        self.hostCoordinator = HostSessionCoordinator(
-            sessionModel: sessionModel,
-            settingsModel: settingsModel,
-            syncModel: syncModel
-        )
 
         let timeoutCoordinator = SessionTimeoutCoordinator(
             sessionModel: sessionModel,
@@ -343,8 +337,9 @@ final class MacAppState {
         queueSyncAfterImport: Bool,
         showToast: Bool
     ) async {
-        let (drained, _) = await hostCoordinator.drainAutoFillHandoffsIfUnlocked(
+        let (drained, _) = await syncModel.drainAutoFillHandoffsIfUnlocked(
             accountID: accountID,
+            phase: sessionModel.phase,
             queueSyncAfterImport: queueSyncAfterImport
         )
         guard drained > 0,
@@ -426,7 +421,7 @@ final class MacAppState {
         inboxWatcher.stop()
 
         cachedUnlockModel = nil
-        hostCoordinator.cancelAutoSync()
+        syncModel.cancelAutoSync()
         vaultChangeTask?.cancel()
         vaultChangeTask = nil
         activeEditModel?.clear()
@@ -497,11 +492,11 @@ final class MacAppState {
             }
             lastActiveAccountID = account.id
             globalHotKeyManager.unregister()
-            hostCoordinator.cancelAutoSync()
+            syncModel.cancelAutoSync()
             _ = unlockViewModel(for: account)
             await settingsModel.loadStatus(for: account)
-            _ = await hostCoordinator.refreshPendingAutoFillStatus(
-                for: account.id,
+            _ = await syncModel.refreshPendingAutoFillHandoffs(
+                accountID: account.id,
                 isAccountLocked: true
             )
 
@@ -512,7 +507,7 @@ final class MacAppState {
                 sidebarSelection = .allItems
             }
             globalHotKeyManager.unregister()
-            hostCoordinator.cancelAutoSync()
+            syncModel.cancelAutoSync()
             cachedUnlockModel = nil
             await settingsModel.loadStatus(for: nil)
         }
@@ -520,9 +515,10 @@ final class MacAppState {
 
     private func scheduleAutoSyncIfNeeded(for account: AccountInfo) {
         let accountID = account.id
-        hostCoordinator.scheduleAutoSyncIfNeeded(
+        syncModel.scheduleAutoSyncIfNeeded(
             for: account,
             generation: sessionModel.contentGeneration,
+            phaseProvider: { [weak self] in self?.sessionModel.phase ?? .signedOut },
             drainBeforeSync: false,
             drainAfterSync: false
         ) { [weak self] outcome in

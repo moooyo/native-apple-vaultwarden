@@ -10,14 +10,12 @@ struct IOSFolderDetailView: View {
     let dispatcher: VaultEventDispatcher?
     let account: AccountInfo
     let folderID: String
-    let revisionToken: String
     let settingsModel: SettingsViewModel
     let vaultListModel: VaultListViewModel
     let onCopyPassword: (CipherSummary) -> Void
     let onNewItemInFolder: () -> Void
     let onRenameFolder: (FolderSummary) -> Void
     let onDeleteFolder: (FolderSummary) -> Void
-    let onMutated: () -> Void
 
     @State private var folderModel: VaultListViewModel
     @State private var trashHapticTrigger = 0
@@ -27,27 +25,23 @@ struct IOSFolderDetailView: View {
         dispatcher: VaultEventDispatcher? = nil,
         account: AccountInfo,
         folderID: String,
-        revisionToken: String,
         settingsModel: SettingsViewModel,
         vaultListModel: VaultListViewModel,
         onCopyPassword: @escaping (CipherSummary) -> Void,
         onNewItemInFolder: @escaping () -> Void,
         onRenameFolder: @escaping (FolderSummary) -> Void,
-        onDeleteFolder: @escaping (FolderSummary) -> Void,
-        onMutated: @escaping () -> Void
+        onDeleteFolder: @escaping (FolderSummary) -> Void
     ) {
         self.core = core
         self.dispatcher = dispatcher
         self.account = account
         self.folderID = folderID
-        self.revisionToken = revisionToken
         self.settingsModel = settingsModel
         self.vaultListModel = vaultListModel
         self.onCopyPassword = onCopyPassword
         self.onNewItemInFolder = onNewItemInFolder
         self.onRenameFolder = onRenameFolder
         self.onDeleteFolder = onDeleteFolder
-        self.onMutated = onMutated
         let model = VaultListViewModel(
             core: core,
             overviewStore: vaultListModel.overviewStore,
@@ -114,8 +108,6 @@ struct IOSFolderDetailView: View {
                             trashHapticTrigger &+= 1
                             Task {
                                 try? await vaultListModel.trashCipher(accountID: account.id, cipherID: summary.id)
-                                await loadFolderItems()
-                                onMutated()
                             }
                         } label: {
                             Label("Trash", systemImage: "trash")
@@ -125,8 +117,6 @@ struct IOSFolderDetailView: View {
                             trashHapticTrigger &+= 1
                             Task {
                                 try? await vaultListModel.archiveCipher(accountID: account.id, cipherID: summary.id)
-                                await loadFolderItems()
-                                onMutated()
                             }
                         } label: {
                             Label("Archive", systemImage: "archivebox")
@@ -145,8 +135,6 @@ struct IOSFolderDetailView: View {
                             trashHapticTrigger &+= 1
                             Task {
                                 try? await vaultListModel.trashCipher(accountID: account.id, cipherID: summary.id)
-                                await loadFolderItems()
-                                onMutated()
                             }
                         } label: {
                             Label("Move to Trash", systemImage: "trash")
@@ -155,8 +143,6 @@ struct IOSFolderDetailView: View {
                             trashHapticTrigger &+= 1
                             Task {
                                 try? await vaultListModel.archiveCipher(accountID: account.id, cipherID: summary.id)
-                                await loadFolderItems()
-                                onMutated()
                             }
                         } label: {
                             Label("Archive", systemImage: "archivebox")
@@ -197,8 +183,17 @@ struct IOSFolderDetailView: View {
                 .accessibilityLabel("New Item")
             }
         }
-        .task(id: "\(account.id)::\(folderID)::\(revisionToken)::\(vaultListModel.summaries.count)::\(vaultListModel.sortOrder)") {
+        .task(id: "\(account.id)::\(folderID)") {
+            let invalidations = dispatcher?.vaultInvalidations(accountID: account.id)
             await loadFolderItems()
+            guard let invalidations else { return }
+            for await _ in invalidations {
+                guard !Task.isCancelled else { break }
+                await loadFolderItems()
+            }
+        }
+        .onChange(of: vaultListModel.sortOrder) { _, newSortOrder in
+            folderModel.sortOrder = newSortOrder
         }
     }
 
@@ -220,9 +215,7 @@ struct IOSHiddenItemsView: View {
     let clipboardLifetime: TimeInterval?
     let folders: [FolderSummary]
     let showUsername: Bool
-    let revisionToken: UInt64
     let onSelectCipher: ((String) -> Void)?
-    let onMutated: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.locale) private var locale
@@ -248,9 +241,7 @@ struct IOSHiddenItemsView: View {
         clipboardLifetime: TimeInterval?,
         folders: [FolderSummary],
         showUsername: Bool,
-        revisionToken: UInt64 = 0,
-        onSelectCipher: ((String) -> Void)? = nil,
-        onMutated: @escaping () -> Void
+        onSelectCipher: ((String) -> Void)? = nil
     ) {
         self.core = core
         self.dispatcher = dispatcher
@@ -260,9 +251,7 @@ struct IOSHiddenItemsView: View {
         self.clipboardLifetime = clipboardLifetime
         self.folders = folders
         self.showUsername = showUsername
-        self.revisionToken = revisionToken
         self.onSelectCipher = onSelectCipher
-        self.onMutated = onMutated
         let model = VaultListViewModel(
             core: core,
             overviewStore: overviewStore,
@@ -368,8 +357,6 @@ struct IOSHiddenItemsView: View {
                                 if let targetName {
                                     showToast(IOSLocalized.text("Moved \"\(targetName)\" to Trash", locale: locale))
                                 }
-                                await reloadHiddenLists()
-                                onMutated()
                             } catch {
                                 showToast(error.localizedDescription)
                             }
@@ -385,8 +372,6 @@ struct IOSHiddenItemsView: View {
                                     if let targetName {
                                         showToast(IOSLocalized.text("Unarchived \"\(targetName)\"", locale: locale))
                                     }
-                                    await reloadHiddenLists()
-                                    onMutated()
                                 } catch {
                                     showToast(error.localizedDescription)
                                 }
@@ -401,8 +386,6 @@ struct IOSHiddenItemsView: View {
                             do {
                                 try await viewModel.restoreCipher(accountID: accountID, cipherID: cipherID)
                                 showToast(restoreMessage(for: restored))
-                                await reloadHiddenLists()
-                                onMutated()
                             } catch {
                                 showToast(error.localizedDescription)
                             }
@@ -427,8 +410,14 @@ struct IOSHiddenItemsView: View {
                 }
             }
         }
-        .task(id: "\(accountID)|\(revisionToken)") {
+        .task(id: accountID) {
+            let invalidations = dispatcher?.vaultInvalidations(accountID: accountID)
             await reloadHiddenLists()
+            guard let invalidations else { return }
+            for await _ in invalidations {
+                guard !Task.isCancelled else { break }
+                await reloadHiddenLists()
+            }
         }
         .alert(
             "Delete Item Permanently?",
@@ -445,8 +434,6 @@ struct IOSHiddenItemsView: View {
                     do {
                         try await viewModel.permanentlyDeleteCipher(accountID: accountID, cipherID: target.id)
                         showToast(IOSLocalized.text("Deleted permanently", locale: locale))
-                        await reloadHiddenLists()
-                        onMutated()
                     } catch {
                         showToast(error.localizedDescription)
                     }
@@ -464,8 +451,6 @@ struct IOSHiddenItemsView: View {
                     do {
                         _ = try await viewModel.emptyTrash(accountID: accountID)
                         showToast(IOSLocalized.text("Trash emptied", locale: locale))
-                        await reloadHiddenLists()
-                        onMutated()
                     } catch {
                         showToast(error.localizedDescription)
                     }
@@ -484,10 +469,6 @@ struct IOSHiddenItemsView: View {
                 onSaved: { _ in
                     editPresentation = nil
                     detailReloadToken &+= 1
-                    Task {
-                        await reloadHiddenLists()
-                        onMutated()
-                    }
                 },
                 onCancel: {
                     editPresentation = nil
@@ -538,8 +519,6 @@ struct IOSHiddenItemsView: View {
                             successHapticTrigger &+= 1
                             showToast(IOSLocalized.text("Unarchived \"\(summary.name)\"", locale: locale))
                         }
-                        await reloadHiddenLists()
-                        onMutated()
                     } catch {
                         showToast(error.localizedDescription)
                     }
@@ -567,8 +546,6 @@ struct IOSHiddenItemsView: View {
                         do {
                             try await model.trashCipher(accountID: accountID, cipherID: summary.id)
                             showToast(IOSLocalized.text("Moved \"\(summary.name)\" to Trash", locale: locale))
-                            await reloadHiddenLists()
-                            onMutated()
                         } catch {
                             showToast(error.localizedDescription)
                         }
@@ -591,8 +568,6 @@ struct IOSHiddenItemsView: View {
                             successHapticTrigger &+= 1
                             showToast(IOSLocalized.text("Unarchived \"\(summary.name)\"", locale: locale))
                         }
-                        await reloadHiddenLists()
-                        onMutated()
                     } catch {
                         showToast(error.localizedDescription)
                     }
@@ -618,8 +593,6 @@ struct IOSHiddenItemsView: View {
                         do {
                             try await model.trashCipher(accountID: accountID, cipherID: summary.id)
                             showToast(IOSLocalized.text("Moved \"\(summary.name)\" to Trash", locale: locale))
-                            await reloadHiddenLists()
-                            onMutated()
                         } catch {
                             showToast(error.localizedDescription)
                         }

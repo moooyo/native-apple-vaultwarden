@@ -65,10 +65,6 @@ struct IOSVaultTab: View {
     @State private var chipHapticTrigger: Int = 0
     @State private var detailReloadToken: Int = 0
 
-    private var reloadKey: String {
-        "\(account.id)|\(sessionModel.vaultChangeRevision)"
-    }
-
     private var usesPadSplitLayout: Bool {
         let minSplitWidth: CGFloat = dynamicTypeSize.isAccessibilitySize ? 960 : 680
         let meetsWidth = availableWidth == 0
@@ -144,9 +140,11 @@ struct IOSVaultTab: View {
         }
         .vaultHaptic(.mediumImpact, trigger: trashHapticTrigger)
         .vaultHaptic(.selection, trigger: chipHapticTrigger)
-        .task(id: reloadKey) {
+        .task(id: account.id) {
             vaultListModel.sortPinnedFirst = usesPadSplitLayout
-            await reloadVaultAndCounts()
+            if !vaultListModel.hasLoadedSnapshot(accountID: account.id, scope: vaultListModel.scope) {
+                await vaultListModel.load(accountID: account.id)
+            }
         }
         .onChange(of: usesPadSplitLayout) { wasSplit, isSplit in
             vaultListModel.sortPinnedFirst = isSplit
@@ -203,9 +201,6 @@ struct IOSVaultTab: View {
                     editPresentation = nil
                     vaultListModel.selectedCipherID = saved.id
                     detailReloadToken &+= 1
-                    Task {
-                        await reloadVaultAndCounts()
-                    }
                 },
                 onCancel: {
                     editPresentation = nil
@@ -249,7 +244,6 @@ struct IOSVaultTab: View {
                 dispatcher: sessionModel.dispatcher,
                 account: account,
                 folderID: folderID,
-                revisionToken: "\(sessionModel.vaultChangeRevision)::\(detailReloadToken)",
                 settingsModel: settingsModel,
                 vaultListModel: vaultListModel,
                 onCopyPassword: { summary in
@@ -266,11 +260,6 @@ struct IOSVaultTab: View {
                     if folder.itemCount == 0 && !navigationPath.isEmpty {
                         navigationPath.removeLast()
                     }
-                },
-                onMutated: {
-                    Task {
-                        await reloadVaultAndCounts()
-                    }
                 }
             )
 
@@ -285,17 +274,11 @@ struct IOSVaultTab: View {
                 clipboardLifetime: settingsModel.clipboardLifetime.timeInterval,
                 folders: vaultListModel.folders,
                 showUsername: settingsModel.showUsernamesInList,
-                revisionToken: sessionModel.vaultChangeRevision,
                 onSelectCipher: { cipherID in
                     vaultListModel.selectedCipherID = cipherID
                     hasExplicitSelection = true
                     if !usesPadSplitLayout {
                         navigationPath.append(.item(cipherID))
-                    }
-                },
-                onMutated: {
-                    Task {
-                        await reloadVaultAndCounts()
                     }
                 }
             )
@@ -311,17 +294,11 @@ struct IOSVaultTab: View {
                 clipboardLifetime: settingsModel.clipboardLifetime.timeInterval,
                 folders: vaultListModel.folders,
                 showUsername: settingsModel.showUsernamesInList,
-                revisionToken: sessionModel.vaultChangeRevision,
                 onSelectCipher: { cipherID in
                     vaultListModel.selectedCipherID = cipherID
                     hasExplicitSelection = true
                     if !usesPadSplitLayout {
                         navigationPath.append(.item(cipherID))
-                    }
-                },
-                onMutated: {
-                    Task {
-                        await reloadVaultAndCounts()
                     }
                 }
             )
@@ -369,7 +346,6 @@ struct IOSVaultTab: View {
                     } else {
                         try? await vaultListModel.archiveCipher(accountID: account.id, cipherID: cipherID)
                     }
-                    await reloadVaultAndCounts()
                 }
             },
             onToggleFavorite: {
@@ -385,7 +361,6 @@ struct IOSVaultTab: View {
                     do {
                         try await vaultListModel.restoreCipher(accountID: account.id, cipherID: cipherID)
                         showResultToast(IOSLocalized.text("Restored item", locale: locale))
-                        await reloadVaultAndCounts()
                     } catch {
                         showResultToast(error.localizedDescription)
                     }
@@ -411,15 +386,8 @@ struct IOSVaultTab: View {
                 if !usesPadSplitLayout {
                     navigationPath = [.item(cloned.id)]
                 }
-                Task {
-                    await reloadVaultAndCounts()
-                }
             },
-            onPasskeyDeleted: {
-                Task {
-                    await reloadVaultAndCounts()
-                }
-            }
+            onPasskeyDeleted: nil
         )
     }
 
@@ -463,7 +431,6 @@ struct IOSVaultTab: View {
         .refreshable {
             onActivity()
             _ = try? await syncModel.sync(accountID: account.id)
-            await reloadVaultAndCounts()
         }
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
@@ -506,7 +473,6 @@ struct IOSVaultTab: View {
                         Button {
                             Task {
                                 await commandCoordinator.syncVault(accountID: account.id)
-                                await reloadVaultAndCounts()
                             }
                         } label: {
                             Label("Sync Vault", systemImage: "arrow.triangle.2.circlepath")
@@ -1112,9 +1078,5 @@ struct IOSVaultTab: View {
 
     private func showResultToast(_ message: String) {
         commandCoordinator.showToast(message)
-    }
-
-    private func reloadVaultAndCounts() async {
-        await vaultListModel.load(accountID: account.id)
     }
 }

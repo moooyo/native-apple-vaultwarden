@@ -310,13 +310,7 @@ struct IOSUnlockedWorkspace: View {
                             includeArchivedSection: false,
                             clipboardLifetime: settingsModel.clipboardLifetime.timeInterval,
                             folders: vaultListModel.folders,
-                            showUsername: settingsModel.showUsernamesInList,
-                            revisionToken: sessionModel.vaultChangeRevision,
-                            onMutated: {
-                                Task {
-                                    await vaultListModel.load(accountID: account.id)
-                                }
-                            }
+                            showUsername: settingsModel.showUsernamesInList
                         )
                         .toolbar {
                             ToolbarItem(placement: .topBarTrailing) {
@@ -342,13 +336,7 @@ struct IOSUnlockedWorkspace: View {
                             includeArchivedSection: false,
                             clipboardLifetime: settingsModel.clipboardLifetime.timeInterval,
                             folders: vaultListModel.folders,
-                            showUsername: settingsModel.showUsernamesInList,
-                            revisionToken: sessionModel.vaultChangeRevision,
-                            onMutated: {
-                                Task {
-                                    await vaultListModel.load(accountID: account.id)
-                                }
-                            }
+                            showUsername: settingsModel.showUsernamesInList
                         )
                         .toolbar {
                             ToolbarItem(placement: .topBarTrailing) {
@@ -388,11 +376,13 @@ struct IOSUnlockedWorkspace: View {
                 if let selectedID = vaultListModel.selectedCipherID, deletedIDs.contains(selectedID) {
                     vaultListModel.selectedCipherID = nil
                 }
-                Task {
-                    await vaultListModel.load(accountID: account.id)
-                }
             }
+            let invalidations = sessionModel.dispatcher.vaultInvalidations(accountID: account.id)
             await overviewStore.load(accountID: account.id)
+            for await _ in invalidations {
+                guard !Task.isCancelled else { break }
+                await vaultListModel.load(accountID: account.id)
+            }
         }
         .onChange(of: locale) { _, newLocale in
             commandCoordinator.localeProvider = { newLocale }
@@ -442,10 +432,6 @@ struct IOSUnlockedWorkspace: View {
                 onSaved: { saved in
                     codesEditPresentation = nil
                     vaultListModel.selectedCipherID = saved.id
-                    Task {
-                        await vaultListModel.load(accountID: account.id)
-                        await codesModel.load(accountID: account.id, at: Date())
-                    }
                 },
                 onCancel: {
                     codesEditPresentation = nil
@@ -527,11 +513,7 @@ struct IOSUnlockedWorkspace: View {
             vaultListModel: vaultListModel,
             toastCoordinator: toastCoordinator,
             accountID: account.id
-        ) {
-            if selectedTab == .search {
-                await searchListModel.search(accountID: account.id)
-            }
-        }
+        )
         .focusedSceneValue(\.iosWorkspaceCommands, workspaceCommandActions)
         .vaultHaptic(.lightImpact, trigger: commandCopyHapticTrigger)
     }
@@ -584,7 +566,6 @@ struct IOSUnlockedWorkspace: View {
                 root.recordUserActivity()
                 Task {
                     await commandCoordinator.syncVault(accountID: account.id)
-                    await vaultListModel.load(accountID: account.id)
                 }
             },
             focusSearch: {

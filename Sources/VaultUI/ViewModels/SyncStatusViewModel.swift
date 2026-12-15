@@ -36,6 +36,36 @@ public final class SyncStatusViewModel {
         pendingAutoFillStatus.hasAnyPendingWork || isAutoFillStatusIndeterminate
     }
 
+    public var pendingAutoFillSaveCount: Int {
+        pendingAutoFillStatus.pendingEventCount
+    }
+
+    /// Truthful, non-sensitive next-action prompt for staged AutoFill saves (safe while locked).
+    public func pendingAutoFillPromptMessage(
+        phase: SessionPhase,
+        locale: Locale? = nil
+    ) -> String? {
+        if isAutoFillStatusIndeterminate {
+            return localizedString(
+                "Unable to verify staged AutoFill saves. Open and unlock to review.",
+                locale: locale
+            )
+        }
+        if pendingAutoFillStatus.hasPendingEvents {
+            if case .unlocked = phase {
+                return localizedString(
+                    "Saved by AutoFill on this device. Importing into your vault.",
+                    locale: locale
+                )
+            }
+            return localizedString("Open and unlock to finish saving.", locale: locale)
+        }
+        if pendingAutoFillStatus.hasQuarantinedEvents {
+            return localizedString("Staged AutoFill data needs attention.", locale: locale)
+        }
+        return nil
+    }
+
     public var statusReport: SyncStatusReport {
         SyncStatusReport.reduce(
             lastOutcome: lastOutcome,
@@ -61,6 +91,8 @@ public final class SyncStatusViewModel {
     @ObservationIgnored private var eventSubscription: VaultEventSubscription?
     @ObservationIgnored private var observedAccountID: String?
     @ObservationIgnored private var eventRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var autoSyncTask: Task<Void, Never>?
+    @ObservationIgnored private var lastAutoSyncedGeneration: UUID?
 
     public init(
         core: any VaultSyncServicing,
@@ -75,6 +107,7 @@ public final class SyncStatusViewModel {
     isolated deinit {
         eventSubscription?.cancel()
         eventRefreshTask?.cancel()
+        autoSyncTask?.cancel()
     }
 
     private func ensureAccountScope(_ accountID: String) {
@@ -320,7 +353,81 @@ public final class SyncStatusViewModel {
         return count
     }
 
+    /// Best-effort drain of AutoFill-staged handoffs for an unlocked account.
+    /// Returns `(drainedCount, didFail)` so platform shells can log or present toasts.
+    @discardableResult
+    public func drainAutoFillHandoffsIfUnlocked(
+        accountID: String,
+        phase: SessionPhase,
+        queueSyncAfterImport: Bool = true
+    ) async -> (drainedCount: Int, didFail: Bool) {
+        guard case .unlocked(let active) = phase,
+              active.id == accountID else {
+            return (0, false)
+        }
+        do {
+            let count = try await drainPasskeyHandoffs(
+                accountID: accountID,
+                queueSyncAfterImport: queueSyncAfterImport
+            )
+            return (count, false)
+        } catch {
+            return (0, true)
+        }
+    }
+
+    // MARK: - Generation-Deduplicated Auto-Sync
+
+    /// Schedules at most one best-effort vault sync per unlocked session `generation`.
+    public func scheduleAutoSyncIfNeeded(
+        for account: AccountInfo,
+        generation: UUID,
+        phaseProvider: @escaping @MainActor () -> SessionPhase,
+        drainBeforeSync: Bool = true,
+        drainAfterSync: Bool = false,
+        onCompleted: (@MainActor (SyncOutcome?) async -> Void)? = nil
+    ) {
+        guard lastAutoSyncedGeneration != generation else { return }
+        lastAutoSyncedGeneration = generation
+        autoSyncTask?.cancel()
+
+        let forceFullSync = (account.lastSyncedAt == nil)
+        let accountID = account.id
+        autoSyncTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            if drainBeforeSync {
+                _ = await self.drainAutoFillHandoffsIfUnlocked(
+                    accountID: accountID,
+                    phase: phaseProvider(),
+                    queueSyncAfterImport: false
+                )
+                guard !Task.isCancelled else { return }
+            }
+            let outcome = await self.syncIfNeeded(
+                accountID: accountID,
+                forceFullSync: forceFullSync
+            )
+            guard !Task.isCancelled else { return }
+            if drainAfterSync {
+                _ = await self.drainAutoFillHandoffsIfUnlocked(
+                    accountID: accountID,
+                    phase: phaseProvider(),
+                    queueSyncAfterImport: true
+                )
+                guard !Task.isCancelled else { return }
+            }
+            await onCompleted?(outcome)
+        }
+    }
+
+    public func cancelAutoSync() {
+        autoSyncTask?.cancel()
+        autoSyncTask = nil
+        lastAutoSyncedGeneration = nil
+    }
+
     public func clear() {
+        cancelAutoSync()
         stopObserving()
         generation &+= 1
         syncSequence &+= 1
@@ -379,5 +486,14 @@ public final class SyncStatusViewModel {
         } else if !status.hasAnyPendingWork, case .waitingForUnlock = lastHandoffOutcome {
             lastHandoffOutcome = nil
         }
+    }
+
+    private func localizedString(_ key: String, locale: Locale?) -> String {
+        if let locale {
+            var resource = LocalizedStringResource(String.LocalizationValue(key), bundle: .atURL(Bundle.module.bundleURL))
+            resource.locale = locale
+            return String(localized: resource)
+        }
+        return String(localized: String.LocalizationValue(key), bundle: .module)
     }
 }

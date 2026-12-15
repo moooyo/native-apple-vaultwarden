@@ -121,48 +121,8 @@ public final class LoginViewModel {
         )
     }
 
-    // MARK: - Forwarded Homelab Projections
-
-    public var identityURL: String {
-        get { homelab.identityURL }
-        set { homelab.identityURL = newValue }
-    }
-    public var apiURL: String {
-        get { homelab.apiURL }
-        set { homelab.apiURL = newValue }
-    }
-    public var customHeadersText: String {
-        get { homelab.customHeadersText }
-        set { homelab.customHeadersText = newValue }
-    }
-    public var configuredCustomHeaderNames: [String] {
-        homelab.configuredCustomHeaderNames
-    }
-    public var homelabNetworkConfig: HomelabNetworkConfig {
-        homelab.stagedNetworkConfig
-    }
-    public var hasCustomNetworkConfiguration: Bool {
-        homelab.hasCustomNetworkConfiguration
-    }
-
     public var isWebAuthnTwoFactorActive: Bool {
         twoFactorChallenge != nil && twoFactorProvider == .webAuthn
-    }
-
-    public func applyHomelabNetworkConfiguration(
-        identityURL: String? = nil,
-        apiURL: String? = nil,
-        patch: HomelabNetworkConfigPatch
-    ) {
-        homelab.applyHomelabNetworkConfiguration(
-            identityURL: identityURL,
-            apiURL: apiURL,
-            patch: patch
-        )
-    }
-
-    public func clearHomelabNetworkConfiguration() {
-        homelab.clearHomelabNetworkConfiguration()
     }
 
     /// Parsed WebAuthn 2FA challenge for the active sign-in flow, if available.
@@ -417,7 +377,7 @@ public final class LoginViewModel {
         let currentTrimmed = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let nextTrimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
         if !currentTrimmed.isEmpty && currentTrimmed.caseInsensitiveCompare(nextTrimmed) != .orderedSame {
-            clearHomelabNetworkConfiguration()
+            homelab.clearHomelabNetworkConfiguration()
         }
         serverURL = url
     }
@@ -432,7 +392,7 @@ public final class LoginViewModel {
     public func reset() {
         password = ""
         pendingTwoFactorPassword = nil
-        clearHomelabNetworkConfiguration()
+        homelab.clearHomelabNetworkConfiguration()
         twoFactorChallenge = nil
         twoFactorProvider = nil
         twoFactorCode = ""

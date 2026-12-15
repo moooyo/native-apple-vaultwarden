@@ -12,7 +12,7 @@ import VaultUI
 
 /// Signed-only composition root for the iOS/iPadOS application shell.
 ///
-/// Composes `HostContainerBootstrap` and `HostSessionCoordinator`, coordinates SQLite
+/// Composes `HostContainerBootstrap` and shared ViewModels, coordinates SQLite
 /// lifecycle on background entry (`0xdead10cc` prevention), and schedules `BGProcessingTask`
 /// AutoFill inbox draining.
 @MainActor
@@ -25,7 +25,6 @@ final class IOSCompositionRoot {
     private(set) var container: VaultContainer?
     var coreService: (any VaultCoreServicing)? { container }
     private(set) var eventDispatcher: VaultEventDispatcher?
-    private(set) var hostCoordinator: HostSessionCoordinator?
     private(set) var timeoutCoordinator: SessionTimeoutCoordinator?
     private(set) var sessionModel: AppSessionViewModel?
     private(set) var overviewStore: VaultOverviewStore?
@@ -39,21 +38,22 @@ final class IOSCompositionRoot {
     private(set) var foregroundReady: Bool = false
     /// Non-sensitive account-level counts of staged AutoFill inbox files awaiting host import.
     var pendingAutoFillStatus: PendingAutoFillHandoffStatus {
-        hostCoordinator?.pendingAutoFillStatus ?? PendingAutoFillHandoffStatus()
+        syncModel?.pendingAutoFillStatus ?? PendingAutoFillHandoffStatus()
     }
     var isAutoFillStatusIndeterminate: Bool {
-        hostCoordinator?.isAutoFillStatusIndeterminate ?? false
+        syncModel?.isAutoFillStatusIndeterminate ?? false
     }
     /// True when background handoff drain or post-import sync was deferred (e.g. locked, expired, or offline).
     private(set) var hasDeferredBackgroundHandoffs: Bool = false
 
     var pendingAutoFillSaveCount: Int {
-        hostCoordinator?.pendingAutoFillSaveCount ?? 0
+        syncModel?.pendingAutoFillSaveCount ?? 0
     }
 
     /// Truthful, non-sensitive next-action prompt for pending AutoFill saves (safe while locked).
     var pendingAutoFillPromptMessage: String? {
-        hostCoordinator?.pendingAutoFillPromptMessage()
+        guard let sessionModel else { return nil }
+        return syncModel?.pendingAutoFillPromptMessage(phase: sessionModel.phase)
     }
 
     // MARK: - Private Lifecycle State
@@ -613,7 +613,7 @@ final class IOSCompositionRoot {
     func clearUnlockedViewModels() {
         clipboard.clearIfOwned()
         timeoutCoordinator?.clearAllDeadlines()
-        hostCoordinator?.cancelAutoSync()
+        syncModel?.cancelAutoSync()
         overviewStore?.clear()
         generatorModel?.clear()
         syncModel?.clear()
@@ -639,8 +639,8 @@ final class IOSCompositionRoot {
         for accountID: String,
         isAccountLocked: Bool
     ) async -> PendingAutoFillHandoffStatus? {
-        await hostCoordinator?.refreshPendingAutoFillStatus(
-            for: accountID,
+        await syncModel?.refreshPendingAutoFillHandoffs(
+            accountID: accountID,
             isAccountLocked: isAccountLocked
         )
     }
@@ -648,9 +648,10 @@ final class IOSCompositionRoot {
     /// Triggers a single best-effort vault sync whenever an unlocked session generation begins
     /// (draining staged AutoFill handoffs before and after sync).
     func autoSyncIfNeeded(for account: AccountInfo, generation: UUID) {
-        hostCoordinator?.scheduleAutoSyncIfNeeded(
+        syncModel?.scheduleAutoSyncIfNeeded(
             for: account,
             generation: generation,
+            phaseProvider: { [weak self] in self?.sessionModel?.phase ?? .signedOut },
             drainBeforeSync: true,
             drainAfterSync: true
         ) { [weak self] _ in
@@ -665,9 +666,10 @@ final class IOSCompositionRoot {
         accountID: String,
         queueSyncAfterImport: Bool = true
     ) async {
-        guard let hostCoordinator, let syncModel else { return }
-        let (count, failed) = await hostCoordinator.drainAutoFillHandoffsIfUnlocked(
+        guard let sessionModel, let syncModel else { return }
+        let (count, failed) = await syncModel.drainAutoFillHandoffsIfUnlocked(
             accountID: accountID,
+            phase: sessionModel.phase,
             queueSyncAfterImport: queueSyncAfterImport
         )
         hasDeferredBackgroundHandoffs = failed || syncModel.hasPendingAutoFillHandoffs
@@ -740,11 +742,6 @@ final class IOSCompositionRoot {
             self.settingsModel = settings
             self.generatorModel = GeneratorViewModel(core: bootstrapped.container)
             self.syncModel = sync
-            self.hostCoordinator = HostSessionCoordinator(
-                sessionModel: session,
-                settingsModel: settings,
-                syncModel: sync
-            )
             let timeout = SessionTimeoutCoordinator(
                 sessionModel: session,
                 settingsModel: settings,

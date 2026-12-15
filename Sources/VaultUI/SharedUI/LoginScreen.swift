@@ -189,7 +189,7 @@ public struct LoginScreen: View {
                                         }
                                     }
 
-                                    if viewModel.hasCustomNetworkConfiguration {
+                                    if viewModel.homelab.hasCustomNetworkConfiguration {
                                         homelabSummaryButton(viewModel: viewModel)
                                     }
                                 }
@@ -321,7 +321,7 @@ public struct LoginScreen: View {
     }
 
     private func homelabNetworkCapsuleButton(viewModel: LoginViewModel) -> some View {
-        let isConfigured = viewModel.hasCustomNetworkConfiguration
+        let isConfigured = viewModel.homelab.hasCustomNetworkConfiguration
         let summary = homelabSummaryText(for: viewModel)
         return Button {
             isPresentingHomelabSheet = true
@@ -474,7 +474,7 @@ public struct LoginScreen: View {
                 }
 
                 if !isTwoFactor {
-                    let isConfigured = viewModel.hasCustomNetworkConfiguration
+                    let isConfigured = viewModel.homelab.hasCustomNetworkConfiguration
                     Button {
                         isPresentingHomelabSheet = true
                     } label: {
@@ -648,7 +648,7 @@ public struct LoginScreen: View {
                     )
             }
 
-            if viewModel.hasCustomNetworkConfiguration {
+            if viewModel.homelab.hasCustomNetworkConfiguration {
                 homelabSummaryButton(viewModel: viewModel)
             }
 
@@ -1235,9 +1235,9 @@ public struct LoginScreen: View {
 
     private func homelabSummaryText(for viewModel: LoginViewModel) -> String {
         HomelabNetworkSummary.summaryText(
-            identityURL: viewModel.identityURL,
-            apiURL: viewModel.apiURL,
-            config: viewModel.homelabNetworkConfig,
+            identityURL: viewModel.homelab.identityURL,
+            apiURL: viewModel.homelab.apiURL,
+            config: viewModel.homelab.stagedNetworkConfig,
             locale: locale
         )
     }
