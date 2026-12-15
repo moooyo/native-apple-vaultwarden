@@ -1028,7 +1028,7 @@ extension VaultContainer {
     }
 
     private func performSSHIdentitiesProjectionPublish(accountID: String) async -> Bool {
-        guard sshAgentEnabled else { return true }
+        guard await sshAgentController.isEnabled else { return true }
         guard await keyring.isUnlocked(accountID: accountID) else { return false }
         return await refreshSSHPublicIdentitiesBestEffort(accountID: accountID)
     }

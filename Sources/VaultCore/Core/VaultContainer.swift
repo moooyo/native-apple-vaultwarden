@@ -100,18 +100,22 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     let conditionalTicketStore: ConditionalPasskeyUpgradeTicketStore
     let identityPublisher: any CredentialIdentityPublishing
     let identityCoordinator: MultiAccountIdentityCoordinator
-    let sshApprovalPrompter: any SSHApprovalPrompter
     let authMiddleware: AuthMiddleware
-    let mutationCoordinator: VaultMutationCoordinator
     let configuration: VaultContainerConfiguration
     let apiClientFactory: VaultAPIClientFactory
-    let policyGate = VaultMutationCoordinator()
-    let networkConfigGate = VaultMutationCoordinator()
+    let configGate = VaultMutationCoordinator()
     let now: @Sendable () -> Date
 
-    // MARK: - Actor State
+    // MARK: - Extracted Domain Services
 
     internal let computePool = NonCooperativeWorkerPool()
+    let sshAgentController: SSHAgentController
+    let twoFactorService: TwoFactorService
+    let deviceApprovalService: DeviceApprovalService
+    let sendService: SendService
+    let transferService: TransferService
+
+    // MARK: - Actor State
 
     /// Cached decrypted folder, organization, and collection metadata per unlocked account.
     struct SnapshotMetadataCache: Sendable {
@@ -129,33 +133,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     private let enginesLock = OSAllocatedUnfairLock<[String: AccountEngine]>(initialState: [:])
     private let eventsLock = OSAllocatedUnfairLock<[UUID: AsyncStream<VaultSessionEvent>.Continuation]>(initialState: [:])
 
-    var autoFillAccessMode: AutoFillAccessMode
-
-    /// In-memory ephemeral Login with Device requester state (RSA-2048 private key never leaves Core).
-    struct EphemeralDeviceLoginSession {
-        let requestID: String
-        let serverURL: String
-        let identityURL: String?
-        let apiURL: String?
-        let email: String
-        let homelabConfig: HomelabNetworkConfigPatch?
-        let accessCode: String
-        let privateKeyPKCS8: ErasableBuffer
-        let createdAt: Date
-
-        func erase() {
-            privateKeyPKCS8.erase()
-        }
-    }
-
-    var pendingDeviceLogins: [String: EphemeralDeviceLoginSession] = [:]
-    var inFlightDeviceLoginPolls: Set<String> = []
-
-    /// Embedded in-process SSH agent server state.
-    var sshAgentServer: SSHAgentServer?
-    var sshAgentEnabled: Bool = false
-    var sshAgentUseBitwardenCompatPath: Bool = false
-
     public nonisolated func masterPasswordUnlockGeneration(for accountID: String) async -> UInt64 {
         guard let engine = existingAccountEngine(for: accountID) else { return 0 }
         return await engine.currentMasterPasswordUnlockGeneration()
@@ -170,10 +147,8 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
             }
             let created = AccountEngine(
                 accountID: accountID,
-                database: database,
                 sessionActor: sessionActor(for: accountID),
-                mutationCoordinator: VaultMutationCoordinator(),
-                now: now
+                mutationCoordinator: VaultMutationCoordinator()
             )
             map[accountID] = created
             return created
@@ -222,7 +197,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         identityPublisher: any CredentialIdentityPublishing = NoopCredentialIdentityPublisher(),
         sshApprovalPrompter: any SSHApprovalPrompter = DenyAllSSHApprovalPrompter(),
         authMiddleware: AuthMiddleware = AuthMiddleware(),
-        mutationCoordinator: VaultMutationCoordinator = VaultMutationCoordinator(),
         configuration: VaultContainerConfiguration = VaultContainerConfiguration(),
         apiClientFactory: VaultAPIClientFactory? = nil,
         now: @escaping @Sendable () -> Date = { Date() }
@@ -254,19 +228,44 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
                 try await database.clearPublishedCredentialIdentities(accountID: accountID)
             }
         )
-        self.sshApprovalPrompter = sshApprovalPrompter
         self.authMiddleware = authMiddleware
-        self.mutationCoordinator = mutationCoordinator
         self.configuration = configuration
-        self.autoFillAccessMode = configuration.autoFillAccessMode
-        self.apiClientFactory = apiClientFactory ?? { environment, auth in
+        let resolvedFactory: VaultAPIClientFactory = apiClientFactory ?? { environment, auth in
             BitwardenAPIClient(
                 environment: environment,
                 transport: HTTPTransport(environment: environment),
                 authMiddleware: auth
             )
         }
+        self.apiClientFactory = resolvedFactory
         self.now = now
+        self.sshAgentController = SSHAgentController(
+            database: database,
+            keyring: keyring,
+            prompter: sshApprovalPrompter,
+            socketPath: configuration.sshAgentSocketPath,
+            compatSocketPath: configuration.sshAgentCompatSocketPath
+        )
+        self.twoFactorService = TwoFactorService(now: now)
+        self.deviceApprovalService = DeviceApprovalService(
+            database: database,
+            keyring: keyring,
+            authMiddleware: authMiddleware,
+            computePool: self.computePool,
+            deviceMetadata: configuration.deviceMetadata,
+            apiClientFactory: resolvedFactory,
+            now: now
+        )
+        self.sendService = SendService(
+            keyring: keyring,
+            computePool: self.computePool,
+            maximumSendFileBytes: configuration.maximumSendFileBytes
+        )
+        self.transferService = TransferService(
+            database: database,
+            keyring: keyring,
+            computePool: self.computePool
+        )
     }
 
     deinit {
@@ -337,18 +336,15 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     /// Atomically tears down all unlocked runtime resources for `accountID` (in-memory
     /// summary/search index, metadata cache, session lease, and generation fences).
     nonisolated func teardownRuntimeForLock(accountID: String) async {
+        await twoFactorService.clearPendingUVT(accountID: accountID)
         guard let engine = existingAccountEngine(for: accountID) else { return }
         await engine.clearResourcesForLock()
     }
 
     /// Atomically tears down unlocked runtime resources across every tracked account.
     func teardownAllRuntimesForLock() async {
-        // Erase any ephemeral Login with Device RSA-2048 private keys on global lock.
-        for session in pendingDeviceLogins.values {
-            session.erase()
-        }
-        pendingDeviceLogins.removeAll(keepingCapacity: false)
-        inFlightDeviceLoginPolls.removeAll(keepingCapacity: false)
+        await deviceApprovalService.eraseAllPendingLogins()
+        await twoFactorService.clearAllPendingUVTs()
 
         for engine in allAccountEngines() {
             await engine.clearResourcesForLock()
@@ -358,6 +354,8 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     /// Atomically tears down and removes the entire `AccountEngine` on sign-out, wiping
     /// in-memory search state and returning any detached `SyncEngine`.
     nonisolated func teardownAndRemoveRuntimeForSignOut(accountID: String) async -> SyncEngine? {
+        await twoFactorService.clearPendingUVT(accountID: accountID)
+        transferService.removeImportGate(for: accountID)
         let engine = removeAccountEngine(for: accountID)
         let detached = await engine?.detachResourcesForSignOut()
         return detached?.syncEngine
@@ -494,7 +492,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     ) async throws -> HomelabNetworkConfig {
         // A patch queued behind a relocation must not inherit the new session.
         let session = try await requireSessionRow(accountID: accountID)
-        return try await networkConfigGate.run { [self] in
+        return try await configGate.run { [self] in
             try await applyNetworkPatch(accountID: accountID, session: session, patch: patch)
         }
     }
@@ -764,7 +762,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
             database: database,
             keyring: keyring,
             mutationCoordinator: acctEngine.mutationCoordinator,
-            identityPublisher: identityCoordinator.publisher(for: accountID),
+            identityCoordinator: identityCoordinator,
             publishIdentitiesOnPull: false,
             boundSubject: subject,
             accountID: accountID,

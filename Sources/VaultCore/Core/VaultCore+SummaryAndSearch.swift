@@ -645,8 +645,8 @@ extension VaultContainer {
             return (index, metadata)
         }
 
-        // Serialized incremental refresh (or initial load on first unlocked read).
-        return try await engine.indexWriteGate.run { [self] in
+        // Single-flight incremental refresh (or initial load on first unlocked read).
+        return try await engine.runSingleFlightIndexBuild { [self] in
             for _ in 0..<5 {
                 try Task.checkCancellation()
                 try await requireActiveLease(lease)

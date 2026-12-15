@@ -1,13 +1,16 @@
 import Foundation
 import VaultPrimitives
 
-/// Session, account, and authentication operations.
-public protocol VaultSessionServicing: VaultEventServicing, VaultUnlockServicing {
+/// Session, account, unlock, and lifecycle event operations.
+public protocol VaultSessionServicing: Sendable {
+    func events() async -> AsyncStream<VaultSessionEvent>
     func accounts() async throws -> [AccountInfo]
     func activeAccount() async throws -> AccountInfo?
     func switchActiveAccount(accountID: String) async throws -> AccountInfo
 
     func signIn(_ request: LoginRequest) async throws -> LoginOutcome
+    func unlockWithMasterPassword(accountID: String, password: String) async throws -> AccountInfo
+    func unlockWithBiometrics(accountID: String, reason: String) async throws -> AccountInfo
     func requestDeviceLogin(
         serverURL: String,
         identityURL: String?,
@@ -53,8 +56,35 @@ public protocol VaultSessionServicing: VaultEventServicing, VaultUnlockServicing
     func signOut(accountID: String) async throws
 }
 
-/// Summary-first vault browsing, redacted JIT item inspection, and cipher/folder mutations.
-public protocol VaultItemServicing: VaultListServicing, ItemEditorServicing, CodesServicing {
+/// Summary-first vault browsing, redacted JIT item inspection, TOTP codes, and cipher/folder mutations.
+public protocol VaultItemServicing: Sendable {
+    func vaultOverview(accountID: String) async throws -> VaultOverview
+    func querySummaries(accountID: String, request: SummaryQueryRequest) async throws -> SummaryPageResponse
+    func cipherDetail(accountID: String, cipherID: String) async throws -> CipherDetailView
+    func createCipher(accountID: String, draft: CipherCreateInput) async throws -> CipherSummary
+    func patchCipher(accountID: String, patch: CipherPatch) async throws -> CipherSummary
+    func updateCipherCollections(
+        accountID: String,
+        cipherID: String,
+        collectionIDs: [String],
+        repromptPassword: String?
+    ) async throws -> CipherSummary
+    func cloneCipher(
+        accountID: String,
+        cipherID: String,
+        repromptPassword: String?
+    ) async throws -> CipherSummary
+    func trashCipher(accountID: String, cipherID: String) async throws
+    func restoreCipher(accountID: String, cipherID: String) async throws
+    func archiveCipher(accountID: String, cipherID: String) async throws
+    func unarchiveCipher(accountID: String, cipherID: String) async throws
+    func permanentlyDeleteCipher(accountID: String, cipherID: String) async throws
+    func emptyTrash(accountID: String) async throws -> Int
+    func createFolder(accountID: String, name: String) async throws -> FolderSummary
+    func renameFolder(accountID: String, folderID: String, name: String) async throws -> FolderSummary
+    func deleteFolder(accountID: String, folderID: String) async throws
+    func activeTOTPCodes(accountID: String, at: Date) async throws -> [TOTPCodeSnapshot]
+
     func cipherEditDraft(
         accountID: String,
         cipherID: String,
@@ -132,7 +162,7 @@ public protocol VaultSendServicing: Sendable {
     func deleteSend(accountID: String, sendID: String) async throws
 }
 
-/// Transfer screens cannot access account credentials or generator history.
+/// Import and protected-file export operations.
 public protocol VaultTransferServicing: Sendable {
     func previewImport(
         accountID: String,
@@ -148,16 +178,19 @@ public protocol VaultTransferServicing: Sendable {
         password: String?,
         destinationFolderID: String?
     ) async throws -> TransferImportSummary
-    func exportVault(
+    func exportVaultToFile(
         accountID: String,
         masterPassword: String,
         format: TransferExportFormat,
         exportPassword: String?
-    ) async throws -> TransferExportPayload
+    ) async throws -> TransferExportFile
 }
 
 /// Import/export, generator history, account security management, and AutoFill policy tools.
-public protocol VaultToolsServicing: VaultTransferServicing, GeneratorHistoryServicing {
+public protocol VaultToolsServicing: VaultTransferServicing {
+    func generatorHistory(accountID: String) async throws -> [GeneratorHistoryItem]
+    func recordGeneratedSecret(accountID: String, value: String) async throws
+    func clearGeneratorHistory(accountID: String) async throws
     func setAutoFillIndependentBiometric(_ enabled: Bool, accountID: String?) async throws
     func corePolicyPreferences() async throws -> CorePolicySnapshot
     func updateCorePolicyPreferences(_ patch: CorePolicyPatch) async throws -> CorePolicySnapshot

@@ -3,40 +3,129 @@ import VaultPrimitives
 import VaultAutoFillEngine
 import VaultCoreAPI
 
-extension VaultContainer {
-    private static let deviceLoginSessionLifetime: TimeInterval = 15 * 60
+/// Dedicated actor owning ephemeral Login with Device requester sessions (RSA-2048 private keys)
+/// and approver-side fingerprint verification + UserKey wrapping.
+actor DeviceApprovalService {
+    private static let sessionLifetime: TimeInterval = 15 * 60
 
-    // MARK: - Login with Device (Requester Side)
+    struct EphemeralSession {
+        let requestID: String
+        let serverURL: String
+        let identityURL: String?
+        let apiURL: String?
+        let email: String
+        let homelabConfig: HomelabNetworkConfigPatch?
+        let accessCode: String
+        let privateKeyPKCS8: ErasableBuffer
+        let createdAt: Date
 
-    /// Initiates a Login with Device request (`POST /api/auth-requests`).
-    ///
-    /// Generates an ephemeral RSA-2048 keypair and 25-character CSPRNG access code inside Core,
-    /// retains the private key exclusively in memory, and returns the redacted request handle
-    /// plus the 5-word Bitwarden fingerprint phrase for visual verification on an existing device.
-    public func requestDeviceLogin(
+        func erase() {
+            privateKeyPKCS8.erase()
+        }
+    }
+
+    struct ApprovedLoginPayload: Sendable {
+        let accountID: String
+        let loginRequest: LoginRequest
+        let normalizedEmail: String
+        let environment: ServerEnvironment
+        let client: BitwardenAPIClient
+        let tokenResponse: TokenResponse
+        let accessGrant: AccessGrant
+        let profile: ProfileResponse?
+        let protectedUserKey: EncString
+        let protectedPrivateKey: EncString?
+        let protectedOrgKeys: [String: EncString]
+        let effectiveKdfType: Int
+        let effectiveIterations: Int
+        let effectiveMemory: Int?
+        let effectiveParallelism: Int?
+        let effectiveKdfParameters: KdfParameters
+        let unwrappedUserKey: SymmetricCryptoKey
+    }
+
+    enum PollResult: Sendable {
+        case pending
+        case denied
+        case expired
+        case twoFactorRequired(providers: [TwoFactorProvider], details: [String: String])
+        case approved(ApprovedLoginPayload)
+    }
+
+    private let database: VaultDatabase
+    private let keyring: VaultKeyring
+    private let authMiddleware: AuthMiddleware
+    private let computePool: NonCooperativeWorkerPool
+    private let deviceMetadata: DeviceMetadata
+    private let apiClientFactory: VaultAPIClientFactory
+    private let now: @Sendable () -> Date
+
+    private var pendingLogins: [String: EphemeralSession] = [:]
+    private var inFlightPolls: Set<String> = []
+
+    init(
+        database: VaultDatabase,
+        keyring: VaultKeyring,
+        authMiddleware: AuthMiddleware,
+        computePool: NonCooperativeWorkerPool,
+        deviceMetadata: DeviceMetadata,
+        apiClientFactory: @escaping VaultAPIClientFactory,
+        now: @escaping @Sendable () -> Date
+    ) {
+        self.database = database
+        self.keyring = keyring
+        self.authMiddleware = authMiddleware
+        self.computePool = computePool
+        self.deviceMetadata = deviceMetadata
+        self.apiClientFactory = apiClientFactory
+        self.now = now
+    }
+
+    deinit {
+        for session in pendingLogins.values {
+            session.erase()
+        }
+    }
+
+    func eraseAllPendingLogins() {
+        for session in pendingLogins.values {
+            session.erase()
+        }
+        pendingLogins.removeAll(keepingCapacity: false)
+        inFlightPolls.removeAll(keepingCapacity: false)
+    }
+
+    func cancelLogin(requestID: String) {
+        if let removed = pendingLogins.removeValue(forKey: requestID) {
+            removed.erase()
+        }
+    }
+
+    // MARK: - Requester Side
+
+    func requestLogin(
         serverURL: String,
         identityURL: String?,
         apiURL: String?,
         email: String,
-        homelabConfig: HomelabNetworkConfigPatch? = nil
+        homelabConfig: HomelabNetworkConfigPatch?,
+        environment: ServerEnvironment,
+        wireRefresh: @Sendable (BitwardenAPIClient) async -> Void
     ) async throws -> PendingDeviceLoginRequest {
         let normalizedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !normalizedEmail.isEmpty, normalizedEmail.contains("@") else {
             throw VaultCoreError.invalidInput("A valid email address is required.")
         }
 
-        let environment = try loginEnvironment(
-            serverURL: serverURL, identityURL: identityURL, apiURL: apiURL, homelab: homelabConfig
-        )
         let client = apiClientFactory(environment, authMiddleware)
-        await wireRefreshHandler(on: client)
+        await wireRefresh(client)
 
         let (publicKeySPKI, privateKeyBuffer, accessCode, fingerprintPhrase): (Data, ErasableBuffer, String, String)
         do {
             (publicKeySPKI, privateKeyBuffer, accessCode, fingerprintPhrase) = try await computePool.run {
                 let keyPair = try RSACrypto.generateKeyPair()
                 let privBuffer = ErasableBuffer(copying: keyPair.privateKeyPKCS8)
-                let code = try Self.generateDeviceAccessCode(length: 25)
+                let code = try Self.generateAccessCode(length: 25)
                 let wordList = try PassphraseGenerator.wordlist()
                 let phrase = RSACrypto.fingerprintPhrase(
                     publicKeySPKI: keyPair.publicKeySPKI,
@@ -51,7 +140,7 @@ extension VaultContainer {
 
         let createReq = DeviceApprovalCreateRequest(
             email: normalizedEmail,
-            deviceIdentifier: configuration.deviceMetadata.identifier,
+            deviceIdentifier: deviceMetadata.identifier,
             publicKey: publicKeySPKI.base64EncodedString(),
             accessCode: accessCode,
             type: 0
@@ -61,19 +150,19 @@ extension VaultContainer {
         do {
             response = try await client.createDeviceApprovalRequest(
                 createReq,
-                deviceType: configuration.deviceMetadata.type
+                deviceType: deviceMetadata.type
             )
         } catch {
             privateKeyBuffer.erase()
             throw VaultCoreError.map(error)
         }
 
-        purgeExpiredDeviceLoginSessions()
+        purgeExpiredSessions()
         let createdAt = now()
-        if let prior = pendingDeviceLogins.removeValue(forKey: response.id) {
+        if let prior = pendingLogins.removeValue(forKey: response.id) {
             prior.erase()
         }
-        pendingDeviceLogins[response.id] = EphemeralDeviceLoginSession(
+        pendingLogins[response.id] = EphemeralSession(
             requestID: response.id,
             serverURL: serverURL,
             identityURL: identityURL,
@@ -93,56 +182,53 @@ extension VaultContainer {
         )
     }
 
-    /// Polls an active Login with Device request and, once approved, exchanges the OAuth token,
-    /// unwraps the RSA-encrypted user key, unlocks `VaultKeyring`, and completes sign-in.
-    public func pollDeviceLogin(
+    func pollLogin(
         requestID: String,
-        twoFactorProvider: TwoFactorProvider? = nil,
-        twoFactorToken: String? = nil,
-        rememberTwoFactor: Bool = false
-    ) async throws -> DeviceLoginPollOutcome {
-        purgeExpiredDeviceLoginSessions()
-        guard let session = pendingDeviceLogins[requestID] else {
+        twoFactorProvider: TwoFactorProvider?,
+        twoFactorToken: String?,
+        rememberTwoFactor: Bool,
+        resolveEnvironment: @Sendable (String, String?, String?, HomelabNetworkConfigPatch?) async throws -> ServerEnvironment,
+        wireRefresh: @Sendable (BitwardenAPIClient) async -> Void
+    ) async throws -> PollResult {
+        purgeExpiredSessions()
+        guard let session = pendingLogins[requestID] else {
             return .expired
         }
-        guard !inFlightDeviceLoginPolls.contains(requestID) else {
+        guard !inFlightPolls.contains(requestID) else {
             return .pending
         }
-        inFlightDeviceLoginPolls.insert(requestID)
-        defer { inFlightDeviceLoginPolls.remove(requestID) }
+        inFlightPolls.insert(requestID)
+        defer { inFlightPolls.remove(requestID) }
 
-        let environment = try loginEnvironment(
-            serverURL: session.serverURL, identityURL: session.identityURL,
-            apiURL: session.apiURL, homelab: session.homelabConfig
+        let environment = try await resolveEnvironment(
+            session.serverURL, session.identityURL, session.apiURL, session.homelabConfig
         )
         let client = apiClientFactory(environment, authMiddleware)
-        await wireRefreshHandler(on: client)
+        await wireRefresh(client)
 
         let approval: DeviceApprovalResponse
         do {
             approval = try await client.deviceApprovalResponse(
                 id: requestID,
                 accessCode: session.accessCode,
-                device: configuration.deviceMetadata
+                device: deviceMetadata
             )
         } catch let error as NetworkingError {
             if case .httpStatus(let statusCode, let message, _) = error {
                 let lower = (message ?? "").lowercased()
                 if statusCode == 404 || statusCode == 410
                     || (statusCode == 400 && lower.contains("expired")) {
-                    if let removed = pendingDeviceLogins.removeValue(forKey: requestID) {
+                    if let removed = pendingLogins.removeValue(forKey: requestID) {
                         removed.erase()
                     }
                     return .expired
                 }
-                // Vaultwarden deletes the AuthRequest row immediately upon denial (`requestApproved: false`)
-                // and returns HTTP 400 "AuthRequest doesn't exist" on subsequent response polls.
                 let mentionsAuthRequest = lower.contains("authrequest") || lower.contains("auth request")
                 let mentionsMissing = lower.contains("doesn't exist")
                     || lower.contains("does not exist")
                     || lower.contains("not found")
                 if statusCode == 400, mentionsAuthRequest, mentionsMissing {
-                    if let removed = pendingDeviceLogins.removeValue(forKey: requestID) {
+                    if let removed = pendingLogins.removeValue(forKey: requestID) {
                         removed.erase()
                     }
                     return .denied
@@ -157,7 +243,7 @@ extension VaultContainer {
             return .pending
         }
         if !approved {
-            if let removed = pendingDeviceLogins.removeValue(forKey: requestID) {
+            if let removed = pendingLogins.removeValue(forKey: requestID) {
                 removed.erase()
             }
             return .denied
@@ -192,13 +278,12 @@ extension VaultContainer {
                 email: session.email,
                 requestID: requestID,
                 accessCode: session.accessCode,
-                device: configuration.deviceMetadata,
+                device: deviceMetadata,
                 twoFactor: twoFactorRequest
             )
         } catch let error as NetworkingError {
             switch error {
             case .twoFactorRequired(let providers, let details):
-                // Keep ephemeral RSA private key alive so the user can complete 2FA.
                 return .twoFactorRequired(providers: providers, details: details)
             case .unauthorized:
                 throw VaultCoreError.invalidCredentials
@@ -209,7 +294,7 @@ extension VaultContainer {
             throw VaultCoreError.map(error)
         }
 
-        let jwtSubject = Self.extractJWTSubject(from: tokenResponse.accessToken)
+        let jwtSubject = VaultContainer.extractJWTSubject(from: tokenResponse.accessToken)
         let provisionalAuthKey = "__devicelogin__.\(UUID().uuidString.lowercased())"
         let provisionalLease = AccountSessionLease(
             accountID: provisionalAuthKey,
@@ -247,7 +332,8 @@ extension VaultContainer {
             throw VaultCoreError.invalidCredentials
         }
         let accountID = try await database.resolveAccount(
-            environment: environment, subject: RemoteUserID(rawValue: subject)
+            environment: environment,
+            subject: RemoteUserID(rawValue: subject)
         ).rawValue
         guard let protectedUserKey = tokenResponse.key ?? profile?.key else {
             throw VaultCoreError.crypto("Server did not return a protected user key.")
@@ -258,14 +344,13 @@ extension VaultContainer {
         let effectiveIterations = tokenResponse.kdfIterations ?? 600_000
         let effectiveMemory = tokenResponse.kdfMemory
         let effectiveParallelism = tokenResponse.kdfParallelism
-        let effectiveKdfParameters = try Self.makeKdfParameters(
+        let effectiveKdfParameters = try VaultContainer.makeKdfParameters(
             kdfTypeRaw: effectiveKdfType,
             iterations: effectiveIterations,
             memory: effectiveMemory,
             parallelism: effectiveParallelism
         )
 
-        // Unwrap the RSA-encrypted user key (64 bytes) or master key (32 bytes -> stretch -> unwrap).
         let unwrappedUserKey: SymmetricCryptoKey
         do {
             var rawUnwrapped = try session.privateKeyPKCS8.withLiveBytes { privBytes -> Data in
@@ -282,7 +367,6 @@ extension VaultContainer {
             if rawUnwrapped.count == 64 {
                 unwrappedUserKey = try SymmetricCryptoKey(combined: rawUnwrapped)
             } else if rawUnwrapped.count == 32 {
-                // Interop with clients that wrap the 32-byte Master Key in auth-requests.
                 var masterBox = SecretBox(count: 32)
                 masterBox.withUnsafeMutableBytes { dest in
                     rawUnwrapped.withUnsafeBytes { src in
@@ -302,10 +386,8 @@ extension VaultContainer {
         } catch {
             throw VaultCoreError.map(error)
         }
-        defer { unwrappedUserKey.erase() }
 
-        // Erase ephemeral RSA private key immediately once user key is unwrapped.
-        if let finished = pendingDeviceLogins.removeValue(forKey: requestID) {
+        if let finished = pendingLogins.removeValue(forKey: requestID) {
             finished.erase()
         }
 
@@ -317,7 +399,6 @@ extension VaultContainer {
                 }
             }
         }
-        let immutableOrgKeys = protectedOrgKeys
 
         let loginRequest = LoginRequest(
             serverURL: session.serverURL,
@@ -330,11 +411,11 @@ extension VaultContainer {
             rememberTwoFactor: rememberTwoFactor,
             homelabConfig: session.homelabConfig
         )
-        let actor = sessionActor(for: accountID)
-        let outcome = try await actor.runSerializedTransition { [self] _ in
-            try await self.performSignInCommit(
+
+        return .approved(
+            ApprovedLoginPayload(
                 accountID: accountID,
-                request: loginRequest,
+                loginRequest: loginRequest,
                 normalizedEmail: session.email,
                 environment: environment,
                 client: client,
@@ -343,42 +424,25 @@ extension VaultContainer {
                 profile: profile,
                 protectedUserKey: protectedUserKey,
                 protectedPrivateKey: protectedPrivateKey,
-                protectedOrgKeys: immutableOrgKeys,
+                protectedOrgKeys: protectedOrgKeys,
                 effectiveKdfType: effectiveKdfType,
                 effectiveIterations: effectiveIterations,
                 effectiveMemory: effectiveMemory,
                 effectiveParallelism: effectiveParallelism,
                 effectiveKdfParameters: effectiveKdfParameters,
-                sessionActor: actor,
-                preUnwrappedUserKey: unwrappedUserKey
+                unwrappedUserKey: unwrappedUserKey
             )
-        }
-
-        switch outcome {
-        case .authenticated(let info):
-            return .authenticated(info)
-        case .twoFactorRequired(let providers, let details):
-            return .twoFactorRequired(providers: providers, details: details)
-        }
+        )
     }
 
-    /// Cancels an active Login with Device request and erases its ephemeral RSA private key.
-    public func cancelDeviceLogin(requestID: String) async {
-        if let removed = pendingDeviceLogins.removeValue(forKey: requestID) {
-            removed.erase()
-        }
-    }
+    // MARK: - Approver Side
 
-    // MARK: - Login with Device (Approver Side)
-
-    /// Fetches all pending Login with Device requests awaiting approval on `accountID`,
-    /// deriving the 5-word Bitwarden fingerprint phrase for each request's public key.
-    public func pendingDeviceApprovals(accountID: String) async throws -> [PendingDeviceApproval] {
-        try await requireUnlocked(accountID: accountID)
-        let accountRow = try await requireAccountRow(accountID: accountID)
-        let lease = try await activeLease(for: accountID)
-        let client = try await apiClient(for: accountID)
-
+    func pendingApprovals(
+        accountID: String,
+        email: String,
+        lease: AccountSessionLease,
+        client: BitwardenAPIClient
+    ) async throws -> [PendingDeviceApproval] {
         let pending: [DeviceApprovalResponse]
         do {
             pending = try await client.deviceApprovalPending(accountID: accountID, lease: lease)
@@ -392,7 +456,7 @@ extension VaultContainer {
         } catch {
             throw VaultCoreError.map(error)
         }
-        let emailMaterial = (accountRow.email ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let emailMaterial = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
         return pending.compactMap { item -> PendingDeviceApproval? in
             guard item.requestApproved == nil,
@@ -416,22 +480,15 @@ extension VaultContainer {
         }
     }
 
-    /// Approves or denies a pending Login with Device request for an unlocked `accountID`.
-    ///
-    /// Security invariant: on approval, the recipient's RSA-2048 public key SPKI is ALWAYS
-    /// re-fetched from the authoritative server listing (never accepted from the UI over XPC),
-    /// and the account's user key is wrapped inside `VaultKeyring` without leaving Core.
-    public func respondToDeviceApproval(
+    func respondToApproval(
         accountID: String,
+        email: String,
         requestID: String,
         approve: Bool,
-        expectedFingerprintPhrase: String?
+        expectedFingerprintPhrase: String?,
+        lease: AccountSessionLease,
+        client: BitwardenAPIClient
     ) async throws {
-        try await requireUnlocked(accountID: accountID)
-        let accountRow = try await requireAccountRow(accountID: accountID)
-        let lease = try await activeLease(for: accountID)
-        let client = try await apiClient(for: accountID)
-
         let responseBody: DeviceApprovalResponseRequest
         if approve {
             guard let expectedPhrase = expectedFingerprintPhrase?
@@ -455,15 +512,13 @@ extension VaultContainer {
                 throw VaultCoreError.invalidInput("Pending login request was not found or has expired.")
             }
 
-            // Defeat TOCTOU public-key substitution: verify the server-returned SPKI still
-            // hashes to the exact 5-word fingerprint phrase the user confirmed before wrapping UserKey.
             let wordList: [String]
             do {
                 wordList = try PassphraseGenerator.wordlist()
             } catch {
                 throw VaultCoreError.map(error)
             }
-            let emailMaterial = (accountRow.email ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let emailMaterial = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let actualPhrase = RSACrypto.fingerprintPhrase(
                 publicKeySPKI: spki,
                 material: emailMaterial,
@@ -491,11 +546,11 @@ extension VaultContainer {
             }
 
             responseBody = .approve(
-                deviceIdentifier: configuration.deviceMetadata.identifier,
+                deviceIdentifier: deviceMetadata.identifier,
                 wrappedKey: wrappedUserKey
             )
         } else {
-            responseBody = .deny(deviceIdentifier: configuration.deviceMetadata.identifier)
+            responseBody = .deny(deviceIdentifier: deviceMetadata.identifier)
         }
 
         do {
@@ -510,17 +565,15 @@ extension VaultContainer {
         }
     }
 
-    // MARK: - Helpers
-
-    private func purgeExpiredDeviceLoginSessions() {
-        let cutoff = now().addingTimeInterval(-Self.deviceLoginSessionLifetime)
-        for (id, session) in pendingDeviceLogins where session.createdAt < cutoff {
+    private func purgeExpiredSessions() {
+        let cutoff = now().addingTimeInterval(-Self.sessionLifetime)
+        for (id, session) in pendingLogins where session.createdAt < cutoff {
             session.erase()
-            pendingDeviceLogins.removeValue(forKey: id)
+            pendingLogins.removeValue(forKey: id)
         }
     }
 
-    private static func generateDeviceAccessCode(length: Int) throws -> String {
+    private static func generateAccessCode(length: Int) throws -> String {
         let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
         let randomBytes = try SecureRandom.bytes(length * 2)
         var chars: [Character] = []

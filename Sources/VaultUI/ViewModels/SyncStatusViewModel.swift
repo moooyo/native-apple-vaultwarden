@@ -3,8 +3,6 @@ import Observation
 import VaultCoreAPI
 import VaultPrimitives
 
-// MARK: - AutoFill Handoff Feedback
-
 /// User-visible status of AutoFill handoff staging and server upload.
 public enum AutoFillHandoffFeedback: Sendable, Equatable {
     case waitingForUnlock(pendingCount: Int)
@@ -12,8 +10,6 @@ public enum AutoFillHandoffFeedback: Sendable, Equatable {
     case stagedRemaining(importedCount: Int, pendingCount: Int, quarantinedCount: Int)
     case needsAttention(quarantinedCount: Int, isIndeterminate: Bool)
 }
-
-// MARK: - Sync Status ViewModel
 
 /// Lightweight synchronization and AutoFill handoff ViewModel for the online-first client.
 @MainActor
@@ -59,38 +55,30 @@ public final class SyncStatusViewModel {
     private let now: @Sendable () -> Date
 
     private var generation: UInt64 = 0
-    private var syncExecutionSequence: UInt64 = 0
+    private var syncSequence: UInt64 = 0
+    private var statusSequence: UInt64 = 0
     private var inFlightSyncCount: Int = 0
-    private var scopedAccountID: String?
-    private var statusLoadSequence: UInt64 = 0
-    private var inboxSequence: UInt64 = 0
 
     public init(
-        capabilities: SyncStatusCapabilities,
+        core: any VaultSyncServicing,
+        eventStream: (@Sendable () async -> AsyncStream<VaultSessionEvent>)? = nil,
         now: @escaping @Sendable () -> Date = Date.init
     ) {
-        self.syncService = capabilities.sync
-        self.eventStreamProvider = capabilities.eventStream
+        self.syncService = core
+        if let eventStream {
+            self.eventStreamProvider = eventStream
+        } else if let session = core as? any VaultSessionServicing {
+            self.eventStreamProvider = { await session.events() }
+        } else {
+            self.eventStreamProvider = nil
+        }
         self.now = now
     }
 
-    public convenience init(
-        core: any VaultSyncServicing,
-        events: (any VaultEventServicing)? = nil
-    ) {
-        self.init(
-            capabilities: SyncStatusCapabilities(
-                sync: core,
-                events: events
-            )
-        )
-    }
-
     private func ensureAccountScope(_ accountID: String) {
-        if let previous = scopedAccountID, previous != accountID {
+        if let previous = activeAccountID, previous != accountID {
             clear()
         }
-        scopedAccountID = accountID
         activeAccountID = accountID
     }
 
@@ -106,13 +94,12 @@ public final class SyncStatusViewModel {
 
     // MARK: - Sync
 
-    /// Triggers a vault sync (incremental by default, or full when `forceFullSync` is `true`).
     @discardableResult
     public func sync(accountID: String, forceFullSync: Bool = false) async throws -> SyncOutcome {
         ensureAccountScope(accountID)
         let opGeneration = generation
-        syncExecutionSequence &+= 1
-        let execID = syncExecutionSequence
+        syncSequence &+= 1
+        let execID = syncSequence
         inFlightSyncCount += 1
         isSyncing = true
         lastOutcome = nil
@@ -128,47 +115,31 @@ public final class SyncStatusViewModel {
 
         do {
             let outcome = try await syncService.sync(accountID: accountID, forceFullSync: forceFullSync)
-            guard generation == opGeneration, syncExecutionSequence == execID else {
-                return outcome
-            }
+            guard generation == opGeneration, syncSequence == execID else { return outcome }
             recordPullOutcome(outcome, at: now())
-            await refreshStatus(
-                accountID: accountID,
-                isAccountLocked: false,
-                preserveExistingError: true
-            )
+            await refreshStatus(accountID: accountID, isAccountLocked: false, preserveExistingError: true)
             return outcome
         } catch {
-            if generation == opGeneration, syncExecutionSequence == execID {
+            if generation == opGeneration, syncSequence == execID {
                 lastAttemptedSyncAt = now()
                 lastSyncAttemptFailed = true
                 errorMessage = error.localizedDescription
-                await refreshStatus(
-                    accountID: accountID,
-                    isAccountLocked: false,
-                    preserveExistingError: true
-                )
+                await refreshStatus(accountID: accountID, isAccountLocked: false, preserveExistingError: true)
             }
             throw error
         }
     }
 
-    /// Best-effort automatic vault sync that skips overlapping in-flight syncs.
     @discardableResult
     public func syncIfNeeded(accountID: String, forceFullSync: Bool = false) async -> SyncOutcome? {
         guard !isSyncing else { return nil }
         return try? await sync(accountID: accountID, forceFullSync: forceFullSync)
     }
 
-    // MARK: - Status Loading
+    // MARK: - Status & Observation
 
-    /// Loads rescan state and AutoFill inbox status for `accountID`.
     public func loadStatus(accountID: String) async {
-        await refreshStatus(
-            accountID: accountID,
-            isAccountLocked: false,
-            preserveExistingError: false
-        )
+        await refreshStatus(accountID: accountID, isAccountLocked: false, preserveExistingError: false)
     }
 
     private func refreshStatus(
@@ -178,10 +149,8 @@ public final class SyncStatusViewModel {
     ) async {
         ensureAccountScope(accountID)
         let opGeneration = generation
-        statusLoadSequence &+= 1
-        let seq = statusLoadSequence
-        inboxSequence &+= 1
-        let inboxSeq = inboxSequence
+        statusSequence &+= 1
+        let seq = statusSequence
 
         if !preserveExistingError {
             errorMessage = nil
@@ -196,68 +165,47 @@ public final class SyncStatusViewModel {
                 errorMessage = error.localizedDescription
             }
         }
-        guard generation == opGeneration, statusLoadSequence == seq else { return }
+        guard generation == opGeneration, statusSequence == seq else { return }
 
-        var inboxStatus: PendingAutoFillHandoffStatus?
-        var inboxFailed = false
+        let inboxResult: Result<PendingAutoFillHandoffStatus, Error>
         do {
-            inboxStatus = try await syncService.pendingAutoFillHandoffStatus(accountID: accountID)
+            inboxResult = .success(try await syncService.pendingAutoFillHandoffStatus(accountID: accountID))
         } catch {
-            inboxFailed = true
+            inboxResult = .failure(error)
         }
-        guard generation == opGeneration, statusLoadSequence == seq else { return }
+        guard generation == opGeneration, statusSequence == seq else { return }
 
         if let rescan {
             rescanRequired = rescan
         }
-        if inboxSequence == inboxSeq {
-            if inboxFailed {
-                isAutoFillStatusIndeterminate = true
-            } else if let inboxStatus {
-                pendingAutoFillStatus = inboxStatus
-                isAutoFillStatusIndeterminate = false
-            }
+        switch inboxResult {
+        case .success(let status):
+            pendingAutoFillStatus = status
+            isAutoFillStatusIndeterminate = false
+        case .failure:
+            isAutoFillStatusIndeterminate = true
         }
-
-        applyInboxFeedback(isAccountLocked: isAccountLocked)
+        updateInboxFeedback(isAccountLocked: isAccountLocked, importedCount: nil)
     }
-
-    // MARK: - Multi-Scene Observation
 
     func observeSyncStatus(accountID: String) async {
         ensureAccountScope(accountID)
         let captured = generation
-        let events: AsyncStream<VaultSessionEvent>?
-        if let eventStreamProvider {
-            events = await eventStreamProvider()
-        } else {
-            events = nil
-        }
+        let events = if let eventStreamProvider { await eventStreamProvider() } else { nil as AsyncStream<VaultSessionEvent>? }
         guard !Task.isCancelled, generation == captured else { return }
         await loadStatus(accountID: accountID)
-        guard !Task.isCancelled, generation == captured else { return }
-        guard let events else { return }
+        guard !Task.isCancelled, generation == captured, let events else { return }
 
         for await event in events {
             guard !Task.isCancelled, generation == captured else { return }
             switch event {
             case .syncCompleted(let id, let outcome) where id == accountID:
                 if !isSyncing {
-                    if !outcome.isIncremental {
-                        recordPullOutcome(outcome, at: now())
-                    }
-                    await refreshStatus(
-                        accountID: accountID,
-                        isAccountLocked: false,
-                        preserveExistingError: true
-                    )
+                    if !outcome.isIncremental { recordPullOutcome(outcome, at: now()) }
+                    await refreshStatus(accountID: accountID, isAccountLocked: false, preserveExistingError: true)
                 }
             case .vaultChanged(let id) where id == accountID:
-                await refreshStatus(
-                    accountID: accountID,
-                    isAccountLocked: false,
-                    preserveExistingError: true
-                )
+                await refreshStatus(accountID: accountID, isAccountLocked: false, preserveExistingError: true)
             case .locked(let id) where id == accountID, .signedOut(let id) where id == accountID:
                 clear()
                 return
@@ -276,31 +224,25 @@ public final class SyncStatusViewModel {
     ) async -> PendingAutoFillHandoffStatus? {
         ensureAccountScope(accountID)
         let opGeneration = generation
-        inboxSequence &+= 1
-        let seq = inboxSequence
+        statusSequence &+= 1
+        let seq = statusSequence
 
         do {
             let status = try await syncService.pendingAutoFillHandoffStatus(accountID: accountID)
-            guard generation == opGeneration, inboxSequence == seq else {
-                return status
-            }
+            guard generation == opGeneration, statusSequence == seq else { return status }
             pendingAutoFillStatus = status
             isAutoFillStatusIndeterminate = false
-            applyInboxFeedback(isAccountLocked: isAccountLocked)
+            updateInboxFeedback(isAccountLocked: isAccountLocked, importedCount: nil)
             return status
         } catch {
-            if generation == opGeneration, inboxSequence == seq {
+            if generation == opGeneration, statusSequence == seq {
                 isAutoFillStatusIndeterminate = true
-                lastHandoffOutcome = .needsAttention(
-                    quarantinedCount: pendingAutoFillStatus.quarantinedEventCount,
-                    isIndeterminate: true
-                )
+                updateInboxFeedback(isAccountLocked: isAccountLocked, importedCount: nil)
             }
             return nil
         }
     }
 
-    /// Drains pending AutoFill handoffs directly to Vaultwarden and refreshes inbox status.
     @discardableResult
     public func drainPasskeyHandoffs(
         accountID: String,
@@ -314,20 +256,12 @@ public final class SyncStatusViewModel {
         let count: Int
         do {
             count = try await syncService.drainPasskeyHandoffs(accountID: accountID)
-            guard generation == opGeneration else {
-                return count
-            }
-            if count > 0 {
-                lastDrainedPasskeyCount = count
-            }
-            await refreshStatus(
-                accountID: accountID,
-                isAccountLocked: false,
-                preserveExistingError: true
-            )
+            guard generation == opGeneration else { return count }
+            if count > 0 { lastDrainedPasskeyCount = count }
+            await refreshStatus(accountID: accountID, isAccountLocked: false, preserveExistingError: true)
             if generation == opGeneration {
                 isDrainingPasskeys = false
-                updatePostDrainFeedback(importedCount: count)
+                updateInboxFeedback(isAccountLocked: false, importedCount: count)
             }
         } catch {
             if generation == opGeneration {
@@ -344,14 +278,10 @@ public final class SyncStatusViewModel {
         return count
     }
 
-    /// Clears all account-scoped status and timestamps on lock or account switch.
     public func clear() {
         generation &+= 1
-        syncExecutionSequence &+= 1
-        statusLoadSequence &+= 1
-        inboxSequence &+= 1
-
-        scopedAccountID = nil
+        syncSequence &+= 1
+        statusSequence &+= 1
         activeAccountID = nil
         inFlightSyncCount = 0
         isSyncing = false
@@ -368,9 +298,7 @@ public final class SyncStatusViewModel {
         errorMessage = nil
     }
 
-    // MARK: - Private Feedback Helpers
-
-    private func applyInboxFeedback(isAccountLocked: Bool) {
+    private func updateInboxFeedback(isAccountLocked: Bool, importedCount: Int?) {
         if isAutoFillStatusIndeterminate {
             lastHandoffOutcome = .needsAttention(
                 quarantinedCount: pendingAutoFillStatus.quarantinedEventCount,
@@ -379,51 +307,33 @@ public final class SyncStatusViewModel {
             return
         }
         let status = pendingAutoFillStatus
+        if let importedCount {
+            if status.hasPendingEvents {
+                lastHandoffOutcome = .stagedRemaining(
+                    importedCount: importedCount,
+                    pendingCount: status.pendingEventCount,
+                    quarantinedCount: status.quarantinedEventCount
+                )
+            } else if importedCount > 0 {
+                lastHandoffOutcome = .importedAndSynced(importedCount: importedCount)
+            } else if status.hasQuarantinedEvents {
+                lastHandoffOutcome = .needsAttention(quarantinedCount: status.quarantinedEventCount, isIndeterminate: false)
+            } else if case .waitingForUnlock = lastHandoffOutcome {
+                lastHandoffOutcome = nil
+            }
+            return
+        }
         if isAccountLocked {
             if status.hasPendingEvents {
                 lastHandoffOutcome = .waitingForUnlock(pendingCount: status.pendingEventCount)
             } else if status.hasQuarantinedEvents {
-                lastHandoffOutcome = .needsAttention(
-                    quarantinedCount: status.quarantinedEventCount,
-                    isIndeterminate: false
-                )
+                lastHandoffOutcome = .needsAttention(quarantinedCount: status.quarantinedEventCount, isIndeterminate: false)
             } else if case .waitingForUnlock = lastHandoffOutcome {
                 lastHandoffOutcome = nil
             }
         } else if status.hasQuarantinedEvents, lastHandoffOutcome == nil {
-            lastHandoffOutcome = .needsAttention(
-                quarantinedCount: status.quarantinedEventCount,
-                isIndeterminate: false
-            )
+            lastHandoffOutcome = .needsAttention(quarantinedCount: status.quarantinedEventCount, isIndeterminate: false)
         } else if !status.hasAnyPendingWork, case .waitingForUnlock = lastHandoffOutcome {
-            lastHandoffOutcome = nil
-        }
-    }
-
-    private func updatePostDrainFeedback(importedCount: Int) {
-        if isAutoFillStatusIndeterminate {
-            lastHandoffOutcome = .needsAttention(
-                quarantinedCount: pendingAutoFillStatus.quarantinedEventCount,
-                isIndeterminate: true
-            )
-            return
-        }
-        if pendingAutoFillStatus.hasPendingEvents {
-            lastHandoffOutcome = .stagedRemaining(
-                importedCount: importedCount,
-                pendingCount: pendingAutoFillStatus.pendingEventCount,
-                quarantinedCount: pendingAutoFillStatus.quarantinedEventCount
-            )
-            return
-        }
-        if importedCount > 0 {
-            lastHandoffOutcome = .importedAndSynced(importedCount: importedCount)
-        } else if pendingAutoFillStatus.hasQuarantinedEvents {
-            lastHandoffOutcome = .needsAttention(
-                quarantinedCount: pendingAutoFillStatus.quarantinedEventCount,
-                isIndeterminate: false
-            )
-        } else if case .waitingForUnlock = lastHandoffOutcome {
             lastHandoffOutcome = nil
         }
     }

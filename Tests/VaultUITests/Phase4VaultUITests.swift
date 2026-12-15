@@ -52,13 +52,8 @@ private actor UIStubCoreService: VaultCoreServicing {
         warnings: []
     )
     var importCalls: [(accountID: String, format: TransferImportFormat, password: String?, destinationFolderID: String?)] = []
-    var exportPayload = TransferExportPayload(
-        data: Data("{\"items\":[]}".utf8),
-        suggestedFileExtension: "json",
-        isEncrypted: false,
-        excludedAttachmentsCount: 0,
-        excludedTrashCount: 1
-    )
+    var exportFileURL: URL = FileManager.default.temporaryDirectory
+        .appendingPathComponent("ui-stub-export-\(UUID().uuidString.lowercased()).json")
     var exportCalls: [(accountID: String, masterPassword: String, format: TransferExportFormat, exportPassword: String?)] = []
 
     var createdDrafts: [CipherCreateInput] = []
@@ -290,14 +285,23 @@ private actor UIStubCoreService: VaultCoreServicing {
         return importSummary
     }
 
-    func exportVault(
+    func exportVaultToFile(
         accountID: String,
         masterPassword: String,
         format: TransferExportFormat,
         exportPassword: String?
-    ) async throws -> TransferExportPayload {
+    ) async throws -> TransferExportFile {
         exportCalls.append((accountID, masterPassword, format, exportPassword))
-        return exportPayload
+        let data = Data("{\"items\":[]}".utf8)
+        try data.write(to: exportFileURL)
+        return TransferExportFile(
+            fileURL: exportFileURL,
+            suggestedFileExtension: "json",
+            isEncrypted: format == .bitwardenEncryptedJSON,
+            excludedAttachmentsCount: 0,
+            excludedTrashCount: 1,
+            byteCount: data.count
+        )
     }
 
     func generatorHistory(accountID: String) async throws -> [GeneratorHistoryItem] {
@@ -643,27 +647,27 @@ struct Phase4VaultUITests {
         vm.exportMasterPassword = ""
         vm.exportEncryptionPassword = "enc"
         await #expect(throws: VaultCoreError.self) {
-            _ = try await vm.exportVault(accountID: "acct-ui-1")
+            _ = try await vm.exportVaultToFile(accountID: "acct-ui-1")
         }
         #expect(vm.exportEncryptionPassword.isEmpty)
 
         vm.exportMasterPassword = "master-password"
         vm.exportEncryptionPassword = ""
         await #expect(throws: VaultCoreError.self) {
-            _ = try await vm.exportVault(accountID: "acct-ui-1")
+            _ = try await vm.exportVaultToFile(accountID: "acct-ui-1")
         }
         #expect(vm.exportMasterPassword.isEmpty)
 
         vm.exportMasterPassword = "master-password"
         vm.exportEncryptionPassword = "file-password"
-        let payload = try await vm.exportVault(accountID: "acct-ui-1")
-        #expect(payload.suggestedFileExtension == "json")
+        let exportedFile = try await vm.exportVaultToFile(accountID: "acct-ui-1")
+        #expect(exportedFile.suggestedFileExtension == "json")
         #expect(vm.exportMasterPassword.isEmpty)
         #expect(vm.exportEncryptionPassword.isEmpty)
-        #expect(vm.lastExportPayload == payload)
+        #expect(vm.activeExportFile == exportedFile)
 
-        vm.clearExportPayload()
-        #expect(vm.lastExportPayload == nil)
+        vm.releaseExportFile()
+        #expect(vm.activeExportFile == nil)
     }
 
     // MARK: - ItemEditViewModel Validation & CipherPatch Construction

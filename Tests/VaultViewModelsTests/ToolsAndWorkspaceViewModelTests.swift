@@ -496,19 +496,23 @@ struct TransferAuditSyncSettingsViewModelTests {
 
         // Export rejects empty master password
         await #expect(throws: VaultCoreError.self) {
-            try await vm.exportVault(accountID: "acct-1")
+            try await vm.exportVaultToFile(accountID: "acct-1")
         }
 
         // Master-password-gated encrypted export clears passwords before suspension
         let gate = AsyncGate()
+        let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("test-enc-export-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
         await mock.setExportHandler { _, _, _ in
             await gate.enterAndWaitForRelease()
-            return TransferExportPayload(
-                data: Data("encrypted".utf8),
+            try Data("encrypted".utf8).write(to: tempURL)
+            return TransferExportFile(
+                fileURL: tempURL,
                 suggestedFileExtension: "json",
                 isEncrypted: true,
                 excludedAttachmentsCount: 1,
-                excludedTrashCount: 2
+                excludedTrashCount: 2,
+                byteCount: 9
             )
         }
 
@@ -516,15 +520,16 @@ struct TransferAuditSyncSettingsViewModelTests {
         vm.exportMasterPassword = "MasterPassword123!"
         vm.exportEncryptionPassword = "ExportPassword456!"
 
-        let exportTask = Task { try await vm.exportVault(accountID: "acct-1") }
+        let exportTask = Task { try await vm.exportVaultToFile(accountID: "acct-1") }
         await gate.waitUntilStarted()
         #expect(vm.exportMasterPassword == "")
         #expect(vm.exportEncryptionPassword == "")
 
         await gate.release()
-        let payload = try await exportTask.value
-        #expect(payload.isEncrypted == true)
-        #expect(vm.lastExportPayload == payload)
+        let exportedFile = try await exportTask.value
+        defer { vm.releaseExportFile(exportedFile) }
+        #expect(exportedFile.isEncrypted == true)
+        #expect(vm.activeExportFile == exportedFile)
     }
 
     @Test("SyncStatusViewModel syncs and drains passkey handoffs")
@@ -721,26 +726,30 @@ struct TransferAuditSyncSettingsViewModelTests {
         // 1. TransferViewModel clear() fences in-flight export and clears destinationFolderID
         let mock = MockVaultCoreService()
         let gate = AsyncGate()
+        let lateURL = FileManager.default.temporaryDirectory.appendingPathComponent("late-export-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: lateURL) }
         await mock.setExportHandler { _, _, _ in
             await gate.enterAndWaitForRelease()
-            return TransferExportPayload(
-                data: Data("plaintext-secret".utf8),
+            try Data("plaintext-secret".utf8).write(to: lateURL)
+            return TransferExportFile(
+                fileURL: lateURL,
                 suggestedFileExtension: "json",
                 isEncrypted: false,
                 excludedAttachmentsCount: 0,
-                excludedTrashCount: 0
+                excludedTrashCount: 0,
+                byteCount: 16
             )
         }
         let transferVM = TransferViewModel(core: mock)
         transferVM.destinationFolderID = "folder-acct-a"
         transferVM.exportMasterPassword = "MasterPassword123!"
-        let exportTask = Task { try await transferVM.exportVault(accountID: "acct-a") }
+        let exportTask = Task { try await transferVM.exportVaultToFile(accountID: "acct-a") }
         await gate.waitUntilStarted()
         transferVM.clear()
         #expect(transferVM.destinationFolderID == nil)
         await gate.release()
         _ = try? await exportTask.value
-        #expect(transferVM.lastExportPayload == nil)
+        #expect(transferVM.activeExportFile == nil)
 
         // 2. SettingsViewModel changing autoLockPolicy clears stale deadlines
         let defaults = UserDefaults(suiteName: "SettingsPolicyChange-\(UUID().uuidString)")!

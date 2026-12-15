@@ -38,7 +38,7 @@ struct V5TransferViewModelTests {
         #expect(vm.errorMessage == nil)
     }
 
-    @Test("TransferViewModel handleSceneDeactivation scrubs passwords, cancels export, and clears buffered export payload")
+    @Test("TransferViewModel handleSceneDeactivation scrubs passwords, cancels export, and releases staged export file")
     @MainActor
     func sceneDeactivationScrubsAndCancelsExport() async throws {
         let mock = MockVaultCoreService()
@@ -47,12 +47,17 @@ struct V5TransferViewModelTests {
         await mock.setExportHandler { _, _, _ in
             await started.enterAndWaitForRelease()
             try Task.checkCancellation()
-            return TransferExportPayload(
-                data: Data("plaintext-secret".utf8),
+            let id = UUID()
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("export-\(id.uuidString).json")
+            try Data("plaintext-secret".utf8).write(to: url)
+            return TransferExportFile(
+                id: id,
+                fileURL: url,
                 suggestedFileExtension: "json",
                 isEncrypted: false,
                 excludedAttachmentsCount: 0,
-                excludedTrashCount: 0
+                excludedTrashCount: 0,
+                byteCount: 16
             )
         }
 
@@ -62,7 +67,7 @@ struct V5TransferViewModelTests {
         vm.exportMasterPassword = "MasterPassword!1"
 
         let exportTask = Task {
-            try await vm.exportVault(accountID: "acct-vm-1")
+            try await vm.exportVaultToFile(accountID: "acct-vm-1")
         }
         await started.waitUntilStarted()
         #expect(vm.isExporting == true)
@@ -71,14 +76,14 @@ struct V5TransferViewModelTests {
         #expect(vm.importPassword.isEmpty)
         #expect(vm.exportMasterPassword.isEmpty)
         #expect(vm.exportEncryptionPassword.isEmpty)
-        #expect(vm.lastExportPayload == nil)
+        #expect(vm.activeExportFile == nil)
 
         await started.release()
         await #expect(throws: CancellationError.self) {
             _ = try await exportTask.value
         }
         #expect(vm.isExporting == false)
-        #expect(vm.lastExportPayload == nil)
+        #expect(vm.activeExportFile == nil)
         #expect(vm.errorMessage == nil)
     }
 }

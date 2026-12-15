@@ -148,7 +148,7 @@ actor MockVaultCoreService: VaultCoreServicing {
     var activeTOTPHandler: (@Sendable (String, Date) async throws -> [TOTPCodeSnapshot])?
     var totpCodeHandler: (@Sendable (String, String, Date) async throws -> TOTPCodeSnapshot)?
     var importHandler: (@Sendable (Data, TransferImportFormat, String?, String?) async throws -> TransferImportSummary)?
-    var exportHandler: (@Sendable (String, TransferExportFormat, String?) async throws -> TransferExportPayload)?
+    var exportHandler: (@Sendable (String, TransferExportFormat, String?) async throws -> TransferExportFile)?
     var generatorHistoryHandler: (@Sendable (String) async throws -> [GeneratorHistoryItem])?
     var recordGeneratedSecretHandler: (@Sendable (String, String) async throws -> Void)?
     var createSendHandler: (@Sendable (String, SendDraftInput, URL?) async throws -> PlaintextSend)?
@@ -255,7 +255,7 @@ actor MockVaultCoreService: VaultCoreServicing {
         importHandler = handler
     }
 
-    func setExportHandler(_ handler: (@Sendable (String, TransferExportFormat, String?) async throws -> TransferExportPayload)?) {
+    func setExportHandler(_ handler: (@Sendable (String, TransferExportFormat, String?) async throws -> TransferExportFile)?) {
         exportHandler = handler
     }
 
@@ -1228,22 +1228,28 @@ actor MockVaultCoreService: VaultCoreServicing {
         return TransferImportSummary(importedFolderCount: 0, importedCipherCount: 0, skippedCount: 0, warnings: [])
     }
 
-    func exportVault(
+    func exportVaultToFile(
         accountID: String,
         masterPassword: String,
         format: TransferExportFormat,
         exportPassword: String?
-    ) async throws -> TransferExportPayload {
+    ) async throws -> TransferExportFile {
         exportCalls.append((masterPassword, format, exportPassword))
         if let exportHandler {
             return try await exportHandler(masterPassword, format, exportPassword)
         }
-        return TransferExportPayload(
-            data: Data("{}".utf8),
+        let id = UUID()
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mock-export-\(id.uuidString.lowercased()).json")
+        try Data("{}".utf8).write(to: url)
+        return TransferExportFile(
+            id: id,
+            fileURL: url,
             suggestedFileExtension: "json",
             isEncrypted: format == .bitwardenEncryptedJSON,
             excludedAttachmentsCount: 0,
-            excludedTrashCount: 0
+            excludedTrashCount: 0,
+            byteCount: 2
         )
     }
 

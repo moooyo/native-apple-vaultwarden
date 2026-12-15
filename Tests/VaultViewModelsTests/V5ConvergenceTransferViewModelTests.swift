@@ -6,7 +6,7 @@ import VaultPrimitives
 
 @Suite("V5Convergence — Package H TransferViewModel Protected File Handoff & Cleanup")
 struct V5ConvergenceTransferViewModelTests {
-    private actor FileExportMockCore: VaultTransferServicing, TransferExportServicing {
+    private actor FileExportMockCore: VaultTransferServicing {
         var exportFileHandler: (@Sendable (String, String, TransferExportFormat, String?) async throws -> TransferExportFile)?
         var reviewHandler: (@Sendable (String, Data, TransferImportFormat, String?, String?) async throws -> TransferImportPreview)?
         var importCalls: [(accountID: String, format: TransferImportFormat, destination: String?)] = []
@@ -23,7 +23,7 @@ struct V5ConvergenceTransferViewModelTests {
             reviewHandler = handler
         }
 
-        // MARK: TransferExportServicing
+        // MARK: VaultTransferServicing
         func exportVaultToFile(
             accountID: String,
             masterPassword: String,
@@ -36,7 +36,6 @@ struct V5ConvergenceTransferViewModelTests {
             throw VaultCoreError.invalidInput("No exportFileHandler configured")
         }
 
-        // MARK: VaultTransferServicing
         func previewImport(
             accountID: String,
             data: Data,
@@ -64,11 +63,6 @@ struct V5ConvergenceTransferViewModelTests {
         ) async throws -> TransferImportSummary {
             importCalls.append((accountID, format, destinationFolderID))
             return TransferImportSummary(importedFolderCount: 1, importedCipherCount: 3)
-        }
-
-        func exportVault(accountID: String, masterPassword: String, format: TransferExportFormat,
-                         exportPassword: String?) async throws -> TransferExportPayload {
-            throw VaultCoreError.invalidInput("Expected file handoff")
         }
     }
 
@@ -103,7 +97,6 @@ struct V5ConvergenceTransferViewModelTests {
 
         let first = try await vm.exportVaultToFile(accountID: "acct-ui-1")
         #expect(vm.exportMasterPassword.isEmpty)
-        #expect(vm.lastExportPayload == nil)
         #expect(vm.activeExportFile?.id == first.id)
         #expect(FileManager.default.fileExists(atPath: first.fileURL.path))
 

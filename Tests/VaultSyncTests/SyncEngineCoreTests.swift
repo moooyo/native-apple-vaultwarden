@@ -325,8 +325,6 @@ struct SyncEngineCoreTests {
     func multiAccountIdentityCoordinatorIsolation() async {
         let spy = FakeCredentialIdentityPublisher()
         let coordinator = MultiAccountIdentityCoordinator(underlying: spy)
-        let pubA = coordinator.publisher(for: "acct-a")
-        let pubB = coordinator.publisher(for: "acct-b")
 
         let idA = PublishedCredentialIdentity(
             recordIdentifier: "rec-a",
@@ -342,11 +340,11 @@ struct SyncEngineCoreTests {
         )
 
         // Account A first sync initializes store with A.
-        await pubA.replaceAll([idA])
+        _ = await coordinator.replaceAccount("acct-a", with: [idA])
         #expect(await spy.currentStore == Set([idA]))
 
         // Account B first sync must add B incrementally without wiping A.
-        await pubB.replaceAll([idB])
+        _ = await coordinator.replaceAccount("acct-b", with: [idB])
         #expect(await spy.currentStore == Set([idA, idB]))
 
         // Signing out Account A removes only A, leaving B intact.

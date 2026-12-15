@@ -509,13 +509,7 @@ public actor AutoFillEventInbox {
                 throw SecurityBridgeError.storageUnavailable
             }
         }
-        try withAdmissionGate(accountID: event.accountID) { retired in
-            var info = stat()
-            guard lstat(retired.path, &info) != 0, errno == ENOENT else {
-                throw SecurityBridgeError.storageUnavailable
-            }
-            try writeAtomically(wireBytes, to: targetURL, in: accountDir)
-        }
+        try writeAtomically(wireBytes, to: targetURL, in: accountDir)
     }
 
     // MARK: - Read & Merge Snapshot
