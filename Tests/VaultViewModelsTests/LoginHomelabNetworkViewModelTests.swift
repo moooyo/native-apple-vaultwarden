@@ -341,11 +341,11 @@ struct LoginHomelabNetworkViewModelTests {
         let mock = MockVaultCoreService()
         let vm = LoginViewModel(core: mock, defaults: ephemeralDefaults())
 
-        #expect(vm.hasCustomNetworkConfiguration == false)
-        #expect(vm.homelabNetworkConfig.hasCustomConfiguration == false)
+        #expect(vm.homelab.hasCustomNetworkConfiguration == false)
+        #expect(vm.homelab.stagedNetworkConfig.hasCustomConfiguration == false)
 
         vm.serverURL = "https://vault.homelab.example"
-        vm.applyHomelabNetworkConfiguration(
+        vm.homelab.applyHomelabNetworkConfiguration(
             identityURL: " https://id.homelab.example ",
             apiURL: " https://api.homelab.example ",
             patch: HomelabNetworkConfigPatch(
@@ -357,10 +357,10 @@ struct LoginHomelabNetworkViewModelTests {
         )
 
         // Observable state is strictly redacted: header names only, never secret values.
-        #expect(vm.hasCustomNetworkConfiguration == true)
-        #expect(vm.customHeadersText.isEmpty)
-        #expect(vm.configuredCustomHeaderNames == ["CF-Access-Client-Id", "CF-Access-Client-Secret"])
-        #expect(vm.homelabNetworkConfig.customHeaderNames == ["CF-Access-Client-Id", "CF-Access-Client-Secret"])
+        #expect(vm.homelab.hasCustomNetworkConfiguration == true)
+        #expect(vm.homelab.customHeadersText.isEmpty)
+        #expect(vm.homelab.configuredCustomHeaderNames == ["CF-Access-Client-Id", "CF-Access-Client-Secret"])
+        #expect(vm.homelab.stagedNetworkConfig.customHeaderNames == ["CF-Access-Client-Id", "CF-Access-Client-Secret"])
 
         vm.email = "alice@homelab.example"
         vm.password = "MasterPass!2026"
@@ -381,8 +381,8 @@ struct LoginHomelabNetworkViewModelTests {
 
         // After authentication, staged sensitive credentials MUST be wiped.
         #expect(vm.password.isEmpty)
-        #expect(vm.customHeadersText.isEmpty)
-        #expect(vm.configuredCustomHeaderNames.isEmpty)
+        #expect(vm.homelab.customHeadersText.isEmpty)
+        #expect(vm.homelab.configuredCustomHeaderNames.isEmpty)
 
         // A subsequent sign-in must NOT receive the previous account's custom headers.
         vm.password = "SecondAccountPass!"
@@ -399,20 +399,20 @@ struct LoginHomelabNetworkViewModelTests {
         vm.email = "alice@homelab.example"
 
         // 1. Stage sensitive headers.
-        vm.applyHomelabNetworkConfiguration(
+        vm.homelab.applyHomelabNetworkConfiguration(
             patch: HomelabNetworkConfigPatch(
                 customHeaders: ["X-Proxy-Token": "secret-token"]
             )
         )
-        #expect(vm.configuredCustomHeaderNames == ["X-Proxy-Token"])
+        #expect(vm.homelab.configuredCustomHeaderNames == ["X-Proxy-Token"])
 
         // 2. Re-open sheet and edit only endpoints (omitting headers).
-        vm.applyHomelabNetworkConfiguration(
+        vm.homelab.applyHomelabNetworkConfiguration(
             identityURL: "https://id.homelab.example",
             apiURL: "https://api.homelab.example",
             patch: HomelabNetworkConfigPatch()
         )
-        #expect(vm.configuredCustomHeaderNames == ["X-Proxy-Token"])
+        #expect(vm.homelab.configuredCustomHeaderNames == ["X-Proxy-Token"])
 
         vm.password = "Secret!1"
         _ = await vm.submit()
@@ -422,20 +422,20 @@ struct LoginHomelabNetworkViewModelTests {
         #expect(req1.homelabConfig?.customHeaders == ["X-Proxy-Token": "secret-token"])
 
         // 3. Explicit removal of headers and endpoints clears all overrides.
-        vm.applyHomelabNetworkConfiguration(
+        vm.homelab.applyHomelabNetworkConfiguration(
             patch: HomelabNetworkConfigPatch(
                 customHeaders: ["X-Temp": "val"]
             )
         )
-        vm.applyHomelabNetworkConfiguration(
+        vm.homelab.applyHomelabNetworkConfiguration(
             identityURL: "",
             apiURL: "",
             patch: HomelabNetworkConfigPatch(
                 customHeaders: [:]
             )
         )
-        #expect(vm.hasCustomNetworkConfiguration == false)
-        #expect(vm.configuredCustomHeaderNames.isEmpty)
+        #expect(vm.homelab.hasCustomNetworkConfiguration == false)
+        #expect(vm.homelab.configuredCustomHeaderNames.isEmpty)
 
         vm.password = "Secret!2"
         _ = await vm.submit()
@@ -473,7 +473,7 @@ struct LoginHomelabNetworkViewModelTests {
         vm.serverURL = "https://vault.homelab.example"
         vm.email = "alice@homelab.example"
         vm.password = "MasterPass!2FA"
-        vm.applyHomelabNetworkConfiguration(
+        vm.homelab.applyHomelabNetworkConfiguration(
             identityURL: "https://id.homelab.example",
             apiURL: "https://api.homelab.example",
             patch: HomelabNetworkConfigPatch(
@@ -506,7 +506,7 @@ struct LoginHomelabNetworkViewModelTests {
         #expect(vm.twoFactorChallenge != nil)
 
         // Edit API endpoint before retrying Step 2: updated endpoint scope must take effect.
-        vm.apiURL = "https://api-v2.homelab.example"
+        vm.homelab.apiURL = "https://api-v2.homelab.example"
 
         // Step 3: correct 2FA code succeeds with updated endpoints + preserved headers.
         vm.twoFactorCode = "654321"
@@ -531,7 +531,7 @@ struct LoginHomelabNetworkViewModelTests {
         #expect(requests[2].rememberTwoFactor == true)
 
         // Staged secrets wiped after authentication.
-        #expect(vm.configuredCustomHeaderNames.isEmpty)
+        #expect(vm.homelab.configuredCustomHeaderNames.isEmpty)
     }
 
     @Test("Inline customHeadersText combined with custom endpoints is preserved across 2FA continuation and email resend")
@@ -551,9 +551,9 @@ struct LoginHomelabNetworkViewModelTests {
         vm.serverURL = "https://vault.homelab.example"
         vm.email = "bob@homelab.example"
         vm.password = "BobPass!123"
-        vm.identityURL = "https://id.homelab.example"
-        vm.apiURL = "https://api.homelab.example"
-        vm.customHeadersText = "X-Access-Token: secret-inline-value"
+        vm.homelab.identityURL = "https://id.homelab.example"
+        vm.homelab.apiURL = "https://api.homelab.example"
+        vm.homelab.customHeadersText = "X-Access-Token: secret-inline-value"
 
         let step1 = await vm.submit()
         guard case .twoFactorRequired = step1 else {
@@ -561,7 +561,7 @@ struct LoginHomelabNetworkViewModelTests {
             return
         }
         // Observable inline header text was cleared immediately before suspension.
-        #expect(vm.customHeadersText.isEmpty)
+        #expect(vm.homelab.customHeadersText.isEmpty)
 
         // Email resend must still carry BOTH custom endpoints and the retained inline header.
         await vm.requestEmailCode()
@@ -605,7 +605,7 @@ struct LoginHomelabNetworkViewModelTests {
         vm.serverURL = "https://vault.homelab.example"
         vm.email = "alice@homelab.example"
         vm.password = "WebAuthnPass!42"
-        vm.applyHomelabNetworkConfiguration(
+        vm.homelab.applyHomelabNetworkConfiguration(
             identityURL: "https://id.homelab.example",
             apiURL: "https://api.homelab.example",
             patch: HomelabNetworkConfigPatch(
@@ -636,7 +636,7 @@ struct LoginHomelabNetworkViewModelTests {
         #expect(lastReq.identityURL == "https://id.homelab.example")
         #expect(lastReq.apiURL == "https://api.homelab.example")
         #expect(lastReq.homelabConfig?.customHeaders == ["X-Edge": "edge-tok"])
-        #expect(vm.configuredCustomHeaderNames.isEmpty)
+        #expect(vm.homelab.configuredCustomHeaderNames.isEmpty)
     }
 
     @Test("requestPasswordHint forwards staged Homelab config and split endpoints")
@@ -647,7 +647,7 @@ struct LoginHomelabNetworkViewModelTests {
         let vm = LoginViewModel(core: proxy, defaults: ephemeralDefaults())
         vm.serverURL = "https://vault.homelab.example"
         vm.email = "alice@homelab.example"
-        vm.applyHomelabNetworkConfiguration(
+        vm.homelab.applyHomelabNetworkConfiguration(
             identityURL: "https://id.homelab.example",
             apiURL: "https://api.homelab.example",
             patch: HomelabNetworkConfigPatch(
@@ -679,7 +679,7 @@ struct LoginHomelabNetworkViewModelTests {
         let vm = LoginViewModel(core: mock, defaults: ephemeralDefaults())
         vm.serverURL = "https://server-a.example"
         vm.email = "alice@example.com"
-        vm.applyHomelabNetworkConfiguration(
+        vm.homelab.applyHomelabNetworkConfiguration(
             identityURL: "https://id-a.example",
             apiURL: "https://api-a.example",
             patch: HomelabNetworkConfigPatch(
@@ -692,34 +692,34 @@ struct LoginHomelabNetworkViewModelTests {
         let failed = await vm.submit()
         #expect(failed == nil)
         #expect(vm.password.isEmpty)
-        #expect(vm.hasCustomNetworkConfiguration == true)
-        #expect(vm.configuredCustomHeaderNames == ["X-Server-A"])
+        #expect(vm.homelab.hasCustomNetworkConfiguration == true)
+        #expect(vm.homelab.configuredCustomHeaderNames == ["X-Server-A"])
 
         // Selecting the same server (case-insensitive) preserves staged overrides.
         vm.selectRecentServer("https://SERVER-A.example")
-        #expect(vm.hasCustomNetworkConfiguration == true)
-        #expect(vm.configuredCustomHeaderNames == ["X-Server-A"])
+        #expect(vm.homelab.hasCustomNetworkConfiguration == true)
+        #expect(vm.homelab.configuredCustomHeaderNames == ["X-Server-A"])
 
         // Switching to a different server clears all overrides so Server A credentials never leak to Server B.
         vm.selectRecentServer("https://server-b.example")
         #expect(vm.serverURL == "https://server-b.example")
-        #expect(vm.hasCustomNetworkConfiguration == false)
-        #expect(vm.identityURL.isEmpty)
-        #expect(vm.apiURL.isEmpty)
-        #expect(vm.configuredCustomHeaderNames.isEmpty)
+        #expect(vm.homelab.hasCustomNetworkConfiguration == false)
+        #expect(vm.homelab.identityURL.isEmpty)
+        #expect(vm.homelab.apiURL.isEmpty)
+        #expect(vm.homelab.configuredCustomHeaderNames.isEmpty)
 
         // Re-stage and verify reset() wipes everything.
-        vm.applyHomelabNetworkConfiguration(
+        vm.homelab.applyHomelabNetworkConfiguration(
             identityURL: "https://id-b.example",
             patch: HomelabNetworkConfigPatch(
                 customHeaders: ["X-Server-B": "secret-b"]
             )
         )
-        #expect(vm.hasCustomNetworkConfiguration == true)
+        #expect(vm.homelab.hasCustomNetworkConfiguration == true)
         vm.reset()
-        #expect(vm.hasCustomNetworkConfiguration == false)
-        #expect(vm.identityURL.isEmpty)
-        #expect(vm.configuredCustomHeaderNames.isEmpty)
+        #expect(vm.homelab.hasCustomNetworkConfiguration == false)
+        #expect(vm.homelab.identityURL.isEmpty)
+        #expect(vm.homelab.configuredCustomHeaderNames.isEmpty)
     }
 
     @Test("HomelabNetworkValidation validates endpoints and custom HTTP headers")

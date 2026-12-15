@@ -179,6 +179,25 @@ public final class VaultEventDispatcher {
         }
     }
 
+    /// Returns a coalescing `AsyncStream` that yields whenever vault content for `accountID`
+    /// is invalidated (via local mutation or sync). Uses `.bufferingNewest(1)` so slow
+    /// consumers never queue redundant back-to-back reloads and cancels automatically when
+    /// the consuming SwiftUI `.task` ends.
+    public func vaultInvalidations(accountID: String) -> AsyncStream<SyncOutcome?> {
+        AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            let subscription = subscribe(accountID: accountID) { event in
+                if case .vaultContentInvalidated(_, let outcome) = event {
+                    continuation.yield(outcome)
+                }
+            }
+            continuation.onTermination = { _ in
+                Task { @MainActor in
+                    subscription.cancel()
+                }
+            }
+        }
+    }
+
     /// Publishes an event synchronously to all matching subscribers in registration order.
     public func publish(_ event: VaultDispatchedEvent) {
         let eventAccountID = event.accountID

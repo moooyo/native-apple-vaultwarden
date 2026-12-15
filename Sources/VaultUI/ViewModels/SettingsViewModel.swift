@@ -32,6 +32,18 @@ public enum AppLanguage: String, Codable, Sendable, Equatable, Hashable, CaseIte
     case system
     case english = "en"
     case simplifiedChinese = "zh-Hans"
+
+    /// Explicit `Locale` override for SwiftUI views and localized resources, or `nil` for system default.
+    public var localeOverride: Locale? {
+        switch self {
+        case .system:
+            return nil
+        case .english:
+            return Locale(identifier: "en")
+        case .simplifiedChinese:
+            return Locale(identifier: "zh-Hans")
+        }
+    }
 }
 
 /// User-selected app appearance override.
@@ -288,19 +300,6 @@ public final class SettingsViewModel {
         )
     }
 
-    // MARK: - Forwarded Sub-Model Projections
-
-    public var homelabConfig: HomelabNetworkConfig {
-        homelab.homelabConfig
-    }
-    public var isUpdatingHomelabConfig: Bool {
-        homelab.isUpdatingHomelabConfig
-    }
-    public var homelabConfigErrorMessage: String? {
-        get { homelab.homelabConfigErrorMessage }
-        set { homelab.homelabConfigErrorMessage = newValue }
-    }
-
     // MARK: - Core-Backed Security Toggles
 
     /// Loads current biometric state (from `account`), SSH agent status, and core policy preferences from `core`.
@@ -478,20 +477,6 @@ public final class SettingsViewModel {
     public func clearTransientSessionState() {
         homelab.resetLoadedConfig()
         errorMessage = nil
-    }
-
-    // MARK: - Delegated Homelab Network Configuration
-
-    public func loadHomelabConfig(accountID: String) async {
-        await homelab.loadHomelabConfig(accountID: accountID)
-    }
-
-    @discardableResult
-    public func updateHomelabConfig(
-        accountID: String,
-        patch: HomelabNetworkConfigPatch
-    ) async throws -> HomelabNetworkConfig {
-        try await homelab.updateHomelabConfig(accountID: accountID, patch: patch)
     }
 
     // MARK: - Private Helpers

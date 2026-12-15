@@ -100,15 +100,23 @@ public struct VaultFilterQuery: Equatable, Sendable {
 /// Summary-first vault list ViewModel shared across iOS and macOS.
 ///
 /// Architectural invariant: holds ONLY `[CipherSummary]`, delegating overview projections to
-/// `VaultOverviewStore` and single/bulk/folder mutations to `VaultMutationController` — NEVER
-/// holding `[PlaintextCipher]`.
+/// `VaultOverviewStore` and batching single/bulk/folder mutations through `VaultEventDispatcher` —
+/// NEVER holding `[PlaintextCipher]`.
 @MainActor
 @Observable
 public final class VaultListViewModel {
-    public typealias BulkOperationResult = VaultMutationController.BulkOperationResult
+    /// Summary of a sequential bulk mutation across multiple selected vault items.
+    public struct BulkOperationResult: Sendable, Equatable {
+        public let succeededCount: Int
+        public let failedCount: Int
+
+        public init(succeededCount: Int, failedCount: Int) {
+            self.succeededCount = succeededCount
+            self.failedCount = failedCount
+        }
+    }
 
     public let overviewStore: VaultOverviewStore
-    public let mutations: VaultMutationController
 
     public private(set) var summaries: [CipherSummary] = []
 
@@ -120,6 +128,8 @@ public final class VaultListViewModel {
     public var isMultiSelectMode: Bool = false
     public private(set) var isLoading: Bool = false
     public private(set) var isLoadingNextPage: Bool = false
+    public internal(set) var isPerformingBulkAction: Bool = false
+    public internal(set) var undoBanner: UndoBannerState?
     public private(set) var totalMatchedCount: Int = 0
     public private(set) var hasMorePages: Bool = false
     public var pageSize: Int = SummaryQueryRequest.defaultPageSize
@@ -127,10 +137,10 @@ public final class VaultListViewModel {
 
     private static let prefetchThreshold = 20
 
-    @ObservationIgnored private let listService: any VaultItemServicing
-    @ObservationIgnored private let dispatcher: VaultEventDispatcher?
+    @ObservationIgnored let listService: any VaultItemServicing
+    @ObservationIgnored let dispatcher: VaultEventDispatcher?
     @ObservationIgnored private let ownsOverviewStore: Bool
-    @ObservationIgnored private var rawSummaries: [CipherSummary] = []
+    @ObservationIgnored var rawSummaries: [CipherSummary] = []
     @ObservationIgnored private var nextCursor: SummaryPageCursor?
     @ObservationIgnored private var loadedAccountID: String?
     @ObservationIgnored private var loadedScope: VaultScope?
@@ -139,7 +149,7 @@ public final class VaultListViewModel {
     @ObservationIgnored private var searchAppliedTypeFilter: CipherType?
     @ObservationIgnored private var searchAppliedFolderFilter: String?
     @ObservationIgnored private var requestID: UInt64 = 0
-    @ObservationIgnored private var sessionGeneration: UInt64 = 0
+    @ObservationIgnored var sessionGeneration: UInt64 = 0
     @ObservationIgnored private var activeFilterReloadTask: Task<Void, Never>?
 
     public init(
@@ -156,7 +166,6 @@ public final class VaultListViewModel {
             self.overviewStore = VaultOverviewStore(core: core, dispatcher: dispatcher)
             self.ownsOverviewStore = true
         }
-        self.mutations = VaultMutationController(core: core, dispatcher: dispatcher)
     }
 
     isolated deinit {
@@ -189,11 +198,6 @@ public final class VaultListViewModel {
     public func writableCollections(for organizationID: String) -> [CollectionSummary] {
         overviewStore.writableCollections(for: organizationID)
     }
-
-    // MARK: - Mutation State (Forwarded to `mutations`)
-
-    public var isPerformingBulkAction: Bool { mutations.isPerformingBulkAction }
-    public var undoBanner: UndoBannerState? { mutations.undoBanner }
 
     // MARK: - Ergonomic Query Accessors (Forwarded to `query`)
 
@@ -535,7 +539,8 @@ public final class VaultListViewModel {
         if ownsOverviewStore {
             overviewStore.clear()
         }
-        mutations.clear()
+        undoBanner = nil
+        isPerformingBulkAction = false
         loadedAccountID = nil
         loadedScope = nil
         selectedCipherID = nil
@@ -565,306 +570,6 @@ public final class VaultListViewModel {
         selectedCipherIDs = Set(summaries.map(\.id))
     }
 
-    // MARK: - Mutation Delegation
-
-    public func toggleFavorite(accountID: String, cipherID: String) async throws {
-        errorMessage = nil
-        let knownFavorite = (rawSummaries.first(where: { $0.id == cipherID })
-            ?? overviewStore.pinnedSummaries.first(where: { $0.id == cipherID }))?.favorite
-        do {
-            try await mutations.toggleFavorite(
-                accountID: accountID,
-                cipherID: cipherID,
-                knownFavorite: knownFavorite
-            )
-            await reloadDirectlyIfUnattached(accountID: accountID)
-        } catch {
-            errorMessage = error.localizedDescription
-            throw error
-        }
-    }
-
-    @discardableResult
-    public func createFolder(accountID: String, name: String) async throws -> FolderSummary {
-        errorMessage = nil
-        do {
-            let created = try await mutations.createFolder(accountID: accountID, name: name)
-            await reloadDirectlyIfUnattached(accountID: accountID)
-            return created
-        } catch {
-            errorMessage = error.localizedDescription
-            throw error
-        }
-    }
-
-    @discardableResult
-    public func renameFolder(accountID: String, folderID: String, name: String) async throws -> FolderSummary {
-        errorMessage = nil
-        do {
-            let renamed = try await mutations.renameFolder(
-                accountID: accountID,
-                folderID: folderID,
-                name: name
-            )
-            await reloadDirectlyIfUnattached(accountID: accountID)
-            return renamed
-        } catch {
-            errorMessage = error.localizedDescription
-            throw error
-        }
-    }
-
-    public func deleteFolder(accountID: String, folderID: String) async throws {
-        errorMessage = nil
-        do {
-            try await mutations.deleteFolder(accountID: accountID, folderID: folderID)
-            if folderFilter == folderID {
-                folderFilter = nil
-            }
-            await reloadDirectlyIfUnattached(accountID: accountID)
-        } catch {
-            errorMessage = error.localizedDescription
-            throw error
-        }
-    }
-
-    public func archiveCipher(accountID: String, cipherID: String) async throws {
-        errorMessage = nil
-        do {
-            try await mutations.archiveCipher(
-                accountID: accountID,
-                cipherID: cipherID,
-                cipherName: cipherName(for: cipherID)
-            )
-            selectedCipherIDs.remove(cipherID)
-            if selectedCipherID == cipherID && query.scope == .active {
-                selectedCipherID = nil
-            }
-            await reloadDirectlyIfUnattached(accountID: accountID)
-        } catch {
-            errorMessage = error.localizedDescription
-            throw error
-        }
-    }
-
-    public func unarchiveCipher(accountID: String, cipherID: String) async throws {
-        errorMessage = nil
-        do {
-            try await mutations.unarchiveCipher(
-                accountID: accountID,
-                cipherID: cipherID,
-                cipherName: cipherName(for: cipherID)
-            )
-            selectedCipherIDs.remove(cipherID)
-            if selectedCipherID == cipherID && query.scope == .archived {
-                selectedCipherID = nil
-            }
-            await reloadDirectlyIfUnattached(accountID: accountID)
-        } catch {
-            errorMessage = error.localizedDescription
-            throw error
-        }
-    }
-
-    public func trashCipher(accountID: String, cipherID: String) async throws {
-        errorMessage = nil
-        do {
-            try await mutations.trashCipher(
-                accountID: accountID,
-                cipherID: cipherID,
-                cipherName: cipherName(for: cipherID)
-            )
-            selectedCipherIDs.remove(cipherID)
-            if selectedCipherID == cipherID && query.scope != .trashed {
-                selectedCipherID = nil
-            }
-            await reloadDirectlyIfUnattached(accountID: accountID)
-        } catch {
-            errorMessage = error.localizedDescription
-            throw error
-        }
-    }
-
-    public func restoreCipher(accountID: String, cipherID: String) async throws {
-        errorMessage = nil
-        do {
-            try await mutations.restoreCipher(
-                accountID: accountID,
-                cipherID: cipherID,
-                cipherName: cipherName(for: cipherID)
-            )
-            selectedCipherIDs.remove(cipherID)
-            if selectedCipherID == cipherID && query.scope == .trashed {
-                selectedCipherID = nil
-            }
-            await reloadDirectlyIfUnattached(accountID: accountID)
-        } catch {
-            errorMessage = error.localizedDescription
-            throw error
-        }
-    }
-
-    public func permanentlyDeleteCipher(accountID: String, cipherID: String) async throws {
-        errorMessage = nil
-        do {
-            try await mutations.permanentlyDeleteCipher(accountID: accountID, cipherID: cipherID)
-            selectedCipherIDs.remove(cipherID)
-            if selectedCipherID == cipherID {
-                selectedCipherID = nil
-            }
-            await reloadDirectlyIfUnattached(accountID: accountID)
-        } catch {
-            errorMessage = error.localizedDescription
-            throw error
-        }
-    }
-
-    @discardableResult
-    public func emptyTrash(accountID: String) async throws -> Int {
-        errorMessage = nil
-        do {
-            let deletedCount = try await mutations.emptyTrash(accountID: accountID)
-            if query.scope == .trashed {
-                selectedCipherID = nil
-                exitMultiSelectMode()
-            }
-            await reloadDirectlyIfUnattached(accountID: accountID)
-            return deletedCount
-        } catch {
-            errorMessage = error.localizedDescription
-            throw error
-        }
-    }
-
-    public func performUndo(accountID: String) async throws {
-        errorMessage = nil
-        do {
-            try await mutations.performUndo(accountID: accountID)
-            await reloadDirectlyIfUnattached(accountID: accountID)
-        } catch {
-            errorMessage = error.localizedDescription
-            throw error
-        }
-    }
-
-    public func dismissUndoBanner() {
-        mutations.dismissUndoBanner()
-    }
-
-    @discardableResult
-    public func cloneCipher(
-        accountID: String,
-        cipherID: String,
-        repromptPassword: String? = nil
-    ) async throws -> CipherSummary {
-        let capturedSession = sessionGeneration
-        errorMessage = nil
-        do {
-            let cloned = try await mutations.cloneCipher(
-                accountID: accountID,
-                cipherID: cipherID,
-                repromptPassword: repromptPassword
-            )
-            guard sessionGeneration == capturedSession else {
-                throw VaultCoreError.locked
-            }
-            if query.scope != .active
-                || query.favoritesOnly
-                || query.organizationFilter != nil
-                || query.collectionFilter != nil {
-                applyFilters(
-                    scope: .active,
-                    typeFilter: nil,
-                    folderFilter: cloned.folderID
-                )
-            }
-            if dispatcher == nil {
-                await load(accountID: accountID)
-                guard sessionGeneration == capturedSession else {
-                    throw VaultCoreError.locked
-                }
-                if summaries.contains(where: { $0.id == cloned.id }) {
-                    selectedCipherID = cloned.id
-                    selectedCipherIDs = [cloned.id]
-                }
-            } else {
-                selectedCipherID = cloned.id
-                selectedCipherIDs = [cloned.id]
-            }
-            return cloned
-        } catch {
-            if sessionGeneration == capturedSession {
-                errorMessage = error.localizedDescription
-            }
-            throw error
-        }
-    }
-
-    @discardableResult
-    public func bulkMoveToFolder(
-        accountID: String,
-        cipherIDs: Set<String>,
-        folderID: String?
-    ) async -> BulkOperationResult {
-        await finalizeBulkOperation(accountID: accountID, cipherIDs: cipherIDs) {
-            await mutations.bulkMoveToFolder(
-                accountID: accountID,
-                cipherIDs: cipherIDs,
-                folderID: folderID
-            )
-        }
-    }
-
-    @discardableResult
-    public func bulkArchive(
-        accountID: String,
-        cipherIDs: Set<String>
-    ) async -> BulkOperationResult {
-        await finalizeBulkOperation(accountID: accountID, cipherIDs: cipherIDs) {
-            await mutations.bulkArchive(accountID: accountID, cipherIDs: cipherIDs)
-        }
-    }
-
-    @discardableResult
-    public func bulkUnarchive(
-        accountID: String,
-        cipherIDs: Set<String>
-    ) async -> BulkOperationResult {
-        await finalizeBulkOperation(accountID: accountID, cipherIDs: cipherIDs) {
-            await mutations.bulkUnarchive(accountID: accountID, cipherIDs: cipherIDs)
-        }
-    }
-
-    @discardableResult
-    public func bulkTrash(
-        accountID: String,
-        cipherIDs: Set<String>
-    ) async -> BulkOperationResult {
-        await finalizeBulkOperation(accountID: accountID, cipherIDs: cipherIDs) {
-            await mutations.bulkTrash(accountID: accountID, cipherIDs: cipherIDs)
-        }
-    }
-
-    @discardableResult
-    public func bulkRestore(
-        accountID: String,
-        cipherIDs: Set<String>
-    ) async -> BulkOperationResult {
-        await finalizeBulkOperation(accountID: accountID, cipherIDs: cipherIDs) {
-            await mutations.bulkRestore(accountID: accountID, cipherIDs: cipherIDs)
-        }
-    }
-
-    @discardableResult
-    public func bulkPermanentlyDelete(
-        accountID: String,
-        cipherIDs: Set<String>
-    ) async -> BulkOperationResult {
-        await finalizeBulkOperation(accountID: accountID, cipherIDs: cipherIDs) {
-            await mutations.bulkPermanentlyDelete(accountID: accountID, cipherIDs: cipherIDs)
-        }
-    }
-
     // MARK: - Private Helpers
 
     private func handleFilterMutation() {
@@ -873,39 +578,10 @@ public final class VaultListViewModel {
         scheduleReloadQueryIfPaginated()
     }
 
-    private func reloadDirectlyIfUnattached(accountID: String) async {
+    func reloadDirectlyIfUnattached(accountID: String) async {
         if dispatcher == nil {
             await load(accountID: accountID)
         }
-    }
-
-    private func finalizeBulkOperation(
-        accountID: String,
-        cipherIDs: Set<String>,
-        perform: () async -> BulkOperationResult
-    ) async -> BulkOperationResult {
-        guard !cipherIDs.isEmpty, !mutations.isPerformingBulkAction else {
-            return BulkOperationResult(succeededCount: 0, failedCount: 0)
-        }
-        let capturedSession = sessionGeneration
-        errorMessage = nil
-        let result = await perform()
-        guard sessionGeneration == capturedSession else {
-            return result
-        }
-        if let selected = selectedCipherID, cipherIDs.contains(selected) {
-            selectedCipherID = nil
-        }
-        selectedCipherIDs.subtract(cipherIDs)
-        isMultiSelectMode = false
-        await reloadDirectlyIfUnattached(accountID: accountID)
-        guard sessionGeneration == capturedSession else {
-            return result
-        }
-        if result.failedCount > 0, let mutationError = mutations.errorMessage {
-            errorMessage = mutationError
-        }
-        return result
     }
 
     private func scheduleReloadQueryIfPaginated() {
@@ -972,7 +648,6 @@ public final class VaultListViewModel {
 
     private func resetForAccountSwitch() {
         sessionGeneration &+= 1
-        mutations.invalidateSession()
         resetListState()
         if ownsOverviewStore {
             overviewStore.clear()
@@ -990,7 +665,7 @@ public final class VaultListViewModel {
         return false
     }
 
-    private func cipherName(for cipherID: String) -> String {
+    func cipherName(for cipherID: String) -> String {
         summaries.first(where: { $0.id == cipherID })?.name
             ?? rawSummaries.first(where: { $0.id == cipherID })?.name
             ?? "Item"

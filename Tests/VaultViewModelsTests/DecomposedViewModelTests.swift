@@ -230,7 +230,7 @@ struct Phase2DecompositionViewModelTests {
         #expect(narrowedLogin.hasSameFilterPredicates(as: sortedQuery) == true)
     }
 
-    // MARK: - 4. VaultMutationController Batch Coalescing & Undo
+    // MARK: - 4. VaultListViewModel Mutation Batch Coalescing & Undo
 
     private final class EmittingArchiveItemService: VaultItemServicing, @unchecked Sendable {
         let base: MockVaultCoreService
@@ -318,8 +318,8 @@ struct Phase2DecompositionViewModelTests {
         }
     }
 
-    @Test("VaultMutationController coalesces N bulk mutations into 1 invalidation and manages undo banner")
-    func vaultMutationControllerBatchCoalescingAndUndo() async throws {
+    @Test("VaultListViewModel coalesces N bulk mutations into 1 invalidation and manages undo banner")
+    func vaultListMutationBatchCoalescingAndUndo() async throws {
         let mock = MockVaultCoreService()
         let items = (1...4).map { idx in
             MockFixtures.summary(id: "c-\(idx)", type: .login, name: "Item \(idx)")
@@ -348,12 +348,13 @@ struct Phase2DecompositionViewModelTests {
         defer { sub.cancel() }
 
         let emittingService = EmittingArchiveItemService(base: mock)
-        let controller = VaultMutationController(core: emittingService, dispatcher: dispatcher)
-        let bulkResult = await controller.bulkArchive(
+        let listModel = VaultListViewModel(core: emittingService, dispatcher: dispatcher)
+        await listModel.load(accountID: "acct-1")
+        let bulkResult = await listModel.bulkArchive(
             accountID: "acct-1",
             cipherIDs: Set(items.map(\.id))
         )
-        #expect(bulkResult == VaultMutationController.BulkOperationResult(succeededCount: 4, failedCount: 0))
+        #expect(bulkResult == VaultListViewModel.BulkOperationResult(succeededCount: 4, failedCount: 0))
 
         let receivedOne = await waitUntil { invalidationCount >= 1 }
         #expect(receivedOne)
@@ -361,15 +362,15 @@ struct Phase2DecompositionViewModelTests {
         #expect(invalidationCount == 1)
 
         // Single-item trash sets undo banner and performUndo restores it.
-        try await controller.trashCipher(accountID: "acct-1", cipherID: "c-1", cipherName: "Item 1")
-        #expect(controller.undoBanner?.kind == .trashed(cipherID: "c-1", cipherName: "Item 1"))
+        try await listModel.trashCipher(accountID: "acct-1", cipherID: "c-1")
+        #expect(listModel.undoBanner?.kind == .trashed(cipherID: "c-1", cipherName: "Item 1"))
 
-        try await controller.performUndo(accountID: "acct-1")
-        #expect(controller.undoBanner == nil)
+        try await listModel.performUndo(accountID: "acct-1")
+        #expect(listModel.undoBanner == nil)
         #expect(await mock.restoredCipherIDs == ["c-1"])
 
-        controller.dismissUndoBanner()
-        #expect(controller.undoBanner == nil)
+        listModel.dismissUndoBanner()
+        #expect(listModel.undoBanner == nil)
     }
 
     // MARK: - 5. HomelabNetworkViewModel Pre-Login & Post-Login
@@ -534,18 +535,18 @@ struct Phase2DecompositionViewModelTests {
 
         let settings = SettingsViewModel(core: mock, preferences: InMemoryPreferencesStore())
         let slowTask = Task { @MainActor in
-            await settings.loadHomelabConfig(accountID: "acct-slow")
+            await settings.homelab.loadHomelabConfig(accountID: "acct-slow")
         }
         try await Task.sleep(for: .milliseconds(20))
-        await settings.loadHomelabConfig(accountID: "acct-fast")
-        #expect(settings.homelabConfig.customHeaderNames == ["X-Fast"])
+        await settings.homelab.loadHomelabConfig(accountID: "acct-fast")
+        #expect(settings.homelab.homelabConfig.customHeaderNames == ["X-Fast"])
 
         // When the older slow load finishes, it must NOT overwrite acct-fast's config.
         await slowTask.value
-        #expect(settings.homelabConfig.customHeaderNames == ["X-Fast"])
+        #expect(settings.homelab.homelabConfig.customHeaderNames == ["X-Fast"])
 
         // Clearing transient session state must reset loaded homelab config too.
         settings.clearTransientSessionState()
-        #expect(settings.homelabConfig == HomelabNetworkConfig())
+        #expect(settings.homelab.homelabConfig == HomelabNetworkConfig())
     }
 }

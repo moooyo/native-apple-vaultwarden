@@ -41,7 +41,6 @@ public final class AppSessionViewModel {
     /// discard any decrypted views and ephemeral secrets immediately.
     public private(set) var contentGeneration: UUID = UUID()
     public var lastError: String?
-    public private(set) var vaultChangeRevision: UInt64 = 0
 
     /// Shared reactive event dispatcher driving session and vault invalidation updates.
     @ObservationIgnored public let dispatcher: VaultEventDispatcher
@@ -167,29 +166,14 @@ public final class AppSessionViewModel {
 
     private func enqueueDispatchedEvent(_ event: VaultDispatchedEvent) {
         switch event {
-        case .session, .vaultContentInvalidated:
+        case .session(let sessionEvent):
             let previous = eventQueueTask
             eventQueueTask = Task { @MainActor [weak self] in
                 await previous?.value
                 guard !Task.isCancelled, let self else { return }
-                await self.handleDispatchedEvent(event)
+                await self.handleSessionEvent(sessionEvent)
             }
-        case .sendsInvalidated, .phaseChanged, .contentGenerationRotated, .autoLockPolicyChanged:
-            break
-        }
-    }
-
-    private func handleDispatchedEvent(_ event: VaultDispatchedEvent) async {
-        switch event {
-        case .vaultContentInvalidated(let accountID, _):
-            if activeAccount?.id == accountID {
-                vaultChangeRevision &+= 1
-            }
-
-        case .session(let sessionEvent):
-            await handleSessionEvent(sessionEvent)
-
-        case .sendsInvalidated, .phaseChanged, .contentGenerationRotated, .autoLockPolicyChanged:
+        case .vaultContentInvalidated, .sendsInvalidated, .phaseChanged, .contentGenerationRotated, .autoLockPolicyChanged:
             break
         }
     }

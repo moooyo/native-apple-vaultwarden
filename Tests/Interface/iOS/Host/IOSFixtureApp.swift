@@ -584,10 +584,6 @@ private struct IOSFixtureVaultTab: View {
     @State private var isCreatingFolder: Bool = false
     @State private var newFolderName: String = ""
 
-    private var reloadKey: String {
-        "\(account.id)|\(sessionModel.vaultChangeRevision)"
-    }
-
     private var usesPadSplitLayout: Bool {
         let minSplitWidth: CGFloat = dynamicTypeSize.isAccessibilitySize ? 960 : 680
         let meetsWidth = availableWidth == 0
@@ -657,8 +653,13 @@ private struct IOSFixtureVaultTab: View {
         } action: { newWidth in
             availableWidth = newWidth
         }
-        .task(id: reloadKey) {
+        .task(id: account.id) {
+            let invalidations = sessionModel.dispatcher.vaultInvalidations(accountID: account.id)
             await reloadVaultAndCounts()
+            for await _ in invalidations {
+                guard !Task.isCancelled else { break }
+                await reloadVaultAndCounts()
+            }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if let banner = vaultListModel.undoBanner {
@@ -1027,7 +1028,7 @@ private struct IOSFixtureSearchTab: View {
 
     private var searchKey: String {
         let typePart = searchModel.typeFilter.map { String($0.rawValue) } ?? "all"
-        return "\(account.id)|\(searchModel.searchQuery)|\(typePart)|\(sessionModel.vaultChangeRevision)"
+        return "\(account.id)|\(searchModel.searchQuery)|\(typePart)"
     }
 
     var body: some View {
@@ -1096,6 +1097,17 @@ private struct IOSFixtureSearchTab: View {
                         }
                     }
                 )
+            }
+            .task(id: account.id) {
+                for await _ in sessionModel.dispatcher.vaultInvalidations(accountID: account.id) {
+                    guard !Task.isCancelled else { break }
+                    let trimmed = searchModel.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmed.isEmpty && searchModel.typeFilter == nil && !searchModel.favoritesOnly {
+                        searchModel.clear()
+                    } else {
+                        await searchModel.search(accountID: account.id)
+                    }
+                }
             }
             .task(id: searchKey) {
                 let trimmed = searchModel.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)

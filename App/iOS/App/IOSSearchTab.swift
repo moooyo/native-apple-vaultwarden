@@ -25,11 +25,10 @@ struct IOSSearchTab: View {
     @State private var chipHapticTrigger: Int = 0
     @State private var trashHapticTrigger: Int = 0
     @State private var detailReloadToken: Int = 0
-    @State private var lastLoadedSearchRevision: UInt64?
 
     private var searchKey: String {
         let typePart = searchModel.typeFilter.map { String($0.rawValue) } ?? "all"
-        return "\(account.id)|\(searchModel.searchQuery)|\(typePart)|\(searchModel.favoritesOnly)|\(searchModel.codesOnly)|\(sessionModel.vaultChangeRevision)"
+        return "\(account.id)|\(searchModel.searchQuery)|\(typePart)|\(searchModel.favoritesOnly)|\(searchModel.codesOnly)"
     }
 
     var body: some View {
@@ -65,7 +64,6 @@ struct IOSSearchTab: View {
                         }
                         Task {
                             try? await vaultListModel.trashCipher(accountID: account.id, cipherID: cipherID)
-                            await searchModel.search(accountID: account.id)
                         }
                     },
                     onArchive: {
@@ -75,31 +73,33 @@ struct IOSSearchTab: View {
                         }
                         Task {
                             try? await vaultListModel.archiveCipher(accountID: account.id, cipherID: cipherID)
-                            await searchModel.search(accountID: account.id)
                         }
                     },
                     onToggleFavorite: {
                         Task {
                             try? await vaultListModel.toggleFavorite(accountID: account.id, cipherID: cipherID)
-                            await searchModel.search(accountID: account.id)
                         }
                     }
                 )
             }
             .task(id: account.id) {
-                lastLoadedSearchRevision = sessionModel.vaultChangeRevision
+                let invalidations = sessionModel.dispatcher.vaultInvalidations(accountID: account.id)
                 await searchModel.load(accountID: account.id)
+                for await _ in invalidations {
+                    guard !Task.isCancelled else { break }
+                    let trimmed = searchModel.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmed.isEmpty && searchModel.typeFilter == nil && !searchModel.favoritesOnly && !searchModel.codesOnly {
+                        await searchModel.load(accountID: account.id)
+                    } else {
+                        await searchModel.search(accountID: account.id)
+                    }
+                }
             }
             .task(id: searchKey) {
                 onActivity()
                 let trimmed = searchModel.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty && searchModel.typeFilter == nil && !searchModel.favoritesOnly && !searchModel.codesOnly {
-                    if lastLoadedSearchRevision != sessionModel.vaultChangeRevision {
-                        lastLoadedSearchRevision = sessionModel.vaultChangeRevision
-                        await searchModel.load(accountID: account.id)
-                    } else {
-                        await searchModel.restoreCachedSnapshotIfAvailable(accountID: account.id)
-                    }
+                    await searchModel.restoreCachedSnapshotIfAvailable(accountID: account.id)
                     return
                 }
                 if !trimmed.isEmpty {
@@ -117,10 +117,6 @@ struct IOSSearchTab: View {
                     onSaved: { _ in
                         editPresentation = nil
                         detailReloadToken &+= 1
-                        Task {
-                            await searchModel.search(accountID: account.id)
-                            await vaultListModel.load(accountID: account.id)
-                        }
                     },
                     onCancel: {
                         editPresentation = nil
@@ -203,7 +199,6 @@ struct IOSSearchTab: View {
                                 trashHapticTrigger &+= 1
                                 Task {
                                     try? await vaultListModel.trashCipher(accountID: account.id, cipherID: summary.id)
-                                    await searchModel.search(accountID: account.id)
                                 }
                             } label: {
                                 Label("Trash", systemImage: "trash")
@@ -213,7 +208,6 @@ struct IOSSearchTab: View {
                                 trashHapticTrigger &+= 1
                                 Task {
                                     try? await vaultListModel.archiveCipher(accountID: account.id, cipherID: summary.id)
-                                    await searchModel.search(accountID: account.id)
                                 }
                             } label: {
                                 Label("Archive", systemImage: "archivebox")
@@ -232,7 +226,6 @@ struct IOSSearchTab: View {
                                 trashHapticTrigger &+= 1
                                 Task {
                                     try? await vaultListModel.trashCipher(accountID: account.id, cipherID: summary.id)
-                                    await searchModel.search(accountID: account.id)
                                 }
                             } label: {
                                 Label("Move to Trash", systemImage: "trash")
@@ -241,7 +234,6 @@ struct IOSSearchTab: View {
                                 trashHapticTrigger &+= 1
                                 Task {
                                     try? await vaultListModel.archiveCipher(accountID: account.id, cipherID: summary.id)
-                                    await searchModel.search(accountID: account.id)
                                 }
                             } label: {
                                 Label("Archive", systemImage: "archivebox")

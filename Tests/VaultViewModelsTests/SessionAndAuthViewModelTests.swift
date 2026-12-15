@@ -49,11 +49,17 @@ struct AppSessionViewModelTests {
         #expect(reachedUnlocked)
         let unlockedGen = vm.contentGeneration
 
-        // 3. Vault changed increments revision reactively
-        let revBefore = vm.vaultChangeRevision
+        // 3. Vault changed publishes .vaultContentInvalidated on vm.dispatcher
+        var invalidationCount = 0
+        let invalidationSub = vm.dispatcher.subscribe(accountID: "acct-1") { event in
+            if case .vaultContentInvalidated = event {
+                invalidationCount += 1
+            }
+        }
+        defer { invalidationSub.cancel() }
         await mock.emit(.vaultChanged(accountID: "acct-1"))
-        let revChanged = await waitUntil { vm.vaultChangeRevision == revBefore + 1 }
-        #expect(revChanged)
+        let invalidated = await waitUntil { invalidationCount == 1 }
+        #expect(invalidated)
 
         // 4. Lock via event stream rotates contentGeneration
         await mock.setAccountUnlocked("acct-1", isUnlocked: false)
@@ -212,8 +218,8 @@ struct LoginViewModelTests {
 
         let vm = LoginViewModel(core: mock, defaults: ephemeralDefaults())
         vm.serverURL = "https://vault.example.com"
-        vm.identityURL = "https://id.example.com"
-        vm.apiURL = "https://api.example.com"
+        vm.homelab.identityURL = "https://id.example.com"
+        vm.homelab.apiURL = "https://api.example.com"
         vm.email = "alice@example.com"
         vm.password = "SuperSecretMasterPassword!"
 
@@ -288,8 +294,8 @@ struct LoginViewModelTests {
         #expect(vm.twoFactorProvider == .authenticator)
 
         // Switch to email provider and request email verification code with custom endpoints.
-        vm.identityURL = "https://id.custom.example"
-        vm.apiURL = "https://api.custom.example"
+        vm.homelab.identityURL = "https://id.custom.example"
+        vm.homelab.apiURL = "https://api.custom.example"
         vm.twoFactorProvider = .email
         await vm.requestEmailCode()
         #expect(vm.password == "")
@@ -346,7 +352,7 @@ struct LoginViewModelTests {
         let mock = MockVaultCoreService()
         let vm = LoginViewModel(core: mock, defaults: ephemeralDefaults())
         vm.serverURL = "https://vault.example.com"
-        vm.apiURL = "https://api.example.com"
+        vm.homelab.apiURL = "https://api.example.com"
 
         // Invalid email fails locally without calling core.
         let invalidResult = await vm.requestPasswordHint(email: "not-an-email")
@@ -659,13 +665,13 @@ struct UnlockViewModelTests {
         login.serverURL = "https://vault.homelab.example"
         login.email = "alice@homelab.example"
         login.password = "SecretPassword!1"
-        login.customHeadersText = "CF-Access-Client-Id: id-123\nCF-Access-Client-Secret: sec-456"
+        login.homelab.customHeadersText = "CF-Access-Client-Id: id-123\nCF-Access-Client-Secret: sec-456"
 
         let outcome = await login.submit()
         #expect(outcome != nil)
         // Both master password and sensitive customHeadersText must be wiped immediately.
         #expect(login.password.isEmpty)
-        #expect(login.customHeadersText.isEmpty)
+        #expect(login.homelab.customHeadersText.isEmpty)
 
         let lastRequest = await mock.signInRequests.last
         #expect(lastRequest?.homelabConfig?.customHeaders?["CF-Access-Client-Id"] == "id-123")
