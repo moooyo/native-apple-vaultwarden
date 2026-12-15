@@ -576,7 +576,7 @@ extension VaultContainer {
             try await engine.run { runtime in
                 let lease = try await self.activeLease(for: accountID)
                 let (store, metadata) = try await self.ensureInMemoryIndexSynced(engine: runtime, lease: lease)
-                guard runtime.sessionActor.matchesActiveLease(lease),
+                guard runtime.matchesActiveLease(lease),
                       runtime.memoryIndexStore === store else {
                     throw VaultCoreError.locked
                 }
@@ -627,7 +627,7 @@ extension VaultContainer {
             try await engine.run { runtime in
                 let lease = try await self.activeLease(for: accountID)
                 let (store, _) = try await self.ensureInMemoryIndexSynced(engine: runtime, lease: lease)
-                guard runtime.sessionActor.matchesActiveLease(lease),
+                guard runtime.matchesActiveLease(lease),
                       runtime.memoryIndexStore === store else {
                     throw VaultCoreError.locked
                 }
@@ -675,8 +675,8 @@ extension VaultContainer {
         lease: AccountSessionLease?
     ) async {
         guard let delta,
-              let activeLease = lease ?? engine.currentSessionLease(),
-              engine.sessionActor.matchesActiveLease(activeLease) else {
+              let activeLease = lease ?? engine.currentLeaseSync(),
+              engine.matchesActiveLease(activeLease) else {
             await engine.invalidateSearchIndex()
             return
         }
@@ -926,7 +926,7 @@ extension VaultContainer {
                 // delta directly in place on `AccountRuntime` (zero CoW copy!). Otherwise install a
                 // fresh store merged from `snapshot.existingEntries` (never regressing revision).
                 return try await engine.run { runtime in
-                    guard runtime.sessionActor.matchesActiveLease(lease) else { throw VaultCoreError.locked }
+                    guard runtime.matchesActiveLease(lease) else { throw VaultCoreError.locked }
                     if let existingStore = runtime.memoryIndexStore,
                        let existingMeta = runtime.metadataCache,
                        let covered = runtime.coveredVaultRevision,

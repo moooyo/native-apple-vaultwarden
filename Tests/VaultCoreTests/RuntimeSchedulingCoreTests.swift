@@ -332,7 +332,7 @@ struct V5RuntimeSchedulingTests {
 
     @Test("AccountSessionActor pre-cancelled normal transition throws immediately without bumping epoch")
     func sessionActorPreCancelledNormalTransition() async {
-        let actor = AccountSessionActor(accountID: "acct-precancel", initialState: .locked)
+        let actor = AccountRuntime(accountID: "acct-precancel", initialState: .locked)
         let bodyRan = OSAllocatedUnfairLock<Bool>(initialState: false)
 
         let task = Task<Void, Error> {
@@ -352,7 +352,7 @@ struct V5RuntimeSchedulingTests {
     @Test("AccountSessionActor fails closed from dangling transient .locking or .unlocking states on abnormal exit")
     func sessionActorFailsClosedFromTransientStates() async {
         // 1. Dangling .locking on thrown error -> fails closed to .locked.
-        let actorLocking = AccountSessionActor(accountID: "acct-dangling-locking", initialState: .unlocked)
+        let actorLocking = AccountRuntime(accountID: "acct-dangling-locking", initialState: .unlocked)
         await #expect(throws: V5SchedulingTestError.expectedFailure(1)) {
             try await actorLocking.runSerializedTransition(priority: .lock) { _ in
                 _ = await actorLocking.setState(.locking)
@@ -362,7 +362,7 @@ struct V5RuntimeSchedulingTests {
         #expect(await actorLocking.currentState() == .locked)
 
         // 2. Dangling .unlocking from .locked on cancellation -> fails closed to .locked.
-        let actorUnlocking = AccountSessionActor(accountID: "acct-dangling-unlocking", initialState: .locked)
+        let actorUnlocking = AccountRuntime(accountID: "acct-dangling-unlocking", initialState: .locked)
         let entered = AsyncGate()
         let task = Task {
             try await actorUnlocking.runSerializedTransition { _ in
@@ -379,7 +379,7 @@ struct V5RuntimeSchedulingTests {
         #expect(await actorUnlocking.currentState() == .locked)
 
         // 3. Dangling .unlocking from .signedOut on error -> reverts to .signedOut.
-        let actorSignedOut = AccountSessionActor(accountID: "acct-dangling-signedout", initialState: .signedOut)
+        let actorSignedOut = AccountRuntime(accountID: "acct-dangling-signedout", initialState: .signedOut)
         await #expect(throws: V5SchedulingTestError.expectedFailure(2)) {
             try await actorSignedOut.runSerializedTransition { _ in
                 _ = await actorSignedOut.setState(.unlocking)
@@ -391,7 +391,7 @@ struct V5RuntimeSchedulingTests {
 
     @Test("AccountSessionActor preserves mutual exclusion, monotonic epochs, and lock finalization under mixed cancellation stress")
     func sessionActorMixedCancellationAndLockStress() async {
-        let actor = AccountSessionActor(accountID: "acct-mixed-stress", initialState: .locked)
+        let actor = AccountRuntime(accountID: "acct-mixed-stress", initialState: .locked)
 
         struct Metrics: Sendable {
             var active: Int = 0

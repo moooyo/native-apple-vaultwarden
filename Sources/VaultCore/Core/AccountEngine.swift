@@ -263,33 +263,115 @@ public actor DerivedProjectionRefresher {
     }
 }
 
+/// Cached decrypted folder, organization, and collection metadata per unlocked account.
+struct SnapshotMetadataCache: Sendable {
+    let folders: [FolderSummary]
+    let organizations: [OrganizationSummary]
+    let collections: [CollectionSummary]
+}
+
+/// Lifecycle state for a per-account session FSM hosted on `AccountRuntime`.
+public enum AccountSessionState: Sendable, Equatable {
+    case signedOut
+    case locked
+    case unlocking
+    case unlocked
+    case locking
+}
+
+/// Priority tier for serialized per-account lifecycle transitions (`.signOut > .lock > .normal`).
+public enum AccountTransitionPriority: Int, Sendable, Comparable {
+    case normal = 0
+    case lock = 1
+    case signOut = 2
+
+    public static func < (lhs: AccountTransitionPriority, rhs: AccountTransitionPriority) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+}
+
 /// Source-compatible alias preserving `AccountEngine` naming across internal callers and tests.
 public typealias AccountEngine = AccountRuntime
 
 /// Dedicated per-account execution actor owned by `VaultHub` (`VaultContainer`).
 ///
-/// Gives every signed-in account its own independent Swift concurrency executor, its own
-/// `AccountSessionActor` FSM, its own consolidated per-account FIFO gates (`localCommitGate`,
-/// `syncGate`, `handoffDrainGate`, `networkConfigGate`), its own `AccountSyncSupervisor`,
-/// `DerivedProjectionRefresher`, and all per-account handles (`SyncEngine`, `BitwardenAPIClient`,
-/// reference-backed `InMemoryVaultIndexStore`, and metadata cache).
+/// Gives every signed-in account a single unified Swift concurrency actor owning its
+/// priority-preempting session FSM (`.signOut > .lock > .normal`), monotonic `sessionEpoch`
+/// and lock-free atomic lease shadow, per-account FIFO gates (`localCommitGate`, `syncGate`,
+/// `handoffDrainGate`), `AccountSyncSupervisor`, `DerivedProjectionRefresher`, and all
+/// per-account handles (`SyncEngine`, `BitwardenAPIClient`, `InMemoryVaultIndexStore`, and
+/// metadata cache).
 ///
 /// Per-account work is scheduled independently. The writer and compute budgets are
 /// shared, so interference must be measured under concurrent workloads.
 public actor AccountRuntime {
+    public typealias State = AccountSessionState
+    public typealias TransitionPriority = AccountTransitionPriority
+
     public struct DetachedSignOutResources: Sendable {
         public let syncEngine: SyncEngine?
     }
 
+    private enum WaiterContinuation {
+        case throwing(CheckedContinuation<Void, Error>)
+        case nonThrowing(CheckedContinuation<Void, Never>)
+
+        func resumeSuccess() {
+            switch self {
+            case .throwing(let continuation): continuation.resume()
+            case .nonThrowing(let continuation): continuation.resume()
+            }
+        }
+
+        func resumeCancelled() {
+            switch self {
+            case .throwing(let continuation): continuation.resume(throwing: CancellationError())
+            case .nonThrowing(let continuation): continuation.resume()
+            }
+        }
+    }
+
+    private struct Waiter {
+        let id: UUID
+        let priority: AccountTransitionPriority
+        let sequence: UInt64
+        let cancellable: Bool
+        let continuation: WaiterContinuation
+    }
+
+    private struct AtomicSnapshot: Sendable {
+        var state: AccountSessionState
+        var lease: AccountSessionLease?
+        var epoch: UInt64
+        var hasPendingOrActiveWork: Bool
+    }
+
     public nonisolated let accountID: String
-    public nonisolated let sessionActor: AccountSessionActor
     public nonisolated let localCommitGate: VaultMutationCoordinator
     public nonisolated var mutationCoordinator: VaultMutationCoordinator { localCommitGate }
     public nonisolated let projectionRefresher: DerivedProjectionRefresher
     nonisolated let syncGate = VaultMutationCoordinator()
     nonisolated let handoffDrainGate = VaultMutationCoordinator()
-    nonisolated let networkConfigGate = VaultMutationCoordinator()
     package nonisolated let syncSupervisor = AccountSyncSupervisor()
+
+    // MARK: - Session FSM State
+
+    private var state: AccountSessionState
+    private var activeLease: AccountSessionLease?
+    private var sessionEpoch: UInt64 = 0
+
+    private var isTransitionActive = false
+    private var activePriority: AccountTransitionPriority = .normal
+    private var activeCancellable = false
+    private var activePreempted = false
+    private var activeCancellationHook: (@Sendable () -> Void)?
+
+    private var nextWaiterSequence: UInt64 = 0
+    private var waiters: [Waiter] = []
+
+    private let atomicSnapshot: OSAllocatedUnfairLock<AtomicSnapshot>
+
+    // MARK: - Per-Account Runtime Handles & Index State
 
     var autoFillAccessMode: AutoFillAccessMode?
     var apiClient: (environment: ServerEnvironment, client: BitwardenAPIClient)?
@@ -307,13 +389,320 @@ public actor AccountRuntime {
 
     public init(
         accountID: String,
-        sessionActor: AccountSessionActor? = nil,
+        initialState: AccountSessionState = .signedOut,
         mutationCoordinator: VaultMutationCoordinator = VaultMutationCoordinator()
     ) {
         self.accountID = accountID
-        self.sessionActor = sessionActor ?? AccountSessionActor(accountID: accountID)
+        self.state = initialState
+        self.atomicSnapshot = OSAllocatedUnfairLock(
+            initialState: AtomicSnapshot(
+                state: initialState,
+                lease: nil,
+                epoch: 0,
+                hasPendingOrActiveWork: false
+            )
+        )
         self.localCommitGate = mutationCoordinator
         self.projectionRefresher = DerivedProjectionRefresher(accountID: accountID)
+    }
+
+    // MARK: - O(1) Nonisolated Atomic Shadow Reads
+
+    /// Returns the currently installed session lease without hopping onto the actor executor.
+    public nonisolated func currentLeaseSync() -> AccountSessionLease? {
+        atomicSnapshot.withLock { $0.lease }
+    }
+
+    /// Returns `true` when `candidate` matches the currently active lease identity.
+    public nonisolated func matchesActiveLease(_ candidate: AccountSessionLease) -> Bool {
+        atomicSnapshot.withLock { snapshot in
+            guard let current = snapshot.lease else { return false }
+            return current.matches(candidate)
+        }
+    }
+
+    /// Returns `true` only when the account is fully signed out, holds no active lease,
+    /// and has neither an active transition nor queued/pending waiters.
+    public nonisolated func isSignedOutAndIdleSync() -> Bool {
+        atomicSnapshot.withLock { snapshot in
+            snapshot.state == .signedOut
+                && snapshot.lease == nil
+                && !snapshot.hasPendingOrActiveWork
+        }
+    }
+
+    // MARK: - Actor-Isolated State & Epoch-Fenced Lease Management
+
+    public func currentEpoch() -> UInt64 {
+        sessionEpoch
+    }
+
+    public func isCurrent(epoch: UInt64) -> Bool {
+        sessionEpoch == epoch
+    }
+
+    public func currentState() -> AccountSessionState {
+        state
+    }
+
+    @discardableResult
+    public func setState(_ state: AccountSessionState) -> UInt64 {
+        self.state = state
+        sessionEpoch &+= 1
+        switch state {
+        case .locking, .locked, .signedOut:
+            activeLease = nil
+        case .unlocking, .unlocked:
+            break
+        }
+        syncSnapshot()
+        return sessionEpoch
+    }
+
+    /// Installs `lease` strictly fenced to the caller's transition `epoch`.
+    /// Rejects stale epochs, mismatched accounts, or non-unlocking/unlocked states.
+    public func installLease(_ lease: AccountSessionLease, epoch: UInt64) throws {
+        guard sessionEpoch == epoch,
+              lease.accountID == accountID,
+              state == .unlocking || state == .unlocked else {
+            throw VaultCoreError.locked
+        }
+        activeLease = lease
+        syncSnapshot()
+    }
+
+    /// Revokes the active lease when `epoch` matches the current `sessionEpoch`.
+    public func revokeLease(epoch: UInt64) {
+        guard sessionEpoch == epoch else { return }
+        activeLease = nil
+        syncSnapshot()
+    }
+
+    // MARK: - Priority-Serialized Transitions
+
+    /// Runs `body` exclusively for this account with a freshly minted `sessionEpoch`.
+    ///
+    /// Transitions with higher priority (`.signOut > .lock > .normal`) jump ahead of lower-priority
+    /// queued waiters while preserving strict FIFO ordering within equal priority. Arriving `.lock`
+    /// and `.signOut` transitions immediately cancel an active cancellable `.normal` transition.
+    public func runSerializedTransition<T: Sendable>(
+        priority: AccountTransitionPriority = .normal,
+        cancellable: Bool? = nil,
+        _ body: @escaping @Sendable (UInt64) async throws -> T
+    ) async throws -> T {
+        let isCancellable = cancellable ?? (priority == .normal)
+        if isCancellable {
+            try Task.checkCancellation()
+        }
+
+        try await acquireSlot(priority: priority, cancellable: isCancellable)
+        defer { releaseSlot() }
+
+        if isCancellable && (activePreempted || Task.isCancelled) {
+            throw CancellationError()
+        }
+
+        let previousState = state
+        sessionEpoch &+= 1
+        let epoch = sessionEpoch
+        syncSnapshot()
+
+        do {
+            let result: T
+            if isCancellable {
+                let bodyTask = Task {
+                    try await body(epoch)
+                }
+                activeCancellationHook = { bodyTask.cancel() }
+                if activePreempted || Task.isCancelled || waiters.contains(where: { $0.priority >= .lock }) {
+                    bodyTask.cancel()
+                }
+                defer { activeCancellationHook = nil }
+                result = try await withTaskCancellationHandler {
+                    try await bodyTask.value
+                } onCancel: {
+                    bodyTask.cancel()
+                }
+            } else {
+                result = try await Task { try await body(epoch) }.value
+            }
+            finalizeTransientStateIfNeeded(previousState: previousState, failed: false)
+            return result
+        } catch {
+            finalizeTransientStateIfNeeded(previousState: previousState, failed: true)
+            throw error
+        }
+    }
+
+    /// Non-throwing, non-cancellable variant for lock/teardown transitions.
+    public func runSerializedNonThrowingTransition<T: Sendable>(
+        priority: AccountTransitionPriority = .lock,
+        _ body: @escaping @Sendable (UInt64) async -> T
+    ) async -> T {
+        await acquireNonCancellableSlot(priority: priority)
+        defer { releaseSlot() }
+
+        let previousState = state
+        sessionEpoch &+= 1
+        let epoch = sessionEpoch
+        syncSnapshot()
+
+        let result = await Task { await body(epoch) }.value
+        finalizeTransientStateIfNeeded(previousState: previousState, failed: false)
+        return result
+    }
+
+    package func debugQueuedWaiterCount() -> Int {
+        waiters.count
+    }
+
+    // MARK: - Private Slot Queue & Preemption
+
+    private func syncSnapshot() {
+        let next = AtomicSnapshot(
+            state: state,
+            lease: activeLease,
+            epoch: sessionEpoch,
+            hasPendingOrActiveWork: isTransitionActive || !waiters.isEmpty
+        )
+        atomicSnapshot.withLock { $0 = next }
+    }
+
+    private func preemptActiveNormalIfNeeded() {
+        guard isTransitionActive, activeCancellable, activePriority == .normal else { return }
+        activePreempted = true
+        activeCancellationHook?()
+    }
+
+    private func acquireNonCancellableSlot(priority: AccountTransitionPriority) async {
+        if priority >= .lock {
+            preemptActiveNormalIfNeeded()
+        }
+
+        if !isTransitionActive {
+            isTransitionActive = true
+            activePriority = priority
+            activeCancellable = false
+            activePreempted = false
+            activeCancellationHook = nil
+            syncSnapshot()
+            return
+        }
+
+        let waiterID = UUID()
+        let sequence = nextWaiterSequence
+        nextWaiterSequence &+= 1
+
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            insertWaiter(
+                Waiter(
+                    id: waiterID,
+                    priority: priority,
+                    sequence: sequence,
+                    cancellable: false,
+                    continuation: .nonThrowing(continuation)
+                )
+            )
+        }
+    }
+
+    private func acquireSlot(priority: AccountTransitionPriority, cancellable: Bool) async throws {
+        if priority >= .lock {
+            preemptActiveNormalIfNeeded()
+        }
+
+        if !isTransitionActive {
+            isTransitionActive = true
+            activePriority = priority
+            activeCancellable = cancellable
+            activePreempted = false
+            activeCancellationHook = nil
+            syncSnapshot()
+            return
+        }
+
+        if !cancellable {
+            await acquireNonCancellableSlot(priority: priority)
+            return
+        }
+
+        try Task.checkCancellation()
+        let waiterID = UUID()
+        let sequence = nextWaiterSequence
+        nextWaiterSequence &+= 1
+
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                insertWaiter(
+                    Waiter(
+                        id: waiterID,
+                        priority: priority,
+                        sequence: sequence,
+                        cancellable: true,
+                        continuation: .throwing(continuation)
+                    )
+                )
+            }
+        } onCancel: {
+            Task { [weak self] in
+                await self?.cancelWaiter(id: waiterID)
+            }
+        }
+    }
+
+    private func insertWaiter(_ waiter: Waiter) {
+        let index = waiters.firstIndex { existing in
+            if waiter.priority != existing.priority {
+                return waiter.priority > existing.priority
+            }
+            return waiter.sequence < existing.sequence
+        } ?? waiters.endIndex
+        waiters.insert(waiter, at: index)
+        syncSnapshot()
+    }
+
+    private func cancelWaiter(id: UUID) {
+        if let idx = waiters.firstIndex(where: { $0.id == id }) {
+            let waiter = waiters.remove(at: idx)
+            syncSnapshot()
+            waiter.continuation.resumeCancelled()
+        }
+    }
+
+    private func releaseSlot() {
+        activeCancellationHook = nil
+        activePreempted = false
+        if !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            activePriority = next.priority
+            activeCancellable = next.cancellable
+            syncSnapshot()
+            next.continuation.resumeSuccess()
+        } else {
+            isTransitionActive = false
+            activePriority = .normal
+            activeCancellable = false
+            syncSnapshot()
+        }
+    }
+
+    private func finalizeTransientStateIfNeeded(previousState: AccountSessionState, failed: Bool) {
+        switch state {
+        case .locking:
+            revokeLease(epoch: sessionEpoch)
+            _ = setState(.locked)
+        case .unlocking:
+            if failed {
+                revokeLease(epoch: sessionEpoch)
+                _ = setState(previousState == .signedOut ? .signedOut : .locked)
+            }
+        case .signedOut, .locked, .unlocked:
+            break
+        }
     }
 
     // MARK: - Isolated Execution Seam
@@ -388,10 +777,6 @@ public actor AccountRuntime {
         memoryIndexStore != nil
     }
 
-    nonisolated func currentSessionLease() -> AccountSessionLease? {
-        sessionActor.currentLeaseSync()
-    }
-
     func currentAutoFillAccessMode() -> AutoFillAccessMode? {
         autoFillAccessMode
     }
@@ -446,7 +831,7 @@ public actor AccountRuntime {
         committedRevision: UInt64,
         lease: AccountSessionLease
     ) -> Bool {
-        guard sessionActor.matchesActiveLease(lease),
+        guard matchesActiveLease(lease),
               let store = memoryIndexStore,
               metadataCache != nil,
               coveredVaultRevision == expectedPreviousRevision else {
@@ -464,7 +849,7 @@ public actor AccountRuntime {
         lease: AccountSessionLease,
         didFullBuild: Bool
     ) throws {
-        guard sessionActor.matchesActiveLease(lease) else { throw VaultCoreError.locked }
+        guard matchesActiveLease(lease) else { throw VaultCoreError.locked }
         memoryIndexStore = store
         coveredVaultRevision = sourceRevision
         metadataCache = metadata
@@ -509,14 +894,14 @@ public actor AccountRuntime {
     }
 
     func installSyncEngine(_ engine: SyncEngine, environment: ServerEnvironment) throws -> SyncEngine {
-        guard apiClient?.environment == environment, sessionActor.currentLeaseSync() != nil else { throw VaultCoreError.locked }
+        guard apiClient?.environment == environment, currentLeaseSync() != nil else { throw VaultCoreError.locked }
         if let current = currentSyncEngine(for: environment) { return current }
         syncEngine = (environment, engine)
         return engine
     }
 
     func installClientIfAbsent(_ candidate: BitwardenAPIClient, environment: ServerEnvironment) throws -> BitwardenAPIClient {
-        guard sessionActor.currentLeaseSync() != nil else { throw VaultCoreError.locked }
+        guard currentLeaseSync() != nil else { throw VaultCoreError.locked }
         if let current = currentAPIClient(for: environment) { return current }
         installAPIClient(candidate, environment: environment)
         return candidate

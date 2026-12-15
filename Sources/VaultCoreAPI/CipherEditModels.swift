@@ -55,7 +55,7 @@ public struct CipherEditDraft: Identifiable, Codable, Sendable, Equatable {
     public let notes: EditableSecretValue
     public let login: LoginEditDraft?
     public let card: CardEditDraft?
-    public let identity: IdentityEditDraft?
+    public let identity: PlaintextIdentity?
     public let secureNote: PlaintextSecureNote?
     public let sshKey: SSHKeyEditDraft?
     public let fields: [FieldEditDraft]
@@ -74,7 +74,7 @@ public struct CipherEditDraft: Identifiable, Codable, Sendable, Equatable {
         notes: EditableSecretValue = .empty,
         login: LoginEditDraft? = nil,
         card: CardEditDraft? = nil,
-        identity: IdentityEditDraft? = nil,
+        identity: PlaintextIdentity? = nil,
         secureNote: PlaintextSecureNote? = nil,
         sshKey: SSHKeyEditDraft? = nil,
         fields: [FieldEditDraft] = []
@@ -136,11 +136,7 @@ public struct CipherEditDraft: Identifiable, Codable, Sendable, Equatable {
             self.card = nil
         }
 
-        if let identity = cipher.identity {
-            self.identity = IdentityEditDraft(identity: identity)
-        } else {
-            self.identity = nil
-        }
+        self.identity = cipher.identity
 
         self.secureNote = cipher.secureNote
 
@@ -209,88 +205,6 @@ public struct CardEditDraft: Codable, Sendable, Equatable {
         self.expMonth = expMonth
         self.expYear = expYear
         self.code = code
-    }
-}
-
-public struct IdentityEditDraft: Codable, Sendable, Equatable {
-    public let title: String?
-    public let firstName: String?
-    public let middleName: String?
-    public let lastName: String?
-    public let address1: String?
-    public let address2: String?
-    public let address3: String?
-    public let city: String?
-    public let state: String?
-    public let postalCode: String?
-    public let country: String?
-    public let company: String?
-    public let email: String?
-    public let phone: String?
-    public let ssn: String?
-    public let username: String?
-    public let passportNumber: String?
-    public let licenseNumber: String?
-
-    public init(identity: PlaintextIdentity) {
-        self.title = identity.title
-        self.firstName = identity.firstName
-        self.middleName = identity.middleName
-        self.lastName = identity.lastName
-        self.address1 = identity.address1
-        self.address2 = identity.address2
-        self.address3 = identity.address3
-        self.city = identity.city
-        self.state = identity.state
-        self.postalCode = identity.postalCode
-        self.country = identity.country
-        self.company = identity.company
-        self.email = identity.email
-        self.phone = identity.phone
-        self.ssn = identity.ssn
-        self.username = identity.username
-        self.passportNumber = identity.passportNumber
-        self.licenseNumber = identity.licenseNumber
-    }
-
-    public init(
-        title: String? = nil,
-        firstName: String? = nil,
-        middleName: String? = nil,
-        lastName: String? = nil,
-        address1: String? = nil,
-        address2: String? = nil,
-        address3: String? = nil,
-        city: String? = nil,
-        state: String? = nil,
-        postalCode: String? = nil,
-        country: String? = nil,
-        company: String? = nil,
-        email: String? = nil,
-        phone: String? = nil,
-        ssn: String? = nil,
-        username: String? = nil,
-        passportNumber: String? = nil,
-        licenseNumber: String? = nil
-    ) {
-        self.title = title
-        self.firstName = firstName
-        self.middleName = middleName
-        self.lastName = lastName
-        self.address1 = address1
-        self.address2 = address2
-        self.address3 = address3
-        self.city = city
-        self.state = state
-        self.postalCode = postalCode
-        self.country = country
-        self.company = company
-        self.email = email
-        self.phone = phone
-        self.ssn = ssn
-        self.username = username
-        self.passportNumber = passportNumber
-        self.licenseNumber = licenseNumber
     }
 }
 
@@ -451,67 +365,6 @@ public struct CardPatch: Sendable, Equatable {
     }
 }
 
-public struct IdentityPatch: Sendable, Equatable {
-    public var title: SecretPatch<String>
-    public var firstName: SecretPatch<String>
-    public var middleName: SecretPatch<String>
-    public var lastName: SecretPatch<String>
-    public var address1: SecretPatch<String>
-    public var address2: SecretPatch<String>
-    public var address3: SecretPatch<String>
-    public var city: SecretPatch<String>
-    public var state: SecretPatch<String>
-    public var postalCode: SecretPatch<String>
-    public var country: SecretPatch<String>
-    public var company: SecretPatch<String>
-    public var email: SecretPatch<String>
-    public var phone: SecretPatch<String>
-    public var ssn: SecretPatch<String>
-    public var username: SecretPatch<String>
-    public var passportNumber: SecretPatch<String>
-    public var licenseNumber: SecretPatch<String>
-
-    public init(
-        title: SecretPatch<String> = .unchanged,
-        firstName: SecretPatch<String> = .unchanged,
-        middleName: SecretPatch<String> = .unchanged,
-        lastName: SecretPatch<String> = .unchanged,
-        address1: SecretPatch<String> = .unchanged,
-        address2: SecretPatch<String> = .unchanged,
-        address3: SecretPatch<String> = .unchanged,
-        city: SecretPatch<String> = .unchanged,
-        state: SecretPatch<String> = .unchanged,
-        postalCode: SecretPatch<String> = .unchanged,
-        country: SecretPatch<String> = .unchanged,
-        company: SecretPatch<String> = .unchanged,
-        email: SecretPatch<String> = .unchanged,
-        phone: SecretPatch<String> = .unchanged,
-        ssn: SecretPatch<String> = .unchanged,
-        username: SecretPatch<String> = .unchanged,
-        passportNumber: SecretPatch<String> = .unchanged,
-        licenseNumber: SecretPatch<String> = .unchanged
-    ) {
-        self.title = title
-        self.firstName = firstName
-        self.middleName = middleName
-        self.lastName = lastName
-        self.address1 = address1
-        self.address2 = address2
-        self.address3 = address3
-        self.city = city
-        self.state = state
-        self.postalCode = postalCode
-        self.country = country
-        self.company = company
-        self.email = email
-        self.phone = phone
-        self.ssn = ssn
-        self.username = username
-        self.passportNumber = passportNumber
-        self.licenseNumber = licenseNumber
-    }
-}
-
 public struct SSHKeyPatch: Sendable, Equatable {
     public var privateKey: SecretPatch<String>
     public var publicKey: SecretPatch<String>
@@ -562,7 +415,7 @@ public struct CipherPatch: Sendable, Equatable {
     public var notes: SecretPatch<String>
     public var login: LoginPatch?
     public var card: CardPatch?
-    public var identity: IdentityPatch?
+    public var identity: PlaintextIdentity?
     public var secureNote: PlaintextSecureNote?
     public var sshKey: SSHKeyPatch?
     public var fields: [FieldPatch]?
@@ -577,7 +430,7 @@ public struct CipherPatch: Sendable, Equatable {
         notes: SecretPatch<String> = .unchanged,
         login: LoginPatch? = nil,
         card: CardPatch? = nil,
-        identity: IdentityPatch? = nil,
+        identity: PlaintextIdentity? = nil,
         secureNote: PlaintextSecureNote? = nil,
         sshKey: SSHKeyPatch? = nil,
         fields: [FieldPatch]? = nil,
@@ -674,26 +527,7 @@ extension PlaintextCipher {
             updated.card = card
         }
 
-        if let identityPatch = patch.identity, updated.type == .identity {
-            var identity = updated.identity ?? PlaintextIdentity()
-            identity.title = Self.applySecretPatch(identityPatch.title, to: identity.title)
-            identity.firstName = Self.applySecretPatch(identityPatch.firstName, to: identity.firstName)
-            identity.middleName = Self.applySecretPatch(identityPatch.middleName, to: identity.middleName)
-            identity.lastName = Self.applySecretPatch(identityPatch.lastName, to: identity.lastName)
-            identity.address1 = Self.applySecretPatch(identityPatch.address1, to: identity.address1)
-            identity.address2 = Self.applySecretPatch(identityPatch.address2, to: identity.address2)
-            identity.address3 = Self.applySecretPatch(identityPatch.address3, to: identity.address3)
-            identity.city = Self.applySecretPatch(identityPatch.city, to: identity.city)
-            identity.state = Self.applySecretPatch(identityPatch.state, to: identity.state)
-            identity.postalCode = Self.applySecretPatch(identityPatch.postalCode, to: identity.postalCode)
-            identity.country = Self.applySecretPatch(identityPatch.country, to: identity.country)
-            identity.company = Self.applySecretPatch(identityPatch.company, to: identity.company)
-            identity.email = Self.applySecretPatch(identityPatch.email, to: identity.email)
-            identity.phone = Self.applySecretPatch(identityPatch.phone, to: identity.phone)
-            identity.ssn = Self.applySecretPatch(identityPatch.ssn, to: identity.ssn)
-            identity.username = Self.applySecretPatch(identityPatch.username, to: identity.username)
-            identity.passportNumber = Self.applySecretPatch(identityPatch.passportNumber, to: identity.passportNumber)
-            identity.licenseNumber = Self.applySecretPatch(identityPatch.licenseNumber, to: identity.licenseNumber)
+        if let identity = patch.identity, updated.type == .identity {
             updated.identity = identity
         }
 

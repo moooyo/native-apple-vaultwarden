@@ -3,6 +3,14 @@ import VaultPrimitives
 import VaultAutoFillEngine
 import VaultCoreAPI
 
+/// Thin host delegate consumed by `SSHAgentController` for policy persistence, lease lookup,
+/// and ephemeral re-lock callbacks.
+protocol SSHAgentHostDelegate: Sendable {
+    func applyCorePolicyPatch(_ patch: CorePolicyPatch) async throws -> CorePolicySnapshot
+    func currentLeaseSync(for accountID: String) -> AccountSessionLease?
+    func lock(accountID: String) async -> LockResult
+}
+
 /// Dedicated actor owning the in-process macOS SSH agent server lifecycle, configuration,
 /// approval cache cleanup, and public identity indexing (`ssh_agent_public_identity`).
 ///

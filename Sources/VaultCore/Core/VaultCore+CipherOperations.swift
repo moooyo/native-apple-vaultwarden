@@ -1014,7 +1014,7 @@ extension VaultContainer {
         let accountID = lease.accountID
         return try await withPinnedEngineIfPresent(for: accountID) { runtime in
             try await runtime.mutationCoordinator.run { [database] () async throws -> CommittedCipherDelta in
-                guard runtime.sessionActor.matchesActiveLease(lease) else { throw VaultCoreError.locked }
+                guard runtime.matchesActiveLease(lease) else { throw VaultCoreError.locked }
                 let result = try await database.inTransaction { db -> (UInt64, [CipherRow], UInt64) in
                     let prevRev = db.searchRequiredRevision(accountID: accountID)
                     for id in receipts {
@@ -1093,8 +1093,8 @@ extension VaultContainer {
         lease: AccountSessionLease? = nil
     ) async {
         _ = await sessionRegistry.withEngineIfPresentNonThrowing(for: accountID) { runtime in
-            guard let activeLease = lease ?? runtime.currentSessionLease(),
-                  runtime.sessionActor.matchesActiveLease(activeLease) else { return }
+            guard let activeLease = lease ?? runtime.currentLeaseSync(),
+                  runtime.matchesActiveLease(activeLease) else { return }
             await runtime.runNonThrowing { _ in
                 if !skipIndexPatch {
                     await self.patchSummaryCache(
@@ -1162,7 +1162,7 @@ extension VaultContainer {
         expectedLease: AccountSessionLease? = nil
     ) async {
         _ = await sessionRegistry.withEngineIfPresentNonThrowing(for: accountID) { runtime in
-            guard let lease = runtime.currentSessionLease(),
+            guard let lease = runtime.currentLeaseSync(),
                   expectedLease?.matches(lease) != false else { return }
             let handlers = self.makeProjectionHandlers(lease: lease)
             await runtime.projectionRefresher.scheduleDebounced(delay: delay, targets: targets, handlers: handlers)
@@ -1177,7 +1177,7 @@ extension VaultContainer {
         expectedLease: AccountSessionLease? = nil
     ) async {
         _ = await sessionRegistry.withEngineIfPresentNonThrowing(for: accountID) { runtime in
-            guard let lease = runtime.currentSessionLease(),
+            guard let lease = runtime.currentLeaseSync(),
                   expectedLease?.matches(lease) != false else { return }
             let handlers = self.makeProjectionHandlers(lease: lease)
             await runtime.projectionRefresher.refresh(targets: targets, handlers: handlers)

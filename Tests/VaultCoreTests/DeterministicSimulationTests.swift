@@ -113,7 +113,7 @@ struct DeterministicSimulationTests {
     func accountSessionActorPriorityPreemptionAndWaiterCancellationDST() async throws {
         // Part A: Deterministic priority ordering (.signOut > .lock > .normal) with strict FIFO per tier.
         do {
-            let actor = AccountSessionActor(accountID: "acct-prio")
+            let actor = AccountRuntime(accountID: "acct-prio")
             let blockerEntered = AsyncStream<Void>.makeStream()
             let blockerRelease = AsyncStream<Void>.makeStream()
             let order = OSAllocatedUnfairLock<[String]>(initialState: [])
@@ -127,7 +127,7 @@ struct DeterministicSimulationTests {
             }
             for await _ in blockerEntered.stream { break }
 
-            let specs: [(label: String, priority: AccountSessionActor.TransitionPriority)] = [
+            let specs: [(label: String, priority: AccountTransitionPriority)] = [
                 ("normal-1", .normal),
                 ("lock-1", .lock),
                 ("normal-2", .normal),
@@ -175,7 +175,7 @@ struct DeterministicSimulationTests {
         // Part B: Active cancellable .normal transition is immediately preempted when .lock arrives,
         // automatically rolling back .unlocking state and any transient lease.
         do {
-            let actor = AccountSessionActor(accountID: "acct-preempt", initialState: .locked)
+            let actor = AccountRuntime(accountID: "acct-preempt", initialState: .locked)
             let entered = AsyncStream<Void>.makeStream()
             let clock = ContinuousClock()
 
@@ -215,7 +215,7 @@ struct DeterministicSimulationTests {
         // Part C: Multi-seed randomized cancellation of queued .normal waiters while blocker is held.
         for seed: UInt64 in [0xD571_0001, 0xD571_0002, 0xD571_0003] {
             var rng = DeterministicRNG(seed: seed)
-            let actor = AccountSessionActor(accountID: "acct-cancel-\(seed)")
+            let actor = AccountRuntime(accountID: "acct-cancel-\(seed)")
             let entered = AsyncStream<Void>.makeStream()
             let release = AsyncStream<Void>.makeStream()
 
@@ -297,7 +297,7 @@ struct DeterministicSimulationTests {
 
                 func runSignIn() async {
                     _ = try? await registry.withEngine(for: accountID, createIfMissing: true) { engine in
-                        try await engine.sessionActor.runSerializedTransition(priority: .normal) { _ in
+                        try await engine.runSerializedTransition(priority: .normal) { _ in
                             let currentRegistered = registry.existingEngine(for: accountID)
                             oracle.withLock { o in
                                 o.activeTransitions += 1
@@ -308,7 +308,7 @@ struct DeterministicSimulationTests {
                             }
                             defer { oracle.withLock { $0.activeTransitions -= 1 } }
 
-                            let epoch = await engine.sessionActor.setState(.unlocking)
+                            let epoch = await engine.setState(.unlocking)
                             for _ in 0..<yieldCountA { await Task.yield() }
                             try Task.checkCancellation()
                             let lease = AccountSessionLease(
@@ -316,15 +316,15 @@ struct DeterministicSimulationTests {
                                 sessionID: UUID(),
                                 generation: UInt64(round + 1)
                             )
-                            try await engine.sessionActor.installLease(lease, epoch: epoch)
-                            _ = await engine.sessionActor.setState(.unlocked)
+                            try await engine.installLease(lease, epoch: epoch)
+                            _ = await engine.setState(.unlocked)
                         }
                     }
                 }
 
                 func runSignOut() async {
                     _ = try? await registry.withEngine(for: accountID, createIfMissing: true) { engine in
-                        try await engine.sessionActor.runSerializedTransition(priority: .signOut, cancellable: false) { epoch in
+                        try await engine.runSerializedTransition(priority: .signOut, cancellable: false) { epoch in
                             let currentRegistered = registry.existingEngine(for: accountID)
                             oracle.withLock { o in
                                 o.activeTransitions += 1
@@ -335,10 +335,10 @@ struct DeterministicSimulationTests {
                             }
                             defer { oracle.withLock { $0.activeTransitions -= 1 } }
 
-                            await engine.sessionActor.revokeLease(epoch: epoch)
-                            _ = await engine.sessionActor.setState(.locking)
+                            await engine.revokeLease(epoch: epoch)
+                            _ = await engine.setState(.locking)
                             for _ in 0..<yieldCountB { await Task.yield() }
-                            _ = await engine.sessionActor.setState(.signedOut)
+                            _ = await engine.setState(.signedOut)
                         }
                     }
                 }
@@ -355,9 +355,9 @@ struct DeterministicSimulationTests {
 
                 // Invariant check after each race settles:
                 if let liveEngine = registry.existingEngine(for: accountID) {
-                    let liveState = await liveEngine.sessionActor.currentState()
+                    let liveState = await liveEngine.currentState()
                     #expect(liveState == .unlocked, "Seed \(seed) round \(round): retained idle engine must be unlocked, got \(liveState)")
-                    #expect(liveEngine.sessionActor.currentLeaseSync() != nil)
+                    #expect(liveEngine.currentLeaseSync() != nil)
                 } else {
                     // Evicted cleanly: must have zero lingering entries.
                     #expect(registry.entryGeneration(for: accountID) == nil)
@@ -416,7 +416,7 @@ struct DeterministicSimulationTests {
                 #expect(dbSession?.sessionID == lease.sessionID)
                 #expect(authLease?.matches(lease) == true)
                 #expect(harness.container.hasAccountRuntime(accountID: accountID) == true)
-                #expect(await harness.container.sessionActor(for: accountID).currentState() == .unlocked)
+                #expect(await harness.container.accountEngine(for: accountID).currentState() == .unlocked)
             } else {
                 #expect(shadowLease == nil, "Round \(round): signed-out account must have nil shadow lease")
                 #expect(authLease == nil, "Round \(round): signed-out account must have nil authMiddleware lease")
@@ -518,7 +518,7 @@ struct DeterministicSimulationTests {
                 #expect(await harness.container.isAccountUnlocked(accountID: id) == false)
                 #expect(harness.container.currentLeaseSync(for: id) == nil)
                 #expect(await harness.container.authMiddleware.currentLease(accountID: id) == nil)
-                #expect(await harness.container.sessionActor(for: id).currentState() == .locked)
+                #expect(await harness.container.accountEngine(for: id).currentState() == .locked)
             }
 
             // Inspect C (whether it authenticated or was locked/preempted).
@@ -535,7 +535,7 @@ struct DeterministicSimulationTests {
                 let cKeyringGen = await harness.keyring.generation(for: cID)
                 let cShadowLease = harness.container.currentLeaseSync(for: cID)
                 let cAuthLease = await harness.container.authMiddleware.currentLease(accountID: cID)
-                let cState = await harness.container.sessionActor(for: cID).currentState()
+                let cState = await harness.container.accountEngine(for: cID).currentState()
                 let cSession = try await harness.database.session(accountID: cID)
 
                 if cUnlocked {
@@ -597,10 +597,10 @@ struct DeterministicSimulationTests {
 
         // Verify AccountEngine preserves InMemoryVaultIndex when checked against an equal lease with a different issuedAt.
         let standaloneEngine = AccountEngine(accountID: "acct-identity")
-        let unlockEpoch = await standaloneEngine.sessionActor.setState(.unlocking)
-        try await standaloneEngine.sessionActor.installLease(leaseEarly, epoch: unlockEpoch)
-        _ = await standaloneEngine.sessionActor.setState(.unlocked)
-        #expect(standaloneEngine.sessionActor.matchesActiveLease(leaseLate) == true)
+        let unlockEpoch = await standaloneEngine.setState(.unlocking)
+        try await standaloneEngine.installLease(leaseEarly, epoch: unlockEpoch)
+        _ = await standaloneEngine.setState(.unlocked)
+        #expect(standaloneEngine.matchesActiveLease(leaseLate) == true)
 
         let emptyMeta = SnapshotMetadataCache(folders: [], organizations: [], collections: [])
         try await standaloneEngine.installMemoryIndex(
@@ -615,15 +615,15 @@ struct DeterministicSimulationTests {
 
         // Verify stale epoch or locked state rejects installLease.
         await #expect(throws: VaultCoreError.locked) {
-            try await standaloneEngine.sessionActor.installLease(leaseNextGen, epoch: unlockEpoch)
+            try await standaloneEngine.installLease(leaseNextGen, epoch: unlockEpoch)
         }
-        _ = await standaloneEngine.sessionActor.setState(.locked)
-        #expect(standaloneEngine.sessionActor.currentLeaseSync() == nil)
-        let lockedEpoch = await standaloneEngine.sessionActor.currentEpoch()
+        _ = await standaloneEngine.setState(.locked)
+        #expect(standaloneEngine.currentLeaseSync() == nil)
+        let lockedEpoch = await standaloneEngine.currentEpoch()
         await #expect(throws: VaultCoreError.locked) {
-            try await standaloneEngine.sessionActor.installLease(leaseNextGen, epoch: lockedEpoch)
+            try await standaloneEngine.installLease(leaseNextGen, epoch: lockedEpoch)
         }
-        #expect(standaloneEngine.sessionActor.currentLeaseSync() == nil)
+        #expect(standaloneEngine.currentLeaseSync() == nil)
 
         // Part B: Concurrent lock() vs read/write storm never resurrects a revoked lease.
         let harness = try VaultCoreTestHarness()

@@ -944,4 +944,48 @@ struct ItemEditViewModelTests {
         #expect(await mock.patchedCiphers.last?.name == "Modified Again")
         #expect(saved.collectionIDs == ["col-2"])
     }
+
+    @Test("Identity edit draft and patch use PlaintextIdentity directly with nil-unchanged and some-replace semantics")
+    func identityEditDraftAndPatchSemantics() throws {
+        let mock = MockVaultCoreService()
+        let existing = PlaintextCipher(
+            id: "id-1",
+            type: .identity,
+            name: "Personal Profile",
+            viewPassword: false,
+            identity: PlaintextIdentity(
+                firstName: "Ada",
+                lastName: "Lovelace",
+                email: "ada@example.org",
+                ssn: "123-45-6789"
+            )
+        )
+
+        let draft = CipherEditDraft(redacting: existing, id: "id-1")
+        #expect(draft.identity == existing.identity)
+
+        // Nil identity in CipherPatch leaves existing identity untouched.
+        let unchanged = try existing.applying(CipherPatch(cipherID: "id-1", name: "Renamed Profile"))
+        #expect(unchanged.name == "Renamed Profile")
+        #expect(unchanged.identity == existing.identity)
+
+        // Editing via ItemEditViewModel replaces identity with trimmed PlaintextIdentity.
+        let vm = ItemEditViewModel(core: mock, existing: draft)
+        #expect(vm.identityFirstName == "Ada")
+        #expect(vm.identitySSN == "123-45-6789")
+        vm.identityFirstName = "  Grace  "
+        vm.identityLastName = "Hopper"
+        vm.identitySSN = "   "
+
+        let patch = try vm.buildPatch()
+        #expect(patch.identity == PlaintextIdentity(
+            firstName: "Grace",
+            lastName: "Hopper",
+            email: "ada@example.org",
+            ssn: nil
+        ))
+
+        let applied = try existing.applying(patch)
+        #expect(applied.identity == patch.identity)
+    }
 }

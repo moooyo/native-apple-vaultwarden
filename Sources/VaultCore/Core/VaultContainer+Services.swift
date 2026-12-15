@@ -4,7 +4,7 @@ import VaultAutoFillEngine
 import VaultCoreAPI
 
 /// Thin `VaultHub` (`VaultContainer`) facade routing SSH Agent and online-only Sends
-/// operations to their dedicated services via `AccountExecutionContext` and thin host delegates.
+/// operations to their dedicated services via thin lease-fenced contexts and delegates.
 extension VaultContainer {
     // MARK: - SSH Agent (`SSHAgentController`)
 
@@ -52,14 +52,36 @@ extension VaultContainer {
 
     // MARK: - Online-Only Bitwarden Sends (`SendService`)
 
+    private func withSendContext<T: Sendable>(
+        for accountID: String,
+        _ body: @Sendable (SendRequestContext) async throws -> T
+    ) async throws -> T {
+        try await withPinnedEngineIfPresent(for: accountID) { runtime in
+            try await self.requireUnlocked(accountID: accountID)
+            let lease = try await self.activeLease(for: accountID)
+            let context = SendRequestContext(
+                accountID: accountID,
+                lease: lease,
+                runtime: runtime,
+                resolveVaultBaseURL: { [self] in
+                    try await self.requireAccountRow(accountID: accountID).serverURL.flatMap(URL.init(string:))
+                },
+                resolveAPIClient: { [self] in
+                    try await self.apiClient(for: accountID)
+                }
+            )
+            return try await body(context)
+        }
+    }
+
     public func listSendSummaries(accountID: String) async throws -> [SendSummary] {
-        try await withExecutionContext(for: accountID) { context in
+        try await withSendContext(for: accountID) { context in
             try await self.sendService.listSendSummaries(context: context)
         }
     }
 
     public func sendDetail(accountID: String, sendID: String) async throws -> SendDetailView {
-        try await withExecutionContext(for: accountID) { context in
+        try await withSendContext(for: accountID) { context in
             try await self.sendService.sendDetail(context: context, sendID: sendID)
         }
     }
@@ -69,7 +91,7 @@ extension VaultContainer {
         sendID: String,
         field: SendSecretFieldKind
     ) async throws -> String {
-        try await withExecutionContext(for: accountID) { context in
+        try await withSendContext(for: accountID) { context in
             try await self.sendService.revealSendSecret(
                 context: context,
                 sendID: sendID,
@@ -79,7 +101,7 @@ extension VaultContainer {
     }
 
     public func sendEditDraft(accountID: String, sendID: String) async throws -> SendEditDraft {
-        try await withExecutionContext(for: accountID) { context in
+        try await withSendContext(for: accountID) { context in
             try await self.sendService.sendEditDraft(context: context, sendID: sendID)
         }
     }
@@ -89,7 +111,7 @@ extension VaultContainer {
         draft: SendDraftInput,
         fileURL: URL?
     ) async throws -> SendSummary {
-        let created = try await withExecutionContext(for: accountID) { context in
+        let created = try await withSendContext(for: accountID) { context in
             try await self.sendService.createSend(
                 context: context,
                 draft: draft,
@@ -105,7 +127,7 @@ extension VaultContainer {
         sendID: String,
         draft: SendDraftInput
     ) async throws -> SendSummary {
-        let updated = try await withExecutionContext(for: accountID) { context in
+        let updated = try await withSendContext(for: accountID) { context in
             try await self.sendService.updateSend(
                 context: context,
                 sendID: sendID,
@@ -120,7 +142,7 @@ extension VaultContainer {
         accountID: String,
         sendID: String
     ) async throws -> SendSummary {
-        let updated = try await withExecutionContext(for: accountID) { context in
+        let updated = try await withSendContext(for: accountID) { context in
             try await self.sendService.removeSendPassword(
                 context: context,
                 sendID: sendID
@@ -131,7 +153,7 @@ extension VaultContainer {
     }
 
     public func deleteSend(accountID: String, sendID: String) async throws {
-        try await withExecutionContext(for: accountID) { context in
+        try await withSendContext(for: accountID) { context in
             try await self.sendService.deleteSend(context: context, sendID: sendID)
         }
         emit(.sendsChanged(accountID: accountID))

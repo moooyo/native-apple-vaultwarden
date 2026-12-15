@@ -221,7 +221,7 @@ struct Phase2AccountSessionFSMTests {
 
     @Test("AccountSessionActor serializes concurrent transitions in FIFO order with strictly monotonic sessionEpoch")
     func accountSessionActorFIFOAndEpochInvalidation() async throws {
-        let actor = AccountSessionActor(accountID: "acct-fifo")
+        let actor = AccountRuntime(accountID: "acct-fifo")
         #expect(await actor.currentState() == .signedOut)
         #expect(await actor.currentEpoch() == 0)
 
@@ -386,7 +386,7 @@ struct Phase2AccountSessionFSMTests {
 
             let isUnlocked = await harness.container.isAccountUnlocked(accountID: account.id)
             let activeLease = try await harness.autoFillLease.activeLease(expectedAccountID: account.id)
-            let fsmState = await harness.container.sessionActor(for: account.id).currentState()
+            let fsmState = await harness.container.accountEngine(for: account.id).currentState()
             let lifecycleEvents = collected.withLock { events in
                 events.compactMap { event -> String? in
                     switch event {
@@ -902,7 +902,7 @@ struct Phase2AccountSessionFSMTests {
 
     @Test("AccountSessionActor atomic lease shadow enforces epoch-fenced install/revoke and idle sign-out detection")
     func accountSessionActorAtomicLeaseShadowAndEpochFencing() async throws {
-        let actor = AccountSessionActor(accountID: "acct-shadow")
+        let actor = AccountRuntime(accountID: "acct-shadow")
         #expect(actor.currentLeaseSync() == nil)
         #expect(actor.isSignedOutAndIdleSync() == true)
 

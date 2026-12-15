@@ -3,6 +3,27 @@ import VaultPrimitives
 import VaultAutoFillEngine
 import VaultCoreAPI
 
+/// Minimal lease-fenced request context for online-only `SendService` calls.
+struct SendRequestContext: Sendable {
+    let accountID: String
+    let lease: AccountSessionLease
+    let runtime: AccountRuntime
+    let resolveVaultBaseURL: @Sendable () async throws -> URL?
+    let resolveAPIClient: @Sendable () async throws -> BitwardenAPIClient
+
+    func requireActiveLease() throws {
+        guard runtime.matchesActiveLease(lease) else { throw VaultCoreError.locked }
+    }
+
+    func vaultBaseURL() async throws -> URL? {
+        try await resolveVaultBaseURL()
+    }
+
+    func apiClient() async throws -> BitwardenAPIClient {
+        try await resolveAPIClient()
+    }
+}
+
 /// Online-only Bitwarden Send service (zero SQLite dependency) with a short-lived,
 /// lease-fenced ciphertext cache that is purged on lock and sign-out.
 ///
@@ -59,10 +80,9 @@ actor SendService {
         ciphertextCache.removeAll(keepingCapacity: false)
     }
 
-    func listSendSummaries(context: AccountExecutionContext) async throws -> [SendSummary] {
-        let accountRow = try await context.accountRow()
+    func listSendSummaries(context: SendRequestContext) async throws -> [SendSummary] {
+        let vaultBaseURL = try await context.vaultBaseURL()
         let client = try await context.apiClient()
-        let vaultBaseURL = accountRow.serverURL.flatMap(URL.init(string:))
 
         let versionBeforeFetch = currentCacheVersion(for: context.accountID)
         let responses = try await fetchAllRemoteSends(
@@ -96,7 +116,7 @@ actor SendService {
     }
 
     func sendDetail(
-        context: AccountExecutionContext,
+        context: SendRequestContext,
         sendID: String
     ) async throws -> SendDetailView {
         let (response, vaultBaseURL) = try await resolveCachedOrFetchedSend(
@@ -113,7 +133,7 @@ actor SendService {
     }
 
     func revealSendSecret(
-        context: AccountExecutionContext,
+        context: SendRequestContext,
         sendID: String,
         field: SendSecretFieldKind
     ) async throws -> String {
@@ -150,7 +170,7 @@ actor SendService {
     }
 
     func sendEditDraft(
-        context: AccountExecutionContext,
+        context: SendRequestContext,
         sendID: String
     ) async throws -> SendEditDraft {
         let (response, vaultBaseURL) = try await resolveCachedOrFetchedSend(
@@ -167,7 +187,7 @@ actor SendService {
     }
 
     func createSend(
-        context: AccountExecutionContext,
+        context: SendRequestContext,
         draft: SendDraftInput,
         fileURL: URL?
     ) async throws -> SendSummary {
@@ -175,9 +195,8 @@ actor SendService {
             throw VaultCoreError.invalidInput("Send name is required.")
         }
 
-        let accountRow = try await context.accountRow()
+        let vaultBaseURL = try await context.vaultBaseURL()
         let client = try await context.apiClient()
-        let vaultBaseURL = accountRow.serverURL.flatMap(URL.init(string:))
 
         switch draft.type {
         case .text:
@@ -347,7 +366,7 @@ actor SendService {
     }
 
     func updateSend(
-        context: AccountExecutionContext,
+        context: SendRequestContext,
         sendID: String,
         draft: SendDraftInput
     ) async throws -> SendSummary {
@@ -355,9 +374,8 @@ actor SendService {
             throw VaultCoreError.invalidInput("Send name is required.")
         }
 
-        let accountRow = try await context.accountRow()
+        let vaultBaseURL = try await context.vaultBaseURL()
         let client = try await context.apiClient()
-        let vaultBaseURL = accountRow.serverURL.flatMap(URL.init(string:))
 
         let existing = try await fetchRemoteSend(
             accountID: context.accountID,
@@ -443,12 +461,11 @@ actor SendService {
     }
 
     func removeSendPassword(
-        context: AccountExecutionContext,
+        context: SendRequestContext,
         sendID: String
     ) async throws -> SendSummary {
-        let accountRow = try await context.accountRow()
+        let vaultBaseURL = try await context.vaultBaseURL()
         let client = try await context.apiClient()
-        let vaultBaseURL = accountRow.serverURL.flatMap(URL.init(string:))
 
         let updated: SendResponse
         do {
@@ -480,7 +497,7 @@ actor SendService {
     }
 
     func deleteSend(
-        context: AccountExecutionContext,
+        context: SendRequestContext,
         sendID: String
     ) async throws {
         let client = try await context.apiClient()
@@ -502,7 +519,7 @@ actor SendService {
     // MARK: - Private Cache & Decryption Helpers
 
     private func resolveCachedOrFetchedSend(
-        context: AccountExecutionContext,
+        context: SendRequestContext,
         sendID: String
     ) async throws -> (SendResponse, URL?) {
         if let cached = ciphertextCache[context.accountID],
@@ -512,9 +529,8 @@ actor SendService {
             return (response, cached.vaultBaseURL)
         }
 
-        let accountRow = try await context.accountRow()
+        let vaultBaseURL = try await context.vaultBaseURL()
         let client = try await context.apiClient()
-        let vaultBaseURL = accountRow.serverURL.flatMap(URL.init(string:))
         let response = try await fetchRemoteSend(
             accountID: context.accountID,
             sendID: sendID,
@@ -603,7 +619,7 @@ actor SendService {
         lease: AccountSessionLease,
         vaultBaseURL: URL?,
         client: BitwardenAPIClient,
-        context: AccountExecutionContext
+        context: SendRequestContext
     ) async throws -> SendResponse {
         let versionBeforeFetch = currentCacheVersion(for: accountID)
         let remote = try await fetchAllRemoteSends(

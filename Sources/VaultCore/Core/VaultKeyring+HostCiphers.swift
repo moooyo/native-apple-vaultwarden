@@ -227,6 +227,68 @@ extension VaultKeyring {
     private static let concurrentSummaryBatchThreshold = 64
     private static let maxSummaryConcurrency = 8
 
+    /// Executes a single-hop batch decryption with bounded concurrent chunking for large inputs
+    /// and a post-batch generation check to reject concurrent `lock()` races.
+    private func decryptBatch<Element: Sendable>(
+        accountID: String,
+        records: [CipherRecordInput],
+        decryptRange: @escaping @Sendable ([CipherRecordInput], Range<Int>, SummaryKeySnapshot) throws -> [Element]
+    ) async throws -> [Element] {
+        let context = try requireContext(for: accountID)
+        guard !records.isEmpty else { return [] }
+
+        let snapshot = SummaryKeySnapshot(
+            userKey: context.userKey,
+            organizationKeys: context.organizationKeys,
+            generation: context.generation
+        )
+
+        let total = records.count
+        if total < Self.concurrentSummaryBatchThreshold {
+            return try decryptRange(records, 0..<total, snapshot)
+        }
+
+        let workerCount = max(1, min(ProcessInfo.processInfo.activeProcessorCount, Self.maxSummaryConcurrency))
+        let chunkCount = min(workerCount, total)
+        let baseChunkSize = total / chunkCount
+        let remainder = total % chunkCount
+
+        let combined: [Element] = try await withThrowingTaskGroup(of: (Int, [Element]).self) { group in
+            var start = 0
+            for chunkIndex in 0..<chunkCount {
+                let length = baseChunkSize + (chunkIndex < remainder ? 1 : 0)
+                let end = start + length
+                let range = start..<end
+                start = end
+
+                group.addTask {
+                    let chunk = try decryptRange(records, range, snapshot)
+                    return (chunkIndex, chunk)
+                }
+            }
+
+            var orderedChunks = Array(repeating: [Element](), count: chunkCount)
+            var totalCount = 0
+            for try await (chunkIndex, chunk) in group {
+                orderedChunks[chunkIndex] = chunk
+                totalCount += chunk.count
+            }
+
+            var result: [Element] = []
+            result.reserveCapacity(totalCount)
+            for chunk in orderedChunks {
+                result.append(contentsOf: chunk)
+            }
+            return result
+        }
+
+        guard generation(for: accountID) == snapshot.generation else {
+            throw VaultKeyringError.locked
+        }
+
+        return combined
+    }
+
     // MARK: - High-Performance Batch Summary & Search Operations
 
     /// Decrypts ONLY UI-safe display metadata for a batch of cipher records in a single actor hop.
@@ -237,78 +299,8 @@ extension VaultKeyring {
         records: [CipherRecordInput],
         onMissingKey: MissingKeyStrategy = .placeholder()
     ) async throws -> [CipherSummary] {
-        let context = try requireContext(for: accountID)
-        let snapshot = SummaryKeySnapshot(
-            userKey: context.userKey,
-            organizationKeys: context.organizationKeys,
-            generation: context.generation
-        )
-
-        if records.count < Self.concurrentSummaryBatchThreshold {
-            return try Self.decryptSummaryRange(
-                records,
-                range: 0..<records.count,
-                snapshot: snapshot,
-                onMissingKey: onMissingKey
-            )
-        }
-
-        let summaries = try await Self.decryptSummariesConcurrently(
-            records: records,
-            snapshot: snapshot,
-            onMissingKey: onMissingKey
-        )
-
-        guard generation(for: accountID) == snapshot.generation else {
-            throw VaultKeyringError.locked
-        }
-
-        return summaries
-    }
-
-    nonisolated private static func decryptSummariesConcurrently(
-        records: [CipherRecordInput],
-        snapshot: SummaryKeySnapshot,
-        onMissingKey: MissingKeyStrategy
-    ) async throws -> [CipherSummary] {
-        let total = records.count
-        let workerCount = max(1, min(ProcessInfo.processInfo.activeProcessorCount, maxSummaryConcurrency))
-        let chunkCount = min(workerCount, total)
-        let baseChunkSize = total / chunkCount
-        let remainder = total % chunkCount
-
-        return try await withThrowingTaskGroup(of: (Int, [CipherSummary]).self) { group in
-            var start = 0
-            for chunkIndex in 0..<chunkCount {
-                let length = baseChunkSize + (chunkIndex < remainder ? 1 : 0)
-                let end = start + length
-                let range = start..<end
-                start = end
-
-                group.addTask {
-                    let chunk = try Self.decryptSummaryRange(
-                        records,
-                        range: range,
-                        snapshot: snapshot,
-                        onMissingKey: onMissingKey
-                    )
-                    return (chunkIndex, chunk)
-                }
-            }
-
-            var orderedChunks = Array(repeating: [CipherSummary](), count: chunkCount)
-            var totalSummaries = 0
-            for try await (chunkIndex, chunk) in group {
-                orderedChunks[chunkIndex] = chunk
-                totalSummaries += chunk.count
-            }
-
-            var combined: [CipherSummary] = []
-            combined.reserveCapacity(totalSummaries)
-            for chunk in orderedChunks {
-                combined.append(contentsOf: chunk)
-            }
-            return combined
+        try await decryptBatch(accountID: accountID, records: records) { records, range, snapshot in
+            try Self.decryptSummaryRange(records, range: range, snapshot: snapshot, onMissingKey: onMissingKey)
         }
     }
 
@@ -535,85 +527,17 @@ extension VaultKeyring {
         accountID: String,
         records: [CipherRecordInput]
     ) async throws -> [String: SearchDocumentCipher] {
-        let context = try requireContext(for: accountID)
-        if records.isEmpty { return [:] }
-
-        let snapshot = SummaryKeySnapshot(
-            userKey: context.userKey,
-            organizationKeys: context.organizationKeys,
-            generation: context.generation
-        )
-
-        if records.count < Self.concurrentSummaryBatchThreshold {
-            let docs = try Self.decryptSearchDocumentRange(
-                records,
-                range: 0..<records.count,
-                snapshot: snapshot
-            )
-            var result: [String: SearchDocumentCipher] = [:]
-            result.reserveCapacity(docs.count)
-            for doc in docs {
-                result[doc.id] = doc
-            }
-            return result
-        }
-
-        let documents = try await Self.decryptSearchDocumentsConcurrently(
+        let docs = try await decryptBatch(
+            accountID: accountID,
             records: records,
-            snapshot: snapshot
+            decryptRange: Self.decryptSearchDocumentRange
         )
-
-        guard generation(for: accountID) == snapshot.generation else {
-            throw VaultKeyringError.locked
+        var result: [String: SearchDocumentCipher] = [:]
+        result.reserveCapacity(docs.count)
+        for doc in docs {
+            result[doc.id] = doc
         }
-
-        return documents
-    }
-
-    nonisolated private static func decryptSearchDocumentsConcurrently(
-        records: [CipherRecordInput],
-        snapshot: SummaryKeySnapshot
-    ) async throws -> [String: SearchDocumentCipher] {
-        let total = records.count
-        let workerCount = max(1, min(ProcessInfo.processInfo.activeProcessorCount, maxSummaryConcurrency))
-        let chunkCount = min(workerCount, total)
-        let baseChunkSize = total / chunkCount
-        let remainder = total % chunkCount
-
-        return try await withThrowingTaskGroup(of: (Int, [SearchDocumentCipher]).self) { group in
-            var start = 0
-            for chunkIndex in 0..<chunkCount {
-                let length = baseChunkSize + (chunkIndex < remainder ? 1 : 0)
-                let end = start + length
-                let range = start..<end
-                start = end
-
-                group.addTask {
-                    let chunk = try Self.decryptSearchDocumentRange(
-                        records,
-                        range: range,
-                        snapshot: snapshot
-                    )
-                    return (chunkIndex, chunk)
-                }
-            }
-
-            var orderedChunks = Array(repeating: [SearchDocumentCipher](), count: chunkCount)
-            var totalCount = 0
-            for try await (chunkIndex, chunk) in group {
-                orderedChunks[chunkIndex] = chunk
-                totalCount += chunk.count
-            }
-
-            var combined: [String: SearchDocumentCipher] = [:]
-            combined.reserveCapacity(totalCount)
-            for chunk in orderedChunks {
-                for doc in chunk {
-                    combined[doc.id] = doc
-                }
-            }
-            return combined
-        }
+        return result
     }
 
     nonisolated private static func decryptSearchDocumentRange(
@@ -1179,75 +1103,11 @@ extension VaultKeyring {
         accountID: String,
         records: [CipherRecordInput]
     ) async throws -> [LoginIdentityProjection] {
-        let context = try requireContext(for: accountID)
-        let snapshot = SummaryKeySnapshot(
-            userKey: context.userKey,
-            organizationKeys: context.organizationKeys,
-            generation: context.generation
-        )
-
-        if records.count < Self.concurrentSummaryBatchThreshold {
-            return try Self.decryptIdentityProjectionRange(
-                records,
-                range: 0..<records.count,
-                snapshot: snapshot
-            )
-        }
-
-        let projections = try await Self.decryptIdentityProjectionsConcurrently(
+        try await decryptBatch(
+            accountID: accountID,
             records: records,
-            snapshot: snapshot
+            decryptRange: Self.decryptIdentityProjectionRange
         )
-
-        guard generation(for: accountID) == snapshot.generation else {
-            throw VaultKeyringError.locked
-        }
-
-        return projections
-    }
-
-    nonisolated private static func decryptIdentityProjectionsConcurrently(
-        records: [CipherRecordInput],
-        snapshot: SummaryKeySnapshot
-    ) async throws -> [LoginIdentityProjection] {
-        let total = records.count
-        let workerCount = max(1, min(ProcessInfo.processInfo.activeProcessorCount, maxSummaryConcurrency))
-        let chunkCount = min(workerCount, total)
-        let baseChunkSize = total / chunkCount
-        let remainder = total % chunkCount
-
-        return try await withThrowingTaskGroup(of: (Int, [LoginIdentityProjection]).self) { group in
-            var start = 0
-            for chunkIndex in 0..<chunkCount {
-                let length = baseChunkSize + (chunkIndex < remainder ? 1 : 0)
-                let end = start + length
-                let range = start..<end
-                start = end
-
-                group.addTask {
-                    let chunk = try Self.decryptIdentityProjectionRange(
-                        records,
-                        range: range,
-                        snapshot: snapshot
-                    )
-                    return (chunkIndex, chunk)
-                }
-            }
-
-            var orderedChunks = Array(repeating: [LoginIdentityProjection](), count: chunkCount)
-            var totalCount = 0
-            for try await (chunkIndex, chunk) in group {
-                orderedChunks[chunkIndex] = chunk
-                totalCount += chunk.count
-            }
-
-            var combined: [LoginIdentityProjection] = []
-            combined.reserveCapacity(totalCount)
-            for chunk in orderedChunks {
-                combined.append(contentsOf: chunk)
-            }
-            return combined
-        }
     }
 
     nonisolated private static func decryptIdentityProjectionRange(
@@ -1393,11 +1253,7 @@ extension VaultKeyring {
                             raw.withUnsafeMutableBytes(SecureBytes.erase)
                             defer { buffer.erase() }
                             hasValidPrivateKey = try buffer.withLiveBytes { bytes -> Bool in
-                                guard var keyDER = Self.decodeBase64OrBase64URLSecretBytes(bytes) else {
-                                    return false
-                                }
-                                defer { keyDER.withUnsafeMutableBytes(SecureBytes.erase) }
-                                return (try? CredentialKey(pkcs8Representation: keyDER)) != nil
+                                Self.isValidPKCS8PrivateKey(utf8Bytes: bytes)
                             }
                         } else {
                             hasValidPrivateKey = false
@@ -1441,12 +1297,13 @@ extension VaultKeyring {
         return projections
     }
 
-    /// Decodes canonical unpadded Base64URL or standard Base64 directly from UTF-8 bytes without
-    /// ever allocating a `Swift.String`. Caller MUST erase the returned `Data`.
-    nonisolated private static func decodeBase64OrBase64URLSecretBytes(
-        _ rawBytes: UnsafeRawBufferPointer
-    ) -> Data? {
-        guard !rawBytes.isEmpty else { return nil }
+    /// Validates a canonical unpadded Base64URL or standard Base64 PKCS#8 FIDO2 private key
+    /// directly from UTF-8 bytes without ever allocating a `Swift.String`, erasing all decoded
+    /// key material before returning.
+    nonisolated private static func isValidPKCS8PrivateKey(
+        utf8Bytes rawBytes: UnsafeRawBufferPointer
+    ) -> Bool {
+        guard !rawBytes.isEmpty else { return false }
         let bytes = rawBytes.bindMemory(to: UInt8.self)
         var start = bytes.startIndex
         var end = bytes.endIndex
@@ -1457,70 +1314,26 @@ extension VaultKeyring {
             end -= 1
         }
         let count = end - start
-        guard count > 0, let baseAddress = bytes.baseAddress else { return nil }
+        guard count > 0, let baseAddress = bytes.baseAddress else { return false }
         let trimmed = UnsafeBufferPointer(start: baseAddress.advanced(by: start), count: count)
 
-        if let decoded = Base64URL.decode(utf8: trimmed.span), !decoded.isEmpty {
-            return decoded
+        if var decoded = Base64URL.decode(utf8: trimmed.span), !decoded.isEmpty {
+            defer { decoded.withUnsafeMutableBytes(SecureBytes.erase) }
+            return (try? CredentialKey(pkcs8Representation: decoded)) != nil
         }
 
-        // Standard Base64 fallback (supports '+', '/', and '=' padding) directly over UTF-8 bytes.
-        guard count % 4 == 0 else { return nil }
-        var padding = 0
-        if trimmed[count - 1] == 0x3D { padding += 1 }
-        if trimmed[count - 2] == 0x3D { padding += 1 }
-        let outputLength = (count / 4) * 3 - padding
-        guard outputLength > 0 else { return nil }
-
-        @inline(__always)
-        func sextet(_ b: UInt8) -> UInt8 {
-            switch b {
-            case 0x41...0x5A: return b - 0x41
-            case 0x61...0x7A: return b - 0x61 + 26
-            case 0x30...0x39: return b - 0x30 + 52
-            case 0x2B: return 62 // '+'
-            case 0x2F: return 63 // '/'
-            default: return 0xFF
+        var encodedBytes = Array(trimmed)
+        defer { encodedBytes.withUnsafeMutableBytes(SecureBytes.erase) }
+        do {
+            let secretBox = try StrictBase64.decodeIntoSecretBox(encodedBytes)
+            guard !secretBox.isEmpty else { return false }
+            return secretBox.withUnsafeBytes { rawDER in
+                var keyDER = Data(rawDER)
+                defer { keyDER.withUnsafeMutableBytes(SecureBytes.erase) }
+                return (try? CredentialKey(pkcs8Representation: keyDER)) != nil
             }
+        } catch {
+            return false
         }
-
-        var out = Data(count: outputLength)
-        let ok: Bool = out.withUnsafeMutableBytes { dst in
-            var i = 0
-            var o = 0
-            let fullGroupsEnd = padding == 0 ? count : count - 4
-            while i < fullGroupsEnd {
-                let v0 = sextet(trimmed[i])
-                let v1 = sextet(trimmed[i + 1])
-                let v2 = sextet(trimmed[i + 2])
-                let v3 = sextet(trimmed[i + 3])
-                guard ((v0 | v1 | v2 | v3) & 0xC0) == 0 else { return false }
-                dst[o] = (v0 << 2) | (v1 >> 4)
-                dst[o + 1] = ((v1 & 0x0F) << 4) | (v2 >> 2)
-                dst[o + 2] = ((v2 & 0x03) << 6) | v3
-                i += 4
-                o += 3
-            }
-
-            if padding == 1 {
-                let v0 = sextet(trimmed[i])
-                let v1 = sextet(trimmed[i + 1])
-                let v2 = sextet(trimmed[i + 2])
-                guard ((v0 | v1 | v2) & 0xC0) == 0 else { return false }
-                dst[o] = (v0 << 2) | (v1 >> 4)
-                dst[o + 1] = ((v1 & 0x0F) << 4) | (v2 >> 2)
-            } else if padding == 2 {
-                let v0 = sextet(trimmed[i])
-                let v1 = sextet(trimmed[i + 1])
-                guard ((v0 | v1) & 0xC0) == 0 else { return false }
-                dst[o] = (v0 << 2) | (v1 >> 4)
-            }
-            return true
-        }
-        if !ok {
-            out.withUnsafeMutableBytes(SecureBytes.erase)
-            return nil
-        }
-        return out
     }
 }
