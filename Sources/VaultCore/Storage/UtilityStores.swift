@@ -48,8 +48,11 @@ extension VaultDatabase {
         }
     }
 
-    /// Returns distinct recently used active cipher IDs for `accountID`, most recent first.
-    public func recentItemIDs(accountID: String, limit: Int) throws -> [String] {
+    static func fetchRecentItemIDs(
+        accountID: String,
+        limit: Int,
+        prepare: (String) throws -> SQLiteStatement
+    ) throws -> [String] {
         let boundedLimit = min(max(limit, 0), 100)
         guard boundedLimit > 0 else { return [] }
         let stmt = try prepare("""
@@ -73,8 +76,23 @@ extension VaultDatabase {
         return ids
     }
 
-    /// Returns recent credential-context uses (non-empty `context`) for active ciphers.
-    public func recentCredentialUses(accountID: String) throws -> [RecentUseRow] {
+    /// Returns distinct recently used active cipher IDs for `accountID`, most recent first.
+    public nonisolated func recentItemIDs(accountID: String, limit: Int) async throws -> [String] {
+        guard limit > 0 else { return [] }
+        return try await performRead { prepare in
+            try Self.fetchRecentItemIDs(accountID: accountID, limit: limit, prepare: prepare)
+        }
+    }
+
+    @_disfavoredOverload
+    public func recentItemIDs(accountID: String, limit: Int) throws -> [String] {
+        try Self.fetchRecentItemIDs(accountID: accountID, limit: limit, prepare: prepare)
+    }
+
+    static func fetchRecentCredentialUses(
+        accountID: String,
+        prepare: (String) throws -> SQLiteStatement
+    ) throws -> [RecentUseRow] {
         let stmt = try prepare("""
         SELECT u.account_id, u.cipher_id, u.context, u.used_at
         FROM recent_use AS u
@@ -96,6 +114,18 @@ extension VaultDatabase {
             ))
         }
         return rows
+    }
+
+    /// Returns recent credential-context uses (non-empty `context`) for active ciphers.
+    public nonisolated func recentCredentialUses(accountID: String) async throws -> [RecentUseRow] {
+        try await performRead { prepare in
+            try Self.fetchRecentCredentialUses(accountID: accountID, prepare: prepare)
+        }
+    }
+
+    @_disfavoredOverload
+    public func recentCredentialUses(accountID: String) throws -> [RecentUseRow] {
+        try Self.fetchRecentCredentialUses(accountID: accountID, prepare: prepare)
     }
 
     // MARK: - Generator History
@@ -136,8 +166,10 @@ extension VaultDatabase {
         }
     }
 
-    /// Returns encrypted generator history payloads for `accountID`, newest first.
-    public func encryptedGenerationHistory(accountID: String) throws -> [String] {
+    static func fetchEncryptedGenerationHistory(
+        accountID: String,
+        prepare: (String) throws -> SQLiteStatement
+    ) throws -> [String] {
         let stmt = try prepare("""
         SELECT payload
         FROM generator_history
@@ -153,6 +185,18 @@ extension VaultDatabase {
             payloads.append(value)
         }
         return payloads
+    }
+
+    /// Returns encrypted generator history payloads for `accountID`, newest first.
+    public nonisolated func encryptedGenerationHistory(accountID: String) async throws -> [String] {
+        try await performRead { prepare in
+            try Self.fetchEncryptedGenerationHistory(accountID: accountID, prepare: prepare)
+        }
+    }
+
+    @_disfavoredOverload
+    public func encryptedGenerationHistory(accountID: String) throws -> [String] {
+        try Self.fetchEncryptedGenerationHistory(accountID: accountID, prepare: prepare)
     }
 
     /// Clears all encrypted generator history entries for `accountID`.
@@ -204,8 +248,10 @@ extension VaultDatabase {
         }
     }
 
-    /// Returns cached SSH public identities for active, eligible SSH key ciphers of `accountID`.
-    public func sshPublicIdentities(accountID: String) throws -> [SSHPublicIdentityRow] {
+    static func fetchSSHPublicIdentities(
+        accountID: String,
+        prepare: (String) throws -> SQLiteStatement
+    ) throws -> [SSHPublicIdentityRow] {
         let stmt = try prepare("""
         SELECT idx.account_id, idx.cipher_id, idx.name, idx.public_key
         FROM ssh_agent_public_identity AS idx
@@ -216,7 +262,7 @@ extension VaultDatabase {
           AND c.archived_date IS NULL
           AND c.view_password = 1
           AND c.reprompt = 0
-        ORDER BY revision_order(c.revision_date) DESC, c.id ASC;
+        ORDER BY c.revision_order_key DESC, c.id ASC;
         """)
         try stmt.bind(accountID, at: 1)
         try stmt.bind(CipherType.sshKey.rawValue, at: 2)
@@ -232,14 +278,40 @@ extension VaultDatabase {
         return rows
     }
 
+    /// Returns cached SSH public identities for active, eligible SSH key ciphers of `accountID`.
+    public nonisolated func sshPublicIdentities(accountID: String) async throws -> [SSHPublicIdentityRow] {
+        try await performRead { prepare in
+            try Self.fetchSSHPublicIdentities(accountID: accountID, prepare: prepare)
+        }
+    }
+
+    @_disfavoredOverload
+    public func sshPublicIdentities(accountID: String) throws -> [SSHPublicIdentityRow] {
+        try Self.fetchSSHPublicIdentities(accountID: accountID, prepare: prepare)
+    }
+
     // MARK: - Core Policy Preferences (`app_preference`)
 
-    /// Reads the raw JSON value stored for `key` in `app_preference`.
-    public func preferenceJSON(forKey key: String) throws -> String? {
+    static func fetchPreferenceJSON(
+        forKey key: String,
+        prepare: (String) throws -> SQLiteStatement
+    ) throws -> String? {
         let stmt = try prepare("SELECT value_json FROM app_preference WHERE key = ?1;")
         try stmt.bind(key, at: 1)
         guard try stmt.step() == .row else { return nil }
         return stmt.text(at: 0)
+    }
+
+    /// Reads the raw JSON value stored for `key` in `app_preference`.
+    public nonisolated func preferenceJSON(forKey key: String) async throws -> String? {
+        try await performRead { prepare in
+            try Self.fetchPreferenceJSON(forKey: key, prepare: prepare)
+        }
+    }
+
+    @_disfavoredOverload
+    public func preferenceJSON(forKey key: String) throws -> String? {
+        try Self.fetchPreferenceJSON(forKey: key, prepare: prepare)
     }
 
     /// Upserts a JSON-encoded preference value into `app_preference`.
@@ -263,8 +335,9 @@ extension VaultDatabase {
         }
     }
 
-    /// Returns all persisted preference key-value JSON pairs.
-    public func allPreferences() throws -> [String: String] {
+    static func fetchAllPreferences(
+        prepare: (String) throws -> SQLiteStatement
+    ) throws -> [String: String] {
         let stmt = try prepare("SELECT key, value_json FROM app_preference;")
         var result: [String: String] = [:]
         while try stmt.step() == .row {
@@ -275,10 +348,24 @@ extension VaultDatabase {
         return result
     }
 
+    /// Returns all persisted preference key-value JSON pairs.
+    public nonisolated func allPreferences() async throws -> [String: String] {
+        try await performRead { prepare in
+            try Self.fetchAllPreferences(prepare: prepare)
+        }
+    }
+
+    @_disfavoredOverload
+    public func allPreferences() throws -> [String: String] {
+        try Self.fetchAllPreferences(prepare: prepare)
+    }
+
     // MARK: - Sync State
 
-    /// Reads the sync watermark row for `accountID`.
-    public func syncState(accountID: String) throws -> SyncStateRow? {
+    static func fetchSyncState(
+        accountID: String,
+        prepare: (String) throws -> SQLiteStatement
+    ) throws -> SyncStateRow? {
         let stmt = try prepare("""
         SELECT account_id, last_revision_date, last_security_stamp, last_full_sync_at
         FROM sync_state
@@ -293,6 +380,18 @@ extension VaultDatabase {
             lastSecurityStamp: stmt.text(at: 2),
             lastFullSyncAt: stmt.text(at: 3)
         )
+    }
+
+    /// Reads the sync watermark row for `accountID`.
+    public nonisolated func syncState(accountID: String) async throws -> SyncStateRow? {
+        try await performRead { prepare in
+            try Self.fetchSyncState(accountID: accountID, prepare: prepare)
+        }
+    }
+
+    @_disfavoredOverload
+    public func syncState(accountID: String) throws -> SyncStateRow? {
+        try Self.fetchSyncState(accountID: accountID, prepare: prepare)
     }
 
     /// Upserts the sync watermark row for `state.accountID`.
@@ -359,8 +458,9 @@ extension VaultDatabase {
         }
     }
 
-    /// Loads all persisted per-account published credential identities across signed-in accounts.
-    public func loadAllPublishedCredentialIdentities() throws -> [String: Set<PublishedCredentialIdentity>] {
+    static func fetchAllPublishedCredentialIdentities(
+        prepare: (String) throws -> SQLiteStatement
+    ) throws -> [String: Set<PublishedCredentialIdentity>] {
         let stmt = try prepare("""
         SELECT account_id, payload_json
         FROM published_credential_identities;
@@ -376,6 +476,18 @@ extension VaultDatabase {
             result[accountID] = Set(items)
         }
         return result
+    }
+
+    /// Loads all persisted per-account published credential identities across signed-in accounts.
+    public nonisolated func loadAllPublishedCredentialIdentities() async throws -> [String: Set<PublishedCredentialIdentity>] {
+        try await performRead { prepare in
+            try Self.fetchAllPublishedCredentialIdentities(prepare: prepare)
+        }
+    }
+
+    @_disfavoredOverload
+    public func loadAllPublishedCredentialIdentities() throws -> [String: Set<PublishedCredentialIdentity>] {
+        try Self.fetchAllPublishedCredentialIdentities(prepare: prepare)
     }
 
     // MARK: - Persisted Equivalent Domains (`/api/sync` `DomainsResponse`)
@@ -417,8 +529,10 @@ extension VaultDatabase {
         }
     }
 
-    /// Loads the persisted equivalent-domain groups for `accountID` (empty when none synced yet).
-    public func equivalentDomains(accountID: String) throws -> [[String]] {
+    static func fetchEquivalentDomains(
+        accountID: String,
+        prepare: (String) throws -> SQLiteStatement
+    ) throws -> [[String]] {
         guard !accountID.isEmpty else { return [] }
         let stmt = try prepare("""
         SELECT domains_json
@@ -432,5 +546,18 @@ extension VaultDatabase {
             return []
         }
         return groups
+    }
+
+    /// Loads the persisted equivalent-domain groups for `accountID` (empty when none synced yet).
+    public nonisolated func equivalentDomains(accountID: String) async throws -> [[String]] {
+        guard !accountID.isEmpty else { return [] }
+        return try await performRead { prepare in
+            try Self.fetchEquivalentDomains(accountID: accountID, prepare: prepare)
+        }
+    }
+
+    @_disfavoredOverload
+    public func equivalentDomains(accountID: String) throws -> [[String]] {
+        try Self.fetchEquivalentDomains(accountID: accountID, prepare: prepare)
     }
 }

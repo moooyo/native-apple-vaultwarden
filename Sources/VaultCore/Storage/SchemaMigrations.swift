@@ -112,6 +112,7 @@ public enum SchemaMigrations {
             edit INTEGER NOT NULL DEFAULT 1,
             view_password INTEGER NOT NULL DEFAULT 1,
             revision_date TEXT NOT NULL,
+            revision_order_key TEXT NOT NULL,
             creation_date TEXT NOT NULL,
             deleted_date TEXT,
             archived_date TEXT,
@@ -128,7 +129,7 @@ public enum SchemaMigrations {
         CREATE INDEX IF NOT EXISTS idx_cipher_folder
             ON cipher(account_id, folder_id);
         CREATE INDEX IF NOT EXISTS idx_cipher_scope
-            ON cipher(account_id, deleted_date, archived_date, revision_date DESC);
+            ON cipher(account_id, deleted_date, archived_date, revision_order_key DESC, id ASC);
         CREATE INDEX IF NOT EXISTS idx_cipher_organization
             ON cipher(account_id, organization_id);
 
@@ -137,12 +138,15 @@ public enum SchemaMigrations {
             account_id TEXT NOT NULL,
             enc_name TEXT,
             revision_date TEXT NOT NULL,
+            revision_order_key TEXT NOT NULL,
             PRIMARY KEY(account_id, id),
             FOREIGN KEY(account_id) REFERENCES account(id) ON DELETE CASCADE
         );
 
         CREATE INDEX IF NOT EXISTS idx_folder_account
             ON folder(account_id);
+        CREATE INDEX IF NOT EXISTS idx_folder_order
+            ON folder(account_id, revision_order_key DESC, id ASC);
 
         CREATE TABLE IF NOT EXISTS organization (
             id TEXT NOT NULL,

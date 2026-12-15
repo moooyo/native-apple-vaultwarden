@@ -1,3 +1,4 @@
+import Dispatch
 import Foundation
 import os
 import SQLCipher
@@ -23,9 +24,21 @@ public enum DatabaseOpenMode: Sendable, Equatable {
 }
 
 /// Serialized actor encapsulating a SQLCipher-encrypted local vault database.
+///
+/// The writer actor runs on a dedicated non-cooperative `DispatchSerialQueue` (`writerQueue`)
+/// so all SQLCipher C calls, WAL checkpoints, `PRAGMA synchronous = FULL`, and `busy_timeout`
+/// waits stay completely off Swift's cooperative thread pool. Pure reads on file-backed
+/// `.readWrite` WAL databases bypass the writer actor via `SQLiteReadPool`.
 public actor VaultDatabase {
     public let databaseURL: URL
     public let mode: DatabaseOpenMode
+
+    private let writerQueue: DispatchSerialQueue
+    private nonisolated let readPool: SQLiteReadPool?
+
+    public nonisolated var unownedExecutor: UnownedSerialExecutor {
+        writerQueue.asUnownedSerialExecutor()
+    }
 
     private nonisolated(unsafe) var db: OpaquePointer?
     private nonisolated(unsafe) var statementCache: SQLiteStatementCache?
@@ -34,6 +47,9 @@ public actor VaultDatabase {
     private let resolvedDatabasePath: String
     var isInTransaction: Bool = false
     private var savepointDepth: Int = 0
+    private var isSuspending: Bool = false
+    private var lifecycleInFlight: Bool = false
+    private var lifecycleWaiters: [CheckedContinuation<Void, Never>] = []
     // Scoped to the outer transaction, including nested repository calls.
     var transactionRevisions: [String: UInt64] = [:]
     var transactionSearchRevisions: [String: UInt64] = [:]
@@ -42,8 +58,12 @@ public actor VaultDatabase {
     private nonisolated let committedRevisions = OSAllocatedUnfairLock<[String: UInt64]>(initialState: [:])
     private nonisolated let committedSearchRevisions = OSAllocatedUnfairLock<[String: UInt64]>(initialState: [:])
 
-    nonisolated func committedRevision(accountID: String) async throws -> UInt64 {
+    nonisolated func committedRevisionSync(accountID: String) -> UInt64 {
         committedRevisions.withLock { $0[accountID] ?? 0 }
+    }
+
+    nonisolated func committedRevision(accountID: String) async throws -> UInt64 {
+        committedRevisionSync(accountID: accountID)
     }
 
     nonisolated func committedSearchRevision(accountID: String) async throws -> UInt64 {
@@ -93,7 +113,7 @@ public actor VaultDatabase {
 
     /// Returns `true` when the underlying SQLCipher connection is currently open.
     public var isOpen: Bool {
-        db != nil
+        db != nil && !isSuspending
     }
 
     /// Returns `true` when this database uses `:memory:` storage.
@@ -101,8 +121,28 @@ public actor VaultDatabase {
         isInMemory
     }
 
+    /// Debug snapshot of the WAL read connection pool (`nil` for `:memory:` or `.readOnly` databases).
+    nonisolated func debugReadPoolSnapshot() -> SQLiteReadPool.DebugSnapshot? {
+        readPool?.debugSnapshot()
+    }
+
+    /// Executes a raw read closure on the WAL `SQLiteReadPool` when available (used by tests to
+    /// hold a reader slot deterministically without touching the writer actor).
+    nonisolated func debugWithReader<T: Sendable>(
+        _ body: @escaping @Sendable (ReaderConnection) throws -> T
+    ) async throws -> T {
+        guard let readPool else {
+            throw VaultStorageError.readOnlyDatabase
+        }
+        return try await readPool.withReader(body)
+    }
+
     /// Opens the SQLCipher database at `databaseURL` with `passphrase` and `mode`.
     public init(databaseURL: URL, passphrase: Data, mode: DatabaseOpenMode = .readWrite) throws {
+        self.writerQueue = DispatchSerialQueue(
+            label: "dev.moooyo.openvault.db.writer",
+            qos: .userInitiated
+        )
         self.databaseURL = databaseURL
         self.mode = mode
         let inMemory = Self.isInMemoryPath(databaseURL)
@@ -118,11 +158,26 @@ public actor VaultDatabase {
             isInMemory: inMemory,
             allowCreate: mode == .readWrite
         )
+        let pool: SQLiteReadPool?
+        if mode == .readWrite && !inMemory {
+            do {
+                pool = try SQLiteReadPool(
+                    openPath: location.openPath,
+                    passphrase: passphrase
+                )
+            } catch {
+                sqlite3_close_v2(opened.handle)
+                throw error
+            }
+        } else {
+            pool = nil
+        }
         let cache = SQLiteStatementCache(db: opened.handle)
 
+        self.readPool = pool
         self.db = opened.handle
         self.statementCache = cache
-        if mode == .readWrite && !inMemory && !opened.sidecarsProtected {
+        if mode == .readWrite && !inMemory {
             self.sidecarsProtected = Self.applyFileProtectionIfNeeded(
                 openPath: location.openPath,
                 parentDirectory: location.parentDirectory
@@ -133,47 +188,108 @@ public actor VaultDatabase {
     }
 
     deinit {
-        statementCache?.finalizeAll()
-        if let db {
-            sqlite3_close_v2(db)
+        let cache = statementCache
+        let handle = db
+        statementCache = nil
+        db = nil
+        guard cache != nil || handle != nil else { return }
+        SQLCipherProcessExitGuard.performUnlessExiting {
+            cache?.finalizeAllUnchecked()
+            if let handle {
+                sqlite3_close_v2(handle)
+            }
         }
     }
 
-    /// Checkpoints WAL (in `.readWrite` mode) and closes the underlying SQLCipher handle.
+    private func acquireLifecycleSlot() async {
+        if !lifecycleInFlight {
+            lifecycleInFlight = true
+            return
+        }
+        await withCheckedContinuation { continuation in
+            lifecycleWaiters.append(continuation)
+        }
+    }
+
+    private func releaseLifecycleSlot() {
+        if !lifecycleWaiters.isEmpty {
+            let next = lifecycleWaiters.removeFirst()
+            next.resume()
+        } else {
+            lifecycleInFlight = false
+        }
+    }
+
+    /// Drains and closes all WAL reader connections, checkpoints WAL (in `.readWrite` mode),
+    /// and closes the underlying SQLCipher writer handle.
     /// Designed for iOS backgrounding to release shared-container file locks and prevent `0xdead10cc`.
-    public func suspendAndClose() throws {
+    public func suspendAndClose() async throws {
+        await acquireLifecycleSlot()
+        defer { releaseLifecycleSlot() }
+        try await suspendAndCloseLocked()
+    }
+
+    private func suspendAndCloseLocked() async throws {
+        guard db != nil else {
+            if let readPool, !readPool.beginSuspendAndCloseIdle() {
+                await readPool.waitUntilDrained()
+            }
+            return
+        }
+
+        isSuspending = true
+        defer { isSuspending = false }
+
+        // 1. Drain and close 100% of WAL reader connections before touching the writer handle
+        //    so `PRAGMA wal_checkpoint(TRUNCATE)` can acquire an exclusive checkpoint lock.
+        //    Idle readers close synchronously on `writerQueue` (never on Swift's cooperative pool).
+        if let readPool, !readPool.beginSuspendAndCloseIdle() {
+            await readPool.waitUntilDrained()
+        }
+
         guard let handle = db else { return }
+        let hadOpenTransaction = isInTransaction
+        let cacheToFinalize = statementCache
+        let shouldCheckpoint = mode == .readWrite && !isInMemory
 
-        if isInTransaction {
-            try? Self.exec(handle, "ROLLBACK;")
-            isInTransaction = false
-            savepointDepth = 0
-            transactionRevisions.removeAll(keepingCapacity: true)
-            transactionSearchRevisions.removeAll(keepingCapacity: true)
-        }
-
-        // 1. Finalize every cached prepared statement on the handle before closing.
-        statementCache?.finalizeAll()
+        isInTransaction = false
+        savepointDepth = 0
+        transactionRevisions.removeAll(keepingCapacity: true)
+        transactionSearchRevisions.removeAll(keepingCapacity: true)
         statementCache = nil
-
-        // 2. Truncate WAL frames into the main encrypted database file.
-        if mode == .readWrite && !isInMemory {
-            _ = try? Self.exec(handle, "PRAGMA wal_checkpoint(TRUNCATE);")
-        }
-
-        // 4. Close the writer connection cleanly.
-        sqlite3_close_v2(handle)
         db = nil
         committedRevisions.withLock { $0.removeAll() }
         committedSearchRevisions.withLock { $0.removeAll() }
         sidecarsProtected = false
+
+        SQLCipherProcessExitGuard.performUnlessExiting {
+            if hadOpenTransaction {
+                try? Self.exec(handle, "ROLLBACK;")
+            }
+            // 2. Finalize every cached prepared statement on the writer handle before closing.
+            cacheToFinalize?.finalizeAllUnchecked()
+
+            // 3. Truncate WAL frames into the main encrypted database file.
+            if shouldCheckpoint {
+                _ = try? Self.exec(handle, "PRAGMA wal_checkpoint(TRUNCATE);")
+            }
+
+            // 4. Close the writer connection cleanly.
+            sqlite3_close_v2(handle)
+        }
     }
 
-    /// Reopens a previously suspended database connection using `passphrase`.
-    public func reopen(passphrase: Data) throws {
+    /// Reopens a previously suspended database connection and its WAL read pool using `passphrase`.
+    public func reopen(passphrase: Data) async throws {
+        await acquireLifecycleSlot()
+        defer { releaseLifecycleSlot() }
+
         if db != nil {
-            try suspendAndClose()
+            try await suspendAndCloseLocked()
+        } else if let readPool, !readPool.beginSuspendAndCloseIdle() {
+            await readPool.waitUntilDrained()
         }
+
         let opened = try Self.openHandle(
             resolvedParent: resolvedParentDirectory,
             openPath: resolvedDatabasePath,
@@ -182,14 +298,45 @@ public actor VaultDatabase {
             isInMemory: isInMemory,
             allowCreate: false
         )
+
+        if let readPool {
+            do {
+                try readPool.reopen(openPath: resolvedDatabasePath, passphrase: passphrase)
+            } catch {
+                sqlite3_close_v2(opened.handle)
+                throw error
+            }
+        }
+
         let newCache = SQLiteStatementCache(db: opened.handle)
         db = opened.handle
         statementCache = newCache
-        sidecarsProtected = opened.sidecarsProtected
+        if mode == .readWrite && !isInMemory {
+            sidecarsProtected = Self.applyFileProtectionIfNeeded(
+                openPath: resolvedDatabasePath,
+                parentDirectory: resolvedParentDirectory
+            )
+        } else {
+            sidecarsProtected = opened.sidecarsProtected
+        }
     }
 
     /// Returns the database's current `PRAGMA user_version`.
+    public nonisolated func schemaVersion() async throws -> Int {
+        if let readPool {
+            return try await readPool.withReader { conn in
+                try SchemaMigrations.userVersion(of: conn.requireHandle())
+            }
+        }
+        return try await isolatedSchemaVersion()
+    }
+
+    @_disfavoredOverload
     public func schemaVersion() throws -> Int {
+        try isolatedSchemaVersion()
+    }
+
+    private func isolatedSchemaVersion() throws -> Int {
         let handle = try requireOpenHandle()
         return try SchemaMigrations.userVersion(of: handle)
     }
@@ -210,10 +357,44 @@ public actor VaultDatabase {
         }
     }
 
-    // MARK: - Internal Connection Helpers
+    // MARK: - Internal Connection & Read Pool Helpers
+
+    /// Routes a single-query pure read through `SQLiteReadPool` when available, falling back
+    /// to the writer actor for `:memory:` or `.readOnly` databases.
+    nonisolated func performRead<T: Sendable>(
+        _ body: @escaping @Sendable ((String) throws -> SQLiteStatement) throws -> T
+    ) async throws -> T {
+        if let readPool {
+            return try await readPool.withReader { conn in
+                try body { sql in try conn.prepare(sql) }
+            }
+        }
+        return try await runIsolatedRead(body)
+    }
+
+    /// Routes a multi-query consistent read through `SQLiteReadPool` inside
+    /// `BEGIN DEFERRED TRANSACTION; ... COMMIT;` when available, falling back to a single
+    /// synchronous turn on the writer actor for `:memory:` or `.readOnly` databases.
+    nonisolated func performConsistentRead<T: Sendable>(
+        _ body: @escaping @Sendable ((String) throws -> SQLiteStatement) throws -> T
+    ) async throws -> T {
+        if let readPool {
+            return try await readPool.withConsistentRead { conn in
+                try body { sql in try conn.prepare(sql) }
+            }
+        }
+        return try await runIsolatedRead(body)
+    }
+
+    private func runIsolatedRead<T: Sendable>(
+        _ body: @Sendable ((String) throws -> SQLiteStatement) throws -> T
+    ) throws -> T {
+        _ = try requireOpenHandle()
+        return try body { sql in try self.prepare(sql) }
+    }
 
     func requireOpenHandle() throws -> OpaquePointer {
-        guard let db else {
+        guard let db, !isSuspending else {
             throw VaultStorageError.suspended
         }
         return db
@@ -433,9 +614,9 @@ public actor VaultDatabase {
         let flags: Int32 = switch mode {
         case .readWrite:
             if allowCreate || isInMemory {
-                SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
+                SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX
             } else {
-                SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX
+                SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX
             }
         case .readOnly:
             SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX
@@ -459,7 +640,6 @@ public actor VaultDatabase {
             // SQLCipher requires `sqlite3_key` (and `cipher_compatibility`) to execute immediately
             // after `sqlite3_open_v2`, before any PRAGMA (including `busy_timeout`) or SQL statement.
             try applyEncryption(db: handle, passphrase: passphrase)
-            try registerRevisionOrder(handle)
 
             // Validate schema version BEFORE running persistent PRAGMAs (such as WAL) or migrations.
             let existingVersion = try SchemaMigrations.userVersion(of: handle)
@@ -529,6 +709,8 @@ public actor VaultDatabase {
         } catch {
             throw VaultStorageError.keyValidationFailed(SQLiteError.message(db))
         }
+
+        SQLCipherProcessExitGuard.ensureRegisteredAfterSQLCipherInit()
     }
 
     @discardableResult

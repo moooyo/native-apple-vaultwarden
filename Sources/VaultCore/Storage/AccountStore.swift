@@ -103,8 +103,10 @@ extension VaultDatabase {
         }
     }
 
-    /// Fetches a single account row by its stable identifier.
-    public func account(id: String) throws -> AccountRow? {
+    static func fetchAccount(
+        id: String,
+        prepare: (String) throws -> SQLiteStatement
+    ) throws -> AccountRow? {
         let sql = """
         SELECT id, email, server_url, identity_url, api_url,
                kdf_type, kdf_iterations, kdf_memory, kdf_parallelism,
@@ -119,8 +121,22 @@ extension VaultDatabase {
         return readAccountRow(from: stmt)
     }
 
-    /// Returns all persisted accounts ordered by identifier.
-    public func allAccounts() throws -> [AccountRow] {
+    /// Fetches a single account row by its stable identifier.
+    public nonisolated func account(id: String) async throws -> AccountRow? {
+        try await performRead { prepare in
+            try Self.fetchAccount(id: id, prepare: prepare)
+        }
+    }
+
+    /// Fetches a single account row within the writer actor's isolation (e.g. inside `inTransaction`).
+    @_disfavoredOverload
+    public func account(id: String) throws -> AccountRow? {
+        try Self.fetchAccount(id: id, prepare: prepare)
+    }
+
+    static func fetchAllAccounts(
+        prepare: (String) throws -> SQLiteStatement
+    ) throws -> [AccountRow] {
         let sql = """
         SELECT id, email, server_url, identity_url, api_url,
                kdf_type, kdf_iterations, kdf_memory, kdf_parallelism,
@@ -136,6 +152,18 @@ extension VaultDatabase {
         return rows
     }
 
+    /// Returns all persisted accounts ordered by identifier.
+    public nonisolated func allAccounts() async throws -> [AccountRow] {
+        try await performRead { prepare in
+            try Self.fetchAllAccounts(prepare: prepare)
+        }
+    }
+
+    @_disfavoredOverload
+    public func allAccounts() throws -> [AccountRow] {
+        try Self.fetchAllAccounts(prepare: prepare)
+    }
+
     /// Deletes an account and cascades deletion to all account-scoped tables.
     public func deleteAccount(id: String) throws {
         try transaction {
@@ -148,7 +176,7 @@ extension VaultDatabase {
         }
     }
 
-    private func readAccountRow(from stmt: SQLiteStatement) -> AccountRow {
+    private static func readAccountRow(from stmt: SQLiteStatement) -> AccountRow {
         AccountRow(
             id: stmt.text(at: 0) ?? "",
             email: stmt.text(at: 1),
@@ -199,8 +227,9 @@ extension VaultDatabase {
         }
     }
 
-    /// Returns the currently active account session, if one is marked active.
-    public func activeSession() throws -> AccountSessionRow? {
+    static func fetchActiveSession(
+        prepare: (String) throws -> SQLiteStatement
+    ) throws -> AccountSessionRow? {
         let sql = """
         SELECT account_id, session_id, is_active, updated_at
         FROM account_session
@@ -212,8 +241,22 @@ extension VaultDatabase {
         return try readSessionRow(from: stmt)
     }
 
-    /// Fetches the session row for a specific account.
-    public func session(accountID: String) throws -> AccountSessionRow? {
+    /// Returns the currently active account session, if one is marked active.
+    public nonisolated func activeSession() async throws -> AccountSessionRow? {
+        try await performRead { prepare in
+            try Self.fetchActiveSession(prepare: prepare)
+        }
+    }
+
+    @_disfavoredOverload
+    public func activeSession() throws -> AccountSessionRow? {
+        try Self.fetchActiveSession(prepare: prepare)
+    }
+
+    static func fetchSession(
+        accountID: String,
+        prepare: (String) throws -> SQLiteStatement
+    ) throws -> AccountSessionRow? {
         let sql = """
         SELECT account_id, session_id, is_active, updated_at
         FROM account_session
@@ -226,8 +269,21 @@ extension VaultDatabase {
         return try readSessionRow(from: stmt)
     }
 
-    /// Lists all persisted account sessions ordered by most recently updated first.
-    public func allSessions() throws -> [AccountSessionRow] {
+    /// Fetches the session row for a specific account.
+    public nonisolated func session(accountID: String) async throws -> AccountSessionRow? {
+        try await performRead { prepare in
+            try Self.fetchSession(accountID: accountID, prepare: prepare)
+        }
+    }
+
+    @_disfavoredOverload
+    public func session(accountID: String) throws -> AccountSessionRow? {
+        try Self.fetchSession(accountID: accountID, prepare: prepare)
+    }
+
+    static func fetchAllSessions(
+        prepare: (String) throws -> SQLiteStatement
+    ) throws -> [AccountSessionRow] {
         let sql = """
         SELECT account_id, session_id, is_active, updated_at
         FROM account_session
@@ -239,6 +295,18 @@ extension VaultDatabase {
             rows.append(try readSessionRow(from: stmt))
         }
         return rows
+    }
+
+    /// Lists all persisted account sessions ordered by most recently updated first.
+    public nonisolated func allSessions() async throws -> [AccountSessionRow] {
+        try await performRead { prepare in
+            try Self.fetchAllSessions(prepare: prepare)
+        }
+    }
+
+    @_disfavoredOverload
+    public func allSessions() throws -> [AccountSessionRow] {
+        try Self.fetchAllSessions(prepare: prepare)
     }
 
     /// Atomically switches the active session to `accountID`.
@@ -295,7 +363,7 @@ extension VaultDatabase {
         }
     }
 
-    private func readSessionRow(from stmt: SQLiteStatement) throws -> AccountSessionRow {
+    private static func readSessionRow(from stmt: SQLiteStatement) throws -> AccountSessionRow {
         guard let accountID = stmt.text(at: 0),
               let rawSessionID = stmt.text(at: 1),
               let sessionID = UUID(uuidString: rawSessionID) else {

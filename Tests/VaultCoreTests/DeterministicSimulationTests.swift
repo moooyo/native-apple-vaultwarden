@@ -1,3 +1,4 @@
+import Dispatch
 import Foundation
 import os
 import Testing
@@ -708,5 +709,439 @@ struct DeterministicSimulationTests {
                 _ = try await harness.container.activeLease(for: info.id)
             }
         }
+    }
+
+    // MARK: - DST-5: Multi-Account WAL Reader Isolation Under Heavy Writer
+
+    @Test("DST-5: Account B completes 50 concurrent WAL reads via SQLiteReadPool while Account A holds a paused BEGIN IMMEDIATE write transaction, and cancelled pool waiters never leak")
+    func multiAccountWALReaderIsolationUnderHeavyWriterDST() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dst5-wal-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let key = Data(repeating: 0x55, count: 32)
+        let db = try VaultDatabase(
+            databaseURL: dir.appendingPathComponent("dst5.sqlite"),
+            passphrase: key,
+            mode: .readWrite
+        )
+
+        let acctA = AccountRow(id: "acct-a", email: "alice@example.test", encPrivateKey: "2.a|a|a")
+        let acctB = AccountRow(id: "acct-b", email: "bob@example.test", encPrivateKey: "2.b|b|b")
+        try await db.upsertAccounts([acctA, acctB])
+
+        let initialCiphersA = (0..<5).map { idx in
+            CipherRow(
+                id: "a-init-\(idx)",
+                accountID: acctA.id,
+                type: CipherType.login.rawValue,
+                revisionDate: String(format: "2026-12-15T01:00:%02d.0000001Z", idx),
+                creationDate: "2026-12-15T00:00:00Z",
+                encName: "2.a\(idx)|iv|mac",
+                encBlob: "{\"login\":{}}"
+            )
+        }
+        let initialCiphersB = (0..<12).map { idx in
+            CipherRow(
+                id: "b-init-\(idx)",
+                accountID: acctB.id,
+                type: CipherType.login.rawValue,
+                revisionDate: String(format: "2026-12-15T02:00:%02d.0000001Z", idx),
+                creationDate: "2026-12-15T00:00:00Z",
+                encName: "2.b\(idx)|iv|mac",
+                encBlob: "{\"login\":{}}"
+            )
+        }
+        try await db.upsertCiphers(initialCiphersA + initialCiphersB)
+        try await db.upsertFolders([
+            FolderRow(id: "fb-1", accountID: acctB.id, encName: "2.fb1|iv|mac", revisionDate: "2026-12-15T02:10:00Z")
+        ])
+
+        let poolInitial = try #require(db.debugReadPoolSnapshot())
+        #expect(poolInitial.maxReaders >= 2)
+        #expect(poolInitial.idle == poolInitial.maxReaders)
+        #expect(poolInitial.checkedOut == 0)
+
+        // Part A: Account A holds a paused BEGIN IMMEDIATE transaction on the dedicated writerQueue
+        // while Account B executes 50 concurrent reads via SQLiteReadPool BEFORE Account A releases.
+        let writerEntered = AsyncStream<Void>.makeStream()
+        let releaseWriter = DispatchSemaphore(value: 0)
+        let writerReleasedFlag = OSAllocatedUnfairLock(initialState: false)
+
+        let writerTask = Task {
+            try await db.inTransaction { isolatedDB in
+                let pendingCipher = CipherRow(
+                    id: "a-uncommitted",
+                    accountID: acctA.id,
+                    type: CipherType.login.rawValue,
+                    revisionDate: "2026-12-15T05:00:00.0000007Z",
+                    creationDate: "2026-12-15T05:00:00Z",
+                    encName: "2.pending|iv|mac",
+                    encBlob: "{\"login\":{}}"
+                )
+                try isolatedDB.upsertCiphersInCurrentTransaction([pendingCipher])
+                // Writer's own isolated read inside inTransaction MUST see its uncommitted row.
+                let sawOwnWrite = try isolatedDB.cipher(id: "a-uncommitted", accountID: acctA.id) != nil
+                precondition(sawOwnWrite, "Writer transaction must observe read-your-own-writes")
+
+                writerEntered.continuation.yield()
+                // Blocks ONLY `writerQueue` (non-cooperative DispatchSerialQueue), never Swift's cooperative pool.
+                releaseWriter.wait()
+            }
+        }
+        for await _ in writerEntered.stream { break }
+
+        // Execute 50 concurrent reads for Account B (plus snapshot isolation checks on Account A)
+        // while Account A is STILL paused inside `BEGIN IMMEDIATE`.
+        let completedBeforeWriterRelease = try await withThrowingTaskGroup(of: Bool.self, returning: Int.self) { group in
+            for idx in 0..<50 {
+                group.addTask {
+                    switch idx % 5 {
+                    case 0:
+                        let rows = try await db.ciphers(accountID: acctB.id, scope: .active)
+                        #expect(rows.count == 12)
+                        #expect(rows.first?.id == "b-init-11")
+                    case 1:
+                        let acct = try await db.account(id: acctB.id)
+                        #expect(acct?.email == "bob@example.test")
+                    case 2:
+                        let snapshot = try await db.snapshotBase(accountID: acctB.id, date: Date(timeIntervalSince1970: 1_700_000_000))
+                        #expect(snapshot.ciphers.count == 12)
+                    case 3:
+                        let exportSnap = try await db.loadPersonalExportSnapshot(accountID: acctB.id)
+                        #expect(exportSnap.activePersonalCipherRows.count == 12)
+                        #expect(exportSnap.folderRows.count == 1)
+                    default:
+                        // Concurrent WAL read on Account A must see ONLY committed rows (never `a-uncommitted`).
+                        let rowsA = try await db.ciphers(accountID: acctA.id, scope: .active)
+                        #expect(rowsA.count == 5)
+                        #expect(!rowsA.contains(where: { $0.id == "a-uncommitted" }))
+                    }
+                    return !writerReleasedFlag.withLock { $0 }
+                }
+            }
+            var count = 0
+            for try await wasBeforeRelease in group {
+                #expect(wasBeforeRelease, "Read must complete BEFORE Account A releases the write barrier")
+                count += 1
+            }
+            return count
+        }
+        #expect(completedBeforeWriterRelease == 50)
+
+        // Now release Account A's writer barrier and verify the committed row becomes visible.
+        writerReleasedFlag.withLock { $0 = true }
+        releaseWriter.signal()
+        try await writerTask.value
+
+        let postCommitA = try await db.ciphers(accountID: acctA.id, scope: .active)
+        #expect(postCommitA.count == 6)
+        #expect(postCommitA.first?.id == "a-uncommitted")
+
+        // Part B: Cancellable waiters in SQLiteReadPool when all `maxReaders` slots are occupied.
+        let holderRelease = DispatchSemaphore(value: 0)
+        let holdersEntered = OSAllocatedUnfairLock(initialState: 0)
+        var holderTasks: [Task<Void, Error>] = []
+        for _ in 0..<poolInitial.maxReaders {
+            holderTasks.append(Task {
+                try await db.debugWithReader { _ in
+                    holdersEntered.withLock { $0 += 1 }
+                    holderRelease.wait()
+                }
+            })
+        }
+        for _ in 0..<400 {
+            if holdersEntered.withLock({ $0 }) == poolInitial.maxReaders { break }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        #expect(holdersEntered.withLock { $0 } == poolInitial.maxReaders)
+
+        var rng = DeterministicRNG(seed: 0xD575_CA4C)
+        let queuedCount = 12
+        var cancelIndices = Set<Int>()
+        var queuedTasks: [Task<Int, Error>] = []
+        for idx in 0..<queuedCount {
+            if rng.nextBool(probabilityPercent: 50) {
+                cancelIndices.insert(idx)
+            }
+            queuedTasks.append(Task {
+                let rows = try await db.ciphers(accountID: acctB.id, scope: .active)
+                return rows.count + idx
+            })
+        }
+        for _ in 0..<400 {
+            if (db.debugReadPoolSnapshot()?.waiters ?? 0) == queuedCount { break }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+
+        for idx in cancelIndices {
+            queuedTasks[idx].cancel()
+        }
+        for idx in cancelIndices {
+            await #expect(throws: CancellationError.self) {
+                _ = try await queuedTasks[idx].value
+            }
+        }
+
+        // Release all held reader slots and verify survivors succeed with zero leaked waiter state.
+        for _ in 0..<poolInitial.maxReaders {
+            holderRelease.signal()
+        }
+        for task in holderTasks {
+            try await task.value
+        }
+        for idx in 0..<queuedCount where !cancelIndices.contains(idx) {
+            let value = try await queuedTasks[idx].value
+            #expect(value == 12 + idx)
+        }
+
+        let poolFinal = try #require(db.debugReadPoolSnapshot())
+        #expect(poolFinal.idle == poolFinal.maxReaders)
+        #expect(poolFinal.checkedOut == 0)
+        #expect(poolFinal.waiters == 0)
+        #expect(poolFinal.pendingWaiters == 0)
+        #expect(poolFinal.cancelledWaiters == 0)
+        #expect(poolFinal.isSuspended == false)
+
+        try await db.suspendAndClose()
+    }
+
+    // MARK: - DST-6: Background suspendAndClose() Drain & Reopen Under Active Readers & Writers
+
+    @Test("DST-6: suspendAndClose() under active readers and writers cleanly drains, closes 100% of handles, rejects new reads/writes, and reopen() restores full concurrency")
+    func backgroundSuspendDrainAndReopenUnderLoadDST() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dst6-suspend-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let key = Data(repeating: 0x66, count: 32)
+        let db = try VaultDatabase(
+            databaseURL: dir.appendingPathComponent("dst6.sqlite"),
+            passphrase: key,
+            mode: .readWrite
+        )
+
+        try await db.upsertAccounts([
+            AccountRow(id: "acct-a", email: "a@example.test"),
+            AccountRow(id: "acct-b", email: "b@example.test"),
+        ])
+        try await db.upsertCiphers([
+            CipherRow(
+                id: "seed-a",
+                accountID: "acct-a",
+                type: CipherType.login.rawValue,
+                revisionDate: "2026-12-15T01:00:00Z",
+                creationDate: "2026-12-15T01:00:00Z",
+                encName: "2.a|a|a",
+                encBlob: "{\"login\":{}}"
+            ),
+            CipherRow(
+                id: "seed-b",
+                accountID: "acct-b",
+                type: CipherType.login.rawValue,
+                revisionDate: "2026-12-15T01:00:00Z",
+                creationDate: "2026-12-15T01:00:00Z",
+                encName: "2.b|b|b",
+                encBlob: "{\"login\":{}}"
+            ),
+        ])
+
+        let maxReaders = try #require(db.debugReadPoolSnapshot()?.maxReaders)
+
+        // Part A: Deterministic drain while every reader slot is checked out AND waiters are queued.
+        do {
+            let readerRelease = DispatchSemaphore(value: 0)
+            let activeReaders = OSAllocatedUnfairLock(initialState: 0)
+            var activeTasks: [Task<Int, Error>] = []
+            for _ in 0..<maxReaders {
+                activeTasks.append(Task {
+                    try await db.debugWithReader { conn in
+                        activeReaders.withLock { $0 += 1 }
+                        readerRelease.wait()
+                        let stmt = try conn.prepare("SELECT count(*) FROM cipher;")
+                        _ = try stmt.step()
+                        return stmt.int(at: 0) ?? 0
+                    }
+                })
+            }
+            for _ in 0..<400 {
+                if activeReaders.withLock({ $0 }) == maxReaders { break }
+                try await Task.sleep(for: .milliseconds(2))
+            }
+            #expect(activeReaders.withLock { $0 } == maxReaders)
+
+            var queuedReaderTasks: [Task<[CipherRow], Error>] = []
+            for _ in 0..<6 {
+                queuedReaderTasks.append(Task {
+                    try await db.ciphers(accountID: "acct-b", scope: .active)
+                })
+            }
+            for _ in 0..<400 {
+                if (db.debugReadPoolSnapshot()?.waiters ?? 0) == 6 { break }
+                try await Task.sleep(for: .milliseconds(2))
+            }
+            #expect(db.debugReadPoolSnapshot()?.waiters == 6)
+
+            // Initiate suspendAndClose() while all readers are actively checked out and 6 waiters are queued.
+            let suspendTask = Task {
+                try await db.suspendAndClose()
+            }
+
+            // All 6 queued waiters MUST be rejected with `.suspended` even before active readers release!
+            for task in queuedReaderTasks {
+                await #expect(throws: VaultStorageError.suspended) {
+                    _ = try await task.value
+                }
+            }
+
+            // A brand-new read and a brand-new write arriving mid-drain MUST also be rejected with `.suspended`.
+            await #expect(throws: VaultStorageError.suspended) {
+                _ = try await db.account(id: "acct-a")
+            }
+            await #expect(throws: VaultStorageError.suspended) {
+                try await db.upsertCiphers([
+                    CipherRow(
+                        id: "rejected-mid-drain",
+                        accountID: "acct-a",
+                        type: CipherType.login.rawValue,
+                        revisionDate: "2026-12-15T02:00:00Z",
+                        creationDate: "2026-12-15T02:00:00Z"
+                    )
+                ])
+            }
+
+            // Release the checked-out readers so drain completes and closes 100% of handles.
+            for _ in 0..<maxReaders {
+                readerRelease.signal()
+            }
+            for task in activeTasks {
+                let count = try await task.value
+                #expect(count == 2)
+            }
+            try await suspendTask.value
+
+            #expect(await db.isOpen == false)
+            let drainedSnap = try #require(db.debugReadPoolSnapshot())
+            #expect(drainedSnap.isSuspended == true)
+            #expect(drainedSnap.idle == 0)
+            #expect(drainedSnap.checkedOut == 0)
+            #expect(drainedSnap.waiters == 0)
+            #expect(drainedSnap.pendingWaiters == 0)
+            #expect(drainedSnap.cancelledWaiters == 0)
+
+            // Post-suspend reads & writes must all fail closed with `.suspended`.
+            await #expect(throws: VaultStorageError.suspended) {
+                _ = try await db.ciphers(accountID: "acct-a")
+            }
+            await #expect(throws: VaultStorageError.suspended) {
+                _ = try await db.snapshotBase(accountID: "acct-a", date: Date())
+            }
+            await #expect(throws: VaultStorageError.suspended) {
+                _ = try await db.loadPersonalExportSnapshot(accountID: "acct-a")
+            }
+            await #expect(throws: VaultStorageError.suspended) {
+                try await db.inTransaction { _ in 1 }
+            }
+
+            // Reopen restores full read/write concurrency and all `maxReaders` connections.
+            try await db.reopen(passphrase: key)
+            #expect(await db.isOpen == true)
+            let reopenedSnap = try #require(db.debugReadPoolSnapshot())
+            #expect(reopenedSnap.isSuspended == false)
+            #expect(reopenedSnap.idle == maxReaders)
+            #expect(reopenedSnap.checkedOut == 0)
+            #expect(try await db.ciphers(accountID: "acct-a").map(\.id) == ["seed-a"])
+            #expect(try await db.ciphers(accountID: "acct-b").map(\.id) == ["seed-b"])
+        }
+
+        // Part B: Multi-seed randomized concurrent reader & writer storm vs suspendAndClose() + reopen().
+        for seed: UInt64 in [0xD576_0001, 0xD576_0002, 0xD576_0003] {
+            var rng = DeterministicRNG(seed: seed)
+            let suspendDelayMs = rng.nextInt(upperBound: 5)
+            let committedIDs = OSAllocatedUnfairLock<Set<String>>(initialState: [])
+
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                // 16 concurrent reader tasks hammering both accounts.
+                for r in 0..<16 {
+                    let targetAcct = (r % 2 == 0) ? "acct-a" : "acct-b"
+                    group.addTask {
+                        for _ in 0..<8 {
+                            do {
+                                if r % 3 == 0 {
+                                    _ = try await db.snapshotBase(accountID: targetAcct, date: Date())
+                                } else {
+                                    _ = try await db.ciphers(accountID: targetAcct, scope: .active)
+                                }
+                            } catch VaultStorageError.suspended {
+                                return
+                            }
+                        }
+                    }
+                }
+
+                // 6 concurrent writer tasks committing rows to both accounts.
+                for w in 0..<6 {
+                    let targetAcct = (w % 2 == 0) ? "acct-a" : "acct-b"
+                    let cid = "storm-\(seed)-\(w)"
+                    group.addTask {
+                        do {
+                            try await db.upsertCiphers([
+                                CipherRow(
+                                    id: cid,
+                                    accountID: targetAcct,
+                                    type: CipherType.login.rawValue,
+                                    revisionDate: "2026-12-15T03:00:0\(w)Z",
+                                    creationDate: "2026-12-15T03:00:00Z",
+                                    encName: "2.storm|iv|mac",
+                                    encBlob: "{\"login\":{}}"
+                                )
+                            ])
+                            committedIDs.withLock { _ = $0.insert(cid) }
+                        } catch VaultStorageError.suspended {
+                            // Expected when suspendAndClose() preempts queued/late writes.
+                        }
+                    }
+                }
+
+                // Trigger suspendAndClose() mid-storm.
+                group.addTask {
+                    if suspendDelayMs > 0 {
+                        try await Task.sleep(for: .milliseconds(suspendDelayMs))
+                    }
+                    try await db.suspendAndClose()
+                }
+
+                try await group.waitForAll()
+            }
+
+            // Assert 100% drained & closed after storm.
+            #expect(await db.isOpen == false)
+            let drained = try #require(db.debugReadPoolSnapshot())
+            #expect(drained.isSuspended == true)
+            #expect(drained.idle == 0)
+            #expect(drained.checkedOut == 0)
+            #expect(drained.waiters == 0)
+
+            // Reopen and verify every committed write survived WAL checkpoint & reopen intact.
+            try await db.reopen(passphrase: key)
+            #expect(await db.isOpen == true)
+            let live = try #require(db.debugReadPoolSnapshot())
+            #expect(live.isSuspended == false)
+            #expect(live.idle == maxReaders)
+            #expect(live.checkedOut == 0)
+
+            let persistedA = Set(try await db.ciphers(accountID: "acct-a", scope: .active).map(\.id))
+            let persistedB = Set(try await db.ciphers(accountID: "acct-b", scope: .active).map(\.id))
+            let allPersisted = persistedA.union(persistedB)
+            #expect(allPersisted.contains("seed-a"))
+            #expect(allPersisted.contains("seed-b"))
+            for cid in committedIDs.withLock({ $0 }) {
+                #expect(allPersisted.contains(cid), "Seed \(seed): committed cipher \(cid) lost across suspend/reopen")
+            }
+        }
+
+        try await db.suspendAndClose()
     }
 }
