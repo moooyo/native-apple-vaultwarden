@@ -123,6 +123,8 @@ extension VaultContainer {
             throw VaultCoreError.invalidInput("Master password is required.")
         }
 
+        try await sessionRegistry.waitUntilLockAllIdle()
+
         let environment = try loginEnvironment(
             serverURL: request.serverURL, identityURL: request.identityURL,
             apiURL: request.apiURL, homelab: request.homelabConfig
@@ -274,29 +276,29 @@ extension VaultContainer {
         }
         let immutableOrgKeys = protectedOrgKeys
 
-        let actor = borrowSessionActor(for: accountID)
-        defer { releaseSessionActor(for: accountID, actor: actor) }
-        return try await actor.runSerializedTransition { [self] _ in
-            try await self.performSignInCommit(
-                accountID: accountID,
-                request: request,
-                normalizedEmail: normalizedEmail,
-                environment: environment,
-                client: client,
-                tokenResponse: tokenResponse,
-                accessGrant: accessGrant,
-                profile: profile,
-                protectedUserKey: protectedUserKey,
-                protectedPrivateKey: protectedPrivateKey,
-                protectedOrgKeys: immutableOrgKeys,
-                effectiveKdfType: effectiveKdfType,
-                effectiveIterations: effectiveIterations,
-                effectiveMemory: effectiveMemory,
-                effectiveParallelism: effectiveParallelism,
-                effectiveKdfParameters: effectiveKdfParameters,
-                sessionActor: actor,
-                preUnwrappedUserKey: nil
-            )
+        return try await sessionRegistry.withEngineWhenLockAllIdle(for: accountID, createIfMissing: true) { engine in
+            try await engine.sessionActor.runSerializedTransition(priority: .normal) { [self] _ in
+                try await self.performSignInCommit(
+                    accountID: accountID,
+                    request: request,
+                    normalizedEmail: normalizedEmail,
+                    environment: environment,
+                    client: client,
+                    tokenResponse: tokenResponse,
+                    accessGrant: accessGrant,
+                    profile: profile,
+                    protectedUserKey: protectedUserKey,
+                    protectedPrivateKey: protectedPrivateKey,
+                    protectedOrgKeys: immutableOrgKeys,
+                    effectiveKdfType: effectiveKdfType,
+                    effectiveIterations: effectiveIterations,
+                    effectiveMemory: effectiveMemory,
+                    effectiveParallelism: effectiveParallelism,
+                    effectiveKdfParameters: effectiveKdfParameters,
+                    engine: engine,
+                    preUnwrappedUserKey: nil
+                )
+            }
         }
     }
 
@@ -317,9 +319,10 @@ extension VaultContainer {
         effectiveMemory: Int?,
         effectiveParallelism: Int?,
         effectiveKdfParameters: KdfParameters,
-        sessionActor: AccountSessionActor,
+        engine: AccountEngine,
         preUnwrappedUserKey: SymmetricCryptoKey? = nil
     ) async throws -> LoginOutcome {
+        let sessionActor = engine.sessionActor
         let epoch = await sessionActor.setState(.unlocking)
         do {
             let effectiveEmail = profile?.email ?? normalizedEmail
@@ -340,12 +343,15 @@ extension VaultContainer {
                             protectedUserKey: protectedUserKey
                         )
                     }
+                } catch is CancellationError {
+                    throw CancellationError()
                 } catch {
                     throw VaultCoreError.map(error)
                 }
             }
             defer { userKey.erase() }
 
+            try Task.checkCancellation()
             guard await sessionActor.isCurrent(epoch: epoch) else {
                 throw VaultCoreError.locked
             }
@@ -362,9 +368,10 @@ extension VaultContainer {
                 throw VaultCoreError.map(error)
             }
 
-            guard await sessionActor.isCurrent(epoch: epoch) else {
+            let stillCurrent = await sessionActor.isCurrent(epoch: epoch)
+            if Task.isCancelled || !stillCurrent {
                 await keyring.lock(accountID: accountID)
-                throw VaultCoreError.locked
+                throw Task.isCancelled ? CancellationError() : VaultCoreError.locked
             }
 
             let sessionID = UUID()
@@ -476,9 +483,9 @@ extension VaultContainer {
                 generation: generation,
                 issuedAt: now()
             )
-            let acctEngine = accountEngine(for: accountID)
             await refreshProviderPolicy()
-            await acctEngine.setSessionLease(finalLease)
+            try await sessionActor.installLease(finalLease, epoch: epoch)
+            await engine.clearInMemoryIndex()
             await authMiddleware.installGrant(
                 accountID: accountID,
                 lease: finalLease,
@@ -486,14 +493,14 @@ extension VaultContainer {
             )
 
             guard await sessionActor.isCurrent(epoch: epoch) else {
+                await sessionActor.revokeLease(epoch: epoch)
                 await keyring.lock(accountID: accountID)
                 await authMiddleware.revoke(accountID: accountID)
-                await acctEngine.setSessionLease(nil)
                 throw VaultCoreError.locked
             }
 
-            await acctEngine.installAPIClient(client, environment: environment)
-            await acctEngine.invalidateSearchIndex()
+            await engine.installAPIClient(client, environment: environment)
+            await engine.invalidateSearchIndex()
 
             _ = try? await writeOnlyBox.ensureKeyPair(accountID: accountID, keyring: keyring)
 

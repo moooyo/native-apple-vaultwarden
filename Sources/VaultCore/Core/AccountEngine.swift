@@ -172,7 +172,6 @@ public actor AccountEngine {
     nonisolated let syncGate = VaultMutationCoordinator()
 
     var autoFillAccessMode: AutoFillAccessMode?
-    var sessionLease: AccountSessionLease?
     var apiClient: (environment: ServerEnvironment, client: BitwardenAPIClient)?
     var syncEngine: (environment: ServerEnvironment, engine: SyncEngine)?
 
@@ -268,24 +267,8 @@ public actor AccountEngine {
         memoryIndex != nil
     }
 
-    func currentSessionLease() -> AccountSessionLease? {
-        sessionLease
-    }
-
-    func setSessionLease(_ lease: AccountSessionLease?) {
-        let sameLease: Bool
-        switch (sessionLease, lease) {
-        case (nil, nil):
-            sameLease = true
-        case (let current?, let next?):
-            sameLease = current.matches(next)
-        default:
-            sameLease = false
-        }
-        if !sameLease {
-            clearInMemoryIndex()
-        }
-        sessionLease = lease
+    nonisolated func currentSessionLease() -> AccountSessionLease? {
+        sessionActor.currentLeaseSync()
     }
 
     func currentAutoFillAccessMode() -> AutoFillAccessMode? {
@@ -328,7 +311,7 @@ public actor AccountEngine {
         lease: AccountSessionLease,
         didFullBuild: Bool
     ) throws {
-        guard sessionLease?.matches(lease) == true else { throw VaultCoreError.locked }
+        guard sessionActor.matchesActiveLease(lease) else { throw VaultCoreError.locked }
         memoryIndex = index
         coveredVaultRevision = sourceRevision
         metadataCache = metadata
@@ -353,14 +336,14 @@ public actor AccountEngine {
     }
 
     func installSyncEngine(_ engine: SyncEngine, environment: ServerEnvironment) throws -> SyncEngine {
-        guard apiClient?.environment == environment, sessionLease != nil else { throw VaultCoreError.locked }
+        guard apiClient?.environment == environment, sessionActor.currentLeaseSync() != nil else { throw VaultCoreError.locked }
         if let current = currentSyncEngine(for: environment) { return current }
         syncEngine = (environment, engine)
         return engine
     }
 
     func installClientIfAbsent(_ candidate: BitwardenAPIClient, environment: ServerEnvironment) throws -> BitwardenAPIClient {
-        guard sessionLease != nil else { throw VaultCoreError.locked }
+        guard sessionActor.currentLeaseSync() != nil else { throw VaultCoreError.locked }
         if let current = currentAPIClient(for: environment) { return current }
         installAPIClient(candidate, environment: environment)
         return candidate
@@ -372,7 +355,6 @@ public actor AccountEngine {
     }
 
     func clearResourcesForLock() {
-        sessionLease = nil
         clearInMemoryIndex()
     }
 

@@ -124,19 +124,9 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         let collections: [CollectionSummary]
     }
 
-    /// Per-account `AccountEngine` actor table protected by an unfair lock so `accountEngine(for:)`
-    /// routes single-account operations directly onto each account's dedicated actor executor
-    /// without ever contending on `VaultContainer` (`VaultHub`).
-    private struct SessionOwnerEntry {
-        let actor: AccountSessionActor
-        var activeTransitions: Int = 0
-        var evictWhenIdle: Bool = false
-    }
-
-    // The session serializer outlives the unlocked runtime. A login arriving during
-    // sign-out must not install new grants on a replacement actor mid-cleanup.
-    private let sessionOwners = OSAllocatedUnfairLock<[String: SessionOwnerEntry]>(initialState: [:])
-    private let enginesLock = OSAllocatedUnfairLock<[String: AccountEngine]>(initialState: [:])
+    /// Unified per-account registry owning `AccountEngine` + `AccountSessionActor` instances,
+    /// reference-counted safe eviction on sign-out, and the `lockAll()` barrier.
+    package nonisolated let sessionRegistry = AccountSessionRegistry()
     private let eventsLock = OSAllocatedUnfairLock<[UUID: AsyncStream<VaultSessionEvent>.Continuation]>(initialState: [:])
 
     public nonisolated func masterPasswordUnlockGeneration(for accountID: String) async -> UInt64 {
@@ -147,30 +137,15 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     /// Returns or lazily creates the isolated `AccountEngine` actor for `accountID` without
     /// hopping onto `VaultContainer`'s actor executor.
     public nonisolated func accountEngine(for accountID: String) -> AccountEngine {
-        enginesLock.withLock { map in
-            if let existing = map[accountID] {
-                return existing
-            }
-            let created = AccountEngine(
-                accountID: accountID,
-                sessionActor: sessionActor(for: accountID),
-                mutationCoordinator: VaultMutationCoordinator()
-            )
-            map[accountID] = created
-            return created
-        }
+        sessionRegistry.engine(for: accountID)
     }
 
     nonisolated func existingAccountEngine(for accountID: String) -> AccountEngine? {
-        enginesLock.withLock { $0[accountID] }
+        sessionRegistry.existingEngine(for: accountID)
     }
 
     nonisolated func allAccountEngines() -> [AccountEngine] {
-        enginesLock.withLock { Array($0.values) }
-    }
-
-    nonisolated func removeAccountEngine(for accountID: String) -> AccountEngine? {
-        enginesLock.withLock { $0.removeValue(forKey: accountID) }
+        sessionRegistry.allEngines()
     }
 
     /// Returns the per-account FIFO `VaultMutationCoordinator` owned by `accountID`'s `AccountEngine`.
@@ -275,9 +250,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     }
 
     deinit {
-        enginesLock.withLock { map in
-            map.removeAll(keepingCapacity: false)
-        }
+        sessionRegistry.removeAll()
         let continuations = eventsLock.withLock { map -> [AsyncStream<VaultSessionEvent>.Continuation] in
             let list = Array(map.values)
             map.removeAll(keepingCapacity: false)
@@ -339,32 +312,36 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         return await engine.hasLoadedInMemoryIndex()
     }
 
-    /// Atomically tears down all unlocked runtime resources for `accountID` (in-memory
-    /// summary/search index, metadata cache, session lease, and generation fences).
-    nonisolated func teardownRuntimeForLock(accountID: String) async {
-        await twoFactorService.clearPendingUVT(accountID: accountID)
-        guard let engine = existingAccountEngine(for: accountID) else { return }
+    /// Atomically tears down all unlocked runtime resources for `engine` (in-memory
+    /// summary/search index and metadata cache).
+    nonisolated func teardownRuntimeForLock(engine: AccountEngine) async {
+        await twoFactorService.clearPendingUVT(accountID: engine.accountID)
         await engine.clearResourcesForLock()
     }
 
     /// Atomically tears down unlocked runtime resources across every tracked account.
-    func teardownAllRuntimesForLock() async {
+    func teardownAllRuntimesForLock(engines: [AccountEngine]) async {
         await deviceApprovalService.eraseAllPendingLogins()
         await twoFactorService.clearAllPendingUVTs()
 
-        for engine in allAccountEngines() {
+        var seen = Set<String>()
+        for engine in engines {
+            seen.insert(engine.accountID)
+            await engine.clearResourcesForLock()
+        }
+        for engine in allAccountEngines() where !seen.contains(engine.accountID) {
             await engine.clearResourcesForLock()
         }
     }
 
-    /// Atomically tears down and removes the entire `AccountEngine` on sign-out, wiping
-    /// in-memory search state and returning any detached `SyncEngine`.
-    nonisolated func teardownAndRemoveRuntimeForSignOut(accountID: String) async -> SyncEngine? {
+    /// Atomically tears down `engine`'s runtime resources on sign-out without prematurely
+    /// removing it from `sessionRegistry` (safe eviction occurs on unpin once signed out and idle).
+    nonisolated func teardownRuntimeForSignOut(engine: AccountEngine) async -> SyncEngine? {
+        let accountID = engine.accountID
         await twoFactorService.clearPendingUVT(accountID: accountID)
         transferService.removeImportGate(for: accountID)
-        let engine = removeAccountEngine(for: accountID)
-        let detached = await engine?.detachResourcesForSignOut()
-        return detached?.syncEngine
+        let detached = await engine.detachResourcesForSignOut()
+        return detached.syncEngine
     }
 
     // MARK: - Per-Account Session FSM & AutoFill Access Mode
@@ -376,47 +353,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     }
 
     package nonisolated func sessionActor(for accountID: String) -> AccountSessionActor {
-        sessionOwners.withLock { owners in
-            if let existing = owners[accountID] {
-                return existing.actor
-            }
-            let actor = AccountSessionActor(accountID: accountID)
-            owners[accountID] = SessionOwnerEntry(actor: actor)
-            return actor
-        }
-    }
-
-    nonisolated func borrowSessionActor(for accountID: String) -> AccountSessionActor {
-        sessionOwners.withLock { owners in
-            if var existing = owners[accountID] {
-                existing.activeTransitions += 1
-                existing.evictWhenIdle = false
-                owners[accountID] = existing
-                return existing.actor
-            }
-            let actor = AccountSessionActor(accountID: accountID)
-            owners[accountID] = SessionOwnerEntry(actor: actor, activeTransitions: 1)
-            return actor
-        }
-    }
-
-    nonisolated func releaseSessionActor(for accountID: String, actor: AccountSessionActor, evictIfIdle: Bool = false) {
-        sessionOwners.withLock { owners in
-            guard var entry = owners[accountID], entry.actor === actor else { return }
-            entry.activeTransitions = max(0, entry.activeTransitions - 1)
-            if evictIfIdle {
-                entry.evictWhenIdle = true
-            }
-            if entry.evictWhenIdle && entry.activeTransitions == 0 {
-                owners.removeValue(forKey: accountID)
-            } else {
-                owners[accountID] = entry
-            }
-        }
-    }
-
-    nonisolated func allKnownSessionAccountIDs() -> [String] {
-        sessionOwners.withLock { Array($0.keys) }
+        sessionRegistry.engine(for: accountID).sessionActor
     }
 
     /// Resolves the AutoFill access mode strictly scoped to `accountID`.
@@ -470,18 +407,24 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         }
 
         // Renew session leases for any accounts that remained unlocked across backgrounding.
-        for engine in allAccountEngines() {
-            await engine.invalidateSearchIndex()
-            let id = engine.accountID
-            try await engine.sessionActor.runSerializedTransition(cancellable: false) { [self] _ in
-                guard let old = await engine.currentSessionLease(),
-                      await keyring.isUnlocked(accountID: id),
-                      try await database.session(accountID: id)?.sessionID == old.sessionID else { return }
-                let generation = try await keyring.renewGeneration(accountID: id, expected: old.generation)
-                let lease = AccountSessionLease(accountID: id, sessionID: old.sessionID,
-                                                generation: generation, issuedAt: now())
-                await engine.setSessionLease(lease)
-                await authMiddleware.registerLease(accountID: id, lease: lease)
+        for id in sessionRegistry.allAccountIDs().sorted() {
+            _ = try await sessionRegistry.withEngineIfPresent(for: id) { engine in
+                await engine.invalidateSearchIndex()
+                try await engine.sessionActor.runSerializedTransition(cancellable: false) { [self] epoch in
+                    guard let old = engine.sessionActor.currentLeaseSync(),
+                          await keyring.isUnlocked(accountID: id),
+                          try await database.session(accountID: id)?.sessionID == old.sessionID else { return }
+                    let generation = try await keyring.renewGeneration(accountID: id, expected: old.generation)
+                    let lease = AccountSessionLease(
+                        accountID: id,
+                        sessionID: old.sessionID,
+                        generation: generation,
+                        issuedAt: now()
+                    )
+                    try await engine.sessionActor.installLease(lease, epoch: epoch)
+                    await engine.clearInMemoryIndex()
+                    await authMiddleware.registerLease(accountID: id, lease: lease)
+                }
             }
         }
     }
@@ -863,56 +806,34 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         }
     }
 
+    nonisolated func currentLeaseSync(for accountID: String) -> AccountSessionLease? {
+        existingAccountEngine(for: accountID)?.sessionActor.currentLeaseSync()
+    }
+
+    nonisolated func isLeaseActiveSync(_ lease: AccountSessionLease) -> Bool {
+        existingAccountEngine(for: lease.accountID)?.sessionActor.matchesActiveLease(lease) == true
+    }
+
     nonisolated func isLeaseActive(_ lease: AccountSessionLease) async -> Bool {
-        guard let engine = existingAccountEngine(for: lease.accountID) else { return false }
-        return await engine.currentSessionLease()?.matches(lease) == true
+        isLeaseActiveSync(lease)
     }
 
     nonisolated func requireActiveLease(_ lease: AccountSessionLease) async throws {
-        guard await isLeaseActive(lease) else { throw VaultCoreError.locked }
+        guard isLeaseActiveSync(lease) else { throw VaultCoreError.locked }
     }
 
+    /// Non-mutating O(1) active lease lookup reading `AccountSessionActor`'s atomic shadow
+    /// and verifying keyring generation consistency. Never lazily mints or resurrects a lease.
     nonisolated func activeLease(for accountID: String) async throws -> AccountSessionLease {
-        // Strictly refuse to issue or reuse a session lease for a locked account so actor
-        // reentrancy across slow KDF or network awaits can never resurrect a revoked lease.
-        guard let generation = await keyring.generation(for: accountID) else {
+        guard let engine = existingAccountEngine(for: accountID),
+              let lease = engine.sessionActor.currentLeaseSync() else {
             throw VaultCoreError.locked
         }
-        let engine = accountEngine(for: accountID)
-        if let existing = await engine.currentSessionLease(),
-           existing.generation == generation {
-            return existing
+        guard let generation = await keyring.generation(for: accountID),
+              generation == lease.generation,
+              engine.sessionActor.matchesActiveLease(lease) else {
+            throw VaultCoreError.locked
         }
-        let session = try await requireSessionRow(accountID: accountID)
-        return try await engine.run { isolatedEngine in
-            let fsmState = await isolatedEngine.sessionActor.currentState()
-            guard fsmState != .locking, fsmState != .locked, fsmState != .signedOut else {
-                throw VaultCoreError.locked
-            }
-            guard let postGeneration = await self.keyring.generation(for: accountID),
-                  postGeneration == generation else {
-                throw VaultCoreError.locked
-            }
-            if let existing = isolatedEngine.currentSessionLease(),
-               existing.generation == postGeneration,
-               existing.sessionID == session.sessionID {
-                return existing
-            }
-            let lease = AccountSessionLease(
-                accountID: accountID,
-                sessionID: session.sessionID,
-                generation: postGeneration,
-                issuedAt: self.now()
-            )
-            isolatedEngine.setSessionLease(lease)
-            await self.authMiddleware.registerLease(accountID: accountID, lease: lease)
-            // Final fence in case `lock()` ran while registering with `authMiddleware`.
-            guard await self.keyring.generation(for: accountID) == postGeneration,
-                  isolatedEngine.currentSessionLease()?.matches(lease) == true else {
-                await self.authMiddleware.revoke(accountID: accountID)
-                throw VaultCoreError.locked
-            }
-            return lease
-        }
+        return lease
     }
 }

@@ -21,15 +21,15 @@ extension VaultContainer {
         newPassword: String,
         hint: String?
     ) async throws -> AccountCredentialChangeResult {
-        let sessionActor = borrowSessionActor(for: accountID)
-        defer { releaseSessionActor(for: accountID, actor: sessionActor) }
-        return try await sessionActor.runSerializedTransition { [self] _ in
-            try await self.performChangeMasterPassword(
-                accountID: accountID,
-                currentPassword: currentPassword,
-                newPassword: newPassword,
-                hint: hint
-            )
+        try await sessionRegistry.withEngine(for: accountID, createIfMissing: true) { engine in
+            try await engine.sessionActor.runSerializedTransition { [self] _ in
+                try await self.performChangeMasterPassword(
+                    accountID: accountID,
+                    currentPassword: currentPassword,
+                    newPassword: newPassword,
+                    hint: hint
+                )
+            }
         }
     }
 
@@ -189,14 +189,14 @@ extension VaultContainer {
         masterPassword: String,
         newParameters: KdfParameters
     ) async throws -> AccountCredentialChangeResult {
-        let sessionActor = borrowSessionActor(for: accountID)
-        defer { releaseSessionActor(for: accountID, actor: sessionActor) }
-        return try await sessionActor.runSerializedTransition { [self] _ in
-            try await self.performChangeKDF(
-                accountID: accountID,
-                masterPassword: masterPassword,
-                newParameters: newParameters
-            )
+        try await sessionRegistry.withEngine(for: accountID, createIfMissing: true) { engine in
+            try await engine.sessionActor.runSerializedTransition { [self] _ in
+                try await self.performChangeKDF(
+                    accountID: accountID,
+                    masterPassword: masterPassword,
+                    newParameters: newParameters
+                )
+            }
         }
     }
 
@@ -434,7 +434,7 @@ extension VaultContainer {
 
             // Guard against concurrent lock or sign-out while `passwordToken` was in flight.
             guard await keyring.isUnlocked(accountID: accountID),
-                  await accountEngine(for: accountID).currentSessionLease()?.matches(lease) == true,
+                  isLeaseActiveSync(lease),
                   let liveSession = try? await database.session(accountID: accountID),
                   liveSession.sessionID == lease.sessionID else {
                 return true
