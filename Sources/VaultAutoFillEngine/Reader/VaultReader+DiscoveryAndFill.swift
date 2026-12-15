@@ -713,8 +713,7 @@ extension VaultReader {
             }
         }
         unique.sort { lhs, rhs in
-            if lhs.metaPage != rhs.metaPage { return lhs.metaPage < rhs.metaPage }
-            return lhs.metaSlot < rhs.metaSlot
+            lhs.recordIndex < rhs.recordIndex
         }
         return unique
     }

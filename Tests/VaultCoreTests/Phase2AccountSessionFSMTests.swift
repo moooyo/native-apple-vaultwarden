@@ -524,8 +524,8 @@ struct Phase2AccountSessionFSMTests {
         // 3. Signing out Account B leaves Account A's ticket untouched.
         try await harness.container.signOut(accountID: accountB.id)
 
-        // Account A can still consume its ticket!
-        let consumed = await harness.conditionalTicketStore.consumeMatching(
+        // Account A can still claim and consume its ticket!
+        let consumed = await harness.conditionalTicketStore.claimMatching(
             accountID: accountA.id,
             sessionID: sessionA.sessionID,
             rpID: "example.com",
@@ -536,6 +536,7 @@ struct Phase2AccountSessionFSMTests {
             Issue.record("Expected Account A's ticket to survive Account B's disableBiometric/lock/signOut")
             return
         }
+        await harness.conditionalTicketStore.finalizeClaim(ticket: matchedTicket)
         #expect(matchedTicket.accountID == accountA.id)
 
         // 4. Locking Account A itself MUST clear Account A's ticket.
@@ -548,7 +549,7 @@ struct Phase2AccountSessionFSMTests {
             existingCredentialIDs: []
         )
         await harness.container.lock(accountID: accountA.id)
-        let afterLockA = await harness.conditionalTicketStore.consumeMatching(
+        let afterLockA = await harness.conditionalTicketStore.claimMatching(
             accountID: accountA.id,
             sessionID: sessionA.sessionID,
             rpID: "example.com",
@@ -567,7 +568,7 @@ struct Phase2AccountSessionFSMTests {
             existingCredentialIDs: []
         )
         await harness.container.lockAll()
-        let afterLockAll = await harness.conditionalTicketStore.consumeMatching(
+        let afterLockAll = await harness.conditionalTicketStore.claimMatching(
             accountID: accountA.id,
             sessionID: sessionA.sessionID,
             rpID: "example.com",

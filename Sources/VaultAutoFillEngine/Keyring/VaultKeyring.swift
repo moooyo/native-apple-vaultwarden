@@ -45,16 +45,7 @@ public actor VaultKeyring {
         }
     }
 
-    struct SummaryKeySnapshot: Sendable {
-        let userKey: SymmetricCryptoKey
-        let organizationKeys: [String: SymmetricCryptoKey]
-        let generation: UInt64
-    }
-
-    static let concurrentSummaryBatchThreshold = 64
-    static let maxSummaryConcurrency = 8
-
-    var contexts: [String: AccountKeyContext] = [:]
+    private var contexts: [String: AccountKeyContext] = [:]
     /// Upper bound on Argon2id memory in KiB enforced by password-based `unlock(...)`.
     public nonisolated let maximumArgon2MemoryKiB: Int
 
@@ -585,30 +576,6 @@ public actor VaultKeyring {
         } catch {
             throw VaultKeyringError.decryptionFailed
         }
-    }
-
-    static func decryptOptionalSummaryText(_ encString: EncString, using key: SymmetricCryptoKey) throws -> String? {
-        do {
-            return try decryptText(encString, using: key)
-        } catch VaultKeyringError.locked {
-            throw VaultKeyringError.locked
-        } catch {
-            return nil
-        }
-    }
-
-    static func decryptCardLastFourDigits(_ encNumber: EncString, using key: SymmetricCryptoKey) throws -> String? {
-        var numberBytes = try decryptData(encNumber, using: key)
-        defer { numberBytes.withUnsafeMutableBytes(SecureBytes.erase) }
-        var lastFourASCII: [UInt8] = []
-        lastFourASCII.reserveCapacity(4)
-        for byte in numberBytes.reversed() where byte >= UInt8(ascii: "0") && byte <= UInt8(ascii: "9") {
-            lastFourASCII.append(byte)
-            if lastFourASCII.count == 4 { break }
-        }
-        guard lastFourASCII.count == 4 else { return nil }
-        lastFourASCII.reverse()
-        return String(decoding: lastFourASCII, as: UTF8.self)
     }
 
     package static func unwrapSymmetricKey(

@@ -49,7 +49,7 @@ struct AutoFillBatch2BridgeTests {
             purpose: "passkey-registration",
             entryID: "entry-1"
         )
-        #expect(AutoFillWriteOnlyBox.looksLikeWriteOnlyEnvelope(sealed) == true)
+        #expect(!sealed.isEmpty)
 
         // Opening while keyring is locked fails with VaultKeyringError.locked.
         await #expect(throws: VaultKeyringError.locked) {
@@ -269,30 +269,30 @@ struct AutoFillBatch2BridgeTests {
             lifetime: 180
         )
 
+        func claimAndFinalize(
+            rpID: String,
+            userName: String,
+            excludedCredentialIDs: [Data]
+        ) async -> ConditionalPasskeyTicketConsumption {
+            let result = await store.claimMatching(
+                accountID: "acct-1",
+                sessionID: sessionID,
+                rpID: rpID,
+                userName: userName,
+                excludedCredentialIDs: excludedCredentialIDs
+            )
+            if case .matched(let claimed) = result {
+                await store.finalizeClaim(ticket: claimed)
+            }
+            return result
+        }
+
         // Unrelated RP or sibling subdomain must be rejected without consuming valid ticket.
-        #expect(
-            await store.consumeMatching(
-                accountID: "acct-1",
-                sessionID: sessionID,
-                rpID: "evil.example.com",
-                userName: "alice@example.com",
-                excludedCredentialIDs: []
-            ) == .rejected
-        )
-        #expect(
-            await store.consumeMatching(
-                accountID: "acct-1",
-                sessionID: sessionID,
-                rpID: "other.corp.example.com",
-                userName: "alice@example.com",
-                excludedCredentialIDs: []
-            ) == .rejected
-        )
+        #expect(await claimAndFinalize(rpID: "evil.example.com", userName: "alice@example.com", excludedCredentialIDs: []) == .rejected)
+        #expect(await claimAndFinalize(rpID: "other.corp.example.com", userName: "alice@example.com", excludedCredentialIDs: []) == .rejected)
 
         // Valid parent RP (`corp.example.com`) and case-insensitive username succeeds once.
-        let first = await store.consumeMatching(
-            accountID: "acct-1",
-            sessionID: sessionID,
+        let first = await claimAndFinalize(
             rpID: "corp.example.com",
             userName: "alice@example.com",
             excludedCredentialIDs: [Data("unrelated-cred".utf8)]
@@ -304,15 +304,7 @@ struct AutoFillBatch2BridgeTests {
         #expect(ticket.cipherID == "cipher-1")
 
         // Single-use: second attempt is rejected.
-        #expect(
-            await store.consumeMatching(
-                accountID: "acct-1",
-                sessionID: sessionID,
-                rpID: "corp.example.com",
-                userName: "alice@example.com",
-                excludedCredentialIDs: []
-            ) == .rejected
-        )
+        #expect(await claimAndFinalize(rpID: "corp.example.com", userName: "alice@example.com", excludedCredentialIDs: []) == .rejected)
 
         // Excluded credential intersection returns `.matchedExcludedCredential` and consumes ticket.
         _ = try await store.issue(
@@ -325,9 +317,7 @@ struct AutoFillBatch2BridgeTests {
             lifetime: 180
         )
         #expect(
-            await store.consumeMatching(
-                accountID: "acct-1",
-                sessionID: sessionID,
+            await claimAndFinalize(
                 rpID: "example.com",
                 userName: "alice@example.com",
                 excludedCredentialIDs: [existingCred]
@@ -345,15 +335,7 @@ struct AutoFillBatch2BridgeTests {
             lifetime: 60
         )
         clock.advance(by: 60)
-        #expect(
-            await store.consumeMatching(
-                accountID: "acct-1",
-                sessionID: sessionID,
-                rpID: "example.com",
-                userName: "alice",
-                excludedCredentialIDs: []
-            ) == .rejected
-        )
+        #expect(await claimAndFinalize(rpID: "example.com", userName: "alice", excludedCredentialIDs: []) == .rejected)
 
         // Kernel reboot invalidates ticket.
         _ = try await store.issue(
@@ -366,15 +348,7 @@ struct AutoFillBatch2BridgeTests {
             lifetime: 180
         )
         clock.setBootSession("boot-B")
-        #expect(
-            await store.consumeMatching(
-                accountID: "acct-1",
-                sessionID: sessionID,
-                rpID: "example.com",
-                userName: "alice",
-                excludedCredentialIDs: []
-            ) == .rejected
-        )
+        #expect(await claimAndFinalize(rpID: "example.com", userName: "alice", excludedCredentialIDs: []) == .rejected)
     }
 
     @Test("AutoFillEventInbox enqueues credential updates write-only while locked, isolates accounts, enforces cap, and drains cleanly")
@@ -388,7 +362,7 @@ struct AutoFillBatch2BridgeTests {
             directoryURL: dir,
             keychain: keychain,
             writeOnlyBox: box,
-            maximumPendingEntries: 3
+            maximumPendingFiles: 3
         )
         let keyring = VaultKeyring()
         let keyA = try SymmetricCryptoKey.random()

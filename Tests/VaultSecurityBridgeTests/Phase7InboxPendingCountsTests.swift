@@ -87,7 +87,7 @@ struct Phase7InboxPendingCountsTests {
         #expect(try await inbox.pendingEventFileCount(accountID: "acct-b") == 1)
         #expect(try await inbox.pendingEventFileCount(accountID: "acct-c") == 0)
 
-        // Inject a malformed .ovevt file and trigger quarantine during unlocked read.
+        // Inject a malformed .ovevt file and trigger direct unlink during unlocked drain.
         try Data("corrupt-wire-json".utf8).write(
             to: accountADir.appendingPathComponent("corrupt-entry.\(AutoFillEventInbox.fileExtension)")
         )
@@ -98,17 +98,18 @@ struct Phase7InboxPendingCountsTests {
         #expect(snapshot.quarantinedCount == 1)
         await keyring.lockAll()
 
-        let countsAfterQuarantine = try await inbox.pendingFileCounts(accountID: "acct-a")
-        #expect(countsAfterQuarantine.pendingEventCount == 2)
-        #expect(countsAfterQuarantine.quarantinedEventCount == 1)
-        #expect(countsAfterQuarantine.hasPendingEvents == true)
-        #expect(countsAfterQuarantine.hasQuarantinedEvents == true)
+        let countsAfterDrain = try await inbox.pendingFileCounts(accountID: "acct-a")
+        #expect(countsAfterDrain.pendingEventCount == 2)
+        #expect(countsAfterDrain.quarantinedEventCount == 0)
+        #expect(countsAfterDrain.hasPendingEvents == true)
+        #expect(countsAfterDrain.hasQuarantinedEvents == false)
+        #expect(!FileManager.default.fileExists(atPath: accountADir.appendingPathComponent(".quarantine").path))
 
-        // Acknowledge both active events; quarantined count stays visible until explicitly cleaned.
+        // Acknowledge both active events; pending count drops to zero.
         await inbox.acknowledge(ids: [saveA1.id, saveA2.id], accountID: "acct-a")
         let countsAfterAck = try await inbox.pendingFileCounts(accountID: "acct-a")
         #expect(countsAfterAck.pendingEventCount == 0)
-        #expect(countsAfterAck.quarantinedEventCount == 1)
+        #expect(countsAfterAck.quarantinedEventCount == 0)
     }
 
     @Test("Throws storageUnavailable for symlinked or unreadable account inbox directory instead of returning zero")
