@@ -142,7 +142,7 @@ struct SyncTestHarness {
         let keyring = VaultKeyring()
         let userKey = try SymmetricCryptoKey.random()
         let wrappingKey = try SymmetricCryptoKey.random()
-        let rawUserKey = userKey.withCombinedBytes { Data($0) }
+        let rawUserKey = try userKey.withLiveCombinedBytes { Data($0) }
         let protectedUserKey = try SymmetricCrypto.encrypt(rawUserKey, using: wrappingKey)
         wrappingKey.erase()
 

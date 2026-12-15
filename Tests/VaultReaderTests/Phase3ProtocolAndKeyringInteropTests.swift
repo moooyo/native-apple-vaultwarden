@@ -60,7 +60,7 @@ struct Phase3ProtocolAndKeyringInteropTests {
         defer { modernKey.erase() }
         try await modernKeyring.unlock(accountID: "acct-modern", userKey: modernKey)
 
-        let modernEncHalf = modernKey.withCombinedBytes { Data($0.prefix(32)) }
+        let modernEncHalf = try modernKey.withLiveEncryptionBytes { Data($0) }
         let downgradedType0 = try Self.makeType0(Data("downgraded".utf8), key32: modernEncHalf)
         let downgradedType1 = try Self.makeType1(Data("downgraded".utf8), key32: modernEncHalf)
         let type7Unsupported = EncString(type: .coseEncrypt0_B64, iv: nil, ciphertext: Data([0xD0, 0x01]), mac: nil)
@@ -93,7 +93,7 @@ struct Phase3ProtocolAndKeyringInteropTests {
         defer { pkcs8.withUnsafeMutableBytes(SecureBytes.erase) }
         let encPriv = try SymmetricCrypto.encrypt(pkcs8, using: userKey)
         let encOrg = try RSACrypto.encrypt(
-            orgKey.withCombinedBytes { Data($0) },
+            try orgKey.withLiveCombinedBytes { Data($0) },
             publicKeySPKI: rsaPair.publicKeySPKI,
             type: .rsa2048_OaepSha256_B64
         )

@@ -60,11 +60,10 @@ public struct SymmetricCryptoKey: Sendable, Equatable {
         return try SymmetricCryptoKey(combined: box)
     }
 
-    @available(*, deprecated, message: "Use withLiveCombinedBytes or withLiveCombinedSpan so erased keys fail closed instead of returning zeroes.")
-    public func withCombinedBytes<R: ~Copyable>(
-        _ body: (UnsafeRawBufferPointer) throws -> R
-    ) rethrows -> R {
-        try storage.withUnsafeBytes(body)
+    package func isZeroizedForTesting() -> Bool {
+        storage.withUnsafeBytes { bytes in
+            bytes.allSatisfy { $0 == 0 }
+        }
     }
 
     public func withLiveEncryptionBytes<R: ~Copyable>(

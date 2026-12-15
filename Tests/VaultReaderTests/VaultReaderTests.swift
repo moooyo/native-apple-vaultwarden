@@ -664,7 +664,7 @@ struct VaultReaderTests {
         }
         let orgKey = try SymmetricCryptoKey.random()
         defer { orgKey.erase() }
-        let encOrgKey = try orgKey.withCombinedBytes { bytes in
+        let encOrgKey = try orgKey.withLiveCombinedBytes { bytes in
             try RSACrypto.encrypt(Data(bytes), publicKeySPKI: rsaPair.publicKeySPKI, type: .rsa2048_OaepSha1_B64)
         }
 

@@ -137,8 +137,7 @@ struct SecretBoxAndSymmetricTests {
         #expect(throws: CryptoError.keyErased) {
             _ = try key1.withLiveCombinedBytes { Data($0) }
         }
-        let allZero = key1.withCombinedBytes { $0.allSatisfy { $0 == 0 } }
-        #expect(allZero)
+        #expect(key1.isZeroizedForTesting())
     }
 
     @Test("SymmetricCrypto AES-256-CBC + HMAC-SHA256 round-trip and tamper rejection")

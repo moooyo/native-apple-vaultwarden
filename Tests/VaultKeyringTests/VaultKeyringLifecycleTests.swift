@@ -21,7 +21,7 @@ struct VaultKeyringLifecycleTests {
         defer { stretched.erase() }
 
         let userKey = try SymmetricCryptoKey.random()
-        let raw = userKey.withCombinedBytes { Data($0) }
+        let raw = try userKey.withLiveCombinedBytes { Data($0) }
         let protected = try SymmetricCrypto.encrypt(raw, using: stretched)
         return (userKey, protected)
     }
@@ -241,8 +241,8 @@ struct VaultKeyringLifecycleTests {
             orgKey2.erase()
         }
 
-        let rawOrg1 = orgKey1.withCombinedBytes { Data($0) }
-        let rawOrg2 = orgKey2.withCombinedBytes { Data($0) }
+        let rawOrg1 = try orgKey1.withLiveCombinedBytes { Data($0) }
+        let rawOrg2 = try orgKey2.withLiveCombinedBytes { Data($0) }
         let encOrg1 = try RSACrypto.encrypt(rawOrg1, publicKeySPKI: rsaPair.publicKeySPKI, type: .rsa2048_OaepSha1_B64)
         let encOrg2 = try RSACrypto.encrypt(rawOrg2, publicKeySPKI: rsaPair.publicKeySPKI, type: .rsa2048_OaepSha256_B64)
 
@@ -319,7 +319,7 @@ struct VaultKeyringLifecycleTests {
 
         let protectedPriv = try Self.encryptPrivateKey(rsaPair, using: userKey)
         let encOrgKey = try RSACrypto.encrypt(
-            orgKey.withCombinedBytes { Data($0) },
+            try orgKey.withLiveCombinedBytes { Data($0) },
             publicKeySPKI: rsaPair.publicKeySPKI,
             type: .rsa2048_OaepSha256_B64
         )

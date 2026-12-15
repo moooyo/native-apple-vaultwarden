@@ -1182,7 +1182,7 @@ struct DeterministicSimulationTests {
         defer { userKey.erase() }
         let wrapKey = try SymmetricCryptoKey.random()
         defer { wrapKey.erase() }
-        let protectedUserKey = try SymmetricCrypto.encrypt(userKey.withCombinedBytes { Data($0) }, using: wrapKey)
+        let protectedUserKey = try SymmetricCrypto.encrypt(try userKey.withLiveCombinedBytes { Data($0) }, using: wrapKey)
 
         let accountID = "acct-dst7"
         let lease = AccountSessionLease(accountID: accountID, sessionID: UUID(), generation: 1)
