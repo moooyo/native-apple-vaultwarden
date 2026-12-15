@@ -634,10 +634,17 @@ extension VaultContainer {
             )
         }
 
-        try await mutationCoordinator(for: accountID).run { [database] in
+        guard let runtime = existingAccountEngine(for: accountID) else { throw VaultCoreError.locked }
+        try await runtime.mutationCoordinator.run { [database] in
             try await self.requireActiveLease(lease)
-            try await database.inTransaction { db in
+            let applied = try await database.inTransaction { db in
                 try db.upsertCiphersInCurrentTransaction([updatedRow])
+            }
+            for row in applied {
+                runtime.mutationLedger.recordCipherUpsert(
+                    id: row.id,
+                    revisionOrderKey: RevisionTimestamp.orderingKey(row.revisionDate)
+                )
             }
         }
 
@@ -712,10 +719,17 @@ extension VaultContainer {
             throw VaultCoreError.map(error)
         }
 
-        try await mutationCoordinator(for: accountID).run { [database] in
+        guard let runtime = existingAccountEngine(for: accountID) else { throw VaultCoreError.locked }
+        try await runtime.mutationCoordinator.run { [database] in
             try await self.requireActiveLease(lease)
-            try await database.inTransaction { db in
+            let applied = try await database.inTransaction { db in
                 try db.upsertCiphersInCurrentTransaction([updated])
+            }
+            for row in applied {
+                runtime.mutationLedger.recordCipherUpsert(
+                    id: row.id,
+                    revisionOrderKey: RevisionTimestamp.orderingKey(row.revisionDate)
+                )
             }
         }
         await postVaultMutationRefresh(accountID: accountID, changedCipherIDs: [existing.id])
@@ -772,11 +786,13 @@ extension VaultContainer {
         }
 
         do {
-            try await mutationCoordinator(for: accountID).run { [database] in
+            guard let runtime = existingAccountEngine(for: accountID) else { throw VaultCoreError.locked }
+            try await runtime.mutationCoordinator.run { [database] in
                 try await self.requireActiveLease(lease)
                 try await database.inTransaction { db in
                     try db.deleteCipher(id: cipherID, accountID: accountID)
                 }
+                runtime.mutationLedger.recordCipherDelete(id: cipherID)
             }
         } catch {
             throw VaultCoreError.map(error)
@@ -886,11 +902,17 @@ extension VaultContainer {
         guard let runtime = existingAccountEngine(for: accountID) else { throw VaultCoreError.locked }
         try await runtime.mutationCoordinator.run { [database] in
             guard runtime.sessionActor.matchesActiveLease(lease) else { throw VaultCoreError.locked }
-            try await database.inTransaction { db in
+            let applied = try await database.inTransaction { db in
                 for id in receipts {
                     try db.completePasskeyImport(id: id, accountID: accountID)
                 }
-                try db.upsertCiphersInCurrentTransaction([row])
+                return try db.upsertCiphersInCurrentTransaction([row])
+            }
+            for appliedRow in applied {
+                runtime.mutationLedger.recordCipherUpsert(
+                    id: appliedRow.id,
+                    revisionOrderKey: RevisionTimestamp.orderingKey(appliedRow.revisionDate)
+                )
             }
         }
     }
@@ -947,8 +969,14 @@ extension VaultContainer {
         guard let runtime = existingAccountEngine(for: accountID) else { throw VaultCoreError.locked }
         try await runtime.mutationCoordinator.run { [database, confirmed] in
             guard runtime.sessionActor.matchesActiveLease(lease) else { throw VaultCoreError.locked }
-            try await database.inTransaction { db in
+            let applied = try await database.inTransaction { db in
                 try db.upsertCiphersInCurrentTransaction(confirmed)
+            }
+            for row in applied {
+                runtime.mutationLedger.recordCipherUpsert(
+                    id: row.id,
+                    revisionOrderKey: RevisionTimestamp.orderingKey(row.revisionDate)
+                )
             }
         }
         let ids = confirmed.map(\.id)

@@ -9,31 +9,12 @@ actor FakeVaultSyncAPI: VaultSyncAPI {
     enum RecordedCall: Equatable, Sendable {
         case revisionDate(accountID: String)
         case sync(accountID: String, excludeDomains: Bool)
-        case createCipher(accountID: String)
-        case createCipherWithCollections(accountID: String, collectionIDs: [String])
-        case updateCipher(id: String, accountID: String, lastKnownRevisionDate: Date?)
-        case deleteCipher(id: String, accountID: String)
-        case softDeleteCipher(id: String, accountID: String)
-        case restoreCipher(id: String, accountID: String)
-        case archiveCipher(id: String, accountID: String)
-        case unarchiveCipher(id: String, accountID: String)
-        case createFolder(accountID: String)
-        case updateFolder(id: String, accountID: String)
-        case deleteFolder(id: String, accountID: String)
-        case deleteSend(id: String, accountID: String)
     }
 
     private(set) var calls: [RecordedCall] = []
 
     var revisionDateHandler: @Sendable (String, AccountSessionLease) async throws -> RevisionDateResponse
     var syncHandler: @Sendable (String, AccountSessionLease, Bool) async throws -> SyncResponse
-    var createCipherHandler: @Sendable (CipherRequest, String, AccountSessionLease) async throws -> CipherResponse
-    var createCipherWithCollectionsHandler: @Sendable (CipherCreateWithCollectionsRequest, String, AccountSessionLease) async throws -> CipherResponse
-    var updateCipherHandler: @Sendable (String, CipherRequest, String, AccountSessionLease) async throws -> CipherResponse
-    var deleteCipherHandler: @Sendable (String, String, AccountSessionLease) async throws -> Void
-    var createFolderHandler: @Sendable (FolderRequest, String, AccountSessionLease) async throws -> FolderResponse
-    var updateFolderHandler: @Sendable (String, FolderRequest, String, AccountSessionLease) async throws -> FolderResponse
-    var deleteFolderHandler: @Sendable (String, String, AccountSessionLease) async throws -> Void
 
     init(
         defaultRevisionDate: RevisionDateResponse = RevisionDateResponse(milliseconds: 1_767_225_600_000),
@@ -48,23 +29,6 @@ actor FakeVaultSyncAPI: VaultSyncAPI {
                 profile: ProfileResponse(id: accountID, email: "user@example.com")
             )
         }
-        self.createCipherHandler = { _, _, _ in
-            throw NetworkingError.httpStatus(501, message: "Unconfigured createCipher", retryAfter: nil)
-        }
-        self.createCipherWithCollectionsHandler = { _, _, _ in
-            throw NetworkingError.httpStatus(501, message: "Unconfigured createCipherWithCollections", retryAfter: nil)
-        }
-        self.updateCipherHandler = { _, _, _, _ in
-            throw NetworkingError.httpStatus(501, message: "Unconfigured updateCipher", retryAfter: nil)
-        }
-        self.deleteCipherHandler = { _, _, _ in }
-        self.createFolderHandler = { req, _, _ in
-            FolderResponse(id: "server-folder-\(UUID().uuidString)", name: req.name, revisionDate: Date())
-        }
-        self.updateFolderHandler = { id, req, _, _ in
-            FolderResponse(id: id, name: req.name, revisionDate: Date())
-        }
-        self.deleteFolderHandler = { _, _, _ in }
     }
 
     func setRevisionDateHandler(
@@ -77,36 +41,6 @@ actor FakeVaultSyncAPI: VaultSyncAPI {
         _ handler: @escaping @Sendable (String, AccountSessionLease, Bool) async throws -> SyncResponse
     ) {
         self.syncHandler = handler
-    }
-
-    func setCreateCipherHandler(
-        _ handler: @escaping @Sendable (CipherRequest, String, AccountSessionLease) async throws -> CipherResponse
-    ) {
-        self.createCipherHandler = handler
-    }
-
-    func setCreateCipherWithCollectionsHandler(
-        _ handler: @escaping @Sendable (CipherCreateWithCollectionsRequest, String, AccountSessionLease) async throws -> CipherResponse
-    ) {
-        self.createCipherWithCollectionsHandler = handler
-    }
-
-    func setUpdateCipherHandler(
-        _ handler: @escaping @Sendable (String, CipherRequest, String, AccountSessionLease) async throws -> CipherResponse
-    ) {
-        self.updateCipherHandler = handler
-    }
-
-    func setDeleteCipherHandler(
-        _ handler: @escaping @Sendable (String, String, AccountSessionLease) async throws -> Void
-    ) {
-        self.deleteCipherHandler = handler
-    }
-
-    func setCreateFolderHandler(
-        _ handler: @escaping @Sendable (FolderRequest, String, AccountSessionLease) async throws -> FolderResponse
-    ) {
-        self.createFolderHandler = handler
     }
 
     func resetCalls() {
@@ -142,134 +76,6 @@ actor FakeVaultSyncAPI: VaultSyncAPI {
     ) async throws -> SyncResponse {
         calls.append(.sync(accountID: accountID, excludeDomains: excludeDomains))
         return try await syncHandler(accountID, lease, excludeDomains)
-    }
-
-    func createCipher(
-        _ requestBody: CipherRequest,
-        accountID: String,
-        lease: AccountSessionLease
-    ) async throws -> CipherResponse {
-        calls.append(.createCipher(accountID: accountID))
-        return try await createCipherHandler(requestBody, accountID, lease)
-    }
-
-    func createCipherWithCollections(
-        _ requestBody: CipherCreateWithCollectionsRequest,
-        accountID: String,
-        lease: AccountSessionLease
-    ) async throws -> CipherResponse {
-        calls.append(
-            .createCipherWithCollections(
-                accountID: accountID,
-                collectionIDs: requestBody.collectionIds
-            )
-        )
-        return try await createCipherWithCollectionsHandler(requestBody, accountID, lease)
-    }
-
-    func updateCipher(
-        id: String,
-        request requestBody: CipherRequest,
-        accountID: String,
-        lease: AccountSessionLease
-    ) async throws -> CipherResponse {
-        calls.append(
-            .updateCipher(
-                id: id,
-                accountID: accountID,
-                lastKnownRevisionDate: requestBody.lastKnownRevisionDate
-            )
-        )
-        return try await updateCipherHandler(id, requestBody, accountID, lease)
-    }
-
-    func deleteCipher(
-        id: String,
-        accountID: String,
-        lease: AccountSessionLease
-    ) async throws {
-        calls.append(.deleteCipher(id: id, accountID: accountID))
-        try await deleteCipherHandler(id, accountID, lease)
-    }
-
-    enum VisibilityOp: Sendable { case trash, restore, archive, unarchive }
-    typealias VisibilityHandler = @Sendable (VisibilityOp, String) async throws -> CipherResponse
-    private var visibilityHandler: VisibilityHandler?
-
-    func setVisibilityHandler(_ handler: @escaping VisibilityHandler) { visibilityHandler = handler }
-    func setUpdateFolderHandler(_ handler: @escaping @Sendable (String, FolderRequest, String, AccountSessionLease) async throws -> FolderResponse) {
-        updateFolderHandler = handler
-    }
-
-    func softDeleteCipher(
-        id: String,
-        accountID: String,
-        lease: AccountSessionLease
-    ) async throws {
-        calls.append(.softDeleteCipher(id: id, accountID: accountID))
-        if let visibilityHandler { _ = try await visibilityHandler(.trash, id) }
-    }
-
-    func restoreCipher(
-        id: String,
-        accountID: String,
-        lease: AccountSessionLease
-    ) async throws -> CipherResponse {
-        calls.append(.restoreCipher(id: id, accountID: accountID))
-        if let visibilityHandler { return try await visibilityHandler(.restore, id) }
-        throw NetworkingError.httpStatus(501, message: "Unconfigured restoreCipher", retryAfter: nil)
-    }
-
-    func archiveCipher(
-        id: String,
-        accountID: String,
-        lease: AccountSessionLease
-    ) async throws -> CipherResponse {
-        calls.append(.archiveCipher(id: id, accountID: accountID))
-        if let visibilityHandler { return try await visibilityHandler(.archive, id) }
-        throw NetworkingError.httpStatus(501, message: "Unconfigured archiveCipher", retryAfter: nil)
-    }
-
-    func unarchiveCipher(
-        id: String,
-        accountID: String,
-        lease: AccountSessionLease
-    ) async throws -> CipherResponse {
-        calls.append(.unarchiveCipher(id: id, accountID: accountID))
-        if let visibilityHandler { return try await visibilityHandler(.unarchive, id) }
-        throw NetworkingError.httpStatus(501, message: "Unconfigured unarchiveCipher", retryAfter: nil)
-    }
-
-    func deleteSend(id: String, accountID: String, lease: AccountSessionLease) async throws {
-        calls.append(.deleteSend(id: id, accountID: accountID))
-    }
-
-    func createFolder(
-        _ requestBody: FolderRequest,
-        accountID: String,
-        lease: AccountSessionLease
-    ) async throws -> FolderResponse {
-        calls.append(.createFolder(accountID: accountID))
-        return try await createFolderHandler(requestBody, accountID, lease)
-    }
-
-    func updateFolder(
-        id: String,
-        request requestBody: FolderRequest,
-        accountID: String,
-        lease: AccountSessionLease
-    ) async throws -> FolderResponse {
-        calls.append(.updateFolder(id: id, accountID: accountID))
-        return try await updateFolderHandler(id, requestBody, accountID, lease)
-    }
-
-    func deleteFolder(
-        id: String,
-        accountID: String,
-        lease: AccountSessionLease
-    ) async throws {
-        calls.append(.deleteFolder(id: id, accountID: accountID))
-        try await deleteFolderHandler(id, accountID, lease)
     }
 }
 

@@ -39,9 +39,9 @@ extension SyncEngine {
         try Task.checkCancellation()
         try await requireActiveSession(lease)
 
-        try await mutationCoordinator.run { [database] in
+        let (pullToken, preSyncRevision): (AccountMutationLedger.PullToken, UInt64) = try await mutationCoordinator.run { [database, mutationLedger] in
             try await self.requireActiveSession(lease)
-            try await database.inTransaction { db in
+            return try await database.inTransaction { db in
                 let state = try db.syncState(accountID: accountID)
                 if try (state == nil && db.account(id: accountID) != nil) || state?.lastRevisionDate != nil {
                     try db.setSyncStateInCurrentTransaction(SyncStateRow(
@@ -49,9 +49,12 @@ extension SyncEngine {
                         lastSecurityStamp: state?.lastSecurityStamp, lastFullSyncAt: state?.lastFullSyncAt
                     ))
                 }
+                let token = mutationLedger.beginPull()
+                return (token, db.currentRevision(accountID: accountID))
             }
         }
-        let preSyncRevision = try await database.committedRevision(accountID: accountID)
+        defer { mutationLedger.endPull(pullToken) }
+
         let syncResponse = try await api.sync(
             accountID: accountID,
             lease: lease,
@@ -244,6 +247,8 @@ extension SyncEngine {
         try await requireActiveSession(lease)
         let commitMetrics = try await mutationCoordinator.run { [
             database,
+            mutationLedger,
+            pullToken,
             preSyncRevision,
             preparedCiphersByID,
             attachmentsByCipherID,
@@ -258,7 +263,8 @@ extension SyncEngine {
             accountKeyChanged: Bool,
             syncedCiphers: Int,
             deletedCiphers: Int,
-            syncedFolders: Int
+            syncedFolders: Int,
+            committedRevisionDate: String?
         ) in
             try await database.inTransaction { db in
                 let latestAccount = try db.account(id: accountID)
@@ -266,23 +272,29 @@ extension SyncEngine {
                     storedKey: latestAccount?.encUserKey,
                     remoteKey: remoteKey
                 ) {
-                    return (true, 0, 0, 0)
+                    return (true, 0, 0, 0, nil)
                 }
 
-                let hadConcurrentLocalMutations = db.currentRevision(accountID: accountID) != preSyncRevision
+                let delta = mutationLedger.delta(since: pullToken)
+                let hadUntrackedDBMutation = !delta.hadConcurrentMutations
+                    && (db.currentRevision(accountID: accountID) != preSyncRevision)
+                let hadConcurrentMutations = delta.hadConcurrentMutations || hadUntrackedDBMutation
 
                 let existingCipherIDs = try db.inventoryIDs(accountID: accountID, kind: .cipher)
                 let existingFolderIDs = try db.inventoryIDs(accountID: accountID, kind: .folder)
 
                 let upsertCiphers: [CipherRow]
                 let filteredAttachmentsByCipherID: [String: [AttachmentRow]]
-                if hadConcurrentLocalMutations {
+                if delta.hadConcurrentMutations {
                     var keptCiphers: [CipherRow] = []
                     keptCiphers.reserveCapacity(preparedCiphersByID.count)
                     var keptAttachments: [String: [AttachmentRow]] = [:]
                     for (cipherID, remoteRow) in preparedCiphersByID {
-                        if let localRow = try db.cipher(id: cipherID, accountID: accountID),
-                           RevisionTimestamp.orderingKey(localRow.revisionDate) > RevisionTimestamp.orderingKey(remoteRow.revisionDate) {
+                        if delta.deletedCipherIDs.contains(cipherID) {
+                            continue
+                        }
+                        if let localOrderKey = delta.upsertedCiphers[cipherID],
+                           localOrderKey >= RevisionTimestamp.orderingKey(remoteRow.revisionDate) {
                             continue
                         }
                         keptCiphers.append(remoteRow)
@@ -298,20 +310,26 @@ extension SyncEngine {
                 }
 
                 let deleteCipherIDs: [String]
-                if suppressOmissionDeletes || hadConcurrentLocalMutations {
+                if suppressOmissionDeletes || hadUntrackedDBMutation {
                     deleteCipherIDs = []
                 } else {
                     let serverCipherIDs = Set(preparedCiphersByID.keys)
-                    deleteCipherIDs = existingCipherIDs.filter { !serverCipherIDs.contains($0) }.sorted()
+                    let protectedCipherIDs = delta.protectedCipherIDs
+                    deleteCipherIDs = existingCipherIDs.filter {
+                        !serverCipherIDs.contains($0) && !protectedCipherIDs.contains($0)
+                    }.sorted()
                 }
 
                 let upsertFolders: [FolderRow]
-                if hadConcurrentLocalMutations {
+                if delta.hadConcurrentMutations {
                     var keptFolders: [FolderRow] = []
                     keptFolders.reserveCapacity(folderRowsByID.count)
                     for (folderID, remoteFolder) in folderRowsByID {
-                        if let localFolder = try db.folder(id: folderID, accountID: accountID),
-                           RevisionTimestamp.orderingKey(localFolder.revisionDate) > RevisionTimestamp.orderingKey(remoteFolder.revisionDate) {
+                        if delta.deletedFolderIDs.contains(folderID) {
+                            continue
+                        }
+                        if let localOrderKey = delta.upsertedFolders[folderID],
+                           localOrderKey >= RevisionTimestamp.orderingKey(remoteFolder.revisionDate) {
                             continue
                         }
                         keptFolders.append(remoteFolder)
@@ -322,15 +340,18 @@ extension SyncEngine {
                 }
 
                 let deleteFolderIDs: [String]
-                if suppressOmissionDeletes || hadConcurrentLocalMutations {
+                if suppressOmissionDeletes || hadUntrackedDBMutation {
                     deleteFolderIDs = []
                 } else {
                     let serverFolderIDs = Set(folderRowsByID.keys)
-                    deleteFolderIDs = existingFolderIDs.filter { !serverFolderIDs.contains($0) }.sorted()
+                    let protectedFolderIDs = delta.protectedFolderIDs
+                    deleteFolderIDs = existingFolderIDs.filter {
+                        !serverFolderIDs.contains($0) && !protectedFolderIDs.contains($0)
+                    }.sorted()
                 }
 
                 let effectiveSyncState: SyncStateRow
-                if hadConcurrentLocalMutations {
+                if hadConcurrentMutations {
                     effectiveSyncState = SyncStateRow(
                         accountID: syncStateRow.accountID,
                         lastRevisionDate: nil,
@@ -359,9 +380,15 @@ extension SyncEngine {
                     syncState: effectiveSyncState
                 )
 
-                try db.applySyncBatch(batch, coverage: coverage)
+                let applyResult = try db.applySyncBatch(batch, coverage: coverage)
 
-                return (false, upsertCiphers.count, deleteCipherIDs.count, upsertFolders.count)
+                return (
+                    false,
+                    applyResult.appliedCiphers.count,
+                    applyResult.deletedCipherIDs.count,
+                    applyResult.appliedFolders.count,
+                    effectiveSyncState.lastRevisionDate
+                )
             }
         }
 
@@ -383,7 +410,7 @@ extension SyncEngine {
             syncedCollections: collectionRows?.count ?? 0,
             droppedMessages: droppedMessages,
             accountKeyChanged: false,
-            revisionDate: syncStateRow.lastRevisionDate
+            revisionDate: commitMetrics.committedRevisionDate
         )
     }
 }

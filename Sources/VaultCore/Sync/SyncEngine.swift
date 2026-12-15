@@ -2,34 +2,35 @@ import Foundation
 import VaultPrimitives
 import VaultAutoFillEngine
 
-/// Multi-account vault synchronization and AutoFill credential identity extraction engine.
+/// Single-account vault synchronization and AutoFill credential identity extraction engine.
 public actor SyncEngine {
     let api: any VaultSyncAPI
     let database: VaultDatabase
     let keyring: VaultKeyring
     let mutationCoordinator: VaultMutationCoordinator
+    let mutationLedger: AccountMutationLedger
     let identityCoordinator: MultiAccountIdentityCoordinator
     let publishIdentitiesOnPull: Bool
+    private let boundAccountID: String?
     private let boundSubject: String?
+    private let syncGate: VaultMutationCoordinator
+    private let supervisor: AccountSyncSupervisor
     private let sessionValidator: (@Sendable (AccountSessionLease) async -> Bool)?
-    private let supervisor = AccountSyncSupervisor()
     let nowProvider: @Sendable () -> Date
-
-    /// Per-account sync gate serializing `syncIfNeeded` and exclusive credential-rotation
-    /// operations across actor suspension points.
-    private var accountSyncCoordinators: [String: VaultMutationCoordinator] = [:]
 
     package init(
         api: any VaultSyncAPI,
         database: VaultDatabase,
         keyring: VaultKeyring,
         mutationCoordinator: VaultMutationCoordinator = VaultMutationCoordinator(),
+        mutationLedger: AccountMutationLedger = AccountMutationLedger(),
         identityCoordinator: MultiAccountIdentityCoordinator? = nil,
         identityPublisher: any CredentialIdentityPublishing = NoopCredentialIdentityPublisher(),
         publishIdentitiesOnPull: Bool = true,
         boundSubject: String? = nil,
         accountID: String? = nil,
         hostGate: VaultMutationCoordinator? = nil,
+        supervisor: AccountSyncSupervisor? = nil,
         sessionValidator: (@Sendable (AccountSessionLease) async -> Bool)? = nil,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
@@ -37,12 +38,15 @@ public actor SyncEngine {
         self.database = database
         self.keyring = keyring
         self.mutationCoordinator = mutationCoordinator
+        self.mutationLedger = mutationLedger
         self.identityCoordinator = identityCoordinator ?? MultiAccountIdentityCoordinator(underlying: identityPublisher)
         self.publishIdentitiesOnPull = publishIdentitiesOnPull
+        self.boundAccountID = accountID
         self.boundSubject = boundSubject
+        self.syncGate = hostGate ?? VaultMutationCoordinator()
+        self.supervisor = supervisor ?? AccountSyncSupervisor()
         self.sessionValidator = sessionValidator
         self.nowProvider = now
-        if let accountID, let hostGate { accountSyncCoordinators[accountID] = hostGate }
     }
 
     func requireActiveSession(_ lease: AccountSessionLease) async throws {
@@ -51,18 +55,15 @@ public actor SyncEngine {
         }
     }
 
+    private func validateBoundAccount(_ accountID: String) throws {
+        if let boundAccountID, boundAccountID != accountID {
+            throw SyncError.leaseAccountMismatch(expected: boundAccountID, actual: accountID)
+        }
+    }
+
     func protocolSubject(for accountID: String) async throws -> String {
         if let boundSubject { return boundSubject }
         return (try? await database.remoteUserID(for: accountID)) ?? accountID
-    }
-
-    func syncCoordinator(for accountID: String) -> VaultMutationCoordinator {
-        if let existing = accountSyncCoordinators[accountID] {
-            return existing
-        }
-        let created = VaultMutationCoordinator()
-        accountSyncCoordinators[accountID] = created
-        return created
     }
 
     /// Runs `operation` mutually exclusively with all `syncIfNeeded` runs for `accountID`
@@ -71,7 +72,13 @@ public actor SyncEngine {
         accountID: String,
         _ operation: @Sendable () async throws -> T
     ) async throws -> T {
-        try await syncCoordinator(for: accountID).run(operation)
+        try validateBoundAccount(accountID)
+        return try await syncGate.run(operation)
+    }
+
+    /// Cancels all in-flight and queued sync callers immediately (used on lock, sign-out, or client invalidation).
+    package func cancelPendingSyncs(throwing error: any Error = VaultCoreError.locked) async {
+        await supervisor.cancelAll(throwing: error)
     }
 
     // MARK: - Public Inspection
@@ -94,10 +101,10 @@ public actor SyncEngine {
         lease: AccountSessionLease,
         forceFullSync: Bool = false
     ) async throws -> SyncOutcome {
+        try validateBoundAccount(accountID)
         try validateLease(lease, for: accountID)
         try Task.checkCancellation()
-        let coordinator = syncCoordinator(for: accountID)
-        return try await supervisor.request(lease: lease, force: forceFullSync, gate: coordinator) { full in
+        return try await supervisor.request(lease: lease, force: forceFullSync, gate: syncGate) { full in
             try await self.performSyncIfNeeded(accountID: accountID, lease: lease, forceFullSync: full)
         }
     }

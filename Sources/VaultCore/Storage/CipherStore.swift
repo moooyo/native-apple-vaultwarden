@@ -25,11 +25,11 @@ extension VaultDatabase {
 
     // MARK: - Ciphers
 
-    /// Inserts or updates cipher rows atomically.
+    /// Inserts or updates cipher rows atomically, rejecting stale revisions via SQL `revision_order_key` guard.
     public func upsertCiphers(_ rows: [CipherRow]) throws {
         guard !rows.isEmpty else { return }
         try transaction {
-            try upsertCiphersInCurrentTransaction(rows)
+            _ = try upsertCiphersInCurrentTransaction(rows)
         }
     }
 
@@ -64,8 +64,9 @@ extension VaultDatabase {
         return ids
     }
 
-    func upsertCiphersInCurrentTransaction(_ rows: [CipherRow]) throws {
-        guard !rows.isEmpty else { return }
+    @discardableResult
+    func upsertCiphersInCurrentTransaction(_ rows: [CipherRow]) throws -> [CipherRow] {
+        guard !rows.isEmpty else { return [] }
 
         let sql = """
         INSERT INTO cipher (
@@ -89,9 +90,12 @@ extension VaultDatabase {
             enc_name = excluded.enc_name,
             enc_notes = excluded.enc_notes,
             enc_blob = excluded.enc_blob,
-            enc_cipher_key = excluded.enc_cipher_key;
+            enc_cipher_key = excluded.enc_cipher_key
+        WHERE excluded.revision_order_key >= cipher.revision_order_key;
         """
         let stmt = try prepareWrite(sql)
+        var appliedRows: [CipherRow] = []
+        appliedRows.reserveCapacity(rows.count)
         var accounts = Set<String>()
         for row in rows {
             try stmt.bind(row.id, at: 1)
@@ -113,13 +117,18 @@ extension VaultDatabase {
             try stmt.bind(row.encBlob, at: 17)
             try stmt.bind(row.encCipherKey, at: 18)
             try stmt.stepDone()
+            let applied = try changes() > 0
             try stmt.reset()
-            accounts.insert(row.accountID)
+            if applied {
+                appliedRows.append(row)
+                accounts.insert(row.accountID)
+            }
         }
 
         for accountID in accounts {
             bumpRevisionInCurrentTransaction(accountID: accountID)
         }
+        return appliedRows
     }
 
     static func fetchCipher(
@@ -364,25 +373,29 @@ extension VaultDatabase {
 
     // MARK: - Folders
 
-    /// Inserts or updates folder rows atomically.
+    /// Inserts or updates folder rows atomically, rejecting stale revisions via SQL `revision_order_key` guard.
     public func upsertFolders(_ rows: [FolderRow]) throws {
         guard !rows.isEmpty else { return }
         try transaction {
-            try upsertFoldersInCurrentTransaction(rows)
+            _ = try upsertFoldersInCurrentTransaction(rows)
         }
     }
 
-    func upsertFoldersInCurrentTransaction(_ rows: [FolderRow]) throws {
-        guard !rows.isEmpty else { return }
+    @discardableResult
+    func upsertFoldersInCurrentTransaction(_ rows: [FolderRow]) throws -> [FolderRow] {
+        guard !rows.isEmpty else { return [] }
         let sql = """
         INSERT INTO folder (id, account_id, enc_name, revision_date, revision_order_key)
         VALUES (?1, ?2, ?3, ?4, ?5)
         ON CONFLICT(account_id, id) DO UPDATE SET
             enc_name = excluded.enc_name,
             revision_date = excluded.revision_date,
-            revision_order_key = excluded.revision_order_key;
+            revision_order_key = excluded.revision_order_key
+        WHERE excluded.revision_order_key >= folder.revision_order_key;
         """
         let stmt = try prepareWrite(sql)
+        var appliedRows: [FolderRow] = []
+        appliedRows.reserveCapacity(rows.count)
         var accounts = Set<String>()
         for row in rows {
             try stmt.bind(row.id, at: 1)
@@ -391,12 +404,17 @@ extension VaultDatabase {
             try stmt.bind(row.revisionDate, at: 4)
             try stmt.bind(RevisionTimestamp.orderingKey(row.revisionDate), at: 5)
             try stmt.stepDone()
+            let applied = try changes() > 0
             try stmt.reset()
-            accounts.insert(row.accountID)
+            if applied {
+                appliedRows.append(row)
+                accounts.insert(row.accountID)
+            }
         }
         for accountID in accounts {
             bumpRevisionInCurrentTransaction(accountID: accountID)
         }
+        return appliedRows
     }
 
     /// Reads all ciphers and folders for `accountID` in a single consistent WAL read snapshot.

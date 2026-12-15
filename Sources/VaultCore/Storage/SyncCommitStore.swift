@@ -114,11 +114,21 @@ struct InventoryCoverage: Sendable {
     }
 }
 
+/// Rows actually applied during `VaultDatabase.applySyncBatch`, excluding stale writes rejected by
+/// the SQL `revision_order_key` guard.
+package struct SyncBatchApplyResult: Sendable, Equatable {
+    package let appliedCiphers: [CipherRow]
+    package let appliedFolders: [FolderRow]
+    package let deletedCipherIDs: [String]
+    package let deletedFolderIDs: [String]
+}
+
 extension VaultDatabase {
     /// Commits an entire `SyncBatch` (account, organizations, collections, folders,
     /// ciphers, visibility/classification updates, attachments, equivalent domains,
     /// and sync watermark) inside a single atomic `BEGIN IMMEDIATE` transaction.
-    func applySyncBatch(_ batch: SyncBatch, coverage: InventoryCoverage?) throws {
+    @discardableResult
+    func applySyncBatch(_ batch: SyncBatch, coverage: InventoryCoverage?) throws -> SyncBatchApplyResult {
         if let coverage {
             try coverage.validate(batch)
         } else {
@@ -128,17 +138,18 @@ extension VaultDatabase {
                 throw VaultStorageError.constraintViolation("Incremental changes cannot replace an inventory")
             }
         }
-        try commitSyncRows(batch)
+        return try commitSyncRows(batch)
     }
 
     /// Commits a `SyncBatch` directly without inventory coverage validation (for isolated tests).
-    package func applySyncBatch(_ batch: SyncBatch) throws {
+    @discardableResult
+    package func applySyncBatch(_ batch: SyncBatch) throws -> SyncBatchApplyResult {
         try commitSyncRows(batch)
     }
 
-    private func commitSyncRows(_ batch: SyncBatch) throws {
+    private func commitSyncRows(_ batch: SyncBatch) throws -> SyncBatchApplyResult {
         try validateSyncBatchOwnership(batch)
-        try transaction {
+        return try transaction {
             if let account = batch.account {
                 try upsertAccountsInCurrentTransaction([account])
             }
@@ -157,8 +168,11 @@ extension VaultDatabase {
                 )
             }
 
+            let appliedFolders: [FolderRow]
             if !batch.upsertFolders.isEmpty {
-                try upsertFoldersInCurrentTransaction(batch.upsertFolders)
+                appliedFolders = try upsertFoldersInCurrentTransaction(batch.upsertFolders)
+            } else {
+                appliedFolders = []
             }
             for folderID in batch.deleteFolderIDs {
                 try deleteFolderInCurrentTransaction(
@@ -168,9 +182,14 @@ extension VaultDatabase {
                 )
             }
 
+            let appliedCiphers: [CipherRow]
             if !batch.upsertCiphers.isEmpty {
-                try upsertCiphersInCurrentTransaction(batch.upsertCiphers)
+                appliedCiphers = try upsertCiphersInCurrentTransaction(batch.upsertCiphers)
+            } else {
+                appliedCiphers = []
             }
+            let appliedCipherIDs = Set(appliedCiphers.map(\.id))
+            let attemptedCipherIDs = Set(batch.upsertCiphers.map(\.id))
 
             for update in batch.visibilityUpdates {
                 try setCipherVisibilityInCurrentTransaction(
@@ -202,17 +221,27 @@ extension VaultDatabase {
                 }
             }
 
+            var updatedAnyAttachments = false
             if !batch.attachmentsByCipherID.isEmpty {
                 let clearAttachments = try prepareWrite("""
                 DELETE FROM attachment WHERE account_id = ?1 AND cipher_id = ?2;
                 """)
                 for (cipherID, rows) in batch.attachmentsByCipherID {
+                    // Only replace attachments when the corresponding cipher upsert was accepted
+                    // by the SQL revision guard (or when no cipher upsert was attempted for it).
+                    if attemptedCipherIDs.contains(cipherID) && !appliedCipherIDs.contains(cipherID) {
+                        continue
+                    }
                     try clearAttachments.bind(batch.accountID, at: 1)
                     try clearAttachments.bind(cipherID, at: 2)
                     try clearAttachments.stepDone()
+                    let cleared = try changes()
                     try clearAttachments.reset()
                     if !rows.isEmpty {
                         try upsertAttachmentsInCurrentTransaction(rows)
+                        updatedAnyAttachments = true
+                    } else if cleared > 0 {
+                        updatedAnyAttachments = true
                     }
                 }
             }
@@ -228,16 +257,23 @@ extension VaultDatabase {
                 try setSyncStateInCurrentTransaction(syncState)
             }
 
-            let touchedSearchData = !batch.upsertCiphers.isEmpty
+            let touchedSearchData = !appliedCiphers.isEmpty
                 || !batch.deleteCipherIDs.isEmpty
                 || !batch.visibilityUpdates.isEmpty
                 || !batch.classificationUpdates.isEmpty
-                || !batch.attachmentsByCipherID.isEmpty
+                || updatedAnyAttachments
                 || batch.organizations != nil
                 || batch.collections != nil
             if touchedSearchData {
                 bumpRevisionInCurrentTransaction(accountID: batch.accountID, affectsSearch: true)
             }
+
+            return SyncBatchApplyResult(
+                appliedCiphers: appliedCiphers,
+                appliedFolders: appliedFolders,
+                deletedCipherIDs: batch.deleteCipherIDs,
+                deletedFolderIDs: batch.deleteFolderIDs
+            )
         }
     }
 

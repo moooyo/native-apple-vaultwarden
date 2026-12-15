@@ -474,26 +474,36 @@ extension VaultContainer {
                 payload.attachments = CipherPayload(from: serverCipher).attachments
                 updated = try Self.copyingCipherRow(latest, encBlob: Self.encodeCipherPayload(payload), revisionDate: latest.revisionDate)
             }
-            try db.upsertCiphers([updated])
-            try db.replaceAttachments(accountID: accountID, cipherID: latest.id, rows: attachments)
+            let applied = try db.upsertCiphersInCurrentTransaction([updated])
+            if !applied.isEmpty {
+                try db.replaceAttachments(accountID: accountID, cipherID: latest.id, rows: attachments)
+            }
+            return applied.first
         }
     }
 
     private func commitAttachment(
         lease: AccountSessionLease, expected: CipherRow,
-        mutation: @escaping @Sendable (isolated VaultDatabase, CipherRow) throws -> Void
+        mutation: @escaping @Sendable (isolated VaultDatabase, CipherRow) throws -> CipherRow?
     ) async throws {
         do {
-            try await mutationCoordinator(for: lease.accountID).run { [database] in
+            guard let runtime = existingAccountEngine(for: lease.accountID) else { throw VaultCoreError.locked }
+            try await runtime.mutationCoordinator.run { [database] in
                 try await self.requireActiveLease(lease)
-                try await database.inTransaction { db in
+                let applied = try await database.inTransaction { db -> CipherRow? in
                     guard let latest = try db.cipher(id: expected.id, accountID: lease.accountID),
                           latest.id == expected.id,
                           latest.encCipherKey == expected.encCipherKey,
                           latest.organizationID == expected.organizationID else {
                         throw VaultCoreError.conflict("Attachment target changed. Sync to refresh the item.")
                     }
-                    try mutation(db, latest)
+                    return try mutation(db, latest)
+                }
+                if let applied {
+                    runtime.mutationLedger.recordCipherUpsert(
+                        id: applied.id,
+                        revisionOrderKey: RevisionTimestamp.orderingKey(applied.revisionDate)
+                    )
                 }
             }
         } catch let error as VaultCoreError {
@@ -513,8 +523,11 @@ extension VaultContainer {
                 payload.attachments = attachments.isEmpty ? nil : attachments
             }
             let updated = try Self.copyingCipherRow(latest, encBlob: Self.encodeCipherPayload(payload), revisionDate: latest.revisionDate)
-            try db.upsertCiphers([updated])
-            try db.deleteAttachment(id: attachmentID, cipherID: latest.id, accountID: lease.accountID)
+            let applied = try db.upsertCiphersInCurrentTransaction([updated])
+            if !applied.isEmpty {
+                try db.deleteAttachment(id: attachmentID, cipherID: latest.id, accountID: lease.accountID)
+            }
+            return applied.first
         }
     }
 

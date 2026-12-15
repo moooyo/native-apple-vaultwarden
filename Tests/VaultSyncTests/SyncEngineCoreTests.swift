@@ -465,7 +465,7 @@ struct SyncEngineCoreTests {
             revisionDate: newerDate
         )
         try await harness.database.inTransaction { db in
-            try db.upsertCiphersInCurrentTransaction([
+            _ = try db.upsertCiphersInCurrentTransaction([
                 CipherRow(
                     id: "c-existing",
                     accountID: harness.accountID,

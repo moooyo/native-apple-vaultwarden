@@ -168,8 +168,10 @@ public actor AccountEngine {
     public nonisolated let accountID: String
     public nonisolated let sessionActor: AccountSessionActor
     public nonisolated let mutationCoordinator: VaultMutationCoordinator
+    public nonisolated let mutationLedger = AccountMutationLedger()
     public nonisolated let projectionRefresher: DerivedProjectionRefresher
     nonisolated let syncGate = VaultMutationCoordinator()
+    package nonisolated let syncSupervisor = AccountSyncSupervisor()
 
     var autoFillAccessMode: AutoFillAccessMode?
     var apiClient: (environment: ServerEnvironment, client: BitwardenAPIClient)?
@@ -349,17 +351,21 @@ public actor AccountEngine {
         return candidate
     }
 
-    func invalidateNetworkClients() {
+    func invalidateNetworkClients() async {
+        await syncSupervisor.cancelAll(throwing: VaultCoreError.locked)
         apiClient = nil
         syncEngine = nil
     }
 
-    func clearResourcesForLock() {
+    func clearResourcesForLock() async {
+        await syncSupervisor.cancelAll(throwing: VaultCoreError.locked)
         clearInMemoryIndex()
     }
 
-    func detachResourcesForSignOut() -> DetachedSignOutResources {
-        clearResourcesForLock()
+    func detachResourcesForSignOut() async -> DetachedSignOutResources {
+        await syncSupervisor.cancelAll(throwing: VaultCoreError.locked)
+        mutationLedger.reset()
+        clearInMemoryIndex()
         let detachedEngine = syncEngine?.engine
         syncEngine = nil
         apiClient = nil

@@ -738,11 +738,13 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
             database: database,
             keyring: keyring,
             mutationCoordinator: acctEngine.mutationCoordinator,
+            mutationLedger: acctEngine.mutationLedger,
             identityCoordinator: identityCoordinator,
             publishIdentitiesOnPull: false,
             boundSubject: subject,
             accountID: accountID,
             hostGate: acctEngine.syncGate,
+            supervisor: acctEngine.syncSupervisor,
             sessionValidator: { [weak self] lease in
                 guard let self else { return false }
                 return await self.isLeaseActive(lease)
