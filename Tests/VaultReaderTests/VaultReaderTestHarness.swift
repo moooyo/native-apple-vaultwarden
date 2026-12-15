@@ -160,14 +160,11 @@ final class TestClock: @unchecked Sendable {
     }
 }
 
-/// Mutable in-memory fixture builder that publishes immutable `.ovsnap` snapshots to `snapshotStore`
-/// whenever tests insert ciphers, blind indexes, organizations, or recent-use records.
+/// Mutable in-memory fixture builder that publishes immutable `OVS1` snapshots to `snapshotStore`.
 actor SnapshotFixtureBuilder {
     let accountID: String
     let snapshotStore: AutoFillSnapshotStore
     private let writerKeyring: VaultKeyring
-    private var encPrivateKey: String?
-    private var organizations: [String: AutoFillSnapshotOrganization] = [:]
     private var equivalentDomains: [[String]] = []
     private var ciphers: [String: AutoFillSnapshotCipher] = [:]
     private var recentCipherIDs: [String] = []
@@ -184,40 +181,9 @@ actor SnapshotFixtureBuilder {
         self.writerKeyring = writer
     }
 
-    func setEncPrivateKey(_ value: String?) async throws {
-        encPrivateKey = value
-        try await installOrgKeysIntoWriter()
-        try await republish()
-    }
-
     func setEquivalentDomains(_ groups: [[String]]) async throws {
         equivalentDomains = groups
         try await republish()
-    }
-
-    func upsertOrganizations(_ orgs: [AutoFillSnapshotOrganization]) async throws {
-        for org in orgs {
-            organizations[org.id] = org
-        }
-        try await installOrgKeysIntoWriter()
-        try await republish()
-    }
-
-    private func installOrgKeysIntoWriter() async throws {
-        let protectedPriv = encPrivateKey.flatMap { try? EncString(parsing: $0) }
-        var protectedOrgs: [String: EncString] = [:]
-        for org in organizations.values {
-            if let enc = try? EncString(parsing: org.encOrgKey) {
-                protectedOrgs[org.id] = enc
-            }
-        }
-        guard protectedPriv != nil || !protectedOrgs.isEmpty else { return }
-        try? await writerKeyring.installOrganizationKeys(
-            accountID: accountID,
-            protectedPrivateKey: protectedPriv,
-            protectedOrgKeys: protectedOrgs,
-            replaceExisting: true
-        )
     }
 
     func upsertCiphers(_ rows: [AutoFillSnapshotCipher], republishNow: Bool = true) async throws {
@@ -242,23 +208,20 @@ actor SnapshotFixtureBuilder {
     func republish() async throws {
         let input = AutoFillSnapshotBuildInput(
             accountID: accountID,
-            encPrivateKey: encPrivateKey,
-            organizations: Array(organizations.values),
             equivalentDomains: equivalentDomains,
             recentCipherIDs: recentCipherIDs,
             ciphers: Array(ciphers.values)
         )
-        _ = try await snapshotStore.publish(input, keyring: writerKeyring)
+        try await snapshotStore.publish(input, keyring: writerKeyring)
     }
 }
 
-/// End-to-end zero-SQLCipher test environment wiring an immutable `.ovsnap` `AutoFillSnapshotStore`,
-/// real `VaultKeyring`, real `VaultFido2`, in-memory `KeychainBridge`, `LockFreeAutoFillLease`,
-/// and temp-directory `AutoFillEventInbox`.
+/// End-to-end zero-SQLite test environment wiring an immutable `OVS1` `AutoFillSnapshotStore`,
+/// real `VaultKeyring`, real `VaultFido2`, in-memory `KeychainBridge`, `AutoFillAccessStateStore`,
+/// and Keychain-backed `AutoFillEventInbox`.
 struct VaultReaderTestFixture {
     let tempDir: URL
     let snapshotsDir: URL
-    let handoffDir: URL
     let accountID: String
     let userKey: SymmetricCryptoKey
     let snapshotStore: AutoFillSnapshotStore
@@ -267,8 +230,7 @@ struct VaultReaderTestFixture {
     let itemStore: TestKeychainItemStore
     let seStore: TestSecureEnclaveKeyStore
     let keychain: KeychainBridge
-    let clock: TestClock
-    let lease: LockFreeAutoFillLease
+    let accessState: AutoFillAccessStateStore
     let eventInbox: AutoFillEventInbox
     let reader: VaultReader
 
@@ -278,7 +240,6 @@ struct VaultReaderTestFixture {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
         let snapshotsDir = dir.appendingPathComponent("snapshots", isDirectory: true)
-        let inboxDir = dir.appendingPathComponent("inbox", isDirectory: true)
         let userKey = try SymmetricCryptoKey.random()
 
         let snapshotStore = AutoFillSnapshotStore(directoryURL: snapshotsDir)
@@ -287,7 +248,6 @@ struct VaultReaderTestFixture {
             userKey: userKey,
             snapshotStore: snapshotStore
         )
-        // Publish initial empty snapshot so unlock succeeds before items are added.
         try await snapshotBuilder.republish()
 
         let itemStore = TestKeychainItemStore()
@@ -302,35 +262,19 @@ struct VaultReaderTestFixture {
         )
         try await keychain.enableBiometricUnlock(userKey: userKey, accountID: accountID)
 
-        // Provision write-only ECIES keypair from the host side (unidirectional provisioning).
-        let hostProvisioningKeyring = VaultKeyring()
-        _ = try await hostProvisioningKeyring.unlock(accountID: accountID, userKey: userKey)
-        let writeOnlyBox = AutoFillWriteOnlyBox(keychain: keychain)
-        _ = try await writeOnlyBox.ensureKeyPair(accountID: accountID, keyring: hostProvisioningKeyring)
-        await hostProvisioningKeyring.lockAll()
-
-        let clock = TestClock()
-        let lease = LockFreeAutoFillLease(
-            keychain: keychain,
-            monotonicUptime: { clock.uptime },
-            bootSessionID: { clock.bootSessionID }
-        )
-        let eventInbox = AutoFillEventInbox(
-            directoryURL: inboxDir,
-            keychain: keychain
-        )
+        let accessState = AutoFillAccessStateStore(keychain: keychain)
+        let eventInbox = AutoFillEventInbox(keychain: keychain) {}
         let keyring = VaultKeyring()
         let reader = VaultReader(
             snapshotStore: snapshotStore,
             keyring: keyring,
             keychain: keychain,
-            lease: lease,
+            accessState: accessState,
             eventInbox: eventInbox
         )
 
         self.tempDir = dir
         self.snapshotsDir = snapshotsDir
-        self.handoffDir = inboxDir
         self.accountID = accountID
         self.userKey = userKey
         self.snapshotStore = snapshotStore
@@ -339,8 +283,7 @@ struct VaultReaderTestFixture {
         self.itemStore = itemStore
         self.seStore = seStore
         self.keychain = keychain
-        self.clock = clock
-        self.lease = lease
+        self.accessState = accessState
         self.eventInbox = eventInbox
         self.reader = reader
     }
@@ -355,12 +298,12 @@ struct VaultReaderTestFixture {
     func publishLease(
         accountID: String? = nil,
         mode: AutoFillAccessMode = .independentBiometric,
-        lifetime: TimeInterval? = nil
-    ) async throws -> AutoFillLeaseRecord {
-        try await lease.publish(
+        hostUnlocked: Bool = true
+    ) async throws -> AutoFillAccessState {
+        try await accessState.publish(
             accountID: accountID ?? self.accountID,
             mode: mode,
-            lifetime: lifetime
+            hostUnlocked: hostUnlocked
         )
     }
 
@@ -427,9 +370,7 @@ struct VaultReaderTestFixture {
 
         let row = AutoFillSnapshotCipher(
             id: id,
-            accountID: accountID,
             type: CipherType.login.rawValue,
-            organizationID: organizationID,
             reprompt: reprompt,
             revisionDate: BitwardenJSON.formatISO8601Date(revisionDate),
             encName: encName.stringValue,

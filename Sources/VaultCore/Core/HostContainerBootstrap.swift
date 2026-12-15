@@ -97,18 +97,11 @@ public enum HostContainerBootstrap {
         let database = try VaultDatabase(databaseURL: dbURL)
 
         let keyring = VaultKeyring()
-        let autoFillLease = LockFreeAutoFillLease(keychain: keychain)
-        let watermarkStore = SnapshotGenerationWatermarkStore(keychain: keychain)
+        let autoFillAccessState = AutoFillAccessStateStore(keychain: keychain)
         let snapshotsDirectory = sharedGroupDirectory.appendingPathComponent("snapshots", isDirectory: true)
-        let snapshotStore = AutoFillSnapshotStore(
-            directoryURL: snapshotsDirectory,
-            watermarkStore: watermarkStore
-        )
+        let snapshotStore = AutoFillSnapshotStore(directoryURL: snapshotsDirectory)
+        let eventInbox = AutoFillEventInbox(keychain: keychain)
         let inboxDirectory = sharedGroupDirectory.appendingPathComponent("inbox", isDirectory: true)
-        let eventInbox = AutoFillEventInbox(
-            directoryURL: inboxDirectory,
-            keychain: keychain
-        )
         let identityPublisher = ASCredentialIdentityPublisher()
 
         let configuration = VaultContainerConfiguration(
@@ -128,7 +121,7 @@ public enum HostContainerBootstrap {
             keyring: keyring,
             keychain: keychain,
             sessionTokenStore: sessionTokenStore,
-            autoFillLease: autoFillLease,
+            autoFillAccessState: autoFillAccessState,
             snapshotStore: snapshotStore,
             eventInbox: eventInbox,
             identityPublisher: identityPublisher,
@@ -228,50 +221,21 @@ public enum HostContainerBootstrap {
         }
     }
 
-    /// Non-sensitive cold-launch filesystem probe checking whether any `.ovevt` files are staged
-    /// under `sharedGroupDirectory/inbox` without opening SQLite or decrypting payloads.
-    public static func stagedInboxFilePresence(in sharedGroupDirectory: URL) -> SharedInboxPresence {
-        let inboxDir = sharedGroupDirectory.appendingPathComponent("inbox", isDirectory: true)
-        if isSymlink(inboxDir) {
-            return .indeterminate
-        }
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: inboxDir.path) else {
-            return .none
-        }
-        let accountDirs: [URL]
-        do {
-            accountDirs = try fm.contentsOfDirectory(
-                at: inboxDir,
-                includingPropertiesForKeys: [.isDirectoryKey],
-                options: [.skipsSubdirectoryDescendants]
+    /// Non-sensitive cold-launch probe checking whether any staged AutoFill events exist
+    /// in the shared Data Protection Keychain without opening SQLite or decoding payloads.
+    public static func stagedInboxEventPresence() async -> SharedInboxPresence {
+        let keychain = KeychainBridge(
+            configuration: .dataProtection(
+                accessGroup: OpenVaultConstants.keychainAccessGroup,
+                service: OpenVaultConstants.keychainService
             )
+        )
+        let inbox = AutoFillEventInbox(keychain: keychain)
+        do {
+            return (try await inbox.hasAnyPendingEvents()) ? .present : .none
         } catch {
             return .indeterminate
         }
-
-        for dir in accountDirs where !dir.lastPathComponent.hasPrefix(".") {
-            if isSymlink(dir) {
-                return .indeterminate
-            }
-            guard (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
-                continue
-            }
-            let files: [URL]
-            do {
-                files = try fm.contentsOfDirectory(
-                    at: dir,
-                    includingPropertiesForKeys: nil,
-                    options: [.skipsSubdirectoryDescendants]
-                )
-            } catch {
-                return .indeterminate
-            }
-            if files.contains(where: { !$0.lastPathComponent.hasPrefix(".") && $0.pathExtension == AutoFillEventInbox.fileExtension }) {
-                return .present
-            }
-        }
-        return .none
     }
 
     public static func persistentDeviceMetadata(

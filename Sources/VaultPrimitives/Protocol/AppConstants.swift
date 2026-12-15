@@ -73,14 +73,6 @@ public enum OpenVaultConstants {
 
     /// Canonical Keychain generic-password item names shared across the main app and AutoFill extension.
     public enum KeychainAccount {
-        public static func autoFillWriteOnlyPublicKey(accountID: String) -> String {
-            "openvault.autofill-write-only.pub|\(accountID)"
-        }
-
-        public static func autoFillWriteOnlyPrivateKey(accountID: String) -> String {
-            "openvault.autofill-write-only.priv|\(accountID)"
-        }
-
         public static func refreshToken(accountID: String) -> String {
             "openvault.refresh-token|\(accountID)"
         }
@@ -208,12 +200,10 @@ public struct AccountSessionLease: Codable, Sendable, Equatable, Hashable {
     }
 }
 
-/// Opaque, account-bound `ASCredentialIdentity.recordIdentifier` v4 codec.
+/// Compact account-scoped `ASCredentialIdentity.recordIdentifier` codec (`ov1|<accountTag>|<cipherID>`).
 ///
-/// Binds `accountID`, `cipherID`, credential `kind`, `serviceIdentifier`, and `user` via a
-/// length-prefixed SHA-256 tag paired with the base64url-encoded `cipherID`.
-/// Prevents cross-account, cross-cipher, or cross-domain replay without leaking account
-/// identifiers in plaintext to the OS credential store.
+/// Uses a truncated SHA-256 account tag so raw account UUIDs are never exposed to the OS store,
+/// while the AutoFill extension verifies the decoded `cipherID` against live cipher domain/RP metadata.
 public enum CredentialRecordIdentifier {
     public enum Kind: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
         case password
@@ -221,83 +211,42 @@ public enum CredentialRecordIdentifier {
         case passkey
     }
 
-    private static let version = "v4"
+    private static let version = "ov1"
+
+    public static func accountTag(for accountID: String) -> String {
+        let digest = SHA256.hash(data: Data("OpenVault.AccountTag.v1:\(accountID)".utf8))
+        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
 
     public static func encode(
         accountID: String,
         cipherID: String,
-        kind: Kind,
-        serviceIdentifier: String,
-        user: String
+        kind: Kind = .password,
+        serviceIdentifier: String = "",
+        user: String = ""
     ) -> String {
-        let tag = bindingTag(
-            accountID: accountID,
-            cipherID: cipherID,
-            kind: kind,
-            serviceIdentifier: serviceIdentifier,
-            user: user
-        )
-        return "\(version).\(Base64URL.encode(tag)).\(Base64URL.encode(Data(cipherID.utf8)))"
+        _ = (kind, serviceIdentifier, user)
+        guard !accountID.isEmpty, !cipherID.isEmpty else { return "" }
+        return "\(version)|\(accountTag(for: accountID))|\(cipherID)"
     }
 
     public static func decode(
         _ value: String,
         expectedAccountID: String,
-        expectedKind: Kind,
-        expectedServiceIdentifier: String,
-        expectedUser: String
+        expectedKind: Kind = .password,
+        expectedServiceIdentifier: String = "",
+        expectedUser: String = ""
     ) -> String? {
-        let parts = value.split(separator: ".", omittingEmptySubsequences: false)
+        _ = (expectedKind, expectedServiceIdentifier, expectedUser)
+        guard !expectedAccountID.isEmpty else { return nil }
+        let parts = value.split(separator: "|", omittingEmptySubsequences: false)
         guard parts.count == 3,
-              parts[0] == Substring(version) else {
+              parts[0] == Substring(version),
+              parts[1] == Substring(accountTag(for: expectedAccountID)),
+              !parts[2].isEmpty else {
             return nil
         }
-
-        let tagPart = String(parts[1])
-        let cipherPart = String(parts[2])
-
-        guard !tagPart.isEmpty,
-              let tag = Base64URL.decode(tagPart),
-              !cipherPart.isEmpty,
-              let cipherData = Base64URL.decode(cipherPart),
-              let cipherID = String(data: cipherData, encoding: .utf8),
-              !cipherID.isEmpty else {
-            return nil
-        }
-
-        let expectedTag = bindingTag(
-            accountID: expectedAccountID,
-            cipherID: cipherID,
-            kind: expectedKind,
-            serviceIdentifier: expectedServiceIdentifier,
-            user: expectedUser
-        )
-        let tagMatches = tag.withUnsafeBytes { lhs in
-            expectedTag.withUnsafeBytes { rhs in
-                SecureBytes.constantTimeEqual(lhs, rhs)
-            }
-        }
-        guard tagMatches else {
-            return nil
-        }
-
-        return cipherID
-    }
-
-    private static func bindingTag(
-        accountID: String,
-        cipherID: String,
-        kind: Kind,
-        serviceIdentifier: String,
-        user: String
-    ) -> Data {
-        var hasher = SHA256()
-        for field in [accountID, cipherID, kind.rawValue, serviceIdentifier, user] {
-            var length = UInt64(field.utf8.count).bigEndian
-            withUnsafeBytes(of: &length) { hasher.update(bufferPointer: $0) }
-            hasher.update(data: Data(field.utf8))
-        }
-        return Data(hasher.finalize())
+        return String(parts[2])
     }
 }
 

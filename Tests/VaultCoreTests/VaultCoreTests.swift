@@ -536,10 +536,7 @@ struct VaultCoreTests {
             pkcs8PrivateKeyBase64URL: pkcs8Base64URL
         )
 
-        try await harness.eventInbox.append(
-            .passkeyRegistered(staged),
-            lease: harness.autoFillLease
-        )
+        try await harness.eventInbox.append(.passkeyRegistered(staged))
 
         // Drain passkey handoffs.
         let drainedFirst = try await harness.container.drainPasskeyHandoffs(accountID: info.id)
@@ -915,7 +912,8 @@ struct VaultCoreTests {
         )
         let updated = try await harness.keyring.decryptDetail(accountID: info.id, record: updatedRecord)
         #expect(updated.login?.passkeys.first?.counter == "8")
-        #expect(await harness.eventInbox.pendingSignCount(accountID: info.id, cipherID: createdSummary.id, credentialID: credID, keyring: harness.keyring) == nil)
+        let scKey = AutoFillInboxSnapshot.signCountKey(cipherID: createdSummary.id, credentialID: credID)
+        #expect(try await harness.eventInbox.inspectPendingSnapshot(accountID: info.id).passkeySignCounts[scKey] == nil)
     }
 
     @Test("cipherDetail, cipherEditDraft, revealSecret, and patchCipher enforce viewPassword == false restriction")

@@ -217,13 +217,11 @@ struct ProtocolParserFuzzTests {
             itemStore: InMemoryKeychainItemStore(),
             secureEnclave: InMemorySecureEnclaveKeyStore()
         )
-        let watermarkStore = SnapshotGenerationWatermarkStore(keychain: keychain)
-        let store = AutoFillSnapshotStore(
-            directoryURL: tempDir,
-            watermarkStore: watermarkStore
-        )
-        let snapshotKey = ErasableBuffer(copying: Data(repeating: 0x77, count: 32))
-        defer { snapshotKey.erase() }
+        let store = AutoFillSnapshotStore(directoryURL: tempDir)
+        let keyring = VaultKeyring()
+        let userKey = try SymmetricCryptoKey.random()
+        defer { userKey.erase() }
+        _ = try await keyring.unlock(accountID: "acct-fuzz", userKey: userKey)
 
         let buildInput = AutoFillSnapshotBuildInput(
             accountID: "acct-fuzz",
@@ -231,38 +229,38 @@ struct ProtocolParserFuzzTests {
             ciphers: [
                 AutoFillSnapshotCipher(
                     id: "c-1",
-                    accountID: "acct-fuzz",
                     type: CipherType.login.rawValue,
                     revisionDate: "2026-12-14T00:00:00Z",
-                    encName: "2.a|b|c"
+                    encName: try SymmetricCrypto.encrypt("Fuzz Login", using: userKey).stringValue
                 ),
             ]
         )
 
-        _ = try await store.publish(buildInput, snapshotKey: snapshotKey)
+        try await store.publish(buildInput, keyring: keyring)
 
-        let files = (FileManager.default.enumerator(at: tempDir, includingPropertiesForKeys: nil)?
-            .allObjects as? [URL]) ?? []
-        let snapPath = try #require(files.first { $0.pathExtension == "ovsnap" })
+        let snapPath = AutoFillSnapshotStore.snapshotURL(in: tempDir, accountID: "acct-fuzz")
         let validSnapBytes = try Data(contentsOf: snapPath)
 
         var mutator = FuzzMutator(seed: 0xF008_0008)
 
-        // Mutate the on-disk `.ovsnap` v4 file 100 times (every single byte of the 64-byte
-        // authenticated header + random body/tag mutations): MUST fail closed cleanly.
+        // Mutate the on-disk `OVS1` file 100 times (header + sealed index + random mutations): MUST fail closed cleanly.
         for i in 0..<100 {
             var corrupted = validSnapBytes
             if i < 64 && i < corrupted.count {
                 corrupted[i] ^= 0x01
             } else {
-                corrupted = mutator.mutateBytes([validSnapBytes, Data("OVSN".utf8)], maxLength: validSnapBytes.count + 64)
+                corrupted = mutator.mutateBytes([validSnapBytes, Data("OVS1".utf8)], maxLength: validSnapBytes.count + 64)
             }
             if corrupted == validSnapBytes { continue }
             try corrupted.write(to: snapPath, options: .atomic)
             await #expect(throws: (any Error).self) {
-                let reader = try await store.openSnapshot(accountID: "acct-fuzz", snapshotKey: snapshotKey)
-                defer { reader.close() }
-                _ = try reader.allCiphers()
+                let reader = try await store.openSnapshot(accountID: "acct-fuzz", keyring: keyring)
+                defer { Task { await reader.close() } }
+                guard let blob = try await reader.loadCipher(id: "c-1"),
+                      let rec = blob.toRecordInput(accountID: "acct-fuzz") else {
+                    throw SecurityBridgeError.invalidHandoffEnvelope
+                }
+                _ = try await keyring.decryptDetail(accountID: "acct-fuzz", record: rec)
             }
         }
     }

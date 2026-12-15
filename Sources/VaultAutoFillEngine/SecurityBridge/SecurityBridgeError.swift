@@ -10,7 +10,6 @@ public enum SecurityBridgeError: Error, Equatable, Sendable {
     case passwordFallback
     case unavailable
     case invalidUserKey
-    case existingDatabaseKeyMissing
     case invalidHandoffEnvelope
     case unsupportedSnapshotVersion
     case storageUnavailable
@@ -34,8 +33,6 @@ extension SecurityBridgeError: LocalizedError {
             return "The requested security service is unavailable."
         case .invalidUserKey:
             return "The unwrapped user key is invalid."
-        case .existingDatabaseKeyMissing:
-            return "The encryption key for the existing vault database was not found in the Keychain. No data was modified."
         case .invalidHandoffEnvelope:
             return "The passkey handoff payload or envelope is invalid."
         case .unsupportedSnapshotVersion:

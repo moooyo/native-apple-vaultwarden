@@ -1474,10 +1474,9 @@ struct VaultCoreTestHarness {
     let keyring: VaultKeyring
     let itemStore = InMemoryKeychainItemStore()
     let keychain: KeychainBridge
-    let autoFillLease: LockFreeAutoFillLease
+    let autoFillAccessState: AutoFillAccessStateStore
     let snapshotStore: AutoFillSnapshotStore
     let eventInbox: AutoFillEventInbox
-    let writeOnlyBox: AutoFillWriteOnlyBox
     let server: MockBitwardenServer
     let container: VaultContainer
 
@@ -1511,20 +1510,11 @@ struct VaultCoreTestHarness {
         )
         let sessionTokenStore = KeychainSessionTokenStore(keychain: privateKeychainBridge)
 
-        let lease = LockFreeAutoFillLease(
-            keychain: keychainBridge,
-            bootSessionID: { "test-boot-session-1" }
-        )
+        let accessState = AutoFillAccessStateStore(keychain: keychainBridge)
 
         let snapshotsDir = tempDir.appendingPathComponent("snapshots")
         let snapshotStore = AutoFillSnapshotStore(directoryURL: snapshotsDir)
-        let inboxDir = tempDir.appendingPathComponent("inbox")
-        let writeOnlyBox = AutoFillWriteOnlyBox(keychain: keychainBridge)
-        let eventInbox = AutoFillEventInbox(
-            directoryURL: inboxDir,
-            keychain: keychainBridge,
-            writeOnlyBox: writeOnlyBox
-        )
+        let eventInbox = AutoFillEventInbox(keychain: keychainBridge) {}
 
         let keyring = VaultKeyring()
         // Keep Unix domain socket path well below macOS 104-byte sockaddr_un.sun_path limit.
@@ -1560,10 +1550,9 @@ struct VaultCoreTestHarness {
             keyring: keyring,
             keychain: keychainBridge,
             sessionTokenStore: sessionTokenStore,
-            autoFillLease: lease,
+            autoFillAccessState: accessState,
             snapshotStore: snapshotStore,
             eventInbox: eventInbox,
-            writeOnlyBox: writeOnlyBox,
             identityPublisher: identityPublisher,
             configuration: config,
             apiClientFactory: apiFactory,
@@ -1576,10 +1565,9 @@ struct VaultCoreTestHarness {
         self.database = db
         self.keyring = keyring
         self.keychain = keychainBridge
-        self.autoFillLease = lease
+        self.autoFillAccessState = accessState
         self.snapshotStore = snapshotStore
         self.eventInbox = eventInbox
-        self.writeOnlyBox = writeOnlyBox
         self.server = server
         self.container = container
     }

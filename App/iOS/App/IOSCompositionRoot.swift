@@ -431,7 +431,7 @@ final class IOSCompositionRoot {
 
         // Cold background launch: never open SQLite or bypass locked VaultKeyring state.
         guard let container, let sessionModel else {
-            switch Self.stagedInboxFilePresenceInSharedGroup() {
+            switch await Self.stagedInboxFilePresenceInSharedGroup() {
             case .none:
                 hasDeferredBackgroundHandoffs = false
                 return (true, .none)
@@ -829,17 +829,8 @@ final class IOSCompositionRoot {
         }
     }
 
-    private static func stagedInboxFilePresenceInSharedGroup() -> HostContainerBootstrap.SharedInboxPresence {
-        guard let privateDir = try? HostContainerBootstrap.resolvePrivateDatabaseDirectory(applyCompleteFileProtection: true),
-              let sharedDir = try? HostContainerBootstrap.resolveSharedGroupDirectory(
-                appGroupID: OpenVaultConstants.appGroupID,
-                subdirectory: nil,
-                failWhenUnavailable: false,
-                fallbackPrivateDirectory: privateDir
-              ) else {
-            return .indeterminate
-        }
-        return HostContainerBootstrap.stagedInboxFilePresence(in: sharedDir)
+    private static func stagedInboxFilePresenceInSharedGroup() async -> HostContainerBootstrap.SharedInboxPresence {
+        await HostContainerBootstrap.stagedInboxEventPresence()
     }
 }
 

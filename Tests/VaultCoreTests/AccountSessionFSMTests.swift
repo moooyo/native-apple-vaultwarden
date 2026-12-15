@@ -124,7 +124,7 @@ private struct Phase2MultiAccountHarness {
     let keyring: VaultKeyring
     let keychain: KeychainBridge
     let sessionTokenStore: any SessionTokenStoring
-    let autoFillLease: LockFreeAutoFillLease
+    let autoFillAccessState: AutoFillAccessStateStore
     let conditionalTicketStore: ConditionalPasskeyUpgradeTicketStore
     let server: MockBitwardenServer
     let container: VaultContainer
@@ -154,15 +154,8 @@ private struct Phase2MultiAccountHarness {
         let tokenStore: any SessionTokenStoring = sessionTokenStore
             ?? KeychainSessionTokenStore(keychain: privateKeychain)
 
-        let lease = LockFreeAutoFillLease(
-            keychain: keychain,
-            bootSessionID: { "phase2-boot-session-1" }
-        )
-        let ticketStore = ConditionalPasskeyUpgradeTicketStore(
-            keychain: keychain,
-            monotonicUptime: { 1_000.0 },
-            bootSessionID: { "phase2-boot-session-1" }
-        )
+        let accessState = AutoFillAccessStateStore(keychain: keychain)
+        let ticketStore = ConditionalPasskeyUpgradeTicketStore(keychain: keychain)
         let keyring = VaultKeyring()
         let server = MockBitwardenServer()
 
@@ -190,7 +183,7 @@ private struct Phase2MultiAccountHarness {
             keyring: keyring,
             keychain: keychain,
             sessionTokenStore: tokenStore,
-            autoFillLease: lease,
+            autoFillAccessState: accessState,
             conditionalTicketStore: ticketStore,
             configuration: config,
             apiClientFactory: apiFactory
@@ -201,7 +194,7 @@ private struct Phase2MultiAccountHarness {
         self.keyring = keyring
         self.keychain = keychain
         self.sessionTokenStore = tokenStore
-        self.autoFillLease = lease
+        self.autoFillAccessState = accessState
         self.conditionalTicketStore = ticketStore
         self.server = server
         self.container = container
@@ -385,7 +378,7 @@ struct Phase2AccountSessionFSMTests {
             try await Task.sleep(for: .milliseconds(10))
 
             let isUnlocked = await harness.container.isAccountUnlocked(accountID: account.id)
-            let activeLease = try await harness.autoFillLease.activeLease(expectedAccountID: account.id)
+            let fillAllowed = (try? await harness.autoFillAccessState.requireFillAuthorized(expectedAccountID: account.id)) != nil
             let fsmState = await harness.container.accountEngine(for: account.id).currentState()
             let lifecycleEvents = collected.withLock { events in
                 events.compactMap { event -> String? in
@@ -402,11 +395,11 @@ struct Phase2AccountSessionFSMTests {
 
             if isUnlocked {
                 #expect(fsmState == .unlocked)
-                #expect(activeLease != nil)
+                #expect(fillAllowed == true)
                 #expect(lifecycleEvents.last == "unlocked")
             } else {
                 #expect(fsmState == .locked)
-                #expect(activeLease == nil, "Locked keyring must NEVER leave an active AutoFill lease")
+                #expect(fillAllowed == false, "Locked keyring must NEVER leave AutoFill authorized in activeAppSession mode")
                 #expect(lifecycleEvents.last == "locked", "Must NEVER emit .unlocked after .locked when locked")
             }
 
@@ -454,24 +447,22 @@ struct Phase2AccountSessionFSMTests {
         #expect(await harness.container.autoFillAccessMode(for: accountA.id) == .independentBiometric)
         #expect(await harness.container.autoFillAccessMode(for: accountB.id) == .independentBiometric)
 
-        // Switch active account to A so A's independentBiometric lease is live.
+        // Switch active account to A so A's independentBiometric state is live.
         _ = try await harness.container.switchActiveAccount(accountID: accountA.id)
-        #expect(try await harness.autoFillLease.activeLease(expectedAccountID: accountA.id)?.mode == .independentBiometric)
+        #expect(try await harness.autoFillAccessState.currentState()?.mode == .independentBiometric)
 
-        // Disable biometric unlock on Account B: MUST NOT downgrade Account A or revoke Account A's lease!
+        // Disable biometric unlock on Account B: MUST NOT downgrade Account A or clear Account A's state!
         try await harness.container.disableBiometricUnlock(accountID: accountB.id)
 
         #expect(await harness.container.autoFillAccessMode(for: accountB.id) == .activeAppSession)
         #expect(await harness.container.autoFillAccessMode(for: accountA.id) == .independentBiometric)
-        #expect(try await harness.autoFillLease.activeLease(expectedAccountID: accountA.id)?.mode == .independentBiometric)
+        #expect(try await harness.autoFillAccessState.requireFillAuthorized(expectedAccountID: accountA.id).mode == .independentBiometric)
 
-        // Locking Account A must still preserve Account A's independentBiometric lease.
+        // Locking Account A must still preserve Account A's independentBiometric authorization.
         await harness.container.lock(accountID: accountA.id)
-        let leaseAfterLockA = try #require(
-            try await harness.autoFillLease.activeLease(expectedAccountID: accountA.id)
-        )
-        #expect(leaseAfterLockA.mode == .independentBiometric)
-        #expect(leaseAfterLockA.expiresAtMonotonicUptime == nil)
+        let stateAfterLockA = try await harness.autoFillAccessState.requireFillAuthorized(expectedAccountID: accountA.id)
+        #expect(stateAfterLockA.mode == .independentBiometric)
+        #expect(stateAfterLockA.hostUnlocked == false)
     }
 
     @Test("Locking, disabling biometrics, or signing out Account B never wipes Account A's ConditionalPasskeyUpgradeTicket")
@@ -500,13 +491,11 @@ struct Phase2AccountSessionFSMTests {
             return
         }
 
-        let sessionA = try #require(try await harness.database.session(accountID: accountA.id))
         try await harness.container.enableBiometricUnlock(accountID: accountB.id)
 
         // Issue a conditional passkey upgrade ticket owned by Account A.
         _ = try await harness.conditionalTicketStore.issue(
             accountID: accountA.id,
-            sessionID: sessionA.sessionID,
             cipherID: "cipher-alice-1",
             domain: "https://login.example.com",
             username: "alice@example.com",
@@ -525,7 +514,6 @@ struct Phase2AccountSessionFSMTests {
         // Account A can still claim and consume its ticket!
         let consumed = await harness.conditionalTicketStore.claimMatching(
             accountID: accountA.id,
-            sessionID: sessionA.sessionID,
             rpID: "example.com",
             userName: "alice@example.com",
             excludedCredentialIDs: []
@@ -534,13 +522,11 @@ struct Phase2AccountSessionFSMTests {
             Issue.record("Expected Account A's ticket to survive Account B's disableBiometric/lock/signOut")
             return
         }
-        await harness.conditionalTicketStore.finalizeClaim(ticket: matchedTicket)
         #expect(matchedTicket.accountID == accountA.id)
 
         // 4. Locking Account A itself MUST clear Account A's ticket.
         _ = try await harness.conditionalTicketStore.issue(
             accountID: accountA.id,
-            sessionID: sessionA.sessionID,
             cipherID: "cipher-alice-2",
             domain: "https://login.example.com",
             username: "alice@example.com",
@@ -549,7 +535,6 @@ struct Phase2AccountSessionFSMTests {
         await harness.container.lock(accountID: accountA.id)
         let afterLockA = await harness.conditionalTicketStore.claimMatching(
             accountID: accountA.id,
-            sessionID: sessionA.sessionID,
             rpID: "example.com",
             userName: "alice@example.com",
             excludedCredentialIDs: []
@@ -559,7 +544,6 @@ struct Phase2AccountSessionFSMTests {
         // 5. lockAll() clears globally.
         _ = try await harness.conditionalTicketStore.issue(
             accountID: accountA.id,
-            sessionID: sessionA.sessionID,
             cipherID: "cipher-alice-3",
             domain: "https://login.example.com",
             username: "alice@example.com",
@@ -568,7 +552,6 @@ struct Phase2AccountSessionFSMTests {
         await harness.container.lockAll()
         let afterLockAll = await harness.conditionalTicketStore.claimMatching(
             accountID: accountA.id,
-            sessionID: sessionA.sessionID,
             rpID: "example.com",
             userName: "alice@example.com",
             excludedCredentialIDs: []
@@ -627,7 +610,9 @@ struct Phase2AccountSessionFSMTests {
 
         let statusB = await harness.container.sshAgentStatus()
         #expect(statusB.indexedKeyCount == 0, "Switching to locked Account B must NOT keep advertising Account A's SSH keys")
-        #expect(try await harness.autoFillLease.activeLease() == nil)
+        await #expect(throws: SecurityBridgeError.authenticationFailed) {
+            _ = try await harness.autoFillAccessState.requireFillAuthorized()
+        }
         await harness.container.stopSSHAgentForTeardown()
     }
 
@@ -697,8 +682,8 @@ struct Phase2AccountSessionFSMTests {
         let activeAfter = try #require(try await harness.container.activeAccount())
         #expect(activeAfter.id == accountB.id)
 
-        let leaseB = try #require(try await harness.autoFillLease.activeLease(expectedAccountID: accountB.id))
-        #expect(leaseB.accountID == accountB.id)
+        let stateB = try await harness.autoFillAccessState.requireFillAuthorized(expectedAccountID: accountB.id)
+        #expect(stateB.accountID == accountB.id)
 
         let rowsB = try await harness.database.sshPublicIdentities(accountID: accountB.id)
         #expect(rowsB.map(\.publicKey) == [keyB.authorizedPublicKey])

@@ -24,11 +24,8 @@ extension VaultContainer {
             return PendingAutoFillHandoffStatus()
         }
         do {
-            let counts = try await inbox.pendingFileCounts(accountID: accountID)
-            return PendingAutoFillHandoffStatus(
-                pendingEventCount: counts.pendingEventCount,
-                quarantinedEventCount: counts.quarantinedEventCount
-            )
+            let count = try await inbox.pendingCount(accountID: accountID)
+            return PendingAutoFillHandoffStatus(pendingEventCount: count, quarantinedEventCount: 0)
         } catch {
             throw VaultCoreError.map(error)
         }

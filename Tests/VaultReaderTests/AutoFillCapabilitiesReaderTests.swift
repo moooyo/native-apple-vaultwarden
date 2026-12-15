@@ -66,8 +66,8 @@ struct AutoFillV3ReaderTests {
         #expect(applePasskeys.count == 1)
     }
 
-    @Test("Target-account unlock serves Account A QuickType credential while Account B is the active account")
-    func targetAccountUnlockWhileSecondaryIsActive() async throws {
+    @Test("Active-account switch authorizes the newly active account and rejects the previous account's recordIdentifier")
+    func activeAccountSwitchIsolatesCredentials() async throws {
         let fixture = try await VaultReaderTestFixture(accountID: "acct-A")
         defer { Task { await fixture.cleanup() } }
 
@@ -79,40 +79,10 @@ struct AutoFillV3ReaderTests {
             uris: [PlaintextUri(uri: "https://work.example", match: .domain)]
         )
 
-        // Provision a second account B in the same shared snapshot store & keychain and make B active.
-        let userKeyB = try SymmetricCryptoKey.random()
-        defer { userKeyB.erase() }
-        try await fixture.keychain.enableBiometricUnlock(userKey: userKeyB, accountID: "acct-B")
-        let builderB = try await SnapshotFixtureBuilder(
-            accountID: "acct-B",
-            userKey: userKeyB,
-            snapshotStore: fixture.snapshotStore
-        )
-        try await builderB.republish()
-
         _ = try await fixture.publishLease(accountID: "acct-A", mode: .independentBiometric)
-        _ = try await fixture.publishLease(accountID: "acct-B", mode: .independentBiometric)
+        let recIDA = CredentialRecordIdentifier.encode(accountID: "acct-A", cipherID: "cipher-a-1", kind: .password)
 
-        // Default active account is B, but QuickType recordIdentifier resolves to Account A.
-        let recIDA = CredentialRecordIdentifier.encode(
-            accountID: "acct-A",
-            cipherID: "cipher-a-1",
-            kind: .password,
-            serviceIdentifier: "work.example",
-            user: "alice@work.example"
-        )
-        let targetLease = await fixture.lease.resolveTargetLease(
-            recordIdentifier: recIDA,
-            kind: .password,
-            serviceIdentifier: "work.example",
-            user: "alice@work.example"
-        )
-        #expect(targetLease?.accountID == "acct-A")
-
-        let unlockedID = try await fixture.reader.unlockWithBiometrics(
-            reason: "Fill Work Login",
-            targetAccountID: targetLease?.accountID
-        )
+        let unlockedID = try await fixture.reader.unlockWithBiometrics(reason: "Fill Work Login", targetAccountID: "acct-A")
         #expect(unlockedID == "acct-A")
 
         let filled = try await fixture.reader.fillPassword(
@@ -121,5 +91,17 @@ struct AutoFillV3ReaderTests {
             user: "alice@work.example"
         )
         #expect(filled.password == "WorkPassword!1")
+
+        // Switching active account to B rejects A's targetAccountID under single-active model.
+        let userKeyB = try SymmetricCryptoKey.random()
+        defer { userKeyB.erase() }
+        try await fixture.keychain.enableBiometricUnlock(userKey: userKeyB, accountID: "acct-B")
+        let builderB = try await SnapshotFixtureBuilder(accountID: "acct-B", userKey: userKeyB, snapshotStore: fixture.snapshotStore)
+        try await builderB.republish()
+        _ = try await fixture.publishLease(accountID: "acct-B", mode: .independentBiometric)
+
+        await #expect(throws: VaultReaderError.leaseRevoked) {
+            _ = try await fixture.reader.unlockWithBiometrics(reason: "Stale A", targetAccountID: "acct-A")
+        }
     }
 }

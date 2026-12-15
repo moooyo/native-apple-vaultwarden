@@ -167,7 +167,6 @@ public struct RegisteredPasskeyOutput: Sendable, Equatable {
 /// extension can authorize a one-time background conditional passkey upgrade ticket.
 public struct ConditionalPasskeyUpgradeContext: Sendable, Equatable {
     public let accountID: String
-    public let sessionID: UUID
     public let cipherID: String
     public let domain: String
     public let username: String
@@ -175,14 +174,12 @@ public struct ConditionalPasskeyUpgradeContext: Sendable, Equatable {
 
     public init(
         accountID: String,
-        sessionID: UUID,
         cipherID: String,
         domain: String,
         username: String,
         existingCredentialIDs: [Data]
     ) {
         self.accountID = accountID
-        self.sessionID = sessionID
         self.cipherID = cipherID
         self.domain = domain
         self.username = username
