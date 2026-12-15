@@ -338,9 +338,10 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
     }
 
     /// Atomically tears down all unlocked runtime resources for `engine` (in-memory
-    /// summary/search index and metadata cache).
+    /// summary/search index, Send ciphertext cache, and metadata cache).
     func teardownRuntimeForLock(engine: AccountRuntime) async {
         await twoFactorService.clearPendingUVT(accountID: engine.accountID)
+        await sendService.clearCache(accountID: engine.accountID)
         await engine.clearResourcesForLock()
     }
 
@@ -348,6 +349,7 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
     func teardownAllRuntimesForLock(engines: [AccountRuntime]) async {
         await deviceApprovalService.eraseAllPendingLogins()
         await twoFactorService.clearAllPendingUVTs()
+        await sendService.clearAllCaches()
 
         var seen = Set<String>()
         for engine in engines {
@@ -364,6 +366,7 @@ public final class VaultHub: VaultCoreServicing, VaultBackgroundLifecycle, Senda
     func teardownRuntimeForSignOut(engine: AccountRuntime) async -> SyncEngine? {
         let accountID = engine.accountID
         await twoFactorService.clearPendingUVT(accountID: accountID)
+        await sendService.clearCache(accountID: accountID)
         let detached = await engine.detachResourcesForSignOut()
         return detached.syncEngine
     }

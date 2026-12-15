@@ -12,20 +12,17 @@ struct IOSSearchTab: View {
     let settingsModel: SettingsViewModel
     @Bindable var searchModel: VaultListViewModel
     let vaultListModel: VaultListViewModel
+    let commandCoordinator: WorkspaceCommandCoordinator
     @Binding var isSearchPresented: Bool
     var onBrowseVault: (() -> Void)? = nil
     let onOpenSettings: () -> Void
     let onActivity: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.platformBridge) private var platformBridge
     @Environment(\.locale) private var locale
-    @Environment(\.vaultToastCoordinator) private var toastCoordinator
     @State private var searchPath: [String] = []
     @State private var editPresentation: IOSEditPresentation?
-    @State private var pendingRepromptCopyCipher: CipherSummary?
     @State private var chipHapticTrigger: Int = 0
-    @State private var copyHapticTrigger: Int = 0
     @State private var trashHapticTrigger: Int = 0
     @State private var detailReloadToken: Int = 0
     @State private var lastLoadedSearchRevision: UInt64?
@@ -48,7 +45,6 @@ struct IOSSearchTab: View {
                 }
             }
             .vaultHaptic(.selection, trigger: chipHapticTrigger)
-            .vaultHaptic(.lightImpact, trigger: copyHapticTrigger)
             .vaultHaptic(.mediumImpact, trigger: trashHapticTrigger)
             .navigationDestination(for: String.self) { cipherID in
                 IOSItemDetailHost(
@@ -131,26 +127,6 @@ struct IOSSearchTab: View {
                     }
                 )
                 .presentationSizing(.form)
-            }
-            .sheet(item: $pendingRepromptCopyCipher) { summary in
-                RepromptPasswordSheet(
-                    onVerify: { password in
-                        let secret = try await core.revealSecret(
-                            accountID: account.id,
-                            cipherID: summary.id,
-                            field: .password,
-                            repromptPassword: password
-                        )
-                        platformBridge.copySecret(secret, lifetime: settingsModel.clipboardLifetime.timeInterval)
-                        try? await core.recordUse(accountID: account.id, cipherID: summary.id, context: "search.swipe")
-                        copyHapticTrigger &+= 1
-                        pendingRepromptCopyCipher = nil
-                        showSearchToast(IOSLocalized.text("Copied password", locale: locale))
-                    },
-                    onCancel: {
-                        pendingRepromptCopyCipher = nil
-                    }
-                )
             }
         }
     }
@@ -278,29 +254,13 @@ struct IOSSearchTab: View {
     }
 
     private func copyPasswordFromSearch(_ summary: CipherSummary) {
-        if summary.reprompt != 0 {
-            pendingRepromptCopyCipher = summary
-            return
-        }
-        Task {
-            do {
-                let secret = try await core.revealSecret(
-                    accountID: account.id,
-                    cipherID: summary.id,
-                    field: .password
-                )
-                platformBridge.copySecret(secret, lifetime: settingsModel.clipboardLifetime.timeInterval)
-                try? await core.recordUse(accountID: account.id, cipherID: summary.id, context: "search.swipe")
-                copyHapticTrigger &+= 1
-                showSearchToast(IOSLocalized.text("Copied password", locale: locale))
-            } catch {
-                showSearchToast(error.localizedDescription)
-            }
-        }
-    }
-
-    private func showSearchToast(_ message: String) {
-        vaultListModel.dismissUndoBanner()
-        toastCoordinator?.show(message: message, duration: VaultMotion.resultToastDuration)
+        commandCoordinator.requestCopySecret(
+            accountID: account.id,
+            cipherID: summary.id,
+            reprompt: summary.reprompt,
+            field: .password,
+            context: "search.swipe",
+            toastMessage: IOSLocalized.text("Copied password", locale: locale)
+        )
     }
 }

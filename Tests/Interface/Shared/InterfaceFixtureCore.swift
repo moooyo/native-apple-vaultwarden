@@ -885,9 +885,52 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
 
     // MARK: - Sends
 
-    public func listSends(accountID: String) async throws -> [PlaintextSend] { sends }
+    public func listSendSummaries(accountID: String) async throws -> [SendSummary] {
+        sends.map(SendSummary.init(redacting:))
+    }
 
-    public func createSend(accountID: String, draft: SendDraftInput, fileURL: URL?) async throws -> PlaintextSend {
+    public func sendDetail(accountID: String, sendID: String) async throws -> SendDetailView {
+        guard let existing = sends.first(where: { $0.id == sendID }) else {
+            throw VaultCoreError.storage("Send not found.")
+        }
+        return SendDetailView(redacting: existing)
+    }
+
+    public func revealSendSecret(
+        accountID: String,
+        sendID: String,
+        field: SendSecretFieldKind
+    ) async throws -> String {
+        guard let existing = sends.first(where: { $0.id == sendID }) else {
+            throw VaultCoreError.storage("Send not found.")
+        }
+        switch field {
+        case .shareURL:
+            guard let url = existing.shareURL, !url.isEmpty else {
+                throw VaultCoreError.invalidInput("Share link is unavailable for this Send.")
+            }
+            return url
+        case .text:
+            guard let text = existing.text, !text.isEmpty else {
+                throw VaultCoreError.invalidInput("This Send has no text content.")
+            }
+            return text
+        case .notes:
+            guard let notes = existing.notes, !notes.isEmpty else {
+                throw VaultCoreError.invalidInput("This Send has no private notes.")
+            }
+            return notes
+        }
+    }
+
+    public func sendEditDraft(accountID: String, sendID: String) async throws -> SendEditDraft {
+        guard let existing = sends.first(where: { $0.id == sendID }) else {
+            throw VaultCoreError.storage("Send not found.")
+        }
+        return SendEditDraft(from: existing)
+    }
+
+    public func createSend(accountID: String, draft: SendDraftInput, fileURL: URL?) async throws -> SendSummary {
         let accessID = "newAccessId12345"
         let send = PlaintextSend(
             id: "send-\(UUID().uuidString.prefix(8))",
@@ -910,10 +953,10 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
             shareURL: "\(Self.serverURL)/#/send/\(accessID)/MDEyMzQ1Njc4OWFiY2RlZg"
         )
         sends.insert(send, at: 0)
-        return send
+        return SendSummary(redacting: send)
     }
 
-    public func updateSend(accountID: String, sendID: String, draft: SendDraftInput) async throws -> PlaintextSend {
+    public func updateSend(accountID: String, sendID: String, draft: SendDraftInput) async throws -> SendSummary {
         guard let idx = sends.firstIndex(where: { $0.id == sendID }) else {
             throw VaultCoreError.storage("Send not found.")
         }
@@ -939,10 +982,10 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
             shareURL: existing.shareURL
         )
         sends[idx] = updated
-        return updated
+        return SendSummary(redacting: updated)
     }
 
-    public func removeSendPassword(accountID: String, sendID: String) async throws -> PlaintextSend {
+    public func removeSendPassword(accountID: String, sendID: String) async throws -> SendSummary {
         guard let idx = sends.firstIndex(where: { $0.id == sendID }) else {
             throw VaultCoreError.storage("Send not found.")
         }
@@ -968,7 +1011,7 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
             shareURL: existing.shareURL
         )
         sends[idx] = updated
-        return updated
+        return SendSummary(redacting: updated)
     }
 
     public func deleteSend(accountID: String, sendID: String) async throws {

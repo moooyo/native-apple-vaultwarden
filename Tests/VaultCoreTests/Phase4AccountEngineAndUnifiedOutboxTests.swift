@@ -172,7 +172,7 @@ struct Phase4AccountEngineAndUnifiedOutboxTests {
         )
         #expect(created.publicationState == .published)
         #expect(created.hasPassword == true)
-        #expect(created.shareURL != nil)
+        #expect(created.hasConfirmedShareLink == true)
 
         let updated = try await harness.container.updateSend(
             accountID: account.id,
@@ -185,13 +185,33 @@ struct Phase4AccountEngineAndUnifiedOutboxTests {
             )
         )
         #expect(updated.name == "Online Send v2")
-        #expect(updated.text == "Hello v2")
+        #expect(try await harness.container.revealSendSecret(accountID: account.id, sendID: created.id, field: .text) == "Hello v2")
         #expect(updated.hasPassword == true)
 
         let noPass = try await harness.container.removeSendPassword(accountID: account.id, sendID: created.id)
         #expect(noPass.hasPassword == false)
 
+        // Cached ciphertext serves JIT detail/reveal while lease is active (even if server goes offline).
+        _ = try await harness.container.listSendSummaries(accountID: account.id)
+        harness.server.setOffline(true)
+        let cachedDetail = try await harness.container.sendDetail(accountID: account.id, sendID: created.id)
+        #expect(cachedDetail.textLength == "Hello v2".count)
+        let cachedText = try await harness.container.revealSendSecret(accountID: account.id, sendID: created.id, field: .text)
+        #expect(cachedText == "Hello v2")
+
+        // Locking purges the lease-fenced ciphertext cache; after re-unlock while still offline,
+        // reveal must miss cache and fail with .offline instead of serving stale pre-lock cache.
+        _ = await harness.container.lock(accountID: account.id)
+        await #expect(throws: VaultCoreError.locked) {
+            _ = try await harness.container.revealSendSecret(accountID: account.id, sendID: created.id, field: .text)
+        }
+        _ = try await harness.container.unlockWithMasterPassword(accountID: account.id, password: "OutboxSendPassword!2026")
+        await #expect(throws: VaultCoreError.offline) {
+            _ = try await harness.container.revealSendSecret(accountID: account.id, sendID: created.id, field: .text)
+        }
+        harness.server.setOffline(false)
+
         try await harness.container.deleteSend(accountID: account.id, sendID: created.id)
-        #expect(try await harness.container.listSends(accountID: account.id).isEmpty)
+        #expect(try await harness.container.listSendSummaries(accountID: account.id).isEmpty)
     }
 }

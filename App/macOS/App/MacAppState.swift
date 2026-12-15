@@ -90,36 +90,6 @@ enum MacTransferSheetMode: String, Identifiable {
     var id: String { rawValue }
 }
 
-enum MacPendingRepromptAction: Identifiable {
-    case copy(
-        id: UUID = UUID(),
-        accountID: String,
-        cipherID: String,
-        field: SecretFieldKind,
-        context: String,
-        toastMessage: String
-    )
-    case edit(
-        id: UUID = UUID(),
-        accountID: String,
-        cipherID: String
-    )
-    case clone(
-        id: UUID = UUID(),
-        accountID: String,
-        cipherID: String
-    )
-
-    var id: UUID {
-        switch self {
-        case .copy(let id, _, _, _, _, _),
-             .edit(let id, _, _),
-             .clone(let id, _, _):
-            return id
-        }
-    }
-}
-
 // MARK: - Shared App Composition Root
 
 @MainActor
@@ -144,11 +114,12 @@ final class MacAppState {
     let syncModel: SyncStatusViewModel
     let settingsModel: SettingsViewModel
     let hostCoordinator: HostSessionCoordinator
-    let timeoutMonitor: MacSessionTimeoutMonitor
+    let timeoutCoordinator: SessionTimeoutCoordinator
+    let activityAdapter: MacSystemActivityAdapter
+    let commandCoordinator: WorkspaceCommandCoordinator
     let globalHotKeyManager = MacGlobalHotKeyManager()
     let inboxWatcher: MacInboxDirectoryWatcher
     let toastCoordinator = VaultToastCoordinator()
-    var pendingRepromptAction: MacPendingRepromptAction?
 
     @ObservationIgnored private var cachedUnlockModel: UnlockViewModel?
     @ObservationIgnored private var hasStarted: Bool = false
@@ -163,23 +134,16 @@ final class MacAppState {
     var activeEditModel: ItemEditViewModel?
     var transferSheetMode: MacTransferSheetMode?
     var isPresentingAddAccountSheet: Bool = false
-    var isPresentingNewFolderAlert: Bool = false
-    var newFolderName: String = ""
-    var renamingFolder: FolderSummary?
-    var renameFolderName: String = ""
-    var deletingFolder: FolderSummary?
     var archivedCount: Int { overviewStore.archivedCount }
     var trashedCount: Int { overviewStore.trashedCount }
     var pendingAutoFillSaveCount: Int { hostCoordinator.pendingAutoFillSaveCount }
     var pendingAutoFillPromptMessage: String? {
         hostCoordinator.pendingAutoFillPromptMessage(locale: localeOverride)
     }
-    var resultToastMessage: String?
     var editCommandTrigger: Int = 0
     var infoCommandTrigger: Int = 0
     var createSendTrigger: Int = 0
 
-    @ObservationIgnored private var resultToastTask: Task<Void, Never>?
     @ObservationIgnored private var activeObserver: (any NSObjectProtocol)?
 
     init(
@@ -212,11 +176,12 @@ final class MacAppState {
         self.loginModel = LoginViewModel(core: core)
         let overviewStore = VaultOverviewStore(core: core, dispatcher: eventDispatcher)
         self.overviewStore = overviewStore
-        self.vaultListModel = VaultListViewModel(
+        let vaultListModel = VaultListViewModel(
             core: core,
             overviewStore: overviewStore,
             dispatcher: eventDispatcher
         )
+        self.vaultListModel = vaultListModel
         self.itemDetailModel = ItemDetailViewModel(core: core)
         self.codesModel = CodesViewModel(core: core)
         self.generatorModel = GeneratorViewModel(core: core)
@@ -231,14 +196,61 @@ final class MacAppState {
             syncModel: syncModel
         )
 
-        self.timeoutMonitor = MacSessionTimeoutMonitor(
+        let timeoutCoordinator = SessionTimeoutCoordinator(
             sessionModel: sessionModel,
             settingsModel: settingsModel,
+            dispatcher: eventDispatcher,
+            mode: .polling(
+                interval: .seconds(5),
+                systemIdleSeconds: { MacSystemActivityAdapter.systemIdleSeconds() }
+            ),
             onBeforeTimeoutAction: {
                 clipboard.clearIfOwned()
                 NSApp.keyWindow?.makeFirstResponder(nil)
             }
         )
+        self.timeoutCoordinator = timeoutCoordinator
+        self.activityAdapter = MacSystemActivityAdapter(coordinator: timeoutCoordinator)
+
+        let commandCoordinator = WorkspaceCommandCoordinator(
+            core: core,
+            sessionModel: sessionModel,
+            settingsModel: settingsModel,
+            syncModel: syncModel,
+            vaultListModel: vaultListModel,
+            toastCoordinator: toastCoordinator,
+            platformBridge: bridge
+        )
+        self.commandCoordinator = commandCoordinator
+
+        commandCoordinator.localeProvider = { [weak self] in self?.localeOverride }
+        commandCoordinator.onEditDraftLoaded = { [weak self] draft, repromptPassword in
+            self?.beginEditing(cipher: draft, repromptPassword: repromptPassword)
+        }
+        commandCoordinator.onCipherCloned = { [weak self] _ in
+            guard let self else { return }
+            switch self.sidebarSelection {
+            case .archive, .favorites, .organization, .collection:
+                self.sidebarSelection = .allItems
+            default:
+                break
+            }
+        }
+        commandCoordinator.onFolderDeleted = { [weak self] folderID in
+            if self?.sidebarSelection == .folder(folderID) {
+                self?.sidebarSelection = .allItems
+            }
+        }
+        commandCoordinator.onCipherPermanentlyDeleted = { [weak self] deletedIDs in
+            guard let self else { return }
+            if let activeID = self.itemDetailModel.cipherID, deletedIDs.contains(activeID) {
+                self.itemDetailModel.clear()
+            }
+        }
+        commandCoordinator.onTrashEmptied = { [weak self] in
+            self?.itemDetailModel.clear()
+        }
+
         sshPresenter.localeProvider = { [weak self] in self?.localeOverride }
         bridge.localeProvider = { [weak self] in self?.localeOverride }
         bridge.contentGenerationProvider = { [weak self] in
@@ -274,10 +286,7 @@ final class MacAppState {
                         self.reconcileSidebarSelectionAfterVaultReload()
                     }
 
-                case .autoLockPolicyChanged:
-                    self.timeoutMonitor.notePolicyChanged()
-
-                case .session, .sendsInvalidated:
+                case .session, .sendsInvalidated, .autoLockPolicyChanged:
                     break
                 }
             }
@@ -299,7 +308,6 @@ final class MacAppState {
         }
         phaseTransitionTask?.cancel()
         vaultChangeTask?.cancel()
-        resultToastTask?.cancel()
         if let activeObserver {
             NotificationCenter.default.removeObserver(activeObserver)
         }
@@ -390,28 +398,19 @@ final class MacAppState {
     }
 
     func undoBannerMessage(_ kind: UndoActionKind) -> String {
-        switch kind {
-        case .archived(_, let name):
-            return localized("Archived \"\(name)\"")
-        case .unarchived(_, let name):
-            return localized("Unarchived \"\(name)\"")
-        case .trashed(_, let name):
-            return localized("Moved \"\(name)\" to Trash")
-        case .restored(_, let name):
-            return localized("Restored \"\(name)\"")
-        }
+        VaultFeedbackFormatter.undoBannerMessage(kind, locale: localeOverride)
     }
 
     func startIfNeeded(appDelegate: OpenVaultAppDelegate) async {
         appDelegate.clipboard = clipboard
-        appDelegate.timeoutMonitor = timeoutMonitor
+        appDelegate.activityAdapter = activityAdapter
         appDelegate.globalHotKeyManager = globalHotKeyManager
         appDelegate.compositionRoot = compositionRoot
 
         guard !hasStarted else { return }
         hasStarted = true
 
-        timeoutMonitor.start()
+        activityAdapter.start()
         await sessionModel.start()
         await settingsModel.loadStatus(for: sessionModel.activeAccount)
     }
@@ -450,16 +449,9 @@ final class MacAppState {
         activeEditModel = nil
         transferSheetMode = nil
         isPresentingAddAccountSheet = false
-        isPresentingNewFolderAlert = false
-        newFolderName = ""
-        renamingFolder = nil
-        renameFolderName = ""
-        deletingFolder = nil
         isSearchPresented = false
-        pendingRepromptAction = nil
+        commandCoordinator.clearTransientState()
         toastCoordinator.dismiss()
-        resultToastTask?.cancel()
-        resultToastMessage = nil
 
         vaultListModel.searchQuery = ""
         vaultListModel.clear()
@@ -483,7 +475,6 @@ final class MacAppState {
                 sidebarSelection = .allItems
             }
             lastActiveAccountID = account.id
-            timeoutMonitor.noteUnlocked(accountID: account.id)
             itemDetailModel.observe(accountID: account.id, via: eventDispatcher)
             syncModel.observe(accountID: account.id, via: eventDispatcher)
             globalHotKeyManager.registerLockVaultHotKey { [weak self] in
@@ -659,51 +650,27 @@ final class MacAppState {
 
     func beginCreatingNewItem() {
         guard case .unlocked = sessionModel.phase else { return }
-        let defaultType: CipherType
-        let defaultFolderID: String?
-        let defaultOrgID: String?
-        let defaultCollectionIDs: [String]
-
+        let defaults: NewItemDefaults
         switch sidebarSelection {
         case .type(let type):
-            defaultType = type
-            defaultFolderID = nil
-            defaultOrgID = nil
-            defaultCollectionIDs = []
+            defaults = NewItemDefaults.resolve(typeFilter: type, collections: vaultListModel.collections)
         case .folder(let folderID):
-            defaultType = .login
-            defaultFolderID = folderID
-            defaultOrgID = nil
-            defaultCollectionIDs = []
+            defaults = NewItemDefaults.resolve(folderFilter: folderID, collections: vaultListModel.collections)
         case .organization(let orgID):
-            defaultType = .login
-            defaultFolderID = nil
-            defaultOrgID = orgID
-            defaultCollectionIDs = vaultListModel.writableCollections(for: orgID).first.map { [$0.id] } ?? []
+            defaults = NewItemDefaults.resolve(organizationFilter: orgID, collections: vaultListModel.collections)
         case .collection(let collectionID):
-            defaultType = .login
-            defaultFolderID = nil
-            if let col = vaultListModel.collections.first(where: { $0.id == collectionID }), !col.readOnly {
-                defaultOrgID = col.organizationID
-                defaultCollectionIDs = [col.id]
-            } else {
-                defaultOrgID = nil
-                defaultCollectionIDs = []
-            }
+            defaults = NewItemDefaults.resolve(collectionFilter: collectionID, collections: vaultListModel.collections)
         default:
-            defaultType = .login
-            defaultFolderID = nil
-            defaultOrgID = nil
-            defaultCollectionIDs = []
+            defaults = NewItemDefaults()
         }
 
         activeEditModel?.clear()
         activeEditModel = ItemEditViewModel(
             core: core,
-            type: defaultType,
-            folderID: defaultFolderID,
-            organizationID: defaultOrgID,
-            collectionIDs: defaultCollectionIDs
+            type: defaults.type,
+            folderID: defaults.folderID,
+            organizationID: defaults.organizationID,
+            collectionIDs: defaults.collectionIDs
         )
     }
 
@@ -719,65 +686,16 @@ final class MacAppState {
     /// Loads and opens the edit sheet directly for `summary` (avoiding races with async detail
     /// selection loads when invoked from a list row context menu).
     func beginEditingCipher(accountID: String, summary: CipherSummary) {
-        guard !summary.isTrashed else { return }
-        if itemDetailModel.cipher?.id == summary.id && itemDetailModel.cipher?.edit == false {
-            return
-        }
+        let canEdit = !(itemDetailModel.cipher?.id == summary.id && itemDetailModel.cipher?.edit == false)
+        guard !summary.isTrashed, canEdit else { return }
         vaultListModel.selectedCipherID = summary.id
         vaultListModel.selectedCipherIDs = [summary.id]
-        if summary.reprompt != 0 {
-            pendingRepromptAction = .edit(accountID: accountID, cipherID: summary.id)
-            return
-        }
-        Task {
-            do {
-                let detail = try await core.cipherDetail(accountID: accountID, cipherID: summary.id)
-                guard detail.edit, detail.deletedDate == nil else { return }
-                let draft = try await core.cipherEditDraft(
-                    accountID: accountID,
-                    cipherID: summary.id,
-                    repromptPassword: nil
-                )
-                guard case .unlocked(let current) = sessionModel.phase, current.id == accountID else { return }
-                beginEditing(cipher: draft, repromptPassword: nil)
-            } catch {
-                showResultToast(error.localizedDescription)
-            }
-        }
+        commandCoordinator.requestEditCipher(accountID: accountID, summary: summary, canEdit: canEdit)
     }
 
     func beginCloningCipher(accountID: String, summary: CipherSummary) {
-        guard !summary.isTrashed else { return }
-        if itemDetailModel.cipher?.id == summary.id && itemDetailModel.cipher?.viewPassword == false {
-            return
-        }
-        if summary.reprompt != 0 {
-            pendingRepromptAction = .clone(accountID: accountID, cipherID: summary.id)
-            return
-        }
-        Task {
-            await performClone(accountID: accountID, cipherID: summary.id, repromptPassword: nil)
-        }
-    }
-
-    func performClone(accountID: String, cipherID: String, repromptPassword: String?) async {
-        do {
-            let cloned = try await vaultListModel.cloneCipher(
-                accountID: accountID,
-                cipherID: cipherID,
-                repromptPassword: repromptPassword
-            )
-            if sidebarSelection == .archive || sidebarSelection == .favorites {
-                sidebarSelection = .allItems
-            } else if case .organization = sidebarSelection {
-                sidebarSelection = .allItems
-            } else if case .collection = sidebarSelection {
-                sidebarSelection = .allItems
-            }
-            showResultToast(localized("Cloned \"\(cloned.name)\""))
-        } catch {
-            showResultToast(error.localizedDescription)
-        }
+        let canViewPassword = !(itemDetailModel.cipher?.id == summary.id && itemDetailModel.cipher?.viewPassword == false)
+        commandCoordinator.requestCloneCipher(accountID: accountID, summary: summary, canViewPassword: canViewPassword)
     }
 
     func dismissEditSheet() {
@@ -866,29 +784,16 @@ final class MacAppState {
 
     func lockVault() {
         Task {
-            clipboard.clearIfOwned()
-            NSApp.keyWindow?.makeFirstResponder(nil)
-            await sessionModel.lockAll()
+            await commandCoordinator.lockVault {
+                NSApp.keyWindow?.makeFirstResponder(nil)
+            }
         }
     }
 
     func triggerSync() {
         guard case .unlocked(let account) = sessionModel.phase else { return }
         Task {
-            do {
-                _ = try? await syncModel.drainPasskeyHandoffs(
-                    accountID: account.id,
-                    queueSyncAfterImport: false
-                )
-                _ = try await syncModel.sync(accountID: account.id, forceFullSync: false)
-                if syncModel.statusReport.needsAttention {
-                    showResultToast(localized("Sync needs attention"))
-                } else {
-                    showResultToast(localized("Synced"))
-                }
-            } catch {
-                showResultToast(error.localizedDescription)
-            }
+            await commandCoordinator.syncVault(accountID: account.id, forceFullSync: false)
         }
     }
 
@@ -896,12 +801,11 @@ final class MacAppState {
         guard case .unlocked(let account) = sessionModel.phase,
               let cipherID = vaultListModel.selectedCipherID else { return }
         Task {
-            if let detail = try? await core.cipherDetail(accountID: account.id, cipherID: cipherID),
-               let username = detail.login?.username, !username.isEmpty {
-                platformBridge.copySecret(username, lifetime: settingsModel.clipboardLifetime.timeInterval)
-                try? await core.recordUse(accountID: account.id, cipherID: cipherID, context: "command.username")
-                showResultToast(localized("Copied username"))
-            }
+            await commandCoordinator.copyUsername(
+                accountID: account.id,
+                cipherID: cipherID,
+                context: "command.username"
+            )
         }
     }
 
@@ -926,85 +830,25 @@ final class MacAppState {
         context: String,
         toastMessage: String
     ) {
-        if reprompt != 0 {
-            pendingRepromptAction = .copy(
-                accountID: accountID,
-                cipherID: cipherID,
-                field: field,
-                context: context,
-                toastMessage: toastMessage
-            )
-            return
-        }
-        Task {
-            do {
-                let secret = try await core.revealSecret(
-                    accountID: accountID,
-                    cipherID: cipherID,
-                    field: field
-                )
-                platformBridge.copySecret(secret, lifetime: settingsModel.clipboardLifetime.timeInterval)
-                try? await core.recordUse(accountID: accountID, cipherID: cipherID, context: context)
-                showResultToast(toastMessage)
-            } catch {
-                showResultToast(error.localizedDescription)
-            }
-        }
-    }
-
-    func performPendingRepromptAction(
-        _ action: MacPendingRepromptAction,
-        password: String
-    ) async throws {
-        switch action {
-        case .copy(_, let accountID, let cipherID, let field, let context, let toastMessage):
-            let secret = try await core.revealSecret(
-                accountID: accountID,
-                cipherID: cipherID,
-                field: field,
-                repromptPassword: password
-            )
-            platformBridge.copySecret(secret, lifetime: settingsModel.clipboardLifetime.timeInterval)
-            try? await core.recordUse(accountID: accountID, cipherID: cipherID, context: context)
-            pendingRepromptAction = nil
-            showResultToast(toastMessage)
-
-        case .edit(_, let accountID, let cipherID):
-            let draft = try await core.cipherEditDraft(
-                accountID: accountID,
-                cipherID: cipherID,
-                repromptPassword: password
-            )
-            pendingRepromptAction = nil
-            beginEditing(cipher: draft, repromptPassword: draft.reprompt != 0 ? password : nil)
-
-        case .clone(_, let accountID, let cipherID):
-            let cloned = try await vaultListModel.cloneCipher(
-                accountID: accountID,
-                cipherID: cipherID,
-                repromptPassword: password
-            )
-            pendingRepromptAction = nil
-            if sidebarSelection == .archive || sidebarSelection == .favorites {
-                sidebarSelection = .allItems
-            } else if case .organization = sidebarSelection {
-                sidebarSelection = .allItems
-            } else if case .collection = sidebarSelection {
-                sidebarSelection = .allItems
-            }
-            showResultToast(localized("Cloned \"\(cloned.name)\""))
-        }
+        commandCoordinator.requestCopySecret(
+            accountID: accountID,
+            cipherID: cipherID,
+            reprompt: reprompt,
+            field: field,
+            context: context,
+            toastMessage: toastMessage
+        )
     }
 
     func copySelectedTOTP() {
         guard case .unlocked(let account) = sessionModel.phase,
               let cipherID = vaultListModel.selectedCipherID else { return }
         Task {
-            if let snapshot = try? await core.totpCode(accountID: account.id, cipherID: cipherID, at: Date()) {
-                platformBridge.copySecret(snapshot.code, lifetime: settingsModel.clipboardLifetime.timeInterval)
-                try? await core.recordUse(accountID: account.id, cipherID: cipherID, context: "command.totp")
-                showResultToast(localized("Copied verification code"))
-            }
+            await commandCoordinator.copyTOTP(
+                accountID: account.id,
+                cipherID: cipherID,
+                context: "command.totp"
+            )
         }
     }
 
@@ -1040,9 +884,6 @@ final class MacAppState {
     }
 
     func showResultToast(_ message: String) {
-        resultToastTask?.cancel()
-        vaultListModel.dismissUndoBanner()
-        resultToastMessage = nil
-        toastCoordinator.show(message: message, duration: VaultMotion.resultToastDuration)
+        commandCoordinator.showToast(message)
     }
 }

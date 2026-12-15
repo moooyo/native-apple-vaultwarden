@@ -18,8 +18,6 @@ struct MacMainWorkspaceView: View {
 
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var hasEntered: Bool = false
-    @State private var isConfirmingEmptyTrash: Bool = false
-    @State private var pendingPermanentDeleteID: String?
 
     var body: some View {
         let isWorkspaceOnly = appState.sidebarSelection?.isWorkspaceOnly == true
@@ -46,8 +44,7 @@ struct MacMainWorkspaceView: View {
                 } detail: {
                     MacVaultDetailColumnView(
                         appState: appState,
-                        account: account,
-                        pendingPermanentDeleteID: $pendingPermanentDeleteID
+                        account: account
                     )
                         .navigationSplitViewColumnWidth(min: 540, ideal: 960)
                         .offset(y: (hasEntered || reduceMotion) ? 0 : 10)
@@ -71,9 +68,7 @@ struct MacMainWorkspaceView: View {
                 } content: {
                     MacVaultListColumnView(
                         appState: appState,
-                        account: account,
-                        isConfirmingEmptyTrash: $isConfirmingEmptyTrash,
-                        pendingPermanentDeleteID: $pendingPermanentDeleteID
+                        account: account
                     )
                         .navigationSplitViewColumnWidth(min: 270, ideal: 300, max: 420)
                         .offset(y: (hasEntered || reduceMotion) ? 0 : 10)
@@ -86,8 +81,7 @@ struct MacMainWorkspaceView: View {
                 } detail: {
                     MacVaultDetailColumnView(
                         appState: appState,
-                        account: account,
-                        pendingPermanentDeleteID: $pendingPermanentDeleteID
+                        account: account
                     )
                         .navigationSplitViewColumnWidth(min: 420, ideal: 620)
                         .searchable(
@@ -149,16 +143,10 @@ struct MacMainWorkspaceView: View {
                 }
             )
         }
-        .sheet(item: $appState.pendingRepromptAction) { action in
-            RepromptPasswordSheet(
-                onVerify: { password in
-                    try await appState.performPendingRepromptAction(action, password: password)
-                },
-                onCancel: {
-                    appState.pendingRepromptAction = nil
-                }
-            )
-        }
+        .workspaceAlertsAndReprompt(
+            coordinator: appState.commandCoordinator,
+            accountID: account.id
+        )
         // New / Edit Item Sheet: Fixed height 614pt per §7.5 & §9.6 #6
         .sheet(item: Binding(
             get: { appState.activeEditModel.map(EditSheetToken.init) },
@@ -224,121 +212,6 @@ struct MacMainWorkspaceView: View {
             .macScreenCaptureProtected()
             .frame(width: 560)
             .frame(minHeight: mode == .importVault ? 420 : 520, idealHeight: mode == .importVault ? 460 : 560)
-        }
-        .alert("New Folder", isPresented: $appState.isPresentingNewFolderAlert) {
-            TextField("Folder name", text: $appState.newFolderName)
-            Button("Save") {
-                let name = appState.newFolderName
-                appState.newFolderName = ""
-                Task {
-                    _ = try? await appState.vaultListModel.createFolder(
-                        accountID: account.id,
-                        name: name
-                    )
-                }
-            }
-            .disabled(appState.newFolderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            Button("Cancel", role: .cancel) {
-                appState.newFolderName = ""
-            }
-        }
-        .alert(
-            "Rename Folder",
-            isPresented: Binding(
-                get: { appState.renamingFolder != nil },
-                set: { presented in
-                    if !presented {
-                        appState.renamingFolder = nil
-                        appState.renameFolderName = ""
-                    }
-                }
-            )
-        ) {
-            TextField("Folder name", text: $appState.renameFolderName)
-            Button("Save") {
-                guard let folder = appState.renamingFolder else { return }
-                let updatedName = appState.renameFolderName
-                appState.renamingFolder = nil
-                appState.renameFolderName = ""
-                Task {
-                    _ = try? await appState.vaultListModel.renameFolder(
-                        accountID: account.id,
-                        folderID: folder.id,
-                        name: updatedName
-                    )
-                }
-            }
-            .disabled(appState.renameFolderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            Button("Cancel", role: .cancel) {
-                appState.renamingFolder = nil
-                appState.renameFolderName = ""
-            }
-        }
-        .alert(
-            appState.deletingFolder.map { Text("Delete \"\($0.name)\"?") } ?? Text("Delete Folder?"),
-            isPresented: Binding(
-                get: { appState.deletingFolder != nil },
-                set: { if !$0 { appState.deletingFolder = nil } }
-            )
-        ) {
-            Button("Cancel", role: .cancel) {
-                appState.deletingFolder = nil
-            }
-            Button("Delete Folder", role: .destructive) {
-                guard let folder = appState.deletingFolder else { return }
-                appState.deletingFolder = nil
-                Task {
-                    await appState.deleteFolder(accountID: account.id, folderID: folder.id)
-                }
-            }
-        } message: {
-            if let folder = appState.deletingFolder {
-                Text("The \(folder.itemCount) item(s) in this folder will not be deleted and will move to Unfiled.")
-            }
-        }
-        .alert("Empty Trash?", isPresented: $isConfirmingEmptyTrash) {
-            Button("Cancel", role: .cancel) {}
-            Button("Empty Trash", role: .destructive) {
-                Task {
-                    do {
-                        _ = try await appState.vaultListModel.emptyTrash(accountID: account.id)
-                        appState.itemDetailModel.clear()
-                        appState.showResultToast(appState.localized("Trash emptied"))
-                    } catch {
-                        appState.showResultToast(error.localizedDescription)
-                    }
-                }
-            }
-        } message: {
-            Text("All trashed items will be permanently destroyed and cannot be recovered.")
-        }
-        .alert(
-            "Delete Permanently?",
-            isPresented: Binding(
-                get: { pendingPermanentDeleteID != nil },
-                set: { if !$0 { pendingPermanentDeleteID = nil } }
-            )
-        ) {
-            Button("Cancel", role: .cancel) {
-                pendingPermanentDeleteID = nil
-            }
-            Button("Delete Permanently", role: .destructive) {
-                guard let targetID = pendingPermanentDeleteID else { return }
-                pendingPermanentDeleteID = nil
-                Task {
-                    do {
-                        try await appState.vaultListModel.permanentlyDeleteCipher(accountID: account.id, cipherID: targetID)
-                        if appState.itemDetailModel.cipherID == targetID {
-                            appState.itemDetailModel.clear()
-                        }
-                        appState.showResultToast(appState.localized("Deleted permanently"))
-                    } catch {
-                        appState.showResultToast(error.localizedDescription)
-                    }
-                }
-            }
-        } message: {
-            Text("This item will be permanently destroyed and cannot be recovered.")
         }
         .onChange(of: appState.sidebarSelection) { _, newValue in
             guard let destination = newValue else { return }
@@ -415,20 +288,10 @@ private struct MacSidebarColumnView: View {
                             .tag(MacSidebarDestination.folder(folder.id))
                             .contextMenu {
                                 Button("Rename Folder…") {
-                                    appState.renamingFolder = folder
-                                    appState.renameFolderName = folder.name
+                                    appState.commandCoordinator.presentRenameFolder(folder)
                                 }
                                 Button("Delete Folder", role: .destructive) {
-                                    if folder.itemCount == 0 {
-                                        Task {
-                                            await appState.deleteFolder(
-                                                accountID: account.id,
-                                                folderID: folder.id
-                                            )
-                                        }
-                                    } else {
-                                        appState.deletingFolder = folder
-                                    }
+                                    appState.commandCoordinator.requestDeleteFolder(folder, accountID: account.id)
                                 }
                             }
                     }
@@ -442,8 +305,7 @@ private struct MacSidebarColumnView: View {
                         Text("Folders")
                         Spacer()
                         Button {
-                            appState.newFolderName = ""
-                            appState.isPresentingNewFolderAlert = true
+                            appState.commandCoordinator.presentCreateFolder()
                         } label: {
                             Image(systemName: "plus")
                                 .font(.caption)

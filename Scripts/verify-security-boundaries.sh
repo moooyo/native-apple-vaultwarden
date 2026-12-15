@@ -116,12 +116,13 @@ for rel in [
         if obsolete_key in info:
             fail(f"{rel}: obsolete XPC/LaunchAgent key '{obsolete_key}' must be removed")
 
-# 5. VaultCoreServicing API surface must remain redacted (never expose PlaintextCipher).
+# 5. VaultCoreServicing API surface must remain redacted (never expose PlaintextCipher or PlaintextSend).
 servicing_path = repo / "Sources/VaultCoreAPI/VaultCoreServicing.swift"
 servicing_text = servicing_path.read_text(encoding="utf-8")
 code_only = "\n".join(line for line in servicing_text.splitlines() if not line.lstrip().startswith("//"))
-if re.search(r"\bPlaintextCipher\b", code_only):
-    fail("Sources/VaultCoreAPI/VaultCoreServicing.swift: PlaintextCipher must not appear in VaultCoreServicing signatures")
+for forbidden_plaintext in ("PlaintextCipher", "PlaintextSend"):
+    if re.search(rf"\b{forbidden_plaintext}\b", code_only):
+        fail(f"Sources/VaultCoreAPI/VaultCoreServicing.swift: {forbidden_plaintext} must not appear in VaultCoreServicing signatures")
 
 # 6. Zero legacy macOS out-of-process targets, LaunchAgents, or SwiftSyntax macro dependencies.
 for obsolete_dir in (

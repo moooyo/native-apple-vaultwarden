@@ -8,8 +8,6 @@ import VaultUI
 struct MacVaultListColumnView: View {
     let appState: MacAppState
     let account: AccountInfo
-    @Binding var isConfirmingEmptyTrash: Bool
-    @Binding var pendingPermanentDeleteID: String?
 
     var body: some View {
         @Bindable var vaultListModel = appState.vaultListModel
@@ -93,7 +91,7 @@ struct MacVaultListColumnView: View {
                         .padding(.horizontal, 4)
 
                     Button(role: .destructive) {
-                        isConfirmingEmptyTrash = true
+                        appState.commandCoordinator.requestEmptyTrash()
                     } label: {
                         Text("Empty Trash…")
                             .foregroundStyle(vaultListModel.summaries.isEmpty ? Color.secondary : VaultTokens.Colors.weak)
@@ -127,26 +125,11 @@ struct MacVaultListColumnView: View {
     }
 
     private func hiddenSubtitle(for summary: CipherSummary, folderNamesByID: [String: String]) -> String? {
-        let activeLocale = appState.localeOverride ?? .current
-        if summary.isTrashed {
-            let effectiveDate = summary.deletedDate ?? summary.revisionDate
-            let dateText = effectiveDate.formatted(.dateTime.month(.abbreviated).day().locale(activeLocale))
-            if let folderID = summary.folderID,
-               let folderName = folderNamesByID[folderID] {
-                return appState.localized("Deleted \(dateText) · Was in \(folderName)")
-            }
-            return appState.localized("Deleted \(dateText)")
-        }
-        if summary.isArchived {
-            let effectiveDate = summary.archivedDate ?? summary.revisionDate
-            let dateText = effectiveDate.formatted(.dateTime.month(.abbreviated).day().locale(activeLocale))
-            if let folderID = summary.folderID,
-               let folderName = folderNamesByID[folderID] {
-                return appState.localized("Archived \(dateText) · \(folderName)")
-            }
-            return appState.localized("Archived \(dateText)")
-        }
-        return nil
+        VaultFeedbackFormatter.hiddenSubtitle(
+            for: summary,
+            folderNamesByID: folderNamesByID,
+            locale: appState.localeOverride
+        )
     }
 
     private func emptyStateContent(isSearching: Bool) -> (title: LocalizedStringKey, symbol: String, description: LocalizedStringKey) {
@@ -296,14 +279,20 @@ struct MacVaultListColumnView: View {
                         if appState.itemDetailModel.cipherID == summary.id {
                             appState.itemDetailModel.clear()
                         }
-                        appState.showResultToast(macRestoreToastMessage(appState: appState, for: summary))
+                        appState.showResultToast(
+                            VaultFeedbackFormatter.restoreToast(
+                                for: summary,
+                                folders: appState.vaultListModel.folders,
+                                locale: appState.localeOverride
+                            )
+                        )
                     } catch {
                         appState.showResultToast(error.localizedDescription)
                     }
                 }
             }
             Button("Delete Permanently…", role: .destructive) {
-                pendingPermanentDeleteID = summary.id
+                appState.commandCoordinator.requestPermanentDelete(cipherID: summary.id)
             }
         } else {
             if summary.type == .login, let username = summary.subtitle, !username.isEmpty {
@@ -450,7 +439,6 @@ struct MacVaultListColumnView: View {
 struct MacVaultDetailColumnView: View {
     let appState: MacAppState
     let account: AccountInfo
-    @Binding var pendingPermanentDeleteID: String?
 
     var body: some View {
         let clipboardLifetime = appState.settingsModel.clipboardLifetime.timeInterval
@@ -585,14 +573,20 @@ struct MacVaultDetailColumnView: View {
                                 if appState.itemDetailModel.cipherID == selectedID {
                                     appState.itemDetailModel.clear()
                                 }
-                                appState.showResultToast(macRestoreToastMessage(appState: appState, for: selectedSummary))
+                                appState.showResultToast(
+                                    VaultFeedbackFormatter.restoreToast(
+                                        for: selectedSummary,
+                                        folders: appState.vaultListModel.folders,
+                                        locale: appState.localeOverride
+                                    )
+                                )
                             } catch {
                                 appState.showResultToast(error.localizedDescription)
                             }
                         }
                     },
                     onDeletePermanently: {
-                        pendingPermanentDeleteID = selectedID
+                        appState.commandCoordinator.requestPermanentDelete(cipherID: selectedID)
                     },
                     onCloned: { cloned in
                         let needsScopeSwitch: Bool = switch appState.sidebarSelection {
@@ -640,7 +634,6 @@ private struct MacBulkSelectionDetailView: View {
     let appState: MacAppState
     let account: AccountInfo
     let selectedIDs: Set<String>
-    @State private var isConfirmingPermanentDelete = false
 
     private var isTrashScope: Bool {
         appState.sidebarSelection == .trash
@@ -686,7 +679,7 @@ private struct MacBulkSelectionDetailView: View {
                         .buttonStyle(.borderedProminent)
 
                         Button(role: .destructive) {
-                            isConfirmingPermanentDelete = true
+                            appState.commandCoordinator.requestBulkPermanentDelete(cipherIDs: selectedIDs)
                         } label: {
                             Label("Delete Permanently…", systemImage: "trash.slash")
                                 .frame(maxWidth: 260)
@@ -766,22 +759,6 @@ private struct MacBulkSelectionDetailView: View {
         }
         .padding(VaultTokens.Spacing.xl)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .alert("Delete \(selectedIDs.count) Items Permanently?", isPresented: $isConfirmingPermanentDelete) {
-            Button("Delete Permanently", role: .destructive) {
-                let ids = selectedIDs
-                Task {
-                    let result = await appState.vaultListModel.bulkPermanentlyDelete(
-                        accountID: account.id,
-                        cipherIDs: ids
-                    )
-                    clearDetailIfAffected(ids)
-                    appState.showResultToast(macBulkToast(appState: appState, action: .deletedPermanently, result: result))
-                }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("These items will be permanently destroyed and cannot be recovered.")
-        }
     }
 
     private func clearDetailIfAffected(_ ids: Set<String>) {
@@ -803,61 +780,17 @@ private struct MacBulkSelectionDetailView: View {
     }
 }
 
-private enum MacBulkToastAction {
-    case moved
-    case archived
-    case unarchived
-    case trashed
-    case restored
-    case deletedPermanently
-}
-
 @MainActor
 private func macBulkToast(
     appState: MacAppState,
-    action: MacBulkToastAction,
+    action: VaultBulkFeedbackAction,
     result: VaultListViewModel.BulkOperationResult
 ) -> String {
-    let ok = result.succeededCount
-    let skipped = result.failedCount
-    switch action {
-    case .moved:
-        return skipped > 0
-            ? appState.localized("Moved \(ok) items (\(skipped) skipped)")
-            : appState.localized("Moved \(ok) items")
-    case .archived:
-        return skipped > 0
-            ? appState.localized("Archived \(ok) items (\(skipped) skipped)")
-            : appState.localized("Archived \(ok) items")
-    case .unarchived:
-        return skipped > 0
-            ? appState.localized("Unarchived \(ok) items (\(skipped) skipped)")
-            : appState.localized("Unarchived \(ok) items")
-    case .trashed:
-        return skipped > 0
-            ? appState.localized("Moved \(ok) items to Trash (\(skipped) skipped)")
-            : appState.localized("Moved \(ok) items to Trash")
-    case .restored:
-        return skipped > 0
-            ? appState.localized("Restored \(ok) items (\(skipped) skipped)")
-            : appState.localized("Restored \(ok) items")
-    case .deletedPermanently:
-        return skipped > 0
-            ? appState.localized("Deleted \(ok) items permanently (\(skipped) skipped)")
-            : appState.localized("Deleted \(ok) items permanently")
-    }
-}
-
-@MainActor
-private func macRestoreToastMessage(appState: MacAppState, for summary: CipherSummary?) -> String {
-    if let folderID = summary?.folderID,
-       let folderName = appState.vaultListModel.folders.first(where: { $0.id == folderID })?.name {
-        return appState.localized("Restored to \"\(folderName)\"")
-    }
-    if let name = summary?.name, !name.isEmpty {
-        return appState.localized("Restored \"\(name)\"")
-    }
-    return appState.localized("Restored item")
+    VaultFeedbackFormatter.bulkToast(
+        action: action,
+        result: result,
+        locale: appState.localeOverride
+    )
 }
 
 struct EditSheetToken: Identifiable {

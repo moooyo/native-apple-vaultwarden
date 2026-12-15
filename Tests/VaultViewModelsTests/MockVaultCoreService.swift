@@ -159,10 +159,11 @@ actor MockVaultCoreService: VaultCoreServicing {
     var exportHandler: (@Sendable (String, TransferExportFormat, String?) async throws -> TransferExportFile)?
     var generatorHistoryHandler: (@Sendable (String) async throws -> [GeneratorHistoryItem])?
     var recordGeneratedSecretHandler: (@Sendable (String, String) async throws -> Void)?
-    var createSendHandler: (@Sendable (String, SendDraftInput, URL?) async throws -> PlaintextSend)?
-    var updateSendHandler: (@Sendable (String, String, SendDraftInput) async throws -> PlaintextSend)?
-    var removeSendPasswordHandler: (@Sendable (String, String) async throws -> PlaintextSend)?
+    var createSendHandler: (@Sendable (String, SendDraftInput, URL?) async throws -> SendSummary)?
+    var updateSendHandler: (@Sendable (String, String, SendDraftInput) async throws -> SendSummary)?
+    var removeSendPasswordHandler: (@Sendable (String, String) async throws -> SendSummary)?
     var deleteSendHandler: (@Sendable (String, String) async throws -> Void)?
+    var revealSendSecretHandler: (@Sendable (String, String, SendSecretFieldKind) async throws -> String)?
     var emailCodeError: (any Error)?
     var passwordHintError: (any Error)?
     var biometricToggleError: (any Error)?
@@ -275,20 +276,24 @@ actor MockVaultCoreService: VaultCoreServicing {
         recordGeneratedSecretHandler = handler
     }
 
-    func setCreateSendHandler(_ handler: (@Sendable (String, SendDraftInput, URL?) async throws -> PlaintextSend)?) {
+    func setCreateSendHandler(_ handler: (@Sendable (String, SendDraftInput, URL?) async throws -> SendSummary)?) {
         createSendHandler = handler
     }
 
-    func setUpdateSendHandler(_ handler: (@Sendable (String, String, SendDraftInput) async throws -> PlaintextSend)?) {
+    func setUpdateSendHandler(_ handler: (@Sendable (String, String, SendDraftInput) async throws -> SendSummary)?) {
         updateSendHandler = handler
     }
 
-    func setRemoveSendPasswordHandler(_ handler: (@Sendable (String, String) async throws -> PlaintextSend)?) {
+    func setRemoveSendPasswordHandler(_ handler: (@Sendable (String, String) async throws -> SendSummary)?) {
         removeSendPasswordHandler = handler
     }
 
     func setDeleteSendHandler(_ handler: (@Sendable (String, String) async throws -> Void)?) {
         deleteSendHandler = handler
+    }
+
+    func setRevealSendSecretHandler(_ handler: (@Sendable (String, String, SendSecretFieldKind) async throws -> String)?) {
+        revealSendSecretHandler = handler
     }
 
     // MARK: - VaultCoreServicing: Events & Accounts
@@ -1169,12 +1174,56 @@ actor MockVaultCoreService: VaultCoreServicing {
 
     var listSendsCallCount = 0
 
-    func listSends(accountID: String) async throws -> [PlaintextSend] {
+    func listSendSummaries(accountID: String) async throws -> [SendSummary] {
         listSendsCallCount += 1
-        return sends
+        return sends.map(SendSummary.init(redacting:))
     }
 
-    func createSend(accountID: String, draft: SendDraftInput, fileURL: URL?) async throws -> PlaintextSend {
+    func sendDetail(accountID: String, sendID: String) async throws -> SendDetailView {
+        guard let existing = sends.first(where: { $0.id == sendID }) else {
+            throw VaultCoreError.storage("Send not found")
+        }
+        return SendDetailView(redacting: existing)
+    }
+
+    func revealSendSecret(
+        accountID: String,
+        sendID: String,
+        field: SendSecretFieldKind
+    ) async throws -> String {
+        if let revealSendSecretHandler {
+            return try await revealSendSecretHandler(accountID, sendID, field)
+        }
+        guard let existing = sends.first(where: { $0.id == sendID }) else {
+            throw VaultCoreError.storage("Send not found")
+        }
+        switch field {
+        case .shareURL:
+            guard let url = existing.shareURL, !url.isEmpty else {
+                throw VaultCoreError.invalidInput("Share link is unavailable for this Send.")
+            }
+            return url
+        case .text:
+            guard let text = existing.text, !text.isEmpty else {
+                throw VaultCoreError.invalidInput("This Send has no text content.")
+            }
+            return text
+        case .notes:
+            guard let notes = existing.notes, !notes.isEmpty else {
+                throw VaultCoreError.invalidInput("This Send has no private notes.")
+            }
+            return notes
+        }
+    }
+
+    func sendEditDraft(accountID: String, sendID: String) async throws -> SendEditDraft {
+        guard let existing = sends.first(where: { $0.id == sendID }) else {
+            throw VaultCoreError.storage("Send not found")
+        }
+        return SendEditDraft(from: existing)
+    }
+
+    func createSend(accountID: String, draft: SendDraftInput, fileURL: URL?) async throws -> SendSummary {
         if let createSendHandler {
             return try await createSendHandler(accountID, draft, fileURL)
         }
@@ -1197,10 +1246,10 @@ actor MockVaultCoreService: VaultCoreServicing {
             shareURL: "https://vault.example.com/#/send/access-\(sends.count + 1)/testkey"
         )
         sends.append(created)
-        return created
+        return SendSummary(redacting: created)
     }
 
-    func updateSend(accountID: String, sendID: String, draft: SendDraftInput) async throws -> PlaintextSend {
+    func updateSend(accountID: String, sendID: String, draft: SendDraftInput) async throws -> SendSummary {
         if let updateSendHandler {
             return try await updateSendHandler(accountID, sendID, draft)
         }
@@ -1222,10 +1271,10 @@ actor MockVaultCoreService: VaultCoreServicing {
         }
         updated.revisionDate = Date()
         sends[index] = updated
-        return updated
+        return SendSummary(redacting: updated)
     }
 
-    func removeSendPassword(accountID: String, sendID: String) async throws -> PlaintextSend {
+    func removeSendPassword(accountID: String, sendID: String) async throws -> SendSummary {
         if let removeSendPasswordHandler {
             return try await removeSendPasswordHandler(accountID, sendID)
         }
@@ -1233,7 +1282,7 @@ actor MockVaultCoreService: VaultCoreServicing {
             throw VaultCoreError.storage("Send not found")
         }
         sends[index].hasPassword = false
-        return sends[index]
+        return SendSummary(redacting: sends[index])
     }
 
     func deleteSend(accountID: String, sendID: String) async throws {

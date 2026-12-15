@@ -28,22 +28,11 @@ struct OpenVaultIOSApp: App {
 
 enum IOSLocalized {
     static func text(_ value: String.LocalizationValue, locale: Locale) -> String {
-        var resource = LocalizedStringResource(value, bundle: .main)
-        resource.locale = locale
-        return String(localized: resource)
+        VaultFeedbackFormatter.localized(value, locale: locale)
     }
 
     static func undoBannerMessage(_ kind: UndoActionKind, locale: Locale) -> String {
-        switch kind {
-        case .archived(_, let name):
-            return text("Archived \"\(name)\"", locale: locale)
-        case .unarchived(_, let name):
-            return text("Unarchived \"\(name)\"", locale: locale)
-        case .trashed(_, let name):
-            return text("Moved \"\(name)\" to Trash", locale: locale)
-        case .restored(_, let name):
-            return text("Restored \"\(name)\"", locale: locale)
-        }
+        VaultFeedbackFormatter.undoBannerMessage(kind, locale: locale)
     }
 }
 
@@ -449,6 +438,7 @@ private struct IOSSessionRouterView: View {
                 IOSUnlockedWorkspace(
                     root: root,
                     core: core,
+                    platformBridge: scenePlatformBridge,
                     account: account,
                     sessionModel: sessionModel,
                     overviewStore: overviewStore,

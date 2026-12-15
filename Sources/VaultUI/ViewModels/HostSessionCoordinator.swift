@@ -160,55 +160,6 @@ public final class HostSessionCoordinator {
         lastAutoSyncedGeneration = nil
     }
 
-    // MARK: - Monotonic Auto-Lock Evaluation & Enforcement
-
-    /// Evaluates whether `accountID`'s unlocked session has expired given an optional
-    /// background/sleep entry instant and monotonic current time `now`.
-    public func shouldExpireUnlockedSession(
-        accountID: String,
-        backgroundEnteredAt: ContinuousClock.Instant?,
-        now: ContinuousClock.Instant
-    ) -> Bool {
-        if backgroundEnteredAt != nil, settingsModel.shouldTriggerTimeout(for: .background) {
-            return true
-        }
-        if let limit = settingsModel.timeoutDuration(), let enteredAt = backgroundEnteredAt {
-            if enteredAt.duration(to: now) >= limit {
-                return true
-            }
-        }
-        if settingsModel.autoLockPolicy != .immediately || backgroundEnteredAt != nil {
-            if settingsModel.isSessionExpired(for: accountID, at: now) {
-                return true
-            }
-        }
-        return false
-    }
-
-    /// Executes the configured (or explicit) timeout action (`.lock` or `.signOut`) after
-    /// clearing tracked timeout deadlines and running the platform shell's pre-action hook.
-    public func enforceTimeoutAction(
-        for accountID: String,
-        action: TimeoutAction? = nil,
-        clearAllTimeouts: Bool = true,
-        onBeforeAction: (@MainActor () -> Void)? = nil
-    ) async {
-        let resolvedAction = action ?? settingsModel.timeoutAction
-        if clearAllTimeouts {
-            settingsModel.clearAllTimeouts()
-        } else {
-            settingsModel.clearTimeout(for: accountID)
-        }
-        onBeforeAction?()
-
-        switch resolvedAction {
-        case .lock:
-            await sessionModel.lockAll()
-        case .signOut:
-            await sessionModel.signOut(accountID: accountID)
-        }
-    }
-
     private func localizedString(_ key: String, locale: Locale?) -> String {
         if let locale {
             var resource = LocalizedStringResource(String.LocalizationValue(key), bundle: .atURL(Bundle.module.bundleURL))

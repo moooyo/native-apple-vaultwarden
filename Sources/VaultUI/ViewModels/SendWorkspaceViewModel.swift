@@ -10,20 +10,23 @@ public enum SendFilter: String, Codable, Sendable, Equatable, Hashable, CaseIter
     case file
 }
 
-/// Bitwarden Send workspace ViewModel supporting listing, filtering, search,
-/// creation/update/deletion, password removal, and share URL construction.
+/// Bitwarden Send workspace ViewModel backed by zero-secret `SendSummary` / `SendDetailView`
+/// projections and just-in-time secret reveal/copy and edit-draft loading.
 @MainActor
 @Observable
 public final class SendWorkspaceViewModel {
-    public private(set) var sends: [PlaintextSend] = []
+    public private(set) var sends: [SendSummary] = []
+    public private(set) var selectedDetail: SendDetailView?
+    public private(set) var revealedSecrets: [SendSecretFieldKind: String] = [:]
     public var filter: SendFilter = .all
     public var searchQuery: String = ""
     public private(set) var isLoading: Bool = false
+    public private(set) var isLoadingDetail: Bool = false
     public private(set) var isSubmitting: Bool = false
     public var errorMessage: String?
     public var statusMessage: String?
 
-    public var filteredSends: [PlaintextSend] {
+    public var filteredSends: [SendSummary] {
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         return sends.filter { send in
             switch filter {
@@ -37,14 +40,14 @@ public final class SendWorkspaceViewModel {
 
             guard !query.isEmpty else { return true }
             return send.name.localizedCaseInsensitiveContains(query)
-                || (send.notes?.localizedCaseInsensitiveContains(query) ?? false)
                 || (send.fileName?.localizedCaseInsensitiveContains(query) ?? false)
-                || (send.text?.localizedCaseInsensitiveContains(query) ?? false)
         }
     }
 
     @ObservationIgnored private let core: any VaultSendServicing
     @ObservationIgnored private var requestID: UInt64 = 0
+    @ObservationIgnored private var detailRequestID: UInt64 = 0
+    @ObservationIgnored private var revealEpoch: UInt64 = 0
     @ObservationIgnored private var eventSubscription: VaultEventSubscription?
     @ObservationIgnored private var eventRefreshTask: Task<Void, Never>?
 
@@ -97,7 +100,7 @@ public final class SendWorkspaceViewModel {
         }
     }
 
-    /// Loads all Sends for `accountID`.
+    /// Loads redacted Send summaries for `accountID`.
     public func load(accountID: String) async {
         requestID &+= 1
         let currentRequestID = requestID
@@ -105,9 +108,10 @@ public final class SendWorkspaceViewModel {
         errorMessage = nil
 
         do {
-            let loaded = try await core.listSends(accountID: accountID)
+            let loaded = try await core.listSendSummaries(accountID: accountID)
             guard currentRequestID == requestID else { return }
             sends = loaded.sorted { $0.revisionDate > $1.revisionDate }
+            reconcileSelectedDetailWithSummaries()
             statusMessage = nil
             isLoading = false
         } catch {
@@ -117,13 +121,112 @@ public final class SendWorkspaceViewModel {
         }
     }
 
-    /// Creates a text or file Send and merges the result into `sends`.
+    /// Loads the redacted `SendDetailView` for a single Send and clears previously revealed secrets
+    /// when switching selection.
+    public func loadDetail(accountID: String, sendID: String) async {
+        detailRequestID &+= 1
+        let currentDetailID = detailRequestID
+        if selectedDetail?.id != sendID {
+            hideAllSecrets()
+            selectedDetail = sends.first(where: { $0.id == sendID }).map { SendDetailView(summary: $0) }
+        }
+        isLoadingDetail = true
+
+        do {
+            let detail = try await core.sendDetail(accountID: accountID, sendID: sendID)
+            guard currentDetailID == detailRequestID else { return }
+            if let existing = selectedDetail, existing.id == detail.id,
+               existing.summary.revisionDate != detail.summary.revisionDate {
+                hideAllSecrets()
+            }
+            selectedDetail = detail
+            isLoadingDetail = false
+        } catch {
+            guard currentDetailID == detailRequestID else { return }
+            isLoadingDetail = false
+            if !(error is CancellationError) {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    /// Just-in-time decrypts and stores a single Send secret field in `revealedSecrets`.
+    @discardableResult
+    public func revealSecret(
+        accountID: String,
+        sendID: String,
+        field: SendSecretFieldKind
+    ) async throws -> String {
+        let capturedDetailID = detailRequestID
+        let capturedRevealEpoch = revealEpoch
+        do {
+            let value = try await core.revealSendSecret(
+                accountID: accountID,
+                sendID: sendID,
+                field: field
+            )
+            guard capturedDetailID == detailRequestID,
+                  capturedRevealEpoch == revealEpoch else {
+                return value
+            }
+            if selectedDetail == nil || selectedDetail?.id == sendID {
+                revealedSecrets[field] = value
+            }
+            return value
+        } catch {
+            errorMessage = error.localizedDescription
+            throw error
+        }
+    }
+
+    /// Just-in-time decrypts a single Send secret strictly for immediate clipboard copy without
+    /// retaining it in `revealedSecrets`.
+    public func fetchSecretForCopy(
+        accountID: String,
+        sendID: String,
+        field: SendSecretFieldKind
+    ) async throws -> String {
+        do {
+            return try await core.revealSendSecret(
+                accountID: accountID,
+                sendID: sendID,
+                field: field
+            )
+        } catch {
+            errorMessage = error.localizedDescription
+            throw error
+        }
+    }
+
+    /// Just-in-time loads an ephemeral `SendEditDraft` strictly for opening `SendEditorSheet`.
+    public func loadEditDraft(accountID: String, sendID: String) async throws -> SendEditDraft {
+        do {
+            return try await core.sendEditDraft(accountID: accountID, sendID: sendID)
+        } catch {
+            errorMessage = error.localizedDescription
+            throw error
+        }
+    }
+
+    /// Hides a single revealed Send secret field.
+    public func hideSecret(field: SendSecretFieldKind) {
+        revealEpoch &+= 1
+        revealedSecrets.removeValue(forKey: field)
+    }
+
+    /// Purges all revealed Send secrets from UI memory and fences any in-flight reveal calls.
+    public func hideAllSecrets() {
+        revealEpoch &+= 1
+        revealedSecrets.removeAll(keepingCapacity: false)
+    }
+
+    /// Creates a text or file Send and merges the returned `SendSummary` into `sends`.
     @discardableResult
     public func createSend(
         accountID: String,
         draft: SendDraftInput,
         fileURL: URL? = nil
-    ) async throws -> PlaintextSend {
+    ) async throws -> SendSummary {
         guard !draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             let error = VaultCoreError.invalidInput("Send name is required.")
             errorMessage = error.localizedDescription
@@ -164,13 +267,13 @@ public final class SendWorkspaceViewModel {
         }
     }
 
-    /// Updates an existing Send and refreshes its entry in `sends`.
+    /// Updates an existing Send and refreshes its `SendSummary` in `sends`.
     @discardableResult
     public func updateSend(
         accountID: String,
         sendID: String,
         draft: SendDraftInput
-    ) async throws -> PlaintextSend {
+    ) async throws -> SendSummary {
         guard !draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             let error = VaultCoreError.invalidInput("Send name is required.")
             errorMessage = error.localizedDescription
@@ -195,6 +298,14 @@ public final class SendWorkspaceViewModel {
             )
             guard currentRequestID == requestID else { return updated }
             upsertSend(updated)
+            if selectedDetail?.id == updated.id {
+                hideAllSecrets()
+                selectedDetail = SendDetailView(
+                    summary: updated,
+                    fileSize: selectedDetail?.fileSize,
+                    textLength: updated.hasText ? selectedDetail?.textLength : nil
+                )
+            }
             statusMessage = Self.statusNotice(for: updated)
             return updated
         } catch {
@@ -205,9 +316,9 @@ public final class SendWorkspaceViewModel {
         }
     }
 
-    /// Removes the access password from a Send and updates its local record.
+    /// Removes the access password from a Send and updates its local `SendSummary`.
     @discardableResult
-    public func removePassword(accountID: String, sendID: String) async throws -> PlaintextSend {
+    public func removePassword(accountID: String, sendID: String) async throws -> SendSummary {
         requestID &+= 1
         let currentRequestID = requestID
         isSubmitting = true
@@ -222,6 +333,13 @@ public final class SendWorkspaceViewModel {
             let updated = try await core.removeSendPassword(accountID: accountID, sendID: sendID)
             guard currentRequestID == requestID else { return updated }
             upsertSend(updated)
+            if selectedDetail?.id == updated.id {
+                selectedDetail = SendDetailView(
+                    summary: updated,
+                    fileSize: selectedDetail?.fileSize,
+                    textLength: selectedDetail?.textLength
+                )
+            }
             statusMessage = Self.statusNotice(for: updated)
             return updated
         } catch {
@@ -247,9 +365,14 @@ public final class SendWorkspaceViewModel {
         do {
             try await core.deleteSend(accountID: accountID, sendID: sendID)
             guard currentRequestID == requestID else { return }
-            if let refreshed = try? await core.listSends(accountID: accountID) {
+            if selectedDetail?.id == sendID {
+                hideAllSecrets()
+                selectedDetail = nil
+            }
+            if let refreshed = try? await core.listSendSummaries(accountID: accountID) {
                 guard currentRequestID == requestID else { return }
                 sends = refreshed.sorted { $0.revisionDate > $1.revisionDate }
+                reconcileSelectedDetailWithSummaries()
                 if let surviving = sends.first(where: { $0.id == sendID }) {
                     statusMessage = Self.statusNotice(for: surviving)
                 } else {
@@ -267,19 +390,23 @@ public final class SendWorkspaceViewModel {
         }
     }
 
-    /// Clears cached Sends and invalidates any in-flight load.
+    /// Clears cached Send summaries, selected detail, and revealed secrets, invalidating in-flight loads.
     public func clear() {
         eventRefreshTask?.cancel()
         eventRefreshTask = nil
         requestID &+= 1
+        detailRequestID &+= 1
+        hideAllSecrets()
         sends = []
+        selectedDetail = nil
         isLoading = false
+        isLoadingDetail = false
         isSubmitting = false
         errorMessage = nil
         statusMessage = nil
     }
 
-    // MARK: - Share URL Construction
+    // MARK: - Share Eligibility & URL Helpers
 
     /// Constructs a canonical Bitwarden Send share URL of the form
     /// `<serverBase>/#/send/<accessID>/<base64urlKey>` from raw 16-byte key material.
@@ -312,46 +439,26 @@ public final class SendWorkspaceViewModel {
         return "\(trimmedBase)/#/send/\(trimmedAccessID)/\(trimmedKey)"
     }
 
-    /// Resolves the share URL for `send`, falling back to explicit construction when
-    /// `send.shareURL` is absent and `serverBaseURL` + `key` are provided.
-    ///
-    /// Strictly returns `nil` when `send.publicationState` does not permit sharing (e.g. local
-    /// draft, unconfirmed create, failed publish, or pending/failed revocation) or when `accessID`
-    /// is empty.
-    public func shareURL(
-        for send: PlaintextSend,
-        serverBaseURL: String? = nil,
-        key: Data? = nil
-    ) -> String? {
-        guard send.publicationState.allowsSharing else { return nil }
-        let trimmedAccessID = send.accessID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedAccessID.isEmpty else { return nil }
-        if let existing = send.shareURL?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !existing.isEmpty {
-            return existing
-        }
-        guard let serverBaseURL, let key else { return nil }
-        return Self.shareURL(serverBaseURL: serverBaseURL, accessID: trimmedAccessID, key: key)
-    }
-
-    /// Returns `true` strictly when `send` has a confirmed, active share link that may be copied
-    /// or shared with recipients.
+    /// Returns `true` strictly when `send` has a server-confirmed, active share link that may
+    /// be copied or shared with recipients.
     public func canShare(
-        _ send: PlaintextSend,
-        serverBaseURL: String? = nil,
-        key: Data? = nil,
+        _ send: SendSummary,
         now: Date = Date()
     ) -> Bool {
-        guard send.publicationState.allowsSharing, !send.disabled else { return false }
+        guard send.publicationState.allowsSharing,
+              send.hasConfirmedShareLink,
+              !send.disabled else {
+            return false
+        }
         if let expiration = send.expirationDate, expiration <= now {
             return false
         }
-        return shareURL(for: send, serverBaseURL: serverBaseURL, key: key) != nil
+        return true
     }
 
     /// Returns a truthful user-facing status notice for non-confirmed Send states, or `nil` when
     /// the Send is fully synced with the server.
-    public static func statusNotice(for send: PlaintextSend) -> String? {
+    public static func statusNotice(for send: SendSummary) -> String? {
         switch send.publicationState {
         case .published:
             return nil
@@ -362,13 +469,30 @@ public final class SendWorkspaceViewModel {
 
     // MARK: - Private Helpers
 
-    private func upsertSend(_ send: PlaintextSend) {
+    private func upsertSend(_ send: SendSummary) {
         if let index = sends.firstIndex(where: { $0.id == send.id }) {
             sends[index] = send
         } else {
             sends.append(send)
         }
         sends.sort { $0.revisionDate > $1.revisionDate }
+    }
+
+    private func reconcileSelectedDetailWithSummaries() {
+        guard let current = selectedDetail else { return }
+        guard let matching = sends.first(where: { $0.id == current.id }) else {
+            hideAllSecrets()
+            selectedDetail = nil
+            return
+        }
+        if matching.revisionDate != current.summary.revisionDate {
+            hideAllSecrets()
+        }
+        selectedDetail = SendDetailView(
+            summary: matching,
+            fileSize: current.fileSize,
+            textLength: matching.hasText ? current.textLength : nil
+        )
     }
 
     private static func base64URL(_ data: Data) -> String {

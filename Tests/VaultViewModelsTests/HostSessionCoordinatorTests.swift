@@ -124,40 +124,8 @@ struct HostSessionCoordinatorTests {
         #expect(sync.lastOutcome != nil)
     }
 
-    @Test("shouldExpireUnlockedSession and enforceTimeoutAction honor policy and action")
-    func timeoutEvaluationAndEnforcement() async throws {
-        let mock = MockVaultCoreService()
-        let unlockedAccount = Self.makeAccount(isUnlocked: true)
-        await mock.setAccounts([unlockedAccount], activeID: unlockedAccount.id)
-
-        let session = AppSessionViewModel(core: mock)
-        let settings = SettingsViewModel(
-            core: mock,
-            defaults: UserDefaults(suiteName: "HostCoordTimeout-\(UUID().uuidString)")!
-        )
-        let sync = SyncStatusViewModel(core: mock)
-        let coordinator = HostSessionCoordinator(sessionModel: session, settingsModel: settings, syncModel: sync)
-        await session.start()
-
-        let t0 = ContinuousClock.now
-        settings.autoLockPolicy = .minutes(5)
-        settings.timeoutAction = .lock
-        settings.recordActivity(for: unlockedAccount.id, at: t0)
-
-        #expect(coordinator.shouldExpireUnlockedSession(accountID: unlockedAccount.id, backgroundEnteredAt: t0, now: t0.advanced(by: .seconds(60))) == false)
-        #expect(coordinator.shouldExpireUnlockedSession(accountID: unlockedAccount.id, backgroundEnteredAt: t0, now: t0.advanced(by: .seconds(301))) == true)
-
-        var ranBeforeHook = false
-        await coordinator.enforceTimeoutAction(for: unlockedAccount.id) {
-            ranBeforeHook = true
-        }
-        #expect(ranBeforeHook == true)
-        if case .locked = session.phase {
-            // Expected
-        } else {
-            Issue.record("Expected session to lock after enforceTimeoutAction(.lock)")
-        }
-
+    @Test("AppLanguage.localeOverride maps system, English, and Simplified Chinese cleanly")
+    func localeOverrides() {
         #expect(AppLanguage.system.localeOverride == nil)
         #expect(AppLanguage.english.localeOverride == Locale(identifier: "en"))
         #expect(AppLanguage.simplifiedChinese.localeOverride == Locale(identifier: "zh-Hans"))

@@ -26,6 +26,7 @@ final class IOSCompositionRoot {
     var coreService: (any VaultCoreServicing)? { container }
     private(set) var eventDispatcher: VaultEventDispatcher?
     private(set) var hostCoordinator: HostSessionCoordinator?
+    private(set) var timeoutCoordinator: SessionTimeoutCoordinator?
     private(set) var sessionModel: AppSessionViewModel?
     private(set) var overviewStore: VaultOverviewStore?
     private(set) var settingsModel: SettingsViewModel?
@@ -59,23 +60,16 @@ final class IOSCompositionRoot {
     // MARK: - Private Lifecycle State
 
     @ObservationIgnored private let logger = Logger(subsystem: "dev.moooyo.openvault", category: "IOSCompositionRoot")
-    @ObservationIgnored private let clock = ContinuousClock()
-    private static let activityThrottle: Duration = .seconds(1)
     let clipboard = IOSClipboard()
 
     @ObservationIgnored private var databaseKeyProvider: DatabaseKeyProvider?
     @ObservationIgnored private var databaseURL: URL?
-    @ObservationIgnored private var backgroundEnteredAt: ContinuousClock.Instant?
-    @ObservationIgnored private var lastActivityRecordedAt: ContinuousClock.Instant?
     @ObservationIgnored private var isDatabaseSuspended: Bool = false
-    @ObservationIgnored private var pendingScreenLockEnforcement: Bool = false
-    @ObservationIgnored private var pendingScreenLockSignOutAccountID: String?
     /// Per-window scene phases so multi-window iPad scenes only suspend SQLCipher or
     /// raise the shared foreground gate when ALL windows leave active/foreground state.
     @ObservationIgnored private var scenePhases: [UUID: ScenePhase] = [:]
     @ObservationIgnored private var bootstrapTask: Task<Void, Never>?
     @ObservationIgnored private var lifecycleTask: Task<Void, Never>?
-    @ObservationIgnored private var foregroundTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var phaseTransitionTask: Task<Void, Never>?
     @ObservationIgnored private var eventSubscriptions: [VaultEventSubscription] = []
     @ObservationIgnored private var notificationObservers: [any NSObjectProtocol] = []
@@ -120,7 +114,7 @@ final class IOSCompositionRoot {
             subscription.cancel()
         }
         phaseTransitionTask?.cancel()
-        foregroundTimeoutTask?.cancel()
+        timeoutCoordinator?.stop()
         for observer in notificationObservers {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -197,9 +191,7 @@ final class IOSCompositionRoot {
         case .background:
             if !hasActiveScene {
                 foregroundReady = false
-                if backgroundEnteredAt == nil {
-                    backgroundEnteredAt = clock.now
-                }
+                timeoutCoordinator?.noteEnteredInactiveOrBackground()
             }
             if !hasForegroundScene {
                 enqueueEnterBackground()
@@ -207,9 +199,7 @@ final class IOSCompositionRoot {
         @unknown default:
             if !hasActiveScene {
                 foregroundReady = false
-                if backgroundEnteredAt == nil {
-                    backgroundEnteredAt = clock.now
-                }
+                timeoutCoordinator?.noteEnteredInactiveOrBackground()
             }
         }
     }
@@ -220,9 +210,7 @@ final class IOSCompositionRoot {
         scenePhases.removeValue(forKey: sceneID)
         if !hasActiveScene {
             foregroundReady = false
-            if backgroundEnteredAt == nil {
-                backgroundEnteredAt = clock.now
-            }
+            timeoutCoordinator?.noteEnteredInactiveOrBackground()
         }
         if !hasForegroundScene {
             enqueueEnterBackground()
@@ -256,12 +244,8 @@ final class IOSCompositionRoot {
             return
         }
 
-        foregroundTimeoutTask?.cancel()
-        foregroundTimeoutTask = nil
         foregroundReady = false
-        if backgroundEnteredAt == nil {
-            backgroundEnteredAt = clock.now
-        }
+        timeoutCoordinator?.noteEnteredInactiveOrBackground()
 
         guard let container, !isDatabaseSuspended else {
             return
@@ -274,16 +258,7 @@ final class IOSCompositionRoot {
         // If Auto-Lock is set to `.immediately` on background, enforce lock/sign-out BEFORE
         // suspending SQLCipher so `VaultKeyring` is wiped and any `.activeAppSession` AutoFill
         // lease is revoked immediately instead of surviving in the background.
-        if let sessionModel,
-           let settingsModel,
-           case .unlocked(let account) = sessionModel.phase,
-           settingsModel.shouldTriggerTimeout(for: .background) {
-            await enforceTimeoutAction(
-                for: account.id,
-                settingsModel: settingsModel,
-                sessionModel: sessionModel
-            )
-        }
+        await timeoutCoordinator?.handleEnterBackground()
 
         do {
             try await container.suspendForBackground()
@@ -466,36 +441,12 @@ final class IOSCompositionRoot {
         }
 
         // Enforce auto-lock timeout before touching any unlocked session in the background.
-        if case .unlocked(let account) = sessionModel.phase,
-           let settingsModel {
-            let expired = pendingScreenLockEnforcement
-                || pendingScreenLockSignOutAccountID != nil
-                || shouldExpireUnlockedSession(
-                    accountID: account.id,
-                    backgroundEnteredAt: backgroundEnteredAt,
-                    now: clock.now,
-                    settingsModel: settingsModel
-                )
-            if expired {
-                if isDatabaseSuspended && settingsModel.timeoutAction == .signOut {
-                    pendingScreenLockSignOutAccountID = account.id
-                    settingsModel.clearAllTimeouts()
-                    clearUnlockedViewModels()
-                    clipboard.clearIfOwned()
-                    await sessionModel.lockAll()
-                } else {
-                    await enforceTimeoutAction(
-                        for: account.id,
-                        settingsModel: settingsModel,
-                        sessionModel: sessionModel
-                    )
-                }
-                if case .unlocked = sessionModel.phase {
-                    // Timeout enforcement did not leave unlocked state; do not drain.
-                    hasDeferredBackgroundHandoffs = true
-                    return (false, .none)
-                }
-                pendingScreenLockEnforcement = false
+        if let timeoutCoordinator,
+           await timeoutCoordinator.evaluateBackgroundExpirationIfUnlocked() {
+            if case .unlocked = sessionModel.phase {
+                // Timeout enforcement did not leave unlocked state; do not drain.
+                hasDeferredBackgroundHandoffs = true
+                return (false, .none)
             }
         }
 
@@ -625,15 +576,7 @@ final class IOSCompositionRoot {
         if isDatabaseSuspended {
             guard let databaseKeyProvider, let databaseURL else {
                 clearUnlockedViewModels()
-                if case .unlocked(let account) = sessionModel.phase,
-                   shouldExpireUnlockedSession(
-                    accountID: account.id,
-                    backgroundEnteredAt: backgroundEnteredAt,
-                    now: clock.now,
-                    settingsModel: settingsModel
-                   ) {
-                    await enforceTimeoutAction(for: account.id, settingsModel: settingsModel, sessionModel: sessionModel)
-                }
+                await timeoutCoordinator?.evaluateBackgroundExpirationIfUnlocked()
                 bootstrapError = String(localized: "Vault database configuration is unavailable.")
                 if hasActiveScene {
                     foregroundReady = true
@@ -657,15 +600,7 @@ final class IOSCompositionRoot {
                     "Failed to reopen SQLCipher on foreground return: \(LogRedaction.redact(error.localizedDescription), privacy: .public)"
                 )
                 clearUnlockedViewModels()
-                if case .unlocked(let account) = sessionModel.phase,
-                   shouldExpireUnlockedSession(
-                    accountID: account.id,
-                    backgroundEnteredAt: backgroundEnteredAt,
-                    now: clock.now,
-                    settingsModel: settingsModel
-                   ) {
-                    await enforceTimeoutAction(for: account.id, settingsModel: settingsModel, sessionModel: sessionModel)
-                }
+                await timeoutCoordinator?.evaluateBackgroundExpirationIfUnlocked()
                 bootstrapError = error.localizedDescription
                 if hasActiveScene {
                     foregroundReady = true
@@ -675,36 +610,7 @@ final class IOSCompositionRoot {
         }
 
         // 2. Evaluate monotonic elapsed time and screen-lock events BEFORE lifting the privacy shield.
-        let now = clock.now
-        let enteredAt = backgroundEnteredAt
-        backgroundEnteredAt = nil
-        let screenLocked = pendingScreenLockEnforcement
-        pendingScreenLockEnforcement = false
-        let deferredSignOutAccountID = pendingScreenLockSignOutAccountID
-        pendingScreenLockSignOutAccountID = nil
-
-        if let deferredSignOutAccountID {
-            await enforceTimeoutAction(
-                for: deferredSignOutAccountID,
-                settingsModel: settingsModel,
-                sessionModel: sessionModel
-            )
-        } else if case .unlocked(let account) = sessionModel.phase {
-            let expired = screenLocked || shouldExpireUnlockedSession(
-                accountID: account.id,
-                backgroundEnteredAt: enteredAt,
-                now: now,
-                settingsModel: settingsModel
-            )
-
-            if expired {
-                await enforceTimeoutAction(for: account.id, settingsModel: settingsModel, sessionModel: sessionModel)
-            } else {
-                lastActivityRecordedAt = now
-                settingsModel.recordActivity(for: account.id, at: now)
-                rescheduleForegroundTimeoutWatchdog()
-            }
-        }
+        await timeoutCoordinator?.evaluateOnForegroundReturn()
 
         // 3. Lift the privacy shield only if at least one scene is still active after lock evaluation.
         guard hasActiveScene else {
@@ -730,9 +636,7 @@ final class IOSCompositionRoot {
     /// clipboard secrets on lock, sign-out, or account switch.
     func clearUnlockedViewModels() {
         clipboard.clearIfOwned()
-        foregroundTimeoutTask?.cancel()
-        foregroundTimeoutTask = nil
-        lastActivityRecordedAt = nil
+        timeoutCoordinator?.clearAllDeadlines()
         hostCoordinator?.cancelAutoSync()
         overviewStore?.clear()
         generatorModel?.clear()
@@ -802,120 +706,29 @@ final class IOSCompositionRoot {
     /// Records monotonic user activity for the currently unlocked account and reschedules
     /// the foreground auto-lock watchdog (throttled to avoid timer churn during continuous input).
     func recordUserActivity(force: Bool = false) {
-        guard let sessionModel,
-              let settingsModel,
-              case .unlocked(let account) = sessionModel.phase else {
-            return
-        }
-        let now = clock.now
-        if !force,
-           let last = lastActivityRecordedAt,
-           last.duration(to: now) < Self.activityThrottle {
-            return
-        }
-        lastActivityRecordedAt = now
-        settingsModel.recordActivity(for: account.id, at: now)
-        rescheduleForegroundTimeoutWatchdog()
+        timeoutCoordinator?.recordActivity(force: force)
     }
 
     private func handleProtectedDataWillBecomeUnavailable() {
-        guard let sessionModel,
+        guard let timeoutCoordinator,
+              let sessionModel,
               let settingsModel,
-              case .unlocked(let account) = sessionModel.phase else {
+              case .unlocked = sessionModel.phase else {
             return
         }
-        let triggersOnScreenLock = settingsModel.shouldLock(for: .screenLock)
-            || settingsModel.shouldLock(for: .sleep)
-        guard triggersOnScreenLock else { return }
+        guard settingsModel.shouldLock(for: .screenLock)
+            || settingsModel.shouldLock(for: .sleep) else {
+            return
+        }
 
-        pendingScreenLockEnforcement = true
-        let accountID = account.id
         let previous = lifecycleTask
         lifecycleTask = Task { @MainActor [weak self] in
             await previous?.value
-            guard let self else { return }
+            guard self != nil else { return }
             let token = BackgroundTaskToken()
             token.begin(name: "OpenVault.ScreenLockTimeout")
             defer { token.end() }
-
-            if self.isDatabaseSuspended && settingsModel.timeoutAction == .signOut {
-                // SQLCipher is closed in background; clear in-memory state immediately and
-                // record `pendingScreenLockSignOutAccountID` so `prepareForeground()` completes
-                // database account deletion right after reopening SQLCipher even though phase is `.locked`.
-                self.pendingScreenLockSignOutAccountID = accountID
-                settingsModel.clearAllTimeouts()
-                self.clearUnlockedViewModels()
-                self.clipboard.clearIfOwned()
-                await sessionModel.lockAll()
-                return
-            }
-
-            await self.enforceTimeoutAction(
-                for: accountID,
-                settingsModel: settingsModel,
-                sessionModel: sessionModel
-            )
-            if case .unlocked = sessionModel.phase {
-                // Retain flag so foreground return retries enforcement if sign-out failed.
-                self.pendingScreenLockEnforcement = true
-            } else {
-                self.pendingScreenLockEnforcement = false
-            }
-        }
-    }
-
-    private func rescheduleForegroundTimeoutWatchdog() {
-        foregroundTimeoutTask?.cancel()
-        foregroundTimeoutTask = nil
-
-        guard hasActiveScene,
-              let sessionModel,
-              let settingsModel,
-              case .unlocked(let account) = sessionModel.phase else {
-            return
-        }
-
-        switch settingsModel.autoLockPolicy {
-        case .minutes, .onSystemIdle:
-            break
-        case .immediately, .onSleep, .onScreenLock, .onRestart, .never:
-            return
-        }
-
-        let now = clock.now
-        if settingsModel.timeoutDeadline(for: account.id) == nil {
-            settingsModel.recordActivity(for: account.id, at: now)
-        }
-        guard let remaining = settingsModel.remainingTime(for: account.id, at: now) else {
-            return
-        }
-
-        let accountID = account.id
-        foregroundTimeoutTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            if remaining > .zero {
-                do {
-                    try await self.clock.sleep(for: remaining)
-                } catch {
-                    return
-                }
-            }
-            guard !Task.isCancelled,
-                  let currentSession = self.sessionModel,
-                  let currentSettings = self.settingsModel,
-                  case .unlocked(let currentAccount) = currentSession.phase,
-                  currentAccount.id == accountID else {
-                return
-            }
-            if currentSettings.isSessionExpired(for: accountID, at: self.clock.now) {
-                await self.enforceTimeoutAction(
-                    for: accountID,
-                    settingsModel: currentSettings,
-                    sessionModel: currentSession
-                )
-            } else {
-                self.rescheduleForegroundTimeoutWatchdog()
-            }
+            await timeoutCoordinator.handleDeviceProtectedDataUnavailable()
         }
     }
 
@@ -960,6 +773,20 @@ final class IOSCompositionRoot {
                 settingsModel: settings,
                 syncModel: sync
             )
+            let timeout = SessionTimeoutCoordinator(
+                sessionModel: session,
+                settingsModel: settings,
+                dispatcher: dispatcher,
+                mode: .deadlineSleep,
+                onBeforeTimeoutAction: { [weak self] in
+                    self?.clearUnlockedViewModels()
+                },
+                onDeferredSignOutRequested: { [weak self] _ in
+                    self?.isDatabaseSuspended == true
+                }
+            )
+            self.timeoutCoordinator = timeout
+            timeout.start()
 
             self.eventSubscriptions = [
                 dispatcher.subscribe { [weak self] event in
@@ -967,10 +794,6 @@ final class IOSCompositionRoot {
                     switch event {
                     case .contentGenerationRotated:
                         self.clearUnlockedViewModels()
-
-                    case .autoLockPolicyChanged:
-                        self.lastActivityRecordedAt = nil
-                        self.rescheduleForegroundTimeoutWatchdog()
 
                     case .phaseChanged(let oldPhase, let newPhase):
                         self.handleSessionPhaseChanged(from: oldPhase, to: newPhase)
@@ -1042,29 +865,6 @@ final class IOSCompositionRoot {
         databaseURL _: URL
     ) async throws -> Data {
         try await provider.loadExisting()
-    }
-
-    private func shouldExpireUnlockedSession(
-        accountID: String,
-        backgroundEnteredAt: ContinuousClock.Instant?,
-        now: ContinuousClock.Instant,
-        settingsModel _: SettingsViewModel
-    ) -> Bool {
-        hostCoordinator?.shouldExpireUnlockedSession(
-            accountID: accountID,
-            backgroundEnteredAt: backgroundEnteredAt,
-            now: now
-        ) ?? false
-    }
-
-    private func enforceTimeoutAction(
-        for accountID: String,
-        settingsModel _: SettingsViewModel,
-        sessionModel _: AppSessionViewModel
-    ) async {
-        await hostCoordinator?.enforceTimeoutAction(for: accountID) { [weak self] in
-            self?.clearUnlockedViewModels()
-        }
     }
 
     private static func stagedInboxFilePresenceInSharedGroup() -> HostContainerBootstrap.SharedInboxPresence {

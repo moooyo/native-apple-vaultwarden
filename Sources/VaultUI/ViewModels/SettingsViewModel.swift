@@ -95,14 +95,6 @@ public final class SettingsViewModel {
         didSet {
             if oldValue != autoLockPolicy {
                 persistAutoLockPolicy()
-                if timeoutDuration(for: autoLockPolicy) == nil {
-                    timeoutDeadlines.removeAll()
-                } else {
-                    let now = ContinuousClock().now
-                    for accountID in Array(timeoutDeadlines.keys) {
-                        recordActivity(for: accountID, at: now)
-                    }
-                }
                 dispatcher?.publish(.autoLockPolicyChanged(autoLockPolicy))
             }
         }
@@ -234,7 +226,6 @@ public final class SettingsViewModel {
     @ObservationIgnored private let core: any VaultCoreServicing
     @ObservationIgnored private let preferences: any PreferencesStoring
     @ObservationIgnored private let dispatcher: VaultEventDispatcher?
-    @ObservationIgnored private var timeoutDeadlines: [String: ContinuousClock.Instant] = [:]
     @ObservationIgnored private var isHydratingCorePolicy: Bool = false
     @ObservationIgnored private var policyWrite: Task<Void, Never>?
     @ObservationIgnored private var committedPolicyVersion: UInt64?
@@ -502,7 +493,7 @@ public final class SettingsViewModel {
         }
     }
 
-    // MARK: - Monotonic Per-Account Session Timeout (ContinuousClock)
+    // MARK: - Auto-Lock Policy Predicates (Deadlines Owned by SessionTimeoutCoordinator)
 
     public func timeoutDuration(for policy: AutoLockPolicy? = nil) -> Duration? {
         switch policy ?? autoLockPolicy {
@@ -513,57 +504,6 @@ public final class SettingsViewModel {
         case .onSleep, .onScreenLock, .onRestart, .never:
             return nil
         }
-    }
-
-    public func timeoutDeadline(
-        from now: ContinuousClock.Instant,
-        policy: AutoLockPolicy? = nil
-    ) -> ContinuousClock.Instant? {
-        guard let duration = timeoutDuration(for: policy) else {
-            return nil
-        }
-        return now.advanced(by: duration)
-    }
-
-    @discardableResult
-    public func recordActivity(
-        for accountID: String,
-        at now: ContinuousClock.Instant = ContinuousClock().now
-    ) -> ContinuousClock.Instant? {
-        if let deadline = timeoutDeadline(from: now) {
-            timeoutDeadlines[accountID] = deadline
-            return deadline
-        } else {
-            timeoutDeadlines.removeValue(forKey: accountID)
-            return nil
-        }
-    }
-
-    public func timeoutDeadline(for accountID: String) -> ContinuousClock.Instant? {
-        timeoutDeadlines[accountID]
-    }
-
-    public func isSessionExpired(
-        for accountID: String,
-        at now: ContinuousClock.Instant = ContinuousClock().now
-    ) -> Bool {
-        guard timeoutDuration() != nil, let deadline = timeoutDeadlines[accountID] else {
-            return false
-        }
-        return now >= deadline
-    }
-
-    public func remainingTime(
-        for accountID: String,
-        at now: ContinuousClock.Instant = ContinuousClock().now
-    ) -> Duration? {
-        guard let deadline = timeoutDeadlines[accountID] else {
-            return nil
-        }
-        if now >= deadline {
-            return .zero
-        }
-        return now.duration(to: deadline)
     }
 
     public func shouldTriggerTimeout(for event: AutoLockSystemEvent) -> Bool {
@@ -594,14 +534,6 @@ public final class SettingsViewModel {
             return .lock
         }
         return nil
-    }
-
-    public func clearTimeout(for accountID: String) {
-        timeoutDeadlines.removeValue(forKey: accountID)
-    }
-
-    public func clearAllTimeouts() {
-        timeoutDeadlines.removeAll()
     }
 
     // MARK: - Transient Session State Cleanup

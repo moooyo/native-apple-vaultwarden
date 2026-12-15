@@ -49,6 +49,10 @@ final class MacPlatformBridge: PlatformBridge {
         clipboard.copyPlaintext(value)
     }
 
+    func clearClipboardIfOwned() {
+        clipboard.clearIfOwned()
+    }
+
     func pickImportFile() async throws -> (data: Data, fileName: String)? {
         let startGeneration = contentGenerationProvider?()
         let panel = NSOpenPanel()

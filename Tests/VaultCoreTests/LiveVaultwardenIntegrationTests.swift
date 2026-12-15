@@ -161,7 +161,7 @@ struct LiveVaultwardenIntegrationTests {
         #expect(textSend.hasPassword)
         _ = try await harness.container.sync(accountID: account.id, forceFullSync: true)
         #expect(try await harness.database.cipher(id: createdLogin.id, accountID: account.id)?.folderID == renamedFolder.id)
-        let published = try #require(try await harness.container.listSends(accountID: account.id).first { $0.id == textSend.id })
+        let published = try #require(try await harness.container.listSendSummaries(accountID: account.id).first { $0.id == textSend.id })
         #expect(published.hasConfirmedShareLink)
         let clearedPasswordSend = try await harness.container.removeSendPassword(
             accountID: account.id,
@@ -183,14 +183,14 @@ struct LiveVaultwardenIntegrationTests {
         )
         #expect(fileSend.type == .file)
 
-        let sends = try await harness.container.listSends(accountID: account.id)
+        let sends = try await harness.container.listSendSummaries(accountID: account.id)
         #expect(sends.contains { $0.id == textSend.id })
         #expect(sends.contains { $0.id == fileSend.id })
 
         try await harness.container.deleteSend(accountID: account.id, sendID: textSend.id)
         try await harness.container.deleteSend(accountID: account.id, sendID: fileSend.id)
         _ = try await harness.container.sync(accountID: account.id, forceFullSync: true)
-        #expect(try await harness.container.listSends(accountID: account.id).isEmpty)
+        #expect(try await harness.container.listSendSummaries(accountID: account.id).isEmpty)
 
         // 7. Password-protected encrypted export.
         let exportFile = try await harness.container.exportVaultToFile(
