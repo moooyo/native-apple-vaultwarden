@@ -206,8 +206,8 @@ extension VaultContainer {
         }
 
         do {
+            guard await isLeaseActive(lease) else { return false }
             return try await database.inTransaction { [entries] db in
-                guard try db.accepts(lease) else { return false }
                 try db.replaceSSHPublicIdentities(entries, accountID: accountID)
                 return true
             }

@@ -472,6 +472,26 @@ public struct VaultOverview: Codable, Sendable, Equatable {
     }
 }
 
+/// Redacted preview summary produced before committing a single-pass vault import.
+public struct TransferImportPreview: Sendable, Equatable {
+    public let itemCount: Int
+    public let folderCount: Int
+    public let skippedCount: Int
+    public let organizationBindingsRemoved: Int
+
+    public init(
+        itemCount: Int,
+        folderCount: Int,
+        skippedCount: Int,
+        organizationBindingsRemoved: Int = 0
+    ) {
+        self.itemCount = itemCount
+        self.folderCount = folderCount
+        self.skippedCount = skippedCount
+        self.organizationBindingsRemoved = organizationBindingsRemoved
+    }
+}
+
 /// Identifies a single secret field to decrypt just-in-time on explicit user request.
 public enum SecretFieldKind: Codable, Sendable, Equatable, Hashable {
     case password

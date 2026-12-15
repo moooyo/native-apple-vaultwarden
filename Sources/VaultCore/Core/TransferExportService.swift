@@ -99,7 +99,7 @@ extension VaultContainer: TransferExportServicing {
                 do {
                     try Task.checkCancellation()
                     try await self.requireUnlocked(accountID: accountID)
-                    try await self.database.requireSyncPermit(.session(lease))
+                    try await self.requireActiveLease(lease)
                     return staged
                 } catch {
                     staged.cleanup()
@@ -145,7 +145,7 @@ extension VaultContainer: TransferExportServicing {
 
             try Task.checkCancellation()
             try await requireUnlocked(accountID: accountID)
-            try await database.requireSyncPermit(.session(lease))
+            try await requireActiveLease(lease)
 
             completed = true
             return TransferExportPayload(
@@ -183,7 +183,8 @@ extension VaultContainer: TransferExportServicing {
         try Task.checkCancellation()
         try await requireUnlocked(accountID: accountID)
 
-        let snapshot = try await database.loadPersonalExportSnapshot(lease: lease)
+        try await requireActiveLease(lease)
+        let snapshot = try await database.loadPersonalExportSnapshot(accountID: accountID)
         let folders = try await decryptExportFolderRows(
             accountID: accountID,
             folderRows: snapshot.folderRows
@@ -196,9 +197,7 @@ extension VaultContainer: TransferExportServicing {
 
         try Task.checkCancellation()
         try await requireUnlocked(accountID: accountID)
-        guard try await database.accepts(lease) else {
-            throw VaultCoreError.locked
-        }
+        try await requireActiveLease(lease)
 
         let payload: TransferExportPayload
         if format == .bitwardenEncryptedJSON {
@@ -262,9 +261,7 @@ extension VaultContainer: TransferExportServicing {
         // Re-check lease after slow KDF verification so lock/sign-out/account switch fences cleanly.
         try Task.checkCancellation()
         try await requireUnlocked(accountID: accountID)
-        guard try await database.accepts(lease) else {
-            throw VaultCoreError.locked
-        }
+        try await requireActiveLease(lease)
 
         if format == .bitwardenEncryptedJSON {
             guard let exportPassword,
@@ -306,9 +303,7 @@ extension VaultContainer: TransferExportServicing {
         decrypted.reserveCapacity(rows.count)
         for row in rows {
             try Task.checkCancellation()
-            guard try await database.accepts(lease) else {
-                throw VaultCoreError.locked
-            }
+            try await requireActiveLease(lease)
             decrypted.append(try await decryptSingleRow(accountID: accountID, row: row))
         }
         return decrypted

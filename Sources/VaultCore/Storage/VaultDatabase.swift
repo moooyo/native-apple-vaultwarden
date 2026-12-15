@@ -34,9 +34,6 @@ public actor VaultDatabase {
     private let resolvedDatabasePath: String
     var isInTransaction: Bool = false
     private var savepointDepth: Int = 0
-    // A persisted session can outlive many lock/unlock cycles. This writer-local
-    // fence must match as well before an old runtime may commit any result.
-    var activeWriterLeases: [String: AccountSessionLease] = [:]
     // Scoped to the outer transaction, including nested repository calls.
     var transactionRevisions: [String: UInt64] = [:]
     var transactionSearchRevisions: [String: UInt64] = [:]
@@ -127,7 +124,6 @@ public actor VaultDatabase {
     /// Checkpoints WAL (in `.readWrite` mode) and closes the underlying SQLCipher handle.
     /// Designed for iOS backgrounding to release shared-container file locks and prevent `0xdead10cc`.
     public func suspendAndClose() throws {
-        activeWriterLeases.removeAll()
         guard let handle = db else { return }
 
         if isInTransaction {

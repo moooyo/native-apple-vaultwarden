@@ -601,7 +601,6 @@ extension VaultContainer {
         repromptPassword: String? = nil
     ) async throws -> CipherSummary {
         let lease = try await activeLease(for: accountID)
-        let permit = SyncWritePermit.host(lease, try await database.syncRoute(accountID: accountID))
         let normalizedIDs = Array(
             Set(collectionIDs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
         ).sorted()
@@ -661,7 +660,8 @@ extension VaultContainer {
         }
 
         try await mutationCoordinator(for: accountID).run { [database] in
-            try await database.withSyncPermit(permit) { db in
+            try await self.requireActiveLease(lease)
+            try await database.inTransaction { db in
                 try db.upsertCiphersInCurrentTransaction([updatedRow])
                 try db.bumpVaultRevisionInCurrentTransaction(accountID: accountID, dirtyTargets: .allCipherProjections)
             }
@@ -739,8 +739,8 @@ extension VaultContainer {
         }
 
         try await mutationCoordinator(for: accountID).run { [database] in
+            try await self.requireActiveLease(lease)
             try await database.inTransaction { db in
-                guard try db.accepts(lease) else { throw VaultCoreError.locked }
                 try db.upsertCiphersInCurrentTransaction([updated])
                 try db.bumpVaultRevisionInCurrentTransaction(accountID: accountID, dirtyTargets: .allCipherProjections)
             }
@@ -763,7 +763,7 @@ extension VaultContainer {
         expectedTrashRow: CipherRow? = nil
     ) async throws -> String {
         let accountID = lease.accountID
-        try await database.requireSyncPermit(.session(lease))
+        try await requireActiveLease(lease)
 
         let existingRow: CipherRow?
         do {
@@ -800,8 +800,8 @@ extension VaultContainer {
 
         do {
             try await mutationCoordinator(for: accountID).run { [database] in
+                try await self.requireActiveLease(lease)
                 try await database.inTransaction { db in
-                    guard try db.accepts(lease) else { throw VaultCoreError.locked }
                     try db.deleteCipher(id: cipherID, accountID: accountID)
                 }
             }
@@ -857,8 +857,9 @@ extension VaultContainer {
     ) async throws {
         do {
             let lease = try await activeLease(for: accountID)
+            try await requireActiveLease(lease)
             let date = now()
-            try await database.withSyncPermit(.session(lease)) { db in
+            try await database.inTransaction { db in
                 try db.recordUse(of: cipherID, accountID: accountID, context: context, at: date)
             }
         } catch {
@@ -914,9 +915,6 @@ extension VaultContainer {
         try await runtime.mutationCoordinator.run { [database] in
             guard await runtime.currentSessionLease()?.matches(lease) == true else { throw VaultCoreError.locked }
             try await database.inTransaction { db in
-                guard try db.accepts(lease) else {
-                    throw VaultCoreError.notAuthenticated
-                }
                 for id in receipts {
                     try db.completePasskeyImport(id: id, accountID: accountID)
                 }
@@ -934,34 +932,26 @@ extension VaultContainer {
         }
     }
 
+    @discardableResult
     nonisolated func commitImportedCiphers(
-        accountID: String, drafts: [PlaintextCipher], rowReceiptIDs: [String] = [],
-        expectedLease: AccountSessionLease? = nil
-    ) async throws {
-        guard drafts.count <= TransferImportLimits.maxBatchSize else {
-            throw VaultCoreError.invalidInput("Import batch is too large.")
-        }
-        guard rowReceiptIDs.isEmpty || (rowReceiptIDs.count == drafts.count &&
-            !rowReceiptIDs.contains("") && Set(rowReceiptIDs).count == drafts.count) else {
-            throw VaultCoreError.invalidInput("Import row identities are missing or ambiguous.")
-        }
-        guard !drafts.isEmpty else { return }
+        accountID: String,
+        drafts: [PlaintextCipher],
+        expectedLease: AccountSessionLease? = nil,
+        refreshAfterCommit: Bool = true
+    ) async throws -> [String] {
+        guard !drafts.isEmpty else { return [] }
         let lease = try await activeLease(for: accountID)
-        if let expectedLease, !lease.matches(expectedLease) { throw VaultCoreError.notAuthenticated }
+        if let expectedLease, !lease.matches(expectedLease) { throw VaultCoreError.locked }
         let client = try await apiClient(for: accountID)
         let encryptedFor = try? await database.remoteUserID(for: accountID)
 
-        var confirmed: [(row: CipherRow, entries: [BlindIndexEntry], receipt: String?)] = []
+        var confirmed: [(row: CipherRow, entries: [BlindIndexEntry])] = []
         confirmed.reserveCapacity(drafts.count)
 
-        for (offset, draft) in drafts.enumerated() {
+        for draft in drafts {
             try Task.checkCancellation()
             guard draft.organizationID == nil, draft.collectionIDs.isEmpty else {
                 throw VaultCoreError.invalidInput("Import requires a personal item.")
-            }
-            let receipt = rowReceiptIDs.isEmpty ? nil : ("transfer-row:" + rowReceiptIDs[offset])
-            if let receipt, try await database.isPasskeyImportCompleted(id: receipt, accountID: accountID) {
-                continue
             }
 
             let encrypted = try await keyring.encryptCipher(
@@ -994,21 +984,16 @@ extension VaultContainer {
             let serverRow = try Self.makeCipherRow(from: created, accountID: accountID)
             confirmed.append((
                 row: serverRow,
-                entries: blind.map { BlindIndexEntry(scope: $0.scope, tokenHash: $0.tokenHash) },
-                receipt: receipt
+                entries: blind.map { BlindIndexEntry(scope: $0.scope, tokenHash: $0.tokenHash) }
             ))
         }
 
-        guard !confirmed.isEmpty else { return }
+        guard !confirmed.isEmpty else { return [] }
         guard let runtime = existingAccountEngine(for: accountID) else { throw VaultCoreError.locked }
         try await runtime.mutationCoordinator.run { [database, confirmed] in
             guard await runtime.currentSessionLease()?.matches(lease) == true else { throw VaultCoreError.locked }
             try await database.inTransaction { db in
-                guard try db.accepts(lease) else { throw VaultCoreError.notAuthenticated }
                 for item in confirmed {
-                    if let receipt = item.receipt {
-                        try db.completePasskeyImport(id: receipt, accountID: accountID)
-                    }
                     try db.upsertCiphersInCurrentTransaction([item.row])
                     try db.replaceBlindIndexesInCurrentTransaction(
                         accountID: accountID, cipherID: item.row.id, entries: item.entries
@@ -1020,7 +1005,11 @@ extension VaultContainer {
                 )
             }
         }
-        await postVaultMutationRefresh(accountID: accountID, changedCipherIDs: confirmed.map(\.row.id))
+        let ids = confirmed.map(\.row.id)
+        if refreshAfterCommit {
+            await postVaultMutationRefresh(accountID: accountID, changedCipherIDs: ids)
+        }
+        return ids
     }
 
     private func finishCipherMutation(
@@ -1076,19 +1065,19 @@ extension VaultContainer {
               expectedLease?.matches(lease) != false else { return }
         let handlers = ProjectionCoordinator.Handlers(
             publishAutoFillSnapshot: { [weak self] acctID in
-                guard let self, (try? await self.database.accepts(lease)) == true else { return false }
+                guard let self, await self.isLeaseActive(lease) else { return false }
                 return await self.performAutoFillSnapshotPublish(accountID: acctID)
             },
             publishAutoFillRecents: { [weak self] acctID in
-                guard let self, (try? await self.database.accepts(lease)) == true else { return false }
+                guard let self, await self.isLeaseActive(lease) else { return false }
                 return await self.performAutoFillRecentsPublish(accountID: acctID)
             },
             publishSSHIdentities: { [weak self] acctID in
-                guard let self, (try? await self.database.accepts(lease)) == true else { return false }
+                guard let self, await self.isLeaseActive(lease) else { return false }
                 return await self.performSSHIdentitiesProjectionPublish(accountID: acctID)
             },
             publishOSCredentialStore: { [weak self] acctID in
-                guard let self, (try? await self.database.accepts(lease)) == true else { return false }
+                guard let self, await self.isLeaseActive(lease) else { return false }
                 return await IdentityPublicationContext.$lease.withValue(lease) {
                     await self.performOSCredentialStoreProjectionPublish(accountID: acctID)
                 }

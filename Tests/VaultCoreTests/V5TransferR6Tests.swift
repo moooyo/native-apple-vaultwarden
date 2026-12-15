@@ -124,7 +124,6 @@ struct V5TransferR6Tests {
         #expect(summary.importedCipherCount == 200)
         #expect(summary.importedFolderCount == 0)
         #expect(summary.skippedCount == 0)
-        #expect(harness.container.incompleteImportCheckpoints(accountID: account.id).isEmpty)
 
         // 1. Online-first import created all 200 items directly on the server.
         #expect(harness.server.ciphers(forEmail: account.email).count == 200)
@@ -170,93 +169,6 @@ struct V5TransferR6Tests {
         postSyncReader.close()
         #expect(postSyncGeneration - beforeSnapshotGeneration <= 2)
         #expect(postSyncSnapshotItems == 200)
-    }
-
-    @Test("Interrupted multi-batch import resumes without duplicates, including when a batch committed before its checkpoint hit disk")
-    func interruptedImportResumeAndTransactionalReceiptReplayProtection() async throws {
-        let harness = try VaultCoreTestHarness()
-        defer { harness.cleanup() }
-
-        let (account, _) = try await signInAccount(in: harness, email: "r6-resume@example.com")
-
-        let csvData = Self.makeBrowserCSV(count: 120, prefix: "CrashSafe")
-
-        // Pass 1: cancel cooperatively right after batch 1 (50 rows) commits.
-        let firstTask = Task {
-            try await harness.container.importVaultWithReport(
-                accountID: account.id,
-                data: csvData,
-                format: .browserCSV,
-                password: nil,
-                destinationFolderID: nil,
-                batchSize: 50,
-                resumeIfAvailable: true,
-                onProgress: { progress in
-                    if progress.completedBatchesInRun == 1 {
-                        // Trigger cooperative cancellation before batch 2 starts.
-                        withUnsafeCurrentTask { $0?.cancel() }
-                    }
-                }
-            )
-        }
-
-        await #expect(throws: CancellationError.self) {
-            _ = try await firstTask.value
-        }
-
-        let incomplete = harness.container.incompleteImportCheckpoints(accountID: account.id)
-        #expect(incomplete.count == 1)
-        let ckpt = try #require(incomplete.first)
-        #expect(ckpt.state == .cancelled)
-        #expect(ckpt.committedCipherCount == 50)
-        #expect(ckpt.remainingCipherCount == 70)
-
-        let afterFirstPass = try await harness.container.vaultSnapshot(accountID: account.id, scope: .active)
-        #expect(afterFirstPass.summaries.count == 50)
-
-        // Simulate the crash window where batch 2 (rows 50..<100) was committed into SQLCipher
-        // with its transactional row receipts BEFORE the external checkpoint file was updated.
-        let plan = try TransferImportPlan.build(
-            from: csvData,
-            format: .browserCSV,
-            destinationFolderID: nil,
-            batchSize: 50
-        )
-        let batch2Slice = plan.rows[50..<100]
-        let batch2Drafts = batch2Slice.map { plan.resolvedDraft(for: $0, folderIDMap: ckpt.folderIDMap) }
-        let batch2Receipts = batch2Slice.map {
-            TransferImportRunner.rowReceiptID(jobID: ckpt.jobID, rowID: $0.rowID)
-        }
-        try await harness.container.commitImportedCiphers(
-            accountID: account.id,
-            drafts: batch2Drafts,
-            rowReceiptIDs: batch2Receipts
-        )
-        #expect((try await harness.container.vaultSnapshot(accountID: account.id, scope: .active)).summaries.count == 100)
-
-        // Pass 2: resume from the stale batch-1 checkpoint!
-        // Batch 2 is re-presented with the same jobID + rowID receipts -> `passkey_import_receipt`
-        // prevents any duplicates, and batch 3 (rows 100..<120) commits cleanly!
-        let resumedReport = try await harness.container.importVaultWithReport(
-            accountID: account.id,
-            data: csvData,
-            format: .browserCSV,
-            password: nil,
-            destinationFolderID: nil,
-            batchSize: 50,
-            resumeIfAvailable: true
-        )
-
-        #expect(resumedReport.status == .completed)
-        #expect(resumedReport.resumedFromCheckpoint == true)
-        #expect(resumedReport.jobID == ckpt.jobID)
-        #expect(resumedReport.totalCommittedCipherCount == 120)
-        #expect(harness.container.incompleteImportCheckpoints(accountID: account.id).isEmpty)
-
-        // Exactly 120 unique items in SQLCipher — ZERO duplicates from the crash window!
-        let finalSnapshot = try await harness.container.vaultSnapshot(accountID: account.id, scope: .active)
-        #expect(finalSnapshot.summaries.count == 120)
-        #expect(Set(finalSnapshot.summaries.map(\.name)).count == 120)
     }
 
     @Test("Bounded streaming export on VaultContainer excludes trash/unsupported types cleanly and stages private temp files")
@@ -367,13 +279,13 @@ struct V5TransferR6Tests {
         let start = clock.now
         let worker = Task {
             defer { started.continuation.finish(); finished.continuation.finish() }
-            let report = try await core.importVaultWithReport(
-                accountID: a.id, data: data, format: .browserCSV, password: nil, destinationFolderID: nil,
-                onProgress: { _ in started.continuation.finish() }
+            started.continuation.finish()
+            let summary = try await core.importVault(
+                accountID: a.id, data: data, format: .browserCSV, password: nil, destinationFolderID: nil
             )
             try await core.syncSearchIndex(accountID: a.id)
             _ = try await core.sync(accountID: a.id, forceFullSync: true)
-            return report.totalCommittedCipherCount
+            return summary.importedCipherCount
         }
         defer { worker.cancel() }
         for await _ in started.stream { break }

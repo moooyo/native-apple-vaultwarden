@@ -5,7 +5,7 @@ import VaultAutoFillEngine
 import VaultPrimitives
 @testable import VaultCore
 
-@Suite("Account ownership, isolation, and online-first mutations")
+@Suite("Account ownership, isolation, sign-out wipe, and online-first mutations")
 struct V5AccountTests {
     private func login(_ h: VaultCoreTestHarness, _ request: LoginRequest) async throws -> String {
         guard case .authenticated(let account) = try await h.container.signIn(request) else {
@@ -57,77 +57,54 @@ struct V5AccountTests {
         #expect(try await login(h, request) == a)
     }
 
-    @Test("Explicit account removal clears local database row cleanly")
-    func explicitRemoval() async throws {
+    @Test("Sign-out immediately wipes local account cache, inbox, and session without deleting server data")
+    func signOutWipesLocalCache() async throws {
         let h = try VaultCoreTestHarness()
         defer { h.cleanup() }
-        let f = try h.server.addAccount(email: "remove@example.test", password: "test-only")
+        let f = try h.server.addAccount(email: "signout-wipe@example.test", password: "test-only")
         let request = LoginRequest(serverURL: h.server.baseURLString, email: f.email, password: f.password)
         let id = try await login(h, request)
         _ = try await h.container.createCipher(accountID: id, draft: CipherCreateInput(type: .login, name: "Keep"))
         _ = try await h.container.sync(accountID: id, forceFullSync: true)
-        let confirmed = try await h.container.assessRemoval(accountID: id)
-        try await h.container.removeFromDevice(confirmed)
-        #expect(try await h.database.account(id: id) == nil)
-        #expect(try await h.database.pendingRemovals().isEmpty)
-        #expect(h.server.ciphers(forEmail: f.email).count == 1)
-        let newID = try await login(h, request)
-        #expect(newID != id)
-        await #expect(throws: VaultCoreError.self) { try await h.container.removeFromDevice(confirmed) }
-    }
 
-    @Test("Unimported extension saves survive repeated sign-outs and drain directly to server when online")
-    func retainedInbox() async throws {
-        let h = try VaultCoreTestHarness()
-        defer { h.cleanup() }
-        let f = try h.server.addAccount(email: "inbox@example.test", password: "test-only")
-        let request = LoginRequest(serverURL: h.server.baseURLString, email: f.email, password: f.password)
-        let id = try await login(h, request)
         let event = StagedPasswordSave(
             accountID: id, sessionID: UUID().uuidString, state: .confirmed, title: "Staged",
             serviceIdentifier: "login.example.com", username: "synthetic", password: "synthetic"
         )
         try await h.eventInbox.append(.passwordSaved(event))
-        let pending = try await h.container.assessRemoval(accountID: id)
-        #expect(pending.staged == 1)
-        await #expect(throws: VaultCoreError.self) { try await h.container.removeFromDevice(pending) }
-        for _ in 0..<5 {
-            try await h.container.signOut(accountID: id)
-            #expect(try await login(h, request) == id)
-        }
-        #expect(try await h.container.drainPasskeyHandoffs(accountID: id) == 1)
-        try await h.eventInbox.append(.passwordSaved(event))
-        #expect(try await h.container.drainPasskeyHandoffs(accountID: id) == 0)
-        #expect(try await h.database.ciphers(accountID: id).count == 1)
-        #expect(h.server.ciphers(forEmail: f.email).count == 1)
+
+        try await h.container.signOut(accountID: id)
+        #expect(try await h.database.account(id: id) == nil)
+        #expect(try await h.database.session(accountID: id) == nil)
+        #expect(try await h.database.ciphers(accountID: id).isEmpty)
         #expect(try await h.eventInbox.pendingEventFileCount(accountID: id) == 0)
+        #expect(h.server.ciphers(forEmail: f.email).count == 1)
+
+        // Signing back in rebuilds the local cache cleanly from the server.
+        let restoredID = try await login(h, request)
+        _ = try await h.container.sync(accountID: restoredID, forceFullSync: true)
+        #expect(try await h.database.ciphers(accountID: restoredID).count == 1)
     }
 
-    @Test("An import review cannot mutate the vault before confirmation")
-    func previewAndDiscard() async throws {
+    @Test("An import preview cannot mutate the vault before confirmation")
+    func previewDoesNotMutateVault() async throws {
         let h = try VaultCoreTestHarness()
         defer { h.cleanup() }
         let f = try h.server.addAccount(email: "preview@example.test", password: "test-only")
         let id = try await login(h, LoginRequest(serverURL: h.server.baseURLString, email: f.email, password: f.password))
         let data = Data("name,url,username,password,note\nDemo,https://demo.example.test,demo,sample,test\n".utf8)
-        let review = try await h.container.reviewImport(accountID: id, data: data, format: .browserCSV, password: nil, destination: nil)
-        #expect(review.items == 1)
-        #expect(try await h.database.ciphers(accountID: id).isEmpty)
-        #expect(try await h.container.unfinishedImports(accountID: id).isEmpty)
-        let store = try #require(h.container.transferCheckpointStore())
-        let plan = try TransferImportPlan.build(from: data, format: .browserCSV)
-        let job = TransferImportCheckpoint(
-            accountID: id, sourceFingerprint: plan.sourceFingerprint, format: .browserCSV, destinationFolderID: nil,
-            totalFolderCount: 0, totalCipherCount: 1, batchSize: 1, skippedCount: 0
+        let preview = try await h.container.previewImport(
+            accountID: id, data: data, format: .browserCSV, password: nil, destinationFolderID: nil
         )
-        try store.save(job)
-        #expect(try await h.container.assessRemoval(accountID: id).unfinishedImports == 1)
-        try await h.container.forgetImport(accountID: id, jobID: job.jobID)
-        #expect(try await h.container.unfinishedImports(accountID: id).isEmpty)
+        #expect(preview.itemCount == 1)
+        #expect(preview.folderCount == 0)
+        #expect(preview.skippedCount == 0)
+        #expect(try await h.database.ciphers(accountID: id).isEmpty)
+        #expect(h.server.ciphers(forEmail: f.email).isEmpty)
     }
 
-    @Test("A stale sync cannot recreate a signed-out account or replace a new session")
-    func staleCommit() async throws {
+    @Test("A stale session lease is rejected after sign-out and re-login")
+    func staleLeaseRejectedAfterSignOut() async throws {
         let h = try VaultCoreTestHarness()
         defer { h.cleanup() }
         let f = try h.server.addAccount(email: "stale@example.test", password: "test-only")
@@ -135,12 +112,12 @@ struct V5AccountTests {
         let id = try await login(h, request)
         let old = try await h.container.activeLease(for: id)
         try await h.container.signOut(accountID: id)
-        #expect(try await login(h, request) == id)
-        let stale = SyncBatch(accountID: id, account: AccountRow(id: id, email: "obsolete@example.test"))
+        let reauthed = try await login(h, request)
+        #expect(await h.container.isLeaseActive(old) == false)
         await #expect(throws: VaultCoreError.locked) {
-            try await h.database.applySyncBatch(stale, permit: .session(old), coverage: nil)
+            _ = try await h.container.sync(lease: old, forceFullSync: true)
         }
-        #expect(try await h.database.account(id: id)?.email == f.email)
+        #expect(try await h.database.account(id: reauthed)?.email == f.email)
     }
 
     @Test("Provider preferences are a single versioned projection and missing values grant nothing")

@@ -14,10 +14,8 @@ public final class TransferViewModel {
     public var destinationFolderID: String?
     public private(set) var isImporting: Bool = false
     public private(set) var lastImportResult: TransferImportSummary?
-    public private(set) var review: ImportReview?
-    public private(set) var unfinished: [UnfinishedImport] = []
-    public private(set) var progress: (completed: Int, total: Int)?
-    @ObservationIgnored private var reviewedInput: (account: String, data: Data, format: TransferImportFormat, destination: String?, fingerprint: String)?
+    public private(set) var review: TransferImportPreview?
+    @ObservationIgnored private var reviewedInput: (account: String, data: Data, format: TransferImportFormat, destination: String?)?
 
     public var selectedExportFormat: TransferExportFormat = .bitwardenJSON
     public var exportMasterPassword: String = ""
@@ -41,41 +39,28 @@ public final class TransferViewModel {
     }
 
     public func refreshJobs(accountID: String) async {
+        _ = accountID
         if let fileService = core as? any TransferExportServicing {
             _ = await fileService.sweepInterruptedExportFiles()
         }
-        guard let service = core as? any ImportReviewServicing else { return }
-        let captured = generation
-        do {
-            let jobs = try await service.unfinishedImports(accountID: accountID)
-            if generation == captured { unfinished = jobs }
-        } catch { if generation == captured { errorMessage = error.localizedDescription } }
-    }
-
-    public func forgetJob(accountID: String, jobID: String) async {
-        guard !isImporting, let service = core as? any ImportReviewServicing else { return }
-        do {
-            try await service.forgetImport(accountID: accountID, jobID: jobID)
-            await refreshJobs(accountID: accountID)
-        } catch { errorMessage = error.localizedDescription }
     }
 
     func prepareReview(accountID: String, data: Data) async throws {
-        guard let service = core as? any ImportReviewServicing else {
-            throw VaultCoreError.invalidInput("Import preview unavailable.")
-        }
         cancelReview()
         let captured = reviewGeneration
         let format = selectedImportFormat
         let destination = destinationFolderID
-        let preview = try await service.reviewImport(
-            accountID: accountID, data: data, format: format,
-            password: importPassword.isEmpty ? nil : importPassword, destination: destination
+        let preview = try await core.previewImport(
+            accountID: accountID,
+            data: data,
+            format: format,
+            password: importPassword.isEmpty ? nil : importPassword,
+            destinationFolderID: destination
         )
         guard captured == reviewGeneration, !Task.isCancelled, format == selectedImportFormat, destination == destinationFolderID else {
             throw CancellationError()
         }
-        reviewedInput = (accountID, data, format, destination, preview.sourceFingerprint)
+        reviewedInput = (accountID, data, format, destination)
         review = preview
     }
 
@@ -87,23 +72,14 @@ public final class TransferViewModel {
 
     func confirmReview(accountID: String) async {
         guard let input = reviewedInput,
-              let activeReview = review,
+              review != nil,
               accountID == input.account,
               selectedImportFormat == input.format,
-              destinationFolderID == input.destination,
-              activeReview.sourceFingerprint == input.fingerprint,
-              (activeReview.format == nil || activeReview.format == input.format),
-              (activeReview.destinationFolderID == input.destination || activeReview.destinationFolderID == nil && (input.destination?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)) else {
+              destinationFolderID == input.destination else {
             return
         }
         cancelReview()
         _ = try? await importVault(accountID: accountID, data: input.data)
-        await refreshJobs(accountID: accountID)
-    }
-
-    private func setProgress(_ committed: Int, total: Int, captured: UInt64) {
-        guard captured == generation, isImporting else { return }
-        progress = (committed, total)
     }
 
     /// Imports vault items from raw file `data` using `selectedImportFormat`.
@@ -126,17 +102,8 @@ public final class TransferViewModel {
         let opGeneration = generation
         isImporting = true
         let core = self.core
-        progress = nil
-        let task = Task<TransferImportSummary, Error> { [weak self] in
-            if let service = core as? any ImportReviewServicing {
-                return try await service.importWithProgress(
-                    accountID: accountID, data: data, format: format,
-                    password: capturedPassword.isEmpty ? nil : capturedPassword, destination: destination
-                ) { [weak self] completed, total in
-                    await self?.setProgress(completed, total: total, captured: opGeneration)
-                }
-            }
-            return try await core.importVault(
+        let task = Task<TransferImportSummary, Error> {
+            try await core.importVault(
                 accountID: accountID,
                 data: data,
                 format: format,
@@ -377,8 +344,6 @@ public final class TransferViewModel {
 
     public func clear() {
         cancelReview()
-        unfinished = []
-        progress = nil
         generation &+= 1
         activeImportTask?.cancel()
         activeImportTask = nil

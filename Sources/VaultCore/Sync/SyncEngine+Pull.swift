@@ -8,9 +8,8 @@ extension SyncEngine {
         try validateLease(lease, for: accountID)
         try Task.checkCancellation()
 
-        let permit = writerPermit(lease)
         let keyGeneration = await keyring.generation(for: accountID)
-        try await database.requireSyncPermit(permit)
+        try await requireActiveSession(lease)
         let existingSyncState = try await database.syncState(accountID: accountID)
 
         var knownRevisionString: String?
@@ -23,7 +22,7 @@ extension SyncEngine {
             knownRevisionString = serverRevision
 
             if Self.revisionDatesMatch(serverRevision, cachedRevision) {
-                try await database.requireSyncPermit(permit)
+                try await requireActiveSession(lease)
                 return SyncOutcome(
                     skippedUnchanged: true,
                     revisionDate: serverRevision ?? cachedRevision
@@ -38,8 +37,9 @@ extension SyncEngine {
         }
 
         try Task.checkCancellation()
+        try await requireActiveSession(lease)
 
-        let sendGeneration = try await database.withSyncPermit(permit) { db in
+        let sendGeneration = try await database.inTransaction { db in
             let state = try db.syncState(accountID: accountID)
             if try (state == nil && db.account(id: accountID) != nil) || state?.lastRevisionDate != nil {
                 try db.setSyncStateInCurrentTransaction(SyncStateRow(
@@ -55,7 +55,7 @@ extension SyncEngine {
             excludeDomains: false
         )
 
-        try await database.requireSyncPermit(permit)
+        try await requireActiveSession(lease)
         let remoteSubject = try await protocolSubject(for: accountID)
         guard syncResponse.profile.id == remoteSubject else {
             throw SyncError.profileAccountMismatch(
@@ -273,6 +273,7 @@ extension SyncEngine {
 
         let sendsToCache: [SendResponse]? = cleanSendListing ? syncResponse.sends : nil
 
+        try await requireActiveSession(lease)
         let commitMetrics = try await mutationCoordinator.run { [
             database,
             preparedCiphersByID,
@@ -292,7 +293,7 @@ extension SyncEngine {
             deletedCiphers: Int,
             syncedFolders: Int
         ) in
-            try await database.withSyncPermit(permit) { db in
+            try await database.inTransaction { db in
                 let latestAccount = try db.account(id: accountID)
                 if Self.didAccountKeyChange(
                     storedKey: latestAccount?.encUserKey,
@@ -345,7 +346,7 @@ extension SyncEngine {
                     syncState: syncStateRow
                 )
 
-                try db.applySyncBatch(batch, permit: permit, coverage: coverage)
+                try db.applySyncBatch(batch, coverage: coverage)
 
                 return (false, upsertCiphers.count, deleteCipherIDs.count, upsertFolders.count)
             }

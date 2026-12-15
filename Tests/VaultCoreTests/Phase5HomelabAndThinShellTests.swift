@@ -98,7 +98,7 @@ struct Phase5HomelabNetworkingTests {
         let secretsAfterSignOut = try await harness.container.sessionTokenStore.homelabSecrets(accountID: account.id)
         #expect(secretsAfterSignOut == nil)
         let rawPrefAfterSignOut = try await harness.database.preferenceJSON(forKey: prefKey)
-        #expect(rawPrefAfterSignOut?.contains(samplePin) == false)
+        #expect(rawPrefAfterSignOut == nil)
     }
 
     @Test("updateHomelabNetworkConfig rejects reserved headers and invalid SPKI pins without mutating state, and recycles cached clients on valid update")

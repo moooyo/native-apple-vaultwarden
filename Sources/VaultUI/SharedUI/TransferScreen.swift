@@ -27,7 +27,6 @@ public struct TransferScreen: View {
     @State private var lastExportSummary: (excludedAttachments: Int, excludedTrash: Int)?
     @State private var lastPickedFileName: String?
     @State private var fileOperationError: String?
-    @State private var discardJob: UnfinishedImport?
     @State private var showReview = false
 
     public init(
@@ -112,17 +111,7 @@ public struct TransferScreen: View {
             Button(role: .cancel) { viewModel.cancelReview() } label: { Text("Cancel", bundle: .module) }
             Button { Task { await viewModel.confirmReview(accountID: accountID) } } label: { Text("Import", bundle: .module) }
         } message: { review in
-            Text("Items: \(review.items). Folders: \(review.folders). Skipped: \(review.skipped). Previously imported: \(review.previouslyCommitted). Organization bindings removed: \(review.organizationBindingsRemoved).", bundle: .module)
-        }
-        .alert(item: $discardJob) { job in
-            Alert(
-                title: Text("Forget Import Progress?", bundle: .module),
-                message: Text("Already imported items will remain. Importing the file again may create duplicates.", bundle: .module),
-                primaryButton: .destructive(Text("Forget Progress", bundle: .module)) {
-                    Task { await viewModel.forgetJob(accountID: accountID, jobID: job.id) }
-                },
-                secondaryButton: .cancel(Text("Cancel", bundle: .module))
-            )
+            Text("Items: \(review.itemCount). Folders: \(review.folderCount). Skipped: \(review.skippedCount). Organization bindings removed: \(review.organizationBindingsRemoved).", bundle: .module)
         }
         .onChange(of: selectedMode) { _, _ in
             fileOperationError = nil
@@ -158,20 +147,6 @@ public struct TransferScreen: View {
     private func importSection(viewModel: TransferViewModel) -> some View {
         @Bindable var viewModel = viewModel
 
-        if !viewModel.unfinished.isEmpty {
-            Section {
-                ForEach(viewModel.unfinished) { job in
-                    VStack(alignment: .leading) {
-                        job.format.labelText
-                        Text(job.updatedAt, style: .date).font(.caption)
-                        Text("\(job.remaining) items remaining", bundle: .module)
-                        Button(role: .destructive) { discardJob = job } label: { Text("Forget Progress", bundle: .module) }
-                            .disabled(viewModel.isImporting)
-                    }
-                }
-            } header: { Text("Unfinished Imports", bundle: .module) }
-            footer: { Text("Select the same file, format, and destination to resume.", bundle: .module) }
-        }
         Section {
             Picker(selection: $viewModel.selectedImportFormat) {
                 ForEach(TransferImportFormat.allCases, id: \.self) { format in
@@ -219,9 +194,6 @@ public struct TransferScreen: View {
             )
 
             if viewModel.isImporting {
-                if let progress = viewModel.progress {
-                    Text("Imported \(progress.completed) of \(progress.total) items", bundle: .module)
-                }
                 Button(role: .cancel) {
                     viewModel.cancelImport()
                 } label: {

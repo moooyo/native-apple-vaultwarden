@@ -8,7 +8,6 @@ extension VaultContainer {
     /// the read-only local cache; falls back to the cached snapshot when offline.
     public func listSends(accountID: String) async throws -> [PlaintextSend] {
         let lease = try await activeLease(for: accountID)
-        let permit = SyncWritePermit.host(lease, try await database.syncRoute(accountID: accountID))
         let accountRow = try await requireAccountRow(accountID: accountID)
         let vaultBaseURL = accountRow.serverURL.flatMap(URL.init(string:))
 
@@ -19,7 +18,8 @@ extension VaultContainer {
                 let cacheGeneration = try await database.sendCacheGeneration(accountID: accountID)
                 let remote = try await client.sends(accountID: accountID, lease: lease)
                 responses = try await mutationCoordinator(for: accountID).run { [database] in
-                    try await database.withSyncPermit(permit) { db in
+                    try await self.requireActiveLease(lease)
+                    return try await database.inTransaction { db in
                         _ = try db.cacheSendsInCurrentTransaction(
                             remote,
                             accountID: accountID,
@@ -57,7 +57,7 @@ extension VaultContainer {
             }
         }
         decrypted.sort { $0.revisionDate > $1.revisionDate }
-        try await database.requireSyncPermit(permit)
+        try await requireActiveLease(lease)
         return decrypted
     }
 
@@ -80,7 +80,6 @@ extension VaultContainer {
         switch draft.type {
         case .text:
             let client = try await apiClient(for: accountID)
-            let permit = SyncWritePermit.host(lease, try await database.syncRoute(accountID: accountID))
             let sendDraft = SendDraft(
                 type: .text,
                 name: draft.name,
@@ -118,7 +117,8 @@ extension VaultContainer {
             }
 
             try await mutationCoordinator(for: accountID).run { [database] in
-                try await database.withSyncPermit(permit) { db in
+                try await self.requireActiveLease(lease)
+                try await database.inTransaction { db in
                     _ = try db.cacheSendsInCurrentTransaction(
                         [created],
                         accountID: accountID,
@@ -196,7 +196,6 @@ extension VaultContainer {
             fileRequest.fileLength = encryptedByteCount
 
             let client = try await apiClient(for: accountID)
-            let permit = SyncWritePermit.host(lease, try await database.syncRoute(accountID: accountID))
             let created: SendUploadResponse
             do {
                 created = try await client.createFileSend(fileRequest, accountID: accountID, lease: lease)
@@ -229,7 +228,8 @@ extension VaultContainer {
             }
 
             try await mutationCoordinator(for: accountID).run { [database] in
-                try await database.withSyncPermit(permit) { db in
+                try await self.requireActiveLease(lease)
+                try await database.inTransaction { db in
                     _ = try db.cacheSendsInCurrentTransaction([send], accountID: accountID, update: .mutation)
                 }
             }
@@ -256,7 +256,6 @@ extension VaultContainer {
         let accountRow = try await requireAccountRow(accountID: accountID)
         let vaultBaseURL = accountRow.serverURL.flatMap(URL.init(string:))
         let lease = try await activeLease(for: accountID)
-        let permit = SyncWritePermit.host(lease, try await database.syncRoute(accountID: accountID))
         let client = try await apiClient(for: accountID)
 
         let existing = try await resolveExistingSend(accountID: accountID, sendID: sendID, lease: lease)
@@ -320,7 +319,8 @@ extension VaultContainer {
         }
 
         try await mutationCoordinator(for: accountID).run { [database] in
-            try await database.withSyncPermit(permit) { db in
+            try await self.requireActiveLease(lease)
+            try await database.inTransaction { db in
                 _ = try db.cacheSendsInCurrentTransaction(
                     [updated],
                     accountID: accountID,
@@ -345,7 +345,6 @@ extension VaultContainer {
         let accountRow = try await requireAccountRow(accountID: accountID)
         let vaultBaseURL = accountRow.serverURL.flatMap(URL.init(string:))
         let lease = try await activeLease(for: accountID)
-        let permit = SyncWritePermit.host(lease, try await database.syncRoute(accountID: accountID))
         let client = try await apiClient(for: accountID)
 
         _ = try await resolveExistingSend(accountID: accountID, sendID: sendID, lease: lease)
@@ -364,7 +363,8 @@ extension VaultContainer {
         }
 
         try await mutationCoordinator(for: accountID).run { [database] in
-            try await database.withSyncPermit(permit) { db in
+            try await self.requireActiveLease(lease)
+            try await database.inTransaction { db in
                 _ = try db.cacheSendsInCurrentTransaction(
                     [updated],
                     accountID: accountID,
@@ -383,7 +383,6 @@ extension VaultContainer {
     /// Deletes (revokes) a Send directly on Vaultwarden (online-only) and removes it from the cache.
     public func deleteSend(accountID: String, sendID: String) async throws {
         let lease = try await activeLease(for: accountID)
-        let permit = SyncWritePermit.host(lease, try await database.syncRoute(accountID: accountID))
         let client = try await apiClient(for: accountID)
 
         do {
@@ -395,7 +394,8 @@ extension VaultContainer {
         }
 
         try await mutationCoordinator(for: accountID).run { [database] in
-            try await database.withSyncPermit(permit) { db in
+            try await self.requireActiveLease(lease)
+            try await database.inTransaction { db in
                 try db.evictSend(id: sendID, accountID: accountID)
             }
         }
@@ -435,7 +435,6 @@ extension VaultContainer {
             return cached
         }
 
-        let permit = SyncWritePermit.host(lease, try await database.syncRoute(accountID: accountID))
         let client = try await apiClient(for: accountID)
         let generation = try await database.sendCacheGeneration(accountID: accountID)
         let remote: [SendResponse]
@@ -447,7 +446,8 @@ extension VaultContainer {
         let found: SendResponse?
         do {
             found = try await mutationCoordinator(for: accountID).run { [database] in
-                try await database.withSyncPermit(permit) { db in
+                try await self.requireActiveLease(lease)
+                return try await database.inTransaction { db in
                     _ = try db.cacheSendsInCurrentTransaction(
                         remote,
                         accountID: accountID,

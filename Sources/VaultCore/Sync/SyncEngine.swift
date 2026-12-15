@@ -23,13 +23,13 @@ public actor SyncEngine {
     let identityPublisher: any CredentialIdentityPublishing
     let managedProjections: Bool
     private let boundSubject: String?
-    nonisolated let route: SyncRoute?
+    private let sessionValidator: (@Sendable (AccountSessionLease) async -> Bool)?
     private let supervisor = AccountSyncSupervisor()
 
-    nonisolated func writerPermit(_ lease: AccountSessionLease) -> SyncWritePermit {
-        if let route { return .host(lease, route) }
-        if boundSubject != nil { return .session(lease) }
-        return .isolatedStore(lease.accountID)
+    func requireActiveSession(_ lease: AccountSessionLease) async throws {
+        if let sessionValidator, !(await sessionValidator(lease)) {
+            throw VaultCoreError.locked
+        }
     }
 
     /// Standalone engines use the wire subject directly. The host injects its
@@ -88,8 +88,9 @@ public actor SyncEngine {
         identityPublisher: any CredentialIdentityPublishing = NoopCredentialIdentityPublisher(),
         managedProjections: Bool = false,
         boundSubject: String? = nil,
-        route: SyncRoute? = nil,
+        accountID: String? = nil,
         hostGate: VaultMutationCoordinator? = nil,
+        sessionValidator: (@Sendable (AccountSessionLease) async -> Bool)? = nil,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.api = api
@@ -98,10 +99,10 @@ public actor SyncEngine {
         self.mutationCoordinator = mutationCoordinator
         self.identityPublisher = identityPublisher
         self.managedProjections = managedProjections
-        self.route = route
-        self.boundSubject = route?.subject.rawValue ?? boundSubject
+        self.boundSubject = boundSubject
+        self.sessionValidator = sessionValidator
         self.nowProvider = now
-        if let route, let hostGate { accountSyncCoordinators[route.account.rawValue] = hostGate }
+        if let accountID, let hostGate { accountSyncCoordinators[accountID] = hostGate }
     }
 
     // MARK: - Public Inspection
@@ -140,7 +141,7 @@ public actor SyncEngine {
         try validateLease(lease, for: accountID)
         try Task.checkCancellation()
         let coordinator = syncCoordinator(for: accountID)
-        if route != nil {
+        if managedProjections {
             return try await supervisor.request(lease: lease, force: forceFullSync, gate: coordinator) { full in
                 try await self.performSyncIfNeeded(accountID: accountID, lease: lease, forceFullSync: full)
             }
@@ -161,8 +162,7 @@ public actor SyncEngine {
     ) async throws -> SyncOutcome {
         let report = try await pull(accountID: accountID, lease: lease, forceFullSync: forceFullSync)
         guard !report.skippedUnchanged, !report.accountKeyChanged else { return report }
-        let permit = writerPermit(lease)
-        try await database.requireSyncPermit(permit)
+        try await requireActiveSession(lease)
         if !managedProjections { await publishAllIdentities(accountID: accountID) }
         return report
     }
@@ -195,8 +195,7 @@ public actor SyncEngine {
         try validateLease(lease, for: accountID)
         try Task.checkCancellation()
 
-        let permit = writerPermit(lease)
-        try await database.requireSyncPermit(permit)
+        try await requireActiveSession(lease)
         guard let fetcher = api as? any SingleCipherFetchingAPI else {
             return false
         }
@@ -237,15 +236,16 @@ public actor SyncEngine {
             blindIndexes = nil
         }
 
+        try await requireActiveSession(lease)
         try await mutationCoordinator.run { [database, row, attachments, blindIndexes] () async throws in
-            try await database.withSyncPermit(permit) { db in
+            try await database.inTransaction { db in
                 let batch = SyncBatch(
                     accountID: accountID,
                     upsertCiphers: [row],
                     attachmentsByCipherID: [cipher.id: attachments],
                     blindIndexesByCipherID: blindIndexes.map { [cipher.id: $0] } ?? [:]
                 )
-                try db.applySyncBatch(batch, permit: permit, coverage: nil)
+                try db.applySyncBatch(batch, coverage: nil)
             }
         }
 

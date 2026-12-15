@@ -22,17 +22,14 @@ extension VaultContainer {
             guard runtime.currentSessionLease()?.matches(lease) == true else { throw VaultCoreError.locked }
             let engine = try await self.syncEngine(for: accountID)
 
-            let permit = engine.writerPermit(lease)
             do {
                 let outcome = try await engine.syncIfNeeded(
                     accountID: accountID, lease: lease, forceFullSync: forceFullSync
                 )
-                try await self.finishSync(outcome, lease: lease, permit: permit)
+                try await self.finishSync(outcome, lease: lease)
                 return outcome
             } catch {
-                // A failed request may follow a committed pull or local change.
-                // Repair only derived state, never replay a mutation here.
-                if (try? await self.database.requireSyncPermit(permit)) != nil {
+                if await self.isLeaseActive(lease) {
                     await self.reconcileProjections(accountID: accountID, expectedLease: lease)
                 }
                 throw VaultCoreError.map(error)
@@ -40,24 +37,22 @@ extension VaultContainer {
         }
     }
 
-    /// Push, foreground and retry work share the same completion fence. Never
-    /// replace an obsolete initiating lease with the active account's new lease.
     nonisolated func finishSync(
-        _ outcome: SyncOutcome, lease: AccountSessionLease, permit: SyncWritePermit
+        _ outcome: SyncOutcome, lease: AccountSessionLease
     ) async throws {
         let id = lease.accountID
-        try await database.requireSyncPermit(permit)
+        try await requireActiveLease(lease)
         if outcome.accountKeyChanged {
-            try await lockForRemoteChange(lease: lease, permit: permit, changedKey: true)
+            try await lockForRemoteChange(lease: lease, changedKey: true)
             throw VaultCoreError.keyChanged
         }
         if !outcome.skippedUnchanged {
             await invalidateSummaryCache(accountID: id)
-            try await database.requireSyncPermit(permit)
+            try await requireActiveLease(lease)
             emit(.vaultChanged(accountID: id))
         }
         await reconcileProjections(accountID: id, expectedLease: lease)
-        try await database.requireSyncPermit(permit)
+        try await requireActiveLease(lease)
         emit(.syncCompleted(accountID: id, outcome: outcome))
     }
 
@@ -308,10 +303,8 @@ extension VaultContainer {
     }
 
     private func recordHandoffOutcome(_ ids: [String], lease: AccountSessionLease) async throws {
+        try await requireActiveLease(lease)
         try await database.inTransaction { db in
-            guard try db.accepts(lease) else {
-                throw VaultCoreError.notAuthenticated
-            }
             for id in ids { try db.completePasskeyImport(id: id, accountID: lease.accountID) }
         }
     }
@@ -867,7 +860,6 @@ extension VaultContainer {
         try await requireUnlocked(accountID: accountID)
 
         let lease = try await activeLease(for: accountID)
-        let permit = SyncWritePermit.host(lease, try await database.syncRoute(accountID: accountID))
         let client = try await apiClient(for: accountID)
 
         let activeRows: [CipherRow]
@@ -948,7 +940,8 @@ extension VaultContainer {
                 guard remote.id == row.id else { throw VaultCoreError.conflict("Unexpected item response.") }
                 let serverRow = try Self.makeCipherRow(from: remote, accountID: accountID)
                 try await mutationCoordinator(for: accountID).run { [database] in
-                    try await database.withSyncPermit(permit) { db in
+                    try await self.requireActiveLease(lease)
+                    try await database.inTransaction { db in
                         guard try db.cipher(id: row.id, accountID: accountID) == row else {
                             throw VaultCoreError.conflict("Item changed during upgrade. Sync again.")
                         }
@@ -975,7 +968,7 @@ extension VaultContainer {
             }
         }
 
-        try await database.requireSyncPermit(permit)
+        try await requireActiveLease(lease)
         if !upgradedIDs.isEmpty {
             await postVaultMutationRefresh(accountID: accountID, changedCipherIDs: upgradedIDs)
         }

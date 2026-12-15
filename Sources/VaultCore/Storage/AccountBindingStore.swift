@@ -6,30 +6,8 @@ struct LocalAccountID: RawRepresentable, Sendable, Hashable { let rawValue: Stri
 struct RemoteUserID: RawRepresentable, Sendable, Hashable { let rawValue: String }
 
 extension VaultDatabase {
-    func activateWriter(_ lease: AccountSessionLease) throws {
-        guard try session(accountID: lease.accountID)?.sessionID == lease.sessionID else {
-            throw VaultStorageError.constraintViolation("Session is no longer available")
-        }
-        if activeWriterLeases[lease.accountID]?.matches(lease) != true {
-            try transaction { try recoverRetiredWriter(accountID: lease.accountID) }
-        }
-        activeWriterLeases[lease.accountID] = lease
-    }
-
-    func recoverRetiredWriter(accountID: String) throws {
-        _ = accountID
-    }
-
-    func fenceWriter(accountID: String) { activeWriterLeases.removeValue(forKey: accountID) }
-    func fenceAllWriters() { activeWriterLeases.removeAll() }
-
-    func accepts(_ lease: AccountSessionLease) throws -> Bool {
-        guard activeWriterLeases[lease.accountID]?.matches(lease) == true else { return false }
-        return try session(accountID: lease.accountID)?.sessionID == lease.sessionID
-    }
-
-    /// Reserve the namespace before entering the account's serialized session transition.
-    /// A reservation alone never creates a signed-in or unlockable account.
+    /// Resolves or creates the local account namespace scoped to `(server_profile, remote_id)`
+    /// so identical user subjects on distinct servers never collide.
     func resolveAccount(environment: ServerEnvironment, subject: RemoteUserID) throws -> LocalAccountID {
         guard !subject.rawValue.isEmpty else { throw VaultStorageError.constraintViolation("Missing account subject") }
         return try transaction {
