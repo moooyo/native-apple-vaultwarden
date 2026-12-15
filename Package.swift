@@ -10,6 +10,7 @@ let package = Package(
         .library(name: "VaultCoreAPI", targets: ["VaultCoreAPI"]),
         .library(name: "VaultAutoFillEngine", targets: ["VaultAutoFillEngine"]),
         .library(name: "VaultCore", targets: ["VaultCore"]),
+        .library(name: "VaultDesignSystem", targets: ["VaultDesignSystem"]),
         .library(name: "VaultUI", targets: ["VaultUI"]),
     ],
     dependencies: [
@@ -107,37 +108,45 @@ let package = Package(
         ),
         .testTarget(
             name: "VaultNetworkTests",
-            dependencies: ["VaultCore", "VaultPrimitives"]
+            dependencies: ["VaultCore", "VaultCoreAPI", "VaultPrimitives"]
         ),
         .testTarget(
             name: "VaultSyncTests",
-            dependencies: ["VaultCore", "VaultAutoFillEngine", "VaultPrimitives"]
+            dependencies: ["VaultCore", "VaultCoreAPI", "VaultAutoFillEngine", "VaultPrimitives"]
         ),
         .testTarget(
             name: "VaultTransferTests",
-            dependencies: ["VaultCore", "VaultPrimitives"]
+            dependencies: ["VaultCore", "VaultCoreAPI", "VaultPrimitives"]
         ),
         .testTarget(
             name: "SSHAgentCoreTests",
-            dependencies: ["VaultCore", "VaultAutoFillEngine", "VaultPrimitives"]
+            dependencies: ["VaultCore", "VaultCoreAPI", "VaultAutoFillEngine", "VaultPrimitives"]
         ),
         .testTarget(
             name: "VaultCoreTests",
             dependencies: ["VaultCore", "VaultCoreAPI", "VaultAutoFillEngine", "VaultPrimitives"]
         ),
 
-        // MARK: - 6. VaultUI (Zero-Privilege Presentation: DesignSystem, ViewModels, SharedUI)
+        // MARK: - 6. VaultDesignSystem (Zero-Dependency Pure SwiftUI Tokens, Motion & Components)
         .target(
-            name: "VaultUI",
-            dependencies: [
-                "VaultPrimitives",
-                "VaultCoreAPI",
-            ],
+            name: "VaultDesignSystem",
+            dependencies: [],
             resources: [.process("Resources")]
         ),
         .testTarget(
             name: "VaultDesignSystemTests",
-            dependencies: ["VaultUI"]
+            dependencies: ["VaultDesignSystem"]
+        ),
+
+        // MARK: - 7. VaultUI (Zero-Privilege Host Presentation: ViewModels, SharedUI)
+        .target(
+            name: "VaultUI",
+            dependencies: [
+                "VaultDesignSystem",
+                "VaultPrimitives",
+                "VaultCoreAPI",
+            ],
+            resources: [.process("Resources")]
         ),
         .testTarget(
             name: "VaultViewModelsTests",
@@ -145,7 +154,7 @@ let package = Package(
         ),
         .testTarget(
             name: "VaultUITests",
-            dependencies: ["VaultUI", "VaultCoreAPI", "VaultPrimitives"]
+            dependencies: ["VaultUI", "VaultDesignSystem", "VaultCoreAPI", "VaultPrimitives"]
         ),
     ]
 )

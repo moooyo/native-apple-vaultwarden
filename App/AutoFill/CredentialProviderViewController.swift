@@ -1,6 +1,6 @@
 @preconcurrency import AuthenticationServices
 import SwiftUI
-import VaultUI
+import VaultDesignSystem
 import VaultPrimitives
 import VaultAutoFillEngine
 

@@ -132,7 +132,10 @@ final class MacSSHApprovalPresenter {
         tearDownDwellingPanels()
     }
 
-    func present(_ request: SSHApprovalRequest) async -> SSHApprovalDecision {
+    func present(
+        _ request: SSHApprovalRequest,
+        defaultPolicy: SSHApprovalPolicyPreference = .askEveryTime
+    ) async -> SSHApprovalDecision {
         let requestID = request.requestID
 
         if cancelledRequestIDs.remove(requestID) != nil {
@@ -208,6 +211,7 @@ final class MacSSHApprovalPresenter {
 
                 let contentView = SSHApprovalPanelView(
                     request: request,
+                    defaultDuration: SSHDurationChoice(policy: defaultPolicy),
                     deadline: deadline,
                     timeoutSignal: timeoutSignal,
                     onUnlockWithMasterPassword: self.onUnlockWithMasterPassword,
@@ -388,14 +392,14 @@ private enum SSHDurationChoice: Int, CaseIterable, Identifiable {
     case fifteenMinutes
     case untilLock
 
-    static func defaultFromSettings() -> SSHDurationChoice {
-        switch OpenVaultConstants.Preference.defaults.string(forKey: "openvault.ssh.approvalPolicy") {
-        case "cache15Minutes":
-            return .fifteenMinutes
-        case "untilVaultLocks":
-            return .untilLock
-        default:
-            return .once
+    init(policy: SSHApprovalPolicyPreference) {
+        switch policy {
+        case .askEveryTime:
+            self = .once
+        case .cache15Minutes:
+            self = .fifteenMinutes
+        case .untilVaultLocks:
+            self = .untilLock
         }
     }
 
@@ -452,8 +456,32 @@ private struct SSHApprovalPanelView: View {
     let onDismissCompleted: () -> Void
     let onDeny: () -> Void
 
-    @State private var selectedDuration: SSHDurationChoice = SSHDurationChoice.defaultFromSettings()
+    @State private var selectedDuration: SSHDurationChoice
     @State private var presentedAt: ContinuousClock.Instant = .now
+
+    init(
+        request: SSHApprovalRequest,
+        defaultDuration: SSHDurationChoice,
+        deadline: Date,
+        timeoutSignal: SSHApprovalTimeoutSignal,
+        onUnlockWithMasterPassword: ((_ accountID: String, _ password: String) async throws -> Void)?,
+        onUnlockWithBiometrics: ((_ accountID: String, _ reason: String) async throws -> Void)?,
+        onApprovalCommitted: @escaping () -> Void,
+        onApprove: @escaping (SSHApprovalDuration) -> Void,
+        onDismissCompleted: @escaping () -> Void,
+        onDeny: @escaping () -> Void
+    ) {
+        self.request = request
+        self.deadline = deadline
+        self.timeoutSignal = timeoutSignal
+        self.onUnlockWithMasterPassword = onUnlockWithMasterPassword
+        self.onUnlockWithBiometrics = onUnlockWithBiometrics
+        self.onApprovalCommitted = onApprovalCommitted
+        self.onApprove = onApprove
+        self.onDismissCompleted = onDismissCompleted
+        self.onDeny = onDeny
+        self._selectedDuration = State(initialValue: defaultDuration)
+    }
     @State private var phase: SSHApprovalPhase = .waiting
     @State private var failCount: Int = 0
     @State private var isClosing: Bool = false

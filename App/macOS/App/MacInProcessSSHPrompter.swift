@@ -1,31 +1,35 @@
 import Foundation
 import LocalAuthentication
+import os
 import VaultCore
 import VaultCoreAPI
 
 /// In-process macOS `SSHApprovalPrompter` bridging `SSHAgentServer` directly to `LAContext`
 /// Touch ID and `MacSSHApprovalPresenter` with zero cross-process IPC hops.
-final class MacInProcessSSHPrompter: SSHApprovalPrompter, @unchecked Sendable {
+final class MacInProcessSSHPrompter: SSHApprovalPrompter, Sendable {
     private let presenter: MacSSHApprovalPresenter
-    private var containerProvider: (@Sendable () -> VaultContainer?)?
+    private let containerProviderLock = OSAllocatedUnfairLock<(@Sendable () -> VaultContainer?)?>(initialState: nil)
 
     init(presenter: MacSSHApprovalPresenter) {
         self.presenter = presenter
     }
 
     func attach(container: VaultContainer) {
-        self.containerProvider = { [weak container] in container }
+        containerProviderLock.withLock { $0 = { [weak container] in container } }
     }
 
     func requestApproval(_ request: SSHApprovalRequest) async -> SSHApprovalDecision {
-        guard let container = containerProvider?() else {
+        guard let container = containerProviderLock.withLock({ $0 })?() else {
             return .denied
         }
+
+        let defaultPolicy: SSHApprovalPolicyPreference =
+            (try? await container.corePolicyPreferences().sshApprovalPolicy) ?? .askEveryTime
 
         // Case 1: Vault is unlocked -> collect user approval duration via Glass NSPanel,
         // then require fresh hardware Touch ID / device-owner presence before returning.
         if !request.isVaultLocked {
-            let panelDecision = await presenter.present(request)
+            let panelDecision = await presenter.present(request, defaultPolicy: defaultPolicy)
             guard case .approved(let duration) = panelDecision else {
                 return .denied
             }
@@ -65,7 +69,7 @@ final class MacInProcessSSHPrompter: SSHApprovalPrompter, @unchecked Sendable {
         // present the interactive approval panel directly in-process. The panel invokes
         // `onUnlockWithMasterPassword` or `onUnlockWithBiometrics` on `container`, so no
         // secondary Touch ID prompt is needed once unlocked.
-        let panelDecision = await presenter.present(request)
+        let panelDecision = await presenter.present(request, defaultPolicy: defaultPolicy)
         guard case .approved(let duration) = panelDecision else {
             return .denied
         }

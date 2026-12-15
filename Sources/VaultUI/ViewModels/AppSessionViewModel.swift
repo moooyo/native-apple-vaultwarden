@@ -174,10 +174,11 @@ public final class AppSessionViewModel {
             await refreshAccounts()
 
         case .locked(let accountID):
-            if activeAccount?.id == accountID {
+            let previousPhase = phase
+            updateUnlockedFlag(for: accountID, isUnlocked: false)
+            if activeAccount?.id == accountID, phase == previousPhase {
                 rotateContentGeneration()
             }
-            updateUnlockedFlag(for: accountID, isUnlocked: false)
 
         case .signedOut(let accountID):
             rotateContentGeneration()
@@ -212,7 +213,6 @@ public final class AppSessionViewModel {
     }
 
     private func applyAccountState(accounts: [AccountInfo], activeAccount: AccountInfo?) {
-        let previousPhase = phase
         let resolvedActive = activeAccount ?? accounts.first(where: \.isActive) ?? accounts.first
 
         self.accounts = accounts
@@ -225,14 +225,17 @@ public final class AppSessionViewModel {
             nextPhase = .signedOut
         }
 
+        setPhase(nextPhase)
+    }
+
+    private func setPhase(_ nextPhase: SessionPhase) {
+        let previousPhase = phase
+        guard nextPhase != previousPhase else { return }
         if shouldRotateGeneration(from: previousPhase, to: nextPhase) {
             rotateContentGeneration()
         }
-
         self.phase = nextPhase
-        if nextPhase != previousPhase {
-            onPhaseChanged?(previousPhase, nextPhase)
-        }
+        onPhaseChanged?(previousPhase, nextPhase)
     }
 
     private func shouldRotateGeneration(from oldPhase: SessionPhase, to newPhase: SessionPhase) -> Bool {
@@ -286,7 +289,7 @@ public final class AppSessionViewModel {
         accounts[index] = updated
         if activeAccount?.id == accountID {
             activeAccount = updated
-            phase = isUnlocked ? .unlocked(updated) : .locked(updated)
+            setPhase(isUnlocked ? .unlocked(updated) : .locked(updated))
         }
     }
 }

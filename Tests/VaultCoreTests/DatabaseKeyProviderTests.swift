@@ -3,6 +3,20 @@ import Security
 import Testing
 import VaultPrimitives
 @testable import VaultAutoFillEngine
+@testable import VaultCore
+
+private enum TempTestDirectory {
+    static func make(prefix: String) throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    static func remove(_ url: URL) {
+        try? FileManager.default.removeItem(at: url)
+    }
+}
 
 @Suite("DatabaseKeyProvider Safety Guards")
 struct DatabaseKeyProviderTests {

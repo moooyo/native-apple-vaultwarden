@@ -15,6 +15,19 @@ final class InMemoryKeychainItemStore: KeychainItemStore, Sendable {
 
     private let storage = OSAllocatedUnfairLock<[Key: Data]>(initialState: [:])
     let failingWriteAccount = OSAllocatedUnfairLock<String?>(initialState: nil)
+    private let simulatedConcurrentInsert = OSAllocatedUnfairLock<Data?>(initialState: nil)
+
+    func simulateConcurrentInsertOnNextAdd(winnerValue: Data) {
+        simulatedConcurrentInsert.withLock { $0 = winnerValue }
+    }
+
+    func itemCount() -> Int {
+        storage.withLock { $0.count }
+    }
+
+    func rawValue(account: String, accessGroup: String) -> Data? {
+        storage.withLock { $0[Key(account: account, accessGroup: accessGroup)] }
+    }
 
     func set(_ data: Data, account: String, accessGroup: String, biometryGated: Bool) throws {
         guard !failingWriteAccount.withLock({ $0 == account }) else { throw SecurityBridgeError.storageUnavailable }
@@ -24,8 +37,17 @@ final class InMemoryKeychainItemStore: KeychainItemStore, Sendable {
 
     func add(_ data: Data, account: String, accessGroup: String, biometryGated: Bool) throws {
         _ = biometryGated
+        let winner = simulatedConcurrentInsert.withLock { value -> Data? in
+            let current = value
+            value = nil
+            return current
+        }
         try storage.withLock { state in
             let key = Key(account: account, accessGroup: accessGroup)
+            if let winner {
+                state[key] = winner
+                throw SecurityBridgeError.duplicate
+            }
             if state[key] != nil {
                 throw SecurityBridgeError.duplicate
             }

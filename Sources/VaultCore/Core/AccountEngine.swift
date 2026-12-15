@@ -273,7 +273,16 @@ public actor AccountEngine {
     }
 
     func setSessionLease(_ lease: AccountSessionLease?) {
-        if sessionLease != lease {
+        let sameLease: Bool
+        switch (sessionLease, lease) {
+        case (nil, nil):
+            sameLease = true
+        case (let current?, let next?):
+            sameLease = current.matches(next)
+        default:
+            sameLease = false
+        }
+        if !sameLease {
             clearInMemoryIndex()
         }
         sessionLease = lease

@@ -5,11 +5,15 @@ import VaultCoreAPI
 
 extension VaultContainer {
     public func signOut(accountID: String) async throws {
-        let actor = sessionActor(for: accountID)
+        let actor = borrowSessionActor(for: accountID)
+        var didCompleteSignOut = false
+        defer {
+            releaseSessionActor(for: accountID, actor: actor, evictIfIdle: didCompleteSignOut)
+        }
         try await actor.runSerializedTransition(priority: .lock) { [self] _ in
             try await self.performSignOut(accountID: accountID, sessionActor: actor)
         }
-        forgetSessionOwner(accountID)
+        didCompleteSignOut = true
     }
 
     func performSignOut(

@@ -1,4 +1,5 @@
 import Foundation
+import VaultAutoFillEngine
 import VaultPrimitives
 
 /// Sensitive per-account Homelab networking secrets stored strictly inside Core's private

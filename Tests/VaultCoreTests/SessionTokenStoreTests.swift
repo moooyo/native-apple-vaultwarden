@@ -3,6 +3,7 @@ import Foundation
 import Testing
 import VaultPrimitives
 @testable import VaultAutoFillEngine
+@testable import VaultCore
 
 @Suite("Core-Private SessionTokenStoring (Keychain & EncryptedFile)")
 struct SessionTokenStoreTests {

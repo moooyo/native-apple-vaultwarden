@@ -1,4 +1,5 @@
 import Foundation
+import VaultPrimitives
 
 /// Supported import formats handled by `VaultTransfer`.
 public enum TransferImportFormat: String, Sendable, CaseIterable, Codable {

@@ -1,4 +1,5 @@
 import Foundation
+import VaultPrimitives
 
 /// Summary of a completed `SyncEngine` synchronization cycle.
 public struct SyncOutcome: Codable, Sendable, Equatable {

@@ -144,6 +144,40 @@ struct AppSessionViewModelTests {
         #expect(!vm.phase.isUnlocked)
         vm.stop()
     }
+
+    @Test("onPhaseChanged fires on .unlocked and .locked events for the active account")
+    func onPhaseChangedFiresForUnlockAndLockEvents() async throws {
+        let mock = MockVaultCoreService()
+        let lockedAcct = MockFixtures.account(id: "acct-1", email: "a@example.com", isActive: true, isUnlocked: false)
+        let unlockedAcct = MockFixtures.account(id: "acct-1", email: "a@example.com", isActive: true, isUnlocked: true)
+        await mock.setAccounts([lockedAcct], activeID: "acct-1")
+
+        let vm = AppSessionViewModel(core: mock)
+        var transitions: [(SessionPhase, SessionPhase)] = []
+        vm.onPhaseChanged = { oldPhase, newPhase in
+            transitions.append((oldPhase, newPhase))
+        }
+
+        await vm.start()
+        transitions.removeAll()
+
+        await mock.setAccounts([unlockedAcct], activeID: "acct-1")
+        await mock.emit(.unlocked(accountID: "acct-1"))
+        try await Task.sleep(for: .milliseconds(40))
+
+        #expect(transitions.count == 1)
+        #expect(transitions.first?.0 == .locked(lockedAcct))
+        #expect(transitions.first?.1 == .unlocked(unlockedAcct))
+
+        await mock.setAccounts([lockedAcct], activeID: "acct-1")
+        await mock.emit(.locked(accountID: "acct-1"))
+        try await Task.sleep(for: .milliseconds(40))
+
+        #expect(transitions.count == 2)
+        #expect(transitions.last?.0 == .unlocked(unlockedAcct))
+        #expect(transitions.last?.1 == .locked(lockedAcct))
+        vm.stop()
+    }
 }
 
 @Suite("LoginViewModel Tests")

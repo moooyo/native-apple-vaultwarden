@@ -39,7 +39,7 @@ targetTemplates:
       - path: ../App/Resources/PrivacyInfo.xcprivacy
     dependencies:
       - {package: OpenVault, product: VaultAutoFillEngine}
-      - {package: OpenVault, product: VaultUI}
+      - {package: OpenVault, product: VaultDesignSystem}
       - {package: OpenVault, product: VaultPrimitives}
 
 targets:
@@ -66,6 +66,7 @@ targets:
         excludes: [Info-macOS.plist]
       - path: ../App/Resources
     dependencies:
+      - {package: OpenVault, product: VaultDesignSystem}
       - {package: OpenVault, product: VaultUI}
       - {package: OpenVault, product: VaultCore}
       - {package: OpenVault, product: VaultCoreAPI}
@@ -110,6 +111,7 @@ targets:
         excludes: [Info-iOS.plist]
       - path: ../App/Resources
     dependencies:
+      - {package: OpenVault, product: VaultDesignSystem}
       - {package: OpenVault, product: VaultUI}
       - {package: OpenVault, product: VaultCore}
       - {package: OpenVault, product: VaultCoreAPI}

@@ -39,15 +39,19 @@ extension SyncEngine {
         try Task.checkCancellation()
         try await requireActiveSession(lease)
 
-        try await database.inTransaction { db in
-            let state = try db.syncState(accountID: accountID)
-            if try (state == nil && db.account(id: accountID) != nil) || state?.lastRevisionDate != nil {
-                try db.setSyncStateInCurrentTransaction(SyncStateRow(
-                    accountID: accountID, lastRevisionDate: nil,
-                    lastSecurityStamp: state?.lastSecurityStamp, lastFullSyncAt: state?.lastFullSyncAt
-                ))
+        try await mutationCoordinator.run { [database] in
+            try await self.requireActiveSession(lease)
+            try await database.inTransaction { db in
+                let state = try db.syncState(accountID: accountID)
+                if try (state == nil && db.account(id: accountID) != nil) || state?.lastRevisionDate != nil {
+                    try db.setSyncStateInCurrentTransaction(SyncStateRow(
+                        accountID: accountID, lastRevisionDate: nil,
+                        lastSecurityStamp: state?.lastSecurityStamp, lastFullSyncAt: state?.lastFullSyncAt
+                    ))
+                }
             }
         }
+        let preSyncRevision = try await database.committedRevision(accountID: accountID)
         let syncResponse = try await api.sync(
             accountID: accountID,
             lease: lease,
@@ -240,6 +244,7 @@ extension SyncEngine {
         try await requireActiveSession(lease)
         let commitMetrics = try await mutationCoordinator.run { [
             database,
+            preSyncRevision,
             preparedCiphersByID,
             attachmentsByCipherID,
             folderRowsByID,
@@ -264,25 +269,76 @@ extension SyncEngine {
                     return (true, 0, 0, 0)
                 }
 
+                let hadConcurrentLocalMutations = db.currentRevision(accountID: accountID) != preSyncRevision
+
                 let existingCipherIDs = try db.inventoryIDs(accountID: accountID, kind: .cipher)
                 let existingFolderIDs = try db.inventoryIDs(accountID: accountID, kind: .folder)
 
-                let upsertCiphers = Array(preparedCiphersByID.values)
+                let upsertCiphers: [CipherRow]
+                let filteredAttachmentsByCipherID: [String: [AttachmentRow]]
+                if hadConcurrentLocalMutations {
+                    var keptCiphers: [CipherRow] = []
+                    keptCiphers.reserveCapacity(preparedCiphersByID.count)
+                    var keptAttachments: [String: [AttachmentRow]] = [:]
+                    for (cipherID, remoteRow) in preparedCiphersByID {
+                        if let localRow = try db.cipher(id: cipherID, accountID: accountID),
+                           RevisionTimestamp.orderingKey(localRow.revisionDate) > RevisionTimestamp.orderingKey(remoteRow.revisionDate) {
+                            continue
+                        }
+                        keptCiphers.append(remoteRow)
+                        if let attachments = attachmentsByCipherID[cipherID] {
+                            keptAttachments[cipherID] = attachments
+                        }
+                    }
+                    upsertCiphers = keptCiphers
+                    filteredAttachmentsByCipherID = keptAttachments
+                } else {
+                    upsertCiphers = Array(preparedCiphersByID.values)
+                    filteredAttachmentsByCipherID = attachmentsByCipherID
+                }
+
                 let deleteCipherIDs: [String]
-                if suppressOmissionDeletes {
+                if suppressOmissionDeletes || hadConcurrentLocalMutations {
                     deleteCipherIDs = []
                 } else {
                     let serverCipherIDs = Set(preparedCiphersByID.keys)
                     deleteCipherIDs = existingCipherIDs.filter { !serverCipherIDs.contains($0) }.sorted()
                 }
 
-                let upsertFolders = Array(folderRowsByID.values)
+                let upsertFolders: [FolderRow]
+                if hadConcurrentLocalMutations {
+                    var keptFolders: [FolderRow] = []
+                    keptFolders.reserveCapacity(folderRowsByID.count)
+                    for (folderID, remoteFolder) in folderRowsByID {
+                        if let localFolder = try db.folder(id: folderID, accountID: accountID),
+                           RevisionTimestamp.orderingKey(localFolder.revisionDate) > RevisionTimestamp.orderingKey(remoteFolder.revisionDate) {
+                            continue
+                        }
+                        keptFolders.append(remoteFolder)
+                    }
+                    upsertFolders = keptFolders
+                } else {
+                    upsertFolders = Array(folderRowsByID.values)
+                }
+
                 let deleteFolderIDs: [String]
-                if suppressOmissionDeletes {
+                if suppressOmissionDeletes || hadConcurrentLocalMutations {
                     deleteFolderIDs = []
                 } else {
                     let serverFolderIDs = Set(folderRowsByID.keys)
                     deleteFolderIDs = existingFolderIDs.filter { !serverFolderIDs.contains($0) }.sorted()
+                }
+
+                let effectiveSyncState: SyncStateRow
+                if hadConcurrentLocalMutations {
+                    effectiveSyncState = SyncStateRow(
+                        accountID: syncStateRow.accountID,
+                        lastRevisionDate: nil,
+                        lastSecurityStamp: syncStateRow.lastSecurityStamp,
+                        lastFullSyncAt: syncStateRow.lastFullSyncAt
+                    )
+                } else {
+                    effectiveSyncState = syncStateRow
                 }
 
                 let equivalentDomains: [[String]]? = (syncResponse.hasContinuation ? nil : syncResponse.domains).map { domains in
@@ -298,9 +354,9 @@ extension SyncEngine {
                     deleteFolderIDs: deleteFolderIDs,
                     upsertCiphers: upsertCiphers,
                     deleteCipherIDs: deleteCipherIDs,
-                    attachmentsByCipherID: attachmentsByCipherID,
+                    attachmentsByCipherID: filteredAttachmentsByCipherID,
                     equivalentDomains: equivalentDomains,
-                    syncState: syncStateRow
+                    syncState: effectiveSyncState
                 )
 
                 try db.applySyncBatch(batch, coverage: coverage)

@@ -307,14 +307,12 @@ public actor AuthMiddleware {
             return
         }
 
-        if active.waiters.isEmpty {
-            current.inFlightRefresh = nil
-            grants[accountID] = current
-            active.task.cancel()
-        } else {
-            current.inFlightRefresh = active
-            grants[accountID] = current
-        }
+        // Keep `active.task` running even when the last waiter cancels: Vaultwarden rotates
+        // single-use refresh tokens on the server, so cancelling an in-flight refresh mid-flight
+        // can discard the rotated token before persistence and permanently brick the session.
+        // Only explicit `revoke`/`revokeAll` or lease rotation cancels `active.task`.
+        current.inFlightRefresh = active
+        grants[accountID] = current
 
         continuation.resume(throwing: CancellationError())
     }

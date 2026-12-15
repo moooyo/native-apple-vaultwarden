@@ -21,7 +21,8 @@ extension VaultContainer {
         newPassword: String,
         hint: String?
     ) async throws -> AccountCredentialChangeResult {
-        let sessionActor = sessionActor(for: accountID)
+        let sessionActor = borrowSessionActor(for: accountID)
+        defer { releaseSessionActor(for: accountID, actor: sessionActor) }
         return try await sessionActor.runSerializedTransition { [self] _ in
             try await self.performChangeMasterPassword(
                 accountID: accountID,
@@ -188,7 +189,8 @@ extension VaultContainer {
         masterPassword: String,
         newParameters: KdfParameters
     ) async throws -> AccountCredentialChangeResult {
-        let sessionActor = sessionActor(for: accountID)
+        let sessionActor = borrowSessionActor(for: accountID)
+        defer { releaseSessionActor(for: accountID, actor: sessionActor) }
         return try await sessionActor.runSerializedTransition { [self] _ in
             try await self.performChangeKDF(
                 accountID: accountID,
