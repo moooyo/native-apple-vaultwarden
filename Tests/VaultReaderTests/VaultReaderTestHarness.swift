@@ -1,28 +1,118 @@
 import CryptoKit
 import Foundation
+import os
 import VaultAutoFillEngine
 import VaultPrimitives
+import VaultStorage
 import VaultTestSupport
 
-/// Mutable in-memory fixture builder that publishes single-sealed `OVS2` snapshots to `snapshotStore`.
-actor SnapshotFixtureBuilder {
+/// Controllable in-memory `AutoFillDirectUploader` for verifying hybrid online upload vs offline SQLite Outbox fallback.
+final class MockAutoFillDirectUploader: AutoFillDirectUploader, Sendable {
+    private struct State {
+        var isOnline: Bool = false
+        var createdRequests: [CipherRequest] = []
+        var updatedRequests: [(id: String, request: CipherRequest)] = []
+        var nextServerID: Int = 1
+    }
+
+    private let state = OSAllocatedUnfairLock<State>(initialState: State())
+
+    var isOnline: Bool {
+        get { state.withLock { $0.isOnline } }
+        set { state.withLock { $0.isOnline = newValue } }
+    }
+
+    var createdCount: Int { state.withLock { $0.createdRequests.count } }
+    var updatedCount: Int { state.withLock { $0.updatedRequests.count } }
+
+    func createCipher(_ request: CipherRequest, accountID _: String) async -> CipherResponse? {
+        state.withLock { st in
+            guard st.isOnline else { return nil }
+            st.createdRequests.append(request)
+            let serverID = "srv-\(st.nextServerID)"
+            st.nextServerID += 1
+            let now = Date()
+            return CipherResponse(
+                id: serverID,
+                folderId: request.folderId,
+                type: request.type,
+                name: request.name,
+                notes: request.notes,
+                favorite: request.favorite,
+                reprompt: request.reprompt,
+                login: request.login,
+                card: request.card,
+                identity: request.identity,
+                secureNote: request.secureNote,
+                sshKey: request.sshKey,
+                fields: request.fields,
+                passwordHistory: request.passwordHistory,
+                key: request.key,
+                revisionDate: now,
+                creationDate: now
+            )
+        }
+    }
+
+    func updateCipher(id: String, request: CipherRequest, accountID _: String) async -> CipherResponse? {
+        state.withLock { st in
+            guard st.isOnline else { return nil }
+            st.updatedRequests.append((id, request))
+            let now = Date()
+            return CipherResponse(
+                id: id,
+                folderId: request.folderId,
+                type: request.type,
+                name: request.name,
+                notes: request.notes,
+                favorite: request.favorite,
+                reprompt: request.reprompt,
+                login: request.login,
+                card: request.card,
+                identity: request.identity,
+                secureNote: request.secureNote,
+                sshKey: request.sshKey,
+                fields: request.fields,
+                passwordHistory: request.passwordHistory,
+                key: request.key,
+                revisionDate: now,
+                creationDate: now
+            )
+        }
+    }
+}
+
+/// Mutable SQLite fixture builder populating `ciphers`, `display_index`, `local_state`, and `accounts`.
+actor SQLiteAutoFillFixtureBuilder {
     let accountID: String
-    let snapshotStore: AutoFillSnapshotStore
+    let store: VaultSQLiteStore
     private let writerKeyring: VaultKeyring
     private var equivalentDomains: [[String]] = []
-    private var ciphers: [String: AutoFillSnapshotCipher] = [:]
-    private var recentCipherIDs: [String] = []
+    private var ciphers: [String: CipherResponse] = [:]
+    private var recentUse: [String: Date] = [:]
 
     init(
         accountID: String,
         userKey: SymmetricCryptoKey,
-        snapshotStore: AutoFillSnapshotStore
+        store: VaultSQLiteStore
     ) async throws {
         self.accountID = accountID
-        self.snapshotStore = snapshotStore
+        self.store = store
         let writer = VaultKeyring()
         _ = try await writer.unlock(accountID: accountID, userKey: userKey)
         self.writerKeyring = writer
+
+        try await store.upsertAccount(
+            StoredAccount(
+                id: accountID,
+                email: "\(accountID)@example.com",
+                serverURL: "https://vault.example.com",
+                kdfConfig: .pbkdf2(iterations: 100_000),
+                protectedUserKey: "2.dummy|dummy|dummy",
+                biometricUnlockEnabled: true
+            ),
+            setActive: true
+        )
     }
 
     func setEquivalentDomains(_ groups: [[String]]) async throws {
@@ -30,7 +120,7 @@ actor SnapshotFixtureBuilder {
         try await republish()
     }
 
-    func upsertCiphers(_ rows: [AutoFillSnapshotCipher], republishNow: Bool = true) async throws {
+    func upsertCiphers(_ rows: [CipherResponse], republishNow: Bool = true) async throws {
         for row in rows {
             ciphers[row.id] = row
         }
@@ -40,59 +130,66 @@ actor SnapshotFixtureBuilder {
     }
 
     func recordUse(of cipherID: String) async throws {
-        recentCipherIDs.removeAll { $0 == cipherID }
-        recentCipherIDs.insert(cipherID, at: 0)
+        recentUse[cipherID] = Date().addingTimeInterval(TimeInterval(recentUse.count + 1))
         try await republish()
     }
 
-    func allCiphers() -> [AutoFillSnapshotCipher] {
+    func allCiphers() -> [CipherResponse] {
         Array(ciphers.values)
     }
 
     func republish() async throws {
-        let input = AutoFillSnapshotBuildInput(
-            accountID: accountID,
-            equivalentDomains: equivalentDomains,
-            recentCipherIDs: recentCipherIDs,
-            ciphers: Array(ciphers.values)
+        let cache = VaultCache(
+            ciphers: ciphers,
+            folders: [:],
+            syncState: VaultSyncState(lastSyncDate: Date()),
+            equivalentDomains: equivalentDomains
         )
-        try await snapshotStore.publish(input, keyring: writerKeyring)
+        try await store.saveVaultCache(cache, accountID: accountID)
+        let recentSnapshot = recentUse
+        _ = try await store.mutateLocalState(accountID: accountID) { state in
+            state.recentUse = recentSnapshot
+            state.autoFillIndexPublishedAt = Date()
+        }
+        try await AutoFillDisplayIndex.publishAll(
+            accountID: accountID,
+            ciphers: Array(ciphers.values),
+            store: store,
+            keyring: writerKeyring
+        )
     }
 }
 
-/// End-to-end zero-SQLite test environment wiring a single-sealed `OVS2` `AutoFillSnapshotStore`,
-/// real `VaultKeyring`, real `VaultFido2`, in-memory `KeychainBridge`, `AutoFillAccessStateStore`,
-/// and encrypted App Group `AutoFillEventInbox`.
+/// End-to-end SQLite-backed Hybrid AutoFill test environment wiring real `VaultSQLiteStore`,
+/// `AutoFillDisplayIndex`, real `VaultKeyring`, real `Fido2Authenticator`, in-memory `KeychainBridge`,
+/// `AutoFillOutboxEventStore`, and controllable `MockAutoFillDirectUploader`.
 struct VaultReaderTestFixture {
     let tempDir: URL
-    let snapshotsDir: URL
     let accountID: String
     let userKey: SymmetricCryptoKey
-    let snapshotStore: AutoFillSnapshotStore
-    let snapshotBuilder: SnapshotFixtureBuilder
+    let store: VaultSQLiteStore
+    let builder: SQLiteAutoFillFixtureBuilder
     let keyring: VaultKeyring
     let itemStore: InMemoryKeychainItemStore
     let seStore: InMemorySecureEnclaveKeyStore
     let keychain: KeychainBridge
-    let accessState: AutoFillAccessStateStore
-    let eventInbox: AutoFillEventInbox
+    let eventStore: AutoFillOutboxEventStore
+    let directUploader: MockAutoFillDirectUploader
     let reader: VaultReader
 
-    init(accountID: String = "acct-autofill-1") async throws {
+    init(accountID: String = "acct-autofill-1", onlineDirectUpload: Bool = false) async throws {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("VaultReaderTests-\(UUID().uuidString.lowercased())", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
-        let snapshotsDir = dir.appendingPathComponent("snapshots", isDirectory: true)
         let userKey = try SymmetricCryptoKey.random()
-
-        let snapshotStore = AutoFillSnapshotStore(directoryURL: snapshotsDir)
-        let snapshotBuilder = try await SnapshotFixtureBuilder(
+        let store = try VaultSQLiteStore(rootDirectory: dir)
+        let builder = try await SQLiteAutoFillFixtureBuilder(
             accountID: accountID,
             userKey: userKey,
-            snapshotStore: snapshotStore
+            store: store
         )
-        try await snapshotBuilder.republish()
+        try await builder.republish()
 
         let itemStore = InMemoryKeychainItemStore()
         let seStore = InMemorySecureEnclaveKeyStore()
@@ -106,30 +203,29 @@ struct VaultReaderTestFixture {
         )
         try await keychain.enableBiometricUnlock(userKey: userKey, accountID: accountID)
 
-        let accessState = AutoFillAccessStateStore(keychain: keychain)
-        let inboxDir = dir.appendingPathComponent("inbox", isDirectory: true)
-        let eventInbox = AutoFillEventInbox(keychain: keychain, directoryURL: inboxDir) {}
+        let eventStore = AutoFillOutboxEventStore(keychain: keychain, store: store)
+        let directUploader = MockAutoFillDirectUploader()
+        directUploader.isOnline = onlineDirectUpload
         let keyring = VaultKeyring()
         let reader = VaultReader(
-            snapshotStore: snapshotStore,
+            store: store,
             keyring: keyring,
             keychain: keychain,
-            accessState: accessState,
-            eventInbox: eventInbox
+            eventStore: eventStore,
+            directUploader: directUploader
         )
 
         self.tempDir = dir
-        self.snapshotsDir = snapshotsDir
         self.accountID = accountID
         self.userKey = userKey
-        self.snapshotStore = snapshotStore
-        self.snapshotBuilder = snapshotBuilder
+        self.store = store
+        self.builder = builder
         self.keyring = keyring
         self.itemStore = itemStore
         self.seStore = seStore
         self.keychain = keychain
-        self.accessState = accessState
-        self.eventInbox = eventInbox
+        self.eventStore = eventStore
+        self.directUploader = directUploader
         self.reader = reader
     }
 
@@ -139,21 +235,7 @@ struct VaultReaderTestFixture {
         try? FileManager.default.removeItem(at: tempDir)
     }
 
-    @discardableResult
-    func publishLease(
-        accountID: String? = nil,
-        mode: AutoFillAccessMode = .independentBiometric,
-        hostUnlocked: Bool = true
-    ) async throws -> AutoFillAccessState {
-        try await accessState.publish(
-            accountID: accountID ?? self.accountID,
-            mode: mode,
-            hostUnlocked: hostUnlocked
-        )
-    }
-
-    /// Encrypts and inserts a login cipher with its blind-index entries using a separate
-    /// writer keyring so the reader's `VaultKeyring` stays completely untouched before unlock.
+    /// Encrypts and inserts a login cipher into SQLite + `display_index`.
     func insertLogin(
         id: String,
         name: String,
@@ -197,31 +279,24 @@ struct VaultReaderTestFixture {
             )
         }
 
-        let payload = CipherPayload(
+        let response = CipherResponse(
+            id: id,
+            organizationId: organizationID,
+            type: .login,
+            name: encName,
+            reprompt: reprompt,
             login: LoginModel(
                 username: try username.map { try SymmetricCrypto.encrypt($0, using: keyToUse) },
                 password: try password.map { try SymmetricCrypto.encrypt($0, using: keyToUse) },
                 totp: try totp.map { try SymmetricCrypto.encrypt($0, using: keyToUse) },
                 uris: encURIs,
                 fido2Credentials: encPasskeys
-            )
+            ),
+            revisionDate: revisionDate,
+            deletedDate: deletedDate,
+            archivedDate: archivedDate
         )
-        let encBlob = try payload.encodedJSON()
-
-        // Trashed or archived ciphers are strictly excluded from immutable `.ovsnap` snapshots.
-        guard deletedDate == nil, archivedDate == nil else {
-            return
-        }
-
-        let row = AutoFillSnapshotCipher(
-            id: id,
-            type: CipherType.login.rawValue,
-            reprompt: reprompt,
-            revisionDate: BitwardenJSON.formatISO8601Date(revisionDate),
-            encName: encName.stringValue,
-            encBlob: encBlob
-        )
-        try await snapshotBuilder.upsertCiphers([row], republishNow: true)
+        try await builder.upsertCiphers([response], republishNow: true)
     }
 
     /// Generates a real FIDO2 `PlaintextPasskey` backed by a freshly generated `CredentialKey`.

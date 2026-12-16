@@ -5,51 +5,70 @@ import VaultPrimitives
 import VaultTestSupport
 @testable import VaultAutoFillEngine
 
-@Suite("AutoFillAccessStateStore & ConditionalPasskeyUpgradeTicketStore")
+@Suite("AutoFillUploadGrantStore, Non-Destructive SE Rotation & ConditionalPasskeyUpgradeTicketStore")
 struct AutoFillControlPlaneTests {
-    private func makeBridge() -> KeychainBridge {
+    private func makeBridge(
+        itemStore: InMemoryKeychainItemStore = InMemoryKeychainItemStore(),
+        seStore: InMemorySecureEnclaveKeyStore = InMemorySecureEnclaveKeyStore()
+    ) -> KeychainBridge {
         KeychainBridge(
             configuration: .dataProtection(accessGroup: "test.group", service: "test.openvault"),
-            itemStore: InMemoryKeychainItemStore(),
-            secureEnclave: InMemorySecureEnclaveKeyStore()
+            itemStore: itemStore,
+            secureEnclave: seStore
         )
     }
 
-    @Test("AutoFillAccessStateStore enforces activeAppSession vs independentBiometric and account scope")
-    func accessStateLifecycle() async throws {
-        let store = AutoFillAccessStateStore(keychain: makeBridge())
+    @Test("AutoFillUploadGrantStore publishes short-lived scoped tokens, rejects expired grants, and clears cleanly")
+    func uploadGrantLifecycle() async throws {
+        let store = AutoFillUploadGrantStore(keychain: makeBridge())
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
 
-        #expect(try await store.currentState() == nil)
-        await #expect(throws: SecurityBridgeError.authenticationFailed) {
-            _ = try await store.requireFillAuthorized()
-        }
+        #expect(await store.loadValid(accountID: "acct-1", at: now) == nil)
 
-        // activeAppSession allows while hostUnlocked == true, blocks once locked.
-        _ = try await store.publish(accountID: "acct-1", mode: .activeAppSession, hostUnlocked: true)
-        let active = try await store.requireFillAuthorized(expectedAccountID: "acct-1")
-        #expect(active.accountID == "acct-1")
+        let grant = AutoFillUploadGrant(
+            apiBaseURL: URL(string: "https://vault.home.lan/api")!,
+            accessToken: "scoped-jwt-123",
+            expiresAt: now.addingTimeInterval(300)
+        )
+        await store.publish(grant, accountID: "acct-1")
+        #expect(await store.loadValid(accountID: "acct-1", at: now) == grant)
+        #expect(await store.loadValid(accountID: "acct-1", at: now.addingTimeInterval(296)) == nil)
 
-        await #expect(throws: SecurityBridgeError.authenticationFailed) {
-            _ = try await store.requireFillAuthorized(expectedAccountID: "acct-other")
-        }
-
-        await store.markHostLocked(accountID: "acct-1")
-        await #expect(throws: SecurityBridgeError.authenticationFailed) {
-            _ = try await store.requireFillAuthorized(expectedAccountID: "acct-1")
-        }
-
-        // independentBiometric stays authorized when host is locked.
-        _ = try await store.publish(accountID: "acct-1", mode: .independentBiometric, hostUnlocked: true)
-        await store.markHostLocked(accountID: "acct-1")
-        let independent = try await store.requireFillAuthorized(expectedAccountID: "acct-1")
-        #expect(independent.hostUnlocked == false)
-        #expect(independent.isFillingAllowed == true)
-
-        // clear(accountID:) ignores non-matching accounts and wipes matching account.
-        await store.clear(accountID: "acct-other")
-        #expect(try await store.currentState()?.accountID == "acct-1")
         await store.clear(accountID: "acct-1")
-        #expect(try await store.currentState() == nil)
+        #expect(await store.loadValid(accountID: "acct-1", at: now) == nil)
+    }
+
+    @Test("KeychainBridge non-destructively rotates Secure Enclave keys without destroying working enrollment on failure")
+    func nonDestructiveSecureEnclaveRotation() async throws {
+        let itemStore = InMemoryKeychainItemStore()
+        let seStore = InMemorySecureEnclaveKeyStore()
+        let bridge = makeBridge(itemStore: itemStore, seStore: seStore)
+
+        let key1 = try SymmetricCryptoKey.random()
+        let key2 = try SymmetricCryptoKey.random()
+        defer {
+            key1.erase()
+            key2.erase()
+        }
+
+        try await bridge.enableBiometricUnlock(userKey: key1, accountID: "acct-1")
+        #expect(await bridge.isBiometricUnlockEnabled(accountID: "acct-1") == true)
+
+        // Inject Keychain set failure during rotation: previous enrollment MUST remain intact and unlockable!
+        itemStore.injectNextSetError(.storageUnavailable)
+        await #expect(throws: SecurityBridgeError.storageUnavailable) {
+            try await bridge.enableBiometricUnlock(userKey: key2, accountID: "acct-1")
+        }
+
+        let stillKey1 = try await bridge.unlockWithBiometrics(reason: "Still works", accountID: "acct-1")
+        defer { stillKey1.erase() }
+        #expect(stillKey1 == key1)
+
+        // Successful rotation switches atomically to key2.
+        try await bridge.enableBiometricUnlock(userKey: key2, accountID: "acct-1")
+        let unlockedKey2 = try await bridge.unlockWithBiometrics(reason: "Rotated", accountID: "acct-1")
+        defer { unlockedKey2.erase() }
+        #expect(unlockedKey2 == key2)
     }
 
     @Test("ConditionalPasskeyUpgradeTicketStore enforces single-use, RP hierarchy, exclusions, TTL, and restore")
@@ -70,11 +89,9 @@ struct AutoFillControlPlaneTests {
             lifetime: 180
         )
 
-        // Wrong user or wrong domain -> rejected (ticket stays intact).
         #expect(await store.claimMatching(accountID: "acct-1", rpID: "evil.com", userName: "alice", excludedCredentialIDs: []) == .rejected)
         #expect(await store.claimMatching(accountID: "acct-1", rpID: "example.com", userName: "bob", excludedCredentialIDs: []) == .rejected)
 
-        // Parent registrable RP ID matches and consumes single-use ticket.
         let claimed = await store.claimMatching(
             accountID: "acct-1",
             rpID: "example.com",
@@ -84,7 +101,6 @@ struct AutoFillControlPlaneTests {
         #expect(claimed == .matched(issued))
         #expect(await store.claimMatching(accountID: "acct-1", rpID: "example.com", userName: "alice", excludedCredentialIDs: []) == .rejected)
 
-        // Restore re-enables claim; excluded credential triggers `.matchedExcludedCredential`.
         await store.restore(issued)
         let excluded = await store.claimMatching(
             accountID: "acct-1",
@@ -94,7 +110,6 @@ struct AutoFillControlPlaneTests {
         )
         #expect(excluded == .matchedExcludedCredential)
 
-        // Expired ticket is rejected.
         _ = try await store.issue(
             accountID: "acct-1",
             cipherID: "cipher-1",

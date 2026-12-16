@@ -37,25 +37,6 @@ public struct VaultDecryptedProjections: Sendable {
     }
 }
 
-public struct EncryptedCipherResult: Sendable, Equatable {
-    public let encName: EncString
-    public let encNotes: EncString?
-    public let payload: CipherPayload
-    public let encCipherKey: EncString?
-
-    public init(
-        encName: EncString,
-        encNotes: EncString?,
-        payload: CipherPayload,
-        encCipherKey: EncString?
-    ) {
-        self.encName = encName
-        self.encNotes = encNotes
-        self.payload = payload
-        self.encCipherKey = encCipherKey
-    }
-}
-
 /// Strictly non-secret plaintext fields extracted for in-memory full-field search.
 public struct SearchDocumentCipher: Sendable, Equatable {
     public struct CustomField: Sendable, Equatable {
@@ -480,7 +461,7 @@ extension VaultKeyring {
 
                         if let rawRP = rpID,
                            let normRP = DomainNormalizer.normalizeRPID(rawRP),
-                           let credBytes = credID.flatMap(AutoFillSnapshotStore.decodeCredentialIDBytes),
+                           let credBytes = credID.flatMap(VaultKeyring.decodeCredentialIDBytes),
                            !credBytes.isEmpty {
                             displayPKs.append(AutoFillDisplayPasskey(
                                 credentialID: credBytes,
@@ -679,131 +660,6 @@ extension VaultKeyring {
             }
         }
         return result
-    }
-
-    // MARK: - Host Cipher Encryption
-
-    public func encryptCipher(
-        accountID: String,
-        plaintext: PlaintextCipher,
-        generatePerItemKey: Bool = true,
-        existingEncCipherKey: EncString? = nil,
-        existingAttachments: [AttachmentModel]? = nil
-    ) throws -> EncryptedCipherResult {
-        let context = try requireContext(for: accountID)
-        let baseKey = context.userKey
-
-        let itemKey: SymmetricCryptoKey?
-        let encCipherKey: EncString?
-        if let existingEncCipherKey {
-            itemKey = try Self.unwrapSymmetricKey(existingEncCipherKey, using: baseKey)
-            encCipherKey = existingEncCipherKey
-        } else if generatePerItemKey && (existingAttachments?.isEmpty ?? true) {
-            let generated: SymmetricCryptoKey
-            do { generated = try SymmetricCryptoKey.random() }
-            catch { throw VaultKeyringError.encryptionFailed }
-            itemKey = generated
-            encCipherKey = try Self.wrapSymmetricKey(generated, using: baseKey)
-        } else {
-            itemKey = nil
-            encCipherKey = nil
-        }
-        defer { itemKey?.erase() }
-
-        let key = itemKey ?? baseKey
-        func enc(_ s: String?) throws -> EncString? { try s.map { try Self.encryptText($0, using: key) } }
-
-        let encName = try Self.encryptText(plaintext.name, using: key)
-        let encNotes = try enc(plaintext.notes)
-
-        let encLogin: LoginModel? = try plaintext.login.map { login in
-            let uris: [LoginUriModel]? = try login.uris.isEmpty ? nil : login.uris.map { entry in
-                LoginUriModel(
-                    uri: try Self.encryptText(entry.uri, using: key),
-                    match: entry.match,
-                    uriChecksum: try Self.encryptText(LoginURIChecksum.encoded(entry.uri), using: key)
-                )
-            }
-            let passkeys: [Fido2CredentialModel]? = try login.passkeys.isEmpty ? nil : login.passkeys.map { pk in
-                Fido2CredentialModel(
-                    credentialId: try enc(pk.credentialID),
-                    keyType: try enc(pk.keyType),
-                    keyAlgorithm: try enc(pk.keyAlgorithm),
-                    keyCurve: try enc(pk.keyCurve),
-                    keyValue: try enc(pk.keyValue),
-                    rpId: try enc(pk.rpID),
-                    rpName: try enc(pk.rpName),
-                    userHandle: try enc(pk.userHandle),
-                    userName: try enc(pk.userName),
-                    userDisplayName: try enc(pk.userDisplayName),
-                    counter: try enc(pk.counter),
-                    discoverable: try enc(pk.discoverable),
-                    creationDate: pk.creationDate
-                )
-            }
-            return LoginModel(
-                username: try enc(login.username),
-                password: try enc(login.password),
-                totp: try enc(login.totp),
-                uris: uris,
-                fido2Credentials: passkeys,
-                passwordRevisionDate: login.passwordRevisionDate
-            )
-        }
-
-        let encCard: CardModel? = try plaintext.card.map { card in
-            CardModel(
-                cardholderName: try enc(card.cardholderName),
-                brand: try enc(card.brand),
-                number: try enc(card.number),
-                expMonth: try enc(card.expMonth),
-                expYear: try enc(card.expYear),
-                code: try enc(card.code)
-            )
-        }
-
-        let encIdentity: IdentityModel? = try plaintext.identity.map { id in
-            IdentityModel(
-                title: try enc(id.title), firstName: try enc(id.firstName), middleName: try enc(id.middleName),
-                lastName: try enc(id.lastName), address1: try enc(id.address1), address2: try enc(id.address2),
-                address3: try enc(id.address3), city: try enc(id.city), state: try enc(id.state),
-                postalCode: try enc(id.postalCode), country: try enc(id.country), company: try enc(id.company),
-                email: try enc(id.email), phone: try enc(id.phone), ssn: try enc(id.ssn),
-                username: try enc(id.username), passportNumber: try enc(id.passportNumber),
-                licenseNumber: try enc(id.licenseNumber)
-            )
-        }
-
-        let encSecureNote = plaintext.secureNote.map { SecureNoteModel(type: $0.type) }
-        let encSshKey: SshKeyModel? = try plaintext.sshKey.map { ssh in
-            SshKeyModel(
-                privateKey: try enc(ssh.privateKey),
-                publicKey: try enc(ssh.publicKey),
-                keyFingerprint: try enc(ssh.keyFingerprint)
-            )
-        }
-        let encFields: [FieldModel]? = try plaintext.fields.isEmpty ? nil : plaintext.fields.map { f in
-            FieldModel(type: f.type, name: try enc(f.name), value: try enc(f.value), linkedId: f.linkedID)
-        }
-        let encHistory: [PasswordHistoryModel]? = try plaintext.passwordHistory.isEmpty ? nil : plaintext.passwordHistory.map { h in
-            PasswordHistoryModel(password: try Self.encryptText(h.password, using: key), lastUsedDate: h.lastUsedDate)
-        }
-
-        return EncryptedCipherResult(
-            encName: encName,
-            encNotes: encNotes,
-            payload: CipherPayload(
-                login: encLogin,
-                card: encCard,
-                identity: encIdentity,
-                secureNote: encSecureNote,
-                sshKey: encSshKey,
-                fields: encFields,
-                attachments: existingAttachments?.isEmpty == false ? existingAttachments : nil,
-                passwordHistory: encHistory
-            ),
-            encCipherKey: encCipherKey
-        )
     }
 
     // MARK: - Private Helpers

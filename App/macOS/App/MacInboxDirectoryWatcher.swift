@@ -32,7 +32,7 @@ final class MacInboxDirectoryWatcher {
 
         var token: Int32 = NOTIFY_TOKEN_INVALID
         let status = notify_register_dispatch(
-            AutoFillEventInbox.darwinNotificationName,
+            AutoFillOutboxEventStore.darwinNotificationName,
             &token,
             DispatchQueue.main
         ) { [weak self] _ in

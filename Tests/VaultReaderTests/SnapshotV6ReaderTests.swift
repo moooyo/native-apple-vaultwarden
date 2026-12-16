@@ -3,15 +3,14 @@ import Testing
 import VaultPrimitives
 @testable import VaultAutoFillEngine
 
-@Suite("OVS1 VaultReader Indexed Lookups, Memory Warning & Passkey SignCount")
+@Suite("Hybrid SQLite VaultReader Indexed Lookups, Direct Upload & Passkey SignCount")
 struct OVS1ReaderTests {
-    @Test("All 6 URI match types (.domain, .host, .startsWith, .exact, .regex, .never) + equivalent domains work through OVS1")
+    @Test("All 6 URI match types (.domain, .host, .startsWith, .exact, .regex, .never) + equivalent domains work via SQLite display_index")
     func allSixURIMatchTypesAndEquivalentDomains() async throws {
         let fixture = try await VaultReaderTestFixture(accountID: "acct-uri-all6")
         defer { Task { await fixture.cleanup() } }
-        try await fixture.publishLease()
 
-        try await fixture.snapshotBuilder.setEquivalentDomains([["apple.com", "icloud.com"]])
+        try await fixture.builder.setEquivalentDomains([["apple.com", "icloud.com"]])
 
         try await fixture.insertLogin(
             id: "uri-domain", name: "Domain Match", username: "u1", password: "p1",
@@ -67,27 +66,51 @@ struct OVS1ReaderTests {
         #expect(neverHits.isEmpty)
     }
 
-    @Test("VaultReader maps legacy OVSN snapshots to VaultReaderError.snapshotUpgradeRequired")
-    func legacySnapshotMapsToSnapshotUpgradeRequired() async throws {
-        let fixture = try await VaultReaderTestFixture(accountID: "acct-legacy-reader")
+    @Test("Hybrid AutoFill writes upload directly when online and fall back atomically to SQLite Outbox when offline")
+    func hybridDirectUploadAndOfflineOutboxFallback() async throws {
+        let fixture = try await VaultReaderTestFixture(accountID: "acct-hybrid-write", onlineDirectUpload: true)
         defer { Task { await fixture.cleanup() } }
-        try await fixture.publishLease()
 
-        let snapURL = AutoFillSnapshotStore.snapshotURL(in: fixture.snapshotsDir, accountID: fixture.accountID)
-        var legacyBytes = try Data(contentsOf: snapURL)
-        legacyBytes.replaceSubrange(0..<4, with: Data("OVSN".utf8))
-        try legacyBytes.write(to: snapURL, options: .atomic)
+        _ = try await fixture.reader.unlockWithBiometrics(reason: "Test hybrid writes")
 
-        await #expect(throws: VaultReaderError.snapshotUpgradeRequired) {
-            _ = try await fixture.reader.unlockWithBiometrics(reason: "Test legacy magic rejection")
-        }
+        // 1. Online passkey registration uploads directly and leaves zero pending Outbox rows
+        let onlinePK = try await fixture.reader.registerPasskey(
+            rpID: "direct.example.com",
+            rpName: "Direct RP",
+            userName: "alice@direct.example.com",
+            userHandle: Data("uh-direct".utf8),
+            userDisplayName: "Alice",
+            clientDataHash: Data(repeating: 0x11, count: 32)
+        )
+        #expect(fixture.directUploader.createdCount == 1)
+        #expect(try await fixture.store.pendingOutboxCount(accountID: fixture.accountID) == 0)
+        let directID = try #require(CredentialRecordIdentifier.decode(onlinePK.recordIdentifier, expectedAccountID: fixture.accountID))
+        #expect(directID == "srv-1")
+        #expect(try await fixture.store.cipher(accountID: fixture.accountID, id: "srv-1") != nil)
+
+        // 2. Offline password save commits optimistically to SQLite ciphers + display_index + outbox_mutations
+        fixture.directUploader.isOnline = false
+        let (_, offlineRecID, _) = try await fixture.reader.stageConfirmedPasswordSave(
+            sessionID: "sess-off-1",
+            targetCipherID: nil,
+            title: "Offline Site",
+            serviceIdentifier: "offline.example.com",
+            username: "bob",
+            password: "OfflinePassword!9"
+        )
+        #expect(try await fixture.store.pendingOutboxCount(accountID: fixture.accountID) == 1)
+        let offlineFilled = try await fixture.reader.fillPassword(
+            recordIdentifier: offlineRecID,
+            serviceIdentifier: "offline.example.com",
+            user: "bob"
+        )
+        #expect(offlineFilled.password == "OfflinePassword!9")
     }
 
-    @Test("VaultReader.handleMemoryWarning clears inbox cache while keeping active unlocked session functional")
+    @Test("VaultReader.handleMemoryWarning releases SQLite handles while keeping active unlocked session functional")
     func handleMemoryWarningKeepsSessionUsable() async throws {
         let fixture = try await VaultReaderTestFixture(accountID: "acct-memwarn")
         defer { Task { await fixture.cleanup() } }
-        try await fixture.publishLease()
 
         try await fixture.insertLogin(
             id: "mw-1", name: "Memory Test", username: "alice", password: "SecretPassword!1",
@@ -105,11 +128,10 @@ struct OVS1ReaderTests {
         #expect(after.password == "SecretPassword!1")
     }
 
-    @Test("VaultReader.assertPasskey monotonically advances signCount across repeated assertions via Keychain inbox")
+    @Test("VaultReader.assertPasskey monotonically advances signCount across repeated assertions via SQLite Outbox")
     func assertPasskeyMonotonicSignCount() async throws {
         let fixture = try await VaultReaderTestFixture(accountID: "acct-sc-mono")
         defer { Task { await fixture.cleanup() } }
-        try await fixture.publishLease()
 
         let credID = Data("cred-monotonic-12345".utf8)
         let (passkey, _) = try VaultReaderTestFixture.makePasskey(
@@ -137,9 +159,13 @@ struct OVS1ReaderTests {
         )
         #expect(second.nextSignCount == 7)
 
-        let snap = try await fixture.eventInbox.drainSnapshot(accountID: fixture.accountID)
-        let scKey = AutoFillInboxSnapshot.signCountKey(cipherID: "cipher-sc-mono", credentialID: credID)
-        #expect(snap.passkeySignCounts[scKey] == 7)
-        #expect(snap.signCountEventIDsByKey[scKey]?.count == 1)
+        // Optimistic cipher in SQLite already holds counter == "7" AND outbox has pending updates
+        let storedCipher = try #require(try await fixture.store.cipher(accountID: fixture.accountID, id: "cipher-sc-mono"))
+        let detail = try await fixture.keyring.decryptDetail(
+            accountID: fixture.accountID,
+            record: CipherRecordInput(accountID: fixture.accountID, response: storedCipher)
+        )
+        #expect(detail.login?.passkeys.first?.counter == "7")
+        #expect(try await fixture.store.pendingOutboxMutations(accountID: fixture.accountID, entityType: .cipher).count == 2)
     }
 }

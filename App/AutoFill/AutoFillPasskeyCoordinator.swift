@@ -170,15 +170,16 @@ final class AutoFillPasskeyCoordinator {
     ) async -> ConditionalPasskeyOutcome {
         do {
             guard !Task.isCancelled else { return .cancelled(.failed) }
-            let accessState = await environment.makeAccessState()
-            let activeState = try await accessState.requireFillAuthorized()
+            guard let activeAccountID = await environment.activeAccountID() else {
+                return .cancelled(.failed)
+            }
             guard !Task.isCancelled else {
                 return .cancelled(.failed)
             }
 
             let ticketStore = await environment.makeConditionalTicketStore()
             let consumption = await ticketStore.claimMatching(
-                accountID: activeState.accountID,
+                accountID: activeAccountID,
                 rpID: input.normalizedRPID,
                 userName: input.userName,
                 excludedCredentialIDs: input.excludedCredentialIDs
@@ -224,7 +225,7 @@ final class AutoFillPasskeyCoordinator {
 
                 let staged = StagedPasskeyRegistration(
                     id: UUID().uuidString.lowercased(),
-                    accountID: activeState.accountID,
+                    accountID: activeAccountID,
                     cipherID: ticket.cipherID,
                     rpId: input.normalizedRPID,
                     rpName: input.normalizedRPID,
@@ -242,12 +243,12 @@ final class AutoFillPasskeyCoordinator {
                     return .cancelled(.failed)
                 }
 
-                // Durably stage in encrypted App Group inbox BEFORE returning attestationObject.
-                let inbox = try await environment.makeEventInbox()
-                try await inbox.append(.passkeyRegistered(staged))
+                // Durably stage in encrypted SQLite outbox BEFORE returning attestationObject.
+                let eventStore = try await environment.makeEventStore()
+                try await eventStore.append(.passkeyRegistered(staged))
 
                 let passkeyRecordID = CredentialRecordIdentifier.encode(
-                    accountID: activeState.accountID,
+                    accountID: activeAccountID,
                     cipherID: ticket.cipherID,
                     kind: .passkey,
                     serviceIdentifier: input.normalizedRPID,

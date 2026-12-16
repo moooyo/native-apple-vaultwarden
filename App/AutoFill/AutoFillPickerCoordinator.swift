@@ -197,7 +197,7 @@ final class AutoFillPickerCoordinator {
                 let retryAction: (() -> Void)?
                 if let readerError = error as? VaultReaderError {
                     switch readerError {
-                    case .locked, .biometricUnavailable, .leaseRevoked:
+                    case .locked, .userCanceled, .biometricUnavailable, .biometricInvalidated:
                         retryAction = { [weak self] in self?.retryPickerUnlock() }
                     default:
                         retryAction = nil

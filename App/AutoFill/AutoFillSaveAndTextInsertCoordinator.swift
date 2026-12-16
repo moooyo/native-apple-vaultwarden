@@ -165,8 +165,10 @@ final class AutoFillSaveAndTextInsertCoordinator {
         host.taskTracker.runBackground(priority: .userInitiated) {
             do {
                 guard !Task.isCancelled else { return }
-                let accessState = await env.makeAccessState()
-                let activeState = try await accessState.requireFillAuthorized()
+                guard let activeAccountID = await env.activeAccountID() else {
+                    await host.cancelRequest(withCode: .failed)
+                    return
+                }
                 guard !Task.isCancelled else {
                     await host.cancelRequest(withCode: .failed)
                     return
@@ -174,7 +176,7 @@ final class AutoFillSaveAndTextInsertCoordinator {
                 let normalizedHost = DomainNormalizer.normalizeDomain(input.serviceID)?.host ?? input.serviceID
                 let trimmedTitle = input.rawTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let entry = StagedPasswordSave(
-                    accountID: activeState.accountID,
+                    accountID: activeAccountID,
                     sessionID: input.sessionID,
                     state: .draft,
                     targetCipherID: nil,
@@ -183,9 +185,9 @@ final class AutoFillSaveAndTextInsertCoordinator {
                     username: input.username,
                     password: input.password
                 )
-                let inbox = try await env.makeEventInbox()
+                let eventStore = try await env.makeEventStore()
                 guard !Task.isCancelled else { return }
-                try await inbox.append(.passwordSaved(entry))
+                try await eventStore.append(.passwordSaved(entry))
                 guard !Task.isCancelled else { return }
                 await host.completeSavePasswordRequest()
             } catch {

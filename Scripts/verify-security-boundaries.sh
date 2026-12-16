@@ -78,15 +78,14 @@ if extra_mac:
 if missing_mac:
     fail(f"Config/Entitlements/OpenVault-macOS.entitlements: missing required entitlement(s): {', '.join(missing_mac)}")
 
-# 3. AutoFill extensions must NEVER hold network entitlements.
+# 3. Hybrid AutoFill extensions must NEVER listen as a server (outbound client allowed on macOS for direct Vaultwarden upload).
 for rel in [
     "Config/Entitlements/OpenVaultAutoFill-macOS.entitlements",
     "Config/Entitlements/OpenVaultAutoFill-iOS.entitlements",
 ]:
     data = load_plist(repo / rel)
-    for net_key in ("com.apple.security.network.client", "com.apple.security.network.server"):
-        if net_key in data:
-            fail(f"{rel}: AutoFill extension must not hold '{net_key}'")
+    if "com.apple.security.network.server" in data:
+        fail(f"{rel}: AutoFill extension must not hold 'com.apple.security.network.server'")
 
 # 4. Host macOS & iOS Info.plists must declare process-private Keychain access group & zero legacy XPC keys.
 for rel in [

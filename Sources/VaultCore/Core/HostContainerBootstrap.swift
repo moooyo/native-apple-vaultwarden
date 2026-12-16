@@ -67,11 +67,8 @@ public enum HostContainerBootstrap {
         let sessionTokenStore = KeychainSessionTokenStore(keychain: privateKeychain)
         let fileStore = try VaultSQLiteStore(rootDirectory: sharedGroupDirectory)
         let keyring = VaultKeyring()
-        let autoFillAccessState = AutoFillAccessStateStore(keychain: sharedKeychain)
-        let snapshotsDirectory = sharedGroupDirectory.appendingPathComponent("snapshots", isDirectory: true)
-        let snapshotStore = AutoFillSnapshotStore(directoryURL: snapshotsDirectory)
-        let inboxDirectory = sharedGroupDirectory.appendingPathComponent("inbox", isDirectory: true)
-        let eventInbox = AutoFillEventInbox(keychain: sharedKeychain, directoryURL: inboxDirectory)
+        let eventStore = AutoFillOutboxEventStore(keychain: sharedKeychain, store: fileStore)
+        let uploadGrantStore = AutoFillUploadGrantStore(keychain: sharedKeychain)
         let identityPublisher = SystemCredentialIdentityPublisher()
 
         let configuration = VaultSessionConfiguration(
@@ -90,9 +87,8 @@ public enum HostContainerBootstrap {
             keyring: keyring,
             keychain: sharedKeychain,
             sessionTokenStore: sessionTokenStore,
-            autoFillAccessState: autoFillAccessState,
-            snapshotStore: snapshotStore,
-            eventInbox: eventInbox,
+            eventStore: eventStore,
+            uploadGrantStore: uploadGrantStore,
             identityPublisher: identityPublisher,
             sshAgentManager: sshAgentManager,
             configuration: configuration

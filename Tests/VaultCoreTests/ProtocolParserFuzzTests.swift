@@ -182,58 +182,42 @@ struct ProtocolParserFuzzTests {
         }
     }
 
-    @Test("Fuzz single-file .ovsnap v4 binary files: mutated/corrupt files always fail closed without crashing")
-    func fuzzAutoFillSnapshotV4BinaryFiles() async throws {
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("openvault-ovsnap-fuzz-\(UUID().uuidString.lowercased())")
-        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-
-        let store = AutoFillSnapshotStore(directoryURL: tempDir)
+    @Test("Fuzz sealed SQLite display_index rows: mutated/corrupt AES-GCM blobs always fail closed without crashing")
+    func fuzzAutoFillDisplayIndexBlobs() async throws {
         let keyring = VaultKeyring()
         let userKey = try SymmetricCryptoKey.random()
         defer { userKey.erase() }
         _ = try await keyring.unlock(accountID: "acct-fuzz", userKey: userKey)
 
-        let buildInput = AutoFillSnapshotBuildInput(
-            accountID: "acct-fuzz",
-            recentCipherIDs: ["c-1"],
-            ciphers: [
-                AutoFillSnapshotCipher(
-                    id: "c-1",
-                    type: CipherType.login.rawValue,
-                    revisionDate: "2026-12-14T00:00:00Z",
-                    encName: try SymmetricCrypto.encrypt("Fuzz Login", using: userKey).stringValue
-                ),
-            ]
+        let keys = try await AutoFillDisplayIndex.deriveKeys(accountID: "acct-fuzz", keyring: keyring)
+        let record = AutoFillDisplayRecord(
+            id: "c-1",
+            type: CipherType.login.rawValue,
+            reprompt: 0,
+            revisionDate: "2026-12-17T00:00:00Z",
+            title: "Fuzz Login",
+            subtitle: "alice",
+            username: "alice",
+            uris: [],
+            domains: ["example.com"],
+            hasPassword: true,
+            hasTOTP: false,
+            passkeys: []
         )
-
-        try await store.publish(buildInput, keyring: keyring)
-
-        let snapPath = AutoFillSnapshotStore.snapshotURL(in: tempDir, accountID: "acct-fuzz")
-        let validSnapBytes = try Data(contentsOf: snapPath)
+        let (validRow, _) = try AutoFillDisplayIndex.seal(record: record, accountID: "acct-fuzz", keys: keys)
+        #expect(AutoFillDisplayIndex.open(row: validRow, accountID: "acct-fuzz", keys: keys) == record)
 
         var mutator = FuzzMutator(seed: 0xF008_0008)
-
-        // Mutate the on-disk `OVS1` file 100 times (header + sealed index + random mutations): MUST fail closed cleanly.
         for i in 0..<100 {
-            var corrupted = validSnapBytes
-            if i < 64 && i < corrupted.count {
+            var corrupted = validRow.encIndexBlob
+            if i < corrupted.count {
                 corrupted[i] ^= 0x01
             } else {
-                corrupted = mutator.mutateBytes([validSnapBytes, Data("OVS1".utf8)], maxLength: validSnapBytes.count + 64)
+                corrupted = mutator.mutateBytes([validRow.encIndexBlob], maxLength: validRow.encIndexBlob.count + 64)
             }
-            if corrupted == validSnapBytes { continue }
-            try corrupted.write(to: snapPath, options: .atomic)
-            await #expect(throws: (any Error).self) {
-                let reader = try await store.openSnapshot(accountID: "acct-fuzz", keyring: keyring)
-                defer { Task { await reader.close() } }
-                guard let blob = try await reader.loadCipher(id: "c-1"),
-                      let rec = blob.toRecordInput(accountID: "acct-fuzz") else {
-                    throw SecurityBridgeError.invalidHandoffEnvelope
-                }
-                _ = try await keyring.decryptDetail(accountID: "acct-fuzz", record: rec)
-            }
+            if corrupted == validRow.encIndexBlob { continue }
+            let row = SealedDisplayIndexRow(cipherID: "c-1", kindFlags: validRow.kindFlags, encIndexBlob: corrupted)
+            #expect(AutoFillDisplayIndex.open(row: row, accountID: "acct-fuzz", keys: keys) == nil)
         }
     }
 }

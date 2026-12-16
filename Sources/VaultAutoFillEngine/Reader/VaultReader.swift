@@ -1,53 +1,60 @@
+import CryptoKit
 import Foundation
 import VaultPrimitives
+import VaultStorage
 
-/// Least-privilege, zero-SQLite, zero-network AutoFill reader designed for the strict
-/// iOS/macOS Credential Provider Extension memory budget.
+/// Hybrid SQLite-backed AutoFill reader & writer designed for the iOS/macOS Credential Provider
+/// Extension memory budget.
 ///
-/// Reads single-sealed `OVS2` snapshots encrypted under a `UserKey`-derived HKDF key,
-/// decrypts passwords/TOTP/FIDO2 private keys strictly just-in-time for a single chosen
-/// item, and merges pending encrypted App Group `AutoFillEventInbox` entries.
+/// - **Read path**: 100% local SQLite `display_index` (O(1) keyed HMAC token JOINs) + O(1) single-row
+///   `SELECT enc_json FROM ciphers WHERE cipher_id = ?`. Zero full-vault deserialization.
+/// - **Write path**: Atomically commits optimistic E2EE ciphers + sealed `display_index` +
+///   `outbox_mutations` in one SQLite transaction, attempts an optional bounded direct Vaultwarden
+///   upload when online, and falls back seamlessly to the queued SQLite Outbox when offline.
+/// - **Lifecycle**: Explicitly closes the SQLite handle on `lock()` to prevent iOS `0xdead10cc`.
 public actor VaultReader {
     static let maximumSearchLimit = 500
     static let recentLookupLimit = 100
+    static let outboxHKDFInfo = "OpenVault.Outbox.v1"
 
-    let snapshotStore: AutoFillSnapshotStore
+    let store: VaultSQLiteStore
     let keyring: VaultKeyring
     private let keychain: KeychainBridge
-    let accessState: AutoFillAccessStateStore
-    let eventInbox: AutoFillEventInbox
+    let eventStore: AutoFillOutboxEventStore
+    let directUploader: (any AutoFillDirectUploader)?
 
     private var unlockedAccountID: String?
-    private var activeSnapshot: AutoFillSnapshotReader?
+    private var activeDisplayKeys: AutoFillDisplayIndex.DerivedKeys?
     private var activeEquivalentDomains: EquivalentDomainMatcher = EquivalentDomainMatcher(equivalentDomains: [])
+    private var cachedRecentRank: [String: Int] = [:]
     private var cachedInboxSnapshot: AutoFillInboxSnapshot?
     private var cachedInboxAccountID: String?
     private var inFlightUnlock: (targetAccountID: String?, task: Task<String, Error>)?
 
     public init(
-        snapshotStore: AutoFillSnapshotStore,
+        store: VaultSQLiteStore,
         keyring: VaultKeyring = VaultKeyring(),
         keychain: KeychainBridge,
-        accessState: AutoFillAccessStateStore,
-        eventInbox: AutoFillEventInbox
+        eventStore: AutoFillOutboxEventStore? = nil,
+        directUploader: (any AutoFillDirectUploader)? = nil
     ) {
-        self.snapshotStore = snapshotStore
+        self.store = store
         self.keyring = keyring
         self.keychain = keychain
-        self.accessState = accessState
-        self.eventInbox = eventInbox
+        self.eventStore = eventStore ?? AutoFillOutboxEventStore(keychain: keychain, store: store)
+        self.directUploader = directUploader
     }
 
     public var activeAccountID: String? { unlockedAccountID }
 
     public var isUnlocked: Bool {
         get async {
-            guard let accountID = unlockedAccountID, activeSnapshot != nil else { return false }
+            guard let accountID = unlockedAccountID, activeDisplayKeys != nil else { return false }
             return await keyring.isUnlocked(accountID: accountID)
         }
     }
 
-    // MARK: - Unlock & Lifecycle
+    // MARK: - Unlock & Lifecycle (Single Biometric Policy)
 
     /// Single-flight biometric unlock coalescing concurrent callers targeting the same account.
     @discardableResult
@@ -58,7 +65,7 @@ public actor VaultReader {
         try Task.checkCancellation()
 
         if let accountID = unlockedAccountID,
-           activeSnapshot != nil,
+           activeDisplayKeys != nil,
            await keyring.isUnlocked(accountID: accountID),
            targetAccountID == nil || accountID == targetAccountID {
             return accountID
@@ -80,8 +87,8 @@ public actor VaultReader {
         return try await task.value
     }
 
-    /// Evaluates `AutoFillAccessStateStore`, unwraps `UserKey` via Secure Enclave biometrics,
-    /// unlocks `VaultKeyring`, and opens the account's `OVS2` snapshot.
+    /// Resolves the target/active account from SQLite, unwraps `UserKey` via Secure Enclave
+    /// biometrics, unlocks `VaultKeyring`, and derives per-row `display_index` keys.
     @discardableResult
     public func unlockWithBiometrics(
         reason: String,
@@ -89,18 +96,25 @@ public actor VaultReader {
     ) async throws -> String {
         try Task.checkCancellation()
 
-        let authorizedState: AutoFillAccessState
-        do {
-            authorizedState = try await accessState.requireFillAuthorized(expectedAccountID: targetAccountID)
-        } catch {
-            await lock()
-            throw VaultReaderError.leaseRevoked
+        let resolvedAccountID: String
+        if let explicit = targetAccountID, !explicit.isEmpty {
+            resolvedAccountID = explicit
+        } else {
+            let activeID = (try? await store.activeAccountID()) ?? nil
+            guard let id = activeID, !id.isEmpty else {
+                await lock()
+                throw VaultReaderError.biometricUnavailable
+            }
+            resolvedAccountID = id
         }
-        let accountID = authorizedState.accountID
 
         let userKey: SymmetricCryptoKey
         do {
-            userKey = try await keychain.unlockWithBiometrics(reason: reason, accountID: accountID)
+            userKey = try await keychain.unlockWithBiometrics(reason: reason, accountID: resolvedAccountID)
+        } catch SecurityBridgeError.userCanceled {
+            throw VaultReaderError.userCanceled
+        } catch SecurityBridgeError.biometricInvalidated {
+            throw VaultReaderError.biometricInvalidated
         } catch {
             throw VaultReaderError.biometricUnavailable
         }
@@ -108,86 +122,112 @@ public actor VaultReader {
 
         guard !Task.isCancelled else { throw CancellationError() }
 
-        // Re-check authorization after biometric prompt in case the host locked or signed out.
-        do {
-            _ = try await accessState.requireFillAuthorized(expectedAccountID: accountID)
-        } catch {
-            await lock()
-            throw VaultReaderError.leaseRevoked
-        }
-
-        if let previous = activeSnapshot {
-            await previous.close()
-            activeSnapshot = nil
-        }
         await keyring.lockAll()
         invalidateInboxCache()
 
         do {
-            _ = try await keyring.unlock(accountID: accountID, userKey: userKey)
+            _ = try await keyring.unlock(accountID: resolvedAccountID, userKey: userKey)
         } catch {
             await lock()
             throw VaultReaderError.biometricUnavailable
         }
 
-        let snapshot: AutoFillSnapshotReader
+        let displayKeys: AutoFillDisplayIndex.DerivedKeys
         do {
-            snapshot = try await snapshotStore.openSnapshot(accountID: accountID, keyring: keyring)
-        } catch SecurityBridgeError.unsupportedSnapshotVersion {
-            await lock()
-            throw VaultReaderError.snapshotUpgradeRequired
-        } catch SecurityBridgeError.notFound {
-            await lock()
-            throw VaultReaderError.storageError("AutoFill snapshot not found.")
+            displayKeys = try await AutoFillDisplayIndex.deriveKeys(accountID: resolvedAccountID, keyring: keyring)
         } catch {
             await lock()
-            throw VaultReaderError.storageError(LogRedaction.redact(String(describing: error)))
+            throw VaultReaderError.biometricUnavailable
         }
 
         guard !Task.isCancelled else {
-            await snapshot.close()
             await lock()
             throw CancellationError()
         }
 
-        activeSnapshot = snapshot
-        activeEquivalentDomains = EquivalentDomainMatcher(equivalentDomains: snapshot.equivalentDomains)
-        unlockedAccountID = accountID
-        return accountID
+        let syncMeta = (try? await store.loadSyncMetadata(accountID: resolvedAccountID))
+            ?? (syncState: VaultSyncState(), equivalentDomains: [])
+        let localState = (try? await store.loadLocalState(accountID: resolvedAccountID)) ?? AccountLocalState()
+        let recentIDs = localState.recentUse
+            .sorted { $0.value > $1.value }
+            .prefix(Self.recentLookupLimit)
+            .map(\.key)
+
+        activeDisplayKeys = displayKeys
+        activeEquivalentDomains = EquivalentDomainMatcher(equivalentDomains: syncMeta.equivalentDomains)
+        cachedRecentRank = Dictionary(uniqueKeysWithValues: recentIDs.enumerated().map { ($1, $0) })
+        unlockedAccountID = resolvedAccountID
+        return resolvedAccountID
     }
 
-    /// Closes the snapshot file descriptor, wipes `VaultKeyring`, and clears session state.
+    /// Wipes `VaultKeyring`, clears cached metadata, and explicitly closes the SQLite connection
+    /// so iOS never terminates the extension with `0xdead10cc`.
     public func lock() async {
         inFlightUnlock?.task.cancel()
         inFlightUnlock = nil
-        if let snapshot = activeSnapshot {
-            await snapshot.close()
-        }
-        activeSnapshot = nil
+        activeDisplayKeys = nil
         activeEquivalentDomains = EquivalentDomainMatcher(equivalentDomains: [])
+        cachedRecentRank = [:]
         invalidateInboxCache()
         unlockedAccountID = nil
         await keyring.lockAll()
+        await store.closeConnection()
     }
 
-    /// Clears cached inbox state on OS memory pressure.
-    public func handleMemoryWarning() {
+    /// Clears cached inbox state on OS memory pressure and releases idle SQLite handles.
+    public func handleMemoryWarning() async {
         invalidateInboxCache()
+        await store.closeConnection()
     }
 
     // MARK: - Internal Helpers
 
     func equivalentDomainMatcher() -> EquivalentDomainMatcher { activeEquivalentDomains }
+    func recentRankByCipherID() -> [String: Int] { cachedRecentRank }
 
-    func requireActiveSession() async throws -> (accountID: String, snapshot: AutoFillSnapshotReader) {
-        guard let accountID = unlockedAccountID, let snapshot = activeSnapshot else {
+    func requireActiveSession() async throws -> (accountID: String, keys: AutoFillDisplayIndex.DerivedKeys) {
+        guard let accountID = unlockedAccountID, let keys = activeDisplayKeys else {
             throw VaultReaderError.locked
         }
         guard await keyring.isUnlocked(accountID: accountID) else {
             await lock()
             throw VaultReaderError.locked
         }
-        return (accountID, snapshot)
+        return (accountID, keys)
+    }
+
+    func openDisplayRecord(
+        cipherID: String,
+        accountID: String,
+        keys: AutoFillDisplayIndex.DerivedKeys
+    ) async throws -> AutoFillDisplayRecord? {
+        guard let row = try await store.displayIndexRow(cipherID: cipherID, accountID: accountID) else {
+            return nil
+        }
+        return AutoFillDisplayIndex.open(row: row, accountID: accountID, keys: keys)
+    }
+
+    func lookupDisplayRecords(
+        accountID: String,
+        tokenKind: DisplayIndexTokenKind,
+        tokenHash: Data,
+        keys: AutoFillDisplayIndex.DerivedKeys
+    ) async throws -> [AutoFillDisplayRecord] {
+        let rows = try await store.lookupDisplayIndexRows(
+            accountID: accountID,
+            tokenKind: tokenKind,
+            tokenHash: tokenHash
+        )
+        return rows.compactMap { AutoFillDisplayIndex.open(row: $0, accountID: accountID, keys: keys) }
+    }
+
+    func allDisplayRecords(
+        accountID: String,
+        requiredKindMask: Int = 0,
+        keys: AutoFillDisplayIndex.DerivedKeys
+    ) async throws -> [AutoFillDisplayRecord] {
+        let rows = try await store.allDisplayIndexRows(accountID: accountID, requiredKindMask: requiredKindMask)
+        return rows.compactMap { AutoFillDisplayIndex.open(row: $0, accountID: accountID, keys: keys) }
     }
 
     func cachedPendingInboxSnapshot(
@@ -201,7 +241,7 @@ public actor VaultReader {
         }
         let fresh: AutoFillInboxSnapshot
         do {
-            fresh = try await eventInbox.inspectPendingSnapshot(accountID: accountID)
+            fresh = try await eventStore.inspectPendingSnapshot(accountID: accountID)
         } catch {
             throw VaultReaderError.storageError(LogRedaction.redact(String(describing: error)))
         }
@@ -213,5 +253,55 @@ public actor VaultReader {
     func invalidateInboxCache() {
         cachedInboxSnapshot = nil
         cachedInboxAccountID = nil
+    }
+
+    /// Seals a `CipherRequest` with AES-256-GCM using the exact same `OpenVault.Outbox.v1`
+    /// key and AAD used by `VaultSession+Outbox` so the host drains AutoFill offline mutations natively.
+    func sealOutboxCipherRequest(_ request: CipherRequest, accountID: String) async throws -> Data {
+        let keyBuf = try await keyring.derivePurposeKey(accountID: accountID, info: Self.outboxHKDFInfo)
+        defer { keyBuf.erase() }
+        let symKey = try keyBuf.withLiveBytes { SymmetricKey(data: $0) }
+        let plaintext = try BitwardenJSON.encoder().encode(request)
+        let aad = Data("OpenVault.Outbox.v1:\(accountID)".utf8)
+        let sealed = try AES.GCM.seal(plaintext, using: symKey, authenticating: aad)
+        guard let combined = sealed.combined else {
+            throw VaultReaderError.storageError("Failed to seal outbox cipher request.")
+        }
+        return combined
+    }
+
+    static func makeOptimisticCipherResponse(
+        id: String,
+        request: CipherRequest,
+        revisionDate: Date,
+        creationDate: Date? = nil,
+        attachments: [AttachmentModel]? = nil
+    ) -> CipherResponse {
+        CipherResponse(
+            id: id,
+            organizationId: nil,
+            folderId: request.folderId,
+            type: request.type,
+            name: request.name,
+            notes: request.notes,
+            favorite: request.favorite,
+            reprompt: request.reprompt,
+            edit: true,
+            viewPassword: true,
+            login: request.login,
+            card: request.card,
+            identity: request.identity,
+            secureNote: request.secureNote,
+            sshKey: request.sshKey,
+            fields: request.fields,
+            attachments: attachments,
+            collectionIds: nil,
+            passwordHistory: request.passwordHistory,
+            key: request.key,
+            revisionDate: revisionDate,
+            creationDate: creationDate,
+            deletedDate: nil,
+            archivedDate: nil
+        )
     }
 }

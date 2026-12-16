@@ -955,21 +955,28 @@ struct VaultKeyringCipherAndBatchTests {
             ("c-ssh", ssh),
         ]
         var records: [CipherRecordInput] = []
-        var snapshotCiphers: [AutoFillSnapshotCipher] = []
+        var cipherResponses: [CipherResponse] = []
         for (id, plain) in pairs {
             let enc = try await keyring.encryptCipher(accountID: "acct-single-pass", plaintext: plain)
             let rec = try Self.makeRecord(id: id, accountID: "acct-single-pass", plaintext: plain, encrypted: enc)
             records.append(rec)
-            snapshotCiphers.append(
-                AutoFillSnapshotCipher(
+            cipherResponses.append(
+                CipherResponse(
                     id: id,
-                    type: plain.type.rawValue,
+                    type: plain.type,
+                    name: enc.encName,
+                    notes: enc.encNotes,
                     reprompt: plain.reprompt,
-                    revisionDate: BitwardenJSON.formatISO8601Date(rec.revisionDate),
-                    encName: enc.encName.stringValue,
-                    encNotes: enc.encNotes?.stringValue,
-                    encBlob: try enc.payload.encodedJSON(),
-                    encCipherKey: enc.encCipherKey?.stringValue
+                    login: enc.payload.login,
+                    card: enc.payload.card,
+                    identity: enc.payload.identity,
+                    secureNote: enc.payload.secureNote,
+                    sshKey: enc.payload.sshKey,
+                    fields: enc.payload.fields,
+                    attachments: enc.payload.attachments,
+                    passwordHistory: enc.payload.passwordHistory,
+                    key: enc.encCipherKey,
+                    revisionDate: rec.revisionDate
                 )
             )
         }
@@ -992,40 +999,38 @@ struct VaultKeyringCipherAndBatchTests {
         // SSH keys are excluded from AutoFill display inputs
         #expect(Set(unified.autoFillDisplayInputs.keys) == Set(["c-login", "c-card", "c-identity", "c-note"]))
 
-        // Verify precomputed OVS1 snapshot matches fallback decryptDetail path field-for-field
+        // Verify precomputed SQLite display_index matches fallback decryptDetail path field-for-field
         let tmpDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ov-single-pass-snap-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("ov-single-pass-idx-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmpDir) }
 
-        let dirPre = tmpDir.appendingPathComponent("pre", isDirectory: true)
-        let dirFallback = tmpDir.appendingPathComponent("fallback", isDirectory: true)
-        let storePre = AutoFillSnapshotStore(directoryURL: dirPre)
-        let storeFallback = AutoFillSnapshotStore(directoryURL: dirFallback)
+        let storePre = try VaultSQLiteStore(rootDirectory: tmpDir.appendingPathComponent("pre", isDirectory: true))
+        let storeFallback = try VaultSQLiteStore(rootDirectory: tmpDir.appendingPathComponent("fallback", isDirectory: true))
 
-        let now = Date(timeIntervalSince1970: 1_750_000_000)
-        try await storePre.publish(
-            AutoFillSnapshotBuildInput(
-                accountID: "acct-single-pass",
-                ciphers: snapshotCiphers,
-                precomputedDisplays: unified.autoFillDisplayInputs,
-                publishedAt: now
-            ),
+        try await AutoFillDisplayIndex.publishAll(
+            accountID: "acct-single-pass",
+            ciphers: cipherResponses,
+            precomputedDisplays: unified.autoFillDisplayInputs,
+            store: storePre,
             keyring: keyring
         )
-        try await storeFallback.publish(
-            AutoFillSnapshotBuildInput(
-                accountID: "acct-single-pass",
-                ciphers: snapshotCiphers,
-                publishedAt: now
-            ),
+        try await AutoFillDisplayIndex.publishAll(
+            accountID: "acct-single-pass",
+            ciphers: cipherResponses,
+            store: storeFallback,
             keyring: keyring
         )
 
-        let readerPre = try await storePre.openSnapshot(accountID: "acct-single-pass", keyring: keyring)
-        let readerFallback = try await storeFallback.openSnapshot(accountID: "acct-single-pass", keyring: keyring)
-        #expect(await readerPre.allRecords() == readerFallback.allRecords())
-        await readerPre.close()
-        await readerFallback.close()
+        let keys = try await AutoFillDisplayIndex.deriveKeys(accountID: "acct-single-pass", keyring: keyring)
+        let rowsPre = try await storePre.allDisplayIndexRows(accountID: "acct-single-pass")
+            .compactMap { AutoFillDisplayIndex.open(row: $0, accountID: "acct-single-pass", keys: keys) }
+            .sorted { $0.id < $1.id }
+        let rowsFallback = try await storeFallback.allDisplayIndexRows(accountID: "acct-single-pass")
+            .compactMap { AutoFillDisplayIndex.open(row: $0, accountID: "acct-single-pass", keys: keys) }
+            .sorted { $0.id < $1.id }
+        #expect(rowsPre == rowsFallback)
+        await storePre.closeConnection()
+        await storeFallback.closeConnection()
     }
 }

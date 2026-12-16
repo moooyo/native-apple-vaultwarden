@@ -204,14 +204,6 @@ public struct SettingsScreen: View {
     private func autoFillSection(settingsModel: SettingsViewModel) -> some View {
         @Bindable var settingsModel = settingsModel
         return Section {
-            Toggle(isOn: Binding(
-                get: { settingsModel.autoFillIndependentBiometric },
-                set: { enabled in Task { _ = try? await settingsModel.setAutoFillIndependentBiometric(enabled) } }
-            )) {
-                Text("Unlock AutoFill Independently with Biometrics", bundle: .module)
-            }
-            .disabled(!settingsModel.biometricEnabled || settingsModel.isUpdatingAutoFillAccessMode)
-
             Toggle(isOn: $settingsModel.copyCodeAfterFill) {
                 Text("Copy Verification Code After AutoFill", bundle: .module)
             }

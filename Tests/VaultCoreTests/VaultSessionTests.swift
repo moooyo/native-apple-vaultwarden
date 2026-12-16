@@ -381,20 +381,11 @@ struct VaultSessionTests {
             secureEnclave: se
         )
         let tokenStore = KeychainSessionTokenStore(keychain: privateKeychain)
-        let accessState = AutoFillAccessStateStore(keychain: sharedKeychain)
-        let snapshotStore = AutoFillSnapshotStore(directoryURL: rootDir.appendingPathComponent("snapshots", isDirectory: true))
-        let inbox = AutoFillEventInbox(
-            keychain: sharedKeychain,
-            directoryURL: rootDir.appendingPathComponent("inbox", isDirectory: true)
-        )
         return VaultSession(
             fileStore: store,
             keyring: VaultKeyring(),
             keychain: sharedKeychain,
             sessionTokenStore: tokenStore,
-            autoFillAccessState: accessState,
-            snapshotStore: snapshotStore,
-            eventInbox: inbox,
             identityPublisher: NoopCredentialIdentityPublisher(),
             configuration: VaultSessionConfiguration(
                 urlSessionConfiguration: SessionStubURLProtocol.makeConfig(),
@@ -604,8 +595,7 @@ struct VaultSessionTests {
         let session = try makeSession(rootDir: root)
         _ = try await session.signIn(serverURL: "https://\(server.host)", email: server.email, masterPassword: server.password)
 
-        let maybeInbox = await session.eventInbox
-        let inbox = try #require(maybeInbox)
+        let inbox = await session.eventStore
         let credID = Data([0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88])
         let staged = StagedPasskeyRegistration(
             id: "staged-pk-1",
@@ -650,9 +640,9 @@ struct VaultSessionTests {
         let pendingAfter = await session.pendingHandoffStatus()
         #expect(pendingAfter.totalPendingCount == 0)
 
-        // Verify autoFillSnapshotPublishedAt was not clobbered by stale local-state writes
+        // Verify autoFillIndexPublishedAt was not clobbered by stale local-state writes
         let localState = try await session.fileStore.loadLocalState(accountID: server.accountID)
-        #expect(localState.autoFillSnapshotPublishedAt != nil)
+        #expect(localState.autoFillIndexPublishedAt != nil)
         #expect(localState.passkeyImportReceipts[staged.id] != nil)
     }
 
@@ -756,10 +746,7 @@ struct VaultSessionTests {
         }
 
         // Unconfirmed .draft password saves must NOT inflate pendingHandoffStatus()
-        guard let inbox = await session.eventInbox else {
-            Issue.record("Expected configured eventInbox")
-            return
-        }
+        let inbox = await session.eventStore
         let draftSave = StagedPasswordSave(
             accountID: server.accountID,
             sessionID: "draft-sess-1",

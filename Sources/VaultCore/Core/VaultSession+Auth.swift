@@ -320,16 +320,21 @@ extension VaultSession {
         activeAccountID = stored.id
         unlockedAccountID = stored.id
 
+        let grant = AccessGrant(token: tokenResponse.accessToken, expiresIn: TimeInterval(tokenResponse.expiresIn))
         await authMiddleware.installGrant(
             accountID: stored.id,
             generation: activeGen,
-            grant: AccessGrant(token: tokenResponse.accessToken, expiresIn: TimeInterval(tokenResponse.expiresIn))
+            grant: grant
+        )
+        await publishAutoFillUploadGrant(
+            account: stored,
+            token: tokenResponse.accessToken,
+            expiresIn: TimeInterval(tokenResponse.expiresIn)
         )
 
         // Sync personal vault immediately after sign-in; only run fallback index/projection
         // rebuild if the initial sync failed or skipped rebuilding.
         let initialSyncOutcome = try? await sync(forceFullSync: true)
-        await syncAutoFillAccessState(accountID: stored.id, isUnlocked: true)
         if initialSyncOutcome == nil || initialSyncOutcome?.skippedUnchanged == true {
             try? await rebuildInMemoryIndex(accountID: stored.id, expectedGeneration: activeGen)
             await refreshDerivedProjections(accountID: stored.id, expectedGeneration: activeGen)
@@ -448,7 +453,6 @@ extension VaultSession {
 
         await authMiddleware.registerSession(accountID: account.id, generation: activeGen)
         try await rebuildInMemoryIndex(accountID: account.id, expectedGeneration: activeGen)
-        await syncAutoFillAccessState(accountID: account.id, isUnlocked: true)
         await refreshDerivedProjections(accountID: account.id, expectedGeneration: activeGen)
         restartBackgroundSyncLoop()
         emit(.sessionChanged)
@@ -464,7 +468,6 @@ extension VaultSession {
     }
 
     public func lockAll() async {
-        let previousAccountID = unlockedAccountID
         generation &+= 1
         unlockedAccountID = nil
         stopBackgroundSyncLoop()
@@ -473,9 +476,6 @@ extension VaultSession {
         clearInMemoryVaultState()
         await fileStore.evictMemoryCaches()
         await sshController.clearApprovals()
-        if let previousAccountID {
-            await syncAutoFillAccessState(accountID: previousAccountID, isUnlocked: false)
-        }
         emit(.sessionChanged)
     }
 
@@ -489,13 +489,10 @@ extension VaultSession {
         invalidateAPIClient(accountID: accountID)
         await authMiddleware.revoke(accountID: accountID)
         await sessionTokenStore.clearAccount(accountID: accountID)
+        await uploadGrantStore.clear(accountID: accountID)
         await keychain.disableBiometricUnlock(accountID: accountID)
         await ConditionalPasskeyUpgradeTicketStore(keychain: keychain).clear(accountID: accountID)
-        await snapshotStore?.deleteSnapshot(accountID: accountID)
-        await eventInbox?.clearAccount(accountID: accountID)
-        if let activeState = try? await autoFillAccessState?.currentState(), activeState.accountID == accountID {
-            await autoFillAccessState?.clear()
-        }
+        await eventStore.purgeAccount(accountID: accountID)
         if wasActive {
             await identityPublisher.removeAll()
         }
@@ -564,44 +561,16 @@ extension VaultSession {
         return await buildAccountInfo(for: account, activeID: activeAccountID)
     }
 
-    @discardableResult
-    public func configureAutoFillAccess(mode: AutoFillAccessMode) async throws -> AccountInfo {
-        let (account, expectedGen) = try await requireUnlockedAccount()
-
-        // Both activeAppSession and independentBiometric use Secure Enclave biometric UserKey wrapping
-        // inside the shared Keychain so the AutoFill extension can unwrap the OVS2 snapshot key.
-        if !(await keychain.isBiometricUnlockEnabled(accountID: account.id)) {
-            let exported = try await keyring.exportUserKeyForWrapping(accountID: account.id)
-            defer { exported.erase() }
-            do {
-                try await keychain.enableBiometricUnlock(userKey: exported, accountID: account.id)
-            } catch {
-                throw VaultCoreError.map(error)
-            }
-        }
-
-        try await fileStore.mutateLocalState(accountID: account.id) { state in
-            state.autoFillAccessMode = mode
-        }
-
-        await syncAutoFillAccessState(accountID: account.id, isUnlocked: true)
-        await refreshDerivedProjections(accountID: account.id, expectedGeneration: expectedGen)
-        emit(.sessionChanged)
-        return await buildAccountInfo(for: account, activeID: activeAccountID)
-    }
-
-    func syncAutoFillAccessState(accountID: String, isUnlocked: Bool) async {
-        guard let autoFillAccessState else { return }
-        let localState = (try? await fileStore.loadLocalState(accountID: accountID)) ?? AccountLocalState()
-        if isUnlocked {
-            _ = try? await autoFillAccessState.publish(
-                accountID: accountID,
-                mode: localState.autoFillAccessMode,
-                hostUnlocked: true
-            )
-        } else {
-            await autoFillAccessState.markHostLocked(accountID: accountID)
-        }
+    func publishAutoFillUploadGrant(account: StoredAccount, token: String, expiresIn: TimeInterval) async {
+        guard let client = try? await apiClient(for: account) else { return }
+        await uploadGrantStore.publish(
+            AutoFillUploadGrant(
+                apiBaseURL: client.environment.apiBaseURL,
+                accessToken: token,
+                expiresAt: Date().addingTimeInterval(expiresIn)
+            ),
+            accountID: account.id
+        )
     }
 
     // MARK: - Homelab Custom Headers
@@ -671,7 +640,13 @@ extension VaultSession {
                 }
                 emit(.sessionChanged)
             }
-            return AccessGrant(token: token.accessToken, expiresIn: TimeInterval(token.expiresIn))
+            let grant = AccessGrant(token: token.accessToken, expiresIn: TimeInterval(token.expiresIn))
+            await publishAutoFillUploadGrant(
+                account: account,
+                token: token.accessToken,
+                expiresIn: TimeInterval(token.expiresIn)
+            )
+            return grant
         } catch let error as NetworkingError {
             if case .unauthorized = error {
                 _ = try? await fileStore.mutateAccount(id: account.id) { stored in

@@ -11,7 +11,7 @@ extension VaultSession {
 
     public func pendingOutboxCount() async -> Int {
         guard let accountID = await currentActiveAccountID() else { return 0 }
-        return (try? await fileStore.pendingOutboxCount(accountID: accountID)) ?? 0
+        return (try? await fileStore.pendingOutboxMutations(accountID: accountID, entityType: .cipher).count) ?? 0
     }
 
     // MARK: - Offline Optimistic Enqueue
@@ -115,7 +115,7 @@ extension VaultSession {
     @discardableResult
     public func drainOutbox() async throws -> Int {
         let (account, expectedGen) = try await requireUnlockedAccount()
-        let pending = try await fileStore.pendingOutboxMutations(accountID: account.id)
+        let pending = try await fileStore.pendingOutboxMutations(accountID: account.id, entityType: .cipher)
         guard !pending.isEmpty else { return 0 }
 
         let client = try await apiClient(for: account)

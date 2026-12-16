@@ -5,63 +5,54 @@ import VaultPrimitives
 
 @Suite("Phase 3 Strictly Streaming VaultReader 2,500-Item Snapshot Tests")
 struct Phase3StreamingReaderMemoryTests {
-    @Test("2,500-item multi-page .ovsnap streams bounded Top-K searchCandidates and textInsertableItems via forEachCipherPage")
+    @Test("2,500-item SQLite display_index serves bounded Top-K searchCandidates and textInsertableItems")
     func streamingBoundedTopKAcross2500Items() async throws {
         let fixture = try await VaultReaderTestFixture(accountID: "acct-stream-2500")
         defer { Task { await fixture.cleanup() } }
-        try await fixture.publishLease()
 
         let baseTime = Date(timeIntervalSince1970: 1_767_225_600)
 
-        // Reuse pre-encrypted filler username/password ciphertexts so building 2,500 authentic
-        // encrypted records remains fast while still producing realistic multi-page `.ovsnap` sizes.
         let fillerUser = try SymmetricCrypto.encrypt("filler@example.com", using: fixture.userKey)
         let fillerPass = try SymmetricCrypto.encrypt(
             "filler-secret-\(String(repeating: "p", count: 120))",
             using: fixture.userKey
         )
-        let fillerBlob = try CipherPayload(
-            login: LoginModel(username: fillerUser, password: fillerPass, totp: nil, uris: nil, fido2Credentials: nil)
-        ).encodedJSON()
-        let fillerName = try SymmetricCrypto.encrypt("Ordinary Filler Account", using: fixture.userKey).stringValue
+        let fillerLogin = LoginModel(username: fillerUser, password: fillerPass, totp: nil, uris: nil, fido2Credentials: nil)
+        let fillerName = try SymmetricCrypto.encrypt("Ordinary Filler Account", using: fixture.userKey)
 
         let targetLoginIndices: Set<Int> = [5, 620, 1_240, 1_880, 2_490]
-        var rows: [AutoFillSnapshotCipher] = []
+        var rows: [CipherResponse] = []
         rows.reserveCapacity(2_500)
 
         for index in 0..<2_495 {
             let id = String(format: "login-%04d", index)
-            let rev = BitwardenJSON.formatISO8601Date(baseTime.addingTimeInterval(TimeInterval(index)))
+            let rev = baseTime.addingTimeInterval(TimeInterval(index))
             if targetLoginIndices.contains(index) {
                 let title = String(format: "Zircon Service %04d", index)
                 let encName = try SymmetricCrypto.encrypt(title, using: fixture.userKey)
                 let encUser = try SymmetricCrypto.encrypt("zircon\(index)@example.org", using: fixture.userKey)
-                let payload = CipherPayload(
-                    login: LoginModel(username: encUser, password: fillerPass, totp: nil, uris: nil, fido2Credentials: nil)
-                )
                 rows.append(
-                    AutoFillSnapshotCipher(
+                    CipherResponse(
                         id: id,
-                        type: CipherType.login.rawValue,
-                        revisionDate: rev,
-                        encName: encName.stringValue,
-                        encBlob: try payload.encodedJSON()
+                        type: .login,
+                        name: encName,
+                        login: LoginModel(username: encUser, password: fillerPass, totp: nil, uris: nil, fido2Credentials: nil),
+                        revisionDate: rev
                     )
                 )
             } else {
                 rows.append(
-                    AutoFillSnapshotCipher(
+                    CipherResponse(
                         id: id,
-                        type: CipherType.login.rawValue,
-                        revisionDate: rev,
-                        encName: fillerName,
-                        encBlob: fillerBlob
+                        type: .login,
+                        name: fillerName,
+                        login: fillerLogin,
+                        revisionDate: rev
                     )
                 )
             }
         }
 
-        // Add 5 card items (3 matching "Zircon") to reach exactly 2,500 active items.
         let cardConfigs: [(id: String, title: String, brand: String, holder: String)] = [
             ("card-0001", "Zircon Card Alpha", "Visa", "Alice Alpha"),
             ("card-0002", "Zircon Card Beta", "Mastercard", "Alice Beta"),
@@ -73,39 +64,30 @@ struct Phase3StreamingReaderMemoryTests {
             let encCardName = try SymmetricCrypto.encrypt(card.title, using: fixture.userKey)
             let encBrand = try SymmetricCrypto.encrypt(card.brand, using: fixture.userKey)
             let encHolder = try SymmetricCrypto.encrypt(card.holder, using: fixture.userKey)
-            let cardBlob = try CipherPayload(
-                card: CardModel(
-                    cardholderName: encHolder,
-                    brand: encBrand,
-                    number: nil,
-                    expMonth: nil,
-                    expYear: nil,
-                    code: nil
-                )
-            ).encodedJSON()
             rows.append(
-                AutoFillSnapshotCipher(
+                CipherResponse(
                     id: card.id,
-                    type: CipherType.card.rawValue,
-                    revisionDate: BitwardenJSON.formatISO8601Date(baseTime.addingTimeInterval(TimeInterval(3_000 + offset))),
-                    encName: encCardName.stringValue,
-                    encBlob: cardBlob
+                    type: .card,
+                    name: encCardName,
+                    card: CardModel(
+                        cardholderName: encHolder,
+                        brand: encBrand,
+                        number: nil,
+                        expMonth: nil,
+                        expYear: nil,
+                        code: nil
+                    ),
+                    revisionDate: baseTime.addingTimeInterval(TimeInterval(3_000 + offset))
                 )
             )
         }
 
         #expect(rows.count == 2_500)
-        try await fixture.snapshotBuilder.upsertCiphers(rows, republishNow: false)
-        try await fixture.snapshotBuilder.recordUse(of: "login-2490")
+        try await fixture.builder.upsertCiphers(rows, republishNow: false)
+        try await fixture.builder.recordUse(of: "login-2490")
 
-        let verifyKeyring = VaultKeyring()
-        _ = try await verifyKeyring.unlock(accountID: fixture.accountID, userKey: fixture.userKey)
-        let rawReader = try await fixture.snapshotStore.openSnapshot(
-            accountID: fixture.accountID,
-            keyring: verifyKeyring
-        )
-        #expect(await rawReader.allRecords().count == 2_500)
-        await rawReader.close()
+        let sealedRows = try await fixture.store.allDisplayIndexRows(accountID: fixture.accountID)
+        #expect(sealedRows.count == 2_500)
 
         // Unlock `VaultReader` and verify bounded Top-K streaming `searchCandidates` and `textInsertableItems`.
         _ = try await fixture.reader.unlockWithBiometrics(reason: "Test 2,500-item streaming reader")
