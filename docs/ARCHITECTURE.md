@@ -84,7 +84,7 @@ Because `VaultFileStore` keeps zero long-lived file descriptors open, iOS requir
 ## 6. Networking & macOS SSH Agent
 
 - **Streaming HTTP transport & Homelab headers:** Ephemeral `URLSession` (`URLSession.bytes(for:delegate:)`) enforces zero cookies, zero HTTP caching, strict redirect blocking, and streaming byte-cap enforcement. Per-account custom HTTP headers (such as Cloudflare Access service tokens) live in host-private Keychain and are strictly scoped to the configured server origin. Single-flight OAuth refresh in `AuthMiddleware` preserves an in-flight refresh across caller cancellation so single-use refresh tokens are never lost.
-- **macOS SSH Agent:** `SSHAgentServer` serves read-only OpenSSH agent protocol (`REQUEST_IDENTITIES`, `SIGN_REQUEST`, `session-bind@openssh.com`) over a sandboxed Unix domain socket backed by `VaultFileStore` and `VaultKeyring`, gating Ed25519 / ECDSA / OpenSSH RSA-SHA2 signing behind `MacSSHApprovalPanel` + Touch ID + JIT decryption.
+- **macOS SSH Agent:** `SSHAgentServer` serves read-only OpenSSH agent protocol (`REQUEST_IDENTITIES`, `SIGN_REQUEST`, `session-bind@openssh.com`) over a sandboxed Unix domain socket backed by `VaultFileStore` and `VaultKeyring`, gating CryptoKit-native Ed25519 / ECDSA OpenSSH user signing (with RSA-SHA2 host-key verification for `session-bind@openssh.com`) behind headless system `LAContext` Touch ID approval, library-validation-enforced peer authentication, and enforced `SSHApprovalPolicyPreference` ceilings.
 
 ---
 

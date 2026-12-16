@@ -50,10 +50,9 @@ final class MacBootstrapController {
         defer { isBootstrapping = false }
 
         do {
-            let sshPresenter = MacSSHApprovalPresenter.shared
-            let sshPrompter = MacInProcessSSHPrompter(presenter: sshPresenter)
+            let sshPrompter = MacInProcessSSHPrompter()
             let root = try await MacCompositionRoot.bootstrap(sshPrompter: sshPrompter)
-            let state = MacAppState(compositionRoot: root, sshPresenter: sshPresenter)
+            let state = MacAppState(compositionRoot: root)
             self.appState = state
             self.bootstrapError = nil
             await state.startIfNeeded(appDelegate: appDelegate)

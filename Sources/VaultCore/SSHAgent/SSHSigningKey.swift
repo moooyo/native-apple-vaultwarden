@@ -5,16 +5,16 @@ import VaultPrimitives
 /// Non-copyable SSH signing key storing all sensitive private key material inside
 /// `SecretBox` (`memset_s` wiped on `deinit`).
 ///
-/// Supports unencrypted OpenSSH (`BEGIN OPENSSH PRIVATE KEY`) and unencrypted PKCS#8
-/// (`BEGIN PRIVATE KEY`) formats for Ed25519, ECDSA (P-256 / P-384 / P-521), and
-/// RSA (1024–8192 bit).
+/// Supports unencrypted OpenSSH (`BEGIN OPENSSH PRIVATE KEY`) keys for CryptoKit-native
+/// Ed25519 and ECDSA (P-256 / P-384 / P-521). Host-key verification (`verifySignature`) also
+/// supports RSA-SHA2 (`rsa-sha2-256` / `rsa-sha2-512`) so `session-bind@openssh.com` works
+/// with RSA SSH servers.
 public struct SSHSigningKey: ~Copyable, Sendable {
     private enum Storage: ~Copyable, Sendable {
         case ed25519(seed: SecretBox)
         case ecdsaP256(scalar: SecretBox)
         case ecdsaP384(scalar: SecretBox)
         case ecdsaP521(scalar: SecretBox)
-        case rsa(SSHRSAKey)
 
         mutating func erase() {
             switch consume self {
@@ -30,9 +30,6 @@ public struct SSHSigningKey: ~Copyable, Sendable {
             case .ecdsaP521(var scalar):
                 scalar.erase()
                 self = .ecdsaP521(scalar: scalar)
-            case .rsa(var rsaKey):
-                rsaKey.erase()
-                self = .rsa(rsaKey)
             }
         }
     }
@@ -63,9 +60,9 @@ public struct SSHSigningKey: ~Copyable, Sendable {
         storage.erase()
     }
 
-    // MARK: - Parsing
+    // MARK: - Parsing (OpenSSH PROTOCOL.key)
 
-    /// Parses an unencrypted OpenSSH or PKCS#8 private key from a PEM string.
+    /// Parses an unencrypted OpenSSH private key from a PEM string.
     public static func parse(privateKeyPEM pem: String) throws -> SSHSigningKey {
         var utf8 = Array(pem.utf8)
         defer { utf8.withUnsafeMutableBytes(SecureBytes.erase) }
@@ -73,24 +70,20 @@ public struct SSHSigningKey: ~Copyable, Sendable {
         return try parse(privateKeyPEMBox: box)
     }
 
-    /// Parses an unencrypted OpenSSH or PKCS#8 private key from a `SecretBox` containing PEM UTF-8 bytes.
+    /// Parses an unencrypted OpenSSH private key from a `SecretBox` containing PEM UTF-8 bytes.
     public static func parse(privateKeyPEMBox box: borrowing SecretBox) throws -> SSHSigningKey {
         try box.withUnsafeBytes { bytes in
             try parse(privateKeyPEMBytes: bytes)
         }
     }
 
-    /// Parses an unencrypted OpenSSH or PKCS#8 private key from raw PEM UTF-8 bytes.
+    /// Parses an unencrypted OpenSSH private key from raw PEM UTF-8 bytes.
     public static func parse(privateKeyPEMBytes rawBytes: UnsafeRawBufferPointer) throws -> SSHSigningKey {
         let pem = try PEMDocument.decode(from: rawBytes)
         switch pem.label {
         case "OPENSSH PRIVATE KEY":
             return try pem.body.withUnsafeBytes { body in
                 try parseOpenSSHPrivateKey(body)
-            }
-        case "PRIVATE KEY":
-            return try pem.body.withUnsafeBytes { body in
-                try parsePKCS8PrivateKey(body)
             }
         case "ENCRYPTED PRIVATE KEY":
             throw SSHAgentError.encryptedKeyUnsupported
@@ -101,9 +94,9 @@ public struct SSHSigningKey: ~Copyable, Sendable {
 
     // MARK: - Signing
 
-    /// Signs `data` according to the key algorithm and OpenSSH agent `flags`,
-    /// returning an RFC 4253 / RFC 5656 / RFC 8332 / RFC 8709 wire signature blob.
+    /// Signs `data` according to the key algorithm, returning an RFC 5656 / RFC 8709 wire signature blob.
     public borrowing func sign(data: Data, flags: UInt32 = 0) throws -> Data {
+        _ = flags
         switch storage {
         case .ed25519(let seed):
             let rawSignature: Data = try seed.withUnsafeBytes { seedBytes in
@@ -154,9 +147,6 @@ public struct SSHSigningKey: ~Copyable, Sendable {
                 return sig.rawRepresentation
             }
             return encodeECDSAWireSignature(algorithm: .ecdsaP521, rawSignature: rawSignature, fieldSize: 66)
-
-        case .rsa(let rsaKey):
-            return try rsaKey.sign(data: data, flags: flags)
         }
     }
 
@@ -306,7 +296,6 @@ public struct SSHSigningKey: ~Copyable, Sendable {
             throw SSHAgentError.unsupportedKeyAlgorithm(keyType)
         }
 
-        let derivedKey: SSHSigningKey
         switch algorithm {
         case .ed25519:
             let pkRange = try privReader.readStringRange()
@@ -339,7 +328,7 @@ public struct SSHSigningKey: ~Copyable, Sendable {
                 throw SSHAgentError.publicKeyMismatch
             }
 
-            derivedKey = SSHSigningKey(
+            return SSHSigningKey(
                 algorithm: .ed25519,
                 publicKeyBlob: encodedPubBlob,
                 comment: comment,
@@ -371,7 +360,7 @@ public struct SSHSigningKey: ~Copyable, Sendable {
                 fieldSize: fieldSize
             )
             let expectedPoint = Data(privateSection[pointRange])
-            derivedKey = try makeECDSAKey(
+            return try makeECDSAKey(
                 algorithm: algorithm,
                 scalarBox: scalarBox,
                 expectedX963PublicKey: expectedPoint,
@@ -380,39 +369,8 @@ public struct SSHSigningKey: ~Copyable, Sendable {
             )
 
         case .rsa:
-            let nRange = try privReader.readMPIntPositiveRange()
-            let eRange = try privReader.readMPIntPositiveRange()
-            let dRange = try privReader.readMPIntPositiveRange()
-            let iqmpRange = try privReader.readMPIntPositiveRange()
-            let pRange = try privReader.readMPIntPositiveRange()
-            let qRange = try privReader.readMPIntPositiveRange()
-            let comment = try privReader.readASCIIString()
-            try validateOpenSSHPadding(privateSection, remaining: privReader.readRemainingRange())
-
-            let rsaKey = try SSHRSAKey.fromComponents(
-                n: UnsafeRawBufferPointer(rebasing: privateSection[nRange]),
-                e: UnsafeRawBufferPointer(rebasing: privateSection[eRange]),
-                d: UnsafeRawBufferPointer(rebasing: privateSection[dRange]),
-                p: UnsafeRawBufferPointer(rebasing: privateSection[pRange]),
-                q: UnsafeRawBufferPointer(rebasing: privateSection[qRange]),
-                dp: nil,
-                dq: nil,
-                iqmp: UnsafeRawBufferPointer(rebasing: privateSection[iqmpRange])
-            )
-            guard rsaKey.publicKeyBlob == headerPublicKeyBlob else {
-                throw SSHAgentError.publicKeyMismatch
-            }
-
-            let pubBlob = rsaKey.publicKeyBlob
-            derivedKey = SSHSigningKey(
-                algorithm: .rsa,
-                publicKeyBlob: pubBlob,
-                comment: comment,
-                storage: .rsa(rsaKey)
-            )
+            throw SSHAgentError.unsupportedKeyAlgorithm(keyType)
         }
-
-        return derivedKey
     }
 
     private static func validateOpenSSHPadding(
@@ -427,220 +385,6 @@ public struct SSHSigningKey: ~Copyable, Sendable {
             guard buffer[pos] == UInt8(idx + 1) else {
                 throw SSHAgentError.invalidKeyFormat
             }
-        }
-    }
-
-    // MARK: - PKCS#8 Private Key Parser (RFC 5958 / RFC 8410 / RFC 5915 / RFC 8017)
-
-    private static func parsePKCS8PrivateKey(_ der: UnsafeRawBufferPointer) throws -> SSHSigningKey {
-        do {
-            return try parsePKCS8PrivateKeyDER(der)
-        } catch is ASN1DERError {
-            throw SSHAgentError.invalidKeyFormat
-        }
-    }
-
-    private static func parsePKCS8PrivateKeyDER(_ der: UnsafeRawBufferPointer) throws -> SSHSigningKey {
-        var outer = ASN1DERReader(der)
-        let seqRange = try outer.readElement(expectedTag: ASN1DERConstants.tagSequence)
-        guard outer.isAtEnd else {
-            throw SSHAgentError.invalidKeyFormat
-        }
-
-        let seqBytes = UnsafeRawBufferPointer(rebasing: der[seqRange])
-        var reader = ASN1DERReader(seqBytes)
-
-        let version = try reader.readSmallInteger()
-        guard version == 0 || version == 1 else {
-            throw SSHAgentError.invalidKeyFormat
-        }
-
-        let algSeqRange = try reader.readElement(expectedTag: ASN1DERConstants.tagSequence)
-        var algReader = ASN1DERReader(UnsafeRawBufferPointer(rebasing: seqBytes[algSeqRange]))
-        let algOID = try algReader.readOID()
-
-        let privateKeyOctetRange = try reader.readElement(expectedTag: ASN1DERConstants.tagOctetString)
-        let privateKeyBytes = UnsafeRawBufferPointer(rebasing: seqBytes[privateKeyOctetRange])
-
-        // Skip optional [0] attributes if present.
-        _ = try reader.readOptionalElement(tag: ASN1DERConstants.tagContextSpecific0Constructed)
-
-        // Optional [1] IMPLICIT BIT STRING publicKey (RFC 5958 v2 / version == 1).
-        var optionalPublicKeyBits: Data?
-        if let pubKeyRange = try reader.readOptionalElement(tag: ASN1DERConstants.tagContextSpecific1Primitive) {
-            guard version == 1, pubKeyRange.count > 1, seqBytes[pubKeyRange.lowerBound] == 0x00 else {
-                throw SSHAgentError.invalidKeyFormat
-            }
-            optionalPublicKeyBits = Data(seqBytes[(pubKeyRange.lowerBound + 1)..<pubKeyRange.upperBound])
-        }
-        guard reader.isAtEnd else {
-            throw SSHAgentError.invalidKeyFormat
-        }
-
-        if algOID == ASN1DERConstants.oidEd25519 {
-            guard algReader.isAtEnd else {
-                throw SSHAgentError.invalidKeyFormat
-            }
-            var innerReader = ASN1DERReader(privateKeyBytes)
-            let seedRange = try innerReader.readElement(expectedTag: ASN1DERConstants.tagOctetString)
-            guard innerReader.isAtEnd, seedRange.count == 32 else {
-                throw SSHAgentError.invalidPrivateKey
-            }
-
-            var seedBox = SecretBox(count: 32)
-            seedBox.withUnsafeMutableBytes { dest in
-                dest.copyMemory(from: UnsafeRawBufferPointer(rebasing: privateKeyBytes[seedRange]))
-            }
-
-            let derivedPub: Data = try seedBox.withUnsafeBytes { bytes in
-                try Curve25519.Signing.PrivateKey(rawRepresentation: bytes).publicKey.rawRepresentation
-            }
-            if let expectedPub = optionalPublicKeyBits, expectedPub != derivedPub {
-                throw SSHAgentError.publicKeyMismatch
-            }
-
-            let pubBlob = try SSHKeyEncoding.encodeEd25519PublicKey(derivedPub)
-            return SSHSigningKey(
-                algorithm: .ed25519,
-                publicKeyBlob: pubBlob,
-                comment: "",
-                storage: .ed25519(seed: seedBox)
-            )
-        }
-
-        if algOID == ASN1DERConstants.oidECPublicKey {
-            let curveOID = try algReader.readOID()
-            guard algReader.isAtEnd else {
-                throw SSHAgentError.invalidKeyFormat
-            }
-            let algorithm = try ecdsaAlgorithm(forCurveOID: curveOID)
-            guard let fieldSize = algorithm.ecdsaFieldByteCount else {
-                throw SSHAgentError.invalidKeyFormat
-            }
-
-            var ecOuter = ASN1DERReader(privateKeyBytes)
-            let ecSeqRange = try ecOuter.readElement(expectedTag: ASN1DERConstants.tagSequence)
-            guard ecOuter.isAtEnd else {
-                throw SSHAgentError.invalidKeyFormat
-            }
-            let ecBytes = UnsafeRawBufferPointer(rebasing: privateKeyBytes[ecSeqRange])
-            var ecReader = ASN1DERReader(ecBytes)
-
-            let ecVersion = try ecReader.readSmallInteger()
-            guard ecVersion == 1 else {
-                throw SSHAgentError.invalidKeyFormat
-            }
-            let scalarRange = try ecReader.readElement(expectedTag: ASN1DERConstants.tagOctetString)
-
-            // Optional [0] EXPLICIT parameters (must match curveOID if present).
-            if let paramTagRange = try ecReader.readOptionalElement(tag: ASN1DERConstants.tagContextSpecific0Constructed) {
-                var paramReader = ASN1DERReader(UnsafeRawBufferPointer(rebasing: ecBytes[paramTagRange]))
-                let innerCurveOID = try paramReader.readOID()
-                guard paramReader.isAtEnd, innerCurveOID == curveOID else {
-                    throw SSHAgentError.invalidKeyFormat
-                }
-            }
-
-            // Optional [1] EXPLICIT BIT STRING publicKey.
-            var ecPublicPoint: Data?
-            if let pubTagRange = try ecReader.readOptionalElement(tag: 0xA1) {
-                var pubReader = ASN1DERReader(UnsafeRawBufferPointer(rebasing: ecBytes[pubTagRange]))
-                let bitRange = try pubReader.readElement(expectedTag: ASN1DERConstants.tagBitString)
-                guard pubReader.isAtEnd,
-                      bitRange.count > 1,
-                      ecBytes[pubTagRange.lowerBound + bitRange.lowerBound] == 0x00 else {
-                    throw SSHAgentError.invalidKeyFormat
-                }
-                let start = pubTagRange.lowerBound + bitRange.lowerBound + 1
-                let end = pubTagRange.lowerBound + bitRange.upperBound
-                ecPublicPoint = Data(ecBytes[start..<end])
-            }
-            guard ecReader.isAtEnd else {
-                throw SSHAgentError.invalidKeyFormat
-            }
-
-            let expectedPoint = ecPublicPoint ?? optionalPublicKeyBits
-            let scalarBox = try copyLeftPaddedScalar(
-                from: UnsafeRawBufferPointer(rebasing: ecBytes[scalarRange]),
-                fieldSize: fieldSize
-            )
-            let key = try makeECDSAKey(
-                algorithm: algorithm,
-                scalarBox: scalarBox,
-                expectedX963PublicKey: expectedPoint,
-                secondaryExpectedX963PublicKey: optionalPublicKeyBits,
-                expectedPublicKeyBlob: nil,
-                comment: ""
-            )
-            return key
-        }
-
-        if algOID == ASN1DERConstants.oidRSAEncryption {
-            // Optional NULL parameter in RSA AlgorithmIdentifier.
-            if !algReader.isAtEnd {
-                let nullRange = try algReader.readElement(expectedTag: ASN1DERConstants.tagNull)
-                guard nullRange.isEmpty, algReader.isAtEnd else {
-                    throw SSHAgentError.invalidKeyFormat
-                }
-            }
-
-            var rsaOuter = ASN1DERReader(privateKeyBytes)
-            let rsaSeqRange = try rsaOuter.readElement(expectedTag: ASN1DERConstants.tagSequence)
-            guard rsaOuter.isAtEnd else {
-                throw SSHAgentError.invalidKeyFormat
-            }
-            let rsaBytes = UnsafeRawBufferPointer(rebasing: privateKeyBytes[rsaSeqRange])
-            var rsaReader = ASN1DERReader(rsaBytes)
-
-            let rsaVersion = try rsaReader.readSmallInteger()
-            // Reject multi-prime RSA (version != 0).
-            guard rsaVersion == 0 else {
-                throw SSHAgentError.invalidKeyFormat
-            }
-
-            let nRange = try rsaReader.readUnsignedIntegerRange()
-            let eRange = try rsaReader.readUnsignedIntegerRange()
-            let dRange = try rsaReader.readUnsignedIntegerRange()
-            let pRange = try rsaReader.readUnsignedIntegerRange()
-            let qRange = try rsaReader.readUnsignedIntegerRange()
-            let dpRange = try rsaReader.readUnsignedIntegerRange()
-            let dqRange = try rsaReader.readUnsignedIntegerRange()
-            let iqmpRange = try rsaReader.readUnsignedIntegerRange()
-            guard rsaReader.isAtEnd else {
-                throw SSHAgentError.invalidKeyFormat
-            }
-
-            let rsaKey = try SSHRSAKey.fromComponents(
-                n: UnsafeRawBufferPointer(rebasing: rsaBytes[nRange]),
-                e: UnsafeRawBufferPointer(rebasing: rsaBytes[eRange]),
-                d: UnsafeRawBufferPointer(rebasing: rsaBytes[dRange]),
-                p: UnsafeRawBufferPointer(rebasing: rsaBytes[pRange]),
-                q: UnsafeRawBufferPointer(rebasing: rsaBytes[qRange]),
-                dp: UnsafeRawBufferPointer(rebasing: rsaBytes[dpRange]),
-                dq: UnsafeRawBufferPointer(rebasing: rsaBytes[dqRange]),
-                iqmp: UnsafeRawBufferPointer(rebasing: rsaBytes[iqmpRange])
-            )
-            let pubBlob = rsaKey.publicKeyBlob
-            return SSHSigningKey(
-                algorithm: .rsa,
-                publicKeyBlob: pubBlob,
-                comment: "",
-                storage: .rsa(rsaKey)
-            )
-        }
-
-        throw SSHAgentError.unsupportedKeyAlgorithm(algOID.map { String($0) }.joined(separator: "."))
-    }
-
-    // MARK: - ECDSA Helpers
-
-    private static func ecdsaAlgorithm(forCurveOID oid: [UInt8]) throws -> SSHKeyAlgorithm {
-        switch oid {
-        case ASN1DERConstants.oidPrime256v1: return .ecdsaP256
-        case ASN1DERConstants.oidSecp384r1: return .ecdsaP384
-        case ASN1DERConstants.oidSecp521r1: return .ecdsaP521
-        default:
-            throw SSHAgentError.unsupportedKeyAlgorithm("ecdsa-curve")
         }
     }
 
@@ -673,7 +417,6 @@ public struct SSHSigningKey: ~Copyable, Sendable {
         algorithm: SSHKeyAlgorithm,
         scalarBox: consuming SecretBox,
         expectedX963PublicKey: Data?,
-        secondaryExpectedX963PublicKey: Data? = nil,
         expectedPublicKeyBlob: Data?,
         comment: String
     ) throws -> SSHSigningKey {
@@ -703,9 +446,6 @@ public struct SSHSigningKey: ~Copyable, Sendable {
         }
 
         if let expectedX963PublicKey, expectedX963PublicKey != derivedPoint {
-            throw SSHAgentError.publicKeyMismatch
-        }
-        if let secondaryExpectedX963PublicKey, secondaryExpectedX963PublicKey != derivedPoint {
             throw SSHAgentError.publicKeyMismatch
         }
 

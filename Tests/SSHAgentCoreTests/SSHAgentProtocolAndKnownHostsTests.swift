@@ -56,22 +56,31 @@ struct SSHAgentProtocolAndKnownHostsTests {
 
         let edHost = try SSHTestKeyFixtures.generateEd25519(comment: "host-ed25519")
         let ecdsaHost = try SSHTestKeyFixtures.generateECDSA(algorithm: .ecdsaP256, comment: "host-ecdsa")
-        let rsaHost = try SSHTestKeyFixtures.generateRSA(bits: 2048, comment: "host-rsa")
+        let rsaHost = try SSHTestKeyFixtures.generateRSAHostSigner(bits: 2048)
 
-        let hostCases: [(SSHTestKeyFixtures.GeneratedKey, UInt32)] = [
-            (edHost, 0),
-            (ecdsaHost, 0),
-            (rsaHost, SSHSignatureFlags.rsaSHA2_512),
+        let hostCases: [(publicKeyBlob: Data, fingerprint: String, signature: Data)] = [
+            (
+                edHost.publicKeyBlob,
+                edHost.fingerprint,
+                try SSHSigningKey.parse(privateKeyPEM: edHost.openSSHPEM).sign(data: sessionID)
+            ),
+            (
+                ecdsaHost.publicKeyBlob,
+                ecdsaHost.fingerprint,
+                try SSHSigningKey.parse(privateKeyPEM: ecdsaHost.openSSHPEM).sign(data: sessionID)
+            ),
+            (
+                rsaHost.publicKeyBlob,
+                rsaHost.fingerprint,
+                try rsaHost.sign(sessionID, "rsa-sha2-512")
+            ),
         ]
 
-        for (hostFixture, flags) in hostCases {
-            let hostKey = try SSHSigningKey.parse(privateKeyPEM: hostFixture.openSSHPEM)
-            let sig = try hostKey.sign(data: sessionID, flags: flags)
-
+        for hostCase in hostCases {
             let bindReq = SSHSessionBindRequest(
-                hostKeyBlob: hostFixture.publicKeyBlob,
+                hostKeyBlob: hostCase.publicKeyBlob,
                 sessionID: sessionID,
-                signatureBlob: sig,
+                signatureBlob: hostCase.signature,
                 forwardingFlag: 0
             )
             // Frame round-trip
@@ -80,15 +89,15 @@ struct SSHAgentProtocolAndKnownHostsTests {
             #expect(decoded == .sessionBind(bindReq))
 
             let binding = try SSHAgentProtocol.verifySessionBind(bindReq)
-            #expect(binding.hostKeyBlob == hostFixture.publicKeyBlob)
-            #expect(binding.hostKeyFingerprint == hostFixture.fingerprint)
+            #expect(binding.hostKeyBlob == hostCase.publicKeyBlob)
+            #expect(binding.hostKeyFingerprint == hostCase.fingerprint)
             #expect(binding.sessionID == sessionID)
 
             // Reject forwarded session (forwardingFlag != 0) even with valid signature.
             let forwardedReq = SSHSessionBindRequest(
-                hostKeyBlob: hostFixture.publicKeyBlob,
+                hostKeyBlob: hostCase.publicKeyBlob,
                 sessionID: sessionID,
-                signatureBlob: sig,
+                signatureBlob: hostCase.signature,
                 forwardingFlag: 1
             )
             #expect(throws: SSHAgentError.forwardingRejected) {
@@ -97,9 +106,9 @@ struct SSHAgentProtocolAndKnownHostsTests {
 
             // Reject tampered session ID signature.
             let tamperedReq = SSHSessionBindRequest(
-                hostKeyBlob: hostFixture.publicKeyBlob,
+                hostKeyBlob: hostCase.publicKeyBlob,
                 sessionID: Data("different-session-id".utf8),
-                signatureBlob: sig,
+                signatureBlob: hostCase.signature,
                 forwardingFlag: 0
             )
             #expect(throws: SSHAgentError.sessionBindingFailed) {

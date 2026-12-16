@@ -128,14 +128,31 @@ public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
                        let info = infoCF as? [String: Any] {
                         let rawFlags = (info[kSecCodeInfoFlags as String] as? NSNumber)?.uint32Value ?? 0
                         let isAdHoc = (rawFlags & SecCodeSignatureFlags.adhoc.rawValue) != 0
+                        let hasLibraryValidation = (rawFlags & SecCodeSignatureFlags.libraryValidation.rawValue) != 0
+                        let entitlements = info[kSecCodeInfoEntitlementsDict as String] as? [String: Any]
+                        let disablesLibraryValidation =
+                            (entitlements?["com.apple.security.cs.disable-library-validation"] as? Bool) == true
+                            || (entitlements?["com.apple.security.cs.allow-dyld-environment-variables"] as? Bool) == true
+
                         if !isAdHoc,
+                           hasLibraryValidation,
+                           !disablesLibraryValidation,
                            let identifier = info[kSecCodeInfoIdentifier as String] as? String,
                            !identifier.isEmpty {
                             let rawTeam = info[kSecCodeInfoTeamIdentifier as String] as? String
                             let resolvedTeam = (rawTeam?.isEmpty == false) ? rawTeam : nil
-                            let reqStr = resolvedTeam == nil ? "anchor apple" : "anchor apple generic"
+                            let reqStr: String
+                            if let resolvedTeam,
+                               resolvedTeam.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) {
+                                reqStr = "anchor apple generic and certificate leaf[subject.OU] = \"\(resolvedTeam)\""
+                            } else if resolvedTeam == nil {
+                                reqStr = "anchor apple"
+                            } else {
+                                reqStr = ""
+                            }
                             var anchorRequirement: SecRequirement?
-                            if SecRequirementCreateWithString(reqStr as CFString, SecCSFlags(), &anchorRequirement) == errSecSuccess,
+                            if !reqStr.isEmpty,
+                               SecRequirementCreateWithString(reqStr as CFString, SecCSFlags(), &anchorRequirement) == errSecSuccess,
                                let anchorRequirement,
                                SecCodeCheckValidity(guestCode, SecCSFlags(), anchorRequirement) == errSecSuccess {
                                 signingID = identifier

@@ -3,15 +3,16 @@ import LocalAuthentication
 import os
 import VaultCore
 
-/// In-process macOS `SSHApprovalPrompter` bridging `SSHAgentServer` directly to `LAContext`
-/// Touch ID and `MacSSHApprovalPresenter`.
+/// Pure headless macOS `SSHApprovalPrompter` backed directly by system `LAContext`
+/// (Touch ID / Apple Watch / macOS login password).
+///
+/// Eliminates custom floating approval panels and double-prompting: each uncached SSH signing
+/// request triggers a single out-of-process system authentication sheet whose caching duration
+/// follows `CorePolicySnapshot.sshApprovalPolicy` (clamped to `.once` for untrusted/unbound peers).
 final class MacInProcessSSHPrompter: SSHApprovalPrompter, Sendable {
-    private let presenter: MacSSHApprovalPresenter
     private let sessionProviderLock = OSAllocatedUnfairLock<(@Sendable () -> VaultSession?)?>(initialState: nil)
 
-    init(presenter: MacSSHApprovalPresenter) {
-        self.presenter = presenter
-    }
+    init() {}
 
     func attach(session: VaultSession) {
         sessionProviderLock.withLock { $0 = { [weak session] in session } }
@@ -22,53 +23,53 @@ final class MacInProcessSSHPrompter: SSHApprovalPrompter, Sendable {
             return .denied
         }
 
-        let defaultPolicy = await session.policy().sshApprovalPolicy
+        let policy = await session.policy().sshApprovalPolicy
+        let desiredDuration = Self.duration(for: policy, peer: request.peer, request: request)
+        let reason = Self.localizedReason(for: request)
 
-        // Case 1: Vault is unlocked -> collect user approval duration via panel, then verify Touch ID.
+        // Unlocked vault -> single native macOS LAContext prompt.
         if !request.isVaultLocked {
-            let panelDecision = await presenter.present(request, defaultPolicy: defaultPolicy)
-            guard case .approved(let duration) = panelDecision else {
-                return .denied
-            }
-            let verified = await Self.evaluateFreshHardwarePresence(for: request)
-            return verified ? .approved(duration: duration) : .denied
+            let verified = await Self.evaluateFreshHardwarePresence(reason: reason)
+            return verified ? .approved(duration: desiredDuration) : .denied
         }
 
-        // Case 2: Vault is locked, biometrics enabled, signed peer, verified host key -> headless Touch ID.
+        // Locked vault -> headless biometric unlock when enabled; fail closed otherwise.
         let accounts = (try? await session.accounts()) ?? []
         let targetAccount = accounts.first(where: { $0.id == request.accountID })
-        if targetAccount?.biometricEnabled == true,
-           request.peer.canCacheApproval,
-           let hostKeyFingerprint = request.verifiedHostKeyFingerprint,
-           !hostKeyFingerprint.isEmpty {
-            let reason = Self.localizedReason(for: request)
-            do {
-                _ = try await session.unlockWithBiometrics(accountID: request.accountID, reason: reason)
-                return .approved(duration: .once)
-            } catch let coreError as VaultCoreError {
-                switch coreError {
-                case .biometricCancelled:
-                    return .denied
-                case .biometricUnavailable:
-                    break
-                default:
-                    return .denied
-                }
-            } catch {
-                return .denied
-            }
-        }
-
-        // Case 3: Interactive approval panel.
-        let panelDecision = await presenter.present(request, defaultPolicy: defaultPolicy)
-        guard case .approved(let duration) = panelDecision else {
+        guard targetAccount?.biometricEnabled == true else {
             return .denied
         }
-        let isUnlocked = await session.isUnlocked(accountID: request.accountID)
-        return isUnlocked ? .approved(duration: duration) : .denied
+
+        do {
+            _ = try await session.unlockWithBiometrics(accountID: request.accountID, reason: reason)
+            return .approved(duration: desiredDuration)
+        } catch {
+            return .denied
+        }
+    }
+
+    static func duration(
+        for policy: SSHApprovalPolicyPreference,
+        peer: SSHPeerIdentity,
+        request: SSHApprovalRequest
+    ) -> SSHApprovalDuration {
+        guard peer.canCacheApproval,
+              let hostFP = request.verifiedHostKeyFingerprint,
+              !hostFP.isEmpty else {
+            return .once
+        }
+        switch policy {
+        case .askEveryTime:
+            return .once
+        case .cache15Minutes:
+            return .minutes(15)
+        case .untilVaultLocks:
+            return .untilLock
+        }
     }
 
     static func localizedReason(for request: SSHApprovalRequest) -> String {
+        let trustPrefix = request.peer.canCacheApproval ? "" : "[UNSIGNED] "
         let peerDescription: String
         if let executablePath = request.peer.executablePath, !executablePath.isEmpty {
             peerDescription = "\(request.peer.displayName) (\(executablePath))"
@@ -79,7 +80,7 @@ final class MacInProcessSSHPrompter: SSHApprovalPrompter, Sendable {
         let hostSuffix = (request.verifiedHostKeyFingerprint?.isEmpty == false)
             ? " on \(request.verifiedHostKeyFingerprint!)"
             : ""
-        return "Sign SSH request for \(peerDescription)\(hostSuffix) using \"\(request.itemName)\" (\(request.publicKeyFingerprint))"
+        return "\(trustPrefix)Sign SSH request for \(peerDescription)\(hostSuffix) using \"\(request.itemName)\" (\(request.publicKeyFingerprint))"
     }
 
     private final class SendableLAContext: @unchecked Sendable {
@@ -91,16 +92,15 @@ final class MacInProcessSSHPrompter: SSHApprovalPrompter, Sendable {
         }
     }
 
-    private static func evaluateFreshHardwarePresence(for request: SSHApprovalRequest) async -> Bool {
+    private static func evaluateFreshHardwarePresence(reason: String) async -> Bool {
         let contextBox = SendableLAContext()
-        let reason = localizedReason(for: request)
 
         var error: NSError?
         let policy: LAPolicy
-        if contextBox.raw.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error) {
-            policy = .deviceOwnerAuthenticationWithBiometrics
-        } else if contextBox.raw.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) {
+        if contextBox.raw.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) {
             policy = .deviceOwnerAuthentication
+        } else if contextBox.raw.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error) {
+            policy = .deviceOwnerAuthenticationWithBiometrics
         } else {
             return false
         }

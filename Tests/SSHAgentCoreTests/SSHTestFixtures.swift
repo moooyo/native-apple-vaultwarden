@@ -170,6 +170,53 @@ enum SSHTestKeyFixtures {
         return try encodeRSA(c, comment: comment)
     }
 
+    /// Generates an ephemeral RSA host key via `Security.SecKey` and returns its SSH wire public
+    /// key blob + a helper that produces real `rsa-sha2-256` / `rsa-sha2-512` wire signatures
+    /// (for testing `session-bind@openssh.com` host-key verification without RSA user-key signing).
+    static func generateRSAHostSigner(bits: Int = 2048) throws -> (
+        publicKeyBlob: Data,
+        fingerprint: String,
+        sign: (_ data: Data, _ wireAlgorithm: String) throws -> Data
+    ) {
+        let attributes: [String: Any] = [
+            kSecAttrKeyType as String: kSecAttrKeyTypeRSA,
+            kSecAttrKeySizeInBits as String: bits,
+            kSecAttrIsPermanent as String: false,
+        ]
+        var createError: Unmanaged<CFError>?
+        defer { createError?.release() }
+        var exportError: Unmanaged<CFError>?
+        defer { exportError?.release() }
+        guard let privateKey = SecKeyCreateRandomKey(attributes as CFDictionary, &createError),
+              let pkcs1CF = SecKeyCopyExternalRepresentation(privateKey, &exportError) else {
+            throw SSHAgentError.invalidPrivateKey
+        }
+        let comps = try parsePKCS1RSAComponents(pkcs1CF as Data)
+        let pubBlob = try SSHKeyEncoding.encodeRSAPublicKey(e: comps.e, n: comps.n)
+        let fp = SSHKeyEncoding.fingerprint(forPublicKeyBlob: pubBlob)
+
+        let signFn: (Data, String) throws -> Data = { data, wireAlgorithm in
+            let secAlgo: SecKeyAlgorithm = wireAlgorithm == "rsa-sha2-256"
+                ? .rsaSignatureMessagePKCS1v15SHA256
+                : .rsaSignatureMessagePKCS1v15SHA512
+            var signError: Unmanaged<CFError>?
+            defer { signError?.release() }
+            guard let rawSig = SecKeyCreateSignature(
+                privateKey,
+                secAlgo,
+                data as CFData,
+                &signError
+            ) as Data? else {
+                throw SSHAgentError.signatureFailed
+            }
+            var writer = SSHWireWriter()
+            writer.writeString(wireAlgorithm)
+            writer.writeString(rawSig)
+            return writer.data
+        }
+        return (pubBlob, fp, signFn)
+    }
+
     static func encodeRSA(_ c: RSAComponents, comment: String = "test-rsa") throws -> GeneratedKey {
         let pubBlob = try SSHKeyEncoding.encodeRSAPublicKey(e: c.e, n: c.n)
 

@@ -66,7 +66,8 @@ public actor SSHAgentServer {
     private let ephemeralRelockHandler: (@Sendable (_ accountID: String) async -> Void)?
     private let ioQueue = DispatchQueue(
         label: "dev.moooyo.openvault.ssh-agent.io",
-        qos: .userInitiated
+        qos: .userInitiated,
+        attributes: .concurrent
     )
     private let peerResolutionQueue = DispatchQueue(
         label: "dev.moooyo.openvault.ssh-agent.peer-auth",
@@ -79,6 +80,7 @@ public actor SSHAgentServer {
     private var boundSocketIdentity: FileIdentity?
     private var activeConnections: [UUID: Task<Void, Never>] = [:]
     private var isStarted = false
+    private var approvalPolicy: SSHApprovalPolicyPreference
 
     private var cachedIdentityRevisions: [String: [String: String]] = [:]
 
@@ -96,6 +98,7 @@ public actor SSHAgentServer {
         keyring: VaultKeyring,
         prompter: any SSHApprovalPrompter,
         approvalCache: SSHApprovalCache = SSHApprovalCache(),
+        approvalPolicy: SSHApprovalPolicyPreference = .untilVaultLocks,
         accountIDProvider: (@Sendable () async -> String?)? = nil,
         ephemeralRelockHandler: (@Sendable (_ accountID: String) async -> Void)? = nil
     ) {
@@ -105,6 +108,7 @@ public actor SSHAgentServer {
             keyring: keyring,
             prompter: prompter,
             approvalCache: approvalCache,
+            approvalPolicy: approvalPolicy,
             accountIDProvider: accountIDProvider,
             peerResolver: SSHPeerIdentity.resolve(socketFD:),
             ephemeralRelockHandler: ephemeralRelockHandler
@@ -117,6 +121,7 @@ public actor SSHAgentServer {
         keyring: VaultKeyring,
         prompter: any SSHApprovalPrompter,
         approvalCache: SSHApprovalCache = SSHApprovalCache(),
+        approvalPolicy: SSHApprovalPolicyPreference = .untilVaultLocks,
         accountIDProvider: (@Sendable () async -> String?)? = nil,
         peerResolver: @escaping @Sendable (Int32) throws -> SSHPeerIdentity,
         ephemeralRelockHandler: (@Sendable (_ accountID: String) async -> Void)? = nil
@@ -126,6 +131,7 @@ public actor SSHAgentServer {
         self.keyring = keyring
         self.prompter = prompter
         self.approvalCache = approvalCache
+        self.approvalPolicy = approvalPolicy
         self.peerResolver = peerResolver
         self.ephemeralRelockHandler = ephemeralRelockHandler
         if let accountIDProvider {
@@ -134,6 +140,15 @@ public actor SSHAgentServer {
             self.accountIDProvider = { [fileStore] in
                 try? await fileStore.activeAccountID()
             }
+        }
+    }
+
+    /// Updates the enforced approval policy ceiling and clears cached approvals on policy downgrade.
+    public func setApprovalPolicy(_ policy: SSHApprovalPolicyPreference) async {
+        let previous = approvalPolicy
+        approvalPolicy = policy
+        if policy == .askEveryTime || (previous == .untilVaultLocks && policy == .cache15Minutes) {
+            await approvalCache.clearAll()
         }
     }
 
@@ -503,12 +518,12 @@ public actor SSHAgentServer {
         let fingerprint = SSHKeyEncoding.fingerprint(forPublicKeyBlob: request.keyBlob)
         let hostKeyFP = sessionBinding?.hostKeyFingerprint
 
-        // 4. Fast path: unlocked vault + cache-eligible peer (validly signed & library validation
-        // enforced) + valid cached approval for (account, cipher, hostKey, peer).
+        // 4. Fast path: unlocked vault + caching allowed by policy + cache-eligible peer (validly
+        // signed & library validation enforced) + valid cached approval for (account, cipher, hostKey, peer).
         // M-9: Unsigned, ad-hoc, or library-validation-disabled peers are never eligible for cached approvals.
         let unlockedBeforePrompt = await keyring.isUnlocked(accountID: accountID)
         let hasCachedApproval: Bool
-        if unlockedBeforePrompt && peer.canCacheApproval {
+        if approvalPolicy != .askEveryTime && unlockedBeforePrompt && peer.canCacheApproval {
             hasCachedApproval = await approvalCache.isApproved(
                 accountID: accountID,
                 cipherID: matched.cipherID,
@@ -578,7 +593,8 @@ public actor SSHAgentServer {
             let wasLockedAtPrompt = !unlockedNow
 
             // Re-check cache after waiting in FIFO queue (an earlier prompt may have cached approval).
-            if unlockedNow,
+            if approvalPolicy != .askEveryTime,
+               unlockedNow,
                peer.canCacheApproval,
                await approvalCache.isApproved(
                    accountID: accountID,
@@ -597,7 +613,6 @@ public actor SSHAgentServer {
                 publicKeyFingerprint: publicKeyFingerprint,
                 peer: peer,
                 verifiedHostKeyFingerprint: hostKeyFP,
-                verifiedHostName: nil,
                 isVaultLocked: wasLockedAtPrompt,
                 deadline: deadline
             )
@@ -615,9 +630,12 @@ public actor SSHAgentServer {
                 guard await keyring.isUnlocked(accountID: accountID) else {
                     return nil
                 }
-                // M-9: Never cache approvals for unsigned, ad-hoc, or library-validation-disabled
-                // peers; clamp to `.once`.
-                let effectiveDuration: SSHApprovalDuration = peer.canCacheApproval ? duration : .once
+                // M-9 & policy enforcement: clamp duration by both peer trust and configured policy ceiling.
+                let effectiveDuration = Self.clampApprovalDuration(
+                    duration,
+                    policy: approvalPolicy,
+                    canCache: peer.canCacheApproval
+                )
                 await approvalCache.recordApproval(
                     accountID: accountID,
                     cipherID: matched.cipherID,
@@ -627,6 +645,26 @@ public actor SSHAgentServer {
                 )
                 return (duration: effectiveDuration, wasLockedAtPrompt: wasLockedAtPrompt)
             }
+        }
+    }
+
+    private static func clampApprovalDuration(
+        _ requested: SSHApprovalDuration,
+        policy: SSHApprovalPolicyPreference,
+        canCache: Bool
+    ) -> SSHApprovalDuration {
+        guard canCache else { return .once }
+        switch policy {
+        case .askEveryTime:
+            return .once
+        case .cache15Minutes:
+            switch requested {
+            case .once: return .once
+            case .minutes(let m): return m > 0 ? .minutes(min(m, 15)) : .once
+            case .untilLock: return .minutes(15)
+            }
+        case .untilVaultLocks:
+            return requested
         }
     }
 
@@ -711,6 +749,64 @@ public actor SSHAgentServer {
 
     // MARK: - Vault Identity Indexing & JIT Signing
 
+    /// Refreshes and persists unlocked SSH public identities, keeping `cachedIdentityRevisions`
+    /// synchronized so subsequent `REQUEST_IDENTITIES` calls never trigger redundant decryption.
+    package func refreshUnlockedIdentities(accountID: String) async {
+        _ = await loadOrRefreshUnlockedIdentities(accountID: accountID)
+    }
+
+    /// Single shared indexer decrypting ONLY item names and public keys (never private keys)
+    /// and persisting `sshPublicIdentities` into `local-state.json`.
+    package static func indexUnlockedIdentities(
+        accountID: String,
+        fileStore: VaultFileStore,
+        keyring: VaultKeyring
+    ) async -> (records: [SSHPublicIdentityRecord], revisions: [String: String])? {
+        guard await keyring.isUnlocked(accountID: accountID),
+              let cache = try? await fileStore.loadVaultCache(accountID: accountID) else {
+            return nil
+        }
+        let eligibleCiphers = cache.ciphers.values.filter(Self.isEligibleSSHCipher)
+        let revisions = Dictionary(
+            uniqueKeysWithValues: eligibleCiphers.map { ($0.id, BitwardenJSON.formatISO8601Date($0.revisionDate)) }
+        )
+
+        var records: [SSHPublicIdentityRecord] = []
+        records.reserveCapacity(eligibleCiphers.count)
+        for cipher in eligibleCiphers {
+            guard let encPublicKey = cipher.sshKey?.publicKey else { continue }
+            let itemKey: SymmetricCryptoKey?
+            if let encCipherKey = cipher.key {
+                guard let unwrapped = try? await keyring.unwrapCipherKey(encCipherKey, accountID: accountID) else {
+                    continue
+                }
+                itemKey = unwrapped
+            } else {
+                itemKey = nil
+            }
+            defer { itemKey?.erase() }
+
+            guard let name = try? await keyring.decryptString(cipher.name, accountID: accountID, cipherKey: itemKey),
+                  let publicKeyLine = try? await keyring.decryptString(encPublicKey, accountID: accountID, cipherKey: itemKey),
+                  let parsed = try? SSHKeyEncoding.parseAuthorizedPublicKey(publicKeyLine) else {
+                continue
+            }
+            records.append(
+                SSHPublicIdentityRecord(
+                    cipherID: cipher.id,
+                    itemName: name,
+                    publicKeyBlobBase64: parsed.blob.base64EncodedString(),
+                    revisionDate: BitwardenJSON.formatISO8601Date(cipher.revisionDate)
+                )
+            )
+        }
+
+        _ = try? await fileStore.mutateLocalState(accountID: accountID) { state in
+            state.sshPublicIdentities = records
+        }
+        return (records, revisions)
+    }
+
     private func loadOrRefreshUnlockedIdentities(accountID: String) async -> [ResolvedSSHIdentity] {
         let cache = (try? await fileStore.loadVaultCache(accountID: accountID)) ?? VaultCache()
         let eligibleCiphers = cache.ciphers.values.filter(Self.isEligibleSSHCipher)
@@ -748,67 +844,19 @@ public actor SSHAgentServer {
             }
         }
 
-        // Cold or invalidated cache: decrypt ONLY item name and public key (never privateKey).
-        var resolved: [ResolvedSSHIdentity] = []
-        var rowsToPersist: [SSHPublicIdentityRecord] = []
-        resolved.reserveCapacity(eligibleCiphers.count)
-        rowsToPersist.reserveCapacity(eligibleCiphers.count)
-
-        for cipher in eligibleCiphers {
-            guard let encPublicKey = cipher.sshKey?.publicKey else {
-                continue
-            }
-
-            let itemKey: SymmetricCryptoKey?
-            if let encCipherKey = cipher.key {
-                guard let unwrapped = try? await keyring.unwrapCipherKey(
-                    encCipherKey,
-                    accountID: accountID
-                ) else {
-                    continue
-                }
-                itemKey = unwrapped
-            } else {
-                itemKey = nil
-            }
-            defer { itemKey?.erase() }
-
-            guard let name = try? await keyring.decryptString(
-                      cipher.name,
-                      accountID: accountID,
-                      cipherKey: itemKey
-                  ),
-                  let publicKeyLine = try? await keyring.decryptString(
-                      encPublicKey,
-                      accountID: accountID,
-                      cipherKey: itemKey
-                  ),
-                  let parsed = try? SSHKeyEncoding.parseAuthorizedPublicKey(publicKeyLine) else {
-                continue
-            }
-
-            resolved.append(
-                ResolvedSSHIdentity(
-                    cipherID: cipher.id,
-                    itemName: name,
-                    publicKeyBlob: parsed.blob
-                )
-            )
-            rowsToPersist.append(
-                SSHPublicIdentityRecord(
-                    cipherID: cipher.id,
-                    itemName: name,
-                    publicKeyBlobBase64: parsed.blob.base64EncodedString(),
-                    revisionDate: BitwardenJSON.formatISO8601Date(cipher.revisionDate)
-                )
-            )
+        guard let indexed = await Self.indexUnlockedIdentities(
+            accountID: accountID,
+            fileStore: fileStore,
+            keyring: keyring
+        ) else {
+            return []
         }
 
-        cachedIdentityRevisions[accountID] = currentRevisions
-        _ = try? await fileStore.mutateLocalState(accountID: accountID) { state in
-            state.sshPublicIdentities = rowsToPersist
+        cachedIdentityRevisions[accountID] = indexed.revisions
+        return indexed.records.compactMap { row in
+            guard let blob = Data(base64Encoded: row.publicKeyBlobBase64), !blob.isEmpty else { return nil }
+            return ResolvedSSHIdentity(cipherID: row.cipherID, itemName: row.itemName, publicKeyBlob: blob)
         }
-        return resolved
     }
 
     private func resolveIdentity(
@@ -1082,32 +1130,9 @@ public actor SSHAgentServer {
     }
 }
 
-// MARK: - Non-Blocking Async Unix Socket Helper
+// MARK: - Poll-Based Async Unix Socket Helper
 
 private final class AsyncUnixSocket: @unchecked Sendable {
-    private enum EventKind {
-        case read
-        case write
-    }
-
-    private enum WaitOutcome: Sendable {
-        case ready
-        case timedOut
-        case cancelled
-    }
-
-    private struct SendableDispatchSource: @unchecked Sendable {
-        let raw: any DispatchSourceProtocol
-        func cancel() { raw.cancel() }
-    }
-
-    private struct WaitState: @unchecked Sendable {
-        var outcome: WaitOutcome?
-        var source: SendableDispatchSource?
-        var timer: SendableDispatchSource?
-        var earlyCancelled = false
-    }
-
     private let fdLock = OSAllocatedUnfairLock<Int32>(initialState: -1)
     private let queue: DispatchQueue
 
@@ -1131,195 +1156,118 @@ private final class AsyncUnixSocket: @unchecked Sendable {
         }
     }
 
-    private func currentFD() throws -> Int32 {
-        let fd = fdLock.withLock { $0 }
-        guard fd >= 0 else {
-            throw SSHAgentError.socketIOFailed(EBADF)
-        }
-        return fd
-    }
-
     func readExact(
         _ count: Int,
         timeout: Duration,
         allowEOFAtStart: Bool
     ) async throws -> Data {
         guard count > 0 else { return Data() }
-        var buffer = [UInt8](repeating: 0, count: count)
-        var totalRead = 0
         let deadline = ContinuousClock.now.advanced(by: timeout)
+        let cancelled = OSAllocatedUnfairLock<Bool>(initialState: false)
 
-        while totalRead < count {
-            try Task.checkCancellation()
-            let fd = try currentFD()
-
-            let n: Int = buffer.withUnsafeMutableBytes { rawBuf in
-                guard let base = rawBuf.baseAddress else { return -1 }
-                return Darwin.read(fd, base.advanced(by: totalRead), count - totalRead)
-            }
-
-            if n > 0 {
-                totalRead += n
-                continue
-            }
-            if n == 0 {
-                if totalRead == 0 && allowEOFAtStart {
-                    return Data()
-                }
-                throw SSHAgentError.truncatedPacket
-            }
-
-            let err = errno
-            if err == EINTR { continue }
-            if err == EAGAIN || err == EWOULDBLOCK {
-                let remaining = ContinuousClock.now.duration(to: deadline)
-                guard remaining > .zero else {
-                    throw SSHAgentError.socketIOFailed(ETIMEDOUT)
-                }
-                let outcome = await waitForEvent(fd: fd, kind: .read, timeout: remaining)
-                switch outcome {
-                case .ready:
-                    continue
-                case .timedOut:
-                    throw SSHAgentError.socketIOFailed(ETIMEDOUT)
-                case .cancelled:
-                    throw CancellationError()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                queue.async { [self] in
+                    continuation.resume(with: Result {
+                        var buffer = [UInt8](repeating: 0, count: count)
+                        var totalRead = 0
+                        while totalRead < count {
+                            if cancelled.withLock({ $0 }) { throw CancellationError() }
+                            let fd = try currentFD()
+                            let n: Int = buffer.withUnsafeMutableBytes { rawBuf in
+                                guard let base = rawBuf.baseAddress else { return -1 }
+                                return Darwin.read(fd, base.advanced(by: totalRead), count - totalRead)
+                            }
+                            if n > 0 {
+                                totalRead += n
+                                continue
+                            }
+                            if n == 0 {
+                                if totalRead == 0 && allowEOFAtStart { return Data() }
+                                throw SSHAgentError.truncatedPacket
+                            }
+                            let err = errno
+                            if err == EINTR { continue }
+                            if err == EAGAIN || err == EWOULDBLOCK {
+                                try waitReady(fd: fd, events: Int16(POLLIN), deadline: deadline, cancelled: cancelled)
+                                continue
+                            }
+                            throw SSHAgentError.socketIOFailed(err)
+                        }
+                        return Data(buffer)
+                    })
                 }
             }
-            throw SSHAgentError.socketIOFailed(err)
+        } onCancel: {
+            cancelled.withLock { $0 = true }
         }
-
-        return Data(buffer)
     }
 
     func writeAll(_ data: Data, timeout: Duration) async throws {
         guard !data.isEmpty else { return }
-        let bytes = Array(data)
-        var totalWritten = 0
         let deadline = ContinuousClock.now.advanced(by: timeout)
+        let cancelled = OSAllocatedUnfairLock<Bool>(initialState: false)
 
-        while totalWritten < bytes.count {
-            try Task.checkCancellation()
-            let fd = try currentFD()
-
-            let n: Int = bytes.withUnsafeBytes { rawBuf in
-                guard let base = rawBuf.baseAddress else { return -1 }
-                return Darwin.write(fd, base.advanced(by: totalWritten), bytes.count - totalWritten)
-            }
-
-            if n > 0 {
-                totalWritten += n
-                continue
-            }
-
-            let err = errno
-            if err == EINTR { continue }
-            if err == EAGAIN || err == EWOULDBLOCK {
-                let remaining = ContinuousClock.now.duration(to: deadline)
-                guard remaining > .zero else {
-                    throw SSHAgentError.socketIOFailed(ETIMEDOUT)
-                }
-                let outcome = await waitForEvent(fd: fd, kind: .write, timeout: remaining)
-                switch outcome {
-                case .ready:
-                    continue
-                case .timedOut:
-                    throw SSHAgentError.socketIOFailed(ETIMEDOUT)
-                case .cancelled:
-                    throw CancellationError()
-                }
-            }
-            throw SSHAgentError.socketIOFailed(err)
-        }
-    }
-
-    private func waitForEvent(
-        fd: Int32,
-        kind: EventKind,
-        timeout: Duration
-    ) async -> WaitOutcome {
-        if Task.isCancelled {
-            return .cancelled
-        }
-
-        let state = OSAllocatedUnfairLock<WaitState>(initialState: WaitState())
-
-        @Sendable func finish(_ outcome: WaitOutcome) {
-            let sourceToCancel: SendableDispatchSource? = state.withLock { s in
-                guard s.outcome == nil else { return nil }
-                if let src = s.source {
-                    s.outcome = outcome
-                    return src
-                } else {
-                    if outcome == .cancelled {
-                        s.earlyCancelled = true
-                    }
-                    return nil
-                }
-            }
-            sourceToCancel?.cancel()
-        }
-
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { (continuation: CheckedContinuation<WaitOutcome, Never>) in
-                let rawSource: any DispatchSourceProtocol = switch kind {
-                case .read:
-                    DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
-                case .write:
-                    DispatchSource.makeWriteSource(fileDescriptor: fd, queue: queue)
-                }
-                let rawTimer = DispatchSource.makeTimerSource(queue: queue)
-                let wrappedSource = SendableDispatchSource(raw: rawSource)
-                let wrappedTimer = SendableDispatchSource(raw: rawTimer)
-
-                rawSource.setEventHandler {
-                    finish(.ready)
-                }
-                rawTimer.setEventHandler {
-                    finish(.timedOut)
-                }
-                // Resume continuation ONLY inside cancelHandler so libdispatch has fully
-                // unregistered the kevent before the caller can close `fd`.
-                rawSource.setCancelHandler {
-                    wrappedTimer.cancel()
-                    let finalOutcome = state.withLock { s -> WaitOutcome in
-                        s.source = nil
-                        s.timer = nil
-                        return s.outcome ?? .cancelled
-                    }
-                    continuation.resume(returning: finalOutcome)
-                }
-
-                let nanos = Self.nanoseconds(from: timeout)
-                rawTimer.schedule(deadline: .now() + .nanoseconds(nanos), leeway: .milliseconds(5))
-
-                let wasEarlyCancelled = state.withLock { s -> Bool in
-                    s.source = wrappedSource
-                    s.timer = wrappedTimer
-                    return s.earlyCancelled
-                }
-
-                rawTimer.resume()
-                rawSource.resume()
-
-                if wasEarlyCancelled {
-                    finish(.cancelled)
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                queue.async { [self] in
+                    continuation.resume(with: Result {
+                        let bytes = Array(data)
+                        var totalWritten = 0
+                        while totalWritten < bytes.count {
+                            if cancelled.withLock({ $0 }) { throw CancellationError() }
+                            let fd = try currentFD()
+                            let n: Int = bytes.withUnsafeBytes { rawBuf in
+                                guard let base = rawBuf.baseAddress else { return -1 }
+                                return Darwin.write(fd, base.advanced(by: totalWritten), bytes.count - totalWritten)
+                            }
+                            if n > 0 {
+                                totalWritten += n
+                                continue
+                            }
+                            let err = errno
+                            if err == EINTR { continue }
+                            if err == EAGAIN || err == EWOULDBLOCK {
+                                try waitReady(fd: fd, events: Int16(POLLOUT), deadline: deadline, cancelled: cancelled)
+                                continue
+                            }
+                            throw SSHAgentError.socketIOFailed(err)
+                        }
+                    })
                 }
             }
         } onCancel: {
-            finish(.cancelled)
+            cancelled.withLock { $0 = true }
         }
     }
 
-    private static func nanoseconds(from duration: Duration) -> Int {
-        let components = duration.components
-        let secNanos = components.seconds.multipliedReportingOverflow(by: 1_000_000_000)
-        if secNanos.overflow { return Int.max }
-        let attoNanos = components.attoseconds / 1_000_000_000
-        let total = secNanos.partialValue.addingReportingOverflow(attoNanos)
-        if total.overflow || total.partialValue <= 0 {
-            return total.overflow ? Int.max : 1
+    private func currentFD() throws -> Int32 {
+        let fd = fdLock.withLock { $0 }
+        guard fd >= 0 else { throw SSHAgentError.socketIOFailed(EBADF) }
+        return fd
+    }
+
+    private func waitReady(
+        fd: Int32,
+        events: Int16,
+        deadline: ContinuousClock.Instant,
+        cancelled: OSAllocatedUnfairLock<Bool>
+    ) throws {
+        while true {
+            if cancelled.withLock({ $0 }) { throw CancellationError() }
+            let remaining = ContinuousClock.now.duration(to: deadline)
+            guard remaining > .zero else { throw SSHAgentError.socketIOFailed(ETIMEDOUT) }
+            let remMs = Self.milliseconds(from: remaining)
+            let sliceMs = Int32(min(50, max(1, remMs)))
+            var pfd = pollfd(fd: fd, events: events, revents: 0)
+            let rc = Darwin.poll(&pfd, 1, sliceMs)
+            if rc > 0 { return }
+            if rc < 0 && errno != EINTR { throw SSHAgentError.socketIOFailed(errno) }
         }
-        return Int(min(total.partialValue, Int64(Int.max)))
+    }
+
+    private static func milliseconds(from duration: Duration) -> Int64 {
+        let c = duration.components
+        return c.seconds * 1_000 + c.attoseconds / 1_000_000_000_000_000
     }
 }

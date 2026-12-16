@@ -3,7 +3,7 @@ import VaultAutoFillEngine
 import VaultPrimitives
 
 /// Dedicated actor owning the in-process macOS SSH agent server lifecycle,
-/// approval cache cleanup, and public identity indexing (`local-state.json`).
+/// approval policy synchronization, approval cache cleanup, and public identity indexing.
 actor SSHAgentController {
     private let fileStore: VaultFileStore
     private let keyring: VaultKeyring
@@ -78,6 +78,7 @@ actor SSHAgentController {
         }
 
         if let existing = server, await existing.isRunning {
+            await existing.setApprovalPolicy(approvalPolicy)
             isEnabled = true
             lastError = nil
             return await status(approvalPolicy: approvalPolicy)
@@ -89,6 +90,7 @@ actor SSHAgentController {
             fileStore: fileStore,
             keyring: keyring,
             prompter: prompter,
+            approvalPolicy: approvalPolicy,
             ephemeralRelockHandler: onEphemeralRelock
         )
 
@@ -110,6 +112,12 @@ actor SSHAgentController {
         return await status(approvalPolicy: approvalPolicy)
     }
 
+    func updateApprovalPolicy(_ policy: SSHApprovalPolicyPreference) async {
+        if let server {
+            await server.setApprovalPolicy(policy)
+        }
+    }
+
     func clearApprovals() async {
         if let server {
             await server.approvalCache.clearAll()
@@ -125,46 +133,17 @@ actor SSHAgentController {
         }
     }
 
-    /// Rebuilds the cached SSH public identities in `local-state.json` for `accountID`
-    /// while unlocked (decrypting ONLY item names and public keys, never private keys).
+    /// Rebuilds the cached SSH public identities in `local-state.json` via the single shared indexer,
+    /// keeping `SSHAgentServer.cachedIdentityRevisions` synchronized when the server is running.
     func refreshPublicIdentities(accountID: String) async {
-        guard await keyring.isUnlocked(accountID: accountID),
-              let cache = try? await fileStore.loadVaultCache(accountID: accountID) else {
-            return
-        }
-        var records: [SSHPublicIdentityRecord] = []
-        for cipher in cache.ciphers.values where
-            cipher.type == .sshKey
-            && cipher.organizationId == nil
-            && cipher.deletedDate == nil
-            && cipher.archivedDate == nil
-            && cipher.reprompt == 0
-        {
-            guard let encPublicKey = cipher.sshKey?.publicKey else { continue }
-            let itemKey: SymmetricCryptoKey?
-            if let encKey = cipher.key {
-                itemKey = try? await keyring.unwrapCipherKey(encKey, accountID: accountID)
-            } else {
-                itemKey = nil
-            }
-            defer { itemKey?.erase() }
-
-            guard let name = try? await keyring.decryptString(cipher.name, accountID: accountID, cipherKey: itemKey),
-                  let pubLine = try? await keyring.decryptString(encPublicKey, accountID: accountID, cipherKey: itemKey),
-                  let parsed = try? SSHKeyEncoding.parseAuthorizedPublicKey(pubLine) else {
-                continue
-            }
-            records.append(
-                SSHPublicIdentityRecord(
-                    cipherID: cipher.id,
-                    itemName: name,
-                    publicKeyBlobBase64: parsed.blob.base64EncodedString(),
-                    revisionDate: BitwardenJSON.formatISO8601Date(cipher.revisionDate)
-                )
+        if let server {
+            await server.refreshUnlockedIdentities(accountID: accountID)
+        } else {
+            _ = await SSHAgentServer.indexUnlockedIdentities(
+                accountID: accountID,
+                fileStore: fileStore,
+                keyring: keyring
             )
-        }
-        _ = try? await fileStore.mutateLocalState(accountID: accountID) { state in
-            state.sshPublicIdentities = records
         }
     }
 }
