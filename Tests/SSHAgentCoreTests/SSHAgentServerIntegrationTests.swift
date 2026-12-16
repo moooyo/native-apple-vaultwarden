@@ -173,9 +173,7 @@ struct SSHAgentServerIntegrationTests {
                 deletedDate: deletedDate,
                 archivedDate: archivedDate
             )
-            try await fileStore.mutateVaultCache(accountID: accountID) { cache in
-                cache.ciphers[id] = response
-            }
+            try await fileStore.upsertCipher(response, accountID: accountID)
         }
 
         func cleanup() {
