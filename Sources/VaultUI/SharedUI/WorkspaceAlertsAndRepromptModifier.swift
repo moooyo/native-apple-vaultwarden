@@ -2,9 +2,8 @@ import SwiftUI
 import VaultCore
 import VaultPrimitives
 
-/// Reusable SwiftUI `ViewModifier` attaching the shared `RepromptPasswordSheet`, folder
-/// create/rename/delete alerts, and empty-trash / permanent-delete confirmations driven by
-/// `WorkspaceCommandCoordinator`.
+/// Reusable SwiftUI `ViewModifier` attaching `RepromptPasswordSheet`, folder create/rename/delete
+/// alerts, and destructive confirmations driven by `WorkspaceCommandCoordinator`.
 public struct WorkspaceAlertsAndRepromptModifier: ViewModifier {
     @Bindable var coordinator: WorkspaceCommandCoordinator
     let accountID: String
@@ -14,261 +13,108 @@ public struct WorkspaceAlertsAndRepromptModifier: ViewModifier {
         self.accountID = accountID
     }
 
+    private var isTextFolderDialogPresented: Binding<Bool> {
+        Binding(
+            get: {
+                switch coordinator.activeFolderDialog {
+                case .create, .rename: return true
+                default: return false
+                }
+            },
+            set: { if !$0 { coordinator.activeFolderDialog = nil; coordinator.folderDialogName = "" } }
+        )
+    }
+
+    private var isDeleteFolderPresented: Binding<Bool> {
+        Binding(
+            get: { if case .delete = coordinator.activeFolderDialog { return true }; return false },
+            set: { if !$0 { coordinator.activeFolderDialog = nil } }
+        )
+    }
+
+    private var isDestructivePresented: Binding<Bool> {
+        Binding(
+            get: { coordinator.destructiveConfirmation != nil },
+            set: { if !$0 { coordinator.destructiveConfirmation = nil } }
+        )
+    }
+
     public func body(content: Content) -> some View {
+        let isRename: Bool = { if case .rename = coordinator.activeFolderDialog { return true }; return false }()
+        let trimmedName = coordinator.folderDialogName.trimmingCharacters(in: .whitespacesAndNewlines)
+
         content
             .sheet(item: $coordinator.pendingRepromptAction) { action in
                 RepromptPasswordSheet(
-                    onVerify: { password in
-                        try await coordinator.performPendingRepromptAction(action, password: password)
-                    },
-                    onCancel: {
-                        coordinator.pendingRepromptAction = nil
-                    }
+                    onVerify: { pw in try await coordinator.performPendingRepromptAction(action, password: pw) },
+                    onCancel: { coordinator.pendingRepromptAction = nil }
                 )
             }
-            .alert(
-                Text("New Folder", bundle: .module),
-                isPresented: Binding(
-                    get: {
-                        if case .create = coordinator.activeFolderDialog { return true }
-                        return false
-                    },
-                    set: { presented in
-                        if !presented, case .create = coordinator.activeFolderDialog {
-                            coordinator.activeFolderDialog = nil
-                            coordinator.folderDialogName = ""
-                        }
-                    }
-                )
-            ) {
-                TextField(
-                    text: $coordinator.folderDialogName,
-                    prompt: Text("Folder name", bundle: .module)
-                ) {
+            .alert(Text(isRename ? "Rename Folder" : "New Folder", bundle: .module), isPresented: isTextFolderDialogPresented) {
+                TextField(text: $coordinator.folderDialogName, prompt: Text("Folder name", bundle: .module)) {
                     Text("Folder name", bundle: .module)
                 }
-                .onSubmit {
-                    guard !coordinator.folderDialogName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                        return
-                    }
-                    Task {
-                        await coordinator.confirmCreateFolder()
-                    }
-                }
-                Button {
-                    Task {
-                        await coordinator.confirmCreateFolder()
-                    }
-                } label: {
-                    Text("Save", bundle: .module)
-                }
-                .disabled(coordinator.folderDialogName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
+                .onSubmit { submitFolderTextDialog() }
+                Button { submitFolderTextDialog() } label: { Text("Save", bundle: .module) }
+                    .disabled(trimmedName.isEmpty)
                 Button(role: .cancel) {
                     coordinator.activeFolderDialog = nil
                     coordinator.folderDialogName = ""
-                } label: {
-                    Text("Cancel", bundle: .module)
-                }
+                } label: { Text("Cancel", bundle: .module) }
             }
-            .alert(
-                Text("Rename Folder", bundle: .module),
-                isPresented: Binding(
-                    get: {
-                        if case .rename = coordinator.activeFolderDialog { return true }
-                        return false
-                    },
-                    set: { presented in
-                        if !presented, case .rename = coordinator.activeFolderDialog {
-                            coordinator.activeFolderDialog = nil
-                            coordinator.folderDialogName = ""
-                        }
-                    }
-                )
-            ) {
-                TextField(
-                    text: $coordinator.folderDialogName,
-                    prompt: Text("Folder name", bundle: .module)
-                ) {
-                    Text("Folder name", bundle: .module)
-                }
-                .onSubmit {
-                    guard case .rename(let folder) = coordinator.activeFolderDialog,
-                          !coordinator.folderDialogName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                        return
-                    }
-                    Task {
-                        await coordinator.confirmRenameFolder(folder: folder)
-                    }
-                }
-                Button {
-                    guard case .rename(let folder) = coordinator.activeFolderDialog else { return }
-                    Task {
-                        await coordinator.confirmRenameFolder(folder: folder)
-                    }
-                } label: {
-                    Text("Save", bundle: .module)
-                }
-                .disabled(coordinator.folderDialogName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                Button(role: .cancel) {
-                    coordinator.activeFolderDialog = nil
-                    coordinator.folderDialogName = ""
-                } label: {
-                    Text("Cancel", bundle: .module)
-                }
-            }
-            .alert(
-                deleteFolderTitle,
-                isPresented: Binding(
-                    get: {
-                        if case .delete = coordinator.activeFolderDialog { return true }
-                        return false
-                    },
-                    set: { presented in
-                        if !presented, case .delete = coordinator.activeFolderDialog {
-                            coordinator.activeFolderDialog = nil
-                        }
-                    }
-                )
-            ) {
-                Button(role: .cancel) {
-                    coordinator.activeFolderDialog = nil
-                } label: {
-                    Text("Cancel", bundle: .module)
-                }
+            .alert(Text("Delete Folder?", bundle: .module), isPresented: isDeleteFolderPresented) {
                 Button(role: .destructive) {
-                    guard case .delete(let folder) = coordinator.activeFolderDialog else { return }
-                    Task {
-                        await coordinator.performDeleteFolder(folder: folder)
+                    if case .delete(let folder) = coordinator.activeFolderDialog {
+                        Task { await coordinator.performDeleteFolder(folder: folder) }
                     }
-                } label: {
-                    Text("Delete Folder", bundle: .module)
-                }
+                } label: { Text("Delete", bundle: .module) }
+                Button(role: .cancel) { coordinator.activeFolderDialog = nil } label: { Text("Cancel", bundle: .module) }
             } message: {
-                if case .delete(let folder) = coordinator.activeFolderDialog {
-                    Text(
-                        "The \(folder.itemCount) item(s) in this folder will not be deleted and will move to Unfiled.",
-                        bundle: .module
-                    )
-                }
+                Text("Items inside this folder will become unfiled and will not be deleted.", bundle: .module)
             }
-            .alert(
-                Text("Empty Trash?", bundle: .module),
-                isPresented: Binding(
-                    get: {
-                        if case .emptyTrash = coordinator.destructiveConfirmation { return true }
-                        return false
-                    },
-                    set: { presented in
-                        if !presented, case .emptyTrash = coordinator.destructiveConfirmation {
-                            coordinator.destructiveConfirmation = nil
-                        }
-                    }
-                )
-            ) {
-                Button(role: .cancel) {
+            .confirmationDialog(destructiveTitle, isPresented: isDestructivePresented, titleVisibility: .visible) {
+                Button(role: .destructive) {
+                    guard let action = coordinator.destructiveConfirmation else { return }
                     coordinator.destructiveConfirmation = nil
-                } label: {
-                    Text("Cancel", bundle: .module)
-                }
-                Button(role: .destructive) {
-                    Task {
-                        await coordinator.confirmEmptyTrash()
-                    }
-                } label: {
-                    Text("Empty Trash", bundle: .module)
-                }
+                    Task { await executeDestructive(action) }
+                } label: { destructiveButtonLabel }
+                Button(role: .cancel) { coordinator.destructiveConfirmation = nil } label: { Text("Cancel", bundle: .module) }
             } message: {
-                Text(
-                    "All trashed items will be permanently destroyed and cannot be recovered.",
-                    bundle: .module
-                )
-            }
-            .alert(
-                Text("Delete Permanently?", bundle: .module),
-                isPresented: Binding(
-                    get: {
-                        if case .permanentlyDeleteCipher = coordinator.destructiveConfirmation { return true }
-                        return false
-                    },
-                    set: { presented in
-                        if !presented, case .permanentlyDeleteCipher = coordinator.destructiveConfirmation {
-                            coordinator.destructiveConfirmation = nil
-                        }
-                    }
-                )
-            ) {
-                Button(role: .cancel) {
-                    coordinator.destructiveConfirmation = nil
-                } label: {
-                    Text("Cancel", bundle: .module)
-                }
-                Button(role: .destructive) {
-                    guard case .permanentlyDeleteCipher(let cipherID) = coordinator.destructiveConfirmation else {
-                        return
-                    }
-                    Task {
-                        await coordinator.confirmPermanentDelete(cipherID: cipherID)
-                    }
-                } label: {
-                    Text("Delete Permanently", bundle: .module)
-                }
-            } message: {
-                Text(
-                    "This item will be permanently destroyed and cannot be recovered.",
-                    bundle: .module
-                )
-            }
-            .alert(
-                bulkDeleteTitle,
-                isPresented: Binding(
-                    get: {
-                        if case .bulkPermanentlyDelete = coordinator.destructiveConfirmation { return true }
-                        return false
-                    },
-                    set: { presented in
-                        if !presented, case .bulkPermanentlyDelete = coordinator.destructiveConfirmation {
-                            coordinator.destructiveConfirmation = nil
-                        }
-                    }
-                )
-            ) {
-                Button(role: .cancel) {
-                    coordinator.destructiveConfirmation = nil
-                } label: {
-                    Text("Cancel", bundle: .module)
-                }
-                Button(role: .destructive) {
-                    guard case .bulkPermanentlyDelete(let ids) = coordinator.destructiveConfirmation else {
-                        return
-                    }
-                    Task {
-                        await coordinator.confirmBulkPermanentDelete(cipherIDs: ids)
-                    }
-                } label: {
-                    Text("Delete Permanently", bundle: .module)
-                }
-            } message: {
-                Text(
-                    "These items will be permanently destroyed and cannot be recovered.",
-                    bundle: .module
-                )
+                Text("This action cannot be undone.", bundle: .module)
             }
     }
 
-    private var deleteFolderTitle: Text {
-        if case .delete(let folder) = coordinator.activeFolderDialog {
-            return Text("Delete \"\(folder.name)\"?", bundle: .module)
+    private func submitFolderTextDialog() {
+        guard !coordinator.folderDialogName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        switch coordinator.activeFolderDialog {
+        case .create: Task { await coordinator.confirmCreateFolder() }
+        case .rename(let folder): Task { await coordinator.confirmRenameFolder(folder: folder) }
+        default: break
         }
-        return Text("Delete Folder?", bundle: .module)
     }
 
-    private var bulkDeleteTitle: Text {
-        if case .bulkPermanentlyDelete(let ids) = coordinator.destructiveConfirmation {
-            return Text("Delete \(ids.count) Items Permanently?", bundle: .module)
+    private var destructiveTitle: Text {
+        switch coordinator.destructiveConfirmation {
+        case .emptyTrash: Text("Empty Trash?", bundle: .module)
+        case .permanentlyDeleteCipher: Text("Delete Item Permanently?", bundle: .module)
+        case .bulkPermanentlyDelete(let ids): Text("Delete \(ids.count) Items Permanently?", bundle: .module)
+        case nil: Text("")
         }
-        return Text("Delete Permanently?", bundle: .module)
+    }
+
+    private var destructiveButtonLabel: Text {
+        switch coordinator.destructiveConfirmation {
+        case .emptyTrash: Text("Empty Trash", bundle: .module)
+        default: Text("Delete Permanently", bundle: .module)
+        }
+    }
+
+    private func executeDestructive(_ action: WorkspaceDestructiveConfirmation) async {
+        switch action {
+        case .emptyTrash: await coordinator.confirmEmptyTrash()
+        case .permanentlyDeleteCipher(let id): await coordinator.confirmPermanentDelete(cipherID: id)
+        case .bulkPermanentlyDelete(let ids): await coordinator.confirmBulkPermanentDelete(cipherIDs: ids)
+        }
     }
 }
 
@@ -277,11 +123,6 @@ public extension View {
         coordinator: WorkspaceCommandCoordinator,
         accountID: String
     ) -> some View {
-        modifier(
-            WorkspaceAlertsAndRepromptModifier(
-                coordinator: coordinator,
-                accountID: accountID
-            )
-        )
+        modifier(WorkspaceAlertsAndRepromptModifier(coordinator: coordinator, accountID: accountID))
     }
 }
