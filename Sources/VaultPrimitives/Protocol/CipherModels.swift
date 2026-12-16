@@ -10,8 +10,6 @@ public struct CipherResponse: Codable, Sendable, Equatable {
     public let notes: EncString?
     public let favorite: Bool
     public let reprompt: Int
-    public let edit: Bool?
-    public let viewPassword: Bool?
     public let login: LoginModel?
     public let card: CardModel?
     public let identity: IdentityModel?
@@ -19,7 +17,6 @@ public struct CipherResponse: Codable, Sendable, Equatable {
     public let sshKey: SshKeyModel?
     public let fields: [FieldModel]?
     public let attachments: [AttachmentModel]?
-    public let collectionIds: [String]?
     public let passwordHistory: [PasswordHistoryModel]?
     public let key: EncString?
     public let revision: RevisionTimestamp
@@ -37,8 +34,6 @@ public struct CipherResponse: Codable, Sendable, Equatable {
         notes: EncString? = nil,
         favorite: Bool = false,
         reprompt: Int = 0,
-        edit: Bool? = nil,
-        viewPassword: Bool? = nil,
         login: LoginModel? = nil,
         card: CardModel? = nil,
         identity: IdentityModel? = nil,
@@ -46,7 +41,6 @@ public struct CipherResponse: Codable, Sendable, Equatable {
         sshKey: SshKeyModel? = nil,
         fields: [FieldModel]? = nil,
         attachments: [AttachmentModel]? = nil,
-        collectionIds: [String]? = nil,
         passwordHistory: [PasswordHistoryModel]? = nil,
         key: EncString? = nil,
         revisionDate: Date,
@@ -62,8 +56,6 @@ public struct CipherResponse: Codable, Sendable, Equatable {
         self.notes = notes
         self.favorite = favorite
         self.reprompt = reprompt
-        self.edit = edit
-        self.viewPassword = viewPassword
         self.login = login
         self.card = card
         self.identity = identity
@@ -71,7 +63,6 @@ public struct CipherResponse: Codable, Sendable, Equatable {
         self.sshKey = sshKey
         self.fields = fields
         self.attachments = attachments
-        self.collectionIds = collectionIds
         self.passwordHistory = passwordHistory
         self.key = key
         self.revision = RevisionTimestamp(date: revisionDate)
@@ -98,8 +89,6 @@ public struct CipherResponse: Codable, Sendable, Equatable {
         self.notes = request.notes
         self.favorite = request.favorite
         self.reprompt = request.reprompt
-        self.edit = true
-        self.viewPassword = true
         self.login = request.login
         self.card = request.card
         self.identity = request.identity
@@ -107,7 +96,6 @@ public struct CipherResponse: Codable, Sendable, Equatable {
         self.sshKey = request.sshKey
         self.fields = request.fields
         self.attachments = attachments
-        self.collectionIds = nil
         self.passwordHistory = request.passwordHistory
         self.key = request.key
         self.revision = revision
@@ -125,8 +113,6 @@ public struct CipherResponse: Codable, Sendable, Equatable {
         case notes
         case favorite
         case reprompt
-        case edit
-        case viewPassword
         case login
         case card
         case identity
@@ -134,7 +120,6 @@ public struct CipherResponse: Codable, Sendable, Equatable {
         case sshKey
         case fields
         case attachments
-        case collectionIds
         case passwordHistory
         case key
         case revision = "revisionDate"
@@ -153,8 +138,6 @@ public struct CipherResponse: Codable, Sendable, Equatable {
         self.notes = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.notes)
         self.favorite = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.favorite) ?? false
         self.reprompt = try container.decodeIfPresent(Int.self, forKey: CodingKeys.reprompt) ?? 0
-        self.edit = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.edit)
-        self.viewPassword = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.viewPassword)
         self.login = try container.decodeIfPresent(LoginModel.self, forKey: CodingKeys.login)
         self.card = try container.decodeIfPresent(CardModel.self, forKey: CodingKeys.card)
         self.identity = try container.decodeIfPresent(IdentityModel.self, forKey: CodingKeys.identity)
@@ -162,7 +145,6 @@ public struct CipherResponse: Codable, Sendable, Equatable {
         self.sshKey = try container.decodeIfPresent(SshKeyModel.self, forKey: CodingKeys.sshKey)
         self.fields = try container.decodeIfPresent([FieldModel].self, forKey: CodingKeys.fields)
         self.attachments = try container.decodeIfPresent([AttachmentModel].self, forKey: CodingKeys.attachments)
-        self.collectionIds = try container.decodeIfPresent([String].self, forKey: CodingKeys.collectionIds)
         self.passwordHistory = try container.decodeIfPresent([PasswordHistoryModel].self, forKey: CodingKeys.passwordHistory)
         self.key = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.key)
         self.revision = try container.decode(RevisionTimestamp.self, forKey: CodingKeys.revision)

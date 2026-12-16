@@ -16,7 +16,7 @@ let package = Package(
     ],
     dependencies: [],
     targets: [
-        // MARK: - 1. CArgon2 (Audited upstream phc-winner-argon2 20190702 with ARM64 NEON + pthreads)
+        // MARK: - 1. CArgon2 (Audited upstream phc-winner-argon2 20190702 reference C + pthreads)
         .target(
             name: "CArgon2",
             exclude: [
@@ -25,7 +25,6 @@ let package = Package(
                 "upstream/src/argon2.c",
                 "upstream/src/encoding.c",
                 "upstream/src/encoding.h",
-                "upstream/src/ref.c",
             ],
             publicHeadersPath: "include",
             cSettings: [
@@ -56,7 +55,7 @@ let package = Package(
         ),
         .testTarget(
             name: "VaultFido2Tests",
-            dependencies: ["VaultPrimitives"]
+            dependencies: ["VaultPrimitives", "VaultTestSupport"]
         ),
 
         // MARK: - 2b. VaultStorage (Zero-Dep System libsqlite3 Shared Store + Offline Outbox)

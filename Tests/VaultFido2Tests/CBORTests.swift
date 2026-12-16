@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import VaultTestSupport
 @testable import VaultPrimitives
 
 @Suite("CBOR Deterministic Codec")

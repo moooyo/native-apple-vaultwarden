@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import Testing
+import VaultTestSupport
 @testable import VaultPrimitives
 
 @Suite("Fido2Authenticator Registration and Assertion")

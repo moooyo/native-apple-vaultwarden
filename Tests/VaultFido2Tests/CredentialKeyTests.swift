@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import Testing
+import VaultTestSupport
 @testable import VaultPrimitives
 
 @Suite("CredentialKey Generation, PKCS#8, and Signatures")

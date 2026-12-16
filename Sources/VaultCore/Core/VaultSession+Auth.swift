@@ -81,7 +81,7 @@ extension VaultSession {
             customHeaders: customHeaders
         )
         let material = try await deriveLoginMaterial(password: masterPassword, salt: normalizedEmail, kdf: kdf)
-        material.masterKeyBuffer.erase()
+        material.masterKey.erase()
         let hash = material.passwordHash
         let client = try makeEphemeralAPIClient(
             serverURL: serverURL,
@@ -148,7 +148,7 @@ extension VaultSession {
             salt: normalizedEmail,
             kdf: kdf
         )
-        defer { derivedLogin.masterKeyBuffer.erase() }
+        defer { derivedLogin.masterKey.erase() }
         let passwordHash = derivedLogin.passwordHash
 
         let client = try makeEphemeralAPIClient(
@@ -267,16 +267,9 @@ extension VaultSession {
         // Unlock keyring reusing the already-derived masterKey whenever KDF parameters and salt match.
         do {
             if effectiveKDF == kdf, unlockSalt == normalizedEmail {
-                let masterBox = try derivedLogin.masterKeyBuffer.withLiveBytes { raw -> SecretBox in
-                    var box = SecretBox(count: raw.count)
-                    box.withUnsafeMutableBytes { dst in
-                        dst.copyMemory(from: raw)
-                    }
-                    return box
-                }
                 _ = try await keyring.unlock(
                     accountID: stored.id,
-                    masterKey: masterBox,
+                    masterKey: derivedLogin.masterKey,
                     protectedUserKey: protectedKey
                 )
             } else {
@@ -695,7 +688,7 @@ extension VaultSession {
     }
 
     private struct DerivedLoginMaterial: Sendable {
-        let masterKeyBuffer: ErasableBuffer
+        let masterKey: SecretBox
         let passwordHash: String
     }
 
@@ -708,8 +701,7 @@ extension VaultSession {
             return try await computePool.run {
                 let masterKey = try KDF.deriveMasterKey(password: password, email: salt, parameters: kdf)
                 let hash = try KDF.masterPasswordHash(masterKey: masterKey, password: password)
-                let buffer = ErasableBuffer(copying: masterKey)
-                return DerivedLoginMaterial(masterKeyBuffer: buffer, passwordHash: hash)
+                return DerivedLoginMaterial(masterKey: masterKey, passwordHash: hash)
             }
         } catch {
             throw VaultCoreError.map(error)

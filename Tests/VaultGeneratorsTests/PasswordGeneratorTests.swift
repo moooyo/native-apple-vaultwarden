@@ -142,6 +142,25 @@ struct PasswordGeneratorTests {
         #expect(PasswordGenerator.strengthLevel(for: strongPassword).rawValue == 4)
     }
 
+    @Test("Requested minDigits and minSymbols are honored verbatim even when sum equals length")
+    func honorsRequestedMinimumsVerbatim() throws {
+        let options = PasswordOptions(
+            length: 6,
+            includeLowercase: true,
+            includeUppercase: true,
+            includeDigits: true,
+            includeSymbols: true,
+            minDigits: 4,
+            minSymbols: 2
+        )
+        for _ in 0..<10 {
+            let pw = try PasswordGenerator.generate(options: options)
+            #expect(pw.count == 6)
+            #expect(pw.filter(\.isNumber).count == 4)
+            #expect(pw.filter { "!@#$%^&*".contains($0) }.count == 2)
+        }
+    }
+
     @Test("Overflowing minDigits + minSymbols throws invalidMinimumCount instead of trapping")
     func overflowingMinimumCountsThrows() {
         let options = PasswordOptions(

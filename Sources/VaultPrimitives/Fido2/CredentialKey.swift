@@ -132,18 +132,6 @@ public struct CredentialKey: Sendable {
             catch { throw Fido2Error.signingFailed }
         }
     }
-
-    public func verify(signature: Data, for payload: Data) throws -> Bool {
-        switch storage {
-        case .es256(let key):
-            guard let ecdsaSig = try? P256.Signing.ECDSASignature(derRepresentation: signature) else {
-                return false
-            }
-            return key.publicKey.isValidSignature(ecdsaSig, for: payload)
-        case .edDSA(let key):
-            return key.publicKey.isValidSignature(signature, for: payload)
-        }
-    }
 }
 
 // MARK: - Internal Minimal PKCS#8 DER Codec (ES256 / Ed25519 Only)

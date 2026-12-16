@@ -7,7 +7,7 @@ struct SecretBoxAndSymmetricTests {
     @Test("SecretBox erasure zeroes memory while preserving isolated copies")
     func secretBoxErasure() {
         let rawBytes: [UInt8] = Array(1...32)
-        var box = SecretBox(copying: rawBytes)
+        let box = SecretBox(copying: rawBytes)
         let copy = box.isolatedCopy()
 
         #expect(box.count == 32)
@@ -29,10 +29,10 @@ struct SecretBoxAndSymmetricTests {
         #expect(copyIntact)
     }
 
-    @Test("ErasableBuffer erasure and isolation")
-    func erasableBufferErasure() {
+    @Test("SecretBox erased mutable access throws keyErased instead of crashing")
+    func secretBoxErasedMutableThrows() {
         let original = Data([0xDE, 0xAD, 0xBE, 0xEF, 0x11, 0x22, 0x33, 0x44])
-        let buf = ErasableBuffer(copying: original)
+        let buf = SecretBox(copying: original)
         let copy = buf.isolatedCopy()
 
         buf.erase()
@@ -41,6 +41,12 @@ struct SecretBoxAndSymmetricTests {
         #expect(cleared)
         let intact = copy.withUnsafeBytes { Data($0) == original }
         #expect(intact)
+        #expect(throws: CryptoError.keyErased) {
+            try buf.withLiveMutableBytes { _ in }
+        }
+        #expect(throws: CryptoError.keyErased) {
+            try buf.withLiveMutableSpan { _ in }
+        }
     }
 
     @Test("SecureRandom produces non-zero unique outputs")
@@ -319,12 +325,12 @@ struct SecretBoxAndSymmetricTests {
         }
     }
 
-    @Test("SecretBox and ErasableBuffer Span APIs and concurrent Mutex erase safety")
-    func secretBoxAndErasableBufferSpansAndConcurrency() async throws {
+    @Test("SecretBox Span APIs and concurrent Mutex erase safety")
+    func secretBoxSpansAndConcurrency() async throws {
         let seed: [UInt8] = Array(1...48)
 
         // SecretBox Span and RawSpan initializers + withSpan / withMutableSpan
-        var boxFromSpan = SecretBox(copying: seed.span)
+        let boxFromSpan = SecretBox(copying: seed.span)
         let boxFromRaw = SecretBox(copying: seed.span.bytes)
         #expect(boxFromSpan.count == 48)
         #expect(boxFromRaw.count == 48)
@@ -342,7 +348,7 @@ struct SecretBoxAndSymmetricTests {
         let boxesEqualAfterMutate = boxFromSpan.constantTimeEquals(boxFromRaw)
         #expect(!boxesEqualAfterMutate)
 
-        // Empty SecretBox / ErasableBuffer from Span
+        // Empty SecretBox from Span
         let emptyBytes: [UInt8] = []
         let emptyBox = SecretBox(copying: emptyBytes.span)
         let emptyBoxIsEmpty = emptyBox.isEmpty
@@ -350,8 +356,8 @@ struct SecretBoxAndSymmetricTests {
         let emptySpanIsEmpty = emptyBox.withSpan { $0.isEmpty }
         #expect(emptySpanIsEmpty)
 
-        // ErasableBuffer Span initializer, withSpan, withLiveSpan
-        let buffer = ErasableBuffer(copying: seed.span)
+        // SecretBox live span check
+        let buffer = SecretBox(copying: seed.span)
         let liveMatches = try buffer.withLiveSpan { span in
             SecureBytes.constantTimeEqual(span, seed.span)
         }
@@ -360,7 +366,7 @@ struct SecretBoxAndSymmetricTests {
         // Concurrent readers racing with Mutex-guarded erase() must never see a partial wipe (zero TOCTOU).
         for _ in 0..<20 {
             let pattern: [UInt8] = Array(repeating: 0xA5, count: 64)
-            let shared = ErasableBuffer(copying: pattern.span)
+            let shared = SecretBox(copying: pattern.span)
 
             await withTaskGroup(of: Bool.self) { group in
                 for _ in 0..<6 {

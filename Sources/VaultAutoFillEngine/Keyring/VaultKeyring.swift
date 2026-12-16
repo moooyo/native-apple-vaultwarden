@@ -278,11 +278,11 @@ public actor VaultKeyring {
 
     /// Derives a domain-separated 32-byte HKDF-SHA256 key from `accountID`'s unlocked `UserKey`
     /// (used for offline outbox sealing and sealed SQLite display indexes). Caller MUST erase when done.
-    public func derivePurposeKey(accountID: String, info: String) throws -> ErasableBuffer {
+    public func derivePurposeKey(accountID: String, info: String) throws -> SecretBox {
         let context = try requireContext(for: accountID)
         let derived = try context.userKey.deriveScopedKey(info: info)
         defer { derived.erase() }
-        let buffer = ErasableBuffer(count: 32)
+        let buffer = SecretBox(count: 32)
         try derived.withLiveCombinedBytes { bytes in
             buffer.withUnsafeMutableBytes { dest in
                 dest.copyMemory(from: UnsafeRawBufferPointer(rebasing: bytes.prefix(32)))

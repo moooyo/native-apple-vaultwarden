@@ -326,7 +326,7 @@ public final class LoginViewModel {
     }
 
     public static func preferredProvider(from providers: [TwoFactorProvider]) -> TwoFactorProvider? {
-        let order: [TwoFactorProvider] = [.authenticator, .webAuthn, .email, .yubikey, .duo, .organizationDuo]
+        let order: [TwoFactorProvider] = [.authenticator, .webAuthn, .email, .yubikey, .duo]
         for candidate in order where providers.contains(candidate) {
             return candidate
         }

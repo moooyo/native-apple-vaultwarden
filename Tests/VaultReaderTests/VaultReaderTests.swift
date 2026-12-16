@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import Testing
+import VaultTestSupport
 import VaultPrimitives
 import VaultAutoFillEngine
 

@@ -72,125 +72,10 @@ public enum SecureBytes {
     }
 }
 
-/// A non-copyable, heap-allocated buffer for sensitive material (master keys,
-/// private keys, raw KDF outputs) that wipes its memory with `memset_s` on `deinit`.
-public struct SecretBox: ~Copyable, @unchecked Sendable {
-    private var storage: UnsafeMutableRawBufferPointer
-
-    public var count: Int { storage.count }
-    public var isEmpty: Bool { storage.isEmpty }
-
-    public init(count: Int) {
-        precondition(count >= 0, "SecretBox count must be non-negative")
-        let raw = UnsafeMutableRawPointer.allocate(
-            byteCount: max(1, count),
-            alignment: MemoryLayout<UInt64>.alignment
-        )
-        raw.initializeMemory(as: UInt8.self, repeating: 0, count: max(1, count))
-        self.storage = UnsafeMutableRawBufferPointer(start: raw, count: count)
-    }
-
-    public init(copying data: Data) {
-        self.init(count: data.count)
-        if !data.isEmpty {
-            data.withUnsafeBytes { source in
-                storage.copyMemory(from: source)
-            }
-        }
-    }
-
-    public init(copying bytes: [UInt8]) {
-        self.init(count: bytes.count)
-        if !bytes.isEmpty {
-            bytes.withUnsafeBytes { source in
-                storage.copyMemory(from: source)
-            }
-        }
-    }
-
-    public init(copying bytes: Span<UInt8>) {
-        self.init(count: bytes.count)
-        if !bytes.isEmpty {
-            bytes.withUnsafeBytes { source in
-                storage.copyMemory(from: source)
-            }
-        }
-    }
-
-    public init(copying bytes: RawSpan) {
-        self.init(count: bytes.byteCount)
-        if !bytes.isEmpty {
-            bytes.withUnsafeBytes { source in
-                storage.copyMemory(from: source)
-            }
-        }
-    }
-
-    public borrowing func withUnsafeBytes<R: ~Copyable>(
-        _ body: (UnsafeRawBufferPointer) throws -> R
-    ) rethrows -> R {
-        try body(UnsafeRawBufferPointer(storage))
-    }
-
-    public mutating func withUnsafeMutableBytes<R: ~Copyable>(
-        _ body: (UnsafeMutableRawBufferPointer) throws -> R
-    ) rethrows -> R {
-        try body(storage)
-    }
-
-    public borrowing func withSpan<R: ~Copyable>(
-        _ body: (Span<UInt8>) throws -> R
-    ) rethrows -> R {
-        let typed = UnsafeBufferPointer(
-            start: storage.baseAddress?.assumingMemoryBound(to: UInt8.self),
-            count: storage.count
-        )
-        return try body(typed.span)
-    }
-
-    public mutating func withMutableSpan<R: ~Copyable>(
-        _ body: (inout MutableSpan<UInt8>) throws -> R
-    ) rethrows -> R {
-        let typed = UnsafeMutableBufferPointer(
-            start: storage.baseAddress?.assumingMemoryBound(to: UInt8.self),
-            count: storage.count
-        )
-        var span = typed.mutableSpan
-        return try body(&span)
-    }
-
-    public mutating func erase() {
-        SecureBytes.erase(storage)
-    }
-
-    public borrowing func isolatedCopy() -> SecretBox {
-        var copy = SecretBox(count: count)
-        if !storage.isEmpty {
-            let source = UnsafeRawBufferPointer(storage)
-            copy.withUnsafeMutableBytes { destination in
-                destination.copyMemory(from: source)
-            }
-        }
-        return copy
-    }
-
-    public borrowing func constantTimeEquals(_ other: borrowing SecretBox) -> Bool {
-        withSpan { lhs in
-            other.withSpan { rhs in
-                SecureBytes.constantTimeEqual(lhs, rhs)
-            }
-        }
-    }
-
-    deinit {
-        SecureBytes.erase(storage)
-        storage.baseAddress?.deallocate()
-    }
-}
-
-/// Lock-protected, erasable heap buffer for copyable/shared value wrappers
-/// such as `SymmetricCryptoKey`.
-public final class ErasableBuffer: @unchecked Sendable {
+/// Lock-protected, erasable heap buffer for sensitive material (master keys,
+/// symmetric keys, private keys, raw KDF outputs) that wipes its memory with
+/// `memset_s` on `erase()` and `deinit`.
+public final class SecretBox: @unchecked Sendable {
     private struct State: @unchecked Sendable {
         let storage: UnsafeMutableRawPointer
         var erased: Bool
@@ -198,13 +83,14 @@ public final class ErasableBuffer: @unchecked Sendable {
 
     private let state: Mutex<State>
     public let count: Int
+    public var isEmpty: Bool { count == 0 }
 
     public var isErased: Bool {
         state.withLock { $0.erased }
     }
 
     public init(count: Int) {
-        precondition(count >= 0, "ErasableBuffer count must be non-negative")
+        precondition(count >= 0, "SecretBox count must be non-negative")
         self.count = count
         let allocSize = max(1, count)
         let raw = UnsafeMutableRawPointer.allocate(
@@ -242,10 +128,10 @@ public final class ErasableBuffer: @unchecked Sendable {
         }
     }
 
-    public convenience init(copying box: borrowing SecretBox) {
-        self.init(count: box.count)
-        if !box.isEmpty {
-            box.withUnsafeBytes { source in
+    public convenience init(copying bytes: RawSpan) {
+        self.init(count: bytes.byteCount)
+        if !bytes.isEmpty {
+            bytes.withUnsafeBytes { source in
                 withUnsafeMutableBytes { $0.copyMemory(from: source) }
             }
         }
@@ -310,7 +196,19 @@ public final class ErasableBuffer: @unchecked Sendable {
     ) rethrows -> R {
         let byteCount = count
         return try state.withLock { locked in
-            precondition(!locked.erased, "Cannot mutate an already-erased ErasableBuffer")
+            try body(UnsafeMutableRawBufferPointer(start: locked.storage, count: byteCount))
+        }
+    }
+
+    /// Atomically verifies the buffer has not been erased before allowing mutable byte access.
+    public func withLiveMutableBytes<R: ~Copyable>(
+        _ body: (UnsafeMutableRawBufferPointer) throws -> R
+    ) throws -> R {
+        let byteCount = count
+        return try state.withLock { locked in
+            guard !locked.erased else {
+                throw CryptoError.keyErased
+            }
             return try body(UnsafeMutableRawBufferPointer(start: locked.storage, count: byteCount))
         }
     }
@@ -320,7 +218,24 @@ public final class ErasableBuffer: @unchecked Sendable {
     ) rethrows -> R {
         let byteCount = count
         return try state.withLock { locked in
-            precondition(!locked.erased, "Cannot mutate an already-erased ErasableBuffer")
+            let typed = UnsafeMutableBufferPointer(
+                start: locked.storage.assumingMemoryBound(to: UInt8.self),
+                count: byteCount
+            )
+            var span = typed.mutableSpan
+            return try body(&span)
+        }
+    }
+
+    /// Atomically verifies the buffer has not been erased before allowing mutable span access.
+    public func withLiveMutableSpan<R: ~Copyable>(
+        _ body: (inout MutableSpan<UInt8>) throws -> R
+    ) throws -> R {
+        let byteCount = count
+        return try state.withLock { locked in
+            guard !locked.erased else {
+                throw CryptoError.keyErased
+            }
             let typed = UnsafeMutableBufferPointer(
                 start: locked.storage.assumingMemoryBound(to: UInt8.self),
                 count: byteCount
@@ -338,9 +253,9 @@ public final class ErasableBuffer: @unchecked Sendable {
         }
     }
 
-    public func isolatedCopy() -> ErasableBuffer {
+    public func isolatedCopy() -> SecretBox {
         let byteCount = count
-        let copy = ErasableBuffer(count: byteCount)
+        let copy = SecretBox(count: byteCount)
         let wasErased = state.withLock { locked -> Bool in
             if locked.erased { return true }
             copy.withUnsafeMutableBytes { destination in
@@ -356,6 +271,26 @@ public final class ErasableBuffer: @unchecked Sendable {
             copy.erase()
         }
         return copy
+    }
+
+    public func constantTimeEquals(_ other: SecretBox) -> Bool {
+        guard count == other.count else { return false }
+        if self === other {
+            return !isErased
+        }
+        let byteCount = count
+        // Acquire mutexes in canonical object-identity order to prevent lock-ordering deadlocks.
+        let (first, second) = ObjectIdentifier(self) < ObjectIdentifier(other)
+            ? (self, other)
+            : (other, self)
+        return first.state.withLock { firstState in
+            second.state.withLock { secondState in
+                guard !firstState.erased, !secondState.erased else { return false }
+                let lhs = UnsafeRawBufferPointer(start: firstState.storage, count: byteCount)
+                let rhs = UnsafeRawBufferPointer(start: secondState.storage, count: byteCount)
+                return SecureBytes.constantTimeEqual(lhs, rhs)
+            }
+        }
     }
 
     deinit {

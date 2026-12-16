@@ -192,7 +192,7 @@ struct Phase3ProtocolAndKeyringInteropTests {
 
         let decoder = BitwardenJSON.decoder()
         let sync = try decoder.decode(SyncResponse.self, from: Data(syncJSON.utf8))
-        #expect(sync.profile.usesKeyConnector == true)
+        #expect(sync.profile.email == "alice@corp.example")
 
         let domains = try #require(sync.domains)
         #expect(domains.equivalentDomains == [["corp.example", "corp-sso.example"]])

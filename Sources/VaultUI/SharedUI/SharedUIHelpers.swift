@@ -76,7 +76,6 @@ extension TwoFactorProvider {
         case .yubikey: "YubiKey"
         case .u2f: "FIDO U2F"
         case .remember: "Remembered Device"
-        case .organizationDuo: "Organization Duo"
         case .webAuthn: "WebAuthn Security Key"
         }
     }
