@@ -166,7 +166,6 @@ public enum HostContainerBootstrap {
     public static func cleanupTemporaryStagingDirectories() {
         let tempDir = FileManager.default.temporaryDirectory
         for directoryName in [
-            "openvault-send-staging",
             "openvault-export-staging",
             "openvault-multipart-staging",
         ] {
@@ -178,7 +177,7 @@ public enum HostContainerBootstrap {
             includingPropertiesForKeys: nil,
             options: [.skipsSubdirectoryDescendants]
         ) {
-            let orphanPrefixes = ["openvault-att-up-", "openvault-att-dl-", "openvault-send-up-"]
+            let orphanPrefixes = ["openvault-att-up-", "openvault-att-dl-"]
             for url in entries {
                 let name = url.lastPathComponent
                 if name.hasSuffix(".tmp") && orphanPrefixes.contains(where: { name.hasPrefix($0) }) {

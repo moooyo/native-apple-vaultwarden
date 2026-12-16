@@ -337,8 +337,14 @@ extension VaultSession {
         // rebuild if the initial sync failed or skipped rebuilding.
         let initialSyncOutcome = try? await sync(forceFullSync: true)
         if initialSyncOutcome == nil || initialSyncOutcome?.skippedUnchanged == true {
-            try? await rebuildInMemoryIndex(accountID: stored.id, expectedGeneration: activeGen)
-            await refreshDerivedProjections(accountID: stored.id, expectedGeneration: activeGen)
+            if let snapshot = try? await rebuildInMemoryIndex(accountID: stored.id, expectedGeneration: activeGen) {
+                await refreshDerivedProjections(
+                    accountID: stored.id,
+                    expectedGeneration: activeGen,
+                    preloadedActiveCiphers: snapshot.activeCiphers,
+                    preloadedRecentUse: snapshot.recentUse
+                )
+            }
         }
         restartBackgroundSyncLoop()
         emit(.sessionChanged)
@@ -456,17 +462,23 @@ extension VaultSession {
 
         await authMiddleware.registerSession(accountID: account.id, generation: activeGen)
         try? await eventStore.publishRecipientPublicKey(accountID: account.id, keyring: keyring)
-        try await rebuildInMemoryIndex(accountID: account.id, expectedGeneration: activeGen)
-        await refreshDerivedProjections(accountID: account.id, expectedGeneration: activeGen)
+        let snapshot = try await rebuildInMemoryIndex(accountID: account.id, expectedGeneration: activeGen)
+        await refreshDerivedProjections(
+            accountID: account.id,
+            expectedGeneration: activeGen,
+            preloadedActiveCiphers: snapshot.activeCiphers,
+            preloadedRecentUse: snapshot.recentUse
+        )
         restartBackgroundSyncLoop()
         emit(.sessionChanged)
         emit(.vaultChanged(accountID: account.id))
 
         // Kick off best-effort AutoFill handoff drain in background so unlock never blocks on network.
-        activeScope?.attachBackgroundDrain(Task { [weak self] in
+        backgroundDrainTask?.cancel()
+        backgroundDrainTask = Task { [weak self] in
             guard let self else { return }
             _ = try? await self.drainAutoFillInbox()
-        })
+        }
     }
 
     public func lock() async {
@@ -481,7 +493,6 @@ extension VaultSession {
         inFlightInboxDrain = nil
         inFlightOutboxDrain?.cancel()
         inFlightOutboxDrain = nil
-        derivedProjectionRefreshDepth = 0
         await keyring.lockAll()
         await authMiddleware.revokeAll()
         clearInMemoryVaultState()

@@ -13,13 +13,10 @@ public final class BitwardenAPIClient: Sendable {
     /// `NonCooperativeWorkerPool.shared` so large JSON parses never stall Swift's cooperative pool.
     private static let decodingOffloadThresholdBytes = 64 * 1024
 
-    /// Maximum `Retry-After` delay (seconds) honored automatically for a single idempotent-GET retry.
-    static let maxRetryAfterBackoffSeconds: TimeInterval = 5.0
-
     public let environment: ServerEnvironment
     public let transport: HTTPTransport
     public let authMiddleware: AuthMiddleware
-    private let refreshHandlerLock: OSAllocatedUnfairLock<TokenRefreshHandler?>
+    private let refreshHandler: TokenRefreshHandler
 
     public init(
         environment: ServerEnvironment,
@@ -30,12 +27,9 @@ public final class BitwardenAPIClient: Sendable {
         self.environment = environment
         self.transport = transport ?? HTTPTransport(environment: environment)
         self.authMiddleware = authMiddleware
-        self.refreshHandlerLock = OSAllocatedUnfairLock(initialState: refreshHandler)
-    }
-
-    /// Updates the token refresh handler used by authenticated endpoints.
-    public func setRefreshHandler(_ handler: @escaping TokenRefreshHandler) {
-        refreshHandlerLock.withLock { $0 = handler }
+        self.refreshHandler = refreshHandler ?? { @Sendable _, _ in
+            throw NetworkingError.accessTokenUnavailable
+        }
     }
 
     /// Explicitly invalidates the underlying `URLSession` and cancels all in-flight requests
@@ -45,12 +39,7 @@ public final class BitwardenAPIClient: Sendable {
     }
 
     private func currentRefreshHandler() -> TokenRefreshHandler {
-        if let handler = refreshHandlerLock.withLock({ $0 }) {
-            return handler
-        }
-        return { @Sendable _, _ in
-            throw NetworkingError.accessTokenUnavailable
-        }
+        refreshHandler
     }
 
     // MARK: - Authenticated Execution Helpers
@@ -62,50 +51,28 @@ public final class BitwardenAPIClient: Sendable {
         accountID: String,
         generation: UInt64,
         isCipherCreate: Bool = false,
-        allowRetryOn401: Bool = true,
-        allowRetryOn429: Bool = false
+        allowRetryOn401: Bool = true
     ) async throws -> Response {
-        let data = try await withBounded429Retry(enabled: allowRetryOn429) {
-            let transport = self.transport
-            let handler = self.currentRefreshHandler()
-            return try await self.authMiddleware.executeAuthenticated(
-                accountID: accountID,
-                generation: generation,
-                allowRetryOn401: allowRetryOn401,
-                refreshHandler: handler
-            ) { bearer in
-                var request = Self.buildRequest(
-                    url: url,
-                    method: method,
-                    contentType: body != nil ? "application/json" : nil,
-                    body: body
-                )
-                request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
-                let (data, response) = try await transport.perform(request, isCipherCreate: isCipherCreate)
-                try Self.checkHTTPStatus(response, data: data)
-                return data
-            }
-        }
-        return try await decodeJSON(Response.self, from: data)
-    }
-
-    func performAuthenticatedList<Element: Decodable & Sendable>(
-        url: URL,
-        accountID: String,
-        generation: UInt64,
-        allowRetryOn429: Bool = true
-    ) async throws -> [Element] {
-        let envelope: ListResponse<Element> = try await performAuthenticatedJSON(
-            url: url,
-            method: "GET",
+        let transport = self.transport
+        let handler = self.currentRefreshHandler()
+        let data = try await self.authMiddleware.executeAuthenticated(
             accountID: accountID,
             generation: generation,
-            allowRetryOn429: allowRetryOn429
-        )
-        if let token = envelope.continuationToken, !token.isEmpty {
-            throw NetworkingError.paginationUnsupported
+            allowRetryOn401: allowRetryOn401,
+            refreshHandler: handler
+        ) { bearer in
+            var request = Self.buildRequest(
+                url: url,
+                method: method,
+                contentType: body != nil ? "application/json" : nil,
+                body: body
+            )
+            request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
+            let (data, response) = try await transport.perform(request, isCipherCreate: isCipherCreate)
+            try Self.checkHTTPStatus(response, data: data)
+            return data
         }
-        return envelope.data
+        return try await decodeJSON(Response.self, from: data)
     }
 
     func performAuthenticatedVoid(
@@ -170,42 +137,6 @@ public final class BitwardenAPIClient: Sendable {
             request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
             let (data, response) = try await transport.uploadFile(request, fileURL: multipartURL)
             try Self.checkHTTPStatus(response, data: data)
-        }
-    }
-
-    /// Executes an idempotent read with bounded retries on HTTP 429 (`Retry-After <= 5s`) and
-    /// transient homelab reverse-proxy gateway errors (`502`/`503`/`504`) using short backoff.
-    /// Non-idempotent writes (`enabled: false`) never sleep or retry.
-    func withBounded429Retry<T: Sendable>(
-        enabled: Bool,
-        operation: () async throws -> T
-    ) async throws -> T {
-        guard enabled else {
-            return try await operation()
-        }
-        let gatewayBackoffsMS: [UInt64] = [200, 500]
-        var gatewayAttempt = 0
-        var retried429 = false
-
-        while true {
-            do {
-                return try await operation()
-            } catch NetworkingError.httpStatus(429, _, let delay?)
-                where !retried429 && delay >= 0 && delay <= Self.maxRetryAfterBackoffSeconds {
-                retried429 = true
-                if delay > 0 {
-                    do { try await Task.sleep(for: .seconds(delay)) }
-                    catch { throw NetworkingError.cancelled }
-                }
-                if Task.isCancelled { throw NetworkingError.cancelled }
-            } catch NetworkingError.httpStatus(let code, _, _)
-                where (code == 502 || code == 503 || code == 504) && gatewayAttempt < gatewayBackoffsMS.count {
-                let backoff = gatewayBackoffsMS[gatewayAttempt]
-                gatewayAttempt += 1
-                do { try await Task.sleep(for: .milliseconds(backoff)) }
-                catch { throw NetworkingError.cancelled }
-                if Task.isCancelled { throw NetworkingError.cancelled }
-            }
         }
     }
 
@@ -429,33 +360,15 @@ public final class BitwardenAPIClient: Sendable {
         return nil
     }
 
-    private static let retryAfterDateLock = NSLock()
-    private static let retryAfterDateFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
-        return formatter
-    }()
-
     static func parseRetryAfter(from response: HTTPURLResponse) -> TimeInterval? {
         guard let raw = response.value(forHTTPHeaderField: "Retry-After")?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !raw.isEmpty else {
+              !raw.isEmpty,
+              let seconds = TimeInterval(raw),
+              seconds.isFinite,
+              seconds >= 0 else {
             return nil
         }
-        if let seconds = TimeInterval(raw) {
-            guard seconds.isFinite, seconds >= 0 else {
-                return nil
-            }
-            return seconds
-        }
-        retryAfterDateLock.lock()
-        let parsed = retryAfterDateFormatter.date(from: raw)
-        retryAfterDateLock.unlock()
-        if let date = parsed {
-            return max(0, date.timeIntervalSinceNow)
-        }
-        return nil
+        return seconds
     }
 
     static func clientID(for device: DeviceMetadata) -> String {

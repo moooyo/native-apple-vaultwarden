@@ -11,7 +11,7 @@ import VaultPrimitives
 /// Lives in `VaultCore` so `VaultPrimitives` remains strictly zero-I/O. Accepts an explicit
 /// `checkCancellation` closure so callers executing on `NonCooperativeWorkerPool` observe real
 /// task cancellation across GCD threads.
-public enum SendFileCrypto {
+public enum AttachmentFileCrypto {
     private static let chunkSize = 64 * 1024
     private static let fileHeaderSize = 1 + kCCBlockSizeAES128 + 32 // type (1) + IV (16) + MAC (32)
 

@@ -906,8 +906,8 @@ struct VaultKeyringCipherAndBatchTests {
 
         #expect(unified.summaries.count == 5)
         #expect(unified.searchDocuments.count == 5)
-        #expect(unified.searchDocuments["c-note"]?.notes == nil) // reprompt != 0 notes excluded
-        #expect(unified.searchDocuments["c-ssh"]?.sshPublicKeyComment == "alice@prod")
+        #expect(unified.searchDocuments["c-note"]?.searchTerms.isEmpty == true) // reprompt != 0 notes excluded
+        #expect(unified.searchDocuments["c-ssh"]?.searchTerms.contains("alice@prod") == true)
         #expect(unified.identityProjections.count == 1)
         #expect(unified.identityProjections[0].hasPassword == true)
         #expect(unified.identityProjections[0].hasValidTOTP == true)

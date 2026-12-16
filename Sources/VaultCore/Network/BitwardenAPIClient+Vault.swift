@@ -14,8 +14,7 @@ extension BitwardenAPIClient {
             url: url,
             method: "GET",
             accountID: accountID,
-            generation: generation,
-            allowRetryOn429: true
+            generation: generation
         )
     }
 
@@ -33,8 +32,7 @@ extension BitwardenAPIClient {
             url: url,
             method: "GET",
             accountID: accountID,
-            generation: generation,
-            allowRetryOn429: true
+            generation: generation
         )
     }
 
@@ -51,8 +49,7 @@ extension BitwardenAPIClient {
             url: url,
             method: "GET",
             accountID: accountID,
-            generation: generation,
-            allowRetryOn429: true
+            generation: generation
         )
     }
 
@@ -169,20 +166,6 @@ extension BitwardenAPIClient {
     }
 
     // MARK: - Folders
-
-    /// Lists all folders (`GET /api/folders`).
-    public func folders(
-        accountID: String,
-        generation: UInt64
-    ) async throws -> [FolderResponse] {
-        let url = try environment.apiURL(pathComponents: ["folders"])
-        return try await performAuthenticatedList(
-            url: url,
-            accountID: accountID,
-            generation: generation,
-            allowRetryOn429: true
-        )
-    }
 
     /// Creates a folder (`POST /api/folders`).
     public func createFolder(
@@ -308,8 +291,7 @@ extension BitwardenAPIClient {
             url: url,
             method: "GET",
             accountID: accountID,
-            generation: generation,
-            allowRetryOn429: true
+            generation: generation
         )
     }
 

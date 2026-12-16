@@ -311,43 +311,27 @@ struct ServerEnvironmentAndTransportTests {
         #expect(url.absoluteString == "https://vault.example.com/caf%C3%A9/api/alive")
     }
 
-    @Test("validateExternalURL rejects IP literals and local/private/internal hosts while allowing public storage URLs")
-    func validateExternalURLSSRFHardening() throws {
-        let env = try ServerEnvironment(baseURL: URL(string: "https://vault.example.com")!)
+    @Test("validateDownloadURL enforces HTTPS and classifies same-origin vs separate homelab/cloud storage hosts")
+    func validateDownloadURLSchemeAndOriginClassification() throws {
+        let env = try ServerEnvironment(baseURL: URL(string: "https://vault.home.lan")!)
 
-        let rejectedURLs = [
-            "https://127.0.0.1/x",
-            "https://169.254.169.254/latest",
-            "https://0177.0.0.1/x",
-            "https://0x7f000001/x",
-            "https://2130706433/x",
-            "https://[::1]/x",
-            "https://[fe80::1]/x",
-            "https://localhost/x",
-            "https://sub.localhost/x",
-            "https://printer.local/x",
-            "https://service.internal/x",
-            "https://router.lan/x",
-            "https://nas.home/x",
-            "https://box.home.arpa/x",
-            "https://1.0.0.127.in-addr.arpa/x",
-            "https://internal/x",
-        ]
+        let sameOrigin = try env.validateDownloadURL(URL(string: "/attachments/a1")!)
+        #expect(sameOrigin.url.absoluteString == "https://vault.home.lan/attachments/a1")
+        #expect(sameOrigin.isSameOrigin == true)
 
-        for raw in rejectedURLs {
-            let candidate = try #require(URL(string: raw))
-            #expect(throws: NetworkingError.invalidServerURL, "Expected rejected: \(raw)") {
-                _ = try env.validateExternalURL(candidate)
-            }
-        }
+        let homelabMinio = try env.validateDownloadURL(URL(string: "https://s3.home.lan/attachments/a1")!)
+        #expect(homelabMinio.url.absoluteString == "https://s3.home.lan/attachments/a1")
+        #expect(homelabMinio.isSameOrigin == false)
 
-        let insecureExternal = URL(string: "http://account.blob.core.windows.net/container/blob")!
+        let validAzure = try env.validateDownloadURL(URL(string: "https://account.blob.core.windows.net/container/blob")!)
+        #expect(validAzure.isSameOrigin == false)
+
         #expect(throws: NetworkingError.insecureScheme) {
-            _ = try env.validateExternalURL(insecureExternal)
+            _ = try env.validateDownloadURL(URL(string: "http://account.blob.core.windows.net/container/blob")!)
         }
-
-        let validAzure = URL(string: "https://account.blob.core.windows.net/container/blob")!
-        #expect(try env.validateExternalURL(validAzure) == validAzure)
+        #expect(throws: NetworkingError.invalidServerURL) {
+            _ = try env.validateDownloadURL(URL(string: "https://user:pass@s3.home.lan/blob")!)
+        }
     }
 
     @Test("HTTPTransport enforces maximumResponseBytes across Content-Length, chunked streaming, and uploadFile")
@@ -512,48 +496,17 @@ struct ServerEnvironmentAndTransportTests {
         #expect(BitwardenAPIClient.parseRetryAfter(from: validResponse) == 2.5)
     }
 
-    @Test("ServerEnvironment honors homelab allowedExternalHosts")
-    func homelabExternalHostAllowlist() throws {
-        let env = try ServerEnvironment(
-            baseURL: URL(string: "https://vault.home.lan")!,
-            allowedExternalHosts: ["s3.home.lan"]
-        )
-
-        let allowedMinio = URL(string: "https://s3.home.lan/attachments/a1")!
-        #expect(try env.validateExternalURL(allowedMinio) == allowedMinio)
-
-        let unwhitelisted = URL(string: "https://other.home.lan/attachments/a1")!
-        #expect(throws: NetworkingError.invalidServerURL) {
-            _ = try env.validateExternalURL(unwhitelisted)
-        }
-    }
-
-    @Test("BitwardenAPIClient retries idempotent GET on transient HTTP 503 with backoff and reports download progress")
-    func transient503RetryAndChunkedDownloadProgress() async throws {
+    @Test("HTTPTransport downloadToFile enforces size cap and reports download progress")
+    func nativeDownloadToFileReportsProgress() async throws {
         let host = TestFixtures.uniqueHost()
         defer { StubURLProtocol.unregister(host: host) }
 
-        let attempts = OSAllocatedUnfairLock<Int>(initialState: 0)
-        StubURLProtocol.register(host: host) { request, _ in
-            if request.url?.path == "/api/accounts/revision-date" {
-                let n = attempts.withLock { c -> Int in c += 1; return c }
-                if n == 1 {
-                    return .response(statusCode: 503, body: Data("restarting".utf8))
-                }
-                return .response(statusCode: 200, body: Data(#""2026-12-17T00:00:00Z""#.utf8))
-            }
-            return .response(statusCode: 200, headers: ["Content-Length": "4096"], body: Data(repeating: 0x5A, count: 4096))
+        StubURLProtocol.register(host: host) { _, _ in
+            .response(statusCode: 200, headers: ["Content-Length": "4096"], body: Data(repeating: 0x5A, count: 4096))
         }
 
         let env = try ServerEnvironment(baseURL: URL(string: "https://\(host)")!)
         let transport = HTTPTransport(environment: env, baseConfiguration: StubURLProtocol.makeStubSessionConfiguration())
-        let middleware = AuthMiddleware()
-        await middleware.installGrant(accountID: "acct-503", generation: 1, grant: AccessGrant(token: "tok", expiresIn: 300))
-        let client = BitwardenAPIClient(environment: env, transport: transport, authMiddleware: middleware)
-
-        let rev = try await client.revisionDate(accountID: "acct-503", generation: 1)
-        #expect(rev.revisionDate != nil)
-        #expect(attempts.withLock { $0 } == 2)
 
         let dest = FileManager.default.temporaryDirectory.appendingPathComponent("ov-prog-\(UUID().uuidString).bin")
         FileManager.default.createFile(atPath: dest.path, contents: nil)

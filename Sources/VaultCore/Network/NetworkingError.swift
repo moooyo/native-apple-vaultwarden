@@ -31,8 +31,6 @@ public enum NetworkingError: Error, Equatable, Sendable {
     case offline
     /// The request or task was cancelled.
     case cancelled
-    /// The server returned a pagination continuation token on an endpoint where pagination is unsupported.
-    case paginationUnsupported
 }
 
 extension NetworkingError: LocalizedError {
@@ -73,8 +71,6 @@ extension NetworkingError: LocalizedError {
             return "Network connection is offline."
         case .cancelled:
             return "Network request was cancelled."
-        case .paginationUnsupported:
-            return "Server returned paginated results that are not supported."
         }
     }
 }

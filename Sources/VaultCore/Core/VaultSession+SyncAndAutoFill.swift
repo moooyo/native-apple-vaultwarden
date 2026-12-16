@@ -37,9 +37,14 @@ extension VaultSession {
         }
 
         if !outcome.skippedUnchanged {
-            try await rebuildInMemoryIndex(accountID: account.id, expectedGeneration: expectedGen)
+            let snapshot = try await rebuildInMemoryIndex(accountID: account.id, expectedGeneration: expectedGen)
             emit(.vaultChanged(accountID: account.id))
-            await refreshDerivedProjections(accountID: account.id, expectedGeneration: expectedGen)
+            await refreshDerivedProjections(
+                accountID: account.id,
+                expectedGeneration: expectedGen,
+                preloadedActiveCiphers: snapshot.activeCiphers,
+                preloadedRecentUse: snapshot.recentUse
+            )
         }
 
         emit(.syncCompleted(accountID: account.id, outcome: outcome))
@@ -146,8 +151,6 @@ extension VaultSession {
         )
         var stagedPasskeyCipherIDs: [String: String] = remappedCipherIDs
         var drainedCount = 0
-        derivedProjectionRefreshDepth += 1
-        defer { derivedProjectionRefreshDepth = max(0, derivedProjectionRefreshDepth - 1) }
 
         // 1. Passkey registrations
         for registration in snapshot.passkeyRegistrations {
@@ -187,7 +190,7 @@ extension VaultSession {
                         login.passkeys.append(passkey)
                     }
                     existing.login = login
-                    savedCipherID = try await updateCipher(existing).id
+                    savedCipherID = try await updateCipherInternal(existing, refreshDerivedProjection: false).id
                 } else {
                     let draft = PlaintextCipher(
                         body: .login(PlaintextLogin(
@@ -197,7 +200,7 @@ extension VaultSession {
                         )),
                         name: (registration.rpName?.isEmpty == false) ? registration.rpName! : registration.rpId
                     )
-                    savedCipherID = try await createCipher(draft).id
+                    savedCipherID = try await createCipherInternal(draft, refreshDerivedProjection: false).id
                 }
             } catch {
                 // Keep event queued for next drain on offline/transient error.
@@ -262,7 +265,7 @@ extension VaultSession {
             if modified {
                 detail.login = login
                 do {
-                    _ = try await updateCipher(detail)
+                    _ = try await updateCipherInternal(detail, refreshDerivedProjection: false)
                 } catch {
                     continue
                 }
@@ -288,7 +291,7 @@ extension VaultSession {
                 }
                 detail.login = login
                 do {
-                    _ = try await updateCipher(detail)
+                    _ = try await updateCipherInternal(detail, refreshDerivedProjection: false)
                 } catch {
                     hadFailure = true
                 }
@@ -393,26 +396,42 @@ extension VaultSession {
         await identityPublisher.replaceAll(identities)
     }
 
-    func refreshDerivedProjections(accountID: String, expectedGeneration: UInt64) async {
+    func refreshDerivedProjections(
+        accountID: String,
+        expectedGeneration: UInt64,
+        preloadedActiveCiphers: [CipherResponse]? = nil,
+        preloadedRecentUse: [String: Date]? = nil
+    ) async {
         guard generation == expectedGeneration, unlockedAccountID == accountID else { return }
 
-        let localState = (try? await fileStore.loadLocalState(accountID: accountID)) ?? AccountLocalState()
-        let cache = (try? await fileStore.loadVaultCache(accountID: accountID)) ?? VaultCache()
+        let recentUse: [String: Date]
+        if let preloadedRecentUse {
+            recentUse = preloadedRecentUse
+        } else {
+            let localState = (try? await fileStore.loadLocalState(accountID: accountID)) ?? AccountLocalState()
+            recentUse = localState.recentUse
+        }
+
+        let activeCiphers: [CipherResponse]
+        if let preloadedActiveCiphers {
+            activeCiphers = preloadedActiveCiphers
+        } else {
+            let cache = (try? await fileStore.loadVaultCache(accountID: accountID)) ?? VaultCache()
+            activeCiphers = cache.ciphers.values.filter {
+                $0.organizationId == nil && $0.deletedDate == nil && $0.archivedDate == nil
+            }
+        }
 
         // 1. Refresh SSH public key cache while unlocked (macOS only).
         #if os(macOS)
         await sshController.refreshPublicIdentities(accountID: accountID)
         #endif
 
-        let activeCiphers = cache.ciphers.values.filter {
-            $0.organizationId == nil && $0.deletedDate == nil && $0.archivedDate == nil
-        }
-
-        // 2. Publish per-row AES-256-GCM sealed `display_index` + HMAC lookup tokens into SQLite.
+        // 2. Publish per-row AES-256-GCM sealed `display_index` into SQLite.
         let publishedAt = Date()
         if (try? await AutoFillDisplayIndex.publishAll(
             accountID: accountID,
-            ciphers: Array(activeCiphers),
+            ciphers: activeCiphers,
             precomputedDisplays: cachedAutoFillDisplays,
             store: fileStore,
             keyring: keyring
@@ -428,7 +447,7 @@ extension VaultSession {
         let identities = SystemCredentialIdentityPublisher.buildIdentities(
             accountID: accountID,
             projections: cachedIdentityProjections,
-            recentUse: localState.recentUse
+            recentUse: recentUse
         )
         await identityPublisher.replaceAll(identities)
     }

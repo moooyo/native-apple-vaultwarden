@@ -47,8 +47,6 @@ extension VaultSession {
         var drained = 0
         var remappedIDs: [String: String] = [:]
         var latestRevisions: [String: RevisionTimestamp] = [:]
-        derivedProjectionRefreshDepth += 1
-        defer { derivedProjectionRefreshDepth = max(0, derivedProjectionRefreshDepth - 1) }
 
         outboxLoop: for mutation in pending {
             try requireGeneration(expectedGen, accountID: account.id)

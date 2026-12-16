@@ -377,16 +377,6 @@ struct BitwardenAPIClientTests {
 
         let (client, lease) = try await makeClient(host: host)
 
-        // Folders + paginationUnsupported
-        let folderList = try await client.folders(accountID: "acct-1", generation: lease)
-        #expect(folderList.count == 1)
-        #expect(folderList[0].id == "f-1")
-
-        folderReturnPaginated.withLock { $0 = true }
-        await #expect(throws: NetworkingError.paginationUnsupported) {
-            _ = try await client.folders(accountID: "acct-1", generation: lease)
-        }
-
         _ = try await client.createFolder(FolderRequest(name: enc), accountID: "acct-1", generation: lease)
         _ = try await client.updateFolder(id: "f-1", request: FolderRequest(name: enc), accountID: "acct-1", generation: lease)
         try await client.deleteFolder(id: "f-1", accountID: "acct-1", generation: lease)
@@ -477,8 +467,8 @@ struct BitwardenAPIClientTests {
         }
     }
 
-    @Test("External upload keeps server SPKI pin for same-origin targets and blocks SSRF upload URLs")
-    func externalUploadPinningAndSSRFGuard() async throws {
+    @Test("External upload classifies same-origin vs cross-origin targets and rejects insecure HTTP upload URLs")
+    func externalUploadOriginClassificationAndSchemeGuard() async throws {
         let splitEnv = try ServerEnvironment(
             baseURL: URL(string: "https://vault.bitwarden.com")!,
             identityURL: URL(string: "https://identity.bitwarden.com")!,
@@ -500,17 +490,17 @@ struct BitwardenAPIClientTests {
 
         let (client, lease) = try await makeClient(host: host)
         let tempFile = FileManager.default.temporaryDirectory
-            .appendingPathComponent("vault-ssrf-test-\(UUID().uuidString).bin")
+            .appendingPathComponent("vault-scheme-test-\(UUID().uuidString).bin")
         try Data("encrypted".utf8).write(to: tempFile)
         defer { try? FileManager.default.removeItem(at: tempFile) }
 
-        let metadataURL = URL(string: "https://169.254.169.254/latest/meta-data/")!
-        await #expect(throws: NetworkingError.invalidServerURL) {
+        let insecureURL = URL(string: "http://storage.example.com/blob-1")!
+        await #expect(throws: NetworkingError.insecureScheme) {
             try await client.uploadAttachment(
                 cipherID: "c-1",
                 attachmentID: "att-1",
                 fileURL: tempFile,
-                uploadURL: metadataURL,
+                uploadURL: insecureURL,
                 uploadType: .azure,
                 accountID: "acct-1",
                 generation: lease
@@ -570,67 +560,6 @@ struct BitwardenAPIClientTests {
         #expect(recorded["POST /api/ciphers/c-1/attachment/v2"] == 2)
         #expect(recorded["POST /api/ciphers/c-1/attachment/att-1"] == 2)
         #expect(refreshCalls.withLock { $0 } >= 3)
-    }
-
-    @Test("Bounded 429 Retry-After retries idempotent GET once when delay <= 5s and never retries POST or large delays")
-    func bounded429RetryAfterBehavior() async throws {
-        let host = TestFixtures.uniqueHost()
-        defer { StubURLProtocol.unregister(host: host) }
-
-        let revAttempts = OSAllocatedUnfairLock<Int>(initialState: 0)
-        let folderPostAttempts = OSAllocatedUnfairLock<Int>(initialState: 0)
-        let profileAttempts = OSAllocatedUnfairLock<Int>(initialState: 0)
-
-        StubURLProtocol.register(host: host) { request, _ in
-            switch (request.httpMethod, request.url?.path) {
-            case ("GET", "/api/accounts/revision-date"):
-                let n = revAttempts.withLock { c -> Int in c += 1; return c }
-                if n == 1 {
-                    return .response(
-                        statusCode: 429,
-                        headers: ["Retry-After": "0"],
-                        body: Data(#"{"message":"Rate limited"}"#.utf8)
-                    )
-                }
-                return .response(statusCode: 200, body: Data("1733702400000".utf8))
-            case ("GET", "/api/accounts/profile"):
-                profileAttempts.withLock { $0 += 1 }
-                return .response(
-                    statusCode: 429,
-                    headers: ["Retry-After": "30"],
-                    body: Data(#"{"message":"Too long"}"#.utf8)
-                )
-            case ("POST", "/api/folders"):
-                folderPostAttempts.withLock { $0 += 1 }
-                return .response(
-                    statusCode: 429,
-                    headers: ["Retry-After": "0"],
-                    body: Data(#"{"message":"Write limited"}"#.utf8)
-                )
-            default:
-                return .response(statusCode: 404)
-            }
-        }
-
-        let (client, lease) = try await makeClient(host: host)
-
-        // Idempotent GET with Retry-After: 0 retries once and succeeds.
-        let rev = try await client.revisionDate(accountID: "acct-1", generation: lease)
-        #expect(rev.rawMilliseconds == 1_733_702_400_000)
-        #expect(revAttempts.withLock { $0 } == 2)
-
-        // Idempotent GET with Retry-After: 30 (> 5s cap) fails immediately with 1 attempt.
-        await #expect(throws: NetworkingError.httpStatus(429, message: "Too long", retryAfter: 30)) {
-            _ = try await client.profile(accountID: "acct-1", generation: lease)
-        }
-        #expect(profileAttempts.withLock { $0 } == 1)
-
-        // Non-idempotent POST never retries even when Retry-After is 0.
-        let enc = makeEncString("Folder")
-        await #expect(throws: NetworkingError.httpStatus(429, message: "Write limited", retryAfter: 0)) {
-            _ = try await client.createFolder(FolderRequest(name: enc), accountID: "acct-1", generation: lease)
-        }
-        #expect(folderPostAttempts.withLock { $0 } == 1)
     }
 
     @Test("BitwardenAPIClient.invalidateAndCancel cancels in-flight requests")

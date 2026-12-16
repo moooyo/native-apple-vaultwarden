@@ -157,8 +157,7 @@ extension BitwardenAPIClient {
             url: url,
             method: "GET",
             accountID: accountID,
-            generation: generation,
-            allowRetryOn429: true
+            generation: generation
         )
     }
 }
