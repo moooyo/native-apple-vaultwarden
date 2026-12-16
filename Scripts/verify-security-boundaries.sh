@@ -140,7 +140,7 @@ if not file_store_path.exists():
 else:
     store_text = file_store_path.read_text(encoding="utf-8")
     code_only = "\n".join(line for line in store_text.splitlines() if not line.lstrip().startswith("//"))
-    for forbidden_field in ("refreshToken", "rememberedDevice", "biometricEnvelope"):
+    for forbidden_field in ("refreshToken", "rememberedDevice", "biometricEnvelope", "GeneratorHistoryItem"):
         if re.search(rf"\b{forbidden_field}\b", code_only):
             fail(f"Sources/VaultCore/Storage/VaultFileStore.swift: must not persist '{forbidden_field}' in disk JSON")
 

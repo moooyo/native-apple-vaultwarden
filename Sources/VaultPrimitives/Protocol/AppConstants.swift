@@ -88,7 +88,7 @@ public enum OpenVaultConstants {
 
     /// Shared `UserDefaults` preference keys and helpers.
     public enum Preference {
-        private static let providerPolicyKey = "openvault.autofill.policy.v1"
+        package static let providerPolicyKey = "openvault.autofill.policy.v1"
 
         private struct ProviderPolicy: Codable {
             let revision: UInt64
@@ -96,10 +96,23 @@ public enum OpenVaultConstants {
             let conditionalUpgrade: Bool
         }
 
+        package static func encodeProviderPolicy(
+            revision: UInt64,
+            copyCode: Bool,
+            conditionalUpgrade: Bool
+        ) throws -> Data {
+            let policy = ProviderPolicy(revision: revision, copyCode: copyCode, conditionalUpgrade: conditionalUpgrade)
+            return try JSONEncoder().encode(policy)
+        }
+
         package static func publishProviderPolicy(revision: UInt64, copyCode: Bool, conditionalUpgrade: Bool,
                                                   in defaults: UserDefaults) throws {
-            let policy = ProviderPolicy(revision: revision, copyCode: copyCode, conditionalUpgrade: conditionalUpgrade)
-            defaults.set(try JSONEncoder().encode(policy), forKey: providerPolicyKey)
+            let data = try encodeProviderPolicy(
+                revision: revision,
+                copyCode: copyCode,
+                conditionalUpgrade: conditionalUpgrade
+            )
+            defaults.set(data, forKey: providerPolicyKey)
         }
 
         private static func providerPolicy(in defaults: UserDefaults) -> ProviderPolicy? {

@@ -806,18 +806,43 @@ extension VaultSession {
     public func generatorHistory() async throws -> [GeneratorHistoryItem] {
         let (account, _) = try await requireUnlockedAccount()
         let state = try await fileStore.loadLocalState(accountID: account.id)
-        return state.generatorHistory
+        var decrypted: [GeneratorHistoryItem] = []
+        decrypted.reserveCapacity(state.generatorHistory.count)
+        for entry in state.generatorHistory {
+            if let value = try? await keyring.decryptString(entry.encryptedValue, accountID: account.id) {
+                decrypted.append(GeneratorHistoryItem(id: entry.id, value: value, createdAt: entry.createdAt))
+            }
+        }
+        return decrypted
     }
 
     @discardableResult
     public func recordGeneratedPassword(_ value: String) async throws -> [GeneratorHistoryItem] {
-        let (account, _) = try await requireUnlockedAccount()
+        let (account, expectedGen) = try await requireUnlockedAccount()
         guard !value.isEmpty else { return try await generatorHistory() }
-        return try await fileStore.mutateLocalState(accountID: account.id) { state in
-            state.generatorHistory.removeAll { $0.value == value }
-            state.generatorHistory.insert(GeneratorHistoryItem(value: value), at: 0)
-            return state.generatorHistory
+        let encryptedValue: EncString
+        do {
+            encryptedValue = try await keyring.encryptString(value, accountID: account.id)
+        } catch {
+            throw VaultCoreError.map(error)
         }
+
+        let currentState = try await fileStore.loadLocalState(accountID: account.id)
+        var duplicateIDs = Set<String>()
+        for entry in currentState.generatorHistory {
+            if let existing = try? await keyring.decryptString(entry.encryptedValue, accountID: account.id),
+               existing == value {
+                duplicateIDs.insert(entry.id)
+            }
+        }
+
+        try requireGeneration(expectedGen, accountID: account.id)
+        let newEntry = EncryptedGeneratorHistoryItem(encryptedValue: encryptedValue)
+        try await fileStore.mutateLocalState(accountID: account.id) { state in
+            state.generatorHistory.removeAll { duplicateIDs.contains($0.id) }
+            state.generatorHistory.insert(newEntry, at: 0)
+        }
+        return try await generatorHistory()
     }
 
     public func clearGeneratorHistory() async throws {

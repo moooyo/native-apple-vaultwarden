@@ -150,7 +150,11 @@ final class MacAppState {
         self.sendModel = SendWorkspaceViewModel(session: session)
         self.syncModel = syncModel
         self.settingsModel = settingsModel
-        self.timeoutCoordinator = SessionTimeoutCoordinator(store: store, settingsModel: settingsModel)
+        self.timeoutCoordinator = SessionTimeoutCoordinator(
+            store: store,
+            settingsModel: settingsModel,
+            systemIdleSeconds: { MacSystemActivityAdapter.systemIdleSeconds() }
+        )
         self.activityAdapter = MacSystemActivityAdapter(coordinator: self.timeoutCoordinator)
         self.commandCoordinator = commandCoordinator
 

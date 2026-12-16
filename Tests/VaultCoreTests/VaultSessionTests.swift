@@ -568,4 +568,106 @@ struct VaultSessionTests {
         _ = try await session.unlockWithPassword(serverA.password, accountID: "acct-a")
         #expect(await session.keyring.unlockedAccountIDs() == ["acct-a"])
     }
+
+    @Test("Generator history is encrypted at rest in local-state.json and decrypts while unlocked")
+    func generatorHistoryEncryptedAtRest() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ov-gen-enc-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let server = try FakeVaultwardenServer(email: "gen@example.com", password: "master-password", accountID: "acct-gen")
+        server.register()
+
+        let session = try makeSession(rootDir: root)
+        _ = try await session.signIn(serverURL: "https://\(server.host)", email: server.email, masterPassword: server.password)
+
+        let secret = "S3cr3t-Generated-Pass-98765!"
+        let history = try await session.recordGeneratedPassword(secret)
+        #expect(history.count == 1)
+        #expect(history[0].value == secret)
+
+        // Verify raw local-state.json on disk contains NO plaintext generated password
+        let accountsDir = root.appendingPathComponent("accounts", isDirectory: true)
+        let localStateFiles = try FileManager.default
+            .subpathsOfDirectory(atPath: accountsDir.path)
+            .filter { $0.hasSuffix("local-state.json") }
+        #expect(localStateFiles.count == 1)
+        let rawJSON = try String(
+            contentsOf: accountsDir.appendingPathComponent(localStateFiles[0]),
+            encoding: .utf8
+        )
+        #expect(!rawJSON.contains(secret))
+
+        // Lock and re-unlock -> history decrypts cleanly
+        await session.lockAll()
+        _ = try await session.unlockWithPassword(server.password, accountID: server.accountID)
+        let reloaded = try await session.generatorHistory()
+        #expect(reloaded.map(\.value) == [secret])
+    }
+
+    @Test("AutoFill inbox drain coalesces max signCount, maps staged passkeys, and preserves local-state metadata")
+    func autoFillInboxDrainCoalescesSignCountAndMapsStagedPasskey() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ov-inbox-drain-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let server = try FakeVaultwardenServer(email: "drain@example.com", password: "master-password", accountID: "acct-drain")
+        server.register()
+
+        let session = try makeSession(rootDir: root)
+        _ = try await session.signIn(serverURL: "https://\(server.host)", email: server.email, masterPassword: server.password)
+
+        let maybeInbox = await session.eventInbox
+        let inbox = try #require(maybeInbox)
+        let credID = Data([0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88])
+        let staged = StagedPasskeyRegistration(
+            id: "staged-pk-1",
+            accountID: server.accountID,
+            cipherID: nil,
+            rpId: "example.com",
+            rpName: "Example",
+            userName: "alice@example.com",
+            userHandle: Data([0x01, 0x02]),
+            userDisplayName: "Alice",
+            credentialID: credID,
+            algorithm: -7,
+            pkcs8PrivateKeyBase64URL: Base64URL.encode(Data(repeating: 0xAB, count: 64))
+        )
+        try await inbox.append(.passkeyRegistered(staged))
+
+        // Append multiple ascending signCount updates referencing the staged passkey's local ID
+        for count: UInt32 in [1, 3, 7] {
+            let update = StagedPasskeySignCount(
+                accountID: server.accountID,
+                cipherID: staged.id,
+                credentialID: credID,
+                signCount: count
+            )
+            try await inbox.append(.passkeySignCount(update))
+        }
+
+        // Pending status read is non-mutating and sees coalesced signCount key
+        let pendingBefore = await session.pendingHandoffStatus()
+        #expect(pendingBefore.passkeyRegistrations == 1)
+        #expect(pendingBefore.passkeySignCountUpdates == 1)
+
+        let drained = try await session.drainAutoFillInbox()
+        #expect(drained == 2)
+
+        // Verify the created cipher received the maximum signCount (7) and inbox is now empty
+        let summaries = try await session.allSummaries()
+        #expect(summaries.count == 1)
+        let detail = try await session.cipherDetail(id: summaries[0].id)
+        #expect(detail.login?.passkeys.first?.counter == "7")
+
+        let pendingAfter = await session.pendingHandoffStatus()
+        #expect(pendingAfter.totalPendingCount == 0)
+
+        // Verify autoFillSnapshotPublishedAt was not clobbered by stale local-state writes
+        let localState = try await session.fileStore.loadLocalState(accountID: server.accountID)
+        #expect(localState.autoFillSnapshotPublishedAt != nil)
+        #expect(localState.passkeyImportReceipts[staged.id] != nil)
+    }
 }

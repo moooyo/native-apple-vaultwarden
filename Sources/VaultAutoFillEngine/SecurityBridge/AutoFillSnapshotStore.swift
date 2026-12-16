@@ -414,7 +414,9 @@ public actor AutoFillSnapshotReader {
         let absoluteOffset = cipherSectionOffset + record.blobOffset
         let raw = try Self.preadExact(fd: fd, offset: off_t(absoluteOffset), length: length)
         guard let cipher = try? JSONDecoder().decode(AutoFillSnapshotCipher.self, from: raw),
-              cipher.id == record.id else {
+              cipher.id == record.id,
+              cipher.type == record.type,
+              cipher.reprompt == record.reprompt else {
             throw SecurityBridgeError.invalidHandoffEnvelope
         }
         return cipher
@@ -482,11 +484,18 @@ public actor AutoFillSnapshotStore {
 
         for cipher in input.ciphers {
             guard cipher.type != CipherType.sshKey.rawValue else { continue }
-            guard let recordInput = cipher.toRecordInput(accountID: input.accountID),
-                  let detail = try? await keyring.decryptDetail(
-                      accountID: input.accountID,
-                      record: recordInput
-                  ) else {
+            guard let recordInput = cipher.toRecordInput(accountID: input.accountID) else {
+                continue
+            }
+            let detail: PlaintextCipher
+            do {
+                detail = try await keyring.decryptDetail(
+                    accountID: input.accountID,
+                    record: recordInput
+                )
+            } catch VaultKeyringError.locked {
+                throw VaultKeyringError.locked
+            } catch {
                 continue
             }
 

@@ -690,6 +690,6 @@ private func macBulkToast(
 }
 
 struct EditSheetToken: Identifiable {
-    let id = UUID()
+    var id: ObjectIdentifier { ObjectIdentifier(viewModel) }
     let viewModel: ItemEditViewModel
 }
