@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
+import VaultBase
 import VaultCore
-import VaultPrimitives
 import VaultUI
 
 // MARK: - App Delegate
@@ -17,7 +17,6 @@ final class OpenVaultAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         _ = sender
-        // Stay resident in the menu bar so the in-process SSH agent and menu bar quick access continue working.
         return false
     }
 
@@ -88,8 +87,11 @@ struct OpenVaultMacApp: App {
 
     private var menuBarBinding: Binding<Bool> {
         Binding(
-            get: { bootstrap.appState?.settingsModel.showInMenuBar ?? true },
-            set: { bootstrap.appState?.settingsModel.showInMenuBar = $0 }
+            get: { bootstrap.appState?.store.policy.showInMenuBar ?? true },
+            set: { newValue in
+                guard let store = bootstrap.appState?.store else { return }
+                Task { await store.updatePolicy { $0.showInMenuBar = newValue } }
+            }
         )
     }
 
@@ -100,7 +102,7 @@ struct OpenVaultMacApp: App {
                     MacRootSceneView(appState: appState)
                         .environment(\.platformBridge, appState.platformBridge)
                         .optionalLocale(appState.localeOverride)
-                        .preferredColorScheme(appState.settingsModel.appearance.preferredColorScheme)
+                        .preferredColorScheme(appState.store.colorSchemeOverride)
                 } else if let error = bootstrap.bootstrapError {
                     VStack(spacing: VaultTokens.Spacing.lg) {
                         OpenVaultAppIconTile(size: 64)
@@ -141,7 +143,7 @@ struct OpenVaultMacApp: App {
                 MacSettingsHostView(appState: appState)
                     .environment(\.platformBridge, appState.platformBridge)
                     .optionalLocale(appState.localeOverride)
-                    .preferredColorScheme(appState.settingsModel.appearance.preferredColorScheme)
+                    .preferredColorScheme(appState.store.colorSchemeOverride)
             } else {
                 ProgressView("Loading Settings…")
                     .frame(width: 480, height: 320)
@@ -154,7 +156,7 @@ struct OpenVaultMacApp: App {
                 MacMenuBarPopoverView(appState: appState)
                     .environment(\.platformBridge, appState.platformBridge)
                     .optionalLocale(appState.localeOverride)
-                    .preferredColorScheme(appState.settingsModel.appearance.preferredColorScheme)
+                    .preferredColorScheme(appState.store.colorSchemeOverride)
             } else {
                 ProgressView("Starting OpenVault…")
                     .padding(VaultTokens.Spacing.lg)
@@ -177,7 +179,7 @@ private struct OpenVaultCommands: Commands {
     }
 
     var body: some Commands {
-        let isUnlocked = appState.store.phase.isUnlocked
+        let isUnlocked = appState.store.isUnlocked
 
         CommandGroup(replacing: .newItem) {
             Button("New Item") {
@@ -189,7 +191,7 @@ private struct OpenVaultCommands: Commands {
 
             Button("New Folder") {
                 revealMainWindow()
-                appState.commandCoordinator.beginCreateFolder()
+                appState.store.beginCreateFolder()
             }
             .keyboardShortcut("n", modifiers: [.shift, .command])
             .disabled(!isUnlocked)
@@ -215,7 +217,7 @@ private struct OpenVaultCommands: Commands {
 
             Divider()
 
-            let selected = appState.selectedSummary
+            let selected = appState.selectedItem
             let isTrashSelection = appState.sidebarSelection == .trash || selected?.isTrashed == true
             let hasActiveSelection = isUnlocked && selected != nil && !isTrashSelection
 
@@ -234,7 +236,7 @@ private struct OpenVaultCommands: Commands {
                 appState.infoCommandTrigger &+= 1
             }
             .keyboardShortcut("i", modifiers: .command)
-            .disabled(!isUnlocked || appState.vaultListModel.selectedCipherID == nil)
+            .disabled(!isUnlocked || appState.store.selectedCipherID == nil)
 
             Divider()
 
@@ -248,11 +250,10 @@ private struct OpenVaultCommands: Commands {
 
             Button("Copy Verification Code") { appState.copySelectedTOTP() }
                 .keyboardShortcut("c", modifiers: [.option, .command])
-                .disabled(!hasActiveSelection || selected?.hasTOTP != true)
+                .disabled(!hasActiveSelection || selected?.hasValidTOTP != true)
 
             Button("Generate & Copy Password") {
-                guard case .unlocked(let account) = appState.store.phase else { return }
-                appState.generateAndCopyPassword(accountID: account.id, showToast: true)
+                _ = appState.generateAndCopyPassword(showToast: true)
             }
             .keyboardShortcut("g", modifiers: [.option, .command])
             .disabled(!isUnlocked)
@@ -282,7 +283,6 @@ private struct MacRootSceneView: View {
 
     private var windowMode: MacWindowChromeMode {
         switch appState.store.phase {
-        case .loading: .loading
         case .signedOut: .compactLogin
         case .locked, .unlocked: .workspace
         }
@@ -291,13 +291,6 @@ private struct MacRootSceneView: View {
     var body: some View {
         ZStack {
             switch appState.store.phase {
-            case .loading:
-                VStack(spacing: VaultTokens.Spacing.md) {
-                    OpenVaultAppIconTile(size: 64)
-                    ProgressView("Loading OpenVault…")
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-
             case .signedOut:
                 LoginScreen(
                     viewModel: appState.loginModel,
@@ -307,12 +300,12 @@ private struct MacRootSceneView: View {
 
             case .locked(let account):
                 UnlockScreen(
-                    viewModel: appState.unlockViewModel(for: account),
-                    showsFrostedBackdrop: false,
-                    onSignOut: { Task { await appState.store.signOut(accountID: account.id) } }
+                    store: appState.store,
+                    account: account,
+                    onSignOut: { Task { await appState.store.signOut() } }
                 )
                 .safeAreaInset(edge: .bottom) {
-                    if let message = appState.pendingAutoFillPromptMessage {
+                    if let message = appState.pendingHeadlessPromptMessage {
                         Label(message, systemImage: "tray.and.arrow.down")
                             .font(.callout)
                             .multilineTextAlignment(.center)
@@ -328,10 +321,13 @@ private struct MacRootSceneView: View {
                     .zIndex(1)
             }
         }
-        .animation(VaultMotion.macFrost(isLocked: !appState.store.phase.isUnlocked, reduceMotion: reduceMotion), value: appState.store.phase.isUnlocked)
+        .animation(VaultMotion.macFrost(isLocked: !appState.store.isUnlocked, reduceMotion: reduceMotion), value: appState.store.isUnlocked)
         .background(MacWindowChromeConfigurator(mode: windowMode).allowsHitTesting(false))
         .onChange(of: appState.store.contentGeneration) { _, _ in
             appState.handleContentGenerationChanged()
+        }
+        .onChange(of: appState.store.policy.globalLockHotKeyEnabled) { _, _ in
+            appState.syncGlobalHotKeyRegistration()
         }
         .onChange(of: appState.store.phase) { oldPhase, newPhase in
             if case (.unlocked(let oldAccount), .unlocked(let newAccount)) = (oldPhase, newPhase),
@@ -343,26 +339,17 @@ private struct MacRootSceneView: View {
     }
 }
 
-// MARK: - Settings Host
+// MARK: - Settings Host (Wrapped in NavigationStack so Sync Status NavigationLink works!)
 
 private struct MacSettingsHostView: View {
     @Bindable var appState: MacAppState
 
     var body: some View {
-        Group {
-            if let account = appState.store.activeAccount {
-                SettingsScreen(
-                    settingsModel: appState.settingsModel,
-                    store: appState.store,
-                    account: account,
-                    folders: appState.vaultListModel.folders,
-                    itemCount: appState.vaultListModel.activeCount,
-                    onCreateFolder: { name in _ = try? await appState.vaultListModel.createFolder(name: name) },
-                    onRenameFolder: { id, name in _ = try? await appState.vaultListModel.renameFolder(id: id, name: name) },
-                    onDeleteFolder: { id in await appState.deleteFolder(folderID: id) },
-                    onLockVault: { appState.lockVault() }
-                )
-                .frame(width: 620, height: 520)
+        NavigationStack {
+            if appState.store.activeAccount != nil {
+                SettingsScreen(store: appState.store)
+                    .workspaceAlertsAndReprompt(store: appState.store)
+                    .frame(width: 620, height: 540)
             } else {
                 signedOutSettingsForm
                     .frame(width: 560, height: 320)
@@ -372,18 +359,21 @@ private struct MacSettingsHostView: View {
     }
 
     private var signedOutSettingsForm: some View {
-        @Bindable var settings = appState.settingsModel
+        @Bindable var login = appState.loginModel
         return Form {
             CustomServerEndpointsSection(
-                identityURL: $settings.customIdentityURL,
-                apiURL: $settings.customAPIURL
+                identityURL: $login.customIdentityURL,
+                apiURL: $login.customAPIURL
             )
 
             Section("Display") {
-                Picker("Language", selection: $settings.language) {
-                    Text("System").tag(AppLanguage.system)
-                    Text("English").tag(AppLanguage.english)
-                    Text("简体中文").tag(AppLanguage.simplifiedChinese)
+                Picker("Language", selection: Binding(
+                    get: { appState.store.localeOverride },
+                    set: { appState.store.localeOverride = $0 }
+                )) {
+                    Text("System").tag("")
+                    Text("English").tag("en")
+                    Text("简体中文").tag("zh-Hans")
                 }
             }
         }

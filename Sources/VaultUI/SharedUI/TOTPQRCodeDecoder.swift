@@ -2,7 +2,7 @@ import CoreGraphics
 import CoreImage
 import Foundation
 import ImageIO
-import VaultPrimitives
+import VaultBase
 
 /// Errors produced when decoding or validating a TOTP QR code from a camera frame or image.
 public enum TOTPQRCodeError: Error, Equatable, Sendable, LocalizedError {

@@ -1,21 +1,30 @@
 import Foundation
 import os
 
-/// Per-request `URLSessionTaskDelegate` / `URLSessionDataDelegate` that blocks all HTTP redirects,
-/// disables response caching, enforces standard system TLS server trust, and cancels all other
-/// authentication challenges (Basic/Digest/NTLM/client cert).
+/// Per-request `URLSession` delegate blocking all redirects, disabling response caching,
+/// enforcing standard system TLS trust, and cancelling oversized transfers mid-stream.
 class DirectHTTPDelegate: NSObject, URLSessionDataDelegate, URLSessionDownloadDelegate, @unchecked Sendable {
-    private let redirectBlocked = OSAllocatedUnfairLock<Bool>(initialState: false)
+    private struct State {
+        var didBlockRedirect = false
+        var didExceedLimit = false
+        var receivedBytes: Int64 = 0
+    }
+
+    private let state = OSAllocatedUnfairLock<State>(initialState: State())
+    private let maximumResponseBytes: Int64
     private let progressHandler: (@Sendable (Int64, Int64?) -> Void)?
 
-    init(onProgress: (@Sendable (Int64, Int64?) -> Void)? = nil) {
+    init(
+        maximumResponseBytes: Int,
+        onProgress: (@Sendable (Int64, Int64?) -> Void)? = nil
+    ) {
+        self.maximumResponseBytes = Int64(max(0, maximumResponseBytes))
         self.progressHandler = onProgress
         super.init()
     }
 
-    var didBlockRedirect: Bool {
-        redirectBlocked.withLock { $0 }
-    }
+    var didBlockRedirect: Bool { state.withLock { $0.didBlockRedirect } }
+    var didExceedLimit: Bool { state.withLock { $0.didExceedLimit } }
 
     func urlSession(
         _ session: URLSession,
@@ -24,7 +33,7 @@ class DirectHTTPDelegate: NSObject, URLSessionDataDelegate, URLSessionDownloadDe
         newRequest request: URLRequest,
         completionHandler: @escaping @Sendable (URLRequest?) -> Void
     ) {
-        redirectBlocked.withLock { $0 = true }
+        state.withLock { $0.didBlockRedirect = true }
         completionHandler(nil)
     }
 
@@ -44,6 +53,34 @@ class DirectHTTPDelegate: NSObject, URLSessionDataDelegate, URLSessionDownloadDe
     func urlSession(
         _ session: URLSession,
         dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+    ) {
+        if response.expectedContentLength > maximumResponseBytes {
+            state.withLock { $0.didExceedLimit = true }
+            completionHandler(.cancel)
+            return
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let exceeded = state.withLock { s -> Bool in
+            s.receivedBytes += Int64(data.count)
+            if s.receivedBytes > maximumResponseBytes {
+                s.didExceedLimit = true
+                return true
+            }
+            return false
+        }
+        if exceeded {
+            dataTask.cancel()
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
         willCacheResponse proposedResponse: CachedURLResponse,
         completionHandler: @escaping @Sendable (CachedURLResponse?) -> Void
     ) {
@@ -57,6 +94,12 @@ class DirectHTTPDelegate: NSObject, URLSessionDataDelegate, URLSessionDownloadDe
         totalBytesWritten: Int64,
         totalBytesExpectedToWrite: Int64
     ) {
+        if totalBytesWritten > maximumResponseBytes
+            || (totalBytesExpectedToWrite > 0 && totalBytesExpectedToWrite > maximumResponseBytes) {
+            state.withLock { $0.didExceedLimit = true }
+            downloadTask.cancel()
+            return
+        }
         let expected: Int64? = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : nil
         progressHandler?(totalBytesWritten, expected)
     }
@@ -65,13 +108,11 @@ class DirectHTTPDelegate: NSObject, URLSessionDataDelegate, URLSessionDownloadDe
         _ session: URLSession,
         downloadTask: URLSessionDownloadTask,
         didFinishDownloadingTo location: URL
-    ) {
-        // Async `session.download(for:delegate:)` returns `location` directly.
-    }
+    ) {}
 }
 
 /// Ephemeral `URLSession` wrapper enforcing zero cookies, zero HTTP cache, strict redirect
-/// blocking, response size caps, and origin-scoped custom headers (e.g. Cloudflare Access).
+/// blocking, mid-stream response size caps, and origin-scoped custom headers.
 public final class HTTPTransport: Sendable {
     public static let defaultMaximumResponseBytes = 50 * 1024 * 1024
     public static let defaultUploadMaximumResponseBytes = 4 * 1024 * 1024
@@ -147,13 +188,13 @@ public final class HTTPTransport: Sendable {
         maximumResponseBytes: Int = HTTPTransport.defaultMaximumResponseBytes
     ) async throws -> (Data, HTTPURLResponse) {
         let (sanitized, expectedURL) = try prepareRequest(request, applyCustomHeaders: true)
-        let delegate = DirectHTTPDelegate()
         let limit = max(0, maximumResponseBytes)
+        let delegate = DirectHTTPDelegate(maximumResponseBytes: limit)
 
         do {
             let (data, response) = try await session.data(for: sanitized, delegate: delegate)
             let http = try Self.validateResponse(response, expectedURL: expectedURL, delegate: delegate)
-            guard data.count <= limit else {
+            guard !delegate.didExceedLimit, data.count <= limit else {
                 throw Self.responseTooLargeError
             }
             return (data, http)
@@ -171,13 +212,13 @@ public final class HTTPTransport: Sendable {
         maximumResponseBytes: Int = HTTPTransport.defaultUploadMaximumResponseBytes
     ) async throws -> (Data, HTTPURLResponse) {
         let (sanitized, expectedURL) = try prepareRequest(request, applyCustomHeaders: applyCustomHeaders)
-        let delegate = DirectHTTPDelegate()
         let limit = max(0, maximumResponseBytes)
+        let delegate = DirectHTTPDelegate(maximumResponseBytes: limit)
 
         do {
             let (data, response) = try await session.upload(for: sanitized, fromFile: fileURL, delegate: delegate)
             let http = try Self.validateResponse(response, expectedURL: expectedURL, delegate: delegate)
-            guard data.count <= limit else {
+            guard !delegate.didExceedLimit, data.count <= limit else {
                 throw Self.responseTooLargeError
             }
             return (data, http)
@@ -196,8 +237,8 @@ public final class HTTPTransport: Sendable {
         onProgress: (@Sendable (Int64, Int64?) -> Void)? = nil
     ) async throws -> HTTPURLResponse {
         let (sanitized, expectedURL) = try prepareRequest(request, applyCustomHeaders: applyCustomHeaders)
-        let delegate = DirectHTTPDelegate(onProgress: onProgress)
         let limit = max(0, maximumResponseBytes)
+        let delegate = DirectHTTPDelegate(maximumResponseBytes: limit, onProgress: onProgress)
 
         do {
             let (tempURL, response) = try await session.download(for: sanitized, delegate: delegate)
@@ -206,7 +247,7 @@ public final class HTTPTransport: Sendable {
             let http = try Self.validateResponse(response, expectedURL: expectedURL, delegate: delegate)
             let attrs = try FileManager.default.attributesOfItem(atPath: tempURL.path)
             let fileSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
-            guard fileSize <= Int64(limit) else {
+            guard !delegate.didExceedLimit, fileSize <= Int64(limit) else {
                 throw Self.responseTooLargeError
             }
 
@@ -249,9 +290,8 @@ public final class HTTPTransport: Sendable {
         expectedURL: URL,
         delegate: DirectHTTPDelegate
     ) throws -> HTTPURLResponse {
-        if delegate.didBlockRedirect {
-            throw NetworkingError.redirectBlocked
-        }
+        if delegate.didBlockRedirect { throw NetworkingError.redirectBlocked }
+        if delegate.didExceedLimit { throw Self.responseTooLargeError }
         guard let http = response as? HTTPURLResponse else {
             throw NetworkingError.transport(code: -1, description: "Non-HTTP response received.")
         }
@@ -283,6 +323,7 @@ public final class HTTPTransport: Sendable {
         isCipherCreate: Bool,
         delegate: DirectHTTPDelegate
     ) -> NetworkingError {
+        if delegate.didExceedLimit { return Self.responseTooLargeError }
         if delegate.didBlockRedirect { return .redirectBlocked }
         if error is CancellationError { return .cancelled }
         if let netError = error as? NetworkingError { return netError }

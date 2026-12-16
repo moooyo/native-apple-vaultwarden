@@ -1,9 +1,8 @@
 import Foundation
 import Security
 import Testing
-import VaultAutoFillEngine
+import VaultBase
 import VaultCore
-import VaultPrimitives
 import VaultTestSupport
 
 private enum LiveIntegrationEnv {
@@ -44,34 +43,29 @@ struct LiveVaultwardenIntegrationTests {
             kdf: kdf
         )
 
-        let harness = try makeLiveSession(baseURL: baseURL)
+        let harness = try makeLiveEngine(baseURL: baseURL)
         defer { harness.cleanup() }
 
-        let outcome = try await harness.session.signIn(
+        _ = try await harness.engine.signIn(
             serverURL: baseURL.absoluteString,
             email: email,
-            masterPassword: masterPassword
+            password: masterPassword
         )
-        guard case .authenticated(let account) = outcome else {
-            Issue.record("Expected immediate authentication for fresh PBKDF2 account")
-            return
-        }
-        #expect(account.kdfConfig.kdfType == 0)
-        #expect(account.isUnlocked)
+        #expect(await harness.engine.isUnlocked)
 
         // 1. Initial sync + revision-date unchanged short-circuit
-        let firstSync = try await harness.session.sync(forceFullSync: true)
+        let firstSync = try await harness.engine.sync(forceFullSync: true)
         #expect(!firstSync.skippedUnchanged)
-        let secondSync = try await harness.session.sync(forceFullSync: false)
+        let secondSync = try await harness.engine.sync(forceFullSync: false)
         #expect(secondSync.skippedUnchanged)
 
         // 2. Folder create -> rename
-        let folder = try await harness.session.createFolder(name: "Engineering")
-        let renamedFolder = try await harness.session.renameFolder(id: folder.id, name: "Platform Eng")
+        let folder = try await harness.engine.createFolder(name: "Engineering")
+        let renamedFolder = try await harness.engine.renameFolder(id: folder.id, name: "Platform Eng")
         #expect(renamedFolder.name == "Platform Eng")
 
         // 3. Create Login (with TOTP + URI) and Secure Note
-        let createdLogin = try await harness.session.createCipher(
+        let createdLogin = try await harness.engine.createCipher(
             PlaintextCipher(
                 body: .login(PlaintextLogin(
                     username: "live-user@example.test",
@@ -85,93 +79,81 @@ struct LiveVaultwardenIntegrationTests {
                 favorite: true
             )
         )
-        #expect(createdLogin.hasTOTP)
+        let loginID = try #require(createdLogin.id)
         #expect(createdLogin.folderID == renamedFolder.id)
 
-        let createdNote = try await harness.session.createCipher(
+        let createdNote = try await harness.engine.createCipher(
             PlaintextCipher(
                 body: .secureNote(PlaintextSecureNote(type: .generic)),
                 name: "Recovery Note",
                 notes: "BACKUP-CODE-1234"
             )
         )
+        let noteID = try #require(createdNote.id)
         #expect(createdNote.type == .secureNote)
 
-        // 4. In-memory query, search, JIT detail decryption, live TOTP
-        let allActive = try await harness.session.queryCiphers(filter: VaultFilter(scope: .active))
-        #expect(allActive.count >= 2)
-        #expect(try await harness.session.folders().contains { $0.id == renamedFolder.id })
+        // 4. Snapshot query, JIT detail decryption, live TOTP
+        let snap = await harness.engine.snapshot()
+        #expect(snap.items.filter(\.isActive).count >= 2)
+        #expect(snap.folders.contains { $0.id == renamedFolder.id })
 
-        let searchHits = try await harness.session.queryCiphers(
-            filter: VaultFilter(scope: .active, type: .login, searchQuery: "github")
-        )
-        #expect(searchHits.map(\.id).contains(createdLogin.id))
-
-        let detail = try await harness.session.cipherDetail(id: createdLogin.id)
+        let detail = try await harness.engine.cipherDetail(id: loginID)
         #expect(detail.login?.password == "S3cure!LivePassword#99")
 
-        let totp = try await harness.session.totpCode(cipherID: createdLogin.id)
-        #expect(totp?.code.count == 6)
+        let totp = try await harness.engine.totpCode(cipherID: loginID)
+        #expect(totp?.code?.count == 6)
 
         // 5. Update -> Clone -> Archive/Unarchive -> Trash/Restore
         var updatedDetail = detail
         updatedDetail.name = "GitHub Live Updated"
         updatedDetail.login?.password = "N3w!LivePassword#100"
-        let updatedSummary = try await harness.session.updateCipher(updatedDetail)
-        #expect(updatedSummary.name == "GitHub Live Updated")
-        #expect(try await harness.session.cipherDetail(id: createdLogin.id).login?.password == "N3w!LivePassword#100")
+        let updatedCipher = try await harness.engine.updateCipher(id: loginID, draft: updatedDetail)
+        #expect(updatedCipher.name == "GitHub Live Updated")
+        #expect(try await harness.engine.cipherDetail(id: loginID).login?.password == "N3w!LivePassword#100")
 
-        let cloned = try await harness.session.cloneCipher(id: createdLogin.id)
-        #expect(cloned.id != createdLogin.id)
+        let cloned = try await harness.engine.cloneCipher(id: loginID)
+        let clonedID = try #require(cloned.id)
+        #expect(clonedID != loginID)
 
-        _ = try await harness.session.archiveCipher(id: createdNote.id)
-        #expect(try await harness.session.queryCiphers(filter: VaultFilter(scope: .archived)).map(\.id).contains(createdNote.id))
-        _ = try await harness.session.unarchiveCipher(id: createdNote.id)
+        try await harness.engine.archiveCipher(id: noteID)
+        #expect(await harness.engine.snapshot().items.filter(\.isArchived).map(\.id).contains(noteID))
+        try await harness.engine.unarchiveCipher(id: noteID)
 
-        try await harness.session.softDeleteCipher(id: cloned.id)
-        #expect(try await harness.session.queryCiphers(filter: VaultFilter(scope: .trashed)).map(\.id).contains(cloned.id))
-        _ = try await harness.session.restoreCipher(id: cloned.id)
-        try await harness.session.deleteCipherPermanently(id: cloned.id)
+        try await harness.engine.softDeleteCipher(id: clonedID)
+        #expect(await harness.engine.snapshot().items.filter(\.isTrashed).map(\.id).contains(clonedID))
+        try await harness.engine.restoreCipher(id: clonedID)
+        try await harness.engine.deleteCipherPermanently(id: clonedID)
 
         // 6. Attachment upload -> download -> delete
         let sampleAttachmentURL = harness.rootDir.appendingPathComponent("recovery-sample.txt")
         let attachmentBytes = Data("openvault-live-attachment-payload-2026".utf8)
         try attachmentBytes.write(to: sampleAttachmentURL)
-        let withAttachment = try await harness.session.uploadAttachment(
-            cipherID: createdLogin.id,
+        let withAttachment = try await harness.engine.uploadAttachment(
+            cipherID: loginID,
             fileURL: sampleAttachmentURL
         )
         let uploaded = try #require(withAttachment.attachments.first)
         #expect(uploaded.fileName == "recovery-sample.txt")
 
-        let downloaded = try await harness.session.downloadAttachment(
-            cipherID: createdLogin.id,
-            attachmentID: uploaded.id
-        )
+        let downloaded = try await harness.engine.downloadAttachment(cipherID: loginID, attachmentID: uploaded.id)
         #expect(downloaded.data == attachmentBytes)
 
-        let afterDeleteAtt = try await harness.session.deleteAttachment(
-            cipherID: createdLogin.id,
-            attachmentID: uploaded.id
-        )
+        let afterDeleteAtt = try await harness.engine.deleteAttachment(cipherID: loginID, attachmentID: uploaded.id)
         #expect(afterDeleteAtt.attachments.isEmpty)
 
-        // 7. Lock -> re-unlock from persisted VaultSQLiteStore -> verify cached items & fresh sync
-        await harness.session.lockAll()
-        await #expect(throws: VaultCoreError.locked) {
-            _ = try await harness.session.allSummaries()
-        }
+        // 7. Lock -> re-unlock from persisted GRDB -> verify cached items & fresh sync
+        await harness.engine.lock()
+        #expect(await !harness.engine.isUnlocked)
 
-        let unlocked = try await harness.session.unlockWithPassword(masterPassword, accountID: account.id)
-        #expect(unlocked.isUnlocked)
-        #expect(try await harness.session.allSummaries().count >= 2)
-        let postUnlockSync = try await harness.session.sync(forceFullSync: true)
+        _ = try await harness.engine.unlockWithPassword(masterPassword)
+        #expect(await harness.engine.snapshot().items.count >= 2)
+        let postUnlockSync = try await harness.engine.sync(forceFullSync: true)
         #expect(postUnlockSync.cipherCount >= 2)
 
-        // 9. Clean up & sign out
-        try await harness.session.deleteFolder(id: renamedFolder.id)
-        try await harness.session.signOut(accountID: account.id)
-        #expect(try await harness.session.accounts().isEmpty)
+        // 8. Clean up & sign out
+        try await harness.engine.deleteFolder(id: renamedFolder.id)
+        await harness.engine.signOut()
+        #expect(await harness.engine.accountInfo() == nil)
     }
 
     @Test("Argon2id account: register, sign in, create item, sync, and relock")
@@ -181,40 +163,31 @@ struct LiveVaultwardenIntegrationTests {
         let masterPassword = "OpenVault-Argon2-\(UUID().uuidString.prefix(8))!"
         let kdf: KdfParameters = .argon2id(iterations: 3, memoryMiB: 64, parallelism: 4)
 
-        try await registerDisposableAccount(
-            baseURL: baseURL,
-            email: email,
-            password: masterPassword,
-            kdf: kdf
-        )
+        try await registerDisposableAccount(baseURL: baseURL, email: email, password: masterPassword, kdf: kdf)
 
-        let harness = try makeLiveSession(baseURL: baseURL)
+        let harness = try makeLiveEngine(baseURL: baseURL)
         defer { harness.cleanup() }
 
-        let outcome = try await harness.session.signIn(
+        _ = try await harness.engine.signIn(
             serverURL: baseURL.absoluteString,
             email: email,
-            masterPassword: masterPassword
+            password: masterPassword
         )
-        guard case .authenticated(let account) = outcome else {
-            Issue.record("Expected authentication for Argon2id account")
-            return
-        }
-        #expect(account.kdfConfig.kdfType == 1)
-        #expect(account.isUnlocked)
+        #expect(await harness.engine.isUnlocked)
 
-        let created = try await harness.session.createCipher(
+        let created = try await harness.engine.createCipher(
             PlaintextCipher(
                 body: .login(PlaintextLogin(username: "argon2@example.test", password: "Argon2-Secret-Password!")),
                 name: "Argon2 Test Login"
             )
         )
-        let syncOutcome = try await harness.session.sync(forceFullSync: true)
+        let createdID = try #require(created.id)
+        let syncOutcome = try await harness.engine.sync(forceFullSync: true)
         #expect(syncOutcome.cipherCount == 1)
 
-        await harness.session.lockAll()
-        _ = try await harness.session.unlockWithPassword(masterPassword, accountID: account.id)
-        let detail = try await harness.session.cipherDetail(id: created.id)
+        await harness.engine.lock()
+        _ = try await harness.engine.unlockWithPassword(masterPassword)
+        let detail = try await harness.engine.cipherDetail(id: createdID)
         #expect(detail.login?.password == "Argon2-Secret-Password!")
     }
 
@@ -222,45 +195,35 @@ struct LiveVaultwardenIntegrationTests {
 
     private struct LiveHarness {
         let rootDir: URL
-        let session: VaultSession
+        let engine: VaultEngine
 
         func cleanup() {
             try? FileManager.default.removeItem(at: rootDir)
         }
     }
 
-    private func makeLiveSession(baseURL: URL) throws -> LiveHarness {
+    private func makeLiveEngine(baseURL: URL) throws -> LiveHarness {
         let rootDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("ov-live-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: rootDir, withIntermediateDirectories: true)
 
-        let fileStore = try VaultSQLiteStore(rootDirectory: rootDir)
-        let privateKC = InMemoryKeychainItemStore()
-        let sharedKC = InMemoryKeychainItemStore()
-        let se = InMemorySecureEnclaveKeyStore()
-        let privateKeychain = KeychainBridge(
-            configuration: .dataProtection(accessGroup: "live.private", service: "dev.openvault.live.private"),
-            itemStore: privateKC,
-            secureEnclave: se
-        )
-        let sharedKeychain = KeychainBridge(
-            configuration: .dataProtection(accessGroup: "live.shared", service: "dev.openvault.live.shared"),
-            itemStore: sharedKC,
-            secureEnclave: se
+        let db = VaultDatabase(directoryURL: rootDir)
+        let kc = KeychainStore(
+            configuration: .dataProtection(accessGroup: "live.shared", service: "dev.openvault.live"),
+            itemStore: InMemoryKeychainItemStore(),
+            secureEnclave: InMemorySecureEnclaveKeyStore()
         )
         let loopbackPort: Int? = (baseURL.scheme?.lowercased() == "http") ? (baseURL.port ?? 80) : nil
-        let session = VaultSession(
-            fileStore: fileStore,
-            keyring: VaultKeyring(),
-            keychain: sharedKeychain,
-            sessionTokenStore: KeychainSessionTokenStore(keychain: privateKeychain),
+        let engine = VaultEngine(
+            database: db,
+            keychain: kc,
             identityPublisher: NoopCredentialIdentityPublisher(),
-            configuration: VaultSessionConfiguration(
+            configuration: VaultEngine.Configuration(
                 allowLoopbackHTTPPort: loopbackPort,
                 enableAutomaticBackgroundSync: false
             )
         )
-        return LiveHarness(rootDir: rootDir, session: session)
+        return LiveHarness(rootDir: rootDir, engine: engine)
     }
 
     private func registerDisposableAccount(
@@ -271,7 +234,7 @@ struct LiveVaultwardenIntegrationTests {
     ) async throws {
         let masterKey = try KDF.deriveMasterKey(password: password, email: email, parameters: kdf)
         defer { masterKey.erase() }
-        let stretched = KeyStretch.stretchMasterKey(masterKey)
+        let stretched = try KeyStretch.stretchMasterKey(masterKey)
         defer { stretched.erase() }
         let masterPasswordHash = try KDF.masterPasswordHash(
             masterKey: masterKey,
@@ -355,7 +318,7 @@ struct LiveVaultwardenIntegrationTests {
             let finishStatus = (finishResp as? HTTPURLResponse)?.statusCode ?? 0
             guard (200..<300).contains(finishStatus) else {
                 let body = String(data: finishData, encoding: .utf8) ?? ""
-                throw VaultCoreError.serverError(statusCode: finishStatus, message: "register/finish failed: \(body)")
+                throw VaultCoreError.network("HTTP \(finishStatus): register/finish failed: \(body)")
             }
             return
         }
@@ -385,7 +348,7 @@ struct LiveVaultwardenIntegrationTests {
         let legacyStatus = (legacyResp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(legacyStatus) else {
             let body = String(data: legacyData, encoding: .utf8) ?? ""
-            throw VaultCoreError.serverError(statusCode: legacyStatus, message: "register failed: \(body)")
+            throw VaultCoreError.network("HTTP \(legacyStatus): register failed: \(body)")
         }
     }
 }

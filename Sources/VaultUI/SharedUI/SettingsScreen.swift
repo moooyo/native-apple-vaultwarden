@@ -1,121 +1,58 @@
 import SwiftUI
+import VaultBase
 import VaultCore
-import VaultPrimitives
 
-/// Unified cross-platform Settings screen (Account, Security, AutoFill, SSH Agent, Display, Folders, Sync).
+/// Unified cross-platform Store-First Settings screen backed directly by `VaultStore`.
 public struct SettingsScreen: View {
     @Environment(\.platformBridge) private var platformBridge
-    @Environment(\.locale) private var locale
 
-    private let settingsModel: SettingsViewModel
-    private let store: VaultStore
-    private let account: AccountInfo
-    private let folders: [FolderSummary]
-    private let itemCount: Int?
-    private let onCreateFolder: ((String) async -> Void)?
-    private let onRenameFolder: ((String, String) async -> Void)?
-    private let onDeleteFolder: ((String) async -> Void)?
+    @Bindable private var store: VaultStore
     private let onLockVault: (() -> Void)?
 
     @State private var showSignOutConfirmation = false
     @State private var showHomelabNetworkSheet = false
     @State private var copiedSocketPath = false
-    @State private var newFolderName = ""
-    @State private var isCreatingFolder = false
-    @State private var renamingFolder: FolderSummary?
-    @State private var renameDraft = ""
-    @State private var deletingFolder: FolderSummary?
+    @State private var isUpdatingBiometrics = false
+    @State private var isUpdatingSSH = false
 
-    public init(
-        settingsModel: SettingsViewModel,
-        store: VaultStore,
-        account: AccountInfo,
-        folders: [FolderSummary],
-        itemCount: Int? = nil,
-        onCreateFolder: ((String) async -> Void)? = nil,
-        onRenameFolder: ((String, String) async -> Void)? = nil,
-        onDeleteFolder: ((String) async -> Void)? = nil,
-        onLockVault: (() -> Void)? = nil
-    ) {
-        self.settingsModel = settingsModel
+    public init(store: VaultStore, onLockVault: (() -> Void)? = nil) {
         self.store = store
-        self.account = account
-        self.folders = folders
-        self.itemCount = itemCount
-        self.onCreateFolder = onCreateFolder
-        self.onRenameFolder = onRenameFolder
-        self.onDeleteFolder = onDeleteFolder
         self.onLockVault = onLockVault
     }
 
     public var body: some View {
-        @Bindable var settingsModel = settingsModel
-
         Form {
-            if let error = settingsModel.errorMessage {
-                Section { ErrorBannerView(message: error) }
+            if let account = store.activeAccount {
+                accountSection(account)
             }
-
-            accountSection
-            securitySection(settingsModel: settingsModel)
+            securitySection
             if platformBridge.supportsSystemAutoFill {
-                autoFillSection(settingsModel: settingsModel)
+                autoFillSection
             }
             if platformBridge.supportsSSHAgent {
-                sshAgentSection(settingsModel: settingsModel)
+                sshAgentSection
             }
-            displaySection(settingsModel: settingsModel)
-            foldersSection
-            toolsAndSessionSection
+            displaySection
+            if store.isUnlocked {
+                foldersSection
+                sessionSection
+            }
         }
         .formStyle(.grouped)
         .navigationTitle(Text("Settings", bundle: .module))
-        .task(id: account.id) { await settingsModel.loadStatus(for: account) }
+        .task { await store.refreshAll() }
         .sheet(isPresented: $showHomelabNetworkSheet) {
-            HomelabNetworkSheet(settingsModel: settingsModel, account: account, onDismiss: { showHomelabNetworkSheet = false })
-        }
-        .alert(Text("New Folder", bundle: .module), isPresented: $isCreatingFolder) {
-            TextField(text: $newFolderName, prompt: Text("Folder name", bundle: .module)) { Text("Folder name", bundle: .module) }
-            Button {
-                let name = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
-                newFolderName = ""
-                if !name.isEmpty, let onCreateFolder { Task { await onCreateFolder(name) } }
-            } label: { Text("Save", bundle: .module) }
-            Button(role: .cancel) { newFolderName = "" } label: { Text("Cancel", bundle: .module) }
-        }
-        .alert(Text("Rename Folder", bundle: .module), isPresented: Binding(get: { renamingFolder != nil }, set: { if !$0 { renamingFolder = nil } })) {
-            TextField(text: $renameDraft, prompt: Text("Folder name", bundle: .module)) { Text("Folder name", bundle: .module) }
-            Button {
-                if let folder = renamingFolder, let onRenameFolder {
-                    let name = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                    renamingFolder = nil
-                    if !name.isEmpty { Task { await onRenameFolder(folder.id, name) } }
-                }
-            } label: { Text("Save", bundle: .module) }
-            Button(role: .cancel) { renamingFolder = nil } label: { Text("Cancel", bundle: .module) }
-        }
-        .alert(Text("Delete Folder?", bundle: .module), isPresented: Binding(get: { deletingFolder != nil }, set: { if !$0 { deletingFolder = nil } })) {
-            Button(role: .destructive) {
-                if let folder = deletingFolder, let onDeleteFolder {
-                    deletingFolder = nil
-                    Task { await onDeleteFolder(folder.id) }
-                }
-            } label: { Text("Delete", bundle: .module) }
-            Button(role: .cancel) { deletingFolder = nil } label: { Text("Cancel", bundle: .module) }
-        } message: {
-            Text("Items inside this folder will become unfiled and will not be deleted.", bundle: .module)
+            HomelabNetworkSheet(store: store, onDismiss: { showHomelabNetworkSheet = false })
         }
         .confirmationDialog(Text("Sign Out of OpenVault?", bundle: .module), isPresented: $showSignOutConfirmation, titleVisibility: .visible) {
-            Button(role: .destructive) { Task { await store.signOut(accountID: account.id) } } label: {
+            Button(role: .destructive) { Task { await store.signOut() } } label: {
                 Text("Sign Out", bundle: .module)
             }
             Button(role: .cancel) {} label: { Text("Cancel", bundle: .module) }
         }
     }
 
-    // MARK: - Sections
-
-    private var accountSection: some View {
+    private func accountSection(_ account: AccountInfo) -> some View {
         Section {
             HStack(spacing: VaultTokens.Spacing.md) {
                 AccountInitialsAvatar(email: account.email, size: 36)
@@ -124,87 +61,130 @@ public struct SettingsScreen: View {
                     Text(account.serverURL).font(VaultTokens.Typography.caption).foregroundStyle(.secondary)
                 }
             }
-            LabeledContent {
-                Text(account.kdfConfig.displayName).foregroundStyle(.secondary)
-            } label: { Text("KDF", bundle: .module) }
 
-            if let itemCount {
-                LabeledContent { Text("\(itemCount)").foregroundStyle(.secondary) } label: {
-                    Text("Vault Items", bundle: .module)
+            if store.isUnlocked {
+                LabeledContent {
+                    Text("\(store.allItems.count)").foregroundStyle(.secondary)
+                } label: { Text("Vault Items", bundle: .module) }
+
+                Button { showHomelabNetworkSheet = true } label: {
+                    Label { Text("Homelab Networking", bundle: .module) } icon: { Image(systemName: "network.badge.shield.half.filled") }
                 }
-            }
-
-            Button { showHomelabNetworkSheet = true } label: {
-                Label { Text("Homelab Networking", bundle: .module) } icon: { Image(systemName: "network.badge.shield.half.filled") }
             }
         } header: { Text("Account", bundle: .module) }
     }
 
-    private func securitySection(settingsModel: SettingsViewModel) -> some View {
-        @Bindable var settingsModel = settingsModel
-        return Section {
-            Toggle(isOn: Binding(
-                get: { settingsModel.biometricEnabled },
-                set: { enabled in Task { _ = try? await settingsModel.setBiometricEnabled(enabled) } }
-            )) {
-                #if os(macOS)
-                Text("Unlock with Touch ID", bundle: .module)
-                #else
-                Text("Unlock with Face ID", bundle: .module)
-                #endif
+    private var securitySection: some View {
+        Section {
+            if store.isUnlocked {
+                Toggle(isOn: Binding(
+                    get: { store.biometricAvailable },
+                    set: { enabled in
+                        isUpdatingBiometrics = true
+                        Task {
+                            await store.setBiometricUnlock(enabled)
+                            isUpdatingBiometrics = false
+                        }
+                    }
+                )) {
+                    #if os(macOS)
+                    Text("Unlock with Touch ID", bundle: .module)
+                    #else
+                    Text("Unlock with Face ID", bundle: .module)
+                    #endif
+                }
+                .disabled(isUpdatingBiometrics)
             }
-            .disabled(settingsModel.isUpdatingBiometrics)
 
-            Picker(selection: $settingsModel.autoLockPolicy) {
+            Picker(selection: Binding(
+                get: { store.policy.autoLockPolicy },
+                set: { next in Task { await store.updatePolicy { $0.autoLockPolicy = next; $0.autoLockMinutes = CorePolicySnapshot.minutes(for: next) } } }
+            )) {
                 ForEach(AutoLockPolicy.standardPresets, id: \.self) { preset in preset.labelText.tag(preset) }
             } label: { Text("Auto-Lock", bundle: .module) }
 
-            Picker(selection: $settingsModel.timeoutAction) {
+            Picker(selection: Binding(
+                get: { store.policy.timeoutAction },
+                set: { next in Task { await store.updatePolicy { $0.timeoutAction = next } } }
+            )) {
                 ForEach(TimeoutAction.allCases, id: \.self) { a in a.labelText.tag(a) }
             } label: { Text("Timeout Action", bundle: .module) }
 
-            Toggle(isOn: $settingsModel.lockOnSleepOrScreenLock) {
+            Toggle(isOn: Binding(
+                get: { store.policy.lockOnSleep || store.policy.lockOnScreenLock },
+                set: { next in Task { await store.updatePolicy { $0.lockOnSleep = next; $0.lockOnScreenLock = next } } }
+            )) {
                 Text("Lock on Sleep / Screen Lock", bundle: .module)
             }
 
-            Picker(selection: $settingsModel.clipboardLifetime) {
-                ForEach(ClipboardLifetime.allCases, id: \.self) { c in c.labelText.tag(c) }
+            Picker(selection: Binding(
+                get: { store.policy.clipboardClearSeconds },
+                set: { next in Task { await store.updatePolicy { $0.clipboardClearSeconds = next } } }
+            )) {
+                Text("Never", bundle: .module).tag(0)
+                Text("10 seconds", bundle: .module).tag(10)
+                Text("30 seconds", bundle: .module).tag(30)
+                Text("1 minute", bundle: .module).tag(60)
+                Text("2 minutes", bundle: .module).tag(120)
+                Text("5 minutes", bundle: .module).tag(300)
             } label: { Text("Clear Clipboard", bundle: .module) }
+
+            #if os(macOS)
+            Toggle(isOn: Binding(
+                get: { store.policy.globalLockHotKeyEnabled },
+                set: { next in Task { await store.updatePolicy { $0.globalLockHotKeyEnabled = next } } }
+            )) {
+                Text("Global Lock Shortcut (⇧⌘L)", bundle: .module)
+            }
+            #endif
         } header: { Text("Security", bundle: .module) }
     }
 
-    private func autoFillSection(settingsModel: SettingsViewModel) -> some View {
-        @Bindable var settingsModel = settingsModel
-        return Section {
-            Toggle(isOn: $settingsModel.copyCodeAfterFill) {
+    private var autoFillSection: some View {
+        Section {
+            Toggle(isOn: Binding(
+                get: { store.policy.autoCopyTOTPOnFill },
+                set: { next in Task { await store.updatePolicy { $0.autoCopyTOTPOnFill = next } } }
+            )) {
                 Text("Copy Verification Code After AutoFill", bundle: .module)
             }
-            Toggle(isOn: $settingsModel.autoFillConditionalPasskeyUpgrade) {
+            Toggle(isOn: Binding(
+                get: { store.policy.conditionalPasskeyUpgradeEnabled },
+                set: { next in Task { await store.updatePolicy { $0.conditionalPasskeyUpgradeEnabled = next } } }
+            )) {
                 Text("Allow Automatic Passkey Upgrades", bundle: .module)
             }
         } header: { Text("AutoFill & Passkeys", bundle: .module) }
     }
 
-    private func sshAgentSection(settingsModel: SettingsViewModel) -> some View {
-        @Bindable var settingsModel = settingsModel
-        let status = settingsModel.sshAgentStatus
+    private var sshAgentSection: some View {
+        let status = store.sshAgentStatus
         return Section {
             Toggle(isOn: Binding(
-                get: { status.isEnabled },
-                set: { enabled in Task { _ = try? await settingsModel.setSSHAgentEnabled(enabled) } }
+                get: { status.enabled },
+                set: { enabled in
+                    isUpdatingSSH = true
+                    Task {
+                        await store.setSSHAgentEnabled(enabled)
+                        isUpdatingSSH = false
+                    }
+                }
             )) {
                 Text("Enable SSH Agent", bundle: .module)
             }
-            .disabled(settingsModel.isUpdatingSSHAgent)
+            .disabled(isUpdatingSSH)
 
-            Picker(selection: $settingsModel.sshApprovalPolicy) {
-                Text("Ask every time", bundle: .module).tag(SSHApprovalPolicy.askEveryTime)
-                Text("Cache for 15 minutes", bundle: .module).tag(SSHApprovalPolicy.cache15Minutes)
-                Text("Until vault locks", bundle: .module).tag(SSHApprovalPolicy.untilVaultLocks)
+            Picker(selection: Binding(
+                get: { store.policy.sshApprovalPolicy },
+                set: { next in Task { await store.setSSHApprovalPolicy(next) } }
+            )) {
+                Text("Ask every time", bundle: .module).tag(SSHApprovalPolicyPreference.askEveryTime)
+                Text("Cache for 15 minutes", bundle: .module).tag(SSHApprovalPolicyPreference.cache15Minutes)
+                Text("Until vault locks", bundle: .module).tag(SSHApprovalPolicyPreference.untilVaultLocks)
             } label: { Text("Approval Policy", bundle: .module) }
-            .disabled(!status.isEnabled || settingsModel.isUpdatingSSHAgent)
+            .disabled(!status.enabled || isUpdatingSSH)
 
-            LabeledContent { Text("\(status.indexedKeyCount)").foregroundStyle(.secondary) } label: {
+            LabeledContent { Text("\(status.identityCount)").foregroundStyle(.secondary) } label: {
                 Text("Available SSH Keys", bundle: .module)
             }
 
@@ -230,67 +210,61 @@ public struct SettingsScreen: View {
                 }
             }
 
-            if status.cachedApprovalCount > 0 {
-                Button { Task { await settingsModel.clearSSHApprovals() } } label: {
-                    Text("Clear Cached Approvals (\(status.cachedApprovalCount))", bundle: .module)
-                }
+            Button { Task { await store.engine.clearSSHApprovals() } } label: {
+                Text("Clear Cached Approvals", bundle: .module)
             }
+            .disabled(!status.running)
         } header: { Text("SSH Agent", bundle: .module) } footer: {
-            Text("Add `IdentityAgent \"\(status.socketPath)\"` to `~/.ssh/config` to connect OpenSSH to OpenVault.")
+            Text("Supports Ed25519 and ECDSA keys. Add `IdentityAgent \"\(status.socketPath)\"` to `~/.ssh/config`.")
         }
     }
 
-    private func displaySection(settingsModel: SettingsViewModel) -> some View {
-        @Bindable var settingsModel = settingsModel
-        return Section {
-            Picker(selection: $settingsModel.appearance) {
-                ForEach(AppAppearance.allCases, id: \.self) { a in a.labelText.tag(a) }
+    private var displaySection: some View {
+        Section {
+            Picker(selection: Binding(
+                get: { store.policy.appearanceMode },
+                set: { next in Task { await store.updatePolicy { $0.appearanceMode = next } } }
+            )) {
+                Text("System", bundle: .module).tag(VaultAppearanceMode.system)
+                Text("Light", bundle: .module).tag(VaultAppearanceMode.light)
+                Text("Dark", bundle: .module).tag(VaultAppearanceMode.dark)
             } label: { Text("Appearance", bundle: .module) }
 
-            Picker(selection: $settingsModel.language) {
-                ForEach(AppLanguage.allCases, id: \.self) { l in l.labelText.tag(l) }
+            Picker(selection: $store.localeOverride) {
+                Text("System Default", bundle: .module).tag("")
+                Text("English").tag("en")
+                Text("简体中文").tag("zh-Hans")
             } label: { Text("Language", bundle: .module) }
-
-            Toggle(isOn: $settingsModel.showUsernamesInList) { Text("Show Usernames in List", bundle: .module) }
-            #if os(macOS)
-            Toggle(isOn: $settingsModel.showInMenuBar) { Text("Show in Menu Bar", bundle: .module) }
-            #endif
         } header: { Text("Display", bundle: .module) }
     }
 
     private var foldersSection: some View {
         Section {
-            ForEach(folders) { folder in
+            ForEach(store.folders) { folder in
                 HStack {
                     Label(folder.name, systemImage: "folder")
                     Spacer()
                     Text("\(folder.itemCount)").font(VaultTokens.Typography.caption).foregroundStyle(.secondary)
-                    if onRenameFolder != nil {
-                        Button { renameDraft = folder.name; renamingFolder = folder } label: {
-                            Image(systemName: "pencil").foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
+                    Button { store.beginRenameFolder(folder) } label: {
+                        Image(systemName: "pencil").foregroundStyle(.secondary)
                     }
-                    if onDeleteFolder != nil {
-                        Button(role: .destructive) { deletingFolder = folder } label: {
-                            Image(systemName: "trash").foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
+                    .buttonStyle(.plain)
+                    Button(role: .destructive) { store.activeDialog = .deleteFolder(folder) } label: {
+                        Image(systemName: "trash").foregroundStyle(.secondary)
                     }
+                    .buttonStyle(.plain)
                 }
             }
-            if onCreateFolder != nil {
-                Button { newFolderName = ""; isCreatingFolder = true } label: {
-                    Label { Text("New Folder", bundle: .module) } icon: { Image(systemName: "folder.badge.plus") }
-                }
+            Button { store.beginCreateFolder() } label: {
+                Label { Text("New Folder", bundle: .module) } icon: { Image(systemName: "folder.badge.plus") }
             }
         } header: { Text("Folders", bundle: .module) }
     }
 
-    private var toolsAndSessionSection: some View {
+    private var sessionSection: some View {
         Section {
             NavigationLink {
-                SyncStatusScreen(store: store, accountID: account.id)
+                SyncStatusScreen(store: store)
             } label: {
                 Label { Text("Sync Status", bundle: .module) } icon: { Image(systemName: "arrow.triangle.2.circlepath") }
             }

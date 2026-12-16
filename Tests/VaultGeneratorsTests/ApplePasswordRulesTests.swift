@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-@testable import VaultPrimitives
+@testable import VaultBase
 
 @Suite("Apple Password Rules Parser & Generator")
 struct ApplePasswordRulesTests {

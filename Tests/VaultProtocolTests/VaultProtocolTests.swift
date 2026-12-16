@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-@testable import VaultPrimitives
+@testable import VaultBase
 
 // MARK: - Test Helpers
 
@@ -572,7 +572,7 @@ struct AppConstantsAndSecurityTests {
         #expect(redacted.contains("lead=<redacted>"))
     }
 
-    @Test("AutoLockPolicy, CipherSummary, and PlaintextCipher round-trip")
+    @Test("AutoLockPolicy, VaultItemIndex, and PlaintextCipher round-trip")
     func constantsAndDomainModels() throws {
         let policies: [AutoLockPolicy] = [
             .immediately, .minutes(5), .onSystemIdle(15), .onSleep, .onScreenLock, .onRestart, .never,
@@ -581,22 +581,34 @@ struct AppConstantsAndSecurityTests {
         let decodedPolicies = try BitwardenJSON.decoder().decode([AutoLockPolicy].self, from: encodedPolicies)
         #expect(decodedPolicies == policies)
 
-        let summary = CipherSummary(
+        let loginPlaintext = PlaintextCipher(
             id: "c1",
-            accountID: "a1",
-            type: .login,
+            body: .login(PlaintextLogin(
+                username: "alice",
+                password: "secret-password",
+                totp: "JBSWY3DPEHPK3PXP",
+                uris: [
+                    PlaintextUri(uri: "https://github.com/login"),
+                    PlaintextUri(uri: "iosapp://com.github.storm"),
+                ]
+            )),
             name: "GitHub",
-            subtitle: "alice",
-            favorite: true,
-            hasTOTP: true,
-            hasPasskey: true,
-            hasAttachments: false,
-            domains: ["github.com"],
-            revisionDate: Date(timeIntervalSince1970: 1_773_584_551)
+            favorite: true
         )
-        #expect(summary.isActive)
-        #expect(!summary.isArchived)
-        #expect(!summary.isTrashed)
+        let index = VaultItemIndex.build(
+            id: "c1",
+            revisionDate: Date(timeIntervalSince1970: 1_773_584_551),
+            plaintext: loginPlaintext
+        )
+        #expect(index.isActive)
+        #expect(!index.isArchived)
+        #expect(!index.isTrashed)
+        #expect(index.hasPassword)
+        #expect(index.hasTOTP)
+        #expect(index.hasValidTOTP)
+        #expect(index.domains.contains("github.com"))
+        #expect(index.domains.contains("com.github.storm"))
+        #expect(index.uris.contains(where: { $0.rawURI == "iosapp://com.github.storm" && $0.host == "com.github.storm" }))
 
         let plaintext = PlaintextCipher(
             id: "c1",

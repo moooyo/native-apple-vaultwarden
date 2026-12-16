@@ -1,10 +1,9 @@
 import Foundation
 import SwiftUI
+import VaultBase
 import VaultCore
-import VaultPrimitives
 
-/// Platform-specific capabilities injected by thin L4 app shells (`OpenVault-macOS` and
-/// `OpenVault-iOS`) into `VaultSharedUI` views. Keeps L3 strictly decoupled from L4 targets.
+/// Platform-specific capabilities injected by macOS and iOS app shells into `VaultUI` views.
 @MainActor
 public protocol PlatformBridge: AnyObject, Sendable {
     /// Copies `value` to the system pasteboard using platform privacy flags

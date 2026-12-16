@@ -1,9 +1,8 @@
 import Foundation
 import Testing
-import VaultTestSupport
+import VaultBase
+import VaultBaseTestSupport
 @testable import VaultCore
-import VaultAutoFillEngine
-import VaultPrimitives
 
 private struct DeterministicRNG {
     private var state: UInt64
@@ -184,42 +183,36 @@ struct ProtocolParserFuzzTests {
         }
     }
 
-    @Test("Fuzz sealed SQLite display_index rows: mutated/corrupt AES-GCM blobs always fail closed without crashing")
+    @Test("Fuzz sealed SQLite item_index rows: mutated/corrupt AES-GCM blobs always fail closed without crashing")
     func fuzzAutoFillDisplayIndexBlobs() async throws {
-        let keyring = VaultKeyring()
         let userKey = try SymmetricCryptoKey.random()
         defer { userKey.erase() }
-        _ = try await keyring.unlock(accountID: "acct-fuzz", userKey: userKey)
 
-        let keys = try await AutoFillDisplayIndex.deriveKeys(accountID: "acct-fuzz", keyring: keyring)
-        let record = AutoFillDisplayRecord(
+        let sealKey = try ItemIndexCodec.deriveSealKey(from: userKey)
+        let record = VaultItemIndex(
             id: "c-1",
-            type: CipherType.login.rawValue,
-            reprompt: 0,
-            revisionDate: "2026-12-17T00:00:00Z",
-            title: "Fuzz Login",
+            type: .login,
+            name: "Fuzz Login",
             subtitle: "alice",
             username: "alice",
-            uris: [],
             domains: ["example.com"],
             hasPassword: true,
-            hasTOTP: false,
-            passkeys: []
+            revisionDate: Date(timeIntervalSince1970: 1_773_584_551)
         )
-        let validRow = try AutoFillDisplayIndex.seal(record: record, accountID: "acct-fuzz", keys: keys)
-        #expect(AutoFillDisplayIndex.open(row: validRow, accountID: "acct-fuzz", keys: keys) == record)
+        let validRow = try ItemIndexCodec.seal(record, using: sealKey)
+        #expect(ItemIndexCodec.open(validRow, using: sealKey) == record)
 
         var mutator = FuzzMutator(seed: 0xF008_0008)
         for i in 0..<100 {
-            var corrupted = validRow.encIndexBlob
+            var corrupted = validRow.sealedBlob
             if i < corrupted.count {
                 corrupted[i] ^= 0x01
             } else {
-                corrupted = mutator.mutateBytes([validRow.encIndexBlob], maxLength: validRow.encIndexBlob.count + 64)
+                corrupted = mutator.mutateBytes([validRow.sealedBlob], maxLength: validRow.sealedBlob.count + 64)
             }
-            if corrupted == validRow.encIndexBlob { continue }
-            let row = SealedDisplayIndexRow(cipherID: "c-1", kindFlags: validRow.kindFlags, encIndexBlob: corrupted)
-            #expect(AutoFillDisplayIndex.open(row: row, accountID: "acct-fuzz", keys: keys) == nil)
+            if corrupted == validRow.sealedBlob { continue }
+            let row = SealedItemIndexRow(cipherID: "c-1", kindFlags: validRow.kindFlags, sealedBlob: corrupted)
+            #expect(ItemIndexCodec.open(row, using: sealKey) == nil)
         }
     }
 }

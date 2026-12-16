@@ -1,7 +1,7 @@
 #if os(iOS)
 import SwiftUI
-import VaultDesignSystem
-import VaultPrimitives
+import VaultBase
+import VaultUI
 
 /// Interactive password generator sheet presented for iOS `SupportsGeneratePasswordCredentialsWithUI`
 /// (`ASGeneratePasswordsRequest`), strictly honoring merged Apple Password Rules.

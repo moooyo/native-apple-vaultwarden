@@ -1,31 +1,25 @@
 import SwiftUI
+import VaultBase
 import VaultCore
-import VaultPrimitives
 
-/// Store-first synchronization, offline Outbox, and AutoFill handoff diagnostics screen.
+/// Store-first synchronization and headless Safari AutoFill queue diagnostics screen.
 public struct SyncStatusScreen: View {
     @Environment(\.scenePhase) private var scenePhase
 
     private let store: VaultStore
-    private let accountID: String
     private let showsNavigationTitle: Bool
     @State private var syncHapticTrigger = 0
 
-    public init(
-        store: VaultStore,
-        accountID: String,
-        showsNavigationTitle: Bool = true
-    ) {
+    public init(store: VaultStore, showsNavigationTitle: Bool = true) {
         self.store = store
-        self.accountID = accountID
         self.showsNavigationTitle = showsNavigationTitle
     }
 
     public var body: some View {
         Form {
-            if let error = store.syncErrorMessage {
+            if let err = store.syncStatus.lastError, !err.isEmpty {
                 Section {
-                    ErrorBannerView(message: error) { Task { await store.refreshAll() } }
+                    ErrorBannerView(message: err) { Task { await store.refreshAll() } }
                 }
             }
 
@@ -39,21 +33,17 @@ public struct SyncStatusScreen: View {
                 } label: { Text("Last Sync", bundle: .module) }
 
                 LabeledContent {
-                    Text("\(store.syncStatus.totalCiphers)").foregroundStyle(.secondary)
+                    Text("\(store.allItems.count)").foregroundStyle(.secondary)
                 } label: { Text("Items", bundle: .module) }
 
                 LabeledContent {
-                    Text("\(store.syncStatus.totalFolders)").foregroundStyle(.secondary)
+                    Text("\(store.folders.count)").foregroundStyle(.secondary)
                 } label: { Text("Folders", bundle: .module) }
-
-                if let err = store.syncStatus.lastError, !err.isEmpty {
-                    Text(err).font(VaultTokens.Typography.footnote).foregroundStyle(.red)
-                }
 
                 HStack(spacing: VaultTokens.Spacing.md) {
                     Button {
                         Task {
-                            if (try? await store.sync(forceFullSync: false)) != nil {
+                            if await store.sync(forceFullSync: false) != nil {
                                 syncHapticTrigger &+= 1
                             }
                         }
@@ -68,7 +58,7 @@ public struct SyncStatusScreen: View {
 
                     Button {
                         Task {
-                            if (try? await store.sync(forceFullSync: true)) != nil {
+                            if await store.sync(forceFullSync: true) != nil {
                                 syncHapticTrigger &+= 1
                             }
                         }
@@ -78,28 +68,28 @@ public struct SyncStatusScreen: View {
             } header: { Text("Vault Sync", bundle: .module) }
 
             Section {
-                let pending = store.pendingAutoFillStatus
-                let totalAutoFillQueued = store.pendingOutboxCount + pending.totalPendingCount
                 LabeledContent {
-                    Text("\(totalAutoFillQueued)").foregroundStyle(.secondary)
-                } label: { Text("Staged AutoFill Items", bundle: .module) }
+                    Text("\(store.syncStatus.pendingHeadlessEvents)").foregroundStyle(.secondary)
+                } label: { Text("Pending Safari Background Updates", bundle: .module) }
 
-                if totalAutoFillQueued > 0 {
+                if store.syncStatus.pendingHeadlessEvents > 0 {
                     Button {
                         Task {
-                            let uploaded = await store.drainAutoFillHandoffs()
-                            if uploaded > 0 { syncHapticTrigger &+= 1 }
+                            if ((try? await store.engine.drainHeadlessEvents()) ?? 0) > 0 {
+                                await store.refreshAll()
+                                syncHapticTrigger &+= 1
+                            }
                         }
                     } label: {
-                        Label { Text("Upload Staged AutoFill Items", bundle: .module) } icon: { Image(systemName: "icloud.and.arrow.up") }
+                        Label { Text("Sync Pending Safari Updates", bundle: .module) } icon: { Image(systemName: "icloud.and.arrow.up") }
                     }
-                    .disabled(store.isDrainingAutoFill || store.isSyncing)
+                    .disabled(store.isSyncing)
                 }
-            } header: { Text("AutoFill Queue", bundle: .module) }
+            } header: { Text("AutoFill", bundle: .module) }
         }
         .formStyle(.grouped)
         .navigationTitle(showsNavigationTitle ? Text("Sync Status", bundle: .module) : Text(""))
-        .task(id: accountID) { await store.refreshAll() }
+        .task { await store.refreshAll() }
         .onChange(of: scenePhase) { _, phase in if phase == .active { Task { await store.refreshAll() } } }
         .sensoryFeedback(.success, trigger: syncHapticTrigger)
     }

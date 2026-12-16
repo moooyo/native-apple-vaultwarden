@@ -1,10 +1,7 @@
 import SwiftUI
-import VaultPrimitives
+import VaultBase
 
-/// Summary-first vault list row aligned with the 2026-12-09 handoff:
-/// - Consumes ONLY `CipherSummary` and NEVER holds or renders secret material.
-/// - Displays `"Secure Note"` only for notes (never exposing note text).
-/// - Uses fixed system orange for the pinned star indicator.
+/// Summary-first vault list row consuming ONLY zero-secret `VaultItemIndex`.
 public struct VaultItemRow: View, Equatable {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.locale) private var locale
@@ -14,7 +11,7 @@ public struct VaultItemRow: View, Equatable {
     @Environment(\.controlActiveState) private var controlActiveState
     #endif
 
-    private let summary: CipherSummary
+    private let summary: VaultItemIndex
     private let showUsername: Bool
     private let subtitleOverride: String?
     private let isSelected: Bool
@@ -27,7 +24,7 @@ public struct VaultItemRow: View, Equatable {
     }
 
     public init(
-        summary: CipherSummary,
+        summary: VaultItemIndex,
         showUsername: Bool = true,
         subtitleOverride: String? = nil,
         isSelected: Bool = false

@@ -1,18 +1,12 @@
 #if os(macOS)
 import Foundation
-import VaultAutoFillEngine
+import VaultBase
 import VaultCore
-import VaultPrimitives
-import VaultStorage
 
-/// macOS-only in-process `SSHAgentManaging` actor running inside the menu-bar-resident `OpenVault.app`.
-///
-/// Shares the host app's `VaultKeyring` and `VaultSQLiteStore` directly — eliminating cross-process
-/// SQLite contention, socket-stealing split-brain, and broken approval caching while supporting
-/// Touch ID, Apple Watch, and clamshell macOS login-password fallback.
+/// macOS-only in-process `SSHAgentManaging` actor running inside menu-bar-resident `OpenVault.app`.
 public actor SSHAgentController: SSHAgentManaging {
-    private let fileStore: VaultSQLiteStore
-    private let keyring: VaultKeyring
+    private let database: VaultDatabase
+    private let engine: VaultEngine
     private let prompter: any SSHApprovalPrompter
     private let socketPath: String
 
@@ -22,49 +16,27 @@ public actor SSHAgentController: SSHAgentManaging {
     private var lastError: String?
 
     public init(
-        fileStore: VaultSQLiteStore,
-        keyring: VaultKeyring,
+        database: VaultDatabase,
+        engine: VaultEngine,
         prompter: any SSHApprovalPrompter,
         socketPath: String
     ) {
-        self.fileStore = fileStore
-        self.keyring = keyring
+        self.database = database
+        self.engine = engine
         self.prompter = prompter
         self.socketPath = socketPath
     }
 
     public func status(approvalPolicy: SSHApprovalPolicyPreference) async -> SSHAgentStatus {
-        let running: Bool
-        let cachedCount: Int
-        let activeConns: Int
-
-        if let server {
-            running = await server.isRunning
-            cachedCount = await server.approvalCache.activeCount()
-            activeConns = await server.activeConnectionCount
-        } else {
-            running = false
-            cachedCount = 0
-            activeConns = 0
-        }
-
-        let indexedCount: Int
-        if let activeID = try? await fileStore.activeAccountID(),
-           let state = try? await fileStore.loadLocalState(accountID: activeID) {
-            indexedCount = state.sshPublicIdentities.count
-        } else {
-            indexedCount = 0
-        }
-
+        let running = if let server { await server.isRunning } else { false }
+        let indexedCount = (try? await database.loadLocalState().sshPublicIdentities.count) ?? 0
         return SSHAgentStatus(
             enabled: isEnabled,
             running: running,
             socketPath: socketPath,
+            identityCount: indexedCount,
             approvalPolicy: approvalPolicy,
-            indexedKeyCount: indexedCount,
-            cachedApprovalCount: cachedCount,
-            activeConnectionCount: activeConns,
-            lastError: lastError
+            errorMessage: lastError
         )
     }
 
@@ -94,8 +66,8 @@ public actor SSHAgentController: SSHAgentManaging {
 
         let newServer = SSHAgentServer(
             configuration: SSHAgentConfiguration(socketPath: socketPath),
-            fileStore: fileStore,
-            keyring: keyring,
+            database: database,
+            engine: engine,
             prompter: prompter,
             approvalPolicy: approvalPolicy
         )
@@ -135,15 +107,11 @@ public actor SSHAgentController: SSHAgentManaging {
         }
     }
 
-    public func refreshPublicIdentities(accountID: String) async {
+    public func refreshPublicIdentities() async {
         if let server {
-            await server.refreshUnlockedIdentities(accountID: accountID)
+            await server.refreshUnlockedIdentities()
         } else {
-            _ = await SSHAgentServer.indexUnlockedIdentities(
-                accountID: accountID,
-                fileStore: fileStore,
-                keyring: keyring
-            )
+            _ = await SSHAgentServer.indexUnlockedIdentities(database: database, engine: engine)
         }
     }
 }

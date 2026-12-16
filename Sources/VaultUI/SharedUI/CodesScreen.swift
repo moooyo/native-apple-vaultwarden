@@ -1,30 +1,32 @@
 import SwiftUI
+import VaultBase
 import VaultCore
-import VaultPrimitives
 
-/// Live TOTP entry pairing its `CipherSummary` with its current generated `TOTPCodeSnapshot`.
+/// Live TOTP entry pairing its `VaultItemIndex` with its current `TOTPCodeSnapshot`.
 public struct TOTPEntry: Identifiable, Sendable, Equatable, Hashable {
-    public var id: String { summary.id }
-    public let summary: CipherSummary
+    public var id: String { item.id }
+    public let item: VaultItemIndex
     public let snapshot: TOTPCodeSnapshot
 
-    public init(summary: CipherSummary, snapshot: TOTPCodeSnapshot) {
-        self.summary = summary
+    public init(item: VaultItemIndex, snapshot: TOTPCodeSnapshot) {
+        self.item = item
         self.snapshot = snapshot
     }
 }
 
 /// Store-first live RFC 6238 TOTP authenticator codes workspace.
+///
+/// Enforces master-password reprompt for `reprompt != 0` items (never displays or copies
+/// plaintext codes without verification) and clears live codes on backgrounding.
 public struct CodesScreen: View {
     @Environment(\.platformBridge) private var platformBridge
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     #if !os(macOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
 
     private let store: VaultStore
-    private let accountID: String
-    private let clipboardLifetime: TimeInterval?
     private let onAddCodeLogin: (() -> Void)?
 
     @State private var searchQuery = ""
@@ -35,15 +37,8 @@ public struct CodesScreen: View {
     @State private var copyTrigger = 0
     @State private var selectedEntryID: String?
 
-    public init(
-        store: VaultStore,
-        accountID: String,
-        clipboardLifetime: TimeInterval?,
-        onAddCodeLogin: (() -> Void)? = nil
-    ) {
+    public init(store: VaultStore, onAddCodeLogin: (() -> Void)? = nil) {
         self.store = store
-        self.accountID = accountID
-        self.clipboardLifetime = clipboardLifetime
         self.onAddCodeLogin = onAddCodeLogin
     }
 
@@ -51,9 +46,7 @@ public struct CodesScreen: View {
         let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !trimmed.isEmpty else { return entries }
         return entries.filter { entry in
-            entry.summary.name.lowercased().contains(trimmed)
-                || (entry.summary.subtitle?.lowercased().contains(trimmed) ?? false)
-                || entry.summary.domains.contains { $0.lowercased().contains(trimmed) }
+            entry.item.searchTerms.contains { $0.contains(trimmed) }
         }
     }
 
@@ -108,7 +101,14 @@ public struct CodesScreen: View {
             }
         }
         .vaultHaptic(.lightImpact, trigger: copyTrigger)
-        .task(id: "\(accountID):\(store.vaultRevision)") {
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active {
+                entries = []
+            } else {
+                Task { await loadCodes(at: Date()) }
+            }
+        }
+        .task(id: "\(store.contentGeneration):\(store.vaultRevision)") {
             await loadCodes(at: Date())
             if selectedEntryID == nil || !entries.contains(where: { $0.id == selectedEntryID }) {
                 selectedEntryID = entries.first?.id
@@ -118,7 +118,9 @@ public struct CodesScreen: View {
                 let next = Self.nextBoundaryDate(for: entries, after: now)
                 try? await Task.sleep(for: .seconds(max(0.05, next.timeIntervalSince(now) + 0.05)))
                 guard !Task.isCancelled else { break }
-                if !entries.isEmpty { await tickCodes(at: Date()) }
+                if scenePhase == .active && !entries.isEmpty {
+                    await tickCodes(at: Date())
+                }
             }
         }
     }
@@ -127,32 +129,31 @@ public struct CodesScreen: View {
         isLoading = true
         defer { isLoading = false }
         do {
-            let byID = Dictionary(uniqueKeysWithValues: store.allSummaries.map { ($0.id, $0) })
-            let snapshots = try await store.session.totpCodes(at: date)
+            let byID = Dictionary(uniqueKeysWithValues: store.allItems.map { ($0.id, $0) })
+            let snapshots = try await store.engine.totpCodes(at: date)
             entries = snapshots.compactMap { snap in
-                guard let summary = byID[snap.cipherID] else { return nil }
-                return TOTPEntry(summary: summary, snapshot: snap)
+                guard let item = byID[snap.cipherID] else { return nil }
+                return TOTPEntry(item: item, snapshot: snap)
             }
             errorMessage = nil
         } catch {
-            errorMessage = VaultCoreError.map(error).localizedDescription
+            errorMessage = VaultFeedbackFormatter.message(for: error)
         }
     }
 
     private func tickCodes(at date: Date) async {
         guard !entries.isEmpty else { return }
-        if let snapshots = try? await store.session.totpCodes(at: date) {
-            let byID = Dictionary(uniqueKeysWithValues: store.allSummaries.map { ($0.id, $0) })
+        if let snapshots = try? await store.engine.totpCodes(at: date) {
+            let byID = Dictionary(uniqueKeysWithValues: store.allItems.map { ($0.id, $0) })
             entries = snapshots.compactMap { snap in
-                guard let summary = byID[snap.cipherID] else { return nil }
-                return TOTPEntry(summary: summary, snapshot: snap)
+                guard let item = byID[snap.cipherID] else { return nil }
+                return TOTPEntry(item: item, snapshot: snap)
             }
         }
     }
 
     private static func nextBoundaryDate(for entries: [TOTPEntry], after date: Date) -> Date {
-        let minPeriod = entries.map(\.snapshot.period).min() ?? 30
-        let period = max(1, minPeriod)
+        let period = max(1, entries.map(\.snapshot.period).min() ?? 30)
         let epoch = Int(date.timeIntervalSince1970)
         let nextEpoch = ((epoch / period) + 1) * period
         return Date(timeIntervalSince1970: TimeInterval(nextEpoch))
@@ -173,19 +174,18 @@ public struct CodesScreen: View {
                 Divider()
 
                 if let selected {
-                TimelineView(.periodic(from: .now, by: reduceMotion ? 1.0 : 0.25)) { ctx in
                     let remaining = Self.synchronizedRemaining(for: selected.snapshot, at: ctx.date)
                     let isCopied = copiedCipherID == selected.id
                     VStack(spacing: VaultTokens.Spacing.lg) {
                         ItemTileBadge(
-                            symbolName: selected.summary.type.symbolName,
-                            monogram: String(selected.summary.name.prefix(2)),
-                            accentColor: selected.summary.type.accentColor,
+                            symbolName: selected.item.type.symbolName,
+                            monogram: String(selected.item.name.prefix(2)),
+                            accentColor: selected.item.type.accentColor,
                             size: 56
                         )
                         VStack(spacing: 4) {
-                            Text(selected.summary.name).font(.title2.weight(.bold))
-                            if let sub = selected.summary.subtitle, !sub.isEmpty {
+                            Text(selected.item.name).font(.title2.weight(.bold))
+                            if let sub = selected.item.subtitle, !sub.isEmpty {
                                 Text(sub).font(VaultTokens.Typography.subheadline).foregroundStyle(.secondary)
                             }
                         }
@@ -193,10 +193,17 @@ public struct CodesScreen: View {
                         ConcentricRectangleCard {
                             VStack(spacing: VaultTokens.Spacing.md) {
                                 HStack(spacing: VaultTokens.Spacing.md) {
-                                    Text(OTPRingMath.formattedCode(selected.snapshot.code))
-                                        .font(.system(size: 36, weight: .bold, design: .monospaced))
-                                        .monospacedDigit()
-                                        .foregroundStyle(OTPRingMath.isExpiring(secondsRemaining: remaining) ? .orange : .primary)
+                                    if let code = selected.snapshot.code {
+                                        Text(OTPRingMath.formattedCode(code))
+                                            .font(.system(size: 36, weight: .bold, design: .monospaced))
+                                            .monospacedDigit()
+                                            .privacySensitive()
+                                            .foregroundStyle(OTPRingMath.isExpiring(secondsRemaining: remaining) ? .orange : .primary)
+                                    } else {
+                                        Label("••• •••", systemImage: "lock.fill")
+                                            .font(.system(size: 30, weight: .bold, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                    }
                                     OTPRingCountdown(secondsRemaining: remaining, period: TimeInterval(selected.snapshot.period), size: 32)
                                 }
                                 OTPCountdownBar(secondsRemaining: remaining, period: TimeInterval(selected.snapshot.period))
@@ -208,9 +215,9 @@ public struct CodesScreen: View {
                                     Spacer()
                                     Button { copy(selected) } label: {
                                         Label {
-                                            Text(isCopied ? "Copied" : "Copy Code", bundle: .module)
+                                            Text(isCopied ? "Copied" : (selected.snapshot.code == nil ? "Verify & Copy" : "Copy Code"), bundle: .module)
                                         } icon: {
-                                            Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                                            Image(systemName: isCopied ? "checkmark" : (selected.snapshot.code == nil ? "lock.fill" : "doc.on.doc"))
                                         }
                                     }
                                     .buttonStyle(.borderedProminent)
@@ -223,7 +230,6 @@ public struct CodesScreen: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
-        }
         }
     }
     #else
@@ -265,17 +271,17 @@ public struct CodesScreen: View {
 
         return HStack(spacing: VaultTokens.Spacing.md) {
             ItemTileBadge(
-                symbolName: entry.summary.type.symbolName,
-                monogram: String(entry.summary.name.prefix(2)),
-                accentColor: entry.summary.type.accentColor,
+                symbolName: entry.item.type.symbolName,
+                monogram: String(entry.item.name.prefix(2)),
+                accentColor: entry.item.type.accentColor,
                 size: compact ? 32 : 40
             )
             VStack(alignment: .leading, spacing: 2) {
-                Text(entry.summary.name)
+                Text(entry.item.name)
                     .font(VaultTokens.Typography.headline)
                     .foregroundStyle(.primary)
                     .lineLimit(1)
-                if let sub = entry.summary.subtitle, !sub.isEmpty {
+                if let sub = entry.item.subtitle, !sub.isEmpty {
                     Text(sub)
                         .font(VaultTokens.Typography.caption)
                         .foregroundStyle(.secondary)
@@ -284,10 +290,17 @@ public struct CodesScreen: View {
             }
             Spacer(minLength: 8)
             VStack(alignment: .trailing, spacing: 2) {
-                Text(OTPRingMath.formattedCode(entry.snapshot.code))
-                    .font(.system(compact ? Font.TextStyle.body : Font.TextStyle.title3, design: .monospaced).weight(.semibold))
-                    .monospacedDigit()
-                    .foregroundStyle(expiring ? .orange : .primary)
+                if let code = entry.snapshot.code {
+                    Text(OTPRingMath.formattedCode(code))
+                        .font(.system(compact ? Font.TextStyle.body : Font.TextStyle.title3, design: .monospaced).weight(.semibold))
+                        .monospacedDigit()
+                        .privacySensitive()
+                        .foregroundStyle(expiring ? .orange : .primary)
+                } else {
+                    Label("••• •••", systemImage: "lock.fill")
+                        .font(.system(compact ? Font.TextStyle.body : Font.TextStyle.title3, design: .monospaced).weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
                 if isCopied {
                     Text("Copied", bundle: .module)
                         .font(VaultTokens.Typography.caption)
@@ -304,13 +317,24 @@ public struct CodesScreen: View {
     }
 
     private func copy(_ entry: TOTPEntry) {
-        platformBridge.copySecret(entry.snapshot.code, lifetime: clipboardLifetime)
-        copiedCipherID = entry.id
-        copyTrigger &+= 1
-        let targetID = entry.id
-        Task {
-            try? await Task.sleep(for: VaultMotion.copyBadgeDuration)
-            if copiedCipherID == targetID { copiedCipherID = nil }
+        if let code = entry.snapshot.code, entry.item.reprompt == 0 {
+            store.copyPlaintext(
+                code,
+                label: String(localized: "Verification Code"),
+                cipherID: entry.item.id,
+                isSensitive: true,
+                platform: platformBridge
+            )
+            copiedCipherID = entry.id
+            copyTrigger &+= 1
+            let targetID = entry.id
+            Task {
+                try? await Task.sleep(for: VaultMotion.copyBadgeDuration)
+                if copiedCipherID == targetID { copiedCipherID = nil }
+            }
+        } else {
+            // Enforces master-password reprompt via the single unified VaultStore pipeline!
+            store.copyTOTP(for: entry.item, platform: platformBridge)
         }
     }
 

@@ -1,18 +1,14 @@
 import SwiftUI
+import VaultBase
 import VaultCore
-import VaultPrimitives
 
 /// Unified Password, Passphrase, and Username generator workspace.
 public struct GeneratorScreen: View {
     @Environment(\.platformBridge) private var platformBridge
     @Environment(\.locale) private var locale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    #if !os(macOS)
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    #endif
 
     private let viewModel: GeneratorViewModel
-    private let accountID: String
     private let clipboardLifetime: TimeInterval?
 
     @State private var showCopiedBadge = false
@@ -26,11 +22,9 @@ public struct GeneratorScreen: View {
 
     public init(
         viewModel: GeneratorViewModel,
-        accountID: String,
         clipboardLifetime: TimeInterval?
     ) {
         self.viewModel = viewModel
-        self.accountID = accountID
         self.clipboardLifetime = clipboardLifetime
     }
 
@@ -82,7 +76,7 @@ public struct GeneratorScreen: View {
         .vaultHaptic(.lightImpact, trigger: copyTrigger)
         .vaultHaptic(.lightImpact, trigger: regenerateTrigger)
         .vaultHaptic(.selection, trigger: modeSwitchTrigger)
-        .task(id: accountID) {
+        .task {
             if viewModel.generatedValue.isEmpty { viewModel.generate() }
             await viewModel.loadHistory()
         }

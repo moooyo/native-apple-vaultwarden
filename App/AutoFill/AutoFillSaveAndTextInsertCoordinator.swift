@@ -1,13 +1,13 @@
 #if os(iOS)
 @preconcurrency import AuthenticationServices
 import SwiftUI
-import VaultPrimitives
-import VaultAutoFillEngine
+import VaultBase
+import VaultCore
 
 /// Coordinates iOS-only AutoFill capabilities:
 /// - `ProvidesTextToInsert` (`AutoFillTextInsertView`)
 /// - `SupportsGeneratePassword` (interactive & non-UI `ASGeneratePasswordsRequest`)
-/// - `SupportsSavePasswordCredentials` (interactive & non-UI `ASSavePasswordRequest`)
+/// - `SupportsSavePasswordCredentials` (interactive direct online commit via `AutoFillEngine.savePassword`)
 @MainActor
 final class AutoFillSaveAndTextInsertCoordinator {
     private unowned let host: any AutoFillExtensionHost
@@ -39,17 +39,17 @@ final class AutoFillSaveAndTextInsertCoordinator {
                     guard let self, !self.isTextInsertInvalidated, !Task.isCancelled else {
                         throw CancellationError()
                     }
-                    let reader = try await self.host.environment.ensureUnlocked(
+                    let engine = try await self.host.environment.ensureUnlocked(
                         reason: String(localized: "Unlock OpenVault to insert text from your vault.")
                     )
                     guard !self.isTextInsertInvalidated, !Task.isCancelled else {
                         throw CancellationError()
                     }
-                    return try await reader.textInsertableItems(
-                        query: query,
-                        category: category,
-                        limit: 100
-                    )
+                    let items = try await engine.textInsertItems(query: query, limit: 100)
+                    if let category {
+                        return items.filter { $0.type == category }
+                    }
+                    return items
                 }
             },
             onLoadFields: { [weak self] cipherID in
@@ -60,13 +60,13 @@ final class AutoFillSaveAndTextInsertCoordinator {
                     guard let self, !self.isTextInsertInvalidated, !Task.isCancelled else {
                         throw CancellationError()
                     }
-                    let reader = try await self.host.environment.ensureUnlocked(
+                    let engine = try await self.host.environment.ensureUnlocked(
                         reason: String(localized: "Unlock OpenVault to insert text from your vault.")
                     )
                     guard !self.isTextInsertInvalidated, !Task.isCancelled else {
                         throw CancellationError()
                     }
-                    return try await reader.textInsertableFields(cipherID: cipherID)
+                    return try await engine.textInsertFields(cipherID: cipherID)
                 }
             },
             onInsertText: { [weak self] text in
@@ -137,63 +137,16 @@ final class AutoFillSaveAndTextInsertCoordinator {
         host.presentAuxiliaryView(generatorView)
     }
 
-    // MARK: - Save Password
+    // MARK: - Save Password (Direct Online Vaultwarden Commit)
 
     @available(iOS 26.2, *)
     func performWithoutUserInteractionIfPossible(
-        savePasswordRequest: ASSavePasswordRequest
+        savePasswordRequest _: ASSavePasswordRequest
     ) {
-        // User-initiated and form-submission saves require biometric confirmation UI.
-        guard savePasswordRequest.event == .generatedPasswordFilled else {
-            let host = self.host
-            host.taskTracker.runBackground(priority: .userInitiated) {
-                await host.cancelRequest(withCode: .userInteractionRequired)
-            }
-            return
-        }
-
-        let input = DraftPasswordSaveInput(
-            serviceID: savePasswordRequest.serviceIdentifier.identifier,
-            rawTitle: savePasswordRequest.title,
-            sessionID: savePasswordRequest.sessionID,
-            username: savePasswordRequest.credential.user,
-            password: savePasswordRequest.credential.password
-        )
+        // V9 commits interactive password saves directly to Vaultwarden after biometric confirmation.
         let host = self.host
-        let env = host.environment
-
         host.taskTracker.runBackground(priority: .userInitiated) {
-            do {
-                guard !Task.isCancelled else { return }
-                guard let activeAccountID = await env.activeAccountID() else {
-                    await host.cancelRequest(withCode: .failed)
-                    return
-                }
-                guard !Task.isCancelled else {
-                    await host.cancelRequest(withCode: .failed)
-                    return
-                }
-                let normalizedHost = DomainNormalizer.normalizeDomain(input.serviceID)?.host ?? input.serviceID
-                let trimmedTitle = input.rawTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let entry = StagedPasswordSave(
-                    accountID: activeAccountID,
-                    sessionID: input.sessionID,
-                    state: .draft,
-                    targetCipherID: nil,
-                    title: (trimmedTitle?.isEmpty == false) ? trimmedTitle! : normalizedHost,
-                    serviceIdentifier: normalizedHost,
-                    username: input.username,
-                    password: input.password
-                )
-                let eventStore = try await env.makeEventStore()
-                guard !Task.isCancelled else { return }
-                try await eventStore.append(.passwordSaved(entry))
-                guard !Task.isCancelled else { return }
-                await host.completeSavePasswordRequest()
-            } catch {
-                guard !Task.isCancelled else { return }
-                await host.cancelRequest(withCode: .failed)
-            }
+            await host.cancelRequest(withCode: .userInteractionRequired)
         }
     }
 
@@ -202,22 +155,21 @@ final class AutoFillSaveAndTextInsertCoordinator {
         for savePasswordRequest: ASSavePasswordRequest
     ) {
         let serviceID = savePasswordRequest.serviceIdentifier.identifier
-        let normalizedHost = DomainNormalizer.normalizeDomain(serviceID)?.host ?? serviceID
+        let normalizedHost = DomainNormalizer.normalizeURI(serviceID)?.host ?? serviceID
         let initialTitle = savePasswordRequest.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? normalizedHost
         let initialUser = savePasswordRequest.credential.user
         let password = savePasswordRequest.credential.password
-        let sessionID = savePasswordRequest.sessionID
 
         pickerCoordinator.presentUnlockingPlaceholder(domain: normalizedHost)
 
         host.taskTracker.runInteractive { [weak self] in
             guard let self else { return }
             do {
-                let reader = try await self.host.environment.ensureUnlocked(
+                let engine = try await self.host.environment.ensureUnlocked(
                     reason: String(localized: "Authenticate to save this password in OpenVault.")
                 )
                 guard !Task.isCancelled else { return }
-                let matches = (try? await reader.editablePasswordCandidates(forDomain: normalizedHost)) ?? []
+                let matches = (try? await engine.candidates(forDomains: [normalizedHost], kind: .password)) ?? []
                 guard !Task.isCancelled else { return }
 
                 let saveView = AutoFillSavePasswordView(
@@ -231,26 +183,23 @@ final class AutoFillSaveAndTextInsertCoordinator {
                         self.host.taskTracker.runInteractive { [weak self] in
                             guard let self else { return }
                             do {
-                                let activeReader = try await self.host.environment.ensureUnlocked(
+                                let activeEngine = try await self.host.environment.ensureUnlocked(
                                     reason: String(localized: "Authenticate to save this password in OpenVault.")
                                 )
                                 guard !Task.isCancelled else { return }
-                                let result = try await activeReader.stageConfirmedPasswordSave(
-                                    sessionID: sessionID,
-                                    targetCipherID: targetCipherID,
-                                    title: chosenTitle,
-                                    serviceIdentifier: normalizedHost,
+                                let savedCipherID = try await activeEngine.savePassword(
+                                    domain: normalizedHost,
                                     username: chosenUser,
-                                    password: password
+                                    password: password,
+                                    title: chosenTitle,
+                                    existingCipherID: targetCipherID
                                 )
                                 guard !Task.isCancelled else { return }
-                                let publishedUser = result.staged.username.isEmpty
-                                    ? result.staged.title
-                                    : result.staged.username
+                                let publishedUser = chosenUser.isEmpty ? chosenTitle : chosenUser
                                 await AutoFillDirectFillCoordinator.publishSavedPasswordIdentityBestEffort(
-                                    serviceIdentifier: result.normalizedServiceIdentifier,
+                                    serviceIdentifier: normalizedHost,
                                     username: publishedUser,
-                                    recordIdentifier: result.recordIdentifier
+                                    recordIdentifier: savedCipherID
                                 )
                                 await self.host.completeSavePasswordRequest()
                             } catch {
@@ -276,14 +225,6 @@ final class AutoFillSaveAndTextInsertCoordinator {
     }
 
     // MARK: - Private Helpers
-
-    private struct DraftPasswordSaveInput: Sendable {
-        let serviceID: String
-        let rawTitle: String?
-        let sessionID: String
-        let username: String
-        let password: String
-    }
 
     @available(iOS 26.2, *)
     private static func completeGeneratePassword(

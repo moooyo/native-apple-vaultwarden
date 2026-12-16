@@ -1,7 +1,7 @@
 @preconcurrency import AuthenticationServices
 import Foundation
-import VaultPrimitives
-import VaultAutoFillEngine
+import VaultBase
+import VaultCore
 
 #if canImport(UIKit)
 import UIKit
@@ -23,7 +23,6 @@ final class AutoFillDirectFillCoordinator {
     func provideCredentialWithoutUserInteraction(
         for _: any ASCredentialRequest
     ) {
-        // OpenVault always requires explicit biometric verification for credential filling.
         host.taskTracker.runInteractive { [weak self] in
             guard let self else { return }
             await self.host.cancelRequest(withCode: .userInteractionRequired)
@@ -36,31 +35,28 @@ final class AutoFillDirectFillCoordinator {
         host.taskTracker.runInteractive { [weak self] in
             guard let self else { return }
             do {
-                let targetAccountID = await self.resolveTargetAccountID(for: credentialRequest)
-                let reader = try await self.host.environment.ensureUnlocked(
-                    reason: String(localized: "Authenticate to fill your saved credential."),
-                    targetAccountID: targetAccountID
+                let engine = try await self.host.environment.ensureUnlocked(
+                    reason: String(localized: "Authenticate to fill your saved credential.")
                 )
                 guard !Task.isCancelled else { return }
+                let policy = await engine.policy()
 
                 switch credentialRequest {
                 case let passwordRequest as ASPasswordCredentialRequest:
                     guard let identity = passwordRequest.credentialIdentity as? ASPasswordCredentialIdentity,
-                          let recordID = identity.recordIdentifier else {
-                        throw VaultReaderError.invalidRecordIdentifier
+                          let cipherID = identity.recordIdentifier, !cipherID.isEmpty else {
+                        throw AutoFillError.itemNotFound
                     }
-                    let filled = try await reader.fillPassword(
-                        recordIdentifier: recordID,
-                        serviceIdentifier: identity.serviceIdentifier.identifier,
-                        user: identity.user,
-                        includeTOTP: Self.shouldCopyTOTPOnFill()
+                    let filled = try await engine.fillPassword(
+                        cipherID: cipherID,
+                        expectedDomains: [identity.serviceIdentifier.identifier],
+                        includeTOTP: policy.autoCopyTOTPOnFill
                     )
                     guard !Task.isCancelled else { return }
-                    if let otp = filled.oneTimeCode {
-                        Self.copyOneTimeCodeLocally(otp)
+                    if let otp = filled.totpCode {
+                        Self.copyOneTimeCodeLocally(otp, clipboardClearSeconds: policy.clipboardClearSeconds)
                     }
-                    await self.issueConditionalPasskeyUpgradeTicketIfEligible(
-                        reader: reader,
+                    await engine.issueConditionalPasskeyTicketIfEligible(
                         cipherID: filled.cipherID,
                         domain: identity.serviceIdentifier.identifier,
                         username: filled.username
@@ -72,15 +68,15 @@ final class AutoFillDirectFillCoordinator {
                     await self.host.completePasswordRequest(with: credential)
 
                 case let passkeyRequest as ASPasskeyCredentialRequest:
-                    guard let identity = passkeyRequest.credentialIdentity as? ASPasskeyCredentialIdentity else {
-                        throw VaultReaderError.invalidCredentialMaterial
+                    guard let identity = passkeyRequest.credentialIdentity as? ASPasskeyCredentialIdentity,
+                          let cipherID = identity.recordIdentifier, !cipherID.isEmpty else {
+                        throw AutoFillError.invalidCredentialMaterial
                     }
-                    let assertion = try await reader.assertPasskey(
-                        recordIdentifier: identity.recordIdentifier,
-                        rpID: identity.relyingPartyIdentifier,
+                    let assertion = try await engine.assertPasskey(
+                        cipherID: cipherID,
                         credentialID: identity.credentialID,
-                        clientDataHash: passkeyRequest.clientDataHash,
-                        userVerified: true
+                        rpID: identity.relyingPartyIdentifier,
+                        clientDataHash: passkeyRequest.clientDataHash
                     )
                     guard !Task.isCancelled else { return }
                     let credential = ASPasskeyAssertionCredential(
@@ -95,70 +91,27 @@ final class AutoFillDirectFillCoordinator {
 
                 case let otpRequest as ASOneTimeCodeCredentialRequest:
                     guard let identity = otpRequest.credentialIdentity as? ASOneTimeCodeCredentialIdentity,
-                          let recordID = identity.recordIdentifier else {
-                        throw VaultReaderError.invalidRecordIdentifier
+                          let cipherID = identity.recordIdentifier, !cipherID.isEmpty else {
+                        throw AutoFillError.itemNotFound
                     }
-                    let filled = try await reader.fillOneTimeCode(
-                        recordIdentifier: recordID,
-                        serviceIdentifier: identity.serviceIdentifier.identifier,
-                        user: identity.label
-                    )
+                    let filled = try await engine.fillTOTP(cipherID: cipherID)
                     guard !Task.isCancelled else { return }
                     let credential = ASOneTimeCodeCredential(code: filled.code)
                     await self.host.completeOneTimeCodeRequest(with: credential)
 
                 default:
-                    throw VaultReaderError.invalidCredentialMaterial
+                    throw AutoFillError.invalidCredentialMaterial
                 }
             } catch {
                 guard !Task.isCancelled else { return }
-                if let readerError = error as? VaultReaderError {
-                    switch readerError {
-                    case .notFound, .invalidRecordIdentifier:
-                        await Self.removeStaleCredentialIdentityBestEffort(
-                            credentialRequest.credentialIdentity
-                        )
-                    default:
-                        break
-                    }
+                if let afError = error as? AutoFillError, afError == .itemNotFound {
+                    await Self.removeStaleCredentialIdentityBestEffort(
+                        credentialRequest.credentialIdentity
+                    )
                 }
                 await self.host.cancelRequest(for: error)
             }
         }
-    }
-
-    // MARK: - Conditional Passkey Upgrade Ticket Issuance
-
-    func issueConditionalPasskeyUpgradeTicketIfEligible(
-        reader: VaultReader,
-        cipherID: String,
-        domain: String,
-        username: String
-    ) async {
-        guard OpenVaultConstants.Preference.isConditionalPasskeyUpgradeEnabled() else { return }
-        guard let context = try? await reader.conditionalPasskeyUpgradeContext(
-            cipherID: cipherID,
-            domain: domain,
-            username: username
-        ) else {
-            return
-        }
-        let store = await host.environment.makeConditionalTicketStore()
-        _ = try? await store.issue(
-            accountID: context.accountID,
-            cipherID: context.cipherID,
-            domain: context.domain,
-            username: context.username,
-            existingCredentialIDs: context.existingCredentialIDs
-        )
-    }
-
-    // MARK: - Target Account Resolution
-
-    private func resolveTargetAccountID(
-        for _: any ASCredentialRequest
-    ) async -> String? {
-        await host.environment.activeAccountID()
     }
 
     // MARK: - Credential Identity Store Publishing & Cleanup
@@ -222,26 +175,15 @@ final class AutoFillDirectFillCoordinator {
         try? await store.removeCredentialIdentities([identity])
     }
 
-    // MARK: - TOTP Clipboard Helpers
+    // MARK: - TOTP Clipboard Helper
 
-    static func shouldCopyTOTPOnFill() -> Bool {
-        OpenVaultConstants.Preference.shouldCopyCodeAfterFill()
-    }
-
-    static func copyOneTimeCodeLocally(_ code: String) {
+    static func copyOneTimeCodeLocally(_ code: String, clipboardClearSeconds: Int) {
         #if canImport(UIKit)
-        var options: [UIPasteboard.OptionsKey: Any] = [
-            .localOnly: true,
-        ]
-        if let lifetime = OpenVaultConstants.Preference.clipboardLifetime(
-            in: OpenVaultConstants.Preference.defaults
-        ), lifetime > 0 {
-            options[.expirationDate] = Date().addingTimeInterval(lifetime)
+        var options: [UIPasteboard.OptionsKey: Any] = [.localOnly: true]
+        if clipboardClearSeconds > 0 {
+            options[.expirationDate] = Date().addingTimeInterval(TimeInterval(clipboardClearSeconds))
         }
-        UIPasteboard.general.setItems(
-            [[UIPasteboard.typeAutomatic: code]],
-            options: options
-        )
+        UIPasteboard.general.setItems([[UIPasteboard.typeAutomatic: code]], options: options)
         #elseif canImport(AppKit)
         let pb = NSPasteboard.general
         pb.clearContents()
@@ -257,9 +199,6 @@ final class AutoFillDirectFillCoordinator {
         pb.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
         pb.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.AutoGeneratedType"))
         pb.setData(Data(), forType: NSPasteboard.PasteboardType("com.apple.is-remote-clipboard"))
-        // Rely on `org.nspasteboard.TransientType` / `ConcealedType` / `com.apple.is-remote-clipboard`
-        // markers rather than an in-extension timer, because the OS tears down the AutoFill
-        // extension immediately after `completeRequest`.
         #endif
     }
 }

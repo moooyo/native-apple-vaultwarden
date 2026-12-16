@@ -1,5 +1,5 @@
 import Foundation
-import VaultPrimitives
+import VaultBase
 
 /// Structured error surface produced by `VaultNetwork`.
 public enum NetworkingError: Error, Equatable, Sendable {

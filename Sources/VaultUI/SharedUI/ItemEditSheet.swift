@@ -1,6 +1,6 @@
 import SwiftUI
+import VaultBase
 import VaultCore
-import VaultPrimitives
 
 /// Unified cross-platform cipher editor supporting all 5 Bitwarden cipher types,
 /// login URIs, TOTP QR import, custom fields, folder assignment, and reprompt.
@@ -9,9 +9,8 @@ public struct ItemEditSheet: View {
     @Environment(\.locale) private var locale
 
     private let viewModel: ItemEditViewModel
-    private let accountID: String
     private let folders: [FolderSummary]
-    private let onSaved: (CipherSummary) -> Void
+    private let onSaved: (PlaintextCipher) -> Void
     private let onCancel: () -> Void
 
     @State private var showLoginPassword = false
@@ -24,13 +23,11 @@ public struct ItemEditSheet: View {
 
     public init(
         viewModel: ItemEditViewModel,
-        accountID: String,
         folders: [FolderSummary],
-        onSaved: @escaping (CipherSummary) -> Void,
+        onSaved: @escaping (PlaintextCipher) -> Void,
         onCancel: @escaping () -> Void
     ) {
         self.viewModel = viewModel
-        self.accountID = accountID
         self.folders = folders
         self.onSaved = onSaved
         self.onCancel = onCancel
@@ -115,6 +112,8 @@ public struct ItemEditSheet: View {
             .sheet(isPresented: $isPresentingRepromptForSave) {
                 RepromptPasswordSheet(
                     onVerify: { pw in
+                        let valid = try await viewModel.engine.verifyMasterPassword(pw)
+                        guard valid else { throw VaultCoreError.invalidCredentials }
                         viewModel.setRepromptPassword(pw)
                         isPresentingRepromptForSave = false
                         await performSave()

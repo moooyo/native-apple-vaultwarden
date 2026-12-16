@@ -4,8 +4,8 @@ import Observation
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
+import VaultBase
 import VaultCore
-import VaultPrimitives
 import VaultUI
 
 /// Thin iOS/iPadOS implementation of `PlatformBridge`, providing local-only expiring clipboard
@@ -16,7 +16,7 @@ import VaultUI
 final class IOSPlatformBridge: PlatformBridge {
     let supportsSSHAgent: Bool = false
     let supportsSystemAutoFill: Bool = true
-    var contentGenerationProvider: (() -> UUID)?
+    var contentGenerationProvider: (() -> UInt64)?
 
     private static let attachmentAllowedContentTypes: [UTType] = [.item, .data]
     private let clipboard: IOSClipboard

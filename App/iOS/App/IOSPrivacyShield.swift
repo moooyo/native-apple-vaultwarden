@@ -52,22 +52,6 @@ private struct IOSPrivacyShieldContent: View {
     }
 }
 
-struct IOSPrivacyShield: View {
-    let isVisible: Bool
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        Group {
-            if isVisible {
-                IOSPrivacyShieldContent().transition(.opacity)
-            }
-        }
-        .transaction { transaction in
-            transaction.animation = isVisible ? nil : VaultMotion.standard(reduceMotion: reduceMotion)
-        }
-    }
-}
-
 /// Dedicated high-`windowLevel` `UIWindow` overlay so modal `.sheet`/`.popover` controllers
 /// are also covered during `.inactive`/`.background` transitions and app-switcher snapshots.
 struct IOSWindowPrivacyShieldOverlay: UIViewRepresentable {

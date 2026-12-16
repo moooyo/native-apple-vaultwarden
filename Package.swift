@@ -6,15 +6,14 @@ let package = Package(
     defaultLocalization: "en",
     platforms: [.iOS("26.0"), .macOS("26.0")],
     products: [
-        .library(name: "VaultPrimitives", targets: ["VaultPrimitives"]),
-        .library(name: "VaultStorage", targets: ["VaultStorage"]),
-        .library(name: "VaultAutoFillEngine", targets: ["VaultAutoFillEngine"]),
+        .library(name: "VaultBase", targets: ["VaultBase"]),
         .library(name: "VaultCore", targets: ["VaultCore"]),
         .library(name: "VaultSSHAgent", targets: ["VaultSSHAgent"]),
-        .library(name: "VaultDesignSystem", targets: ["VaultDesignSystem"]),
         .library(name: "VaultUI", targets: ["VaultUI"]),
     ],
-    dependencies: [],
+    dependencies: [
+        .package(url: "https://github.com/groue/GRDB.swift.git", from: "7.12.1"),
+    ],
     targets: [
         // MARK: - 1. CArgon2 (Audited upstream phc-winner-argon2 20190702 reference C + pthreads)
         .target(
@@ -33,131 +32,85 @@ let package = Package(
             ]
         ),
 
-        // MARK: - 2. VaultPrimitives (Pure Crypto, FIDO2, Generators, Protocol — zero I/O)
+        // MARK: - 2. VaultBase (Pure Crypto, FIDO2, Generators, Protocol, VaultItemIndex — zero I/O)
         .target(
-            name: "VaultPrimitives",
+            name: "VaultBase",
             dependencies: ["CArgon2"],
             resources: [.process("Resources")]
         ),
+        .target(
+            name: "VaultBaseTestSupport",
+            dependencies: ["VaultBase"],
+            path: "Tests/VaultBaseTestSupport"
+        ),
         .testTarget(
             name: "VaultCryptoTests",
-            dependencies: ["VaultPrimitives"],
+            dependencies: ["VaultBase"],
             exclude: ["Fixtures"]
         ),
         .testTarget(
             name: "VaultGeneratorsTests",
-            dependencies: ["VaultPrimitives"]
+            dependencies: ["VaultBase"]
         ),
         .testTarget(
             name: "VaultProtocolTests",
-            dependencies: ["VaultPrimitives"],
+            dependencies: ["VaultBase"],
             exclude: ["Fixtures"]
         ),
         .testTarget(
             name: "VaultFido2Tests",
-            dependencies: ["VaultPrimitives", "VaultTestSupport"]
+            dependencies: ["VaultBase", "VaultBaseTestSupport"]
         ),
 
-        // MARK: - 2b. VaultStorage (Zero-Dep System libsqlite3 Shared Store + Offline Outbox)
-        .target(
-            name: "VaultStorage",
-            dependencies: ["VaultPrimitives"]
-        ),
-        .testTarget(
-            name: "VaultStorageTests",
-            dependencies: ["VaultStorage", "VaultPrimitives"]
-        ),
-
-        // MARK: - Shared Test Support (not exported as a product)
-        .target(
-            name: "VaultTestSupport",
-            dependencies: ["VaultAutoFillEngine", "VaultStorage", "VaultPrimitives"],
-            path: "Tests/VaultTestSupport"
-        ),
-
-        // MARK: - 3. VaultAutoFillEngine (Least-Privilege Keyring, SecurityBridge, Reader — zero Network)
-        .target(
-            name: "VaultAutoFillEngine",
-            dependencies: ["VaultPrimitives", "VaultStorage"]
-        ),
-        .testTarget(
-            name: "VaultKeyringTests",
-            dependencies: ["VaultAutoFillEngine", "VaultStorage", "VaultCore", "VaultPrimitives"]
-        ),
-        .testTarget(
-            name: "VaultSecurityBridgeTests",
-            dependencies: ["VaultAutoFillEngine", "VaultStorage", "VaultPrimitives", "VaultTestSupport"]
-        ),
-        .testTarget(
-            name: "VaultReaderTests",
-            dependencies: ["VaultAutoFillEngine", "VaultStorage", "VaultCore", "VaultPrimitives", "VaultTestSupport"]
-        ),
-
-        // MARK: - 4. VaultCore (Single-Active Session, Network, Sync, SSHAgent Seam)
+        // MARK: - 3. VaultCore (GRDB Single-Account Storage, Keychain, Serialized VaultEngine, Network, Direct AutoFill)
         .target(
             name: "VaultCore",
             dependencies: [
-                "VaultPrimitives",
-                "VaultStorage",
-                "VaultAutoFillEngine",
+                "VaultBase",
+                .product(name: "GRDB", package: "GRDB.swift"),
             ]
+        ),
+        .target(
+            name: "VaultTestSupport",
+            dependencies: ["VaultCore", "VaultBase", "VaultBaseTestSupport"],
+            path: "Tests/VaultTestSupport"
+        ),
+        .testTarget(
+            name: "VaultStorageTests",
+            dependencies: ["VaultCore", "VaultBase"]
         ),
         .testTarget(
             name: "VaultNetworkTests",
-            dependencies: ["VaultCore", "VaultStorage", "VaultPrimitives"]
-        ),
-        .testTarget(
-            name: "VaultSyncTests",
-            dependencies: ["VaultCore", "VaultStorage", "VaultAutoFillEngine", "VaultPrimitives"]
-        ),
-        // MARK: - 4b. VaultSSHAgent (macOS-only lightweight OpenSSH agent — never linked into iOS)
-        .target(
-            name: "VaultSSHAgent",
-            dependencies: [
-                "VaultPrimitives",
-                "VaultStorage",
-                "VaultAutoFillEngine",
-                "VaultCore",
-            ]
-        ),
-        .testTarget(
-            name: "SSHAgentCoreTests",
-            dependencies: ["VaultSSHAgent", "VaultCore", "VaultStorage", "VaultAutoFillEngine", "VaultPrimitives"]
+            dependencies: ["VaultCore", "VaultBase"]
         ),
         .testTarget(
             name: "VaultCoreTests",
-            dependencies: ["VaultCore", "VaultStorage", "VaultAutoFillEngine", "VaultPrimitives", "VaultTestSupport"]
-        ),
-
-        // MARK: - 5. VaultDesignSystem (Zero-Dependency Pure SwiftUI Tokens, Motion & Components)
-        .target(
-            name: "VaultDesignSystem",
-            dependencies: [],
-            resources: [.process("Resources")]
+            dependencies: ["VaultCore", "VaultBase", "VaultBaseTestSupport", "VaultTestSupport"]
         ),
         .testTarget(
-            name: "VaultDesignSystemTests",
-            dependencies: ["VaultDesignSystem"]
+            name: "VaultReaderTests",
+            dependencies: ["VaultCore", "VaultBase", "VaultBaseTestSupport", "VaultTestSupport"]
         ),
 
-        // MARK: - 6. VaultUI (Host Presentation: VaultStore, ViewModels, SharedUI)
+        // MARK: - 4. VaultSSHAgent (macOS-only pure CryptoKit Ed25519 + ECDSA OpenSSH agent)
+        .target(
+            name: "VaultSSHAgent",
+            dependencies: ["VaultBase", "VaultCore"]
+        ),
+        .testTarget(
+            name: "SSHAgentCoreTests",
+            dependencies: ["VaultSSHAgent", "VaultCore", "VaultBase"]
+        ),
+
+        // MARK: - 5. VaultUI (OS 26 DesignSystem + True Store-First VaultStore + Shared SwiftUI Screens)
         .target(
             name: "VaultUI",
-            dependencies: [
-                "VaultDesignSystem",
-                "VaultPrimitives",
-                "VaultAutoFillEngine",
-                "VaultCore",
-            ],
+            dependencies: ["VaultBase", "VaultCore"],
             resources: [.process("Resources")]
-        ),
-        .testTarget(
-            name: "VaultViewModelsTests",
-            dependencies: ["VaultUI", "VaultCore", "VaultAutoFillEngine", "VaultPrimitives", "VaultTestSupport"]
         ),
         .testTarget(
             name: "VaultUITests",
-            dependencies: ["VaultUI", "VaultDesignSystem", "VaultCore", "VaultAutoFillEngine", "VaultPrimitives", "VaultTestSupport"]
+            dependencies: ["VaultUI", "VaultCore", "VaultBase", "VaultTestSupport"]
         ),
     ]
 )

@@ -1,6 +1,6 @@
 import SwiftUI
-import VaultDesignSystem
-import VaultAutoFillEngine
+import VaultCore
+import VaultUI
 
 /// Compact, privacy-preserving AutoFill credential picker aligned with the 2026-12-09 handoff (§5.12):
 /// - Displays only domain/username/passkey metadata — never plaintext secrets.
@@ -19,7 +19,7 @@ struct AutoFillPickerView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     let requestingDomain: String
-    let requestedKind: CredentialCandidateKind?
+    let requestedKind: CredentialKind?
     let candidates: [CredentialCandidate]
     let statusMessage: String?
     let statusKind: AutoFillStatusKind
@@ -31,7 +31,7 @@ struct AutoFillPickerView: View {
 
     init(
         requestingDomain: String,
-        requestedKind: CredentialCandidateKind? = nil,
+        requestedKind: CredentialKind? = nil,
         candidates: [CredentialCandidate],
         statusMessage: String?,
         statusKind: AutoFillStatusKind = .info,
@@ -149,7 +149,7 @@ struct AutoFillPickerView: View {
                                     systemImage: "magnifyingglass",
                                     description: Text("Type a name, username, or website to search your vault.")
                                 )
-                            } else if activeSearchQuery != trimmed {
+                            } else if activeSearchQuery != trimmed && statusKind != .error {
                                 HStack(spacing: VaultTokens.Spacing.sm) {
                                     ProgressView()
                                     Text("Searching…")
@@ -157,7 +157,7 @@ struct AutoFillPickerView: View {
                                 }
                                 .frame(maxWidth: .infinity, alignment: .center)
                                 .listRowBackground(Color.clear)
-                            } else {
+                            } else if statusKind != .error {
                                 ContentUnavailableView(
                                     "No Results",
                                     systemImage: "magnifyingglass",
@@ -191,13 +191,13 @@ struct AutoFillPickerView: View {
                         }
                     } else if isSearchingOther {
                         Section("Search Results") {
-                            ForEach(displayedCandidates, id: \.rowID) { candidate in
+                            ForEach(displayedCandidates) { candidate in
                                 candidateRow(candidate)
                             }
                         }
                     } else {
-                        let exactMatches = displayedCandidates.filter(\.isExactDomainMatch)
-                        let otherMatches = displayedCandidates.filter { !$0.isExactDomainMatch }
+                        let exactMatches = displayedCandidates.filter(\.isExactMatch)
+                        let otherMatches = displayedCandidates.filter { !$0.isExactMatch }
 
                         if !exactMatches.isEmpty {
                             Section(
@@ -205,7 +205,7 @@ struct AutoFillPickerView: View {
                                     ? "Credentials"
                                     : "Matching Credentials"
                             ) {
-                                ForEach(exactMatches, id: \.rowID) { candidate in
+                                ForEach(exactMatches) { candidate in
                                     candidateRow(candidate)
                                 }
                             }
@@ -213,7 +213,7 @@ struct AutoFillPickerView: View {
 
                         if !otherMatches.isEmpty {
                             Section(exactMatches.isEmpty && !requestingDomain.isEmpty ? "Matches for \(requestingDomain)" : "Other Matches") {
-                                ForEach(otherMatches, id: \.rowID) { candidate in
+                                ForEach(otherMatches) { candidate in
                                     candidateRow(candidate)
                                 }
                             }
@@ -396,15 +396,10 @@ struct AutoFillPickerView: View {
                         }
                     }
 
-                    if candidate.recentlyUsed {
-                        Text("Recently Used")
-                            .font(VaultTokens.Typography.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.75)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 2)
-                            .background(VaultTokens.Colors.subtleFill, in: Capsule())
+                    if candidate.favorite {
+                        Image(systemName: "star.fill")
+                            .font(.caption)
+                            .foregroundStyle(VaultTokens.Colors.pinned)
                     }
 
                     if let username = candidate.username, !username.isEmpty {
@@ -429,15 +424,10 @@ struct AutoFillPickerView: View {
                                 .font(VaultTokens.Typography.headline)
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
-                            if candidate.recentlyUsed {
-                                Text("Recently Used")
-                                    .font(VaultTokens.Typography.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(VaultTokens.Colors.subtleFill, in: Capsule())
+                            if candidate.favorite {
+                                Image(systemName: "star.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(VaultTokens.Colors.pinned)
                             }
                         }
                         if let username = candidate.username, !username.isEmpty {
@@ -484,7 +474,7 @@ struct AutoFillPickerView: View {
         }
     }
 
-    private func symbolName(for kind: CredentialCandidateKind) -> String {
+    private func symbolName(for kind: CredentialKind) -> String {
         switch kind {
         case .password: "key.fill"
         case .oneTimeCode: "clock.badge.checkmark.fill"
@@ -492,7 +482,7 @@ struct AutoFillPickerView: View {
         }
     }
 
-    private func accentColor(for kind: CredentialCandidateKind) -> Color {
+    private func accentColor(for kind: CredentialKind) -> Color {
         switch kind {
         case .password: .blue
         case .oneTimeCode: .orange

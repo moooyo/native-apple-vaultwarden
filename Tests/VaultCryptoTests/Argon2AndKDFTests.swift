@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import Testing
-@testable import VaultPrimitives
+@testable import VaultBase
 
 private func hexString(_ box: borrowing SecretBox) -> String {
     box.withUnsafeBytes { bytes in
@@ -73,7 +73,7 @@ struct Argon2AndKDFTests {
             hexString(masterKey) == "b86c2ee9e33113c09c31c92d5f288a989a56d2485e76cc81f5607dea299a5da4"
         )
 
-        let stretched = KeyStretch.stretchMasterKey(masterKey)
+        let stretched = try KeyStretch.stretchMasterKey(masterKey)
 
         let userKeyBytes = Data((0..<64).map { UInt8(($0 &* 3 &+ 1) & 0xFF) })
         let protectedUserKey = try SymmetricCrypto.encrypt(userKeyBytes, using: stretched)

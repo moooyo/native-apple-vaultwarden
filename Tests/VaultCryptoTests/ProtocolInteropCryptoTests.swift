@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-@testable import VaultPrimitives
+@testable import VaultBase
 
 @Suite("Phase 3 Track 3C: UTS #46 PSL and DomainNormalizer Normalization")
 struct Phase3ProtocolInteropAndLinearRegexTests {

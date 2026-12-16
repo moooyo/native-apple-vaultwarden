@@ -1,7 +1,7 @@
 import Foundation
 import SwiftUI
+import VaultBase
 import VaultCore
-import VaultPrimitives
 
 // MARK: - Localization Helpers
 
@@ -83,15 +83,7 @@ extension TwoFactorProvider {
 }
 
 public extension VaultSortOrder {
-    var displayTitleKey: LocalizedStringKey {
-        switch self {
-        case .nameAscending: "Name (A–Z)"
-        case .nameDescending: "Name (Z–A)"
-        case .recentlyUsed: "Recently Used"
-        case .recentlyModified: "Modified Date"
-        case .recentlyCreated: "Created Date"
-        }
-    }
+    var displayTitleKey: LocalizedStringKey { titleKey }
 }
 
 /// Shared signed-out custom server endpoints form section used by macOS and iOS host shells.
@@ -181,45 +173,8 @@ extension UsernameStrategy {
     var labelText: Text { Text(localizationKey, bundle: .module) }
 }
 
-extension ClipboardLifetime {
-    var localizationKey: LocalizedStringKey {
-        switch self {
-        case .tenSeconds: "10 seconds"
-        case .twentySeconds: "20 seconds"
-        case .thirtySeconds: "30 seconds"
-        case .oneMinute: "1 minute"
-        case .twoMinutes: "2 minutes"
-        case .fiveMinutes: "5 minutes"
-        case .never: "Never"
-        }
-    }
-    var labelText: Text { Text(localizationKey, bundle: .module) }
-}
-
 extension TimeoutAction {
     var localizationKey: LocalizedStringKey { self == .lock ? "Lock Vault" : "Sign Out" }
-    var labelText: Text { Text(localizationKey, bundle: .module) }
-}
-
-extension AppAppearance {
-    var localizationKey: LocalizedStringKey {
-        switch self {
-        case .system: "System"
-        case .light: "Light"
-        case .dark: "Dark"
-        }
-    }
-    var labelText: Text { Text(localizationKey, bundle: .module) }
-}
-
-extension AppLanguage {
-    var localizationKey: LocalizedStringKey {
-        switch self {
-        case .system: "System"
-        case .english: "English"
-        case .simplifiedChinese: "简体中文"
-        }
-    }
     var labelText: Text { Text(localizationKey, bundle: .module) }
 }
 
@@ -467,14 +422,9 @@ struct CopyableFieldRow: View {
     }
 
     private func triggerCopiedFeedback() {
-        copyResetTask?.cancel()
-        isCopied = true
+        // InlineCopyBadge owns its own single auto-dismiss timer keyed by `copyTrigger`.
         copyTrigger &+= 1
-        copyResetTask = Task {
-            try? await Task.sleep(for: VaultMotion.copyBadgeDuration)
-            guard !Task.isCancelled else { return }
-            isCopied = false
-        }
+        isCopied = true
     }
 }
 
@@ -488,63 +438,8 @@ private struct OptionalLocaleModifier: ViewModifier {
     }
 }
 
-private struct VaultUndoBannerToastModifier: ViewModifier {
-    @Environment(\.locale) private var locale
-    let vaultListModel: VaultListViewModel
-    let toastCoordinator: VaultToastCoordinator
-    let accountID: String
-    let onAfterUndo: (@MainActor @Sendable () async -> Void)?
-
-    func body(content: Content) -> some View {
-        content.onChange(of: vaultListModel.undoBanner?.id) { _, _ in
-            guard let banner = vaultListModel.undoBanner else { return }
-            let bannerID = banner.id
-            toastCoordinator.show(
-                message: VaultFeedbackFormatter.undoBannerMessage(banner.kind, locale: locale),
-                id: bannerID,
-                undoTitle: VaultFeedbackFormatter.localized("Undo", locale: locale),
-                onUndo: {
-                    Task {
-                        try? await vaultListModel.performUndo()
-                        await onAfterUndo?()
-                    }
-                },
-                onDismiss: {
-                    if vaultListModel.undoBanner?.id == bannerID {
-                        vaultListModel.dismissUndoBanner()
-                    }
-                }
-            )
-        }
-    }
-}
-
-public extension AppAppearance {
-    var preferredColorScheme: ColorScheme? {
-        switch self {
-        case .system: return nil
-        case .light: return .light
-        case .dark: return .dark
-        }
-    }
-}
-
 public extension View {
     func optionalLocale(_ locale: Locale?) -> some View {
         modifier(OptionalLocaleModifier(locale: locale))
-    }
-
-    func vaultUndoBannerToast(
-        vaultListModel: VaultListViewModel,
-        toastCoordinator: VaultToastCoordinator,
-        accountID: String,
-        onAfterUndo: (@MainActor @Sendable () async -> Void)? = nil
-    ) -> some View {
-        modifier(VaultUndoBannerToastModifier(
-            vaultListModel: vaultListModel,
-            toastCoordinator: toastCoordinator,
-            accountID: accountID,
-            onAfterUndo: onAfterUndo
-        ))
     }
 }

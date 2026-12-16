@@ -1,7 +1,7 @@
 import Foundation
 import Testing
 @testable import VaultCore
-import VaultPrimitives
+import VaultBase
 
 @Suite("WebAuthn 2FA")
 struct WebAuthn2FAAndCOSEType7Tests {
@@ -15,7 +15,7 @@ struct WebAuthn2FAAndCOSEType7Tests {
         let challengeB64 = Base64URL.encode(challengeBytes)
         let credIDB64 = Base64URL.encode(credIDBytes)
 
-        SessionStubURLProtocol.register(host: host) { _, _ in
+        VaultEngineV9Tests.EngineMockURLProtocol.register(host: host) { _, _ in
             let body = """
             {
               "error": "invalid_grant",
@@ -37,11 +37,11 @@ struct WebAuthn2FAAndCOSEType7Tests {
             """
             return (400, Data(body.utf8))
         }
-        defer { SessionStubURLProtocol.unregister(host: host) }
+        defer { VaultEngineV9Tests.EngineMockURLProtocol.unregister(host: host) }
 
         let env = try ServerEnvironment(baseURL: URL(string: "https://\(host)")!)
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.protocolClasses = [SessionStubURLProtocol.self]
+        cfg.protocolClasses = [VaultEngineV9Tests.EngineMockURLProtocol.self]
         let client = BitwardenAPIClient(
             environment: env,
             transport: HTTPTransport(baseConfiguration: cfg),
@@ -52,7 +52,7 @@ struct WebAuthn2FAAndCOSEType7Tests {
             _ = try await client.passwordToken(
                 email: "alice@example.com",
                 masterPasswordHash: "hash",
-                device: VaultSessionConfiguration().deviceMetadata
+                device: VaultEngine.Configuration().device
             )
             Issue.record("Expected NetworkingError.twoFactorRequired")
         } catch let NetworkingError.twoFactorRequired(providers, details) {

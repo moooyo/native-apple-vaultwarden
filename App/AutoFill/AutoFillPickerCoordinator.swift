@@ -1,11 +1,11 @@
 @preconcurrency import AuthenticationServices
 import SwiftUI
-import VaultDesignSystem
-import VaultPrimitives
-import VaultAutoFillEngine
+import VaultBase
+import VaultCore
+import VaultUI
 
 /// Coordinates manual AutoFill credential picker flows (passwords, passkeys, and one-time codes),
-/// debounced inline search, candidate selection, and picker presentation.
+/// debounced inline search (filtering passkeys by `rpID` BEFORE applying `limit`), and selection.
 @MainActor
 final class AutoFillPickerCoordinator {
     private unowned let host: any AutoFillExtensionHost
@@ -14,7 +14,7 @@ final class AutoFillPickerCoordinator {
     private var currentServiceIdentifiers: [String] = []
     private var currentDomain: String = ""
     private var currentPasskeyRequestParameters: ASPasskeyCredentialRequestParameters?
-    private var currentKindFilter: CredentialCandidateKind?
+    private var currentKindFilter: CredentialKind?
     private var currentCandidates: [CredentialCandidate] = []
 
     init(
@@ -43,14 +43,7 @@ final class AutoFillPickerCoordinator {
         requestParameters: ASPasskeyCredentialRequestParameters
     ) {
         let rpID = requestParameters.relyingPartyIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
-        let domains: [String]
-        if !rpID.isEmpty {
-            // Restrict passkey discovery strictly to the requested Relying Party so cross-RP
-            // serviceIdentifiers can never surface unselectable passkeys.
-            domains = [rpID]
-        } else {
-            domains = Self.extractIdentifiers(from: serviceIdentifiers)
-        }
+        let domains = rpID.isEmpty ? Self.extractIdentifiers(from: serviceIdentifiers) : [rpID]
         currentKindFilter = .passkey
         currentServiceIdentifiers = domains
         currentDomain = domains.first ?? ""
@@ -69,8 +62,6 @@ final class AutoFillPickerCoordinator {
         loadPickerCandidates(domains: domains, kind: .oneTimeCode)
     }
 
-    /// Presents a transient unlocking status view while an auxiliary interactive flow
-    /// (such as iOS Save Password confirmation) awaits biometric unlock.
     func presentUnlockingPlaceholder(domain: String = "") {
         currentPasskeyRequestParameters = nil
         currentKindFilter = nil
@@ -87,7 +78,7 @@ final class AutoFillPickerCoordinator {
 
     // MARK: - Candidate Loading, Search & Selection
 
-    private func loadPickerCandidates(domains: [String], kind: CredentialCandidateKind) {
+    private func loadPickerCandidates(domains: [String], kind: CredentialKind) {
         presentPicker(
             candidates: [],
             status: String(localized: "Unlocking OpenVault…"),
@@ -98,11 +89,11 @@ final class AutoFillPickerCoordinator {
         host.taskTracker.runInteractive { [weak self] in
             guard let self else { return }
             do {
-                let reader = try await self.host.environment.ensureUnlocked(
+                let engine = try await self.host.environment.ensureUnlocked(
                     reason: String(localized: "Unlock OpenVault to browse saved credentials.")
                 )
                 guard !Task.isCancelled else { return }
-                let list = try await reader.candidates(forDomains: domains, kind: kind)
+                let list = try await engine.candidates(forDomains: domains, kind: kind)
                 guard !Task.isCancelled else { return }
                 self.presentPicker(
                     candidates: list,
@@ -147,40 +138,19 @@ final class AutoFillPickerCoordinator {
                 guard !Task.isCancelled else { return }
             }
             do {
-                let reader = try await self.host.environment.makeReader()
+                let engine = try await self.host.environment.makeEngine()
+                let kind = self.currentKindFilter ?? .password
                 let list: [CredentialCandidate]
                 if trimmed.isEmpty {
-                    list = try await reader.candidates(
-                        forDomains: self.currentServiceIdentifiers,
-                        kind: self.currentKindFilter
-                    )
+                    list = try await engine.candidates(forDomains: self.currentServiceIdentifiers, kind: kind)
                 } else {
-                    let allMatches = try await reader.searchCandidates(
+                    // Filters passkeys by active RP ID BEFORE applying `limit: 25` inside AutoFillEngine.
+                    list = try await engine.searchCandidates(
                         query: trimmed,
-                        kind: self.currentKindFilter,
+                        kind: kind,
+                        rpID: self.activePasskeyRPID(),
                         limit: 25
                     )
-                    let activeRequestedRPID = self.activePasskeyRPID()
-                    if let currentKindFilter = self.currentKindFilter {
-                        list = allMatches.filter { candidate in
-                            guard candidate.kind == currentKindFilter else { return false }
-                            if candidate.kind == .passkey, let requestedRPID = activeRequestedRPID {
-                                return Self.isPasskeyRPID(candidate.rpID, validForRequestedRPID: requestedRPID)
-                            }
-                            return true
-                        }
-                    } else if activeRequestedRPID == nil {
-                        // In credential-list mode without a passkey assertion request, only password/TOTP logins can be returned.
-                        list = allMatches.filter { $0.kind != .passkey }
-                    } else if let requestedRPID = activeRequestedRPID {
-                        // Never allow manual search to surface cross-RP passkeys for a passkey assertion request.
-                        list = allMatches.filter { candidate in
-                            candidate.kind != .passkey
-                                || Self.isPasskeyRPID(candidate.rpID, validForRequestedRPID: requestedRPID)
-                        }
-                    } else {
-                        list = allMatches
-                    }
                 }
                 guard !Task.isCancelled else { return }
                 self.presentPicker(
@@ -195,21 +165,18 @@ final class AutoFillPickerCoordinator {
             } catch {
                 guard !Task.isCancelled else { return }
                 let retryAction: (() -> Void)?
-                if let readerError = error as? VaultReaderError {
-                    switch readerError {
-                    case .locked, .userCanceled, .biometricUnavailable, .biometricInvalidated:
-                        retryAction = { [weak self] in self?.retryPickerUnlock() }
-                    default:
-                        retryAction = nil
-                    }
+                if let afError = error as? AutoFillError,
+                   afError == .locked || afError == .cancelled || afError == .noAccount {
+                    retryAction = { [weak self] in self?.retryPickerUnlock() }
                 } else {
                     retryAction = nil
                 }
+                // Preserve `activeSearchQuery: trimmed` so AutoFillPickerView never spins forever on error.
                 self.presentPicker(
                     candidates: [],
                     status: error.localizedDescription,
                     statusKind: .error,
-                    activeSearchQuery: "",
+                    activeSearchQuery: trimmed,
                     onRetryUnlock: retryAction
                 )
             }
@@ -220,25 +187,28 @@ final class AutoFillPickerCoordinator {
         host.taskTracker.runInteractive { [weak self] in
             guard let self else { return }
             do {
-                let reader = try await self.host.environment.ensureUnlocked(
+                let engine = try await self.host.environment.ensureUnlocked(
                     reason: String(localized: "Authenticate to fill your saved credential.")
                 )
                 guard !Task.isCancelled else { return }
+                let policy = await engine.policy()
 
                 switch candidate.kind {
                 case .password:
-                    let filled = try await reader.fillPassword(
+                    let filled = try await engine.fillPassword(
                         cipherID: candidate.cipherID,
-                        includeTOTP: AutoFillDirectFillCoordinator.shouldCopyTOTPOnFill()
+                        includeTOTP: policy.autoCopyTOTPOnFill
                     )
                     guard !Task.isCancelled else { return }
-                    if let otp = filled.oneTimeCode {
-                        AutoFillDirectFillCoordinator.copyOneTimeCodeLocally(otp)
+                    if let otp = filled.totpCode {
+                        AutoFillDirectFillCoordinator.copyOneTimeCodeLocally(
+                            otp,
+                            clipboardClearSeconds: policy.clipboardClearSeconds
+                        )
                     }
-                    let targetDomain = self.currentDomain.isEmpty ? (candidate.domain ?? "") : self.currentDomain
+                    let targetDomain = self.currentDomain.isEmpty ? (candidate.matchedHost ?? "") : self.currentDomain
                     if !targetDomain.isEmpty {
-                        await self.directFillCoordinator.issueConditionalPasskeyUpgradeTicketIfEligible(
-                            reader: reader,
+                        await engine.issueConditionalPasskeyTicketIfEligible(
                             cipherID: filled.cipherID,
                             domain: targetDomain,
                             username: filled.username
@@ -248,37 +218,33 @@ final class AutoFillPickerCoordinator {
                     await self.host.completePasswordRequest(with: cred)
 
                 case .oneTimeCode:
-                    let filled = try await reader.fillOneTimeCode(cipherID: candidate.cipherID)
+                    let filled = try await engine.fillTOTP(cipherID: candidate.cipherID)
                     guard !Task.isCancelled else { return }
                     let cred = ASOneTimeCodeCredential(code: filled.code)
                     await self.host.completeOneTimeCodeRequest(with: cred)
 
                 case .passkey:
-                    guard let passkeyParams = self.currentPasskeyRequestParameters else {
-                        throw VaultReaderError.invalidCredentialMaterial
+                    guard let passkeyParams = self.currentPasskeyRequestParameters,
+                          let credID = candidate.passkeyCredentialID,
+                          let normalizedRequestedRPID = DomainNormalizer.normalizeRPID(passkeyParams.relyingPartyIdentifier),
+                          Self.isPasskeyRPID(candidate.passkeyRPID, validForRequestedRPID: normalizedRequestedRPID) else {
+                        throw AutoFillError.invalidCredentialMaterial
                     }
                     let clientDataHash = passkeyParams.clientDataHash
-                    let requestedRPID = passkeyParams.relyingPartyIdentifier
-                    guard let normalizedRequestedRPID = DomainNormalizer.normalizeRPID(requestedRPID),
-                          Self.isPasskeyRPID(candidate.rpID, validForRequestedRPID: normalizedRequestedRPID) else {
-                        throw VaultReaderError.invalidCredentialMaterial
-                    }
-                    let relyingParty = normalizedRequestedRPID
                     self.presentPicker(
                         candidates: self.currentCandidates,
                         status: String(localized: "Signing in with passkey…"),
                         statusKind: .busy
                     )
-                    let assertion = try await reader.assertPasskey(
-                        recordIdentifier: candidate.id,
-                        rpID: relyingParty,
-                        credentialID: candidate.credentialID,
-                        clientDataHash: clientDataHash,
-                        userVerified: true
+                    let assertion = try await engine.assertPasskey(
+                        cipherID: candidate.cipherID,
+                        credentialID: credID,
+                        rpID: normalizedRequestedRPID,
+                        clientDataHash: clientDataHash
                     )
                     let cred = ASPasskeyAssertionCredential(
                         userHandle: assertion.userHandle,
-                        relyingParty: relyingParty,
+                        relyingParty: normalizedRequestedRPID,
                         signature: assertion.signature,
                         clientDataHash: clientDataHash,
                         authenticatorData: assertion.authenticatorData,

@@ -142,9 +142,10 @@ public enum HomelabNetworkSummary: Sendable {
             let format = VaultSharedStrings.localized("API: %@", locale: locale)
             parts.append(String(format: format, displayHost(api)))
         }
-        if !config.customHeaderNames.isEmpty {
+        let headerNames = config.customHeaders.keys.sorted()
+        if !headerNames.isEmpty {
             let format = VaultSharedStrings.localized("Headers: %@", locale: locale)
-            parts.append(String(format: format, config.customHeaderNames.joined(separator: ", ")))
+            parts.append(String(format: format, headerNames.joined(separator: ", ")))
         }
         if parts.isEmpty {
             return VaultSharedStrings.localized("Default endpoints & headers", locale: locale)

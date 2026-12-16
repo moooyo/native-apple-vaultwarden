@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# OpenVault signed-only macOS build & export script (Architecture v4 — Unified In-Process Core).
+# OpenVault signed-only macOS build & export script (V9 Architecture — 4-Module In-Process Engine).
 #
 # Usage:
 #   ./Scripts/export-macos.sh [--developer-id] [--team TEAM_ID] [--bundle-id ID] [--sign-identity ID] [--notarize-profile PROFILE] [--install] [--output-dir DIR] [--skip-tests]

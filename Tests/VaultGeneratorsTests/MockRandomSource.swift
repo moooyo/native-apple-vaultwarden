@@ -1,6 +1,6 @@
 import Foundation
 import Synchronization
-import VaultPrimitives
+import VaultBase
 
 /// Deterministic, thread-safe `RandomSource` for unit tests.
 final class MockRandomSource: RandomSource, Sendable {

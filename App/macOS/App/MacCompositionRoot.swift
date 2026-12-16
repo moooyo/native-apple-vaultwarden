@@ -1,11 +1,10 @@
 import Foundation
 import OSLog
-import VaultAutoFillEngine
+import VaultBase
 import VaultCore
-import VaultPrimitives
 import VaultSSHAgent
 
-/// In-process macOS composition root bootstrapping `VaultSession` directly inside `OpenVault.app`.
+/// In-process macOS composition root bootstrapping `VaultEngine` and `SSHAgentController`.
 final class MacCompositionRoot: Sendable {
     private static let logger = Logger(
         subsystem: "dev.moooyo.openvault.macos",
@@ -13,55 +12,57 @@ final class MacCompositionRoot: Sendable {
     )
     private static let deviceIdentifierKey = "dev.moooyo.openvault.macos.device-identifier"
 
-    let session: VaultSession
+    let database: VaultDatabase
+    let engine: VaultEngine
     let storageDirectoryURL: URL
     let sshSocketPath: String
 
     private init(
-        session: VaultSession,
+        database: VaultDatabase,
+        engine: VaultEngine,
         storageDirectoryURL: URL,
         sshSocketPath: String
     ) {
-        self.session = session
+        self.database = database
+        self.engine = engine
         self.storageDirectoryURL = storageDirectoryURL
         self.sshSocketPath = sshSocketPath
     }
 
     static func bootstrap(sshPrompter: MacInProcessSSHPrompter) async throws -> MacCompositionRoot {
-        HostContainerBootstrap.cleanupTemporaryStagingDirectories()
-        let sshSocketPath = VaultSessionConfiguration.defaultSSHAgentSocketPath()
-        let result = try await HostContainerBootstrap.bootstrap(
-            HostContainerBootstrap.Options(
-                deviceIdentifierDefaultsKey: deviceIdentifierKey,
-                deviceType: DeviceMetadata.DeviceType.macOSDesktop,
-                deviceName: Host.current().localizedName ?? "OpenVault macOS",
-                appGroupID: OpenVaultConstants.configuredAppGroupID,
-                sharedGroupSubdirectory: nil,
-                failWhenConfiguredAppGroupUnavailable: true,
-                sshAgentSocketPath: sshSocketPath,
-                sshAgentFactory: { fileStore, keyring in
-                    SSHAgentController(
-                        fileStore: fileStore,
-                        keyring: keyring,
-                        prompter: sshPrompter,
-                        socketPath: sshSocketPath
-                    )
-                }
-            )
+        let sshSocketPath = OpenVaultConstants.defaultSSHAgentSocketPath()
+        let device = DeviceMetadata(
+            type: DeviceMetadata.DeviceType.macOSDesktop,
+            identifier: OpenVaultConstants.persistentDeviceIdentifier(key: deviceIdentifierKey),
+            name: Host.current().localizedName ?? "OpenVault macOS"
         )
-        sshPrompter.attach(session: result.session)
-        await result.session.restoreSSHAgentIfPersisted()
+        let result = try HostContainerBootstrap.bootstrap(
+            device: device,
+            appGroupID: OpenVaultConstants.configuredAppGroupID,
+            failWhenConfiguredAppGroupUnavailable: true
+        )
+        let sshController = SSHAgentController(
+            database: result.database,
+            engine: result.engine,
+            prompter: sshPrompter,
+            socketPath: sshSocketPath
+        )
+        sshPrompter.attach(engine: result.engine)
+        await result.engine.setSSHAgentManager(sshController)
+        await result.engine.restoreSSHAgentIfPersisted()
 
-        logger.notice("OpenVault macOS in-process composition root initialized.")
+        logger.notice("OpenVault macOS V9 composition root initialized.")
         return MacCompositionRoot(
-            session: result.session,
-            storageDirectoryURL: result.storageDirectoryURL,
+            database: result.database,
+            engine: result.engine,
+            storageDirectoryURL: result.containerURL,
             sshSocketPath: sshSocketPath
         )
     }
 
     func shutdownForTermination() async {
-        await session.stopSSHAgentForTeardown()
-        await session.lockAll()
+        await engine.stopSSHAgentForTeardown()
+        await engine.lock()
+        await database.closeConnection()
     }
 }

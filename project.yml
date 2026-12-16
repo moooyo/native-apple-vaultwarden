@@ -1,4 +1,4 @@
-# Unified signed-only XcodeGen specification for OpenVault (macOS, iOS, iPadOS).
+# Unified signed-only XcodeGen specification for OpenVault V9 (macOS, iOS, iPadOS).
 # Generate: xcodegen generate
 name: OpenVault
 
@@ -38,10 +38,9 @@ targetTemplates:
         excludes: [Info-AutoFill-iOS.plist, Info-AutoFill-macOS.plist]
       - path: App/Resources/PrivacyInfo.xcprivacy
     dependencies:
-      - {package: OpenVault, product: VaultAutoFillEngine}
-      - {package: OpenVault, product: VaultDesignSystem}
-      - {package: OpenVault, product: VaultStorage}
-      - {package: OpenVault, product: VaultPrimitives}
+      - {package: OpenVault, product: VaultBase}
+      - {package: OpenVault, product: VaultCore}
+      - {package: OpenVault, product: VaultUI}
 
 targets:
   OpenVaultAutoFill-macOS:
@@ -67,13 +66,10 @@ targets:
         excludes: [Info-macOS.plist]
       - path: App/Resources
     dependencies:
-      - {package: OpenVault, product: VaultDesignSystem}
-      - {package: OpenVault, product: VaultUI}
+      - {package: OpenVault, product: VaultBase}
       - {package: OpenVault, product: VaultCore}
       - {package: OpenVault, product: VaultSSHAgent}
-      - {package: OpenVault, product: VaultAutoFillEngine}
-      - {package: OpenVault, product: VaultStorage}
-      - {package: OpenVault, product: VaultPrimitives}
+      - {package: OpenVault, product: VaultUI}
       - target: OpenVaultAutoFill-macOS
         embed: true
         codeSign: true
@@ -113,12 +109,9 @@ targets:
         excludes: [Info-iOS.plist]
       - path: App/Resources
     dependencies:
-      - {package: OpenVault, product: VaultDesignSystem}
-      - {package: OpenVault, product: VaultUI}
+      - {package: OpenVault, product: VaultBase}
       - {package: OpenVault, product: VaultCore}
-      - {package: OpenVault, product: VaultAutoFillEngine}
-      - {package: OpenVault, product: VaultStorage}
-      - {package: OpenVault, product: VaultPrimitives}
+      - {package: OpenVault, product: VaultUI}
       - target: OpenVaultAutoFill-iOS
         embed: true
     settings:

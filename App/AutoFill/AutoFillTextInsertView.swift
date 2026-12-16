@@ -1,7 +1,8 @@
 #if os(iOS)
 import SwiftUI
-import VaultDesignSystem
-import VaultAutoFillEngine
+import VaultBase
+import VaultCore
+import VaultUI
 
 /// Two-stage iOS `ProvidesTextToInsert` picker:
 /// Stage 1 browses display-only summaries across Logins, Cards, Identities, and Secure Notes.
@@ -10,12 +11,12 @@ struct AutoFillTextInsertView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
 
-    let onLoadItems: (String, TextInsertableItemCategory?) async throws -> [TextInsertableItemSummary]
+    let onLoadItems: (String, CipherType?) async throws -> [TextInsertableItemSummary]
     let onLoadFields: (String) async throws -> [TextInsertableField]
     let onInsertText: (String) -> Void
     let onCancel: () -> Void
 
-    @State private var selectedCategory: TextInsertableItemCategory?
+    @State private var selectedCategory: CipherType?
     @State private var searchText: String = ""
     @State private var items: [TextInsertableItemSummary] = []
     @State private var isLoading: Bool = true
@@ -66,8 +67,8 @@ struct AutoFillTextInsertView: View {
                         } label: {
                             HStack(spacing: VaultTokens.Spacing.md) {
                                 ItemTileBadge(
-                                    symbolName: symbolName(for: item.category),
-                                    accentColor: accentColor(for: item.category)
+                                    symbolName: symbolName(for: item.type),
+                                    accentColor: accentColor(for: item.type)
                                 )
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(item.title)
@@ -96,7 +97,7 @@ struct AutoFillTextInsertView: View {
                     Button(role: .close, action: onCancel)
                 }
             }
-            .task(id: "\(searchText)|\(selectedCategory?.rawValue ?? "all")|\(reloadTrigger)") {
+            .task(id: "\(searchText)|\(selectedCategory.map { String($0.rawValue) } ?? "all")|\(reloadTrigger)") {
                 let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {
                     do {
@@ -125,7 +126,7 @@ struct AutoFillTextInsertView: View {
         .scrollEdgeEffectStyle(.soft, for: .horizontal)
     }
 
-    private func categoryChip(title: LocalizedStringKey, category: TextInsertableItemCategory?) -> some View {
+    private func categoryChip(title: LocalizedStringKey, category: CipherType?) -> some View {
         let isSelected = selectedCategory == category
         let selectedFg = VaultTokens.Colors.onAccentForeground(
             colorScheme: colorScheme,
@@ -183,21 +184,23 @@ struct AutoFillTextInsertView: View {
         isLoading = false
     }
 
-    private func symbolName(for category: TextInsertableItemCategory) -> String {
+    private func symbolName(for category: CipherType) -> String {
         switch category {
         case .login: "key.fill"
         case .card: "creditcard.fill"
         case .identity: "person.text.rectangle.fill"
         case .secureNote: "note.text"
+        case .sshKey: "terminal.fill"
         }
     }
 
-    private func accentColor(for category: TextInsertableItemCategory) -> Color {
+    private func accentColor(for category: CipherType) -> Color {
         switch category {
         case .login: .blue
         case .card: .green
         case .identity: .purple
         case .secureNote: .orange
+        case .sshKey: .teal
         }
     }
 }
@@ -276,7 +279,7 @@ private struct AutoFillTextInsertFieldListView: View {
     private func loadFields() async {
         isLoading = true
         do {
-            let loaded = try await onLoadFields(item.cipherID)
+            let loaded = try await onLoadFields(item.id)
             guard !Task.isCancelled else { return }
             fields = loaded
             errorMessage = nil

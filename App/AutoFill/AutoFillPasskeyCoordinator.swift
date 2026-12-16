@@ -1,10 +1,11 @@
 @preconcurrency import AuthenticationServices
 import Foundation
-import VaultPrimitives
-import VaultAutoFillEngine
+import VaultBase
+import VaultCore
 
-/// Coordinates interactive FIDO2/WebAuthn passkey registration and silent background
-/// conditional passkey upgrades (`SupportsConditionalPasskeyRegistration`).
+/// Coordinates interactive FIDO2/WebAuthn passkey registration (direct Vaultwarden API commit)
+/// and silent background conditional passkey upgrades (`SupportsConditionalPasskeyRegistration`
+/// via the minimal write-only X25519 `HeadlessEventQueue`).
 @MainActor
 final class AutoFillPasskeyCoordinator {
     private unowned let host: any AutoFillExtensionHost
@@ -13,7 +14,7 @@ final class AutoFillPasskeyCoordinator {
         self.host = host
     }
 
-    // MARK: - Interactive Passkey Registration
+    // MARK: - Interactive Passkey Registration (Direct Online Commit)
 
     func prepareInterface(
         forPasskeyRegistration registrationRequest: any ASCredentialRequest
@@ -21,7 +22,7 @@ final class AutoFillPasskeyCoordinator {
         guard let request = registrationRequest as? ASPasskeyCredentialRequest else {
             host.taskTracker.runInteractive { [weak self] in
                 guard let self else { return }
-                await self.host.cancelRequest(for: VaultReaderError.invalidCredentialMaterial)
+                await self.host.cancelRequest(for: AutoFillError.invalidCredentialMaterial)
             }
             return
         }
@@ -29,30 +30,30 @@ final class AutoFillPasskeyCoordinator {
         host.taskTracker.runInteractive { [weak self] in
             guard let self else { return }
             do {
-                let reader = try await self.host.environment.ensureUnlocked(
+                let engine = try await self.host.environment.ensureUnlocked(
                     reason: String(localized: "Authenticate to save a new passkey in OpenVault.")
                 )
                 guard !Task.isCancelled else { return }
 
                 guard let identity = request.credentialIdentity as? ASPasskeyCredentialIdentity else {
-                    throw VaultReaderError.invalidCredentialMaterial
+                    throw AutoFillError.invalidCredentialMaterial
                 }
                 let algorithms = request.supportedAlgorithms.compactMap {
                     COSEAlgorithm(rawValue: $0.rawValue)
                 }
                 if !request.supportedAlgorithms.isEmpty && algorithms.isEmpty {
-                    throw VaultReaderError.unsupportedAlgorithm
+                    throw AutoFillError.unsupportedAlgorithm
                 }
                 let excluded = (request.excludedCredentials ?? []).map(\.credentialID)
 
-                let output = try await reader.registerPasskey(
+                let output = try await engine.registerPasskey(
                     rpID: identity.relyingPartyIdentifier,
                     rpName: identity.relyingPartyIdentifier,
-                    userName: identity.userName,
                     userHandle: identity.userHandle,
+                    userName: identity.userName,
                     userDisplayName: identity.userName,
                     clientDataHash: request.clientDataHash,
-                    supportedAlgorithms: algorithms.isEmpty ? [.es256] : algorithms,
+                    supportedAlgorithms: algorithms.isEmpty ? [.es256, .edDSA] : algorithms,
                     excludedCredentialIDs: excluded
                 )
                 guard !Task.isCancelled else { return }
@@ -64,7 +65,7 @@ final class AutoFillPasskeyCoordinator {
                     userName: identity.userName,
                     userHandle: identity.userHandle,
                     credentialID: output.credentialID,
-                    recordIdentifier: output.recordIdentifier
+                    recordIdentifier: output.cipherID
                 )
                 let credential = ASPasskeyRegistrationCredential(
                     relyingParty: identity.relyingPartyIdentifier,
@@ -80,13 +81,12 @@ final class AutoFillPasskeyCoordinator {
         }
     }
 
-    // MARK: - Background Conditional Passkey Registration (No UI)
+    // MARK: - Headless Conditional Passkey Upgrade (No UI / Minimal X25519 Queue)
 
     func performWithoutUserInteractionIfPossible(
         passkeyRegistration registrationRequest: ASPasskeyCredentialRequest
     ) {
-        guard OpenVaultConstants.Preference.isConditionalPasskeyUpgradeEnabled(),
-              registrationRequest.userVerificationPreference != .required,
+        guard registrationRequest.userVerificationPreference != .required,
               let identity = registrationRequest.credentialIdentity as? ASPasskeyCredentialIdentity,
               let normalizedRPID = DomainNormalizer.normalizeRPID(identity.relyingPartyIdentifier),
               registrationRequest.clientDataHash.count == 32,
@@ -99,167 +99,47 @@ final class AutoFillPasskeyCoordinator {
             return
         }
 
-        let input = ConditionalPasskeyInput(
-            rawRelyingPartyIdentifier: identity.relyingPartyIdentifier,
-            normalizedRPID: normalizedRPID,
-            userName: identity.userName,
-            userHandle: identity.userHandle,
-            clientDataHash: registrationRequest.clientDataHash,
-            supportedAlgorithmRawValues: registrationRequest.supportedAlgorithms.map(\.rawValue),
-            excludedCredentialIDs: (registrationRequest.excludedCredentials ?? []).map(\.credentialID)
-        )
+        let rawRPID = identity.relyingPartyIdentifier
+        let userName = identity.userName
+        let userHandle = identity.userHandle
+        let clientDataHash = registrationRequest.clientDataHash
+        let excludedIDs = (registrationRequest.excludedCredentials ?? []).map(\.credentialID)
         let host = self.host
         let env = host.environment
 
         host.taskTracker.runBackground(priority: .userInitiated) {
-            let outcome = await Self.executeConditionalPasskeyUpgrade(
-                input: input,
-                environment: env
-            )
-            guard !Task.isCancelled else { return }
+            do {
+                let engine = try await env.makeEngine()
+                let result = try await engine.registerConditionalPasskeyHeadless(
+                    rpID: normalizedRPID,
+                    rpName: normalizedRPID,
+                    userHandle: userHandle,
+                    userName: userName,
+                    userDisplayName: userName,
+                    clientDataHash: clientDataHash,
+                    excludedCredentialIDs: excludedIDs
+                )
+                guard !Task.isCancelled else { return }
 
-            switch outcome {
-            case .registered(let result):
                 await AutoFillDirectFillCoordinator.publishSavedPasskeyIdentityBestEffort(
-                    relyingParty: input.normalizedRPID,
-                    userName: input.userName,
-                    userHandle: input.userHandle,
+                    relyingParty: normalizedRPID,
+                    userName: userName,
+                    userHandle: userHandle,
                     credentialID: result.credentialID,
-                    recordIdentifier: result.recordIdentifier
+                    recordIdentifier: result.cipherID
                 )
                 let credential = ASPasskeyRegistrationCredential(
-                    relyingParty: input.rawRelyingPartyIdentifier,
-                    clientDataHash: input.clientDataHash,
+                    relyingParty: rawRPID,
+                    clientDataHash: clientDataHash,
                     credentialID: result.credentialID,
                     attestationObject: result.attestationObject
                 )
                 await host.completePasskeyRegistrationRequest(with: credential)
-
-            case .cancelled(let code):
-                await host.cancelRequest(withCode: code)
+            } catch let error as AutoFillError where error == .excludedCredentialMatch {
+                await host.cancelRequest(withCode: .matchedExcludedCredential)
+            } catch {
+                await host.cancelRequest(withCode: .failed)
             }
-        }
-    }
-
-    // MARK: - Pure FIDO2 Conditional Upgrade Orchestration
-
-    private struct ConditionalPasskeyInput: Sendable {
-        let rawRelyingPartyIdentifier: String
-        let normalizedRPID: String
-        let userName: String
-        let userHandle: Data
-        let clientDataHash: Data
-        let supportedAlgorithmRawValues: [Int]
-        let excludedCredentialIDs: [Data]
-    }
-
-    private struct ConditionalPasskeyResult: Sendable {
-        let credentialID: Data
-        let attestationObject: Data
-        let recordIdentifier: String
-    }
-
-    private enum ConditionalPasskeyOutcome: Sendable {
-        case registered(ConditionalPasskeyResult)
-        case cancelled(ASExtensionError.Code)
-    }
-
-    private nonisolated static func executeConditionalPasskeyUpgrade(
-        input: ConditionalPasskeyInput,
-        environment: AutoFillExtensionEnvironment
-    ) async -> ConditionalPasskeyOutcome {
-        guard !Task.isCancelled else { return .cancelled(.failed) }
-        guard let activeAccountID = await environment.activeAccountID() else {
-            return .cancelled(.failed)
-        }
-        guard !Task.isCancelled else {
-            return .cancelled(.failed)
-        }
-
-        let ticketStore = await environment.makeConditionalTicketStore()
-        let consumption = await ticketStore.claimMatching(
-            accountID: activeAccountID,
-            rpID: input.normalizedRPID,
-            userName: input.userName,
-            excludedCredentialIDs: input.excludedCredentialIDs
-        )
-
-        let ticket: ConditionalPasskeyUpgradeTicket
-        switch consumption {
-        case .matched(let matchedTicket):
-            ticket = matchedTicket
-        case .matchedExcludedCredential:
-            return .cancelled(.matchedExcludedCredential)
-        case .rejected:
-            return .cancelled(.failed)
-        }
-
-        do {
-            let supportedByAuthenticator = Set(COSEAlgorithm.supportedSigningAlgorithms)
-            let requestedAlgorithms = input.supportedAlgorithmRawValues
-                .compactMap { COSEAlgorithm(rawValue: $0) }
-                .filter { supportedByAuthenticator.contains($0) }
-            if !input.supportedAlgorithmRawValues.isEmpty && requestedAlgorithms.isEmpty {
-                await ticketStore.restore(ticket)
-                return .cancelled(.failed)
-            }
-            let selectedAlgorithm = requestedAlgorithms.first ?? .es256
-
-            let credentialID = try SecureRandom.bytes(32)
-            let regResult = try Fido2Authenticator.register(
-                RegistrationRequest(
-                    rpId: input.normalizedRPID,
-                    clientDataHash: input.clientDataHash,
-                    credentialId: credentialID,
-                    algorithm: selectedAlgorithm,
-                    userVerified: false,
-                    backupEligible: true,
-                    backupState: true,
-                    signCount: 0
-                )
-            )
-
-            var pkcs8Bytes = regResult.credentialKey.pkcs8Representation
-            defer { pkcs8Bytes.withUnsafeMutableBytes(SecureBytes.erase) }
-
-            let staged = StagedPasskeyRegistration(
-                id: UUID().uuidString.lowercased(),
-                accountID: activeAccountID,
-                cipherID: ticket.cipherID,
-                rpId: input.normalizedRPID,
-                rpName: input.normalizedRPID,
-                userName: input.userName,
-                userHandle: input.userHandle,
-                userDisplayName: input.userName,
-                credentialID: regResult.credentialId,
-                algorithm: selectedAlgorithm.rawValue,
-                pkcs8PrivateKeyBase64URL: Base64URL.encode(pkcs8Bytes),
-                creationDate: Date()
-            )
-
-            guard !Task.isCancelled else {
-                await ticketStore.restore(ticket)
-                return .cancelled(.failed)
-            }
-
-            // Durably stage in encrypted SQLite outbox BEFORE returning attestationObject.
-            let eventStore = try await environment.makeEventStore()
-            try await eventStore.append(.passkeyRegistered(staged))
-
-            let passkeyRecordID = CredentialRecordIdentifier.encode(
-                accountID: activeAccountID,
-                cipherID: ticket.cipherID
-            )
-            return .registered(
-                ConditionalPasskeyResult(
-                    credentialID: regResult.credentialId,
-                    attestationObject: regResult.attestationObject,
-                    recordIdentifier: passkeyRecordID
-                )
-            )
-        } catch {
-            await ticketStore.restore(ticket)
-            return .cancelled(.failed)
         }
     }
 }

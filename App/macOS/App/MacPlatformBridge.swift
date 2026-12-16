@@ -1,8 +1,8 @@
 import AppKit
 import Foundation
 import UniformTypeIdentifiers
+import VaultBase
 import VaultCore
-import VaultPrimitives
 import VaultUI
 
 /// macOS L4 implementation of `PlatformBridge`, injecting privacy-hardened pasteboard,
@@ -14,7 +14,7 @@ final class MacPlatformBridge: PlatformBridge {
     let supportsSSHAgent: Bool = true
     let supportsSystemAutoFill: Bool = true
     var localeProvider: (() -> Locale?)?
-    var contentGenerationProvider: (() -> UUID)?
+    var contentGenerationProvider: (() -> UInt64)?
 
     private weak var activePanel: NSSavePanel?
 

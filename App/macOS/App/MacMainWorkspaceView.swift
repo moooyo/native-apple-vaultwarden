@@ -1,6 +1,6 @@
 import SwiftUI
+import VaultBase
 import VaultCore
-import VaultPrimitives
 import VaultUI
 
 // MARK: - 3-Column Native macOS Workspace
@@ -11,7 +11,7 @@ struct MacMainWorkspaceView: View {
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
 
     var body: some View {
-        @Bindable var vaultListModel = appState.vaultListModel
+        @Bindable var store = appState.store
 
         Group {
             if appState.sidebarSelection?.isWorkspaceOnly == true {
@@ -33,7 +33,7 @@ struct MacMainWorkspaceView: View {
                     MacVaultDetailColumnView(appState: appState, account: account)
                         .navigationSplitViewColumnWidth(min: 420, ideal: 620)
                         .searchable(
-                            text: $vaultListModel.searchQuery,
+                            text: $store.searchQuery,
                             isPresented: $appState.isSearchPresented,
                             placement: .toolbar,
                             prompt: Text("Search")
@@ -43,33 +43,25 @@ struct MacMainWorkspaceView: View {
         }
         .environment(\.vaultToastCoordinator, appState.toastCoordinator)
         .vaultToastHost(coordinator: appState.toastCoordinator)
-        .vaultUndoBannerToast(
-            vaultListModel: appState.vaultListModel,
-            toastCoordinator: appState.toastCoordinator,
-            accountID: account.id
-        )
-        .workspaceAlertsAndReprompt(
-            coordinator: appState.commandCoordinator,
-            accountID: account.id
-        )
+        .workspaceAlertsAndReprompt(store: appState.store)
         .sheet(item: Binding(
             get: { appState.activeEditModel.map(EditSheetToken.init) },
             set: { if $0 == nil { appState.dismissEditSheet() } }
         )) { token in
             ItemEditSheet(
                 viewModel: token.viewModel,
-                accountID: account.id,
-                folders: appState.vaultListModel.folders,
-                onSaved: { savedSummary in
+                folders: appState.store.folders,
+                onSaved: { savedCipher in
                     appState.dismissEditSheet()
-                    appState.vaultListModel.selectedCipherID = savedSummary.id
-                    appState.vaultListModel.selectedCipherIDs = [savedSummary.id]
-                    if appState.sidebarSelection?.isWorkspaceOnly == true {
-                        appState.sidebarSelection = .allItems
-                    }
-                    Task {
-                        await appState.store.refreshVaultProjections()
-                        await appState.itemDetailModel.load(cipherID: savedSummary.id)
+                    if let savedID = savedCipher.id {
+                        appState.store.selectedCipherID = savedID
+                        if appState.sidebarSelection?.isWorkspaceOnly == true {
+                            appState.sidebarSelection = .allItems
+                        }
+                        Task {
+                            await appState.store.refreshProjections()
+                            await appState.itemDetailModel.load(cipherID: savedID)
+                        }
                     }
                 },
                 onCancel: { appState.dismissEditSheet() }
@@ -79,7 +71,7 @@ struct MacMainWorkspaceView: View {
         }
         .onChange(of: appState.sidebarSelection) { _, newValue in
             guard let destination = newValue else { return }
-            Task { await appState.applySidebarSelection(destination, accountID: account.id) }
+            Task { await appState.applySidebarSelection(destination) }
         }
         .onChange(of: appState.store.vaultRevision) { _, _ in
             appState.reconcileSidebarSelectionAfterVaultReload()
@@ -93,10 +85,11 @@ private struct MacSidebarColumnView: View {
     @Bindable var appState: MacAppState
 
     var body: some View {
+        let store = appState.store
         List(selection: $appState.sidebarSelection) {
             Section {
                 Label("All Items", systemImage: "tray.full.fill")
-                    .badge(appState.vaultListModel.activeCount)
+                    .badge(store.activeCount())
                     .tag(MacSidebarDestination.allItems)
 
                 Label {
@@ -104,42 +97,42 @@ private struct MacSidebarColumnView: View {
                 } icon: {
                     Image(systemName: "star.fill").foregroundStyle(VaultTokens.Colors.pinned)
                 }
-                .badge(appState.vaultListModel.favoritesCount)
+                .badge(store.activeCount(favoritesOnly: true))
                 .tag(MacSidebarDestination.favorites)
 
                 Label("Codes", systemImage: "clock.badge.checkmark.fill")
-                    .badge(appState.vaultListModel.totpCount)
+                    .badge(store.totpItemCount)
                     .tag(MacSidebarDestination.codes)
             }
 
             Section("Types") {
                 ForEach([CipherType.login, .card, .identity, .secureNote, .sshKey], id: \.self) { cipherType in
                     Label(cipherType.pluralLocalizationKey, systemImage: cipherType.symbolName)
-                        .badge(appState.vaultListModel.count(for: cipherType))
+                        .badge(store.activeCount(for: cipherType))
                         .tag(MacSidebarDestination.type(cipherType))
                 }
             }
 
             Section {
-                ForEach(appState.vaultListModel.folders) { folder in
+                ForEach(store.folders) { folder in
                     Label(folder.name, systemImage: "folder.fill")
                         .badge(folder.itemCount)
                         .tag(MacSidebarDestination.folder(folder.id))
                         .contextMenu {
-                            Button("Rename Folder…") { appState.commandCoordinator.beginRenameFolder(folder) }
-                            Button("Delete Folder", role: .destructive) { appState.commandCoordinator.beginDeleteFolder(folder) }
+                            Button("Rename Folder…") { store.beginRenameFolder(folder) }
+                            Button("Delete Folder", role: .destructive) { store.beginDeleteFolder(folder) }
                         }
                 }
-                if appState.vaultListModel.unfiledCount > 0 {
+                if store.unfiledCount > 0 {
                     Label("Unfiled", systemImage: "tray")
-                        .badge(appState.vaultListModel.unfiledCount)
+                        .badge(store.unfiledCount)
                         .tag(MacSidebarDestination.unfiled)
                 }
             } header: {
                 HStack {
                     Text("Folders")
                     Spacer()
-                    Button { appState.commandCoordinator.beginCreateFolder() } label: {
+                    Button { store.beginCreateFolder() } label: {
                         Image(systemName: "plus").font(.caption)
                     }
                     .buttonStyle(.plain)
@@ -152,29 +145,29 @@ private struct MacSidebarColumnView: View {
                 Label("Generator", systemImage: "wand.and.stars")
                     .tag(MacSidebarDestination.generator)
 
-                let syncReport = appState.store.syncStatus
-                let badgeTotal = syncReport.pendingHandoffs.totalPendingCount + appState.store.pendingOutboxCount
+                let syncStatus = store.syncStatus
+                let needsAttention = syncStatus.lastError != nil || syncStatus.pendingHeadlessEvents > 0
                 Label {
                     Text("Sync Status")
                 } icon: {
-                    Image(systemName: (syncReport.needsAttention || appState.store.pendingOutboxCount > 0) ? "exclamationmark.triangle.fill" : "arrow.triangle.2.circlepath")
+                    Image(systemName: needsAttention ? "exclamationmark.triangle.fill" : "arrow.triangle.2.circlepath")
                         .foregroundStyle(
-                            syncReport.lastError != nil
+                            syncStatus.lastError != nil
                                 ? VaultTokens.Colors.weak
-                                : ((syncReport.needsAttention || appState.store.pendingOutboxCount > 0) ? VaultTokens.Colors.expiring : Color.secondary)
+                                : (needsAttention ? VaultTokens.Colors.expiring : Color.secondary)
                         )
                 }
-                .badge(badgeTotal)
+                .badge(syncStatus.pendingHeadlessEvents)
                 .tag(MacSidebarDestination.sync)
             }
 
             Section("Hidden Items") {
                 Label("Archive", systemImage: "archivebox.fill")
-                    .badge(appState.archivedCount)
+                    .badge(store.archivedCount)
                     .tag(MacSidebarDestination.archive)
 
                 Label("Trash", systemImage: "trash.fill")
-                    .badge(appState.trashedCount)
+                    .badge(store.trashedCount)
                     .tag(MacSidebarDestination.trash)
             }
         }
