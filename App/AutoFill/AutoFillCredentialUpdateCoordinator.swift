@@ -78,15 +78,13 @@ final class AutoFillCredentialUpdateCoordinator {
     private func enqueueCredentialUpdateReport(_ event: AutoFillCredentialUpdateEvent) {
         // `report*` callbacks are synchronous void hooks with no `extensionContext.complete*`
         // counterpart, and the OS may deallocate the view controller immediately after return.
-        // Run in a self-bounded detached task guarded strictly by the 2500ms deadline and
-        // `ProcessInfo` activity token so VC deallocation does not abort the inbox write.
+        // Run against an isolated SQLite handle that is deterministically closed on finish OR
+        // OS expiry so we neither disrupt an active interactive Picker nor trigger `0xdead10cc`.
         let env = host.environment
         let timeout = Self.writeTimeout
 
         #if os(iOS)
-        // On iOS extensions, `beginActivity` does not extend process suspension lifetime;
-        // `performExpiringActivity(withReason:using:)` requests kernel background execution time
-        // and notifies us with `expired == true` if iOS reclaims the extension.
+        let isolatedStoreHolder = OSAllocatedUnfairLock<VaultSQLiteStore?>(initialState: nil)
         let taskHolder = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
         let semaphore = DispatchSemaphore(value: 0)
         ProcessInfo.processInfo.performExpiringActivity(
@@ -94,6 +92,14 @@ final class AutoFillCredentialUpdateCoordinator {
         ) { expired in
             if expired {
                 taskHolder.withLock { $0?.cancel() }
+                if let store = isolatedStoreHolder.withLock({ $0 }) {
+                    let closeDone = DispatchSemaphore(value: 0)
+                    Task.detached(priority: .userInitiated) {
+                        await store.closeConnection()
+                        closeDone.signal()
+                    }
+                    _ = closeDone.wait(timeout: .now() + .milliseconds(400))
+                }
                 semaphore.signal()
                 return
             }
@@ -102,7 +108,11 @@ final class AutoFillCredentialUpdateCoordinator {
                 defer { semaphore.signal() }
                 await withTaskGroup(of: Void.self) { group in
                     group.addTask(priority: .userInitiated) {
-                        await Self.writeCredentialUpdateReport(event: event, environment: env)
+                        await Self.writeCredentialUpdateReport(
+                            event: event,
+                            environment: env,
+                            storeHolder: isolatedStoreHolder
+                        )
                     }
                     group.addTask(priority: .utility) {
                         try? await Task.sleep(for: timeout)
@@ -110,12 +120,16 @@ final class AutoFillCredentialUpdateCoordinator {
                     _ = await group.next()
                     group.cancelAll()
                 }
+                if let store = isolatedStoreHolder.withLock({ $0 }) {
+                    await store.closeConnection()
+                }
             }
             taskHolder.withLock { $0 = workTask }
             _ = semaphore.wait(timeout: .now() + .milliseconds(2700))
             workTask.cancel()
         }
         #else
+        let isolatedStoreHolder = OSAllocatedUnfairLock<VaultSQLiteStore?>(initialState: nil)
         Task.detached(priority: .userInitiated) {
             let token = ProcessInfo.processInfo.beginActivity(
                 options: .userInitiated,
@@ -132,15 +146,20 @@ final class AutoFillCredentialUpdateCoordinator {
 
             await withTaskGroup(of: Void.self) { group in
                 group.addTask(priority: .userInitiated) {
-                    await Self.writeCredentialUpdateReport(event: event, environment: env)
+                    await Self.writeCredentialUpdateReport(
+                        event: event,
+                        environment: env,
+                        storeHolder: isolatedStoreHolder
+                    )
                 }
                 group.addTask(priority: .utility) {
                     try? await Task.sleep(for: timeout)
                 }
                 _ = await group.next()
                 group.cancelAll()
-                // Release the OS activity token as soon as either the write completes or the
-                // deadline fires so a stuck Keychain/IO call cannot hold the activity open.
+                if let store = isolatedStoreHolder.withLock({ $0 }) {
+                    await store.closeConnection()
+                }
                 endActivityOnce()
             }
         }
@@ -149,16 +168,25 @@ final class AutoFillCredentialUpdateCoordinator {
 
     private nonisolated static func writeCredentialUpdateReport(
         event: AutoFillCredentialUpdateEvent,
-        environment: AutoFillExtensionEnvironment
+        environment: AutoFillExtensionEnvironment,
+        storeHolder: OSAllocatedUnfairLock<VaultSQLiteStore?>
     ) async {
         guard !Task.isCancelled else { return }
-        guard let activeAccountID = await environment.activeAccountID(),
+        guard let (isolatedStore, eventStore) = try? await environment.makeIsolatedEventStore() else {
+            return
+        }
+        storeHolder.withLock { $0 = isolatedStore }
+        defer {
+            Task.detached(priority: .userInitiated) {
+                await isolatedStore.closeConnection()
+            }
+        }
+        guard let activeAccountID = (try? await isolatedStore.activeAccountID()) ?? nil,
               !Task.isCancelled else {
             return
         }
-        guard let eventStore = try? await environment.makeEventStore() else { return }
         let staged = StagedCredentialUpdate(accountID: activeAccountID, event: event)
         try? await eventStore.append(.credentialUpdated(staged))
-        await environment.lockAndReset()
+        await isolatedStore.closeConnection()
     }
 }

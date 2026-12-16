@@ -176,7 +176,7 @@ public enum KDF {
         case .argon2id(let iterations, let memoryMiB, let parallelism):
             let saltDigest = SHA256.hash(data: rawSalt)
             let memoryKiB = UInt32(memoryMiB) * 1024
-            var output = SecretBox(count: 32)
+            let output = SecretBox(count: 32)
             let status: Int32 = passwordBytes.withUnsafeBytes { pwBuf in
                 saltDigest.withUnsafeBytes { saltBuf in
                     output.withUnsafeMutableBytes { outBuf in
@@ -242,7 +242,7 @@ public enum KDF {
         hashLength: Int = 32
     ) throws -> SecretBox {
         guard hashLength >= 4 else { throw CryptoError.invalidKeyLength }
-        var output = SecretBox(count: hashLength)
+        let output = SecretBox(count: hashLength)
         let status: Int32 = password.withUnsafeBytes { pwBuf in
             salt.withUnsafeBytes { saltBuf in
                 secret.withUnsafeBytes { secretBuf in

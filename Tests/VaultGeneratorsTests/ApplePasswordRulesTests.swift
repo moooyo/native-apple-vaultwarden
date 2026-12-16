@@ -90,4 +90,15 @@ struct ApplePasswordRulesTests {
             #expect(pw.contains(" "))
         }
     }
+
+    @Test("Refuses to emit rule-violating fallback password when constraints are impossible")
+    func impossibleConstraintsThrowInsteadOfViolatingRules() {
+        let impossible = ApplePasswordRules.parse(
+            "minlength: 8; maxlength: 8; max-consecutive: 1; allowed: [a]; required: [a];"
+        )
+        #expect(throws: PasswordGeneratorError.invalidMinimumCount) {
+            _ = try impossible.generateStrong()
+        }
+        #expect((try? impossible.generateAlphanumeric()) == nil)
+    }
 }

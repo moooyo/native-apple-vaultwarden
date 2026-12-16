@@ -70,7 +70,7 @@ private final class VMTestHarness: @unchecked Sendable {
         self.host = "vm-\(UUID().uuidString.prefix(8)).example.test"
         self.userKey = try SymmetricCryptoKey.random()
 
-        var masterKey = try KDF.deriveMasterKey(password: password, email: email, parameters: .pbkdf2(iterations: 10_000))
+        let masterKey = try KDF.deriveMasterKey(password: password, email: email, parameters: .pbkdf2(iterations: 10_000))
         defer { masterKey.erase() }
         let stretched = KeyStretch.stretchMasterKey(masterKey)
         defer { stretched.erase() }

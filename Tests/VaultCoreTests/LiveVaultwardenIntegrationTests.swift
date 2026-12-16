@@ -269,7 +269,7 @@ struct LiveVaultwardenIntegrationTests {
         password: String,
         kdf: KdfParameters
     ) async throws {
-        var masterKey = try KDF.deriveMasterKey(password: password, email: email, parameters: kdf)
+        let masterKey = try KDF.deriveMasterKey(password: password, email: email, parameters: kdf)
         defer { masterKey.erase() }
         let stretched = KeyStretch.stretchMasterKey(masterKey)
         defer { stretched.erase() }

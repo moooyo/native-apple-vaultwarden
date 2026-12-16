@@ -26,11 +26,11 @@ public protocol PlatformBridge: AnyObject, Sendable {
     /// Presents a platform file exporter to save `data` with `suggestedName` (used for attachments).
     func saveExportFile(_ data: Data, suggestedName: String) async throws -> Bool
 
-    /// Presents a file picker for Send file upload and returns a security-scoped URL.
-    func pickSendFileURL() async throws -> URL?
+    /// Presents a file picker for attachment upload and returns a security-scoped URL.
+    func pickAttachmentFileURL() async throws -> URL?
 
-    /// Deletes a temporary Send staging file (or all tracked staged Send files when `url` is `nil`).
-    func cleanupStagedSendFile(at url: URL?)
+    /// Deletes a temporary attachment staging file (or all tracked staged files when `url` is `nil`).
+    func cleanupStagedAttachmentFile(at url: URL?)
 
     /// Performs a native WebAuthn / FIDO2 security-key or passkey assertion for 2FA sign-in
     /// and returns the Bitwarden-formatted `twoFactorToken` JSON string, or `nil` if cancelled.
@@ -54,7 +54,7 @@ public protocol PlatformBridge: AnyObject, Sendable {
 
 public extension PlatformBridge {
     func clearClipboardIfOwned() {}
-    func cleanupStagedSendFile(at url: URL?) {}
+    func cleanupStagedAttachmentFile(at url: URL?) {}
     func performWebAuthnTwoFactorAssertion(_ challenge: WebAuthnTwoFactorChallenge) async throws -> String? {
         _ = challenge
         return nil
@@ -82,7 +82,7 @@ public final class PreviewPlatformBridge: PlatformBridge {
     public func copySecret(_ value: String, lifetime: TimeInterval?) {}
     public func copyPlaintext(_ value: String) {}
     public func saveExportFile(_ data: Data, suggestedName: String) async throws -> Bool { false }
-    public func pickSendFileURL() async throws -> URL? { nil }
+    public func pickAttachmentFileURL() async throws -> URL? { nil }
 }
 
 private struct PlatformBridgeKey: EnvironmentKey {

@@ -36,32 +36,16 @@ extension VaultReader {
 
         let recentRankByCipher = recentRankByCipherID()
 
-        // O(1) SQLite HMAC-token JOIN lookups — zero full-vault scan!
-        var candidateRecordsByID: [String: AutoFillDisplayRecord] = [:]
+        let requiredMask: Int = switch kind {
+        case .password: AutoFillDisplayKindFlags.password
+        case .oneTimeCode: AutoFillDisplayKindFlags.totp
+        case .passkey: AutoFillDisplayKindFlags.passkey
+        case nil: AutoFillDisplayKindFlags.password | AutoFillDisplayKindFlags.totp | AutoFillDisplayKindFlags.passkey
+        }
+
+        let candidateRecords: [AutoFillDisplayRecord]
         do {
-            for query in normalizedQueries {
-                let eqDomains = equivalentMatcher.equivalentDomains(for: query.normalized.registrableDomain)
-                for domain in eqDomains {
-                    let hash = AutoFillDisplayIndex.tokenHash(kind: .baseDomain, string: domain, keys: keys)
-                    for rec in try await lookupDisplayRecords(accountID: accountID, tokenKind: .baseDomain, tokenHash: hash, keys: keys) {
-                        candidateRecordsByID[rec.id] = rec
-                    }
-                }
-                let hostHash = AutoFillDisplayIndex.tokenHash(kind: .host, string: query.normalized.host, keys: keys)
-                for rec in try await lookupDisplayRecords(accountID: accountID, tokenKind: .host, tokenHash: hostHash, keys: keys) {
-                    candidateRecordsByID[rec.id] = rec
-                }
-                if let rpID = query.rpID {
-                    let rpHash = AutoFillDisplayIndex.tokenHash(kind: .rpID, string: rpID, keys: keys)
-                    for rec in try await lookupDisplayRecords(accountID: accountID, tokenKind: .rpID, tokenHash: rpHash, keys: keys) {
-                        candidateRecordsByID[rec.id] = rec
-                    }
-                }
-            }
-            let specialHash = AutoFillDisplayIndex.specialURIRuleTokenHash(keys: keys)
-            for rec in try await lookupDisplayRecords(accountID: accountID, tokenKind: .specialURIRule, tokenHash: specialHash, keys: keys) {
-                candidateRecordsByID[rec.id] = rec
-            }
+            candidateRecords = try await allDisplayRecords(accountID: accountID, requiredKindMask: requiredMask, keys: keys)
         } catch {
             throw Self.mapStorageError(error)
         }
@@ -69,7 +53,7 @@ extension VaultReader {
         var ranked: [RankedCandidate] = []
         var seenPasskeyKeys = Set<String>()
 
-        for display in candidateRecordsByID.values where display.type == CipherType.login.rawValue {
+        for display in candidateRecords where display.type == CipherType.login.rawValue {
             let recentRank = recentRankByCipher[display.id]
             let isRecent = recentRank != nil
             let isOfflinePending = display.id.hasPrefix("offline-")
@@ -168,54 +152,9 @@ extension VaultReader {
             }
         }
 
-        // Merge un-drained non-UI background AutoFill events (conditional passkeys / confirmed saves).
-        let pending = (try? await cachedPendingInboxSnapshot(accountID: accountID)) ?? AutoFillInboxSnapshot()
-
-        if kind == nil || kind == .password {
-            var emittedPasswordIDs = Set(ranked.filter { $0.candidate.kind == .password }.map(\.candidate.cipherID))
-            for staged in pending.confirmedPasswordSaves.reversed() {
-                guard let stagedNorm = DomainNormalizer.normalizeDomain(staged.serviceIdentifier) else { continue }
-                let backingID = staged.targetCipherID ?? staged.id
-                guard emittedPasswordIDs.insert(backingID).inserted else { continue }
-
-                var matchedExact = false
-                var matchedAny = false
-                for query in normalizedQueries {
-                    if stagedNorm.host == query.normalized.host {
-                        matchedAny = true
-                        matchedExact = true
-                        break
-                    } else if stagedNorm.registrableDomain == query.normalized.registrableDomain
-                                || equivalentMatcher.areEquivalent(stagedNorm.registrableDomain, query.normalized.registrableDomain) {
-                        matchedAny = true
-                    }
-                }
-                guard matchedAny else { continue }
-
-                let title = staged.title.isEmpty ? stagedNorm.host : staged.title
-                let recordID = CredentialRecordIdentifier.encode(accountID: accountID, cipherID: backingID)
-                ranked.append(
-                    RankedCandidate(
-                        candidate: CredentialCandidate(
-                            id: recordID,
-                            cipherID: backingID,
-                            accountID: accountID,
-                            kind: .password,
-                            title: title,
-                            username: staged.username.isEmpty ? nil : staged.username,
-                            domain: stagedNorm.host,
-                            isPendingHandoff: true,
-                            recentlyUsed: true,
-                            isExactDomainMatch: matchedExact
-                        ),
-                        isExactMatch: matchedExact,
-                        recentRank: 0
-                    )
-                )
-            }
-        }
-
+        // Merge un-drained non-UI background AutoFill conditional passkey registrations.
         if kind == nil || kind == .passkey {
+            let pending = (try? await cachedPendingInboxSnapshot(accountID: accountID)) ?? AutoFillInboxSnapshot()
             let queriedRPIDs = Set(normalizedQueries.compactMap(\.rpID))
             for staged in pending.passkeyRegistrations.reversed() {
                 guard let stagedRP = DomainNormalizer.normalizeRPID(staged.rpId),
@@ -375,14 +314,6 @@ extension VaultReader {
             }
         }
 
-        if kind == nil || kind == .password {
-            await appendConfirmedPasswordSaveSearchCandidates(
-                accountID: accountID,
-                loweredQuery: loweredQuery,
-                into: &ranked
-            )
-        }
-
         if kind == nil || kind == .passkey {
             let pending = (try? await cachedPendingInboxSnapshot(accountID: accountID)) ?? AutoFillInboxSnapshot()
             for staged in pending.passkeyRegistrations.reversed() {
@@ -433,37 +364,12 @@ extension VaultReader {
         includeTOTP: Bool = false,
         at date: Date = Date()
     ) async throws -> FilledPasswordCredential {
-        let (accountID, keys) = try await requireActiveSession()
+        let (accountID, _) = try await requireActiveSession()
         guard let rawCipherID = CredentialRecordIdentifier.decode(
             recordIdentifier,
             expectedAccountID: accountID
         ) else {
             throw VaultReaderError.invalidRecordIdentifier
-        }
-
-        if let staged = await matchingConfirmedPasswordSave(
-            accountID: accountID,
-            cipherOrEntryID: rawCipherID,
-            serviceIdentifier: serviceIdentifier,
-            user: user
-        ) {
-            if let targetID = staged.targetCipherID,
-               let existingDisplay = try? await openDisplayRecord(cipherID: targetID, accountID: accountID, keys: keys),
-               existingDisplay.reprompt != 0 {
-                throw VaultReaderError.repromptRequired
-            }
-            let otp = await computeStagedPasswordTOTP(
-                targetCipherID: staged.targetCipherID,
-                accountID: accountID,
-                includeTOTP: includeTOTP,
-                at: date
-            )
-            return FilledPasswordCredential(
-                cipherID: staged.targetCipherID ?? staged.id,
-                username: staged.username,
-                password: staged.password,
-                oneTimeCode: otp
-            )
         }
 
         let (cipher, detail) = try await loadActiveLoginDetail(cipherID: rawCipherID, accountID: accountID)
@@ -501,33 +407,7 @@ extension VaultReader {
         includeTOTP: Bool = false,
         at date: Date = Date()
     ) async throws -> FilledPasswordCredential {
-        let (accountID, keys) = try await requireActiveSession()
-
-        if let staged = await matchingConfirmedPasswordSave(
-            accountID: accountID,
-            cipherOrEntryID: cipherID,
-            serviceIdentifier: nil,
-            user: nil
-        ) {
-            if let targetID = staged.targetCipherID,
-               let existingDisplay = try? await openDisplayRecord(cipherID: targetID, accountID: accountID, keys: keys),
-               existingDisplay.reprompt != 0 {
-                throw VaultReaderError.repromptRequired
-            }
-            let otp = await computeStagedPasswordTOTP(
-                targetCipherID: staged.targetCipherID,
-                accountID: accountID,
-                includeTOTP: includeTOTP,
-                at: date
-            )
-            return FilledPasswordCredential(
-                cipherID: staged.targetCipherID ?? staged.id,
-                username: staged.username,
-                password: staged.password,
-                oneTimeCode: otp
-            )
-        }
-
+        let (accountID, _) = try await requireActiveSession()
         let (cipher, detail) = try await loadActiveLoginDetail(cipherID: cipherID, accountID: accountID)
         guard let login = detail.login else { throw VaultReaderError.notFound }
         return try makeFilledPassword(cipherID: cipher.id, login: login, includeTOTP: includeTOTP, at: date)

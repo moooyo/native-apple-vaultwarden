@@ -70,8 +70,7 @@ public actor SSHAgentController: SSHAgentManaging {
 
     public func applyEnabled(
         _ enabled: Bool,
-        approvalPolicy: SSHApprovalPolicyPreference,
-        onEphemeralRelock: @escaping @Sendable (_ accountID: String) async -> Void
+        approvalPolicy: SSHApprovalPolicyPreference
     ) async throws -> SSHAgentStatus {
         desiredGeneration &+= 1
         let targetGen = desiredGeneration
@@ -98,8 +97,7 @@ public actor SSHAgentController: SSHAgentManaging {
             fileStore: fileStore,
             keyring: keyring,
             prompter: prompter,
-            approvalPolicy: approvalPolicy,
-            ephemeralRelockHandler: onEphemeralRelock
+            approvalPolicy: approvalPolicy
         )
 
         do {

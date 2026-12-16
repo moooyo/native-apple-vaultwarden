@@ -24,7 +24,7 @@ static int ov_argon2_ctx(argon2_context *context, argon2_type type) {
     uint32_t segment_length = memory_blocks / (context->lanes * ARGON2_SYNC_POINTS);
     memory_blocks = segment_length * (context->lanes * ARGON2_SYNC_POINTS);
 
-    argon2_instance_t instance;
+    argon2_instance_t instance = {0};
     instance.version = context->version;
     instance.memory = NULL;
     instance.passes = context->t_cost;
@@ -42,6 +42,10 @@ static int ov_argon2_ctx(argon2_context *context, argon2_type type) {
 
     result = fill_memory_blocks(&instance);
     if (result != ARGON2_OK) {
+        if (instance.memory != NULL) {
+            free_memory(context, (uint8_t *)instance.memory, instance.memory_blocks, sizeof(block));
+            instance.memory = NULL;
+        }
         return result;
     }
 

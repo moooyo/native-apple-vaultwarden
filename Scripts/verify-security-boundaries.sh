@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# OpenVault Security & App Store Compliance Guard.
+# OpenVault Security Boundary Guard.
 #
-# Verifies static repository invariants (zero temporary sandbox exceptions, zero-SQLite /
-# zero-network AutoFill extensions, private vs shared Keychain separation, zero swift-syntax
-# macro runtime dependencies, and file-store secret hygiene), and optionally inspects a built
-# macOS `.app` bundle's live signed entitlements via `codesign`.
+# Verifies static repository invariants:
+# - Personal direct-distribution macOS host (Hardened Runtime, unsandboxed for ~/.openvault/agent.sock)
+#   with zero temporary sandbox exceptions and zero disable-library-validation across all targets.
+# - Pure zero-network SQLite AutoFill extensions (OS sandbox blocks sockets on macOS; static module
+#   isolation enforces zero networking on both macOS and iOS).
+# - Strict host-private vs shared Keychain separation, zero third-party SwiftPM dependencies, and
+#   zero plaintext secrets persisted in SQLite.
+# Optionally inspects a built macOS `.app` bundle's live signed entitlements via `codesign`.
 #
 # Usage:
 #   ./Scripts/verify-security-boundaries.sh
@@ -54,7 +58,7 @@ def load_plist(path: pathlib.Path) -> dict:
         return plistlib.load(f)
 
 
-# 1. Zero App Sandbox temporary exceptions across ALL entitlement files (Mac App Store compliant).
+# 1. Zero temporary sandbox exceptions and zero disable-library-validation across all targets.
 for ent_path in sorted((repo / "Config/Entitlements").glob("*.entitlements")):
     data = load_plist(ent_path)
     for key in data.keys():
@@ -81,7 +85,9 @@ for rel in (
     if missing_mac:
         fail(f"{rel}: missing required entitlement(s): {', '.join(missing_mac)}")
 
-# 3. Pure zero-network AutoFill extensions must NEVER hold network client or server entitlements.
+# 3. Pure zero-network AutoFill extensions:
+#    - macOS `.appex` runs inside App Sandbox without `network.client`/`network.server` (OS-enforced).
+#    - iOS `.appex` also forbids those keys and relies on static module isolation (checks #7 & #8).
 for rel in [
     "Config/Entitlements/OpenVaultAutoFill-macOS.entitlements",
     "Config/Entitlements/OpenVaultAutoFill-iOS.entitlements",

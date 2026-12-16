@@ -4,10 +4,12 @@ import os
 /// Per-request `URLSessionTaskDelegate` / `URLSessionDataDelegate` that blocks all HTTP redirects,
 /// disables response caching, enforces standard system TLS server trust, and cancels all other
 /// authentication challenges (Basic/Digest/NTLM/client cert).
-class DirectHTTPDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+class DirectHTTPDelegate: NSObject, URLSessionDataDelegate, URLSessionDownloadDelegate, @unchecked Sendable {
     private let redirectBlocked = OSAllocatedUnfairLock<Bool>(initialState: false)
+    private let progressHandler: (@Sendable (Int64, Int64?) -> Void)?
 
-    override init() {
+    init(onProgress: (@Sendable (Int64, Int64?) -> Void)? = nil) {
+        self.progressHandler = onProgress
         super.init()
     }
 
@@ -47,191 +49,29 @@ class DirectHTTPDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable 
     ) {
         completionHandler(nil)
     }
-}
 
-/// Chunked streaming `URLSessionDataDelegate` delivering OS-sized multi-KB `Data` chunks directly
-/// into memory or a `FileHandle` without per-byte `AsyncSequence` overhead or blocking I/O under locks.
-private final class ChunkedStreamDelegate: DirectHTTPDelegate, @unchecked Sendable {
-    enum Sink {
-        case memory(Data)
-        case file(FileHandle)
-    }
-
-    private struct State {
-        var sink: Sink
-        var response: HTTPURLResponse?
-        var totalBytes: Int = 0
-        var expectedBytes: Int64?
-        var terminalError: Error?
-        var continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>?
-        var completed: Bool = false
-    }
-
-    private let expectedURL: URL
-    private let limit: Int
-    private let isCipherCreate: Bool
-    private let onProgress: (@Sendable (Int64, Int64?) -> Void)?
-    private let state: OSAllocatedUnfairLock<State>
-
-    init(
-        expectedURL: URL,
-        limit: Int,
-        isCipherCreate: Bool,
-        sink: Sink,
-        onProgress: (@Sendable (Int64, Int64?) -> Void)?
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
     ) {
-        self.expectedURL = expectedURL
-        self.limit = limit
-        self.isCipherCreate = isCipherCreate
-        self.onProgress = onProgress
-        self.state = OSAllocatedUnfairLock(initialState: State(sink: sink))
-        super.init()
-    }
-
-    func attachContinuation(_ continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>) {
-        let immediate: Result<(Data, HTTPURLResponse), Error>? = state.withLock { st in
-            if st.completed {
-                if let err = st.terminalError { return .failure(err) }
-                if let resp = st.response {
-                    let data = extractMemoryData(&st)
-                    return .success((data, resp))
-                }
-                return .failure(NetworkingError.transport(code: -1, description: "Missing HTTP response."))
-            }
-            st.continuation = continuation
-            return nil
-        }
-        if let immediate {
-            continuation.resume(with: immediate)
-        }
+        let expected: Int64? = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : nil
+        progressHandler?(totalBytesWritten, expected)
     }
 
     func urlSession(
         _ session: URLSession,
-        dataTask: URLSessionDataTask,
-        didReceive response: URLResponse,
-        completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+        downloadTask: URLSessionDownloadTask,
+        didFinishDownloadingTo location: URL
     ) {
-        do {
-            let http = try HTTPTransport.validateResponse(response, expectedURL: expectedURL, delegate: self)
-            if http.expectedContentLength > 0, http.expectedContentLength > Int64(limit) {
-                state.withLock { st in
-                    st.terminalError = HTTPTransport.responseTooLargeError
-                }
-                completionHandler(.cancel)
-                return
-            }
-            state.withLock { st in
-                st.response = http
-                st.expectedBytes = http.expectedContentLength > 0 ? http.expectedContentLength : nil
-                if case .memory(var buf) = st.sink, http.expectedContentLength > 0 {
-                    buf.reserveCapacity(min(Int(http.expectedContentLength), min(limit, 1024 * 1024)))
-                    st.sink = .memory(buf)
-                }
-            }
-            completionHandler(.allow)
-        } catch {
-            state.withLock { st in
-                st.terminalError = error
-            }
-            completionHandler(.cancel)
-        }
-    }
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        guard !data.isEmpty else { return }
-
-        // Check size bounds and append in-memory data under lock; perform blocking FileHandle
-        // disk writes strictly OUTSIDE the unfair lock.
-        enum WriteAction {
-            case done((Int64, Int64?))
-            case writeToFile(FileHandle, (Int64, Int64?))
-            case abort
-        }
-
-        let action: WriteAction = state.withLock { st in
-            if st.terminalError != nil { return .abort }
-            let (nextTotal, overflow) = st.totalBytes.addingReportingOverflow(data.count)
-            if overflow || nextTotal > limit {
-                st.terminalError = HTTPTransport.responseTooLargeError
-                return .abort
-            }
-            st.totalBytes = nextTotal
-            let snapshot = (Int64(st.totalBytes), st.expectedBytes)
-            switch st.sink {
-            case .memory(var buf):
-                buf.append(data)
-                st.sink = .memory(buf)
-                return .done(snapshot)
-            case .file(let handle):
-                return .writeToFile(handle, snapshot)
-            }
-        }
-
-        switch action {
-        case .abort:
-            dataTask.cancel()
-        case .done(let snapshot):
-            onProgress?(snapshot.0, snapshot.1)
-        case .writeToFile(let handle, let snapshot):
-            do {
-                try handle.write(contentsOf: data)
-                onProgress?(snapshot.0, snapshot.1)
-            } catch {
-                state.withLock { st in
-                    st.terminalError = NetworkingError.transport(
-                        code: -1,
-                        description: "Failed writing download chunk: \(error.localizedDescription)"
-                    )
-                }
-                dataTask.cancel()
-            }
-        }
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
-        let outcome: (CheckedContinuation<(Data, HTTPURLResponse), Error>?, Result<(Data, HTTPURLResponse), Error>) =
-            state.withLock { st in
-                st.completed = true
-                let cont = st.continuation
-                st.continuation = nil
-
-                if let existingError = st.terminalError {
-                    return (cont, .failure(existingError))
-                }
-                if let error {
-                    let mapped = HTTPTransport.mapTransportError(error, isCipherCreate: isCipherCreate, delegate: self)
-                    st.terminalError = mapped
-                    return (cont, .failure(mapped))
-                }
-                if didBlockRedirect {
-                    st.terminalError = NetworkingError.redirectBlocked
-                    return (cont, .failure(NetworkingError.redirectBlocked))
-                }
-                guard let http = st.response else {
-                    let err = NetworkingError.transport(code: -1, description: "Missing HTTP response.")
-                    st.terminalError = err
-                    return (cont, .failure(err))
-                }
-                return (cont, .success((extractMemoryData(&st), http)))
-            }
-        outcome.0?.resume(with: outcome.1)
-    }
-
-    private func extractMemoryData(_ st: inout State) -> Data {
-        switch st.sink {
-        case .memory(let data):
-            st.sink = .memory(Data())
-            return data
-        case .file:
-            return Data()
-        }
+        // Async `session.download(for:delegate:)` returns `location` directly.
     }
 }
 
-/// Hardened ephemeral `URLSession` wrapper enforcing zero cookies, zero HTTP cache,
-/// strict redirect blocking, chunked response size caps, and origin-scoped custom headers
-/// (e.g. Cloudflare Access).
+/// Ephemeral `URLSession` wrapper enforcing zero cookies, zero HTTP cache, strict redirect
+/// blocking, response size caps, and origin-scoped custom headers (e.g. Cloudflare Access).
 public final class HTTPTransport: Sendable {
     public static let defaultMaximumResponseBytes = 50 * 1024 * 1024
     public static let defaultUploadMaximumResponseBytes = 4 * 1024 * 1024
@@ -299,7 +139,7 @@ public final class HTTPTransport: Sendable {
         return config
     }
 
-    // MARK: - Chunked Streaming Requests
+    // MARK: - Requests
 
     public func perform(
         _ request: URLRequest,
@@ -307,29 +147,20 @@ public final class HTTPTransport: Sendable {
         maximumResponseBytes: Int = HTTPTransport.defaultMaximumResponseBytes
     ) async throws -> (Data, HTTPURLResponse) {
         let (sanitized, expectedURL) = try prepareRequest(request, applyCustomHeaders: true)
+        let delegate = DirectHTTPDelegate()
         let limit = max(0, maximumResponseBytes)
-        let delegate = ChunkedStreamDelegate(
-            expectedURL: expectedURL,
-            limit: limit,
-            isCipherCreate: isCipherCreate,
-            sink: .memory(Data()),
-            onProgress: nil
-        )
-        let task = session.dataTask(with: sanitized)
-        task.delegate = delegate
 
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                if invalidated.withLock({ $0 }) {
-                    task.cancel()
-                    continuation.resume(throwing: NetworkingError.cancelled)
-                    return
-                }
-                delegate.attachContinuation(continuation)
-                task.resume()
+        do {
+            let (data, response) = try await session.data(for: sanitized, delegate: delegate)
+            let http = try Self.validateResponse(response, expectedURL: expectedURL, delegate: delegate)
+            guard data.count <= limit else {
+                throw Self.responseTooLargeError
             }
-        } onCancel: {
-            task.cancel()
+            return (data, http)
+        } catch let netError as NetworkingError {
+            throw netError
+        } catch {
+            throw Self.mapTransportError(error, isCipherCreate: isCipherCreate, delegate: delegate)
         }
     }
 
@@ -365,44 +196,31 @@ public final class HTTPTransport: Sendable {
         onProgress: (@Sendable (Int64, Int64?) -> Void)? = nil
     ) async throws -> HTTPURLResponse {
         let (sanitized, expectedURL) = try prepareRequest(request, applyCustomHeaders: applyCustomHeaders)
+        let delegate = DirectHTTPDelegate(onProgress: onProgress)
         let limit = max(0, maximumResponseBytes)
 
-        let output: FileHandle
         do {
-            output = try FileHandle(forWritingTo: destinationURL)
-            try output.truncate(atOffset: 0)
-        } catch {
-            throw NetworkingError.transport(
-                code: -1,
-                description: "Unable to open download destination: \(error.localizedDescription)"
-            )
-        }
-        defer { try? output.close() }
+            let (tempURL, response) = try await session.download(for: sanitized, delegate: delegate)
+            defer { try? FileManager.default.removeItem(at: tempURL) }
 
-        let delegate = ChunkedStreamDelegate(
-            expectedURL: expectedURL,
-            limit: limit,
-            isCipherCreate: false,
-            sink: .file(output),
-            onProgress: onProgress
-        )
-        let task = session.dataTask(with: sanitized)
-        task.delegate = delegate
-
-        let (_, response): (Data, HTTPURLResponse) = try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>) in
-                if invalidated.withLock({ $0 }) {
-                    task.cancel()
-                    continuation.resume(throwing: NetworkingError.cancelled)
-                    return
-                }
-                delegate.attachContinuation(continuation)
-                task.resume()
+            let http = try Self.validateResponse(response, expectedURL: expectedURL, delegate: delegate)
+            let attrs = try FileManager.default.attributesOfItem(atPath: tempURL.path)
+            let fileSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+            guard fileSize <= Int64(limit) else {
+                throw Self.responseTooLargeError
             }
-        } onCancel: {
-            task.cancel()
+
+            if FileManager.default.fileExists(atPath: destinationURL.path) {
+                try FileManager.default.removeItem(at: destinationURL)
+            }
+            try FileManager.default.moveItem(at: tempURL, to: destinationURL)
+            onProgress?(fileSize, http.expectedContentLength > 0 ? http.expectedContentLength : fileSize)
+            return http
+        } catch let netError as NetworkingError {
+            throw netError
+        } catch {
+            throw Self.mapTransportError(error, isCipherCreate: false, delegate: delegate)
         }
-        return response
     }
 
     // MARK: - Helpers

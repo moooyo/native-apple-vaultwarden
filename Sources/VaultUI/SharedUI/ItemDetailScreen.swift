@@ -745,7 +745,7 @@ public struct ItemDetailScreen: View {
         case .uploadAttachment(let url):
             try await viewModel.uploadAttachment(fileURL: url, fileName: url.lastPathComponent, repromptPassword: password)
             stagedAttachmentUploadURL = nil
-            platformBridge.cleanupStagedSendFile(at: url)
+            platformBridge.cleanupStagedAttachmentFile(at: url)
             showToast(VaultSharedStrings.localized("Attachment added", locale: locale))
         case .downloadAttachment(let att):
             let dl = try await viewModel.downloadAttachment(id: att.id, repromptPassword: password)
@@ -797,13 +797,13 @@ public struct ItemDetailScreen: View {
         guard !viewModel.isUploadingAttachment else { return }
         Task {
             do {
-                guard let url = try await platformBridge.pickSendFileURL() else { return }
+                guard let url = try await platformBridge.pickAttachmentFileURL() else { return }
                 if viewModel.requiresReprompt {
                     stagedAttachmentUploadURL = url
                     pendingRepromptAction = .uploadAttachment(url)
                     return
                 }
-                defer { platformBridge.cleanupStagedSendFile(at: url) }
+                defer { platformBridge.cleanupStagedAttachmentFile(at: url) }
                 try await viewModel.uploadAttachment(fileURL: url, fileName: url.lastPathComponent)
                 showToast(VaultSharedStrings.localized("Attachment added", locale: locale))
             } catch { showToast(error.localizedDescription) }
@@ -837,7 +837,7 @@ public struct ItemDetailScreen: View {
     private func clearPendingRepromptAction() {
         if let url = stagedAttachmentUploadURL {
             stagedAttachmentUploadURL = nil
-            platformBridge.cleanupStagedSendFile(at: url)
+            platformBridge.cleanupStagedAttachmentFile(at: url)
         }
         pendingRepromptAction = nil
     }

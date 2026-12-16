@@ -125,8 +125,6 @@ public enum VaultCoreError: Error, LocalizedError, Sendable, Equatable {
             return .network("Server redirected the request unexpectedly.")
         case .cipherCreateUnconfirmed:
             return .conflict("Item creation could not be confirmed. Sync before retrying.")
-        case .paginationUnsupported:
-            return .unsupported("Server returned paginated results that are not supported.")
         case .httpStatus(let code, let rawMessage, _):
             let message = rawMessage ?? ""
             if code == 400 || code == 401 {

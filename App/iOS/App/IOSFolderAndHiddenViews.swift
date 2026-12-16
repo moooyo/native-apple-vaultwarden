@@ -284,7 +284,7 @@ struct IOSHiddenItemsView: View {
 
         return IOSDismissibleDetailWrapper(dismissTrigger: detailDismissSignal) { dismiss in
             IOSItemDetailHost(
-                session: session,
+                store: store,
                 accountID: accountID,
                 cipherID: cipherID,
                 clipboardLifetime: clipboardLifetime,

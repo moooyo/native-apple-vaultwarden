@@ -126,32 +126,26 @@ public struct ProfileResponse: Codable, Sendable, Equatable {
     public let email: String
     public let name: String?
     public let key: EncString?
-    public let privateKey: EncString?
     public let securityStamp: String?
     public let emailVerified: Bool?
     public let twoFactorEnabled: Bool?
-    public let usesKeyConnector: Bool?
 
     public init(
         id: String,
         email: String,
         name: String? = nil,
         key: EncString? = nil,
-        privateKey: EncString? = nil,
         securityStamp: String? = nil,
         emailVerified: Bool? = nil,
-        twoFactorEnabled: Bool? = nil,
-        usesKeyConnector: Bool? = nil
+        twoFactorEnabled: Bool? = nil
     ) {
         self.id = id
         self.email = email
         self.name = name
         self.key = key
-        self.privateKey = privateKey
         self.securityStamp = securityStamp
         self.emailVerified = emailVerified
         self.twoFactorEnabled = twoFactorEnabled
-        self.usesKeyConnector = usesKeyConnector
     }
 
     enum CodingKeys: String, CodingKey {
@@ -159,11 +153,9 @@ public struct ProfileResponse: Codable, Sendable, Equatable {
         case email
         case name
         case key
-        case privateKey
         case securityStamp
         case emailVerified
         case twoFactorEnabled
-        case usesKeyConnector
     }
 
     public init(from decoder: any Decoder) throws {
@@ -172,11 +164,9 @@ public struct ProfileResponse: Codable, Sendable, Equatable {
         self.email = try container.decode(String.self, forKey: CodingKeys.email)
         self.name = try container.decodeIfPresent(String.self, forKey: CodingKeys.name)
         self.key = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.key)
-        self.privateKey = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.privateKey)
         self.securityStamp = try container.decodeIfPresent(String.self, forKey: CodingKeys.securityStamp)
         self.emailVerified = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.emailVerified)
         self.twoFactorEnabled = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.twoFactorEnabled)
-        self.usesKeyConnector = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.usesKeyConnector)
     }
 }
 
@@ -276,13 +266,10 @@ public struct TokenResponse: Codable, Sendable, Equatable {
     public let twoFactorToken: String?
     public let tokenType: String
     public let key: EncString?
-    public let privateKey: EncString?
     public let kdf: Int?
     public let kdfIterations: Int?
     public let kdfMemory: Int?
     public let kdfParallelism: Int?
-    public let forcePasswordReset: Bool?
-    public let resetMasterPassword: Bool?
     public let scope: String?
     public let userDecryptionOptions: UserDecryptionOptions?
 
@@ -293,13 +280,10 @@ public struct TokenResponse: Codable, Sendable, Equatable {
         twoFactorToken: String? = nil,
         tokenType: String,
         key: EncString? = nil,
-        privateKey: EncString? = nil,
         kdf: Int? = nil,
         kdfIterations: Int? = nil,
         kdfMemory: Int? = nil,
         kdfParallelism: Int? = nil,
-        forcePasswordReset: Bool? = nil,
-        resetMasterPassword: Bool? = nil,
         scope: String? = nil,
         userDecryptionOptions: UserDecryptionOptions? = nil
     ) {
@@ -309,13 +293,10 @@ public struct TokenResponse: Codable, Sendable, Equatable {
         self.twoFactorToken = twoFactorToken
         self.tokenType = tokenType
         self.key = key
-        self.privateKey = privateKey
         self.kdf = kdf
         self.kdfIterations = kdfIterations
         self.kdfMemory = kdfMemory
         self.kdfParallelism = kdfParallelism
-        self.forcePasswordReset = forcePasswordReset
-        self.resetMasterPassword = resetMasterPassword
         self.scope = scope
         self.userDecryptionOptions = userDecryptionOptions
     }
@@ -327,13 +308,10 @@ public struct TokenResponse: Codable, Sendable, Equatable {
         case twoFactorToken
         case tokenType = "token_type"
         case key
-        case privateKey
         case kdf
         case kdfIterations
         case kdfMemory
         case kdfParallelism
-        case forcePasswordReset
-        case resetMasterPassword
         case scope
         case userDecryptionOptions
     }

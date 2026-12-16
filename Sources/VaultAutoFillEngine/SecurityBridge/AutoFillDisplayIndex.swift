@@ -13,39 +13,6 @@ public enum AutoFillDisplayKindFlags {
     public static let textInsert: Int = 1 << 3
 }
 
-/// Precomputed zero-secret display metadata produced by host single-pass vault decryption so
-/// `AutoFillDisplayIndex` never re-decrypts ciphers or materializes plaintext secrets.
-public struct AutoFillDisplayRecordInput: Sendable, Equatable {
-    public let title: String
-    public let subtitle: String?
-    public let username: String?
-    public let uris: [AutoFillDisplayURI]
-    public let domains: [String]
-    public let hasPassword: Bool
-    public let hasTOTP: Bool
-    public let passkeys: [AutoFillDisplayPasskey]
-
-    public init(
-        title: String,
-        subtitle: String?,
-        username: String?,
-        uris: [AutoFillDisplayURI],
-        domains: [String],
-        hasPassword: Bool,
-        hasTOTP: Bool,
-        passkeys: [AutoFillDisplayPasskey]
-    ) {
-        self.title = title
-        self.subtitle = subtitle
-        self.username = username
-        self.uris = uris
-        self.domains = domains
-        self.hasPassword = hasPassword
-        self.hasTOTP = hasTOTP
-        self.passkeys = passkeys
-    }
-}
-
 /// Non-secret URI descriptor sealed per-row in SQLite `display_index`.
 public struct AutoFillDisplayURI: Codable, Sendable, Equatable {
     public let rawURI: String
@@ -149,60 +116,31 @@ public struct AutoFillDisplayRecord: Codable, Sendable, Equatable {
 
 // MARK: - Sealed SQLite Display Index Codec & Publisher
 
-/// Per-row AES-256-GCM codec and keyed HMAC-SHA256 token indexer for SQLite `display_index`.
+/// Per-row AES-256-GCM codec for SQLite `display_index`.
 ///
-/// Replaces monolithic `OVS2` snapshot files with O(1) indexed SQLite lookups and ~1–2 MB peak RAM
-/// inside the AutoFill Credential Provider Extension.
+/// For personal vault scale (hundreds to a few thousand items), scanning and opening sealed
+/// `display_index` rows directly in memory takes <5 ms and ~1–2 MB RAM without maintaining
+/// a secondary blind-index token table.
 public enum AutoFillDisplayIndex {
     private static let sealHKDFInfo = "OpenVault.DisplayIndex.v1"
-    private static let tokenHKDFInfo = "OpenVault.DisplayIndexTokens.v1"
-    private static let specialURITokenPayload = Data("__special_uri_rule__".utf8)
 
     public struct DerivedKeys: Sendable {
         let sealKey: SymmetricKey
-        let tokenKey: SymmetricKey
     }
 
     public static func deriveKeys(accountID: String, keyring: VaultKeyring) async throws -> DerivedKeys {
         let sealBuf = try await keyring.derivePurposeKey(accountID: accountID, info: sealHKDFInfo)
         defer { sealBuf.erase() }
-        let tokenBuf = try await keyring.derivePurposeKey(accountID: accountID, info: tokenHKDFInfo)
-        defer { tokenBuf.erase() }
         let sealKey = try sealBuf.withLiveBytes { SymmetricKey(data: $0) }
-        let tokenKey = try tokenBuf.withLiveBytes { SymmetricKey(data: $0) }
-        return DerivedKeys(sealKey: sealKey, tokenKey: tokenKey)
+        return DerivedKeys(sealKey: sealKey)
     }
 
-    /// Computes the keyed HMAC-SHA256 token digest used for O(1) SQLite JOIN lookups.
-    public static func tokenHash(
-        kind: DisplayIndexTokenKind,
-        value: Data,
-        keys: DerivedKeys
-    ) -> Data {
-        var input = Data(capacity: 1 + value.count)
-        input.append(UInt8(truncatingIfNeeded: kind.rawValue))
-        input.append(value)
-        return Data(HMAC<SHA256>.authenticationCode(for: input, using: keys.tokenKey))
-    }
-
-    public static func tokenHash(
-        kind: DisplayIndexTokenKind,
-        string: String,
-        keys: DerivedKeys
-    ) -> Data {
-        tokenHash(kind: kind, value: Data(string.lowercased().utf8), keys: keys)
-    }
-
-    public static func specialURIRuleTokenHash(keys: DerivedKeys) -> Data {
-        tokenHash(kind: .specialURIRule, value: specialURITokenPayload, keys: keys)
-    }
-
-    /// Seals one `AutoFillDisplayRecord` with AES-256-GCM and extracts all O(1) HMAC lookup tokens.
+    /// Seals one `AutoFillDisplayRecord` with AES-256-GCM bound to `(accountID, record.id)`.
     public static func seal(
         record: AutoFillDisplayRecord,
         accountID: String,
         keys: DerivedKeys
-    ) throws -> (row: SealedDisplayIndexRow, tokens: [DisplayIndexToken]) {
+    ) throws -> SealedDisplayIndexRow {
         let plaintext = try JSONEncoder().encode(record)
         let aad = Data("OpenVault.DisplayIndex.v1:\(accountID):\(record.id)".utf8)
         let sealed = try AES.GCM.seal(plaintext, using: keys.sealKey, authenticating: aad)
@@ -210,13 +148,12 @@ public enum AutoFillDisplayIndex {
             throw SecurityBridgeError.invalidHandoffEnvelope
         }
 
-        let row = SealedDisplayIndexRow(
+        return SealedDisplayIndexRow(
             cipherID: record.id,
             kindFlags: record.kindFlags,
             encIndexBlob: combined,
             updatedAt: Date()
         )
-        return (row, extractTokens(from: record, keys: keys))
     }
 
     /// Opens and authenticates a sealed SQLite `display_index` row.
@@ -335,13 +272,13 @@ public enum AutoFillDisplayIndex {
     public static func publishAll(
         accountID: String,
         ciphers: [CipherResponse],
-        precomputedDisplays: [String: AutoFillDisplayRecordInput]? = nil,
+        precomputedDisplays: [String: AutoFillDisplayRecord]? = nil,
         store: VaultSQLiteStore,
         keyring: VaultKeyring
     ) async throws {
         let keys = try await deriveKeys(accountID: accountID, keyring: keyring)
-        var entries: [(row: SealedDisplayIndexRow, tokens: [DisplayIndexToken])] = []
-        entries.reserveCapacity(ciphers.count)
+        var rows: [SealedDisplayIndexRow] = []
+        rows.reserveCapacity(ciphers.count)
 
         for cipher in ciphers {
             guard cipher.organizationId == nil,
@@ -353,20 +290,7 @@ public enum AutoFillDisplayIndex {
 
             let record: AutoFillDisplayRecord
             if let pre = precomputedDisplays?[cipher.id] {
-                record = AutoFillDisplayRecord(
-                    id: cipher.id,
-                    type: cipher.type.rawValue,
-                    reprompt: cipher.reprompt,
-                    revisionDate: BitwardenJSON.formatISO8601Date(cipher.revisionDate),
-                    title: pre.title,
-                    subtitle: pre.subtitle,
-                    username: pre.username,
-                    uris: pre.uris,
-                    domains: pre.domains,
-                    hasPassword: pre.hasPassword,
-                    hasTOTP: pre.hasTOTP,
-                    passkeys: pre.passkeys
-                )
+                record = pre
             } else {
                 guard let detail = try? await keyring.decryptDetail(accountID: accountID, cipher: cipher) else {
                     continue
@@ -375,11 +299,11 @@ public enum AutoFillDisplayIndex {
             }
 
             if let sealed = try? seal(record: record, accountID: accountID, keys: keys) {
-                entries.append(sealed)
+                rows.append(sealed)
             }
         }
 
-        try await store.replaceAllDisplayIndex(accountID: accountID, entries: entries)
+        try await store.replaceAllDisplayIndex(accountID: accountID, rows: rows)
     }
 
     /// Upserts (or deletes if inactive/trashed/archived/SSH) one cipher's `display_index` row in O(1).
@@ -397,17 +321,17 @@ public enum AutoFillDisplayIndex {
             try await store.deleteDisplayIndexRow(cipherID: cipher.id, accountID: accountID)
             return
         }
-        let entry = try await buildEntry(accountID: accountID, cipher: cipher, plaintext: plaintext, keyring: keyring)
-        try await store.upsertDisplayIndexRow(entry.row, tokens: entry.tokens, accountID: accountID)
+        let row = try await buildRow(accountID: accountID, cipher: cipher, plaintext: plaintext, keyring: keyring)
+        try await store.upsertDisplayIndexRow(row, accountID: accountID)
     }
 
-    /// Builds a sealed `(row, tokens)` pair ready for atomic `applyOptimisticCipherMutation` / `completeOutboxMutation`.
-    public static func buildEntry(
+    /// Builds a sealed `SealedDisplayIndexRow` ready for atomic `applyOptimisticCipherMutation` / `completeOutboxMutation`.
+    public static func buildRow(
         accountID: String,
         cipher: CipherResponse,
         plaintext: PlaintextCipher? = nil,
         keyring: VaultKeyring
-    ) async throws -> (row: SealedDisplayIndexRow, tokens: [DisplayIndexToken]) {
+    ) async throws -> SealedDisplayIndexRow {
         let keys = try await deriveKeys(accountID: accountID, keyring: keyring)
         let resolvedDetail: PlaintextCipher
         if let plaintext {
@@ -417,59 +341,6 @@ public enum AutoFillDisplayIndex {
         }
         let record = makeRecord(id: cipher.id, revisionDate: cipher.revisionDate, plaintext: resolvedDetail)
         return try seal(record: record, accountID: accountID, keys: keys)
-    }
-
-    // MARK: - Private Token Extraction
-
-    private static func extractTokens(
-        from record: AutoFillDisplayRecord,
-        keys: DerivedKeys
-    ) -> [DisplayIndexToken] {
-        guard record.type == CipherType.login.rawValue else { return [] }
-        var seen = Set<DisplayIndexToken>()
-        var tokens: [DisplayIndexToken] = []
-
-        func append(_ kind: DisplayIndexTokenKind, hash: Data) {
-            let tok = DisplayIndexToken(kind: kind, hash: hash)
-            if seen.insert(tok).inserted {
-                tokens.append(tok)
-            }
-        }
-
-        for uri in record.uris {
-            let match = uri.matchType.flatMap(UriMatchType.init(rawValue:)) ?? .domain
-            guard match != .never else { continue }
-            switch match {
-            case .regex:
-                append(.specialURIRule, hash: specialURIRuleTokenHash(keys: keys))
-            case .startsWith, .exact:
-                if let host = uri.host {
-                    append(.host, hash: tokenHash(kind: .host, string: host, keys: keys))
-                }
-                if let base = uri.registrableDomain {
-                    append(.baseDomain, hash: tokenHash(kind: .baseDomain, string: base, keys: keys))
-                }
-                if uri.host == nil && uri.registrableDomain == nil {
-                    append(.specialURIRule, hash: specialURIRuleTokenHash(keys: keys))
-                }
-            case .domain, .host:
-                if let base = uri.registrableDomain {
-                    append(.baseDomain, hash: tokenHash(kind: .baseDomain, string: base, keys: keys))
-                }
-                if let host = uri.host {
-                    append(.host, hash: tokenHash(kind: .host, string: host, keys: keys))
-                }
-            case .never:
-                break
-            }
-        }
-
-        for pk in record.passkeys {
-            append(.rpID, hash: tokenHash(kind: .rpID, string: pk.rpID, keys: keys))
-            append(.credentialID, hash: tokenHash(kind: .credentialID, value: pk.credentialID, keys: keys))
-        }
-
-        return tokens
     }
 
     private static func nonEmpty(_ value: String?) -> String? {

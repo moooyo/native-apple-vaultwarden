@@ -246,7 +246,9 @@ public final class SettingsViewModel {
         self.showInMenuBar = preferences.object(forKey: Self.showInMenuBarKey) as? Bool ?? true
 
         publishAutoFillProviderPolicy()
-        preferences.set(clipboardLifetime.rawValue, forKey: OpenVaultConstants.Preference.clipboardTimeout)
+        if preferences.object(forKey: OpenVaultConstants.Preference.clipboardTimeout) == nil {
+            preferences.set(clipboardLifetime.rawValue, forKey: OpenVaultConstants.Preference.clipboardTimeout)
+        }
     }
 
     public func loadFromCore() async {
@@ -345,7 +347,13 @@ public final class SettingsViewModel {
         store.applyOptimisticPolicyPatch(patch)
         Task { [weak self] in
             guard let self else { return }
-            _ = try? await self.session.updatePolicy(patch)
+            do {
+                _ = try await self.session.updatePolicy(patch)
+            } catch {
+                let persisted = await self.session.policy()
+                self.applyCorePolicy(persisted)
+                self.errorMessage = VaultCoreError.map(error).localizedDescription
+            }
         }
     }
 }

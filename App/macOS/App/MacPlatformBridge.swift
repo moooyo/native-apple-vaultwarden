@@ -115,7 +115,7 @@ final class MacPlatformBridge: PlatformBridge {
         _ = Darwin.fsync(fd)
     }
 
-    func pickSendFileURL() async throws -> URL? {
+    func pickAttachmentFileURL() async throws -> URL? {
         let startGeneration = contentGenerationProvider?()
         let panel = NSOpenPanel()
         panel.canChooseFiles = true

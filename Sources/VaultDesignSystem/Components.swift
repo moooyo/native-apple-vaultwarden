@@ -78,7 +78,7 @@ public struct ConcentricRectangleCard<Content: View>: View {
     }
 }
 
-// MARK: - GlassScrim & GlassActionGroup
+// MARK: - GlassScrim
 
 /// Navigation and chrome-layer Liquid Glass container backed directly by OS 26 `.glassEffect`.
 public struct GlassScrim<S: InsettableShape, Content: View>: View {
@@ -99,29 +99,6 @@ public struct GlassScrim<S: InsettableShape, Content: View>: View {
     public var body: some View {
         content
             .glassEffect(interactive ? .regular.interactive() : .regular, in: shape)
-    }
-}
-
-/// Groups adjacent OS 26 Liquid Glass action pills inside a native `GlassEffectContainer`
-/// so chrome controls blend and morph cohesively.
-public struct GlassActionGroup<Content: View>: View {
-    private let spacing: CGFloat
-    private let content: Content
-
-    public init(
-        spacing: CGFloat = VaultTokens.Spacing.sm,
-        @ViewBuilder content: () -> Content
-    ) {
-        self.spacing = spacing
-        self.content = content()
-    }
-
-    public var body: some View {
-        GlassEffectContainer(spacing: spacing) {
-            HStack(spacing: spacing) {
-                content
-            }
-        }
     }
 }
 
@@ -276,8 +253,8 @@ public struct OTPCountdownBar: View {
         case .fixed(let secondsRemaining):
             bar(for: secondsRemaining, stepDuration: 0.95)
         case .live(let expirationDate):
-            TimelineView(.periodic(from: .now, by: reduceMotion ? 1.0 : 0.1)) { context in
-                bar(for: expirationDate.timeIntervalSince(context.date), stepDuration: 0.12)
+            TimelineView(.periodic(from: .now, by: reduceMotion ? 1.0 : 0.5)) { context in
+                bar(for: expirationDate.timeIntervalSince(context.date), stepDuration: 0.5)
             }
         }
     }
@@ -677,18 +654,6 @@ public struct ItemTileBadge: View {
             }
         }
         .accessibilityHidden(true)
-    }
-}
-
-public extension View {
-    /// Applies native OS 26 Liquid Glass button styling (`.glassProminent` / `.glass`).
-    @ViewBuilder
-    func vaultAdaptiveGlassButton(prominent: Bool = false) -> some View {
-        if prominent {
-            buttonStyle(.glassProminent)
-        } else {
-            buttonStyle(.glass)
-        }
     }
 }
 

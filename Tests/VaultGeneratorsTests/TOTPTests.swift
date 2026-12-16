@@ -107,6 +107,9 @@ struct TOTPTests {
         #expect(throws: TOTPError.unsupportedScheme("otpauth://unknown")) {
             _ = try TOTP.parse("otpauth://unknown/Test?secret=JBSWY3DPEHPK3PXP")
         }
+        #expect(throws: TOTPError.unsupportedScheme("otpauth://hotp")) {
+            _ = try TOTP.parse("otpauth://hotp/Example:bob?secret=JBSWY3DPEHPK3PXP&counter=42")
+        }
         #expect(throws: TOTPError.unsupportedScheme("https")) {
             _ = try TOTP.parse("https://example.com")
         }

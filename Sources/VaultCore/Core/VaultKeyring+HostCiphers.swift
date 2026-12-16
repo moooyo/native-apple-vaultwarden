@@ -22,122 +22,31 @@ public struct VaultDecryptedProjections: Sendable {
     public let summaries: [CipherSummary]
     public let searchDocuments: [String: SearchDocumentCipher]
     public let identityProjections: [LoginIdentityProjection]
-    public let autoFillDisplayInputs: [String: AutoFillDisplayRecordInput]
+    public let autoFillDisplays: [String: AutoFillDisplayRecord]
 
     public init(
         summaries: [CipherSummary] = [],
         searchDocuments: [String: SearchDocumentCipher] = [:],
         identityProjections: [LoginIdentityProjection] = [],
-        autoFillDisplayInputs: [String: AutoFillDisplayRecordInput] = [:]
+        autoFillDisplays: [String: AutoFillDisplayRecord] = [:]
     ) {
         self.summaries = summaries
         self.searchDocuments = searchDocuments
         self.identityProjections = identityProjections
-        self.autoFillDisplayInputs = autoFillDisplayInputs
+        self.autoFillDisplays = autoFillDisplays
     }
 }
 
-/// Strictly non-secret plaintext fields extracted for in-memory full-field search.
+/// Strictly non-secret pre-lowercased plaintext terms extracted for in-memory full-field search.
 public struct SearchDocumentCipher: Sendable, Equatable {
-    public struct CustomField: Sendable, Equatable {
-        public let name: String?
-        public let value: String?
-        public init(name: String?, value: String?) { self.name = name; self.value = value }
-    }
-
     public let id: String
-    public let type: CipherType
-    public let name: String
-    public let notes: String?
-    public let folderID: String?
-    public let favorite: Bool
-    public let reprompt: Int
-    public let hasTOTP: Bool
-    public let hasPasskey: Bool
-    public let hasAttachments: Bool
-    public let loginUsername: String?
-    public let loginURIs: [String]
-    public let passkeyRPIDs: [String]
-    public let cardBrand: String?
-    public let cardholderName: String?
-    public let cardLastFour: String?
-    public let identityEmail: String?
-    public let identityFirstName: String?
-    public let identityMiddleName: String?
-    public let identityLastName: String?
-    public let identityUsername: String?
-    public let identityCompany: String?
-    public let identitySearchValues: [String]
-    public let sshFingerprint: String?
-    public let sshPublicKeyComment: String?
-    public let customFields: [CustomField]
-    public let revisionDate: Date
-    public let creationDate: Date?
-    public let deletedDate: Date?
-    public let archivedDate: Date?
+    /// Pre-lowercased, non-empty searchable text tokens (notes, URIs, RP IDs, card brand/holder/last4,
+    /// identity fields, SSH fingerprint/comment, non-hidden custom fields).
+    public let searchTerms: [String]
 
-    public init(
-        id: String,
-        type: CipherType,
-        name: String,
-        notes: String? = nil,
-        folderID: String? = nil,
-        favorite: Bool = false,
-        reprompt: Int = 0,
-        hasTOTP: Bool = false,
-        hasPasskey: Bool = false,
-        hasAttachments: Bool = false,
-        loginUsername: String? = nil,
-        loginURIs: [String] = [],
-        passkeyRPIDs: [String] = [],
-        cardBrand: String? = nil,
-        cardholderName: String? = nil,
-        cardLastFour: String? = nil,
-        identityEmail: String? = nil,
-        identityFirstName: String? = nil,
-        identityMiddleName: String? = nil,
-        identityLastName: String? = nil,
-        identityUsername: String? = nil,
-        identityCompany: String? = nil,
-        identitySearchValues: [String] = [],
-        sshFingerprint: String? = nil,
-        sshPublicKeyComment: String? = nil,
-        customFields: [CustomField] = [],
-        revisionDate: Date,
-        creationDate: Date? = nil,
-        deletedDate: Date? = nil,
-        archivedDate: Date? = nil
-    ) {
+    public init(id: String, searchTerms: [String] = []) {
         self.id = id
-        self.type = type
-        self.name = name
-        self.notes = notes
-        self.folderID = folderID
-        self.favorite = favorite
-        self.reprompt = reprompt
-        self.hasTOTP = hasTOTP
-        self.hasPasskey = hasPasskey
-        self.hasAttachments = hasAttachments
-        self.loginUsername = loginUsername
-        self.loginURIs = loginURIs
-        self.passkeyRPIDs = passkeyRPIDs
-        self.cardBrand = cardBrand
-        self.cardholderName = cardholderName
-        self.cardLastFour = cardLastFour
-        self.identityEmail = identityEmail
-        self.identityFirstName = identityFirstName
-        self.identityMiddleName = identityMiddleName
-        self.identityLastName = identityLastName
-        self.identityUsername = identityUsername
-        self.identityCompany = identityCompany
-        self.identitySearchValues = identitySearchValues
-        self.sshFingerprint = sshFingerprint
-        self.sshPublicKeyComment = sshPublicKeyComment
-        self.customFields = customFields
-        self.revisionDate = revisionDate
-        self.creationDate = creationDate
-        self.deletedDate = deletedDate
-        self.archivedDate = archivedDate
+        self.searchTerms = searchTerms
     }
 }
 
@@ -205,7 +114,7 @@ extension VaultKeyring {
         var summary: CipherSummary?
         var searchDocument: SearchDocumentCipher?
         var identityProjection: LoginIdentityProjection?
-        var autoFillDisplay: (String, AutoFillDisplayRecordInput)?
+        var autoFillDisplay: (String, AutoFillDisplayRecord)?
     }
 
     // MARK: - Single-Pass Vault Projections
@@ -243,27 +152,27 @@ extension VaultKeyring {
         var summaries: [CipherSummary] = []
         var searchDocuments: [String: SearchDocumentCipher] = [:]
         var identityProjections: [LoginIdentityProjection] = []
-        var autoFillDisplayInputs: [String: AutoFillDisplayRecordInput] = [:]
+        var autoFillDisplays: [String: AutoFillDisplayRecord] = [:]
 
         if scope.contains(.summaries) { summaries.reserveCapacity(items.count) }
         if scope.contains(.searchDocuments) { searchDocuments.reserveCapacity(items.count) }
         if scope.contains(.identityAndAutoFill) {
             identityProjections.reserveCapacity(items.count)
-            autoFillDisplayInputs.reserveCapacity(items.count)
+            autoFillDisplays.reserveCapacity(items.count)
         }
 
         for item in items {
             if let s = item.summary { summaries.append(s) }
             if let d = item.searchDocument { searchDocuments[d.id] = d }
             if let p = item.identityProjection { identityProjections.append(p) }
-            if let (id, display) = item.autoFillDisplay { autoFillDisplayInputs[id] = display }
+            if let (id, display) = item.autoFillDisplay { autoFillDisplays[id] = display }
         }
 
         return VaultDecryptedProjections(
             summaries: summaries,
             searchDocuments: searchDocuments,
             identityProjections: identityProjections,
-            autoFillDisplayInputs: autoFillDisplayInputs
+            autoFillDisplays: autoFillDisplays
         )
     }
 
@@ -377,7 +286,7 @@ extension VaultKeyring {
         var loginURIs: [PlaintextUri] = []
         var passkeyRPIDs: [String] = []
         var identityProjection: LoginIdentityProjection?
-        var autoFillDisplay: AutoFillDisplayRecordInput?
+        var autoFillDisplay: AutoFillDisplayRecord?
         var cardBrand: String?
         var cardholderName: String?
         var cardLastFour: String?
@@ -431,8 +340,14 @@ extension VaultKeyring {
                         let userDisplayName = try tryField(cred.userDisplayName)
                         let discoverable = try tryField(cred.discoverable)
                         let validPK: Bool = try cred.keyValue.map { enc in
-                            guard let raw = try tryField(enc) else { return false }
-                            return Self.isValidPKCS8Key(raw)
+                            do {
+                                return try Self.isValidPKCS8KeyBytes(enc, using: key)
+                            } catch VaultKeyringError.locked {
+                                throw VaultKeyringError.locked
+                            } catch {
+                                fieldFailed = true
+                                return false
+                            }
                         } ?? false
 
                         pkProjections.append(.init(
@@ -461,12 +376,26 @@ extension VaultKeyring {
                     }
 
                     if wantAutoFill && loginFieldsOK {
-                        let hasPassword = try login.password.map { enc in
-                            (try tryField(enc))?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                        let hasPassword: Bool = try login.password.map { enc in
+                            do {
+                                return try Self.hasNonEmptySecretBytes(enc, using: key)
+                            } catch VaultKeyringError.locked {
+                                throw VaultKeyringError.locked
+                            } catch {
+                                fieldFailed = true
+                                return false
+                            }
                         } ?? false
-                        let totpRaw = try login.totp.flatMap { try tryField($0) }
-                        let hasNonEmptyTOTP = totpRaw?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-                        let hasValidTOTP = totpRaw.flatMap { try? TOTP.parse($0) } != nil
+                        let totpCheck: (nonEmpty: Bool, valid: Bool) = try login.totp.map { enc in
+                            do {
+                                return try Self.validateTOTPSecretBytes(enc, using: key)
+                            } catch VaultKeyringError.locked {
+                                throw VaultKeyringError.locked
+                            } catch {
+                                fieldFailed = true
+                                return (false, false)
+                            }
+                        } ?? (false, false)
 
                         identityProjection = LoginIdentityProjection(
                             cipherID: cipher.id,
@@ -475,15 +404,16 @@ extension VaultKeyring {
                             username: loginUsername,
                             uris: loginURIs,
                             hasPassword: hasPassword,
-                            hasValidTOTP: hasValidTOTP,
+                            hasValidTOTP: totpCheck.valid,
                             passkeys: pkProjections
                         )
                         autoFillDisplay = Self.makeLoginAutoFillDisplay(
+                            cipher: cipher,
                             name: name,
                             username: loginUsername,
                             uris: loginURIs,
                             hasPassword: hasPassword,
-                            hasTOTP: hasNonEmptyTOTP,
+                            hasTOTP: totpCheck.nonEmpty,
                             passkeys: displayPKs
                         )
                     }
@@ -512,10 +442,10 @@ extension VaultKeyring {
                 }
                 if wantAutoFill {
                     let afSub = [brand, holder].compactMap { $0 }.joined(separator: " · ")
-                    autoFillDisplay = makeBasicAutoFillDisplay(name: name, subtitle: afSub.isEmpty ? nil : afSub)
+                    autoFillDisplay = makeBasicAutoFillDisplay(cipher: cipher, name: name, subtitle: afSub.isEmpty ? nil : afSub)
                 }
             } else if wantAutoFill {
-                autoFillDisplay = makeBasicAutoFillDisplay(name: name, subtitle: nil)
+                autoFillDisplay = makeBasicAutoFillDisplay(cipher: cipher, name: name, subtitle: nil)
             }
 
         case .identity:
@@ -541,17 +471,18 @@ extension VaultKeyring {
                 subtitle = nonEmptyTrimmed(idEmail) ?? (fullName.isEmpty ? nil : fullName) ?? nonEmptyTrimmed(idUser)
                 if wantAutoFill {
                     autoFillDisplay = makeBasicAutoFillDisplay(
+                        cipher: cipher,
                         name: name,
                         subtitle: nonEmptyTrimmed(fullName) ?? nonEmptyTrimmed(idEmail) ?? nonEmptyTrimmed(idCompany)
                     )
                 }
             } else if wantAutoFill {
-                autoFillDisplay = makeBasicAutoFillDisplay(name: name, subtitle: nil)
+                autoFillDisplay = makeBasicAutoFillDisplay(cipher: cipher, name: name, subtitle: nil)
             }
 
         case .secureNote:
             if wantAutoFill {
-                autoFillDisplay = makeBasicAutoFillDisplay(name: name, subtitle: nil)
+                autoFillDisplay = makeBasicAutoFillDisplay(cipher: cipher, name: name, subtitle: nil)
             }
 
         case .sshKey:
@@ -593,52 +524,37 @@ extension VaultKeyring {
         }
 
         if wantSearch && !fieldFailed {
-            var notes: String?
-            var customFields: [SearchDocumentCipher.CustomField] = []
+            var searchTerms: [String] = []
+            func appendTerm(_ value: String?) {
+                guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+                    return
+                }
+                searchTerms.append(trimmed.lowercased())
+            }
+
             if cipher.reprompt == 0 {
-                notes = try tryField(cipher.notes)
+                appendTerm(try tryField(cipher.notes))
                 if !fieldFailed {
                     for field in cipher.fields ?? [] where field.type != .hidden {
                         let fName = try tryField(field.name)
                         let fVal = try tryField(field.value)
                         if fieldFailed { break }
-                        customFields.append(.init(name: fName, value: fVal))
+                        appendTerm(fName)
+                        appendTerm(fVal)
                     }
                 }
             }
             if !fieldFailed {
-                result.searchDocument = SearchDocumentCipher(
-                    id: cipher.id,
-                    type: cipher.type,
-                    name: name,
-                    notes: notes,
-                    folderID: cipher.folderId,
-                    favorite: cipher.favorite,
-                    reprompt: cipher.reprompt,
-                    hasTOTP: hasTOTP,
-                    hasPasskey: hasPasskey,
-                    hasAttachments: hasAttachments,
-                    loginUsername: loginUsername,
-                    loginURIs: loginURIs.map(\.uri),
-                    passkeyRPIDs: passkeyRPIDs,
-                    cardBrand: cardBrand,
-                    cardholderName: cardholderName,
-                    cardLastFour: cardLastFour,
-                    identityEmail: idEmail,
-                    identityFirstName: idFirst,
-                    identityMiddleName: idMiddle,
-                    identityLastName: idLast,
-                    identityUsername: idUser,
-                    identityCompany: idCompany,
-                    identitySearchValues: idSearchValues,
-                    sshFingerprint: sshFP,
-                    sshPublicKeyComment: sshComment,
-                    customFields: customFields,
-                    revisionDate: cipher.revisionDate,
-                    creationDate: cipher.creationDate,
-                    deletedDate: cipher.deletedDate,
-                    archivedDate: cipher.archivedDate
-                )
+                appendTerm(loginUsername)
+                for uri in loginURIs { appendTerm(uri.uri) }
+                for rp in passkeyRPIDs { appendTerm(rp) }
+                appendTerm(cardBrand)
+                appendTerm(cardholderName)
+                appendTerm(cardLastFour)
+                for idVal in idSearchValues { appendTerm(idVal) }
+                appendTerm(sshFP)
+                appendTerm(sshComment)
+                result.searchDocument = SearchDocumentCipher(id: cipher.id, searchTerms: searchTerms)
             }
         }
 
@@ -699,8 +615,16 @@ extension VaultKeyring {
         }
     }
 
-    nonisolated private static func makeBasicAutoFillDisplay(name: String, subtitle: String?) -> AutoFillDisplayRecordInput {
-        AutoFillDisplayRecordInput(
+    nonisolated private static func makeBasicAutoFillDisplay(
+        cipher: CipherResponse,
+        name: String,
+        subtitle: String?
+    ) -> AutoFillDisplayRecord {
+        AutoFillDisplayRecord(
+            id: cipher.id,
+            type: cipher.type.rawValue,
+            reprompt: cipher.reprompt,
+            revisionDate: BitwardenJSON.formatISO8601Date(cipher.revisionDate),
             title: nonEmptyTrimmed(name) ?? "Untitled",
             subtitle: subtitle,
             username: nil,
@@ -713,13 +637,14 @@ extension VaultKeyring {
     }
 
     nonisolated private static func makeLoginAutoFillDisplay(
+        cipher: CipherResponse,
         name: String,
         username: String?,
         uris: [PlaintextUri],
         hasPassword: Bool,
         hasTOTP: Bool,
         passkeys: [AutoFillDisplayPasskey]
-    ) -> AutoFillDisplayRecordInput {
+    ) -> AutoFillDisplayRecord {
         let cleanUser = nonEmptyTrimmed(username)
         var displayURIs: [AutoFillDisplayURI] = []
         var domains: [String] = []
@@ -735,7 +660,11 @@ extension VaultKeyring {
         for pk in passkeys where seen.insert(pk.rpID).inserted {
             domains.append(pk.rpID)
         }
-        return AutoFillDisplayRecordInput(
+        return AutoFillDisplayRecord(
+            id: cipher.id,
+            type: cipher.type.rawValue,
+            reprompt: cipher.reprompt,
+            revisionDate: BitwardenJSON.formatISO8601Date(cipher.revisionDate),
             title: nonEmptyTrimmed(name) ?? "Untitled",
             subtitle: cleanUser ?? domains.first,
             username: cleanUser,
@@ -760,13 +689,54 @@ extension VaultKeyring {
         return String(decoding: lastFour, as: UTF8.self)
     }
 
-    nonisolated private static func isValidPKCS8Key(_ raw: String) -> Bool {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              let der = Base64URL.decode(trimmed) ?? Data(base64Encoded: trimmed),
-              !der.isEmpty else {
-            return false
+    nonisolated private static func hasNonEmptySecretBytes(
+        _ enc: EncString,
+        using key: SymmetricCryptoKey
+    ) throws -> Bool {
+        var bytes = try Self.decryptData(enc, using: key)
+        defer { bytes.withUnsafeMutableBytes(SecureBytes.erase) }
+        return bytes.contains { !Self.isASCIIWhitespace($0) }
+    }
+
+    nonisolated private static func validateTOTPSecretBytes(
+        _ enc: EncString,
+        using key: SymmetricCryptoKey
+    ) throws -> (nonEmpty: Bool, valid: Bool) {
+        var bytes = try Self.decryptData(enc, using: key)
+        defer { bytes.withUnsafeMutableBytes(SecureBytes.erase) }
+        let nonEmpty = bytes.contains { !Self.isASCIIWhitespace($0) }
+        guard nonEmpty else { return (false, false) }
+        let valid = bytes.withUnsafeBytes { TOTP.isValidConfiguration(utf8Bytes: $0) }
+        return (true, valid)
+    }
+
+    nonisolated private static func isValidPKCS8KeyBytes(
+        _ enc: EncString,
+        using key: SymmetricCryptoKey
+    ) throws -> Bool {
+        var bytes = try Self.decryptData(enc, using: key)
+        defer { bytes.withUnsafeMutableBytes(SecureBytes.erase) }
+        var start = bytes.startIndex
+        var end = bytes.endIndex
+        while start < end && Self.isASCIIWhitespace(bytes[start]) { start += 1 }
+        while end > start && Self.isASCIIWhitespace(bytes[end - 1]) { end -= 1 }
+        guard start < end else { return false }
+
+        var trimmed = Array(bytes[start..<end])
+        defer { trimmed.withUnsafeMutableBytes(SecureBytes.erase) }
+
+        var decoded: Data?
+        if let urlDecoded = Base64Codec.decodeURL(trimmed.span), !urlDecoded.isEmpty {
+            decoded = urlDecoded
+        } else if let stdDecoded = Base64Codec.decodeStandard(trimmed.span), !stdDecoded.isEmpty {
+            decoded = stdDecoded
         }
+        guard var der = decoded else { return false }
+        defer { der.withUnsafeMutableBytes(SecureBytes.erase) }
         return (try? CredentialKey(pkcs8Representation: der)) != nil
+    }
+
+    nonisolated private static func isASCIIWhitespace(_ byte: UInt8) -> Bool {
+        byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D
     }
 }

@@ -36,7 +36,7 @@ public enum SecureRandom {
     /// Generates `count` cryptographically secure random bytes directly into a `SecretBox`.
     public static func secretBox(_ count: Int) throws -> SecretBox {
         guard count >= 0 else { throw CryptoError.randomGenerationFailed }
-        var box = SecretBox(count: count)
+        let box = SecretBox(count: count)
         guard count > 0 else { return box }
         try box.withMutableSpan { span in
             try fill(&span)

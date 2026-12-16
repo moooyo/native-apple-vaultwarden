@@ -28,7 +28,7 @@ public actor VaultReader {
     private var cachedRecentRank: [String: Int] = [:]
     private var cachedInboxSnapshot: AutoFillInboxSnapshot?
     private var cachedInboxAccountID: String?
-    private var inFlightUnlock: (targetAccountID: String?, task: Task<String, Error>)?
+    private var inFlightUnlock: (id: UUID, targetAccountID: String?, task: Task<String, Error>)?
 
     public init(
         store: VaultSQLiteStore,
@@ -73,11 +73,16 @@ public actor VaultReader {
             task = existing.task
         } else {
             inFlightUnlock?.task.cancel()
+            let id = UUID()
             let created = Task<String, Error> {
-                defer { self.inFlightUnlock = nil }
+                defer {
+                    if self.inFlightUnlock?.id == id {
+                        self.inFlightUnlock = nil
+                    }
+                }
                 return try await self.unlockWithBiometrics(reason: reason, targetAccountID: targetAccountID)
             }
-            inFlightUnlock = (targetAccountID, created)
+            inFlightUnlock = (id, targetAccountID, created)
             task = created
         }
 
@@ -136,6 +141,7 @@ public actor VaultReader {
             await lock()
             throw VaultReaderError.biometricUnavailable
         }
+        try? await eventStore.publishRecipientPublicKey(accountID: resolvedAccountID, keyring: keyring)
 
         guard !Task.isCancelled else {
             await lock()
@@ -204,20 +210,6 @@ public actor VaultReader {
         return AutoFillDisplayIndex.open(row: row, accountID: accountID, keys: keys)
     }
 
-    func lookupDisplayRecords(
-        accountID: String,
-        tokenKind: DisplayIndexTokenKind,
-        tokenHash: Data,
-        keys: AutoFillDisplayIndex.DerivedKeys
-    ) async throws -> [AutoFillDisplayRecord] {
-        let rows = try await store.lookupDisplayIndexRows(
-            accountID: accountID,
-            tokenKind: tokenKind,
-            tokenHash: tokenHash
-        )
-        return rows.compactMap { AutoFillDisplayIndex.open(row: $0, accountID: accountID, keys: keys) }
-    }
-
     func allDisplayRecords(
         accountID: String,
         requiredKindMask: Int = 0,
@@ -238,7 +230,7 @@ public actor VaultReader {
         }
         let fresh: AutoFillInboxSnapshot
         do {
-            fresh = try await eventStore.inspectPendingSnapshot(accountID: accountID)
+            fresh = try await eventStore.inspectPendingSnapshot(accountID: accountID, keyring: keyring)
         } catch {
             throw VaultReaderError.storageError(LogRedaction.redact(String(describing: error)))
         }

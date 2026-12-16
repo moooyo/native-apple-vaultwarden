@@ -26,9 +26,19 @@ public actor VaultSyncService {
         forceFullSync: Bool = false
     ) async throws -> SyncOutcome {
         let key = SyncKey(accountID: account.id, generation: generation)
-        // Coalesce concurrent sync calls for the same (account, generation) unless escalating to forceFullSync.
-        if let existing = inFlightSyncs[key], (!forceFullSync || existing.forceFull) {
-            return try await existing.task.value
+        // Coalesce concurrent sync calls for the same (account, generation). When escalating
+        // from a lightweight revision check to `forceFullSync`, cancel and await the prior task
+        // first so two sync tasks can NEVER race to write SQLite `saveVaultCache`.
+        if let existing = inFlightSyncs[key] {
+            if !forceFullSync || existing.forceFull {
+                return try await existing.task.value
+            }
+            existing.task.cancel()
+            _ = try? await existing.task.value
+            try Task.checkCancellation()
+            if let raced = inFlightSyncs[key], raced.forceFull {
+                return try await raced.task.value
+            }
         }
 
         let task = Task<SyncOutcome, Error> {
@@ -124,7 +134,9 @@ public actor VaultSyncService {
             }
         }
 
-        // 4. Filter strictly to personal ciphers (`organizationId == nil`).
+        // 4. Filter strictly to personal ciphers (`organizationId == nil`) and preserve any
+        // un-drained optimistic `offline-*` ciphers still queued in `outbox_mutations` so a
+        // transient drain failure or dead-letter never wipes newly saved AutoFill credentials.
         var personalCiphers: [String: CipherResponse] = [:]
         var skippedOrgCount = 0
         for cipher in syncResponse.ciphers {
@@ -133,6 +145,16 @@ public actor VaultSyncService {
                 continue
             }
             personalCiphers[cipher.id] = cipher
+        }
+
+        if let pendingOutbox = try? await fileStore.pendingOutboxMutations(accountID: account.id, entityType: .cipher),
+           !pendingOutbox.isEmpty {
+            let pendingOfflineIDs = Set(pendingOutbox.map(\.entityID).filter { $0.hasPrefix("offline-") })
+            for offlineID in pendingOfflineIDs where personalCiphers[offlineID] == nil {
+                if let localCipher = try? await fileStore.cipher(accountID: account.id, id: offlineID) {
+                    personalCiphers[offlineID] = localCipher
+                }
+            }
         }
 
         var foldersByID: [String: FolderResponse] = [:]

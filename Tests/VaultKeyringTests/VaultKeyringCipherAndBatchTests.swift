@@ -906,14 +906,14 @@ struct VaultKeyringCipherAndBatchTests {
 
         #expect(unified.summaries.count == 5)
         #expect(unified.searchDocuments.count == 5)
-        #expect(unified.searchDocuments["c-note"]?.notes == nil) // reprompt != 0 notes excluded
-        #expect(unified.searchDocuments["c-ssh"]?.sshPublicKeyComment == "alice@prod")
+        #expect(unified.searchDocuments["c-note"]?.searchTerms.isEmpty == true) // reprompt != 0 notes excluded
+        #expect(unified.searchDocuments["c-ssh"]?.searchTerms.contains("alice@prod") == true)
         #expect(unified.identityProjections.count == 1)
         #expect(unified.identityProjections[0].hasPassword == true)
         #expect(unified.identityProjections[0].hasValidTOTP == true)
         #expect(unified.identityProjections[0].passkeys.first?.hasValidPrivateKey == true)
         // SSH keys are excluded from AutoFill display inputs
-        #expect(Set(unified.autoFillDisplayInputs.keys) == Set(["c-login", "c-card", "c-identity", "c-note"]))
+        #expect(Set(unified.autoFillDisplays.keys) == Set(["c-login", "c-card", "c-identity", "c-note"]))
 
         // Verify precomputed SQLite display_index matches fallback decryptDetail path field-for-field
         let tmpDir = FileManager.default.temporaryDirectory
@@ -927,7 +927,7 @@ struct VaultKeyringCipherAndBatchTests {
         try await AutoFillDisplayIndex.publishAll(
             accountID: "acct-single-pass",
             ciphers: cipherResponses,
-            precomputedDisplays: unified.autoFillDisplayInputs,
+            precomputedDisplays: unified.autoFillDisplays,
             store: storePre,
             keyring: keyring
         )

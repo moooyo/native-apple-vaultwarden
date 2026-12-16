@@ -104,45 +104,11 @@ public enum PasswordGenerator: Sendable {
             throw PasswordGeneratorError.noCharacterSetsSelected
         }
 
-        let requestedDigits = options.includeDigits ? options.minDigits : 0
-        let requestedSymbols = options.includeSymbols ? options.minSymbols : 0
-        guard requestedDigits <= options.length,
-              requestedSymbols <= options.length - requestedDigits else {
+        let requiredDigits = options.includeDigits ? options.minDigits : 0
+        let requiredSymbols = options.includeSymbols ? options.minSymbols : 0
+        guard requiredDigits <= options.length,
+              requiredSymbols <= options.length - requiredDigits else {
             throw PasswordGeneratorError.invalidMinimumCount
-        }
-
-        // Reserve slots for enabled letter categories when length can accommodate all enabled
-        // categories so `minDigits + minSymbols == length` does not silently drop letters.
-        let requiredLowercase = lowercasePool.isEmpty ? 0 : 1
-        let requiredUppercase = uppercasePool.isEmpty ? 0 : 1
-        let requiredLetters = requiredLowercase + requiredUppercase
-        let requiredCategories =
-            requiredLetters
-            + (requestedDigits > 0 ? 1 : 0)
-            + (requestedSymbols > 0 ? 1 : 0)
-
-        var requiredDigits = requestedDigits
-        var requiredSymbols = requestedSymbols
-        if options.length >= requiredCategories, requiredLetters > 0 {
-            let nonLetterBudget = max(0, options.length - requiredLetters)
-            var overflow = (requiredDigits + requiredSymbols) - nonLetterBudget
-            let minDigitsFloor = (requestedDigits > 0 && !digitsPool.isEmpty) ? 1 : 0
-            let minSymbolsFloor = (requestedSymbols > 0 && !symbolsPool.isEmpty) ? 1 : 0
-
-            while overflow > 0 {
-                let canTrimDigits = requiredDigits > minDigitsFloor
-                let canTrimSymbols = requiredSymbols > minSymbolsFloor
-                if !canTrimDigits && !canTrimSymbols {
-                    break
-                }
-                if canTrimDigits && (!canTrimSymbols || requiredDigits >= requiredSymbols) {
-                    requiredDigits -= 1
-                    overflow -= 1
-                } else if canTrimSymbols {
-                    requiredSymbols -= 1
-                    overflow -= 1
-                }
-            }
         }
 
         var result: [Character] = []

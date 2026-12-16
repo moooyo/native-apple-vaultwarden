@@ -121,7 +121,6 @@ struct VaultDesignSystemTests {
         #expect(VaultMotion.unlockExitDuration == 0.30)
         #expect(VaultMotion.reducedFadeDuration == 0.20)
         #expect(VaultMotion.largeTypeHoverDelay == .milliseconds(450))
-        #expect(VaultMotion.macColumnStaggerStep == 0.04)
 
         _ = VaultMotion.receiptTransition(reduceMotion: false)
         _ = VaultMotion.receiptTransition(reduceMotion: true)

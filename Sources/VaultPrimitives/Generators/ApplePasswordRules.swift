@@ -354,12 +354,14 @@ public struct ApplePasswordRules: Sendable, Equatable {
         }
 
         let targetLength = resolvedLength(preferred: preferredLength)
-        let candidate = try generateFromPools(
+        guard let candidate = try? generateFromPools(
             length: targetLength,
             allowedPool: pool,
             requiredPools: requiredPools,
             random: random
-        )
+        ) else {
+            return nil
+        }
         return satisfies(candidate) ? candidate : nil
     }
 
@@ -438,7 +440,8 @@ public struct ApplePasswordRules: Sendable, Equatable {
             }
         }
 
-        // Best-effort single pass if constraints were over-specified.
+        // Fallback: if random sampling could not satisfy over-specified constraints, try one
+        // last deterministic repair pass and refuse to emit a rule-violating candidate.
         var chars: [Character] = []
         chars.reserveCapacity(length)
         for reqPool in requiredPools where chars.count < length {
@@ -453,7 +456,11 @@ public struct ApplePasswordRules: Sendable, Equatable {
         if let maxConsecutive {
             repairConsecutive(&chars, maxConsecutive: maxConsecutive, pool: allowedPool, random: random)
         }
-        return String(chars)
+        let candidate = String(chars)
+        guard satisfies(candidate) else {
+            throw PasswordGeneratorError.invalidMinimumCount
+        }
+        return candidate
     }
 
     private func repairConsecutive(

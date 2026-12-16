@@ -81,7 +81,7 @@ extension VaultSession {
             customHeaders: customHeaders
         )
         let material = try await deriveLoginMaterial(password: masterPassword, salt: normalizedEmail, kdf: kdf)
-        material.masterKeyBuffer.erase()
+        material.masterKey.erase()
         let hash = material.passwordHash
         let client = try makeEphemeralAPIClient(
             serverURL: serverURL,
@@ -148,7 +148,7 @@ extension VaultSession {
             salt: normalizedEmail,
             kdf: kdf
         )
-        defer { derivedLogin.masterKeyBuffer.erase() }
+        defer { derivedLogin.masterKey.erase() }
         let passwordHash = derivedLogin.passwordHash
 
         let client = try makeEphemeralAPIClient(
@@ -267,16 +267,9 @@ extension VaultSession {
         // Unlock keyring reusing the already-derived masterKey whenever KDF parameters and salt match.
         do {
             if effectiveKDF == kdf, unlockSalt == normalizedEmail {
-                let masterBox = try derivedLogin.masterKeyBuffer.withLiveBytes { raw -> SecretBox in
-                    var box = SecretBox(count: raw.count)
-                    box.withUnsafeMutableBytes { dst in
-                        dst.copyMemory(from: raw)
-                    }
-                    return box
-                }
                 _ = try await keyring.unlock(
                     accountID: stored.id,
-                    masterKey: masterBox,
+                    masterKey: derivedLogin.masterKey,
                     protectedUserKey: protectedKey
                 )
             } else {
@@ -338,13 +331,20 @@ extension VaultSession {
             generation: activeGen,
             grant: grant
         )
+        try? await eventStore.publishRecipientPublicKey(accountID: stored.id, keyring: keyring)
 
         // Sync personal vault immediately after sign-in; only run fallback index/projection
         // rebuild if the initial sync failed or skipped rebuilding.
         let initialSyncOutcome = try? await sync(forceFullSync: true)
         if initialSyncOutcome == nil || initialSyncOutcome?.skippedUnchanged == true {
-            try? await rebuildInMemoryIndex(accountID: stored.id, expectedGeneration: activeGen)
-            await refreshDerivedProjections(accountID: stored.id, expectedGeneration: activeGen)
+            if let snapshot = try? await rebuildInMemoryIndex(accountID: stored.id, expectedGeneration: activeGen) {
+                await refreshDerivedProjections(
+                    accountID: stored.id,
+                    expectedGeneration: activeGen,
+                    preloadedActiveCiphers: snapshot.activeCiphers,
+                    preloadedRecentUse: snapshot.recentUse
+                )
+            }
         }
         restartBackgroundSyncLoop()
         emit(.sessionChanged)
@@ -461,17 +461,24 @@ extension VaultSession {
         unlockedAccountID = account.id
 
         await authMiddleware.registerSession(accountID: account.id, generation: activeGen)
-        try await rebuildInMemoryIndex(accountID: account.id, expectedGeneration: activeGen)
-        await refreshDerivedProjections(accountID: account.id, expectedGeneration: activeGen)
+        try? await eventStore.publishRecipientPublicKey(accountID: account.id, keyring: keyring)
+        let snapshot = try await rebuildInMemoryIndex(accountID: account.id, expectedGeneration: activeGen)
+        await refreshDerivedProjections(
+            accountID: account.id,
+            expectedGeneration: activeGen,
+            preloadedActiveCiphers: snapshot.activeCiphers,
+            preloadedRecentUse: snapshot.recentUse
+        )
         restartBackgroundSyncLoop()
         emit(.sessionChanged)
         emit(.vaultChanged(accountID: account.id))
 
         // Kick off best-effort AutoFill handoff drain in background so unlock never blocks on network.
-        activeScope?.attachBackgroundDrain(Task { [weak self] in
+        backgroundDrainTask?.cancel()
+        backgroundDrainTask = Task { [weak self] in
             guard let self else { return }
             _ = try? await self.drainAutoFillInbox()
-        })
+        }
     }
 
     public func lock() async {
@@ -486,7 +493,6 @@ extension VaultSession {
         inFlightInboxDrain = nil
         inFlightOutboxDrain?.cancel()
         inFlightOutboxDrain = nil
-        derivedProjectionRefreshDepth = 0
         await keyring.lockAll()
         await authMiddleware.revokeAll()
         clearInMemoryVaultState()
@@ -695,7 +701,7 @@ extension VaultSession {
     }
 
     private struct DerivedLoginMaterial: Sendable {
-        let masterKeyBuffer: ErasableBuffer
+        let masterKey: SecretBox
         let passwordHash: String
     }
 
@@ -708,8 +714,7 @@ extension VaultSession {
             return try await computePool.run {
                 let masterKey = try KDF.deriveMasterKey(password: password, email: salt, parameters: kdf)
                 let hash = try KDF.masterPasswordHash(masterKey: masterKey, password: password)
-                let buffer = ErasableBuffer(copying: masterKey)
-                return DerivedLoginMaterial(masterKeyBuffer: buffer, passwordHash: hash)
+                return DerivedLoginMaterial(masterKey: masterKey, passwordHash: hash)
             }
         } catch {
             throw VaultCoreError.map(error)

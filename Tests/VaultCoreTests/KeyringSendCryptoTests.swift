@@ -4,9 +4,9 @@ import VaultPrimitives
 import VaultAutoFillEngine
 @testable import VaultCore
 
-@Suite("Streaming File Encryption (SendFileCrypto / Attachments)")
+@Suite("Streaming File Encryption (AttachmentFileCrypto / Attachments)")
 struct KeyringSendCryptoTests {
-    @Test("SendFileCrypto streaming encrypt/decrypt round-trip, tamper rejection, rollback, and cancellation")
+    @Test("AttachmentFileCrypto streaming encrypt/decrypt round-trip, tamper rejection, rollback, and cancellation")
     func sendFileCryptoStreamingRoundTripAndCancellation() throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("VaultCoreSendFileTests-\(UUID().uuidString)", isDirectory: true)
@@ -28,7 +28,7 @@ struct KeyringSendCryptoTests {
 
             let inHandle = try FileHandle(forReadingFrom: inURL)
             let encWriteHandle = try FileHandle(forUpdating: encURL)
-            let encryptedCount = try SendFileCrypto.writeEncryptedFile(
+            let encryptedCount = try AttachmentFileCrypto.writeEncryptedFile(
                 from: inHandle,
                 to: encWriteHandle,
                 using: key,
@@ -43,7 +43,7 @@ struct KeyringSendCryptoTests {
 
             let encReadHandle = try FileHandle(forReadingFrom: encURL)
             let outWriteHandle = try FileHandle(forUpdating: outURL)
-            let decryptedCount = try SendFileCrypto.readDecryptedFile(
+            let decryptedCount = try AttachmentFileCrypto.readDecryptedFile(
                 from: encReadHandle,
                 to: outWriteHandle,
                 using: key,
@@ -72,7 +72,7 @@ struct KeyringSendCryptoTests {
             try? emptyOutWrite.close()
         }
         #expect(throws: CryptoError.macMismatch) {
-            _ = try SendFileCrypto.readDecryptedFile(
+            _ = try AttachmentFileCrypto.readDecryptedFile(
                 from: tamperedRead,
                 to: emptyOutWrite,
                 using: key,
@@ -87,7 +87,7 @@ struct KeyringSendCryptoTests {
         let legacyRead = try FileHandle(forReadingFrom: legacyURL)
         defer { try? legacyRead.close() }
         #expect(throws: CryptoError.unsupportedEncStringType(0)) {
-            _ = try SendFileCrypto.readDecryptedFile(
+            _ = try AttachmentFileCrypto.readDecryptedFile(
                 from: legacyRead,
                 to: emptyOutWrite,
                 using: key,
@@ -107,7 +107,7 @@ struct KeyringSendCryptoTests {
             try? cancelOut.close()
         }
         #expect(throws: CancellationError.self) {
-            _ = try SendFileCrypto.writeEncryptedFile(
+            _ = try AttachmentFileCrypto.writeEncryptedFile(
                 from: cancelIn,
                 to: cancelOut,
                 using: key,

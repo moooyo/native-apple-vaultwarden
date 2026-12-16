@@ -146,15 +146,12 @@ public struct TwoFactorLoginRequest: Codable, Sendable, Equatable {
 public struct TwoFactorEmailLoginRequest: Codable, Sendable, Equatable {
     public var email: String
     public var masterPasswordHash: String
-    public var ssoEmail2faSessionToken: String?
 
     public init(
         email: String,
-        masterPasswordHash: String,
-        ssoEmail2faSessionToken: String? = nil
+        masterPasswordHash: String
     ) {
         self.email = email
         self.masterPasswordHash = masterPasswordHash
-        self.ssoEmail2faSessionToken = ssoEmail2faSessionToken
     }
 }

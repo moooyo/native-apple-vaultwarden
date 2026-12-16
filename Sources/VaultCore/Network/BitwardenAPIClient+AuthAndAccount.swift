@@ -123,14 +123,12 @@ extension BitwardenAPIClient {
     /// Convenience overload for `POST /api/two-factor/send-email-login`.
     public func sendTwoFactorEmailLogin(
         email: String,
-        masterPasswordHash: String,
-        ssoEmail2faSessionToken: String? = nil
+        masterPasswordHash: String
     ) async throws {
         try await sendTwoFactorEmailLogin(
             TwoFactorEmailLoginRequest(
                 email: email,
-                masterPasswordHash: masterPasswordHash,
-                ssoEmail2faSessionToken: ssoEmail2faSessionToken
+                masterPasswordHash: masterPasswordHash
             )
         )
     }
@@ -159,8 +157,7 @@ extension BitwardenAPIClient {
             url: url,
             method: "GET",
             accountID: accountID,
-            generation: generation,
-            allowRetryOn429: true
+            generation: generation
         )
     }
 }

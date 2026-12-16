@@ -141,11 +141,7 @@ public struct UnlockScreen: View {
 
     private var unlockContent: some View {
         ZStack {
-            if showsFrostedBackdrop {
-                VaultSkeletonBackdrop()
-            } else {
-                VaultTokens.Colors.groupedBackground.ignoresSafeArea()
-            }
+            VaultTokens.Colors.groupedBackground.ignoresSafeArea()
 
             VStack(spacing: VaultTokens.Spacing.lg) {
                 Spacer(minLength: 24)

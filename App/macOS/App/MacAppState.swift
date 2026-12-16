@@ -287,7 +287,10 @@ final class MacAppState {
     }
 
     private func drainAutoFillHandoffsOnForeground() async {
-        guard case .unlocked = store.phase else { return }
+        guard case .unlocked = store.phase else {
+            await store.refreshPendingAutoFillStatus()
+            return
+        }
         let drained = await store.drainAutoFillHandoffs()
         guard drained > 0 else { return }
         showResultToast(localized("Uploaded \(drained) AutoFill item(s) to Vaultwarden."))
@@ -597,6 +600,13 @@ final class MacAppState {
     }
 
     func copyTOTP(cipherID: String, showToast: Bool = true) {
+        if let summary = store.summary(for: cipherID), summary.reprompt != 0 {
+            commandCoordinator.pendingRepromptAction = .copyTOTP(
+                cipherID: cipherID,
+                toastMessage: localized("Copied verification code")
+            )
+            return
+        }
         Task {
             if let snapshot = try? await session.totpCode(cipherID: cipherID, at: Date()) {
                 platformBridge.copySecret(snapshot.code, lifetime: clipboardLifetime)

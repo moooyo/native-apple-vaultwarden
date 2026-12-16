@@ -159,7 +159,7 @@ struct OVS1ReaderTests {
         #expect(second.nextSignCount == 7)
 
         // Lightweight coalesced signCount events advance monotonically to 7 without full-cipher outbox bloat.
-        let pending = try await fixture.eventStore.inspectPendingSnapshot(accountID: fixture.accountID)
+        let pending = try await fixture.eventStore.inspectPendingSnapshot(accountID: fixture.accountID, keyring: fixture.keyring)
         let scKey = AutoFillInboxSnapshot.signCountKey(cipherID: "cipher-sc-mono", credentialID: credID)
         #expect(pending.passkeySignCounts[scKey] == 7)
         #expect(try await fixture.store.pendingOutboxMutations(accountID: fixture.accountID, entityType: .cipher).isEmpty)

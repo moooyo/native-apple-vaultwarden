@@ -38,7 +38,7 @@ struct IOSItemDetailHost: View {
     @Environment(\.scenePhase) private var scenePhase
 
     init(
-        session: VaultSession,
+        store: VaultStore,
         accountID: String,
         cipherID: String,
         clipboardLifetime: TimeInterval?,
@@ -54,7 +54,7 @@ struct IOSItemDetailHost: View {
         onCloned: ((CipherSummary) -> Void)? = nil,
         onPasskeyDeleted: (() -> Void)? = nil
     ) {
-        _viewModel = State(initialValue: ItemDetailViewModel(session: session))
+        _viewModel = State(initialValue: ItemDetailViewModel(store: store))
         self.accountID = accountID
         self.cipherID = cipherID
         self.clipboardLifetime = clipboardLifetime

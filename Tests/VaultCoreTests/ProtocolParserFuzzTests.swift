@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import VaultTestSupport
 @testable import VaultCore
 import VaultAutoFillEngine
 import VaultPrimitives
@@ -205,7 +206,7 @@ struct ProtocolParserFuzzTests {
             hasTOTP: false,
             passkeys: []
         )
-        let (validRow, _) = try AutoFillDisplayIndex.seal(record: record, accountID: "acct-fuzz", keys: keys)
+        let validRow = try AutoFillDisplayIndex.seal(record: record, accountID: "acct-fuzz", keys: keys)
         #expect(AutoFillDisplayIndex.open(row: validRow, accountID: "acct-fuzz", keys: keys) == record)
 
         var mutator = FuzzMutator(seed: 0xF008_0008)

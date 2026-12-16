@@ -7,7 +7,7 @@ import VaultTestSupport
 
 @Suite("AutoFillDisplayIndex (Sealed SQLite Display Index)")
 struct AutoFillDisplayIndexTests {
-    @Test("Publishes AES-256-GCM sealed display_index rows + keyed HMAC lookup tokens with zero plaintext secrets on disk")
+    @Test("Publishes AES-256-GCM sealed display_index rows with zero plaintext secrets on disk and rejects tamper")
     func sealedDisplayIndexRoundTripAndTamperRejection() async throws {
         let dir = try TempTestDirectory.make(prefix: "DisplayIndex-RoundTrip")
         defer { TempTestDirectory.remove(dir) }
@@ -63,41 +63,14 @@ struct AutoFillDisplayIndexTests {
             keyring: keyring
         )
 
-        // Verify O(1) HMAC token lookups across baseDomain, host, rpID, credentialID, and specialURIRule
         let keys = try await AutoFillDisplayIndex.deriveKeys(accountID: "acct-1", keyring: keyring)
-        let byBase = try await store.lookupDisplayIndexRows(
+        let rows = try await store.allDisplayIndexRows(
             accountID: "acct-1",
-            tokenKind: .baseDomain,
-            tokenHash: AutoFillDisplayIndex.tokenHash(kind: .baseDomain, string: "github.com", keys: keys)
+            requiredKindMask: AutoFillDisplayKindFlags.passkey
         )
-        let byHost = try await store.lookupDisplayIndexRows(
-            accountID: "acct-1",
-            tokenKind: .host,
-            tokenHash: AutoFillDisplayIndex.tokenHash(kind: .host, string: "gist.github.com", keys: keys)
-        )
-        let byRP = try await store.lookupDisplayIndexRows(
-            accountID: "acct-1",
-            tokenKind: .rpID,
-            tokenHash: AutoFillDisplayIndex.tokenHash(kind: .rpID, string: "github.com", keys: keys)
-        )
-        let byCred = try await store.lookupDisplayIndexRows(
-            accountID: "acct-1",
-            tokenKind: .credentialID,
-            tokenHash: AutoFillDisplayIndex.tokenHash(kind: .credentialID, value: credID, keys: keys)
-        )
-        let bySpecial = try await store.lookupDisplayIndexRows(
-            accountID: "acct-1",
-            tokenKind: .specialURIRule,
-            tokenHash: AutoFillDisplayIndex.specialURIRuleTokenHash(keys: keys)
-        )
+        #expect(rows.map(\.cipherID) == ["c-gh"])
 
-        #expect(byBase.map(\.cipherID) == ["c-gh"])
-        #expect(byHost.map(\.cipherID) == ["c-gh"])
-        #expect(byRP.map(\.cipherID) == ["c-gh"])
-        #expect(byCred.map(\.cipherID) == ["c-gh"])
-        #expect(bySpecial.map(\.cipherID) == ["c-gh"])
-
-        let opened = try #require(AutoFillDisplayIndex.open(row: byBase[0], accountID: "acct-1", keys: keys))
+        let opened = try #require(AutoFillDisplayIndex.open(row: rows[0], accountID: "acct-1", keys: keys))
         #expect(opened.title == "GitHub Personal")
         #expect(opened.username == "octocat")
         #expect(opened.hasPassword == true)
@@ -105,11 +78,11 @@ struct AutoFillDisplayIndexTests {
         #expect(opened.passkeys.count == 1)
 
         // Tampered blob or mismatched account AAD fails closed (returns nil)
-        var tamperedBlob = byBase[0].encIndexBlob
+        var tamperedBlob = rows[0].encIndexBlob
         tamperedBlob[tamperedBlob.count - 1] ^= 0xFF
-        let tamperedRow = SealedDisplayIndexRow(cipherID: "c-gh", kindFlags: byBase[0].kindFlags, encIndexBlob: tamperedBlob)
+        let tamperedRow = SealedDisplayIndexRow(cipherID: "c-gh", kindFlags: rows[0].kindFlags, encIndexBlob: tamperedBlob)
         #expect(AutoFillDisplayIndex.open(row: tamperedRow, accountID: "acct-1", keys: keys) == nil)
-        #expect(AutoFillDisplayIndex.open(row: byBase[0], accountID: "acct-other", keys: keys) == nil)
+        #expect(AutoFillDisplayIndex.open(row: rows[0], accountID: "acct-other", keys: keys) == nil)
 
         // Close SQLite and verify raw file bytes contain ZERO plaintext secrets or titles
         await store.closeConnection()

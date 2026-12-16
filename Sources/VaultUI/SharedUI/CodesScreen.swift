@@ -161,17 +161,18 @@ public struct CodesScreen: View {
     #if os(macOS)
     private func macLayout(entries: [TOTPEntry]) -> some View {
         let selected = entries.first(where: { $0.id == selectedEntryID }) ?? entries.first
-        return HStack(spacing: 0) {
-            List(entries, selection: $selectedEntryID) { entry in
-                codeRow(entry: entry, compact: true)
-                    .tag(entry.id)
-            }
-            .listStyle(.inset)
-            .frame(minWidth: 260, idealWidth: 310, maxWidth: 360)
+        return TimelineView(.periodic(from: .now, by: reduceMotion ? 1.0 : 0.5)) { ctx in
+            HStack(spacing: 0) {
+                List(entries, selection: $selectedEntryID) { entry in
+                    codeRow(entry: entry, compact: true, now: ctx.date)
+                        .tag(entry.id)
+                }
+                .listStyle(.inset)
+                .frame(minWidth: 260, idealWidth: 310, maxWidth: 360)
 
-            Divider()
+                Divider()
 
-            if let selected {
+                if let selected {
                 TimelineView(.periodic(from: .now, by: reduceMotion ? 1.0 : 0.25)) { ctx in
                     let remaining = Self.synchronizedRemaining(for: selected.snapshot, at: ctx.date)
                     let isCopied = copiedCipherID == selected.id
@@ -223,80 +224,83 @@ public struct CodesScreen: View {
                 }
             }
         }
+        }
     }
     #else
     private func compactList(entries: [TOTPEntry]) -> some View {
-        List(entries) { entry in
-            Button { copy(entry) } label: {
-                codeRow(entry: entry, compact: false)
+        TimelineView(.periodic(from: .now, by: reduceMotion ? 1.0 : 0.5)) { ctx in
+            List(entries) { entry in
+                Button { copy(entry) } label: {
+                    codeRow(entry: entry, compact: false, now: ctx.date)
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
+            .listStyle(.insetGrouped)
         }
-        .listStyle(.insetGrouped)
     }
 
     private func regularGrid(entries: [TOTPEntry]) -> some View {
-        ScrollView {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 260, maximum: 340), spacing: VaultTokens.Spacing.md)], spacing: VaultTokens.Spacing.md) {
-                ForEach(entries) { entry in
-                    Button { copy(entry) } label: {
-                        ConcentricRectangleCard {
-                            codeRow(entry: entry, compact: false)
+        TimelineView(.periodic(from: .now, by: reduceMotion ? 1.0 : 0.5)) { ctx in
+            ScrollView {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 260, maximum: 340), spacing: VaultTokens.Spacing.md)], spacing: VaultTokens.Spacing.md) {
+                    ForEach(entries) { entry in
+                        Button { copy(entry) } label: {
+                            ConcentricRectangleCard {
+                                codeRow(entry: entry, compact: false, now: ctx.date)
+                            }
                         }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
+                .padding(VaultTokens.Spacing.lg)
             }
-            .padding(VaultTokens.Spacing.lg)
         }
     }
     #endif
 
-    private func codeRow(entry: TOTPEntry, compact: Bool) -> some View {
-        TimelineView(.periodic(from: .now, by: reduceMotion ? 1.0 : 0.5)) { ctx in
-            let remaining = Self.synchronizedRemaining(for: entry.snapshot, at: ctx.date)
-            let expiring = OTPRingMath.isExpiring(secondsRemaining: remaining)
-            let isCopied = copiedCipherID == entry.id
+    private func codeRow(entry: TOTPEntry, compact: Bool, now: Date) -> some View {
+        let remaining = Self.synchronizedRemaining(for: entry.snapshot, at: now)
+        let expiring = OTPRingMath.isExpiring(secondsRemaining: remaining)
+        let isCopied = copiedCipherID == entry.id
 
-            HStack(spacing: VaultTokens.Spacing.md) {
-                ItemTileBadge(
-                    symbolName: entry.summary.type.symbolName,
-                    monogram: String(entry.summary.name.prefix(2)),
-                    accentColor: entry.summary.type.accentColor,
-                    size: compact ? 32 : 40
-                )
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(entry.summary.name)
-                        .font(VaultTokens.Typography.headline)
-                        .foregroundStyle(.primary)
+        return HStack(spacing: VaultTokens.Spacing.md) {
+            ItemTileBadge(
+                symbolName: entry.summary.type.symbolName,
+                monogram: String(entry.summary.name.prefix(2)),
+                accentColor: entry.summary.type.accentColor,
+                size: compact ? 32 : 40
+            )
+            VStack(alignment: .leading, spacing: 2) {
+                Text(entry.summary.name)
+                    .font(VaultTokens.Typography.headline)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                if let sub = entry.summary.subtitle, !sub.isEmpty {
+                    Text(sub)
+                        .font(VaultTokens.Typography.caption)
+                        .foregroundStyle(.secondary)
                         .lineLimit(1)
-                    if let sub = entry.summary.subtitle, !sub.isEmpty {
-                        Text(sub)
-                            .font(VaultTokens.Typography.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
                 }
-                Spacer(minLength: 8)
-                VStack(alignment: .trailing, spacing: 2) {
-                    Text(OTPRingMath.formattedCode(entry.snapshot.code))
-                        .font(.system(compact ? Font.TextStyle.body : Font.TextStyle.title3, design: .monospaced).weight(.semibold))
-                        .monospacedDigit()
-                        .foregroundStyle(expiring ? .orange : .primary)
-                    if isCopied {
-                        Text("Copied", bundle: .module)
-                            .font(VaultTokens.Typography.caption)
-                            .foregroundStyle(VaultTokens.Colors.strong)
-                    }
-                }
-                OTPRingCountdown(
-                    secondsRemaining: remaining,
-                    period: TimeInterval(entry.snapshot.period),
-                    size: compact ? 22 : 28
-                )
             }
-            .contentShape(Rectangle())
+            Spacer(minLength: 8)
+            VStack(alignment: .trailing, spacing: 2) {
+                Text(OTPRingMath.formattedCode(entry.snapshot.code))
+                    .font(.system(compact ? Font.TextStyle.body : Font.TextStyle.title3, design: .monospaced).weight(.semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(expiring ? .orange : .primary)
+                if isCopied {
+                    Text("Copied", bundle: .module)
+                        .font(VaultTokens.Typography.caption)
+                        .foregroundStyle(VaultTokens.Colors.strong)
+                }
+            }
+            OTPRingCountdown(
+                secondsRemaining: remaining,
+                period: TimeInterval(entry.snapshot.period),
+                size: compact ? 22 : 28
+            )
         }
+        .contentShape(Rectangle())
     }
 
     private func copy(_ entry: TOTPEntry) {

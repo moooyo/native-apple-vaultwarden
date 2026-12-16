@@ -148,15 +148,11 @@ private struct IOSRootView: View {
     }
 
     var body: some View {
-        ZStack {
-            content
-                .allowsHitTesting(!showPrivacyShield)
-                .accessibilityHidden(showPrivacyShield)
-
-            IOSPrivacyShield(isVisible: showPrivacyShield)
-        }
-        .background(IOSWindowPrivacyShieldOverlay(isVisible: showPrivacyShield).allowsHitTesting(false))
-        .background(IOSWindowActivityObserver { root.recordUserActivity() }.allowsHitTesting(false))
+        content
+            .allowsHitTesting(!showPrivacyShield)
+            .accessibilityHidden(showPrivacyShield)
+            .background(IOSWindowPrivacyShieldOverlay(isVisible: showPrivacyShield).allowsHitTesting(false))
+            .background(IOSWindowActivityObserver { root.recordUserActivity() }.allowsHitTesting(false))
         .environment(\.platformBridge, platformBridge)
         .onAppear { screenCaptureMonitor.refresh() }
         .onChange(of: scenePhase, initial: true) { _, newPhase in

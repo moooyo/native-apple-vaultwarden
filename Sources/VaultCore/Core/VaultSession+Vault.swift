@@ -220,6 +220,14 @@ extension VaultSession {
 
     @discardableResult
     public func createCipher(_ plaintext: PlaintextCipher) async throws -> CipherSummary {
+        try await createCipherInternal(plaintext, refreshDerivedProjection: true)
+    }
+
+    @discardableResult
+    func createCipherInternal(
+        _ plaintext: PlaintextCipher,
+        refreshDerivedProjection: Bool
+    ) async throws -> CipherSummary {
         let (account, expectedGen) = try await requireUnlockedAccount()
         let trimmedName = plaintext.name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else {
@@ -246,13 +254,31 @@ extension VaultSession {
             throw VaultCoreError.map(error)
         }
 
-        return try await commitMutatedCipher(created, accountID: account.id, expectedGeneration: expectedGen)
+        return try await commitMutatedCipher(
+            created,
+            accountID: account.id,
+            expectedGeneration: expectedGen,
+            refreshDerivedProjection: refreshDerivedProjection
+        )
     }
 
     @discardableResult
     public func updateCipher(
         _ plaintext: PlaintextCipher,
         repromptPassword: String? = nil
+    ) async throws -> CipherSummary {
+        try await updateCipherInternal(
+            plaintext,
+            repromptPassword: repromptPassword,
+            refreshDerivedProjection: true
+        )
+    }
+
+    @discardableResult
+    func updateCipherInternal(
+        _ plaintext: PlaintextCipher,
+        repromptPassword: String? = nil,
+        refreshDerivedProjection: Bool
     ) async throws -> CipherSummary {
         let (account, expectedGen) = try await requireUnlockedAccount()
         guard let id = plaintext.id, !id.isEmpty else {
@@ -314,7 +340,12 @@ extension VaultSession {
             throw VaultCoreError.map(error)
         }
 
-        return try await commitMutatedCipher(updated, accountID: account.id, expectedGeneration: expectedGen)
+        return try await commitMutatedCipher(
+            updated,
+            accountID: account.id,
+            expectedGeneration: expectedGen,
+            refreshDerivedProjection: refreshDerivedProjection
+        )
     }
 
     @discardableResult
@@ -341,15 +372,38 @@ extension VaultSession {
             throw VaultCoreError.itemNotFound
         }
         try requireGeneration(expectedGen, accountID: account.id)
-        var detail = try await keyring.decryptDetail(accountID: account.id, cipher: existing)
-        try requireGeneration(expectedGen, accountID: account.id)
-        detail.favorite.toggle()
-        return try await updateCipherWithoutReprompt(
-            detail,
-            existing: existing,
-            account: account,
-            expectedGeneration: expectedGen
+        // Flip plaintext `favorite` directly on the encrypted wire payload with zero re-encryption.
+        let request = CipherRequest(
+            type: existing.type,
+            name: existing.name,
+            notes: existing.notes,
+            folderId: existing.folderId,
+            favorite: !existing.favorite,
+            reprompt: existing.reprompt,
+            key: existing.key,
+            login: existing.login,
+            card: existing.card,
+            identity: existing.identity,
+            secureNote: existing.secureNote,
+            sshKey: existing.sshKey,
+            fields: existing.fields,
+            passwordHistory: existing.passwordHistory,
+            lastKnownRevision: existing.revision,
+            encryptedFor: account.id
         )
+        let client = try await apiClient(for: account)
+        let updated: CipherResponse
+        do {
+            updated = try await client.updateCipher(
+                id: existing.id,
+                request: request,
+                accountID: account.id,
+                generation: expectedGen
+            )
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+        return try await commitMutatedCipher(updated, accountID: account.id, expectedGeneration: expectedGen)
     }
 
     private func updateCipherWithoutReprompt(
@@ -527,9 +581,11 @@ extension VaultSession {
         guard let (account, _) = try? await requireUnlockedAccount() else { return }
         let now = Date()
         cachedRecentUse[id] = now
+        projectionRevision &+= 1
         _ = try? await fileStore.mutateLocalState(accountID: account.id) { state in
             state.recentUse[id] = now
         }
+        emit(.vaultChanged(accountID: account.id))
     }
 
     // MARK: - Folders
@@ -648,22 +704,6 @@ extension VaultSession {
                 deletedDate: s.deletedDate, archivedDate: s.archivedDate
             )
         }
-        for (docID, d) in cachedSearchDocs where d.folderID == id {
-            cachedSearchDocs[docID] = SearchDocumentCipher(
-                id: d.id, type: d.type, name: d.name, notes: d.notes, folderID: nil,
-                favorite: d.favorite, reprompt: d.reprompt, hasTOTP: d.hasTOTP,
-                hasPasskey: d.hasPasskey, hasAttachments: d.hasAttachments,
-                loginUsername: d.loginUsername, loginURIs: d.loginURIs, passkeyRPIDs: d.passkeyRPIDs,
-                cardBrand: d.cardBrand, cardholderName: d.cardholderName, cardLastFour: d.cardLastFour,
-                identityEmail: d.identityEmail, identityFirstName: d.identityFirstName,
-                identityMiddleName: d.identityMiddleName, identityLastName: d.identityLastName,
-                identityUsername: d.identityUsername, identityCompany: d.identityCompany,
-                identitySearchValues: d.identitySearchValues, sshFingerprint: d.sshFingerprint,
-                sshPublicKeyComment: d.sshPublicKeyComment, customFields: d.customFields,
-                revisionDate: d.revisionDate, creationDate: d.creationDate,
-                deletedDate: d.deletedDate, archivedDate: d.archivedDate
-            )
-        }
         recomputeFolderCounts()
         projectionRevision &+= 1
         emit(.vaultChanged(accountID: account.id))
@@ -713,7 +753,7 @@ extension VaultSession {
         defer { if didStartScope { fileURL.stopAccessingSecurityScopedResource() } }
 
         let contentKey = prepared.contentKey
-        let maxBytes = configuration.maximumSendFileBytes
+        let maxBytes = configuration.maximumAttachmentBytes
         let encryptedByteCount: Int = try await computePool.run { context in
             let input = try FileHandle(forReadingFrom: fileURL)
             defer { try? input.close() }
@@ -724,7 +764,7 @@ extension VaultSession {
             )
             let output = try FileHandle(forWritingTo: tempURL)
             defer { try? output.close() }
-            return try SendFileCrypto.writeEncryptedFile(
+            return try AttachmentFileCrypto.writeEncryptedFile(
                 from: input,
                 to: output,
                 using: contentKey,
@@ -824,14 +864,14 @@ extension VaultSession {
             try await client.downloadAttachment(
                 from: downloadURL,
                 to: encryptedTempURL,
-                maximumBytes: configuration.maximumSendFileBytes
+                maximumBytes: configuration.maximumAttachmentBytes
             )
         } catch {
             throw VaultCoreError.map(error)
         }
 
         let contentKey = resolved.contentKey
-        let maxBytes = configuration.maximumSendFileBytes
+        let maxBytes = configuration.maximumAttachmentBytes
         let decryptedData: Data = try await computePool.run { context in
             let input = try FileHandle(forReadingFrom: encryptedTempURL)
             defer { try? input.close() }
@@ -843,7 +883,7 @@ extension VaultSession {
             }
             _ = Darwin.unlink(outURL.path)
             let output = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-            _ = try SendFileCrypto.readDecryptedFile(
+            _ = try AttachmentFileCrypto.readDecryptedFile(
                 from: input,
                 to: output,
                 using: contentKey,
@@ -859,6 +899,86 @@ extension VaultSession {
             fileName: resolved.fileName ?? "attachment",
             data: decryptedData
         )
+    }
+
+    /// Streams an encrypted attachment directly to `destinationURL` with constant 64 KiB memory.
+    public func downloadAttachmentToFile(
+        cipherID: String,
+        attachmentID: String,
+        destinationURL: URL,
+        repromptPassword: String? = nil
+    ) async throws -> String {
+        let (account, expectedGen) = try await requireUnlockedAccount()
+        guard let existing = try await fileStore.cipher(accountID: account.id, id: cipherID) else {
+            throw VaultCoreError.itemNotFound
+        }
+        try await requireRepromptIfNeeded(reprompt: existing.reprompt, password: repromptPassword)
+
+        let client = try await apiClient(for: account)
+        let info: AttachmentModel
+        do {
+            info = try await client.attachmentDownloadInfo(
+                cipherID: cipherID,
+                attachmentID: attachmentID,
+                accountID: account.id,
+                generation: expectedGen
+            )
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+        guard let rawDownloadURL = info.url, let downloadURL = URL(string: rawDownloadURL) else {
+            throw VaultCoreError.network("Attachment download response did not include a valid URL.")
+        }
+
+        let localAtt = existing.attachments?.first { $0.id == attachmentID }
+        let resolved = try await keyring.resolveAttachmentDecryption(
+            accountID: account.id,
+            encAttachmentKey: info.key ?? localAtt?.key,
+            encFileName: info.fileName ?? localAtt?.fileName,
+            encCipherKey: existing.key
+        )
+        defer { resolved.contentKey.erase() }
+
+        let encryptedTempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("openvault-att-dl-\(UUID().uuidString.lowercased()).tmp")
+        guard FileManager.default.createFile(
+            atPath: encryptedTempURL.path,
+            contents: nil,
+            attributes: [.posixPermissions: NSNumber(value: Int(0o600))]
+        ) else {
+            throw VaultCoreError.storage("Unable to create temporary download file.")
+        }
+        defer { try? FileManager.default.removeItem(at: encryptedTempURL) }
+
+        do {
+            try await client.downloadAttachment(
+                from: downloadURL,
+                to: encryptedTempURL,
+                maximumBytes: configuration.maximumAttachmentBytes
+            )
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        let contentKey = resolved.contentKey
+        let maxBytes = configuration.maximumAttachmentBytes
+        try await computePool.run { context in
+            let input = try FileHandle(forReadingFrom: encryptedTempURL)
+            defer { try? input.close() }
+            let fd = Darwin.open(destinationURL.path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+            guard fd >= 0 else {
+                throw VaultCoreError.storage("Unable to open attachment destination file.")
+            }
+            let output = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            _ = try AttachmentFileCrypto.readDecryptedFile(
+                from: input,
+                to: output,
+                using: contentKey,
+                maximumBytes: maxBytes,
+                checkCancellation: { try context.checkCancellation() }
+            )
+        }
+        return resolved.fileName ?? "attachment"
     }
 
     @discardableResult
@@ -946,7 +1066,8 @@ extension VaultSession {
     func commitMutatedCipher(
         _ response: CipherResponse,
         accountID: String,
-        expectedGeneration: UInt64
+        expectedGeneration: UInt64,
+        refreshDerivedProjection: Bool = true
     ) async throws -> CipherSummary {
         try requireGeneration(expectedGeneration, accountID: accountID)
         try await fileStore.upsertCipher(response, accountID: accountID)
@@ -957,7 +1078,7 @@ extension VaultSession {
             expectedGeneration: expectedGeneration
         )
         emit(.vaultChanged(accountID: accountID))
-        if derivedProjectionRefreshDepth == 0 {
+        if refreshDerivedProjection {
             await refreshSingleCipherDerivedProjection(response, accountID: accountID, expectedGeneration: expectedGeneration)
         }
         return summary
@@ -971,24 +1092,7 @@ extension VaultSession {
         let lowerName = summary.name.lowercased()
         let lowerSubtitle = summary.subtitle?.lowercased() ?? ""
         let lowerDomains = summary.domains.map { $0.lowercased() }
-
-        var extraFields: [String] = []
-        if let doc {
-            if let notes = doc.notes, !notes.isEmpty { extraFields.append(notes.lowercased()) }
-            if let u = doc.loginUsername, !u.isEmpty { extraFields.append(u.lowercased()) }
-            for uri in doc.loginURIs { extraFields.append(uri.lowercased()) }
-            for rp in doc.passkeyRPIDs { extraFields.append(rp.lowercased()) }
-            if let b = doc.cardBrand { extraFields.append(b.lowercased()) }
-            if let h = doc.cardholderName { extraFields.append(h.lowercased()) }
-            if let l4 = doc.cardLastFour { extraFields.append(l4.lowercased()) }
-            for idVal in doc.identitySearchValues { extraFields.append(idVal.lowercased()) }
-            if let fp = doc.sshFingerprint { extraFields.append(fp.lowercased()) }
-            if let c = doc.sshPublicKeyComment { extraFields.append(c.lowercased()) }
-            for field in doc.customFields {
-                if let fn = field.name { extraFields.append(fn.lowercased()) }
-                if let fv = field.value { extraFields.append(fv.lowercased()) }
-            }
-        }
+        let extraFields = doc?.searchTerms ?? []
 
         var totalScore = 0
         for token in tokens {

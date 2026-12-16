@@ -52,6 +52,15 @@ actor AutoFillExtensionEnvironment {
         AutoFillOutboxEventStore(keychain: sharedKeychain(), store: try makeSQLiteStore())
     }
 
+    /// Creates an isolated SQLite store + event store pair for headless background callbacks
+    /// (e.g. `ASCredentialUpdater.report*`) so closing its connection on completion or expiry
+    /// never disrupts an active interactive picker session.
+    func makeIsolatedEventStore() throws -> (store: VaultSQLiteStore, eventStore: AutoFillOutboxEventStore) {
+        let isolatedStore = try VaultSQLiteStore(rootDirectory: try sharedGroupURL())
+        let eventStore = AutoFillOutboxEventStore(keychain: sharedKeychain(), store: isolatedStore)
+        return (isolatedStore, eventStore)
+    }
+
     func makeReader() async throws -> VaultReader {
         if let reader { return reader }
 

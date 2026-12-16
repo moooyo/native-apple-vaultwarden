@@ -8,8 +8,6 @@ public enum VaultMotion: Sendable {
     public static let unlockExitDelay: Duration = .milliseconds(140)
     public static let unlockExitDuration: TimeInterval = 0.30
     public static let reducedFadeDuration: TimeInterval = 0.20
-    public static let macColumnEnterDuration: TimeInterval = 0.28
-    public static let macColumnStaggerStep: TimeInterval = 0.04
     public static let largeTypeHoverDelay: Duration = .milliseconds(450)
 
     public static func standard(reduceMotion: Bool) -> Animation {
@@ -99,29 +97,6 @@ private struct VaultPressFeedbackModifier: ViewModifier {
     }
 }
 
-private struct VaultShakeModifier<T: Equatable & Sendable>: ViewModifier {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    let trigger: T
-
-    func body(content: Content) -> some View {
-        if reduceMotion {
-            content
-        } else {
-            content
-                .keyframeAnimator(initialValue: 0.0, trigger: trigger) { view, offsetX in
-                    view.offset(x: offsetX)
-                } keyframes: { _ in
-                    KeyframeTrack {
-                        CubicKeyframe(-9, duration: 0.08)
-                        CubicKeyframe(8, duration: 0.08)
-                        CubicKeyframe(-4, duration: 0.08)
-                        CubicKeyframe(0, duration: 0.08)
-                    }
-                }
-        }
-    }
-}
-
 /// Cross-platform haptic feedback categories (active on iPhone/iPad, silent on macOS).
 public enum VaultHapticKind: Sendable, Equatable {
     case success
@@ -155,10 +130,6 @@ private struct VaultHapticModifier<T: Equatable & Sendable>: ViewModifier {
 public extension View {
     func vaultPressFeedback(_ isPressed: Bool, scale: CGFloat = 0.97) -> some View {
         modifier(VaultPressFeedbackModifier(isPressed: isPressed, pressedScale: scale))
-    }
-
-    func vaultShake<T: Equatable & Sendable>(trigger: T) -> some View {
-        modifier(VaultShakeModifier(trigger: trigger))
     }
 
     func vaultHaptic<T: Equatable & Sendable>(_ kind: VaultHapticKind, trigger: T) -> some View {

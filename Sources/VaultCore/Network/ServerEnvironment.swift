@@ -14,9 +14,6 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
     /// (for example, Cloudflare Access or homelab reverse-proxy headers). Never overrides
     /// `Authorization` or `Content-Type`.
     public let customHeaders: [String: String]
-    /// Explicitly whitelisted homelab external storage hosts (e.g. `s3.home.lan`, `minio.local`)
-    /// allowed for cross-origin attachment/Send transfers despite private/LAN TLDs.
-    public let allowedExternalHosts: Set<String>
 
     /// Initializes a single-origin Vaultwarden / self-hosted Bitwarden environment.
     ///
@@ -26,16 +23,14 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
     public init(
         baseURL: URL,
         allowLoopbackHTTPPort: Int? = nil,
-        customHeaders: [String: String] = [:],
-        allowedExternalHosts: Set<String> = []
+        customHeaders: [String: String] = [:]
     ) throws {
         try self.init(
             baseURL: baseURL,
             identityURL: nil,
             apiURL: nil,
             allowLoopbackHTTPPort: allowLoopbackHTTPPort,
-            customHeaders: customHeaders,
-            allowedExternalHosts: allowedExternalHosts
+            customHeaders: customHeaders
         )
     }
 
@@ -47,8 +42,7 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
         identityURL: URL?,
         apiURL: URL?,
         allowLoopbackHTTPPort: Int? = nil,
-        customHeaders: [String: String] = [:],
-        allowedExternalHosts: Set<String> = []
+        customHeaders: [String: String] = [:]
     ) throws {
         if let port = allowLoopbackHTTPPort, !(1...65535).contains(port) {
             throw NetworkingError.invalidServerURL
@@ -84,10 +78,6 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
         self.apiBaseURL = normalizedAPI
         self.allowLoopbackHTTPPort = allowLoopbackHTTPPort
         self.customHeaders = Self.sanitizeCustomHeaders(customHeaders)
-        self.allowedExternalHosts = Set(
-            allowedExternalHosts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-                .filter { !$0.isEmpty }
-        )
     }
 
     // MARK: - Custom Header Helpers
@@ -186,40 +176,8 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
         )
     }
 
-    /// Validates an external URL (for example, a server-issued Azure Blob upload or download URL)
-    /// against this environment's transport security policy and SSRF host restrictions.
-    public func validateExternalURL(_ url: URL) throws -> URL {
-        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: true),
-              let rawScheme = components.scheme?.lowercased(),
-              !rawScheme.isEmpty else {
-            throw NetworkingError.invalidServerURL
-        }
-        guard let host = components.host, !host.isEmpty else {
-            throw NetworkingError.invalidServerURL
-        }
-        guard components.user == nil, components.password == nil else {
-            throw NetworkingError.invalidServerURL
-        }
-        try Self.validateScheme(
-            rawScheme,
-            host: host,
-            port: components.port,
-            allowLoopbackHTTPPort: allowLoopbackHTTPPort
-        )
-        let normalizedHost = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
-        if !allowedExternalHosts.contains(normalizedHost) {
-            try Self.validateExternalHost(host)
-        }
-        return url
-    }
-
     /// Validates an attachment download URL (which may be relative to `baseURL`, same-origin
-    /// with a homelab/loopback server, or an external signed cloud storage URL such as Azure/S3).
-    ///
-    /// - Same-origin URLs inherit the configured server's trust policy (allowing homelab private
-    ///   hosts and configured loopback test ports) and return `isSameOrigin = true`.
-    /// - Cross-origin URLs enforce full `validateExternalHost` SSRF restrictions and return
-    ///   `isSameOrigin = false`.
+    /// with a homelab/loopback server, or a separate homelab/cloud storage host such as MinIO/S3/Azure).
     public func validateDownloadURL(_ rawURL: URL) throws -> (url: URL, isSameOrigin: Bool) {
         let resolved: URL
         if rawURL.scheme == nil {
@@ -250,10 +208,6 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
 
         let sameOrigin = Self.matchesOrigin(components, base: baseURL)
             || Self.matchesOrigin(components, base: apiBaseURL)
-        let normalizedHost = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
-        if !sameOrigin && !allowedExternalHosts.contains(normalizedHost) {
-            try Self.validateExternalHost(host)
-        }
         return (resolved, sameOrigin)
     }
 
@@ -372,69 +326,6 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
             return
         }
         throw NetworkingError.insecureScheme
-    }
-
-    private static let blockedExternalHostTLDs: Set<String> = [
-        "localhost",
-        "local",
-        "internal",
-        "lan",
-        "home",
-        "arpa",
-        "corp",
-        "intranet",
-        "localdomain",
-        "private",
-        "workgroup",
-    ]
-
-    private static func validateExternalHost(_ rawHost: String) throws {
-        // Reject whitespace, control characters, and percent-encoded host smuggling.
-        for scalar in rawHost.unicodeScalars {
-            if scalar.value <= 0x20 || scalar.value == 0x7F
-                || CharacterSet.whitespacesAndNewlines.contains(scalar)
-                || CharacterSet.controlCharacters.contains(scalar)
-                || scalar == "%" {
-                throw NetworkingError.invalidServerURL
-            }
-        }
-
-        // Reject IPv6 bracketed or colon-delimited literals immediately.
-        if rawHost.contains(":") || rawHost.contains("[") || rawHost.contains("]") {
-            throw NetworkingError.invalidServerURL
-        }
-
-        var host = rawHost.lowercased()
-        if host.hasSuffix(".") {
-            host.removeLast()
-        }
-        guard !host.isEmpty else {
-            throw NetworkingError.invalidServerURL
-        }
-
-        // Reject IPv4 (decimal, octal, hex, integer, shorthand) and IPv6 literals.
-        var ipv4Addr = in_addr()
-        if inet_pton(AF_INET, host, &ipv4Addr) == 1 || inet_aton(host, &ipv4Addr) != 0 {
-            throw NetworkingError.invalidServerURL
-        }
-        var ipv6Addr = in6_addr()
-        if inet_pton(AF_INET6, host, &ipv6Addr) == 1 {
-            throw NetworkingError.invalidServerURL
-        }
-
-        // Require at least two non-empty DNS labels (blocks single-label hosts like `localhost` or `internal`).
-        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
-        guard labels.count >= 2, !labels.contains(where: \.isEmpty) else {
-            throw NetworkingError.invalidServerURL
-        }
-
-        guard let tld = labels.last else {
-            throw NetworkingError.invalidServerURL
-        }
-        let tldString = String(tld)
-        if tldString.allSatisfy(\.isNumber) || blockedExternalHostTLDs.contains(tldString) {
-            throw NetworkingError.invalidServerURL
-        }
     }
 
     private static func isLoopbackHost(_ host: String) -> Bool {

@@ -230,6 +230,8 @@ final class IOSCompositionRoot {
         if case .unlocked(let account) = store.phase {
             await settingsModel.loadStatus(for: account)
             _ = await store.drainAutoFillHandoffs()
+        } else if case .locked = store.phase {
+            await store.refreshPendingAutoFillStatus()
         }
     }
 

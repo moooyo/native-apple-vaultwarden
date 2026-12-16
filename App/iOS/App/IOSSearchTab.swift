@@ -42,7 +42,7 @@ struct IOSSearchTab: View {
                 .vaultHaptic(.mediumImpact, trigger: trashHapticTrigger)
                 .navigationDestination(for: String.self) { cipherID in
                     IOSItemDetailHost(
-                        session: session,
+                        store: store,
                         accountID: account.id,
                         cipherID: cipherID,
                         clipboardLifetime: settingsModel.clipboardLifetime.timeInterval,

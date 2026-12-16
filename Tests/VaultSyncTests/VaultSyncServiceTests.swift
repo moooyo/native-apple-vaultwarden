@@ -194,6 +194,37 @@ struct VaultSyncServiceTests {
         #expect(outcome3.fullSyncPerformed == true)
         #expect(outcome3.cipherCount == 1)
         #expect(syncCalls.withLock { $0 } == 2)
+
+        // 4. Regression (B2): full sync preserves un-drained optimistic `offline-*` ciphers still in outbox.
+        let offlineCipher = CipherResponse(
+            id: "offline-pending-1",
+            type: .login,
+            name: encPersonalName,
+            revisionDate: Date()
+        )
+        let pendingOutbox = OutboxMutation(
+            mutationID: "mut-pending-1",
+            accountID: account.id,
+            entityType: .cipher,
+            entityID: "offline-pending-1",
+            operation: .create,
+            encPayload: Data("sealed".utf8)
+        )
+        try await fileStore.applyOptimisticCipherMutation(
+            accountID: account.id,
+            upsertedCipher: offlineCipher,
+            mutation: pendingOutbox
+        )
+        let outcome4 = try await syncService.syncIfNeeded(
+            account: account,
+            generation: 1,
+            apiClient: client,
+            forceFullSync: true
+        )
+        #expect(outcome4.fullSyncPerformed == true)
+        let cacheAfterFullSync = try await fileStore.loadVaultCache(accountID: account.id)
+        #expect(cacheAfterFullSync.ciphers["offline-pending-1"] != nil)
+        #expect(cacheAfterFullSync.ciphers["c-personal"] != nil)
     }
 
     @Test("Full-replacement identity publisher replaces active set cleanly and wipes on lock")

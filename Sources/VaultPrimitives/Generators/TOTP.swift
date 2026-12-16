@@ -1,13 +1,7 @@
 import CryptoKit
 import Foundation
 
-/// One-time password mode supported by `otpauth://` URIs.
-public enum OTPType: String, Sendable, Equatable, Hashable, CaseIterable, Codable {
-    case totp
-    case hotp
-}
-
-/// Hash algorithms supported by RFC 4226 HOTP and RFC 6238 TOTP.
+/// Hash algorithms supported by RFC 6238 TOTP.
 public enum TOTPAlgorithm: String, Sendable, Equatable, Hashable, CaseIterable, Codable {
     case sha1 = "SHA1"
     case sha256 = "SHA256"
@@ -28,7 +22,7 @@ public enum TOTPAlgorithm: String, Sendable, Equatable, Hashable, CaseIterable, 
     }
 }
 
-/// Errors thrown when parsing a TOTP/HOTP secret or URI.
+/// Errors thrown when parsing a TOTP secret or URI.
 public enum TOTPError: Error, Equatable, Sendable {
     case emptyInput
     case invalidURI
@@ -42,22 +36,15 @@ public enum TOTPError: Error, Equatable, Sendable {
     case invalidParameter(String)
 }
 
-/// Parsed configuration for generating time-based (TOTP) or counter-based (HOTP) one-time passwords.
+/// Parsed configuration for generating time-based (TOTP) or Steam Guard one-time passwords.
 public struct TOTPConfiguration: Sendable, Equatable, Hashable {
-    public let type: OTPType
     public let secret: Data
     public let algorithm: TOTPAlgorithm
     public let digits: Int
     public let period: Int
-    public let counter: UInt64?
     public let isSteam: Bool
     public let issuer: String?
     public let accountName: String?
-
-    /// Returns `true` when this configuration represents an RFC 4226 counter-based HOTP secret.
-    public var isHOTP: Bool {
-        type == .hotp
-    }
 
     public init(
         secret: Data,
@@ -66,23 +53,19 @@ public struct TOTPConfiguration: Sendable, Equatable, Hashable {
         period: Int = 30,
         isSteam: Bool = false,
         issuer: String? = nil,
-        accountName: String? = nil,
-        type: OTPType = .totp,
-        counter: UInt64? = nil
+        accountName: String? = nil
     ) {
-        self.type = type
         self.secret = secret
         self.algorithm = algorithm
         self.digits = digits
         self.period = period
-        self.counter = counter
         self.isSteam = isSteam
         self.issuer = issuer
         self.accountName = accountName
     }
 }
 
-/// RFC 6238 TOTP, RFC 4226 HOTP, and Steam Guard code generator.
+/// RFC 6238 TOTP and Steam Guard code generator.
 public enum TOTP: Sendable {
     /// Valid digit count bounds for parsed OTP configurations.
     public static let validDigitsRange: ClosedRange<Int> = 1...9
@@ -101,9 +84,8 @@ public enum TOTP: Sendable {
         1_000_000_000,
     ]
 
-    /// Validates a raw Base32 secret, `otpauth://totp/...` URI, `otpauth://hotp/...` URI,
-    /// or `steam://<base32>` URI from UTF-8 bytes by delegating to `parse(_:)`,
-    /// erasing the decoded secret buffer before returning.
+    /// Validates a raw Base32 secret, `otpauth://totp/...` URI, or `steam://<base32>` URI
+    /// from UTF-8 bytes by delegating to `parse(_:)`, erasing the decoded secret buffer before returning.
     public static func isValidConfiguration(utf8Bytes: UnsafeRawBufferPointer) -> Bool {
         guard !utf8Bytes.isEmpty,
               let input = String(bytes: utf8Bytes, encoding: .utf8),
@@ -114,8 +96,7 @@ public enum TOTP: Sendable {
         return true
     }
 
-    /// Parses a raw Base32 secret, `otpauth://totp/...` URI, `otpauth://hotp/...` URI,
-    /// or `steam://<base32>` URI.
+    /// Parses a raw Base32 secret, `otpauth://totp/...` URI, or `steam://<base32>` URI.
     public static func parse(_ input: String) throws -> TOTPConfiguration {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -140,51 +121,15 @@ public enum TOTP: Sendable {
             algorithm: .sha1,
             digits: 6,
             period: 30,
-            isSteam: false,
-            type: .totp
+            isSteam: false
         )
     }
 
-    /// Generates an RFC 4226 HMAC-based One-Time Password (HOTP) for the given secret and counter.
-    ///
-    /// Total by construction: invalid `digits` values are safely clamped to `1...9`.
-    public static func generateHOTP(
-        secret: Data,
-        counter: UInt64,
-        digits: Int = 6,
-        algorithm: TOTPAlgorithm = .sha1
-    ) -> String {
-        let safeDigits = clampDigits(digits)
-        let binaryCode = dynamicTruncatedHMAC(
-            secret: secret,
-            counter: counter,
-            algorithm: algorithm
-        )
-        return formatNumericCode(binaryCode, digits: safeDigits)
-    }
-
-    /// Generates an RFC 4226 HOTP code for `configuration` using `counter` (or `configuration.counter ?? 0`).
-    public static func generateHOTP(
-        for configuration: TOTPConfiguration,
-        counter: UInt64? = nil
-    ) -> String {
-        generateHOTP(
-            secret: configuration.secret,
-            counter: counter ?? configuration.counter ?? 0,
-            digits: configuration.digits,
-            algorithm: configuration.algorithm
-        )
-    }
-
-    /// Generates a TOTP, HOTP, or Steam Guard code for the given configuration and timestamp.
+    /// Generates a TOTP or Steam Guard code for the given configuration and timestamp.
     ///
     /// Total by construction: invalid `digits` or `period` values on manually constructed
     /// configurations are safely clamped to `1...9` and `>= 1` respectively.
     public static func code(for configuration: TOTPConfiguration, at date: Date = Date()) -> String {
-        if configuration.type == .hotp {
-            return generateHOTP(for: configuration)
-        }
-
         let safeDigits = clampDigits(configuration.digits)
         let safePeriod = clampPeriod(configuration.period)
         let counter = timeStepCounter(at: date, period: safePeriod)
@@ -340,13 +285,7 @@ public enum TOTP: Sendable {
         guard let host = components.host?.lowercased(), !host.isEmpty else {
             throw TOTPError.invalidURI
         }
-        let otpType: OTPType
-        switch host {
-        case "totp":
-            otpType = .totp
-        case "hotp":
-            otpType = .hotp
-        default:
+        guard host == "totp" else {
             throw TOTPError.unsupportedScheme("otpauth://\(host)")
         }
 
@@ -377,7 +316,6 @@ public enum TOTP: Sendable {
         var algorithm: TOTPAlgorithm = .sha1
         var explicitDigits: Int?
         var period = 30
-        var counter: UInt64?
         var queryIssuer: String?
         var isSteam = false
 
@@ -415,13 +353,6 @@ public enum TOTP: Sendable {
                     }
                     period = parsed
                 }
-            case "counter":
-                if !value.isEmpty {
-                    guard let parsed = UInt64(value) else {
-                        throw TOTPError.invalidParameter("counter")
-                    }
-                    counter = parsed
-                }
             case "issuer":
                 let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {
@@ -440,20 +371,16 @@ public enum TOTP: Sendable {
             throw TOTPError.missingSecret
         }
         let secret = try decodeSecret(rawSecret)
-        let effectiveSteam = (otpType == .totp) && isSteam
-        let digits = explicitDigits ?? (effectiveSteam ? 5 : 6)
-        let resolvedCounter: UInt64? = (otpType == .hotp) ? (counter ?? 0) : nil
+        let digits = explicitDigits ?? (isSteam ? 5 : 6)
 
         return TOTPConfiguration(
             secret: secret,
             algorithm: algorithm,
             digits: digits,
             period: period,
-            isSteam: effectiveSteam,
+            isSteam: isSteam,
             issuer: queryIssuer ?? labelIssuer,
-            accountName: accountName,
-            type: otpType,
-            counter: resolvedCounter
+            accountName: accountName
         )
     }
 }

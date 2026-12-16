@@ -37,9 +37,14 @@ extension VaultSession {
         }
 
         if !outcome.skippedUnchanged {
-            try await rebuildInMemoryIndex(accountID: account.id, expectedGeneration: expectedGen)
+            let snapshot = try await rebuildInMemoryIndex(accountID: account.id, expectedGeneration: expectedGen)
             emit(.vaultChanged(accountID: account.id))
-            await refreshDerivedProjections(accountID: account.id, expectedGeneration: expectedGen)
+            await refreshDerivedProjections(
+                accountID: account.id,
+                expectedGeneration: expectedGen,
+                preloadedActiveCiphers: snapshot.activeCiphers,
+                preloadedRecentUse: snapshot.recentUse
+            )
         }
 
         emit(.syncCompleted(accountID: account.id, outcome: outcome))
@@ -52,15 +57,35 @@ extension VaultSession {
     // MARK: - Sync & Pending Handoff Status
 
     public func pendingHandoffStatus() async -> PendingAutoFillHandoffStatus {
-        guard let accountID = await currentActiveAccountID(),
-              let snapshot = try? await eventStore.inspectPendingSnapshot(accountID: accountID) else {
+        guard let accountID = await currentActiveAccountID() else {
             return PendingAutoFillHandoffStatus()
         }
+        let cipherOutboxCount = (try? await fileStore.pendingOutboxMutations(
+            accountID: accountID,
+            entityType: .cipher
+        ).count) ?? 0
+
+        if await keyring.isUnlocked(accountID: accountID),
+           let snapshot = try? await eventStore.inspectPendingSnapshot(accountID: accountID, keyring: keyring) {
+            return PendingAutoFillHandoffStatus(
+                passkeyRegistrations: snapshot.passkeyRegistrations.count,
+                passkeySignCountUpdates: snapshot.passkeySignCounts.count,
+                passwordSaves: cipherOutboxCount,
+                passwordUpdates: snapshot.credentialUpdates.count
+            )
+        }
+
+        // While locked, non-UI events are write-only encrypted to the account's X25519 public key;
+        // surface accurate pending counts from SQLite row metadata without decrypting payloads.
+        let opaqueEventCount = (try? await fileStore.pendingOutboxMutations(
+            accountID: accountID,
+            entityType: .autoFillEvent
+        ).count) ?? 0
         return PendingAutoFillHandoffStatus(
-            passkeyRegistrations: snapshot.passkeyRegistrations.count,
-            passkeySignCountUpdates: snapshot.passkeySignCounts.count,
-            passwordSaves: snapshot.confirmedPasswordSaves.count,
-            passwordUpdates: snapshot.credentialUpdates.count
+            passkeyRegistrations: 0,
+            passkeySignCountUpdates: 0,
+            passwordSaves: cipherOutboxCount,
+            passwordUpdates: opaqueEventCount
         )
     }
 
@@ -115,7 +140,7 @@ extension VaultSession {
 
         let snapshot: AutoFillInboxSnapshot
         do {
-            snapshot = try await inbox.drainSnapshot(accountID: account.id)
+            snapshot = try await inbox.drainSnapshot(accountID: account.id, keyring: keyring)
         } catch {
             throw VaultCoreError.map(error)
         }
@@ -126,8 +151,6 @@ extension VaultSession {
         )
         var stagedPasskeyCipherIDs: [String: String] = remappedCipherIDs
         var drainedCount = 0
-        derivedProjectionRefreshDepth += 1
-        defer { derivedProjectionRefreshDepth = max(0, derivedProjectionRefreshDepth - 1) }
 
         // 1. Passkey registrations
         for registration in snapshot.passkeyRegistrations {
@@ -167,7 +190,7 @@ extension VaultSession {
                         login.passkeys.append(passkey)
                     }
                     existing.login = login
-                    savedCipherID = try await updateCipher(existing).id
+                    savedCipherID = try await updateCipherInternal(existing, refreshDerivedProjection: false).id
                 } else {
                     let draft = PlaintextCipher(
                         body: .login(PlaintextLogin(
@@ -177,7 +200,7 @@ extension VaultSession {
                         )),
                         name: (registration.rpName?.isEmpty == false) ? registration.rpName! : registration.rpId
                     )
-                    savedCipherID = try await createCipher(draft).id
+                    savedCipherID = try await createCipherInternal(draft, refreshDerivedProjection: false).id
                 }
             } catch {
                 // Keep event queued for next drain on offline/transient error.
@@ -242,7 +265,7 @@ extension VaultSession {
             if modified {
                 detail.login = login
                 do {
-                    _ = try await updateCipher(detail)
+                    _ = try await updateCipherInternal(detail, refreshDerivedProjection: false)
                 } catch {
                     continue
                 }
@@ -251,58 +274,12 @@ extension VaultSession {
             drainedCount += 1
         }
 
-        // Clean up superseded draft password saves.
-        if !snapshot.supersededDraftEventIDs.isEmpty {
-            await inbox.acknowledge(ids: snapshot.supersededDraftEventIDs, accountID: account.id)
+        // Clean up expired abandoned draft password saves (>24h TTL) so they never leak in SQLite.
+        if !snapshot.expiredDraftEventIDs.isEmpty {
+            await inbox.acknowledge(ids: snapshot.expiredDraftEventIDs, accountID: account.id)
         }
 
-        // 3. Confirmed password saves / updates from AutoFill extension (`ASSavePasswordRequest`)
-        for save in snapshot.confirmedPasswordSaves {
-            try requireGeneration(expectedGen, accountID: account.id)
-            let receiptKey = "pw-save:\(save.id)"
-            if importedReceipts.contains(receiptKey) {
-                try? await inbox.acknowledge(id: save.id, accountID: account.id)
-                continue
-            }
-
-            do {
-                if let targetID = save.targetCipherID, !targetID.isEmpty,
-                   var existing = try? await cipherDetail(id: targetID),
-                   existing.type == .login,
-                   existing.reprompt == 0 {
-                    var login = existing.login ?? PlaintextLogin()
-                    if !save.username.isEmpty {
-                        login.username = save.username
-                    }
-                    login.password = save.password
-                    existing.login = login
-                    _ = try await updateCipher(existing)
-                } else {
-                    let uri = save.serviceIdentifier.contains("://")
-                        ? save.serviceIdentifier
-                        : "https://\(save.serviceIdentifier)"
-                    let draft = PlaintextCipher(
-                        body: .login(PlaintextLogin(
-                            username: save.username,
-                            password: save.password,
-                            uris: [PlaintextUri(uri: uri, match: .domain)]
-                        )),
-                        name: save.title.isEmpty ? save.serviceIdentifier : save.title
-                    )
-                    _ = try await createCipher(draft)
-                }
-            } catch {
-                continue
-            }
-            importedReceipts.insert(receiptKey)
-            _ = try? await fileStore.mutateLocalState(accountID: account.id) { state in
-                state.passkeyImportReceipts[receiptKey] = Date()
-            }
-            try? await inbox.acknowledge(id: save.id, accountID: account.id)
-            drainedCount += 1
-        }
-
-        // 4. Relying-party credential updates (`ASCredentialUpdater`)
+        // 3. Relying-party credential updates (`ASCredentialUpdater`)
         func mutateActivePasskeys(_ transform: (inout [PlaintextPasskey]) -> Bool) async -> Bool {
             var hadFailure = false
             for summary in cachedSummaries where summary.isActive && summary.type == .login && summary.hasPasskey {
@@ -314,7 +291,7 @@ extension VaultSession {
                 }
                 detail.login = login
                 do {
-                    _ = try await updateCipher(detail)
+                    _ = try await updateCipherInternal(detail, refreshDerivedProjection: false)
                 } catch {
                     hadFailure = true
                 }
@@ -419,26 +396,42 @@ extension VaultSession {
         await identityPublisher.replaceAll(identities)
     }
 
-    func refreshDerivedProjections(accountID: String, expectedGeneration: UInt64) async {
+    func refreshDerivedProjections(
+        accountID: String,
+        expectedGeneration: UInt64,
+        preloadedActiveCiphers: [CipherResponse]? = nil,
+        preloadedRecentUse: [String: Date]? = nil
+    ) async {
         guard generation == expectedGeneration, unlockedAccountID == accountID else { return }
 
-        let localState = (try? await fileStore.loadLocalState(accountID: accountID)) ?? AccountLocalState()
-        let cache = (try? await fileStore.loadVaultCache(accountID: accountID)) ?? VaultCache()
+        let recentUse: [String: Date]
+        if let preloadedRecentUse {
+            recentUse = preloadedRecentUse
+        } else {
+            let localState = (try? await fileStore.loadLocalState(accountID: accountID)) ?? AccountLocalState()
+            recentUse = localState.recentUse
+        }
+
+        let activeCiphers: [CipherResponse]
+        if let preloadedActiveCiphers {
+            activeCiphers = preloadedActiveCiphers
+        } else {
+            let cache = (try? await fileStore.loadVaultCache(accountID: accountID)) ?? VaultCache()
+            activeCiphers = cache.ciphers.values.filter {
+                $0.organizationId == nil && $0.deletedDate == nil && $0.archivedDate == nil
+            }
+        }
 
         // 1. Refresh SSH public key cache while unlocked (macOS only).
         #if os(macOS)
         await sshController.refreshPublicIdentities(accountID: accountID)
         #endif
 
-        let activeCiphers = cache.ciphers.values.filter {
-            $0.organizationId == nil && $0.deletedDate == nil && $0.archivedDate == nil
-        }
-
-        // 2. Publish per-row AES-256-GCM sealed `display_index` + HMAC lookup tokens into SQLite.
+        // 2. Publish per-row AES-256-GCM sealed `display_index` into SQLite.
         let publishedAt = Date()
         if (try? await AutoFillDisplayIndex.publishAll(
             accountID: accountID,
-            ciphers: Array(activeCiphers),
+            ciphers: activeCiphers,
             precomputedDisplays: cachedAutoFillDisplays,
             store: fileStore,
             keyring: keyring
@@ -454,7 +447,7 @@ extension VaultSession {
         let identities = SystemCredentialIdentityPublisher.buildIdentities(
             accountID: accountID,
             projections: cachedIdentityProjections,
-            recentUse: localState.recentUse
+            recentUse: recentUse
         )
         await identityPublisher.replaceAll(identities)
     }

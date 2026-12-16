@@ -61,13 +61,27 @@ public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
             throw SSHAgentError.peerAuthenticationFailed("Peer UID \(peerUID) does not match current user")
         }
 
-        var peerPID: pid_t = 0
-        var pidSize = socklen_t(MemoryLayout<pid_t>.size)
-        let pid: pid_t?
-        if getsockopt(socketFD, SOL_LOCAL, LOCAL_PEERPID, &peerPID, &pidSize) == 0, peerPID > 0 {
-            pid = peerPID
+        // Prefer kernel-authenticated `LOCAL_PEERTOKEN` (`audit_token_t`) to avoid PID-reuse races;
+        // fall back to `LOCAL_PEERPID` if unavailable.
+        var pid: pid_t?
+        var token = audit_token_t()
+        var tokenSize = socklen_t(MemoryLayout<audit_token_t>.size)
+        if getsockopt(socketFD, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &tokenSize) == 0,
+           tokenSize == socklen_t(MemoryLayout<audit_token_t>.size) {
+            let tokenEUID = uid_t(token.val.1)
+            let tokenPID = pid_t(bitPattern: token.val.5)
+            guard tokenEUID == peerUID else {
+                throw SSHAgentError.peerAuthenticationFailed("Audit token UID mismatch")
+            }
+            if tokenPID > 0 {
+                pid = tokenPID
+            }
         } else {
-            pid = nil
+            var peerPID: pid_t = 0
+            var pidSize = socklen_t(MemoryLayout<pid_t>.size)
+            if getsockopt(socketFD, SOL_LOCAL, LOCAL_PEERPID, &peerPID, &pidSize) == 0, peerPID > 0 {
+                pid = peerPID
+            }
         }
 
         let execPath: String?

@@ -7,7 +7,7 @@ public struct VaultSessionConfiguration: Sendable {
     public let deviceMetadata: DeviceMetadata
     public let sshAgentSocketPath: String
     public let allowLoopbackHTTPPort: Int?
-    public let maximumSendFileBytes: Int
+    public let maximumAttachmentBytes: Int
     public let urlSessionConfiguration: URLSessionConfiguration?
     public let enableAutomaticBackgroundSync: Bool
 
@@ -19,14 +19,14 @@ public struct VaultSessionConfiguration: Sendable {
         ),
         sshAgentSocketPath: String = Self.defaultSSHAgentSocketPath(),
         allowLoopbackHTTPPort: Int? = nil,
-        maximumSendFileBytes: Int = 100 * 1_024 * 1_024,
+        maximumAttachmentBytes: Int = 100 * 1_024 * 1_024,
         urlSessionConfiguration: URLSessionConfiguration? = nil,
         enableAutomaticBackgroundSync: Bool = true
     ) {
         self.deviceMetadata = deviceMetadata
         self.sshAgentSocketPath = sshAgentSocketPath
         self.allowLoopbackHTTPPort = allowLoopbackHTTPPort
-        self.maximumSendFileBytes = maximumSendFileBytes
+        self.maximumAttachmentBytes = maximumAttachmentBytes
         self.urlSessionConfiguration = urlSessionConfiguration
         self.enableAutomaticBackgroundSync = enableAutomaticBackgroundSync
     }
@@ -73,17 +73,17 @@ public actor VaultSession {
     var cachedSummaries: [CipherSummary] = []
     var cachedSearchDocs: [String: SearchDocumentCipher] = [:]
     var cachedIdentityProjections: [LoginIdentityProjection] = []
-    var cachedAutoFillDisplays: [String: AutoFillDisplayRecordInput] = [:]
+    var cachedAutoFillDisplays: [String: AutoFillDisplayRecord] = [:]
     var cachedFolders: [FolderSummary] = []
     var cachedRecentUse: [String: Date] = [:]
     var projectionRevision: UInt64 = 0
     var lastSyncErrorMessage: String?
-    var derivedProjectionRefreshDepth: Int = 0
 
     private var apiClients: [String: BitwardenAPIClient] = [:]
     private var apiClientEpochs: [String: UInt64] = [:]
     private var eventContinuations: [UUID: AsyncStream<VaultEvent>.Continuation] = [:]
-    var activeScope: UnlockedVaultScope?
+    var periodicSyncTask: Task<Void, Never>?
+    var backgroundDrainTask: Task<Void, Never>?
     var inFlightInboxDrain: Task<Int, Error>?
     var inFlightOutboxDrain: Task<(drained: Int, remappedIDs: [String: String]), Error>?
 
@@ -109,8 +109,10 @@ public actor VaultSession {
     }
 
     deinit {
-        activeScope?.invalidate()
+        periodicSyncTask?.cancel()
+        backgroundDrainTask?.cancel()
         inFlightInboxDrain?.cancel()
+        inFlightOutboxDrain?.cancel()
         for client in apiClients.values {
             client.invalidateAndCancel()
         }
@@ -240,10 +242,7 @@ public actor VaultSession {
         let updatedPolicy = try await updatePolicy(CorePolicyPatch(sshAgentEnabled: enabled))
         let status = try await sshController.applyEnabled(
             enabled,
-            approvalPolicy: updatedPolicy.sshApprovalPolicy,
-            onEphemeralRelock: { [weak self] _ in
-                await self?.lockAll()
-            }
+            approvalPolicy: updatedPolicy.sshApprovalPolicy
         )
         emit(.sshAgentChanged(status))
         return status
@@ -260,10 +259,7 @@ public actor VaultSession {
         guard currentPolicy.sshAgentEnabled else { return }
         if let status = try? await sshController.applyEnabled(
             true,
-            approvalPolicy: currentPolicy.sshApprovalPolicy,
-            onEphemeralRelock: { [weak self] _ in
-                await self?.lockAll()
-            }
+            approvalPolicy: currentPolicy.sshApprovalPolicy
         ) {
             emit(.sshAgentChanged(status))
         }
@@ -304,7 +300,11 @@ public actor VaultSession {
         lastSyncErrorMessage = nil
     }
 
-    func rebuildInMemoryIndex(accountID: String, expectedGeneration: UInt64) async throws {
+    @discardableResult
+    func rebuildInMemoryIndex(
+        accountID: String,
+        expectedGeneration: UInt64
+    ) async throws -> (activeCiphers: [CipherResponse], recentUse: [String: Date]) {
         let cache: VaultCache
         do {
             cache = try await fileStore.loadVaultCache(accountID: accountID)
@@ -352,10 +352,13 @@ public actor VaultSession {
         self.cachedSummaries = projections.summaries
         self.cachedSearchDocs = projections.searchDocuments
         self.cachedIdentityProjections = projections.identityProjections
-        self.cachedAutoFillDisplays = projections.autoFillDisplayInputs
+        self.cachedAutoFillDisplays = projections.autoFillDisplays
         self.cachedFolders = folders
         self.cachedRecentUse = localState.recentUse
         self.projectionRevision &+= 1
+
+        let activeCiphers = ciphers.filter { $0.deletedDate == nil && $0.archivedDate == nil }
+        return (activeCiphers, localState.recentUse)
     }
 
     /// Incrementally decrypts and updates a single personal cipher in the in-memory projections
@@ -390,7 +393,7 @@ public actor VaultSession {
         if let proj = projections.identityProjections.first {
             cachedIdentityProjections.append(proj)
         }
-        if let display = projections.autoFillDisplayInputs[response.id] {
+        if let display = projections.autoFillDisplays[response.id] {
             cachedAutoFillDisplays[response.id] = display
         } else {
             cachedAutoFillDisplays.removeValue(forKey: response.id)
@@ -509,17 +512,13 @@ public actor VaultSession {
     }
 
     func restartBackgroundSyncLoop() {
-        activeScope?.invalidate()
-        activeScope = nil
+        stopBackgroundSyncLoop()
         guard let accountID = unlockedAccountID else { return }
 
         let expectedGen = generation
-        let scope = UnlockedVaultScope(accountID: accountID, generation: expectedGen)
-        activeScope = scope
-
         // Lightweight `/api/accounts/revision-date` periodic check (only pulls `/api/sync` on change).
         if configuration.enableAutomaticBackgroundSync {
-            scope.attachPeriodicSync(Task { [weak self] in
+            periodicSyncTask = Task { [weak self] in
                 while !Task.isCancelled {
                     guard let self else { return }
                     let interval = await self.policy().syncIntervalSeconds
@@ -532,13 +531,15 @@ public actor VaultSession {
                     guard await self.isActiveGeneration(expectedGen, accountID: accountID) else { return }
                     _ = try? await self.sync(forceFullSync: false)
                 }
-            })
+            }
         }
     }
 
     func stopBackgroundSyncLoop() {
-        activeScope?.invalidate()
-        activeScope = nil
+        periodicSyncTask?.cancel()
+        periodicSyncTask = nil
+        backgroundDrainTask?.cancel()
+        backgroundDrainTask = nil
     }
 
     private func isActiveGeneration(_ expected: UInt64, accountID: String) -> Bool {
