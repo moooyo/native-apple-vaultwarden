@@ -259,6 +259,12 @@ extension VaultSession {
         let created: CipherResponse
         do {
             created = try await client.createCipher(request, accountID: account.id, generation: expectedGen)
+        } catch NetworkingError.offline {
+            return try await enqueueOfflineCipherCreate(
+                request: request,
+                accountID: account.id,
+                expectedGeneration: expectedGen
+            )
         } catch {
             throw VaultCoreError.map(error)
         }
@@ -338,6 +344,14 @@ extension VaultSession {
                 request: request,
                 accountID: account.id,
                 generation: expectedGen
+            )
+        } catch NetworkingError.offline {
+            return try await enqueueOfflineCipherUpdate(
+                id: id,
+                request: request,
+                existing: existing,
+                accountID: account.id,
+                expectedGeneration: expectedGen
             )
         } catch {
             throw VaultCoreError.map(error)

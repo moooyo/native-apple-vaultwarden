@@ -173,8 +173,8 @@ public final class BitwardenAPIClient: Sendable {
         }
     }
 
-    /// Executes an idempotent read with at most one bounded retry when the server responds
-    /// with HTTP 429 and a `Retry-After` delay within `maxRetryAfterBackoffSeconds`.
+    /// Executes an idempotent read with bounded retries on HTTP 429 (`Retry-After <= 5s`) and
+    /// transient homelab reverse-proxy gateway errors (`502`/`503`/`504`) using short backoff.
     /// Non-idempotent writes (`enabled: false`) never sleep or retry.
     func withBounded429Retry<T: Sendable>(
         enabled: Bool,
@@ -183,21 +183,29 @@ public final class BitwardenAPIClient: Sendable {
         guard enabled else {
             return try await operation()
         }
-        do {
-            return try await operation()
-        } catch NetworkingError.httpStatus(429, _, let delay?)
-            where delay >= 0 && delay <= Self.maxRetryAfterBackoffSeconds {
-            if delay > 0 {
-                do {
-                    try await Task.sleep(for: .seconds(delay))
-                } catch {
-                    throw NetworkingError.cancelled
+        let gatewayBackoffsMS: [UInt64] = [200, 500]
+        var gatewayAttempt = 0
+        var retried429 = false
+
+        while true {
+            do {
+                return try await operation()
+            } catch NetworkingError.httpStatus(429, _, let delay?)
+                where !retried429 && delay >= 0 && delay <= Self.maxRetryAfterBackoffSeconds {
+                retried429 = true
+                if delay > 0 {
+                    do { try await Task.sleep(for: .seconds(delay)) }
+                    catch { throw NetworkingError.cancelled }
                 }
+                if Task.isCancelled { throw NetworkingError.cancelled }
+            } catch NetworkingError.httpStatus(let code, _, _)
+                where (code == 502 || code == 503 || code == 504) && gatewayAttempt < gatewayBackoffsMS.count {
+                let backoff = gatewayBackoffsMS[gatewayAttempt]
+                gatewayAttempt += 1
+                do { try await Task.sleep(for: .milliseconds(backoff)) }
+                catch { throw NetworkingError.cancelled }
+                if Task.isCancelled { throw NetworkingError.cancelled }
             }
-            if Task.isCancelled {
-                throw NetworkingError.cancelled
-            }
-            return try await operation()
         }
     }
 
@@ -233,7 +241,7 @@ public final class BitwardenAPIClient: Sendable {
         #else
         request.setValue("desktop", forHTTPHeaderField: "Bitwarden-Client-Name")
         #endif
-        request.setValue("2025.12.0", forHTTPHeaderField: "Bitwarden-Client-Version")
+        request.setValue("2026.12.0", forHTTPHeaderField: "Bitwarden-Client-Version")
         if let contentType {
             request.setValue(contentType, forHTTPHeaderField: "Content-Type")
         }
@@ -421,6 +429,15 @@ public final class BitwardenAPIClient: Sendable {
         return nil
     }
 
+    private static let retryAfterDateLock = NSLock()
+    private static let retryAfterDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        return formatter
+    }()
+
     static func parseRetryAfter(from response: HTTPURLResponse) -> TimeInterval? {
         guard let raw = response.value(forHTTPHeaderField: "Retry-After")?.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty else {
@@ -432,11 +449,10 @@ public final class BitwardenAPIClient: Sendable {
             }
             return seconds
         }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
-        if let date = formatter.date(from: raw) {
+        retryAfterDateLock.lock()
+        let parsed = retryAfterDateFormatter.date(from: raw)
+        retryAfterDateLock.unlock()
+        if let date = parsed {
             return max(0, date.timeIntervalSinceNow)
         }
         return nil

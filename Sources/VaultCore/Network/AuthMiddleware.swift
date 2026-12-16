@@ -1,4 +1,5 @@
 import Foundation
+import os
 import VaultPrimitives
 
 /// Short-lived OAuth bearer access grant with a proactive renewal threshold.
@@ -44,109 +45,61 @@ public typealias TokenRefreshHandler = @Sendable (
     _ generation: UInt64
 ) async throws -> AccessGrant
 
-/// Authentication middleware providing generation fencing across lock/switch/logout boundaries,
-/// single-flight proactive token refresh coalescing concurrent callers, and single-flight 401 retry.
+/// Streamlined single-flight OAuth bearer middleware with generation fencing.
+///
+/// Uses a shared uncancelled `Task<AccessGrant, Error>` per account so cancelling an individual
+/// caller immediately throws `CancellationError` without aborting an in-flight single-use refresh
+/// token rotation.
 public actor AuthMiddleware {
-    private struct InFlightRefresh {
-        let id: UUID
-        let task: Task<Void, Never>
-        var waiters: [UUID: CheckedContinuation<AccessGrant, Error>]
-    }
-
     private struct AccountAuthState {
         var generation: UInt64
         var grant: AccessGrant?
-        var inFlightRefresh: InFlightRefresh?
-        var lastCompletedRefresh: (id: UUID, result: Result<AccessGrant, Error>)?
+        var inFlightRefresh: (id: UUID, task: Task<AccessGrant, Error>)?
     }
 
     private var grants: [String: AccountAuthState] = [:]
-    private var pendingWaiters: Set<UUID> = []
     private let nowProvider: @Sendable () -> ContinuousClock.Instant
 
     public init(now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }) {
         self.nowProvider = now
     }
 
-    deinit {
+    isolated deinit {
         for state in grants.values {
-            if let active = state.inFlightRefresh {
-                active.task.cancel()
-                for continuation in active.waiters.values {
-                    continuation.resume(throwing: NetworkingError.cancelled)
-                }
-            }
+            state.inFlightRefresh?.task.cancel()
         }
     }
 
-    /// Registers a session generation for `accountID` without an initial grant.
-    /// Idempotent when `accountID` already holds the same generation.
     public func registerSession(accountID: String, generation: UInt64) {
         if let existing = grants[accountID] {
-            if existing.generation == generation {
-                return
-            }
-            let oldInFlight = existing.inFlightRefresh
-            grants[accountID] = AccountAuthState(generation: generation, grant: nil, inFlightRefresh: nil)
-            if let oldInFlight {
-                oldInFlight.task.cancel()
-                for continuation in oldInFlight.waiters.values {
-                    continuation.resume(throwing: NetworkingError.accessTokenUnavailable)
-                }
-            }
-            return
+            if existing.generation == generation { return }
+            existing.inFlightRefresh?.task.cancel()
         }
         grants[accountID] = AccountAuthState(generation: generation, grant: nil, inFlightRefresh: nil)
     }
 
-    /// Installs an access grant bound to `generation`.
     public func installGrant(
         accountID: String,
         generation: UInt64,
         grant: AccessGrant
     ) {
-        let existing = grants[accountID]
-        let sameGeneration = existing?.generation == generation
-        let oldInFlight = existing?.inFlightRefresh
-
-        grants[accountID] = AccountAuthState(
-            generation: generation,
-            grant: grant,
-            inFlightRefresh: nil
-        )
-
-        if let oldInFlight {
-            oldInFlight.task.cancel()
-            for continuation in oldInFlight.waiters.values {
-                if sameGeneration {
-                    continuation.resume(returning: grant)
-                } else {
-                    continuation.resume(throwing: NetworkingError.accessTokenUnavailable)
-                }
-            }
+        if let existing = grants[accountID], existing.generation != generation {
+            existing.inFlightRefresh?.task.cancel()
+        } else {
+            grants[accountID]?.inFlightRefresh?.task.cancel()
         }
+        grants[accountID] = AccountAuthState(generation: generation, grant: grant, inFlightRefresh: nil)
     }
 
     public func revoke(accountID: String) {
-        if let existing = grants.removeValue(forKey: accountID),
-           let active = existing.inFlightRefresh {
-            active.task.cancel()
-            for continuation in active.waiters.values {
-                continuation.resume(throwing: NetworkingError.accessTokenUnavailable)
-            }
-        }
+        grants.removeValue(forKey: accountID)?.inFlightRefresh?.task.cancel()
     }
 
     public func revokeAll() {
         let existing = grants
         grants.removeAll()
         for state in existing.values {
-            if let active = state.inFlightRefresh {
-                active.task.cancel()
-                for continuation in active.waiters.values {
-                    continuation.resume(throwing: NetworkingError.accessTokenUnavailable)
-                }
-            }
+            state.inFlightRefresh?.task.cancel()
         }
     }
 
@@ -167,169 +120,88 @@ public actor AuthMiddleware {
         }
 
         let now = nowProvider()
-        if !forceRefresh,
-           let grant = state.grant,
-           !grant.needsRenewal(at: now) {
+        if !forceRefresh, let grant = state.grant, !grant.needsRenewal(at: now) {
             return grant.token
         }
 
-        let refreshID: UUID
+        let refreshTask: Task<AccessGrant, Error>
         if let existing = state.inFlightRefresh {
-            refreshID = existing.id
+            refreshTask = existing.task
         } else {
-            let newID = UUID()
-            let task = Task<Void, Never> { [weak self] in
+            let refreshID = UUID()
+            // Unstructured task deliberately survives individual waiter cancellation so
+            // single-use rotated refresh tokens are always persisted cleanly.
+            let task = Task<AccessGrant, Error> { [weak self] in
                 do {
-                    let grant = try await refreshHandler(accountID, generation)
-                    await self?.completeRefresh(
+                    let fresh = try await refreshHandler(accountID, generation)
+                    await self?.finishRefresh(
                         accountID: accountID,
-                        refreshID: newID,
+                        refreshID: refreshID,
                         expectedGeneration: generation,
-                        result: .success(grant)
+                        result: .success(fresh)
                     )
+                    return fresh
                 } catch {
-                    await self?.completeRefresh(
+                    await self?.finishRefresh(
                         accountID: accountID,
-                        refreshID: newID,
+                        refreshID: refreshID,
                         expectedGeneration: generation,
                         result: .failure(error)
                     )
+                    throw error
                 }
             }
-            state.inFlightRefresh = InFlightRefresh(id: newID, task: task, waiters: [:])
+            state.inFlightRefresh = (refreshID, task)
             grants[accountID] = state
-            refreshID = newID
+            refreshTask = task
         }
 
-        let waiterID = UUID()
-        pendingWaiters.insert(waiterID)
-
-        let refreshedGrant: AccessGrant = try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                self.attachWaiter(
-                    accountID: accountID,
-                    refreshID: refreshID,
-                    expectedGeneration: generation,
-                    waiterID: waiterID,
-                    continuation: continuation
-                )
+        let refreshedGrant: AccessGrant
+        do {
+            refreshedGrant = try await awaitCancellably(refreshTask)
+        } catch is CancellationError {
+            // If `installGrant` replaced the refresh for the same generation, return the newer grant.
+            if !Task.isCancelled,
+               let current = grants[accountID],
+               current.generation == generation,
+               let installed = current.grant,
+               !installed.isExpired(at: nowProvider()) {
+                return installed.token
             }
-        } onCancel: {
-            Task { [weak self] in
-                await self?.cancelWaiter(
-                    accountID: accountID,
-                    refreshID: refreshID,
-                    waiterID: waiterID
-                )
+            if !Task.isCancelled {
+                throw NetworkingError.accessTokenUnavailable
             }
+            throw CancellationError()
         }
 
+        // Re-check generation fencing after suspension.
         guard let current = grants[accountID], current.generation == generation else {
             throw NetworkingError.accessTokenUnavailable
         }
-        return current.grant?.token ?? refreshedGrant.token
+        return (current.grant ?? refreshedGrant).token
     }
 
-    private func attachWaiter(
-        accountID: String,
-        refreshID: UUID,
-        expectedGeneration: UInt64,
-        waiterID: UUID,
-        continuation: CheckedContinuation<AccessGrant, Error>
-    ) {
-        let wasPending = pendingWaiters.remove(waiterID) != nil
-        guard wasPending, !Task.isCancelled else {
-            continuation.resume(throwing: CancellationError())
-            return
-        }
-
-        guard var current = grants[accountID], current.generation == expectedGeneration else {
-            continuation.resume(throwing: NetworkingError.accessTokenUnavailable)
-            return
-        }
-
-        if var active = current.inFlightRefresh, active.id == refreshID {
-            active.waiters[waiterID] = continuation
-            current.inFlightRefresh = active
-            grants[accountID] = current
-            return
-        }
-
-        if let completed = current.lastCompletedRefresh, completed.id == refreshID {
-            continuation.resume(with: completed.result)
-            return
-        }
-
-        if let grant = current.grant, !grant.isExpired(at: nowProvider()) {
-            continuation.resume(returning: grant)
-        } else {
-            continuation.resume(throwing: NetworkingError.accessTokenUnavailable)
-        }
-    }
-
-    private func cancelWaiter(
-        accountID: String,
-        refreshID: UUID,
-        waiterID: UUID
-    ) {
-        if pendingWaiters.remove(waiterID) != nil {
-            return
-        }
-        guard var current = grants[accountID],
-              var active = current.inFlightRefresh,
-              active.id == refreshID,
-              let continuation = active.waiters.removeValue(forKey: waiterID) else {
-            return
-        }
-
-        // Keep `active.task` running even when the last waiter cancels so rotated single-use
-        // Vaultwarden refresh tokens are persisted cleanly instead of bricking the session.
-        current.inFlightRefresh = active
-        grants[accountID] = current
-        continuation.resume(throwing: CancellationError())
-    }
-
-    private func completeRefresh(
+    private func finishRefresh(
         accountID: String,
         refreshID: UUID,
         expectedGeneration: UInt64,
         result: Result<AccessGrant, Error>
     ) {
-        guard var current = grants[accountID],
-              let active = current.inFlightRefresh,
-              active.id == refreshID else {
+        guard var state = grants[accountID],
+              state.generation == expectedGeneration,
+              state.inFlightRefresh?.id == refreshID else {
             return
         }
-
-        current.inFlightRefresh = nil
-
+        state.inFlightRefresh = nil
         switch result {
-        case .success(let refreshedGrant):
-            guard current.generation == expectedGeneration else {
-                grants[accountID] = current
-                for continuation in active.waiters.values {
-                    continuation.resume(throwing: NetworkingError.accessTokenUnavailable)
-                }
-                return
-            }
-            current.grant = refreshedGrant
-            current.lastCompletedRefresh = (refreshID, .success(refreshedGrant))
-            grants[accountID] = current
-            for continuation in active.waiters.values {
-                continuation.resume(returning: refreshedGrant)
-            }
-
-        case .failure(let error):
-            let mappedError: Error = (error is CancellationError) ? NetworkingError.cancelled : error
-            if let existingGrant = current.grant, existingGrant.needsRenewal(at: nowProvider()) {
-                current.grant = nil
-            }
-            current.lastCompletedRefresh = (refreshID, .failure(mappedError))
-            grants[accountID] = current
-            for continuation in active.waiters.values {
-                continuation.resume(throwing: mappedError)
+        case .success(let grant):
+            state.grant = grant
+        case .failure:
+            if let existing = state.grant, existing.needsRenewal(at: nowProvider()) {
+                state.grant = nil
             }
         }
+        grants[accountID] = state
     }
 
     public func executeAuthenticated<T: Sendable>(
@@ -373,6 +245,59 @@ public actor AuthMiddleware {
             }
 
             return try await operation(nextBearer)
+        }
+    }
+
+    private struct WaiterState<T: Sendable> {
+        var continuation: CheckedContinuation<T, Error>?
+        var earlyResult: Result<T, Error>?
+        var finished = false
+    }
+
+    /// Awaits `sharedTask` while immediately waking with `CancellationError` if *this* caller
+    /// is cancelled — WITHOUT cancelling `sharedTask` itself or waiting for it to finish.
+    private nonisolated func awaitCancellably<T: Sendable>(_ sharedTask: Task<T, Error>) async throws -> T {
+        try Task.checkCancellation()
+        let state = OSAllocatedUnfairLock<WaiterState<T>>(initialState: WaiterState())
+
+        @Sendable func deliver(_ result: Result<T, Error>) {
+            let continuation: CheckedContinuation<T, Error>? = state.withLock { st in
+                guard !st.finished else { return nil }
+                st.finished = true
+                if let cont = st.continuation {
+                    st.continuation = nil
+                    return cont
+                }
+                st.earlyResult = result
+                return nil
+            }
+            continuation?.resume(with: result)
+        }
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let early: Result<T, Error>? = state.withLock { st in
+                    if let existing = st.earlyResult {
+                        st.earlyResult = nil
+                        return existing
+                    }
+                    st.continuation = continuation
+                    return nil
+                }
+                if let early {
+                    continuation.resume(with: early)
+                    return
+                }
+                Task {
+                    do {
+                        deliver(.success(try await sharedTask.value))
+                    } catch {
+                        deliver(.failure(error))
+                    }
+                }
+            }
+        } onCancel: {
+            deliver(.failure(CancellationError()))
         }
     }
 }

@@ -510,6 +510,89 @@ struct ServerEnvironmentAndTransportTests {
         )!
         #expect(BitwardenAPIClient.parseRetryAfter(from: validResponse) == 2.5)
     }
+
+    @Test("SignalRProtocol parses multi-frame Vaultwarden push notifications, pings, and close frames")
+    func signalRProtocolFrameParsing() {
+        let raw = [
+            "{}",
+            #"{"type":6}"#,
+            #"{"type":1,"target":"ReceiveMessage","arguments":[{"type":0,"payload":{"id":"cipher-42"}}]}"#,
+            #"{"type":1,"target":"ReceiveMessage","arguments":[{"type":2,"payload":{"Id":"cipher-del"}}]}"#,
+            #"{"type":1,"target":"ReceiveMessage","arguments":[{"type":4}]}"#,
+            #"{"type":1,"target":"ReceiveMessage","arguments":[{"type":11}]}"#,
+            #"{"type":7,"error":"token expired"}"#,
+        ].joined(separator: "\u{1e}") + "\u{1e}"
+
+        let frames = SignalRProtocol.parseFrames(from: raw)
+        #expect(frames == [
+            .ignored,
+            .ping,
+            .push(.syncCipherUpdate(cipherID: "cipher-42")),
+            .push(.syncCipherDelete(cipherID: "cipher-del")),
+            .push(.syncVault),
+            .push(.logOut),
+            .close(error: "token expired"),
+        ])
+    }
+
+    @Test("ServerEnvironment builds SignalR WebSocket URLs and honors homelab allowedExternalHosts")
+    func homelabWebSocketURLAndExternalHostAllowlist() throws {
+        let env = try ServerEnvironment(
+            baseURL: URL(string: "https://vault.home.lan")!,
+            allowedExternalHosts: ["s3.home.lan"]
+        )
+        let wsURL = try env.notificationsWebSocketURL(accessToken: "jwt-123")
+        #expect(wsURL.absoluteString == "wss://vault.home.lan/notifications/hub?access_token=jwt-123")
+
+        let allowedMinio = URL(string: "https://s3.home.lan/attachments/a1")!
+        #expect(try env.validateExternalURL(allowedMinio) == allowedMinio)
+
+        let unwhitelisted = URL(string: "https://other.home.lan/attachments/a1")!
+        #expect(throws: NetworkingError.invalidServerURL) {
+            _ = try env.validateExternalURL(unwhitelisted)
+        }
+    }
+
+    @Test("BitwardenAPIClient retries idempotent GET on transient HTTP 503 with backoff and reports download progress")
+    func transient503RetryAndChunkedDownloadProgress() async throws {
+        let host = TestFixtures.uniqueHost()
+        defer { StubURLProtocol.unregister(host: host) }
+
+        let attempts = OSAllocatedUnfairLock<Int>(initialState: 0)
+        StubURLProtocol.register(host: host) { request, _ in
+            if request.url?.path == "/api/accounts/revision-date" {
+                let n = attempts.withLock { c -> Int in c += 1; return c }
+                if n == 1 {
+                    return .response(statusCode: 503, body: Data("restarting".utf8))
+                }
+                return .response(statusCode: 200, body: Data(#""2026-12-17T00:00:00Z""#.utf8))
+            }
+            return .response(statusCode: 200, headers: ["Content-Length": "4096"], body: Data(repeating: 0x5A, count: 4096))
+        }
+
+        let env = try ServerEnvironment(baseURL: URL(string: "https://\(host)")!)
+        let transport = HTTPTransport(environment: env, baseConfiguration: StubURLProtocol.makeStubSessionConfiguration())
+        let middleware = AuthMiddleware()
+        await middleware.installGrant(accountID: "acct-503", generation: 1, grant: AccessGrant(token: "tok", expiresIn: 300))
+        let client = BitwardenAPIClient(environment: env, transport: transport, authMiddleware: middleware)
+
+        let rev = try await client.revisionDate(accountID: "acct-503", generation: 1)
+        #expect(rev.revisionDate != nil)
+        #expect(attempts.withLock { $0 } == 2)
+
+        let dest = FileManager.default.temporaryDirectory.appendingPathComponent("ov-prog-\(UUID().uuidString).bin")
+        FileManager.default.createFile(atPath: dest.path, contents: nil)
+        defer { try? FileManager.default.removeItem(at: dest) }
+        let lastReceived = OSAllocatedUnfairLock<Int64>(initialState: 0)
+        _ = try await transport.downloadToFile(
+            URLRequest(url: URL(string: "https://\(host)/blob")!),
+            destinationURL: dest,
+            maximumResponseBytes: 10_000,
+            onProgress: { received, _ in lastReceived.withLock { $0 = received } }
+        )
+        #expect(lastReceived.withLock { $0 } == 4096)
+        #expect(try Data(contentsOf: dest).count == 4096)
+    }
 }
 
 private final class DummyAuthChallengeSender: NSObject, URLAuthenticationChallengeSender {

@@ -86,8 +86,10 @@ public actor VaultSession {
     var suppressDerivedProjectionRefresh: Bool = false
 
     private var apiClients: [String: BitwardenAPIClient] = [:]
+    private var apiClientEpochs: [String: UInt64] = [:]
     private var eventContinuations: [UUID: AsyncStream<VaultEvent>.Continuation] = [:]
-    private var backgroundSyncTask: Task<Void, Never>?
+    var activeScope: UnlockedVaultScope?
+    var inFlightInboxDrain: Task<Int, Error>?
 
     public init(
         fileStore: VaultSQLiteStore,
@@ -115,7 +117,8 @@ public actor VaultSession {
     }
 
     deinit {
-        backgroundSyncTask?.cancel()
+        activeScope?.invalidate()
+        inFlightInboxDrain?.cancel()
         for client in apiClients.values {
             client.invalidateAndCancel()
         }
@@ -297,12 +300,15 @@ public actor VaultSession {
     // MARK: - Internal Helpers
 
     func requireUnlockedAccount() async throws -> (account: StoredAccount, generation: UInt64) {
+        let expectedGen = generation
         guard let accountID = unlockedAccountID,
               await keyring.isUnlocked(accountID: accountID),
-              let account = try await fileStore.account(id: accountID) else {
+              let account = try await fileStore.account(id: accountID),
+              generation == expectedGen,
+              unlockedAccountID == accountID else {
             throw VaultCoreError.locked
         }
-        return (account, generation)
+        return (account, expectedGen)
     }
 
     func requireGeneration(_ expected: UInt64, accountID: String) throws {
@@ -457,7 +463,11 @@ public actor VaultSession {
         if let existing = apiClients[account.id] {
             return existing
         }
+        let startEpoch = apiClientEpochs[account.id] ?? 0
         let secrets = try? await sessionTokenStore.homelabSecrets(accountID: account.id)
+        if let existing = apiClients[account.id] {
+            return existing
+        }
         guard let baseURL = URL(string: account.serverURL) else {
             throw VaultCoreError.invalidInput("Stored server URL is invalid.")
         }
@@ -481,11 +491,14 @@ public actor VaultSession {
                 return try await self.refreshAccessToken(accountID: accountID, generation: gen)
             }
         )
-        apiClients[account.id] = client
+        if (apiClientEpochs[account.id] ?? 0) == startEpoch {
+            apiClients[account.id] = client
+        }
         return client
     }
 
     func invalidateAPIClient(accountID: String) {
+        apiClientEpochs[accountID, default: 0] &+= 1
         if let existing = apiClients.removeValue(forKey: accountID) {
             existing.invalidateAndCancel()
         }
@@ -526,14 +539,18 @@ public actor VaultSession {
     }
 
     func restartBackgroundSyncLoop() {
-        backgroundSyncTask?.cancel()
-        backgroundSyncTask = nil
+        activeScope?.invalidate()
+        activeScope = nil
         guard configuration.enableAutomaticBackgroundSync,
               let accountID = unlockedAccountID else {
             return
         }
         let expectedGen = generation
-        backgroundSyncTask = Task { [weak self] in
+        let scope = UnlockedVaultScope(accountID: accountID, generation: expectedGen)
+        activeScope = scope
+
+        // 1. Periodic reconciliation sync loop.
+        scope.attachPeriodicSync(Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
                 let interval = await self.policy().syncIntervalSeconds
@@ -543,16 +560,79 @@ public actor VaultSession {
                     return
                 }
                 guard !Task.isCancelled else { return }
-                let stillSame = await self.isActiveGeneration(expectedGen, accountID: accountID)
-                guard stillSame else { return }
+                guard await self.isActiveGeneration(expectedGen, accountID: accountID) else { return }
                 _ = try? await self.sync(forceFullSync: false)
             }
+        })
+
+        // 2. Real-time SignalR WebSocket push listener (`/notifications/hub`).
+        Task { [weak self, weak scope] in
+            guard let self, let scope,
+                  await self.isActiveGeneration(expectedGen, accountID: accountID),
+                  let account = try? await self.fileStore.account(id: accountID),
+                  let client = try? await self.apiClient(for: account) else {
+                return
+            }
+            let notifications = VaultNotificationsClient(
+                environment: client.environment,
+                transport: client.transport
+            )
+            let wsTask = Task { [weak self] in
+                await notifications.run(
+                    tokenProvider: { [weak self] in
+                        guard let self else { throw NetworkingError.accessTokenUnavailable }
+                        return try await self.authMiddleware.validBearer(
+                            accountID: accountID,
+                            generation: expectedGen,
+                            refreshHandler: { [weak self] acct, gen in
+                                guard let self else { throw NetworkingError.accessTokenUnavailable }
+                                return try await self.refreshAccessToken(accountID: acct, generation: gen)
+                            }
+                        )
+                    },
+                    onEvent: { [weak self] event in
+                        await self?.handlePushEvent(event, accountID: accountID, expectedGeneration: expectedGen)
+                    }
+                )
+            }
+            await self.attachNotificationsToScope(scope, client: notifications, task: wsTask)
         }
+
+        // 3. `NWPathMonitor` connectivity watcher: auto-drain offline outbox & sync on reconnect.
+        scope.attachConnectivity(Task { [weak self] in
+            var wasOffline = false
+            for await isOnline in NetworkPathWatcher.connectivityChanges() {
+                guard !Task.isCancelled else { return }
+                if !isOnline {
+                    wasOffline = true
+                    continue
+                }
+                guard wasOffline, let self else { continue }
+                wasOffline = false
+                guard await self.isActiveGeneration(expectedGen, accountID: accountID) else { return }
+                _ = try? await self.drainOutbox()
+                _ = try? await self.drainAutoFillInbox()
+                _ = try? await self.sync(forceFullSync: false)
+            }
+        })
+    }
+
+    private func attachNotificationsToScope(
+        _ scope: UnlockedVaultScope,
+        client: VaultNotificationsClient,
+        task: Task<Void, Never>
+    ) {
+        guard activeScope === scope else {
+            task.cancel()
+            Task { await client.stop() }
+            return
+        }
+        scope.attachNotifications(client: client, task: task)
     }
 
     func stopBackgroundSyncLoop() {
-        backgroundSyncTask?.cancel()
-        backgroundSyncTask = nil
+        activeScope?.invalidate()
+        activeScope = nil
     }
 
     private func isActiveGeneration(_ expected: UInt64, accountID: String) -> Bool {
