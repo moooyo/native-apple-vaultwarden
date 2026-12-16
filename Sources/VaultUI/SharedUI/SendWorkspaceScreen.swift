@@ -2,17 +2,12 @@ import SwiftUI
 import VaultCore
 import VaultPrimitives
 
-/// Bitwarden Send workspace supporting All/Text/File filtering, search, creation/editing
-/// of text and file Sends via `PlatformBridge`, JIT share link/text/notes reveal & copy,
-/// password removal, and confirmed deletion.
+/// Unified cross-platform Bitwarden Send workspace (list, detail, text/file create & edit).
 public struct SendWorkspaceScreen: View {
     @Environment(\.platformBridge) private var platformBridge
     @Environment(\.scenePhase) private var scenePhase
-    #if os(macOS)
-    @Environment(\.controlActiveState) private var controlActiveState
-    #else
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    #endif
+    @Environment(\.locale) private var locale
+    @Environment(\.vaultToastCoordinator) private var toastCoordinator
 
     private let viewModel: SendWorkspaceViewModel
     private let accountID: String
@@ -20,21 +15,11 @@ public struct SendWorkspaceScreen: View {
     private let clipboardLifetime: TimeInterval?
     private let createTrigger: Int
 
-    @State private var selectedSend: SendSummary?
-    @State private var activeSplitSendID: String?
-    @State private var availableWidth: CGFloat = 0
-    @State private var isPresentingCreateSheet = false
-    @State private var lastHandledCreateTrigger: Int = 0
+    @State private var selectedSendID: String?
+    @State private var isPresentingCreate = false
     @State private var editingDraft: PlaintextSend?
-    @State private var lifecycleEpoch: UInt64 = 0
     @State private var pendingDeleteSend: SendSummary?
-    @State private var copiedSendID: String?
-    @State private var copyHapticTrigger = 0
-    @State private var filterHapticTrigger = 0
-    @State private var deleteWarningHapticTrigger = 0
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var contrast
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @State private var lastCreateTrigger = 0
 
     public init(
         viewModel: SendWorkspaceViewModel,
@@ -50,856 +35,438 @@ public struct SendWorkspaceScreen: View {
         self.createTrigger = createTrigger
     }
 
-    private var usesSplitLayout: Bool {
-        #if os(macOS)
-        return true
-        #else
-        let minSplitWidth: CGFloat = dynamicTypeSize.isAccessibilitySize ? 960 : 680
-        let meetsWidth = availableWidth == 0
-            ? !dynamicTypeSize.isAccessibilitySize
-            : availableWidth >= minSplitWidth
-        return horizontalSizeClass == .regular && meetsWidth
-        #endif
-    }
-
-    private var activeInspectedSendID: String? {
-        if usesSplitLayout {
-            return viewModel.filteredSends.first(where: { $0.id == activeSplitSendID })?.id
-                ?? viewModel.filteredSends.first?.id
-        }
-        return selectedSend?.id
-    }
-
     public var body: some View {
         @Bindable var viewModel = viewModel
+        let sends = viewModel.filteredSends
 
         Group {
-            if usesSplitLayout {
-                HStack(spacing: 0) {
-                    #if os(macOS)
-                    sendListColumn(viewModel: viewModel)
-                        .frame(minWidth: 280, idealWidth: 320, maxWidth: 380)
-
-                    Divider()
-                    #else
-                    sendListColumn(viewModel: viewModel)
-                        .frame(minWidth: 280, idealWidth: 320, maxWidth: 360)
-
-                    VaultTokens.Colors.separator.opacity(0.45)
-                        .frame(width: 0.5)
-                        .ignoresSafeArea(.container, edges: .vertical)
-                    #endif
-
-                    if let activeSend = viewModel.filteredSends.first(where: { $0.id == activeSplitSendID })
-                        ?? viewModel.filteredSends.first {
-                        let matchingDetail = viewModel.selectedDetail?.id == activeSend.id ? viewModel.selectedDetail : nil
-                        let revealed = viewModel.selectedDetail?.id == activeSend.id ? viewModel.revealedSecrets : [:]
-                        SendDetailContent(
-                            send: activeSend,
-                            detail: matchingDetail,
-                            revealedSecrets: revealed,
-                            isSubmitting: viewModel.isSubmitting,
-                            onRevealSecret: { field in
-                                Task {
-                                    _ = try? await viewModel.revealSecret(
-                                        sendID: activeSend.id,
-                                        field: field
-                                    )
-                                }
-                            },
-                            onHideSecret: { field in
-                                viewModel.hideSecret(field: field)
-                            },
-                            onCopySecret: { field in
-                                copySendSecret(sendID: activeSend.id, field: field, markRowCopied: false)
-                            },
-                            onEdit: {
-                                openEditSheet(sendID: activeSend.id)
-                            },
-                            onRemovePassword: {
-                                Task {
-                                    if let updated = try? await viewModel.removePassword(
-                                        sendID: activeSend.id
-                                    ) {
-                                        activeSplitSendID = updated.id
-                                    }
-                                }
-                            },
-                            onDelete: {
-                                pendingDeleteSend = activeSend
-                            }
-                        )
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else {
-                        ContentUnavailableView {
-                            Label {
-                                Text("Select a Send", bundle: .module)
-                            } icon: {
-                                Image(systemName: "paperplane")
-                            }
-                        } description: {
-                            Text("Choose a Send to inspect its link and settings.", bundle: .module)
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
+            if viewModel.isLoading && viewModel.sends.isEmpty {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let error = viewModel.errorMessage, sends.isEmpty {
+                ErrorBannerView(message: error) { Task { await viewModel.load() } }
+                    .frame(maxWidth: 440)
+                    .padding(VaultTokens.Spacing.lg)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if sends.isEmpty {
+                ContentUnavailableView {
+                    Label { Text("No Sends", bundle: .module) } icon: { Image(systemName: "paperplane") }
+                } description: {
+                    Text("Share encrypted text or files with an expiration date and optional password.", bundle: .module)
+                } actions: {
+                    Button { isPresentingCreate = true } label: { Text("New Send", bundle: .module) }
+                        .buttonStyle(.borderedProminent)
                 }
             } else {
-                sendListColumn(viewModel: viewModel)
+                #if os(macOS)
+                HStack(spacing: 0) {
+                    sendList(sends: sends, viewModel: viewModel)
+                        .frame(minWidth: 260, idealWidth: 310, maxWidth: 360)
+                    Divider()
+                    if let selected = sends.first(where: { $0.id == selectedSendID }) ?? sends.first {
+                        sendDetailPane(send: selected)
+                    }
+                }
+                #else
+                List(sends) { send in
+                    NavigationLink {
+                        sendDetailPane(send: send)
+                    } label: {
+                        sendRow(send: send)
+                    }
+                }
+                .listStyle(.insetGrouped)
+                #endif
             }
         }
         .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
-        #if !os(macOS)
-        .onGeometryChange(for: CGFloat.self) { proxy in
-            proxy.size.width
-        } action: { newWidth in
-            availableWidth = newWidth
-        }
-        .onChange(of: usesSplitLayout) { _, isSplit in
-            if isSplit, let openSend = selectedSend {
-                activeSplitSendID = openSend.id
-                selectedSend = nil
-            }
-        }
-        #endif
-        #if os(macOS)
-        .searchable(
-            text: $viewModel.searchQuery,
-            prompt: Text("Search Sends", bundle: .module)
-        )
-        #endif
         .navigationTitle(Text("Send", bundle: .module))
+        .searchable(text: $viewModel.searchQuery, prompt: Text("Search Sends", bundle: .module))
         .toolbar {
+            ToolbarItem(placement: .automatic) {
+                Picker(selection: $viewModel.filter) {
+                    ForEach(SendFilter.allCases, id: \.self) { f in f.labelText.tag(f) }
+                } label: { Text("Filter", bundle: .module) }
+                .pickerStyle(.segmented)
+            }
             ToolbarItem(placement: .primaryAction) {
-                Button {
-                    isPresentingCreateSheet = true
-                } label: {
-                    Label {
-                        Text("New Send", bundle: .module)
-                    } icon: {
-                        Image(systemName: "plus")
-                    }
+                Button { isPresentingCreate = true } label: {
+                    Label { Text("New Send", bundle: .module) } icon: { Image(systemName: "plus") }
                 }
             }
         }
         .task(id: accountID) {
             await viewModel.load()
-            if activeSplitSendID == nil {
-                activeSplitSendID = viewModel.filteredSends.first?.id
-            }
-        }
-        .task(id: activeInspectedSendID) {
-            viewModel.hideAllSecrets()
-            guard let sendID = activeInspectedSendID else { return }
-            await viewModel.loadDetail(sendID: sendID)
-        }
-        .onChange(of: scenePhase) { _, phase in
-            if phase != .active {
-                lifecycleEpoch &+= 1
-                editingDraft = nil
-                viewModel.hideAllSecrets()
-            }
-        }
-        .onChange(of: accountID) { _, _ in
-            lifecycleEpoch &+= 1
-            editingDraft = nil
-            viewModel.hideAllSecrets()
-        }
-        .onDisappear {
-            lifecycleEpoch &+= 1
-            editingDraft = nil
-            viewModel.hideAllSecrets()
-        }
-        .onAppear {
-            if createTrigger > lastHandledCreateTrigger {
-                lastHandledCreateTrigger = createTrigger
-                isPresentingCreateSheet = true
-            }
+            if selectedSendID == nil { selectedSendID = viewModel.sends.first?.id }
         }
         .onChange(of: createTrigger) { _, newValue in
-            if newValue > lastHandledCreateTrigger {
-                lastHandledCreateTrigger = newValue
-                isPresentingCreateSheet = true
+            if newValue != lastCreateTrigger {
+                lastCreateTrigger = newValue
+                isPresentingCreate = true
             }
         }
-        .sheet(
-            isPresented: $isPresentingCreateSheet,
-            onDismiss: {
-                platformBridge.cleanupStagedSendFile(at: nil)
-            }
-        ) {
+        .onChange(of: scenePhase) { _, phase in if phase != .active { viewModel.hideAllSecrets() } }
+        .sheet(isPresented: $isPresentingCreate) {
             SendEditorSheet(
+                mode: .create,
                 viewModel: viewModel,
-                accountID: accountID,
-                serverBaseURL: serverBaseURL,
-                clipboardLifetime: clipboardLifetime,
-                existing: nil,
-                onDismiss: { isPresentingCreateSheet = false }
+                onDone: { created in
+                    selectedSendID = created.id
+                    isPresentingCreate = false
+                },
+                onCancel: { isPresentingCreate = false }
             )
-            #if os(iOS)
-            .presentationSizing(.form)
-            #else
-            .frame(width: 600, height: 616)
-            #endif
         }
         .sheet(item: $editingDraft) { draft in
             SendEditorSheet(
+                mode: .edit(draft),
                 viewModel: viewModel,
-                accountID: accountID,
-                serverBaseURL: serverBaseURL,
-                clipboardLifetime: clipboardLifetime,
-                existing: draft,
-                onDismiss: { editingDraft = nil }
+                onDone: { updated in
+                    selectedSendID = updated.id
+                    editingDraft = nil
+                },
+                onCancel: { editingDraft = nil }
             )
-            #if os(iOS)
-            .presentationSizing(.form)
-            #else
-            .frame(width: 600, height: 616)
-            #endif
         }
-        .sheet(
-            item: $selectedSend,
-            onDismiss: {
-                viewModel.hideAllSecrets()
-            }
-        ) { send in
-            let latestSummary = viewModel.sends.first(where: { $0.id == send.id }) ?? send
-            let matchingDetail = viewModel.selectedDetail?.id == latestSummary.id ? viewModel.selectedDetail : nil
-            let revealed = viewModel.selectedDetail?.id == latestSummary.id ? viewModel.revealedSecrets : [:]
-            SendDetailSheet(
-                send: latestSummary,
-                detail: matchingDetail,
-                revealedSecrets: revealed,
-                isSubmitting: viewModel.isSubmitting,
-                onRevealSecret: { field in
+        .confirmationDialog(
+            Text("Delete Send?", bundle: .module),
+            isPresented: Binding(get: { pendingDeleteSend != nil }, set: { if !$0 { pendingDeleteSend = nil } }),
+            titleVisibility: .visible
+        ) {
+            if let target = pendingDeleteSend {
+                Button(role: .destructive) {
                     Task {
-                        _ = try? await viewModel.revealSecret(
-                            sendID: latestSummary.id,
-                            field: field
-                        )
+                        try? await viewModel.deleteSend(sendID: target.id)
+                        if selectedSendID == target.id { selectedSendID = viewModel.sends.first?.id }
                     }
-                },
-                onHideSecret: { field in
-                    viewModel.hideSecret(field: field)
-                },
-                onCopySecret: { field in
-                    copySendSecret(sendID: latestSummary.id, field: field, markRowCopied: false)
-                },
-                onEdit: {
-                    let editID = latestSummary.id
-                    selectedSend = nil
-                    openEditSheet(sendID: editID)
-                },
-                onRemovePassword: {
-                    Task {
-                        if let updated = try? await viewModel.removePassword(
-                            sendID: latestSummary.id
-                        ) {
-                            selectedSend = updated
+                } label: { Text("Delete", bundle: .module) }
+            }
+            Button(role: .cancel) {} label: { Text("Cancel", bundle: .module) }
+        }
+    }
+
+    private func sendList(sends: [SendSummary], viewModel: SendWorkspaceViewModel) -> some View {
+        List(sends, selection: $selectedSendID) { send in
+            sendRow(send: send)
+                .tag(send.id)
+                .contextMenu {
+                    Button { copyShareLink(sendID: send.id) } label: {
+                        Label { Text("Copy Share Link", bundle: .module) } icon: { Image(systemName: "link") }
+                    }
+                    Button { beginEdit(sendID: send.id) } label: {
+                        Label { Text("Edit", bundle: .module) } icon: { Image(systemName: "pencil") }
+                    }
+                    Button(role: .destructive) { pendingDeleteSend = send } label: {
+                        Label { Text("Delete", bundle: .module) } icon: { Image(systemName: "trash") }
+                    }
+                }
+        }
+        .listStyle(.inset)
+    }
+
+    private func sendRow(send: SendSummary) -> some View {
+        HStack(spacing: VaultTokens.Spacing.md) {
+            ItemTileBadge(symbolName: send.type.symbolName, accentColor: send.type.accentColor, size: 36)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(send.name).font(VaultTokens.Typography.headline).lineLimit(1)
+                HStack(spacing: 6) {
+                    send.type.labelText.font(VaultTokens.Typography.caption).foregroundStyle(.secondary)
+                    if send.disabled {
+                        StatusPillBadge(text: Text("Disabled", bundle: .module), tint: .orange)
+                    }
+                    if send.hasPassword {
+                        Image(systemName: "lock.fill").font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            Spacer()
+        }
+    }
+
+    private func sendDetailPane(send: SendSummary) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: VaultTokens.Spacing.lg) {
+                HStack(spacing: VaultTokens.Spacing.md) {
+                    ItemTileBadge(symbolName: send.type.symbolName, accentColor: send.type.accentColor, size: 48)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(send.name).font(.title2.weight(.bold))
+                        HStack(spacing: 8) {
+                            send.type.labelText.font(VaultTokens.Typography.footnote).foregroundStyle(.secondary)
+                            Text("· Views: \(send.accessCount)", bundle: .module)
+                                .font(VaultTokens.Typography.footnote)
+                                .foregroundStyle(.secondary)
                         }
                     }
-                },
-                onDelete: {
-                    selectedSend = nil
-                    pendingDeleteSend = latestSummary
-                },
-                onClose: {
-                    selectedSend = nil
+                    Spacer()
+                    Button { beginEdit(sendID: send.id) } label: { Text("Edit", bundle: .module) }
+                        .buttonStyle(.bordered)
+                    Button(role: .destructive) { pendingDeleteSend = send } label: { Image(systemName: "trash") }
+                        .buttonStyle(.bordered)
                 }
-            )
-        }
-        .vaultHaptic(.lightImpact, trigger: copyHapticTrigger)
-        .vaultHaptic(.selection, trigger: filterHapticTrigger)
-        .vaultHaptic(.warning, trigger: deleteWarningHapticTrigger)
-        .onChange(of: viewModel.filter) { _, _ in
-            filterHapticTrigger &+= 1
-        }
-        .onChange(of: pendingDeleteSend?.id) { _, newValue in
-            if newValue != nil {
-                deleteWarningHapticTrigger &+= 1
-            }
-        }
-        .alert(
-            Text("Delete Send?", bundle: .module),
-            isPresented: Binding(
-                get: { pendingDeleteSend != nil },
-                set: { presented in
-                    if !presented { pendingDeleteSend = nil }
+
+                if let detail = viewModel.selectedDetail, detail.id == send.id {
+                    if let url = detail.shareURL, !url.isEmpty {
+                        ConcentricRectangleCard {
+                            CopyableFieldRow(
+                                label: Text("Share Link", bundle: .module),
+                                value: url,
+                                monospaced: true,
+                                onCopy: {
+                                    platformBridge.copyPlaintext(url)
+                                    showToast(VaultSharedStrings.localized("Link copied", locale: locale))
+                                }
+                            )
+                        }
+                    }
+                    if detail.type == .text, let text = detail.text, !text.isEmpty {
+                        ConcentricRectangleCard {
+                            CopyableFieldRow(
+                                label: Text("Text", bundle: .module),
+                                value: text,
+                                isSecret: detail.textHidden,
+                                isRevealed: !detail.textHidden || viewModel.revealedFields.contains(.text),
+                                onCopy: { platformBridge.copySecret(text, lifetime: clipboardLifetime) },
+                                onToggleReveal: {
+                                    if viewModel.revealedFields.contains(.text) {
+                                        viewModel.hideSecret(field: .text)
+                                    } else {
+                                        Task { _ = try? await viewModel.revealSecret(sendID: send.id, field: .text) }
+                                    }
+                                }
+                            )
+                        }
+                    }
+                    if detail.type == .file, let fileName = detail.fileName {
+                        ConcentricRectangleCard {
+                            HStack {
+                                Image(systemName: "doc.fill").foregroundStyle(.secondary)
+                                Text(fileName).font(VaultTokens.Typography.body)
+                                Spacer()
+                                if let size = detail.fileSizeName {
+                                    Text(size).font(VaultTokens.Typography.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                    if let notes = detail.notes, !notes.isEmpty {
+                        ConcentricRectangleCard {
+                            CopyableFieldRow(
+                                label: Text("Notes", bundle: .module),
+                                value: notes,
+                                onCopy: { platformBridge.copySecret(notes, lifetime: clipboardLifetime) }
+                            )
+                        }
+                    }
+                } else {
+                    ProgressView().frame(maxWidth: .infinity, alignment: .center).padding()
                 }
-            )
-        ) {
-            Button(role: .cancel) {
-                pendingDeleteSend = nil
-            } label: {
-                Text("Cancel", bundle: .module)
-            }
-            Button(role: .destructive) {
-                if let send = pendingDeleteSend {
-                    pendingDeleteSend = nil
-                    Task {
-                        _ = try? await viewModel.deleteSend(sendID: send.id)
+
+                ConcentricRectangleCard {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Deletion Date: \(send.deletionDate, format: .dateTime)", bundle: .module)
+                            .font(VaultTokens.Typography.footnote)
+                        if let exp = send.expirationDate {
+                            Text("Expiration Date: \(exp, format: .dateTime)", bundle: .module)
+                                .font(VaultTokens.Typography.footnote)
+                        }
+                        if send.hasPassword {
+                            Button(role: .destructive) {
+                                Task {
+                                    _ = try? await viewModel.removePassword(sendID: send.id)
+                                    await viewModel.loadDetail(sendID: send.id)
+                                }
+                            } label: { Text("Remove Password", bundle: .module) }
+                            .buttonStyle(.bordered)
+                        }
                     }
                 }
-            } label: {
-                Text("Delete", bundle: .module)
             }
-        } message: {
-            if let send = pendingDeleteSend {
-                Text("Permanently delete \"\(send.name)\"? Anyone with the link will lose access.", bundle: .module)
-            }
+            .frame(maxWidth: 680, alignment: .leading)
+            .padding(VaultTokens.Spacing.xl)
+            .frame(maxWidth: .infinity)
         }
+        .task(id: send.id) { await viewModel.loadDetail(sendID: send.id) }
     }
 
-    // MARK: - Actions
-
-    private func copySendSecret(sendID: String, field: SendSecretFieldKind, markRowCopied: Bool) {
-        let capturedEpoch = lifecycleEpoch
-        let capturedAccountID = accountID
+    private func copyShareLink(sendID: String) {
         Task {
-            guard let secret = try? await viewModel.fetchSecretForCopy(
-                sendID: sendID,
-                field: field
-            ) else {
-                return
-            }
-            guard lifecycleEpoch == capturedEpoch,
-                  scenePhase == .active,
-                  accountID == capturedAccountID else {
-                return
-            }
-            platformBridge.copySecret(secret, lifetime: clipboardLifetime)
-            copyHapticTrigger &+= 1
-            if markRowCopied {
-                copiedSendID = sendID
+            if let link = try? await viewModel.fetchSecretForCopy(sendID: sendID, field: .shareURL), !link.isEmpty {
+                platformBridge.copyPlaintext(link)
+                showToast(VaultSharedStrings.localized("Link copied", locale: locale))
             }
         }
     }
 
-    private func openEditSheet(sendID: String) {
-        let capturedEpoch = lifecycleEpoch
-        let capturedAccountID = accountID
+    private func beginEdit(sendID: String) {
         Task {
             if let draft = try? await viewModel.loadEditDraft(sendID: sendID) {
-                guard lifecycleEpoch == capturedEpoch,
-                      scenePhase == .active,
-                      accountID == capturedAccountID else {
-                    return
-                }
                 editingDraft = draft
             }
         }
     }
 
-    // MARK: - Subviews
+    private func showToast(_ message: String) {
+        toastCoordinator?.show(message: message, duration: VaultMotion.resultToastDuration)
+    }
+}
 
-    private var emptyStateView: some View {
-        Group {
-            if !viewModel.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                ContentUnavailableView {
-                    Label {
-                        Text("No Matching Sends", bundle: .module)
-                    } icon: {
-                        Image(systemName: "magnifyingglass")
-                    }
-                } description: {
-                    Text("No Sends match your search or filter.", bundle: .module)
-                }
-            } else {
-                ContentUnavailableView {
-                    Label {
-                        Text("No Sends Yet", bundle: .module)
-                    } icon: {
-                        Image(systemName: "paperplane")
-                    }
-                } description: {
-                    Text("Share encrypted text or files with an expiration date and optional password.", bundle: .module)
-                } actions: {
-                    ProminentActionButton(
-                        "Create Send",
-                        bundle: .module,
-                        systemImage: "plus",
-                        fullWidth: false
-                    ) {
-                        isPresentingCreateSheet = true
-                    }
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+// MARK: - Concise Send Editor Sheet
+
+private struct SendEditorSheet: View {
+    enum Mode {
+        case create
+        case edit(PlaintextSend)
     }
 
-    @ViewBuilder
-    private func sendListColumn(viewModel: SendWorkspaceViewModel) -> some View {
-        @Bindable var viewModel = viewModel
+    @Environment(\.platformBridge) private var platformBridge
+    let mode: Mode
+    let viewModel: SendWorkspaceViewModel
+    let onDone: (SendSummary) -> Void
+    let onCancel: () -> Void
 
+    @State private var type: SendType = .text
+    @State private var name = ""
+    @State private var text = ""
+    @State private var textHidden = false
+    @State private var notes = ""
+    @State private var password = ""
+    @State private var maxAccessText = ""
+    @State private var deletionDate = Date(timeIntervalSinceNow: 7 * 86_400)
+    @State private var hideEmail = false
+    @State private var disabled = false
+    @State private var stagedFileURL: URL?
+    @State private var fileName = ""
+    @State private var errorMessage: String?
+
+    private var isEditing: Bool { if case .edit = mode { true } else { false } }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if let errorMessage { Section { ErrorBannerView(message: errorMessage) } }
+
+                Section {
+                    if !isEditing {
+                        Picker(selection: $type) {
+                            ForEach([SendType.text, .file], id: \.self) { t in t.labelText.tag(t) }
+                        } label: { Text("Type", bundle: .module) }
+                        .pickerStyle(.segmented)
+                    }
+                    TextField(text: $name, prompt: Text("Send name", bundle: .module)) { Text("Name", bundle: .module) }
+                }
+
+                if type == .text {
+                    Section {
+                        TextEditor(text: $text).frame(minHeight: 100)
+                        Toggle(isOn: $textHidden) { Text("Hide text by default", bundle: .module) }
+                    } header: { Text("Text", bundle: .module) }
+                } else if !isEditing {
+                    Section {
+                        HStack {
+                            Text(fileName.isEmpty ? "No file selected" : fileName)
+                                .foregroundStyle(fileName.isEmpty ? .secondary : .primary)
+                            Spacer()
+                            Button { pickFile() } label: { Text("Choose File…", bundle: .module) }
+                        }
+                    } header: { Text("File", bundle: .module) }
+                }
+
+                Section {
+                    DatePicker(selection: $deletionDate, in: Date()...) { Text("Deletion Date", bundle: .module) }
+                    TextField(text: $maxAccessText, prompt: Text("Unlimited", bundle: .module)) {
+                        Text("Maximum Views", bundle: .module)
+                    }
+                    SecureField(text: $password, prompt: Text("Optional password", bundle: .module)) {
+                        Text("Password", bundle: .module)
+                    }
+                    Toggle(isOn: $hideEmail) { Text("Hide my email", bundle: .module) }
+                    Toggle(isOn: $disabled) { Text("Disable Send", bundle: .module) }
+                } header: { Text("Options", bundle: .module) }
+
+                Section {
+                    TextEditor(text: $notes).frame(minHeight: 64)
+                } header: { Text("Private Notes", bundle: .module) }
+            }
+            .formStyle(.grouped)
+            .navigationTitle(Text(isEditing ? "Edit Send" : "New Send", bundle: .module))
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button { cleanup(); onCancel() } label: { Text("Cancel", bundle: .module) }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button { submit() } label: {
+                        if viewModel.isSubmitting { ProgressView().controlSize(.small) } else { Text("Save", bundle: .module) }
+                    }
+                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (type == .file && !isEditing && stagedFileURL == nil) || viewModel.isSubmitting)
+                }
+            }
+            .onAppear { populateIfEditing() }
+            .onDisappear { cleanup() }
+        }
         #if os(macOS)
-        VStack(spacing: 0) {
-            Picker(selection: $viewModel.filter) {
-                ForEach(SendFilter.allCases, id: \.self) { filter in
-                    filter.labelText.tag(filter)
-                }
-            } label: {
-                Text("Filter Sends", bundle: .module)
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .padding(.horizontal, VaultTokens.Spacing.lg)
-            .padding(.vertical, VaultTokens.Spacing.sm)
-
-            Group {
-                if viewModel.isLoading && viewModel.sends.isEmpty {
-                    ProgressView()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if viewModel.filteredSends.isEmpty {
-                    if let error = viewModel.errorMessage {
-                        VStack(spacing: VaultTokens.Spacing.lg) {
-                            ErrorBannerView(message: error) {
-                                Task { await viewModel.load() }
-                            }
-                            .frame(maxWidth: 440)
-                        }
-                        .padding(VaultTokens.Spacing.lg)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else if let status = viewModel.statusMessage {
-                        VStack(spacing: VaultTokens.Spacing.md) {
-                            StatusNoticeBannerView(message: status) {
-                                viewModel.statusMessage = nil
-                            }
-                            .padding(.horizontal, VaultTokens.Spacing.lg)
-                            .padding(.top, VaultTokens.Spacing.sm)
-                            emptyStateView
-                        }
-                    } else {
-                        emptyStateView
-                    }
-                } else {
-                    List(selection: $activeSplitSendID) {
-                        if let status = viewModel.statusMessage {
-                            Section {
-                                StatusNoticeBannerView(message: status) {
-                                    viewModel.statusMessage = nil
-                                }
-                            }
-                        }
-
-                        if let error = viewModel.errorMessage {
-                            Section {
-                                ErrorBannerView(message: error) {
-                                    Task { await viewModel.load() }
-                                }
-                            }
-                        }
-
-                        ForEach(viewModel.filteredSends) { send in
-                            sendRow(send)
-                                .tag(send.id)
-                        }
-                    }
-                    .listStyle(.inset)
-                }
-            }
-        }
-        .onChange(of: viewModel.filteredSends.map(\.id), initial: true) { _, ids in
-            guard usesSplitLayout else { return }
-            if let current = activeSplitSendID, ids.contains(current) {
-                return
-            }
-            activeSplitSendID = ids.first
-        }
-        #else
-        Group {
-            if usesSplitLayout {
-                List(selection: $activeSplitSendID) {
-                    iosSendListSections(viewModel: viewModel)
-                }
-                .listStyle(.sidebar)
-            } else {
-                List {
-                    iosSendListSections(viewModel: viewModel)
-                }
-                .listStyle(.insetGrouped)
-            }
-        }
-        .onChange(of: viewModel.filteredSends.map(\.id), initial: true) { _, ids in
-            guard usesSplitLayout else { return }
-            if let current = activeSplitSendID, ids.contains(current) {
-                return
-            }
-            activeSplitSendID = ids.first
-        }
+        .frame(minWidth: 460, idealWidth: 500, minHeight: 500, idealHeight: 600)
         #endif
     }
 
-    #if !os(macOS)
-    @ViewBuilder
-    private func iosSendListSections(viewModel: SendWorkspaceViewModel) -> some View {
-        Section {
-            sendFilterCapsules(viewModel: viewModel)
-                .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
-                .listRowBackground(Color.clear)
-        }
+    private func populateIfEditing() {
+        guard case .edit(let s) = mode else { return }
+        type = s.type
+        name = s.name
+        text = s.text ?? ""
+        textHidden = s.textHidden
+        notes = s.notes ?? ""
+        maxAccessText = s.maxAccessCount.map(String.init) ?? ""
+        deletionDate = s.deletionDate
+        hideEmail = s.hideEmail
+        disabled = s.disabled
+        fileName = s.fileName ?? ""
+    }
 
-        if let status = viewModel.statusMessage {
-            Section {
-                StatusNoticeBannerView(message: status) {
-                    viewModel.statusMessage = nil
+    private func pickFile() {
+        Task {
+            do {
+                if let url = try await platformBridge.pickSendFileURL() {
+                    if let prev = stagedFileURL { platformBridge.cleanupStagedSendFile(at: prev) }
+                    stagedFileURL = url
+                    fileName = url.lastPathComponent
                 }
-            }
-        }
-
-        if let error = viewModel.errorMessage {
-            Section {
-                ErrorBannerView(message: error) {
-                    Task { await viewModel.load() }
-                }
-            }
-        }
-
-        if viewModel.isLoading && viewModel.sends.isEmpty {
-            Section {
-                ProgressView()
-                    .frame(maxWidth: .infinity, alignment: .center)
-            }
-            .listRowBackground(Color.clear)
-        } else if viewModel.filteredSends.isEmpty {
-            Section {
-                emptyStateView
-                    .listRowBackground(Color.clear)
-            }
-        } else if usesSplitLayout {
-            ForEach(viewModel.filteredSends) { send in
-                iosSendRow(send, viewModel: viewModel)
-            }
-        } else {
-            Section {
-                ForEach(viewModel.filteredSends) { send in
-                    iosSendRow(send, viewModel: viewModel)
-                }
-            }
+            } catch { errorMessage = error.localizedDescription }
         }
     }
 
-    private func iosSendRow(_ send: SendSummary, viewModel: SendWorkspaceViewModel) -> some View {
-        let canShare = viewModel.canShare(send)
-
-        return sendRow(send)
-            .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                if canShare {
-                    Button {
-                        copySendSecret(sendID: send.id, field: .shareURL, markRowCopied: true)
-                    } label: {
-                        Label {
-                            Text("Copy Link", bundle: .module)
-                        } icon: {
-                            Image(systemName: "link")
-                        }
-                    }
-                    .tint(.blue)
-                }
-            }
-            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                Button(role: .destructive) {
-                    pendingDeleteSend = send
-                } label: {
-                    Label {
-                        Text("Delete", bundle: .module)
-                    } icon: {
-                        Image(systemName: "trash")
-                    }
-                }
-            }
-            .tag(send.id)
-    }
-
-    private func sendFilterCapsules(viewModel: SendWorkspaceViewModel) -> some View {
-        let allCount = viewModel.sends.count
-        let textCount = viewModel.sends.filter { $0.type == .text }.count
-        let fileCount = viewModel.sends.filter { $0.type == .file }.count
-        let selectedFg = VaultTokens.Colors.onAccentForeground(colorScheme: colorScheme, contrast: contrast)
-        let unselectedFill: Color = colorScheme == .dark
-            ? VaultTokens.Colors.subtleFill
-            : VaultTokens.Colors.cardBackground
-
-        return ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: VaultTokens.Spacing.sm) {
-                ForEach(SendFilter.allCases, id: \.self) { filter in
-                    let isSelected = viewModel.filter == filter
-                    let count: Int = switch filter {
-                    case .all: allCount
-                    case .text: textCount
-                    case .file: fileCount
-                    }
-                    Button {
-                        viewModel.filter = filter
-                    } label: {
-                        HStack(spacing: 5) {
-                            filter.labelText
-                                .font(VaultTokens.Typography.footnote.weight(.semibold))
-                            Text("\(count)")
-                                .font(VaultTokens.Typography.caption.weight(.semibold))
-                                .monospacedDigit()
-                                .opacity(isSelected ? 0.85 : 0.65)
-                        }
-                        .padding(.horizontal, VaultTokens.Spacing.md)
-                        .padding(.vertical, VaultTokens.Spacing.sm)
-                        .background(
-                            isSelected ? Color.accentColor : unselectedFill,
-                            in: Capsule()
-                        )
-                        .overlay {
-                            if !isSelected {
-                                if contrast == .increased {
-                                    Capsule()
-                                        .strokeBorder(VaultTokens.Colors.highContrastBorder, lineWidth: 1)
-                                } else if colorScheme == .dark {
-                                    Capsule()
-                                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
-                                }
-                            }
-                        }
-                        .foregroundStyle(isSelected ? selectedFg : Color.primary)
-                        .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
-                        .contentShape(Capsule())
-                    }
-                    .buttonStyle(VaultPressButtonStyle(pressedScale: 0.93))
-                    .accessibilityAddTraits(isSelected ? .isSelected : [])
-                }
-            }
-            .padding(.horizontal, VaultTokens.Spacing.lg)
-        }
-        .scrollEdgeEffectStyle(.soft, for: .horizontal)
-    }
-    #endif
-
-    private func sendRow(_ send: SendSummary) -> some View {
-        let canShare = viewModel.canShare(send)
-        let isExpired = send.expirationDate.map { $0 <= Date() } ?? false
-        let isUnavailable = isExpired || send.disabled
-        let isAccessibility = dynamicTypeSize.isAccessibilitySize
-        let hasPills = send.hasPassword || send.disabled || isExpired
-        #if os(macOS)
-        let isSelectedAccentRow = usesSplitLayout && activeSplitSendID == send.id && controlActiveState == .key
-        #else
-        let isSelectedAccentRow = usesSplitLayout && activeSplitSendID == send.id
-        #endif
-        let onAccent = VaultTokens.Colors.onAccentForeground(
-            colorScheme: colorScheme,
-            contrast: contrast
+    private func submit() {
+        let draft = SendDraftInput(
+            type: type,
+            name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+            notes: notes.isEmpty ? nil : notes,
+            text: type == .text ? text : nil,
+            textHidden: textHidden,
+            fileName: fileName.isEmpty ? nil : fileName,
+            password: password.isEmpty ? nil : password,
+            maxAccessCount: Int(maxAccessText.trimmingCharacters(in: .whitespacesAndNewlines)),
+            expirationDate: nil,
+            deletionDate: deletionDate,
+            hideEmail: hideEmail,
+            disabled: disabled
         )
-        let titleColor: Color = isSelectedAccentRow ? onAccent : .primary
-        let subtitleColor: Color = isSelectedAccentRow ? onAccent.opacity(0.84) : .secondary
-        let badgeAccent: Color = isSelectedAccentRow ? onAccent : (isUnavailable ? .secondary : send.type.accentColor)
-        let passwordPillTint: Color = isSelectedAccentRow ? onAccent : .blue
-        let disabledPillTint: Color = isSelectedAccentRow ? onAccent : .secondary
-        let expiredPillTint: Color = isSelectedAccentRow ? onAccent : VaultTokens.Colors.fair
-        let linkIconColor: Color = isSelectedAccentRow ? onAccent : Color.accentColor
-
-        let useVerticalSubtitle = isAccessibility || usesSplitLayout
-        let subtitleLayout = useVerticalSubtitle
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
-            : AnyLayout(HStackLayout(spacing: VaultTokens.Spacing.xs))
-
-        let pillLayout = isAccessibility
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: VaultTokens.Spacing.xxs))
-            : AnyLayout(HStackLayout(spacing: VaultTokens.Spacing.xs))
-
-        let subtitleView = subtitleLayout {
-            if isExpired {
-                Text("Deletes in \(send.deletionDate, style: .relative)", bundle: .module)
-                    .lineLimit(1)
-                if !useVerticalSubtitle {
-                    Text("·")
-                        .accessibilityHidden(true)
+        Task {
+            do {
+                let result: SendSummary
+                switch mode {
+                case .create:
+                    result = try await viewModel.createSend(draft: draft, fileURL: stagedFileURL)
+                case .edit(let existing):
+                    result = try await viewModel.updateSend(sendID: existing.id, draft: draft)
                 }
-                Text("Link expired", bundle: .module)
-                    .lineLimit(1)
-            } else {
-                Text("Deletes in \(send.deletionDate, style: .relative)", bundle: .module)
-                    .lineLimit(1)
-                if !useVerticalSubtitle {
-                    Text("·")
-                        .accessibilityHidden(true)
-                }
-                if let maxAccess = send.maxAccessCount {
-                    Text("Views: \(send.accessCount)/\(maxAccess)", bundle: .module)
-                        .lineLimit(1)
-                } else {
-                    Text("Views: \(send.accessCount)", bundle: .module)
-                        .lineLimit(1)
-                }
-            }
+                cleanup()
+                onDone(result)
+            } catch { errorMessage = error.localizedDescription }
         }
-        .font(VaultTokens.Typography.caption)
-        .foregroundStyle(subtitleColor)
-        .fixedSize(horizontal: false, vertical: true)
+    }
 
-        let pillsView = Group {
-            if hasPills {
-                pillLayout {
-                    if send.hasPassword {
-                        StatusPillBadge(
-                            text: Text("Password", bundle: .module),
-                            systemImage: "lock.fill",
-                            tint: passwordPillTint
-                        )
-                    }
-                    if send.disabled {
-                        StatusPillBadge(
-                            text: Text("Disabled", bundle: .module),
-                            systemImage: "nosign",
-                            tint: disabledPillTint
-                        )
-                    }
-                    if isExpired {
-                        StatusPillBadge(
-                            text: Text("Expired", bundle: .module),
-                            systemImage: "clock.badge.exclamationmark",
-                            tint: expiredPillTint
-                        )
-                    }
-                }
-                .padding(.top, isAccessibility ? 2 : 0)
-            }
-        }
-
-        let rowLabel = Group {
-            if isAccessibility {
-                VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
-                    HStack(alignment: .center, spacing: VaultTokens.Spacing.sm) {
-                        ItemTileBadge(
-                            symbolName: send.type.symbolName,
-                            monogram: send.name,
-                            accentColor: badgeAccent,
-                            size: 32
-                        )
-                        Text(send.name)
-                            .font(VaultTokens.Typography.headline)
-                            .foregroundStyle(titleColor)
-                            .lineLimit(3)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-
-                    subtitleView
-                    pillsView
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-            } else {
-                HStack(spacing: VaultTokens.Spacing.md) {
-                    ItemTileBadge(
-                        symbolName: send.type.symbolName,
-                        monogram: send.name,
-                        accentColor: badgeAccent,
-                        size: 36
-                    )
-
-                    VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
-                        Text(send.name)
-                            .font(VaultTokens.Typography.headline)
-                            .foregroundStyle(titleColor)
-                            .lineLimit(1)
-
-                        subtitleView
-                        pillsView
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .alignmentGuide(.listRowSeparatorLeading) { dimensions in
-                        dimensions[.leading]
-                    }
-                }
-                .contentShape(Rectangle())
-            }
-        }
-
-        return HStack(alignment: isAccessibility ? .top : .center, spacing: VaultTokens.Spacing.md) {
-            if usesSplitLayout {
-                rowLabel
-            } else {
-                Button {
-                    selectedSend = send
-                } label: {
-                    rowLabel
-                }
-                .buttonStyle(.plain)
-            }
-
-            InlineCopyBadge(
-                isPresented: Binding(
-                    get: { copiedSendID == send.id },
-                    set: { presented in
-                        if !presented && copiedSendID == send.id {
-                            copiedSendID = nil
-                        }
-                    }
-                ),
-                trigger: copyHapticTrigger
-            )
-
-            // Hide copy-link action for expired, disabled, or unconfirmed Sends (§5.13, §9.4)
-            if canShare {
-                Button {
-                    copySendSecret(sendID: send.id, field: .shareURL, markRowCopied: true)
-                } label: {
-                    Image(systemName: "link")
-                        .foregroundStyle(linkIconColor)
-                        .frame(
-                            minWidth: VaultTokens.Spacing.minTouchTarget,
-                            minHeight: VaultTokens.Spacing.minTouchTarget
-                        )
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(Text("Copy share link", bundle: .module))
-            }
-        }
-        .padding(.vertical, VaultTokens.Spacing.xxs)
-        .contextMenu {
-            if canShare {
-                Button {
-                    copySendSecret(sendID: send.id, field: .shareURL, markRowCopied: true)
-                } label: {
-                    Label {
-                        Text("Copy Link", bundle: .module)
-                    } icon: {
-                        Image(systemName: "link")
-                    }
-                }
-            }
-
-            Button {
-                openEditSheet(sendID: send.id)
-            } label: {
-                Label {
-                    Text("Edit", bundle: .module)
-                } icon: {
-                    Image(systemName: "pencil")
-                }
-            }
-
-            if send.hasPassword {
-                Button {
-                    Task {
-                        _ = try? await viewModel.removePassword(sendID: send.id)
-                    }
-                } label: {
-                    Label {
-                        Text("Remove Password", bundle: .module)
-                    } icon: {
-                        Image(systemName: "lock.open")
-                    }
-                }
-            }
-
-            Divider()
-
-            Button(role: .destructive) {
-                pendingDeleteSend = send
-            } label: {
-                Label {
-                    Text("Delete", bundle: .module)
-                } icon: {
-                    Image(systemName: "trash")
-                }
-            }
+    private func cleanup() {
+        if let url = stagedFileURL {
+            stagedFileURL = nil
+            platformBridge.cleanupStagedSendFile(at: url)
         }
     }
 }

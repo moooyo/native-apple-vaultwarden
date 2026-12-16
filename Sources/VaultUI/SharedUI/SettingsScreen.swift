@@ -2,45 +2,32 @@ import SwiftUI
 import VaultCore
 import VaultPrimitives
 
-/// Unified cross-platform Settings screen displaying account & KDF details, multi-account
-/// switching, biometric/auto-lock/clipboard security controls, AutoFill & runtime profile status,
-/// optional macOS SSH agent controls, appearance & language selectors, tools links, lock, and
-/// confirmed sign-out.
+/// Unified cross-platform Settings screen (Account, Security, AutoFill, SSH Agent, Display, Folders, Sync).
 public struct SettingsScreen: View {
-    @Environment(\.platformBridge) var platformBridge
-    @Environment(\.dynamicTypeSize) var dynamicTypeSize
-    @Environment(\.colorSchemeContrast) private var contrast
-    #if os(iOS)
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.openURL) var openURL
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    #endif
+    @Environment(\.platformBridge) private var platformBridge
+    @Environment(\.locale) private var locale
 
-    let settingsModel: SettingsViewModel
-    let syncModel: SyncStatusViewModel
-    let store: VaultStore
-    let account: AccountInfo
-    let folders: [FolderSummary]
-    let itemCount: Int?
-    let onCreateFolder: ((String) async -> Void)?
-    let onRenameFolder: ((String, String) async -> Void)?
-    let onDeleteFolder: ((String) async -> Void)?
-    let onAddAccount: (() -> Void)?
-    let onLockVault: (() -> Void)?
+    private let settingsModel: SettingsViewModel
+    private let syncModel: SyncStatusViewModel
+    private let store: VaultStore
+    private let account: AccountInfo
+    private let folders: [FolderSummary]
+    private let itemCount: Int?
+    private let onCreateFolder: ((String) async -> Void)?
+    private let onRenameFolder: ((String, String) async -> Void)?
+    private let onDeleteFolder: ((String) async -> Void)?
+    private let onAddAccount: (() -> Void)?
+    private let onLockVault: (() -> Void)?
 
-    @State var showSignOutConfirmation = false
-    @State var showHomelabNetworkSheet = false
-    @State var isSwitchingAccount = false
-    @State var copiedSocketPath = false
-    @State var copiedSocketTrigger = 0
-    #if os(macOS)
-    @State private var selectedMacTab: MacSettingsTab = .general
-    @State private var hoveredMacTab: MacSettingsTab?
-    @FocusState private var focusedMacTab: MacSettingsTab?
-    #elseif os(iOS)
-    @State private var selectedPadCategory: PadSettingsCategory? = .account
-    @State private var availableWidth: CGFloat = 0
-    #endif
+    @State private var showSignOutConfirmation = false
+    @State private var showHomelabNetworkSheet = false
+    @State private var isSwitchingAccount = false
+    @State private var copiedSocketPath = false
+    @State private var newFolderName = ""
+    @State private var isCreatingFolder = false
+    @State private var renamingFolder: FolderSummary?
+    @State private var renameDraft = ""
+    @State private var deletingFolder: FolderSummary?
 
     public init(
         settingsModel: SettingsViewModel,
@@ -68,355 +55,291 @@ public struct SettingsScreen: View {
         self.onLockVault = onLockVault
     }
 
-    #if os(iOS)
-    private enum PadSettingsCategory: String, CaseIterable, Identifiable {
-        case account
-        case security
-        case autoFill
-        case display
-        case folders
-        case syncStatus
-        case about
-
-        var id: String { rawValue }
-    }
-
-    private var usesPadSplitLayout: Bool {
-        let minSplitWidth: CGFloat = dynamicTypeSize.isAccessibilitySize ? 960 : 680
-        let meetsWidth = availableWidth == 0
-            ? !dynamicTypeSize.isAccessibilitySize
-            : availableWidth >= minSplitWidth
-        return horizontalSizeClass == .regular && meetsWidth
-    }
-    #endif
-
     public var body: some View {
         @Bindable var settingsModel = settingsModel
 
-        Group {
-            #if os(macOS)
-            macTabbedSettings(settingsModel: settingsModel)
-            #elseif os(iOS)
-            if usesPadSplitLayout {
-                padSplitSettings(settingsModel: settingsModel)
-            } else {
-                compactSettingsForm(settingsModel: settingsModel)
-            }
-            #else
-            compactSettingsForm(settingsModel: settingsModel)
-            #endif
-        }
-        #if os(iOS)
-        .onGeometryChange(for: CGFloat.self) { proxy in
-            proxy.size.width
-        } action: { newWidth in
-            availableWidth = newWidth
-        }
-        #endif
-        .navigationTitle(Text("Settings", bundle: .module))
-        .task(id: "\(account.id)::\(store.isUnlocked)") {
-            await settingsModel.loadStatus(for: account)
-            await syncModel.loadStatus()
-            if !store.isUnlocked || store.activeAccount?.id != account.id {
-                settingsModel.clearTransientSessionState()
-                showHomelabNetworkSheet = false
-            }
-        }
-        .sheet(isPresented: $showHomelabNetworkSheet) {
-            HomelabNetworkSheet(
-                settingsModel: settingsModel,
-                account: account,
-                onDismiss: { showHomelabNetworkSheet = false }
-            )
-        }
-        .alert(
-            Text("Sign Out of OpenVault?", bundle: .module),
-            isPresented: $showSignOutConfirmation
-        ) {
-            Button(role: .cancel) {
-            } label: {
-                Text("Cancel", bundle: .module)
-            }
-            Button(role: .destructive) {
-                Task {
-                    await store.signOut(accountID: account.id)
-                }
-            } label: {
-                Text("Sign Out", bundle: .module)
-            }
-        } message: {
-            Text(
-                "Signing out ends access to \(account.email) on this device. Encrypted data and pending changes are kept until you sign in again.",
-                bundle: .module
-            )
-        }
-    }
-
-    private func compactSettingsForm(settingsModel: SettingsViewModel) -> some View {
         Form {
-            if let error = settingsModel.errorMessage ?? store.errorMessage {
-                Section {
-                    ErrorBannerView(message: error)
-                }
+            if let error = settingsModel.errorMessage {
+                Section { ErrorBannerView(message: error) }
             }
 
             accountSection
-            accountsSwitcherSection
-            customEndpointsSection(settingsModel: settingsModel)
             securitySection(settingsModel: settingsModel)
-            autoFillSection
+            if platformBridge.supportsSystemAutoFill {
+                autoFillSection(settingsModel: settingsModel)
+            }
             if platformBridge.supportsSSHAgent {
                 sshAgentSection(settingsModel: settingsModel)
             }
-            appearanceAndLanguageSection(settingsModel: settingsModel)
-            toolsSection
-            sessionSection
-            aboutSection
+            displaySection(settingsModel: settingsModel)
+            foldersSection
+            toolsAndSessionSection
         }
         .formStyle(.grouped)
+        .navigationTitle(Text("Settings", bundle: .module))
+        .task(id: account.id) { await settingsModel.loadStatus(for: account) }
+        .sheet(isPresented: $showHomelabNetworkSheet) {
+            HomelabNetworkSheet(settingsModel: settingsModel, account: account, onDismiss: { showHomelabNetworkSheet = false })
+        }
+        .alert(Text("New Folder", bundle: .module), isPresented: $isCreatingFolder) {
+            TextField(text: $newFolderName, prompt: Text("Folder name", bundle: .module)) { Text("Folder name", bundle: .module) }
+            Button {
+                let name = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
+                newFolderName = ""
+                if !name.isEmpty, let onCreateFolder { Task { await onCreateFolder(name) } }
+            } label: { Text("Save", bundle: .module) }
+            Button(role: .cancel) { newFolderName = "" } label: { Text("Cancel", bundle: .module) }
+        }
+        .alert(Text("Rename Folder", bundle: .module), isPresented: Binding(get: { renamingFolder != nil }, set: { if !$0 { renamingFolder = nil } })) {
+            TextField(text: $renameDraft, prompt: Text("Folder name", bundle: .module)) { Text("Folder name", bundle: .module) }
+            Button {
+                if let folder = renamingFolder, let onRenameFolder {
+                    let name = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                    renamingFolder = nil
+                    if !name.isEmpty { Task { await onRenameFolder(folder.id, name) } }
+                }
+            } label: { Text("Save", bundle: .module) }
+            Button(role: .cancel) { renamingFolder = nil } label: { Text("Cancel", bundle: .module) }
+        }
+        .alert(Text("Delete Folder?", bundle: .module), isPresented: Binding(get: { deletingFolder != nil }, set: { if !$0 { deletingFolder = nil } })) {
+            Button(role: .destructive) {
+                if let folder = deletingFolder, let onDeleteFolder {
+                    deletingFolder = nil
+                    Task { await onDeleteFolder(folder.id) }
+                }
+            } label: { Text("Delete", bundle: .module) }
+            Button(role: .cancel) { deletingFolder = nil } label: { Text("Cancel", bundle: .module) }
+        } message: {
+            Text("Items inside this folder will become unfiled and will not be deleted.", bundle: .module)
+        }
+        .confirmationDialog(Text("Sign Out of OpenVault?", bundle: .module), isPresented: $showSignOutConfirmation, titleVisibility: .visible) {
+            Button(role: .destructive) { Task { await store.signOut(accountID: account.id) } } label: {
+                Text("Sign Out", bundle: .module)
+            }
+            Button(role: .cancel) {} label: { Text("Cancel", bundle: .module) }
+        }
     }
 
-    #if os(macOS)
-    private enum MacSettingsTab: String, CaseIterable, Identifiable {
-        case general
-        case account
-        case security
-        case sync
-        case autoFill
+    // MARK: - Sections
 
-        var id: String { rawValue }
-
-        var title: Text {
-            switch self {
-            case .general: Text("General", bundle: .module)
-            case .account: Text("Account", bundle: .module)
-            case .security: Text("Security", bundle: .module)
-            case .sync: Text("Sync", bundle: .module)
-            case .autoFill: Text("AutoFill", bundle: .module)
+    private var accountSection: some View {
+        Section {
+            HStack(spacing: VaultTokens.Spacing.md) {
+                AccountInitialsAvatar(email: account.email, size: 36)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(account.email).font(VaultTokens.Typography.headline)
+                    Text(account.serverURL).font(VaultTokens.Typography.caption).foregroundStyle(.secondary)
+                }
             }
-        }
+            LabeledContent {
+                Text(KdfType(rawValue: account.kdfConfig.kdfType)?.displayName ?? "PBKDF2-SHA256").foregroundStyle(.secondary)
+            } label: { Text("KDF", bundle: .module) }
 
-        var systemImage: String {
-            switch self {
-            case .general: "gearshape"
-            case .account: "person.crop.circle"
-            case .security: "lock.shield"
-            case .sync: "arrow.triangle.2.circlepath"
-            case .autoFill: "key.viewfinder"
+            if let itemCount {
+                LabeledContent { Text("\(itemCount)").foregroundStyle(.secondary) } label: {
+                    Text("Vault Items", bundle: .module)
+                }
             }
-        }
-    }
 
-    private func macTabbedSettings(settingsModel: SettingsViewModel) -> some View {
-        VStack(spacing: 0) {
-            HStack(spacing: VaultTokens.Spacing.xs) {
-                ForEach(Array(MacSettingsTab.allCases.enumerated()), id: \.element.id) { index, tab in
-                    let isSelected = selectedMacTab == tab
-                    let isHovered = hoveredMacTab == tab
-                    let isFocused = focusedMacTab == tab
+            Button { showHomelabNetworkSheet = true } label: {
+                Label { Text("Homelab Networking", bundle: .module) } icon: { Image(systemName: "network.badge.shield.half.filled") }
+            }
+
+            if store.accounts.count > 1 {
+                ForEach(store.accounts.filter { $0.id != account.id }) { other in
                     Button {
-                        selectedMacTab = tab
+                        isSwitchingAccount = true
+                        Task {
+                            await store.switchAccount(to: other.id)
+                            isSwitchingAccount = false
+                        }
                     } label: {
-                        VStack(spacing: 4) {
-                            Image(systemName: tab.systemImage)
-                                .font(.system(size: 17, weight: isSelected ? .semibold : .regular))
-                                .frame(height: 20)
-                            tab.title
-                                .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
-                        .frame(minWidth: 72)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(
-                            isSelected
-                                ? Color.accentColor.opacity(contrast == .increased ? 0.22 : 0.14)
-                                : (isHovered ? VaultTokens.Colors.subtleFill.opacity(0.7) : Color.clear),
-                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        )
-                        .overlay {
-                            if isFocused {
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .strokeBorder(Color.accentColor.opacity(0.85), lineWidth: 1.5)
-                            } else if isSelected && contrast == .increased {
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .strokeBorder(VaultTokens.Colors.highContrastBorder, lineWidth: 1)
-                            }
-                        }
-                        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        Label(other.email, systemImage: "person.crop.circle")
                     }
-                    .buttonStyle(.plain)
-                    .focused($focusedMacTab, equals: tab)
-                    .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: .command)
-                    .onHover { hovering in
-                        hoveredMacTab = hovering ? tab : (hoveredMacTab == tab ? nil : hoveredMacTab)
-                    }
-                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    .disabled(isSwitchingAccount)
                 }
             }
-            .padding(.horizontal, VaultTokens.Spacing.lg)
-            .padding(.vertical, VaultTokens.Spacing.sm)
-            .frame(maxWidth: .infinity)
-            .background(VaultTokens.Colors.groupedBackground)
 
-            Divider()
-
-            Group {
-                switch selectedMacTab {
-                case .general:
-                    Form {
-                        appearanceAndLanguageSection(settingsModel: settingsModel)
-                        aboutSection
-                    }
-                    .formStyle(.grouped)
-                case .account:
-                    Form {
-                        if let error = settingsModel.errorMessage ?? store.errorMessage {
-                            Section {
-                                ErrorBannerView(message: error)
-                            }
-                        }
-                        accountSection
-                        accountsSwitcherSection
-                        customEndpointsSection(settingsModel: settingsModel)
-                        sessionSection
-                    }
-                    .formStyle(.grouped)
-                case .security:
-                    Form {
-                        if let error = settingsModel.errorMessage {
-                            Section {
-                                ErrorBannerView(message: error)
-                            }
-                        }
-                        securitySection(settingsModel: settingsModel)
-                        if platformBridge.supportsSSHAgent {
-                            sshAgentSection(settingsModel: settingsModel)
-                        }
-                    }
-                    .formStyle(.grouped)
-                case .sync:
-                    SyncStatusScreen(
-                        viewModel: syncModel,
-                        accountID: account.id,
-                        showsNavigationTitle: false
-                    )
-                case .autoFill:
-                    Form {
-                        if let error = settingsModel.errorMessage {
-                            Section {
-                                ErrorBannerView(message: error)
-                            }
-                        }
-                        autoFillSection
-                    }
-                    .formStyle(.grouped)
+            if let onAddAccount {
+                Button(action: onAddAccount) {
+                    Label { Text("Add Account", bundle: .module) } icon: { Image(systemName: "person.badge.plus") }
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
+        } header: { Text("Account", bundle: .module) }
     }
-    #endif
 
-    #if os(iOS)
-    private func padSplitSettings(settingsModel: SettingsViewModel) -> some View {
-        let sidebarWidth: CGFloat = if dynamicTypeSize.isAccessibilitySize {
-            availableWidth > 0 ? min(340, max(300, availableWidth * 0.34)) : 310
-        } else {
-            availableWidth > 0 ? min(260, max(242, availableWidth * 0.32)) : 248
-        }
-        return HStack(spacing: 0) {
-            List(PadSettingsCategory.allCases, selection: $selectedPadCategory) { category in
-                let isSelected = (selectedPadCategory ?? .account) == category
-                let useDarkHighContrastSelectionFg = isSelected && colorScheme == .dark && contrast == .increased
-                Group {
-                    if useDarkHighContrastSelectionFg {
-                        padCategoryLabel(category)
-                            .foregroundStyle(Color.black)
-                            .tint(Color.black)
-                    } else {
-                        padCategoryLabel(category)
+    private func securitySection(settingsModel: SettingsViewModel) -> some View {
+        @Bindable var settingsModel = settingsModel
+        return Section {
+            Toggle(isOn: Binding(
+                get: { settingsModel.biometricEnabled },
+                set: { enabled in Task { _ = try? await settingsModel.setBiometricEnabled(enabled) } }
+            )) {
+                #if os(macOS)
+                Text("Unlock with Touch ID", bundle: .module)
+                #else
+                Text("Unlock with Face ID", bundle: .module)
+                #endif
+            }
+            .disabled(settingsModel.isUpdatingBiometrics)
+
+            Picker(selection: $settingsModel.autoLockPolicy) {
+                ForEach(AutoLockPolicy.standardPresets, id: \.self) { preset in preset.labelText.tag(preset) }
+            } label: { Text("Auto-Lock", bundle: .module) }
+
+            Picker(selection: $settingsModel.timeoutAction) {
+                ForEach(TimeoutAction.allCases, id: \.self) { a in a.labelText.tag(a) }
+            } label: { Text("Timeout Action", bundle: .module) }
+
+            Toggle(isOn: $settingsModel.lockOnSleepOrScreenLock) {
+                Text("Lock on Sleep / Screen Lock", bundle: .module)
+            }
+
+            Picker(selection: $settingsModel.clipboardLifetime) {
+                ForEach(ClipboardLifetime.allCases, id: \.self) { c in c.labelText.tag(c) }
+            } label: { Text("Clear Clipboard", bundle: .module) }
+        } header: { Text("Security", bundle: .module) }
+    }
+
+    private func autoFillSection(settingsModel: SettingsViewModel) -> some View {
+        @Bindable var settingsModel = settingsModel
+        return Section {
+            Toggle(isOn: Binding(
+                get: { settingsModel.autoFillIndependentBiometric },
+                set: { enabled in Task { _ = try? await settingsModel.setAutoFillIndependentBiometric(enabled) } }
+            )) {
+                Text("Unlock AutoFill Independently with Biometrics", bundle: .module)
+            }
+            .disabled(!settingsModel.biometricEnabled || settingsModel.isUpdatingAutoFillAccessMode)
+
+            Toggle(isOn: $settingsModel.copyCodeAfterFill) {
+                Text("Copy Verification Code After AutoFill", bundle: .module)
+            }
+            Toggle(isOn: $settingsModel.autoFillConditionalPasskeyUpgrade) {
+                Text("Allow Automatic Passkey Upgrades", bundle: .module)
+            }
+        } header: { Text("AutoFill & Passkeys", bundle: .module) }
+    }
+
+    private func sshAgentSection(settingsModel: SettingsViewModel) -> some View {
+        @Bindable var settingsModel = settingsModel
+        let status = settingsModel.sshAgentStatus
+        return Section {
+            Toggle(isOn: Binding(
+                get: { status.isEnabled },
+                set: { enabled in Task { _ = try? await settingsModel.setSSHAgentEnabled(enabled) } }
+            )) {
+                Text("Enable SSH Agent", bundle: .module)
+            }
+            .disabled(settingsModel.isUpdatingSSHAgent)
+
+            Picker(selection: $settingsModel.sshApprovalPolicy) {
+                Text("Ask every time", bundle: .module).tag(SSHApprovalPolicy.askEveryTime)
+                Text("Cache for 15 minutes", bundle: .module).tag(SSHApprovalPolicy.cache15Minutes)
+                Text("Until vault locks", bundle: .module).tag(SSHApprovalPolicy.untilVaultLocks)
+            } label: { Text("Approval Policy", bundle: .module) }
+            .disabled(!status.isEnabled || settingsModel.isUpdatingSSHAgent)
+
+            LabeledContent { Text("\(status.indexedKeyCount)").foregroundStyle(.secondary) } label: {
+                Text("Available SSH Keys", bundle: .module)
+            }
+
+            if !status.socketPath.isEmpty {
+                HStack {
+                    Text(status.socketPath)
+                        .font(VaultTokens.Typography.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer()
+                    Button {
+                        platformBridge.copyPlaintext(status.socketPath)
+                        copiedSocketPath = true
+                        Task {
+                            try? await Task.sleep(for: VaultMotion.copyBadgeDuration)
+                            copiedSocketPath = false
+                        }
+                    } label: {
+                        Text(copiedSocketPath ? "Copied" : "Copy Path", bundle: .module)
+                            .font(VaultTokens.Typography.caption)
                     }
                 }
-                .tag(category)
             }
-            .listStyle(.sidebar)
-            .frame(width: sidebarWidth)
 
-            VaultTokens.Colors.separator.opacity(0.45)
-                .frame(width: 0.5)
-                .ignoresSafeArea(.container, edges: .vertical)
-
-            Group {
-                switch selectedPadCategory ?? .account {
-                case .account:
-                    Form {
-                        if let error = settingsModel.errorMessage ?? store.errorMessage {
-                            Section { ErrorBannerView(message: error) }
-                        }
-                        accountSection
-                        accountsSwitcherSection
-                        customEndpointsSection(settingsModel: settingsModel)
-                        sessionSection
-                    }
-                    .formStyle(.grouped)
-                case .security:
-                    Form {
-                        if let error = settingsModel.errorMessage {
-                            Section { ErrorBannerView(message: error) }
-                        }
-                        securitySection(settingsModel: settingsModel)
-                    }
-                    .formStyle(.grouped)
-                case .autoFill:
-                    Form {
-                        autoFillSection
-                    }
-                    .formStyle(.grouped)
-                case .display:
-                    Form {
-                        appearanceAndLanguageSection(settingsModel: settingsModel)
-                    }
-                    .formStyle(.grouped)
-                case .folders:
-                    SettingsFoldersScreen(
-                        folders: folders,
-                        onCreateFolder: onCreateFolder,
-                        onRenameFolder: onRenameFolder,
-                        onDeleteFolder: onDeleteFolder
-                    )
-                case .syncStatus:
-                    SyncStatusScreen(viewModel: syncModel, accountID: account.id)
-                case .about:
-                    Form {
-                        aboutSection
-                    }
-                    .formStyle(.grouped)
+            if status.cachedApprovalCount > 0 {
+                Button { Task { await settingsModel.clearSSHApprovals() } } label: {
+                    Text("Clear Cached Approvals (\(status.cachedApprovalCount))", bundle: .module)
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } header: { Text("SSH Agent", bundle: .module) } footer: {
+            Text("Add `IdentityAgent \"\(status.socketPath)\"` to `~/.ssh/config` to connect OpenSSH to OpenVault.")
         }
     }
 
-    @ViewBuilder
-    private func padCategoryLabel(_ category: PadSettingsCategory) -> some View {
-        switch category {
-        case .account:
-            Label { Text("Account", bundle: .module) } icon: { Image(systemName: "person.crop.circle") }
-        case .security:
-            Label { Text("Security", bundle: .module) } icon: { Image(systemName: "lock.shield") }
-        case .autoFill:
-            Label { Text("AutoFill", bundle: .module) } icon: { Image(systemName: "key.viewfinder") }
-        case .display:
-            Label { Text("Display", bundle: .module) } icon: { Image(systemName: "paintbrush") }
-        case .folders:
-            Label { Text("Folders", bundle: .module) } icon: { Image(systemName: "folder") }
-        case .syncStatus:
-            Label { Text("Sync Status", bundle: .module) } icon: { Image(systemName: "arrow.triangle.2.circlepath") }
-        case .about:
-            Label { Text("About", bundle: .module) } icon: { Image(systemName: "info.circle") }
-        }
+    private func displaySection(settingsModel: SettingsViewModel) -> some View {
+        @Bindable var settingsModel = settingsModel
+        return Section {
+            Picker(selection: $settingsModel.appearance) {
+                ForEach(AppAppearance.allCases, id: \.self) { a in a.labelText.tag(a) }
+            } label: { Text("Appearance", bundle: .module) }
+
+            Picker(selection: $settingsModel.language) {
+                ForEach(AppLanguage.allCases, id: \.self) { l in l.labelText.tag(l) }
+            } label: { Text("Language", bundle: .module) }
+
+            Toggle(isOn: $settingsModel.showUsernamesInList) { Text("Show Usernames in List", bundle: .module) }
+            #if os(macOS)
+            Toggle(isOn: $settingsModel.showInMenuBar) { Text("Show in Menu Bar", bundle: .module) }
+            #endif
+        } header: { Text("Display", bundle: .module) }
     }
-    #endif
+
+    private var foldersSection: some View {
+        Section {
+            ForEach(folders) { folder in
+                HStack {
+                    Label(folder.name, systemImage: "folder")
+                    Spacer()
+                    Text("\(folder.itemCount)").font(VaultTokens.Typography.caption).foregroundStyle(.secondary)
+                    if onRenameFolder != nil {
+                        Button { renameDraft = folder.name; renamingFolder = folder } label: {
+                            Image(systemName: "pencil").foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    if onDeleteFolder != nil {
+                        Button(role: .destructive) { deletingFolder = folder } label: {
+                            Image(systemName: "trash").foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            if onCreateFolder != nil {
+                Button { newFolderName = ""; isCreatingFolder = true } label: {
+                    Label { Text("New Folder", bundle: .module) } icon: { Image(systemName: "folder.badge.plus") }
+                }
+            }
+        } header: { Text("Folders", bundle: .module) }
+    }
+
+    private var toolsAndSessionSection: some View {
+        Section {
+            NavigationLink {
+                SyncStatusScreen(viewModel: syncModel, accountID: account.id)
+            } label: {
+                Label { Text("Sync Status", bundle: .module) } icon: { Image(systemName: "arrow.triangle.2.circlepath") }
+            }
+
+            if let onLockVault {
+                Button(action: onLockVault) {
+                    Label { Text("Lock Vault Now", bundle: .module) } icon: { Image(systemName: "lock.fill") }
+                }
+            }
+
+            Button(role: .destructive) { showSignOutConfirmation = true } label: {
+                Label { Text("Sign Out", bundle: .module) } icon: { Image(systemName: "rectangle.portrait.and.arrow.right") }
+            }
+        } header: { Text("Session", bundle: .module) }
+    }
 }
