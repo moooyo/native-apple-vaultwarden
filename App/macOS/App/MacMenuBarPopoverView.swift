@@ -151,18 +151,14 @@ struct MacMenuBarPopoverView: View {
         .background(VaultTokens.Colors.subtleFill, in: Capsule())
         .padding(.horizontal, 10)
         .onAppear { Task { @MainActor in isSearchFocused = true } }
-        .task(id: quickQuery) {
+        .onChange(of: quickQuery) { _, newValue in
             selectedRowID = nil
-            let trimmed = quickQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { quickResults = []; return }
-            try? await Task.sleep(for: .milliseconds(120))
-            guard !Task.isCancelled else { return }
-            if let results = try? await appState.session.queryCiphers(
+            quickResults = appState.store.queryCiphers(
                 filter: VaultFilter(scope: .active, searchQuery: trimmed),
                 sort: .recentlyUsed
-            ) {
-                quickResults = results
-            }
+            )
         }
 
         let isSearching = !quickQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -274,7 +270,8 @@ struct MacMenuBarPopoverView: View {
                         Text(summary.name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
                         if summary.type == .secureNote {
                             Text("Secure Note").font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
-                        } else if let subtitle = summary.subtitle, !subtitle.isEmpty {
+                        } else if appState.settingsModel.showUsernamesInList,
+                                  let subtitle = summary.subtitle, !subtitle.isEmpty {
                             Text(subtitle).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
                         }
                     }
@@ -429,6 +426,11 @@ struct MacMenuBarPopoverView: View {
     }
 
     private func copyQuickTOTP(cipherID: String) {
+        if let summary = appState.store.summary(for: cipherID), summary.reprompt != 0 {
+            openMainWindow()
+            appState.copyTOTP(cipherID: cipherID)
+            return
+        }
         let lifetime = appState.clipboardLifetime
         Task {
             if let snapshot = try? await appState.session.totpCode(cipherID: cipherID, at: Date()) {

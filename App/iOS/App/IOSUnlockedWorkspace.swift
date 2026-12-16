@@ -374,6 +374,13 @@ struct IOSUnlockedWorkspace: View {
             copyVerificationCode: {
                 root.recordUserActivity()
                 guard let selected, selected.hasTOTP else { return }
+                if selected.reprompt != 0 {
+                    commandCoordinator.pendingRepromptAction = .copyTOTP(
+                        cipherID: selected.id,
+                        toastMessage: IOSLocalized.text("Copied verification code", locale: locale)
+                    )
+                    return
+                }
                 Task {
                     if let snap = try? await session.totpCode(cipherID: selected.id, at: Date()) {
                         platformBridge.copySecret(snap.code, lifetime: clipboardLifetime)

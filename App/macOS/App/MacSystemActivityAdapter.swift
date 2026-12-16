@@ -64,8 +64,10 @@ final class MacSystemActivityAdapter {
             },
         ]
 
+        // Map explicit app-hide (not transient resign-active such as Touch ID prompts) to `.background`
+        // so `.immediately` auto-lock never locks the vault mid-authentication or menu-bar interaction.
         appObservers = [
-            NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            NotificationCenter.default.addObserver(forName: NSApplication.didHideNotification, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     await self?.coordinator.handleSystemEvent(.background)
                 }

@@ -142,6 +142,10 @@ struct OpenVaultMacApp: App {
                     .environment(\.platformBridge, appState.platformBridge)
                     .optionalLocale(appState.localeOverride)
                     .preferredColorScheme(appState.settingsModel.appearance.preferredColorScheme)
+            } else {
+                ProgressView("Loading Settings…")
+                    .frame(width: 480, height: 320)
+                    .task { await bootstrap.bootstrapIfNeeded(appDelegate: appDelegate) }
             }
         }
 
@@ -302,9 +306,6 @@ private struct MacRootSceneView: View {
                 .frame(width: 560, height: 500)
 
             case .locked(let account):
-                VaultSkeletonBackdrop()
-                    .zIndex(1)
-
                 UnlockScreen(
                     viewModel: appState.unlockViewModel(for: account),
                     showsFrostedBackdrop: false,
@@ -466,6 +467,7 @@ private struct MacWindowChromeConfigurator: NSViewRepresentable {
                 window.title = "OpenVault"
                 window.titleVisibility = .visible
                 window.titlebarAppearsTransparent = false
+                window.styleMask.remove(.fullSizeContentView)
                 window.styleMask.insert(.resizable)
                 window.isMovableByWindowBackground = false
                 window.standardWindowButton(.zoomButton)?.isEnabled = true

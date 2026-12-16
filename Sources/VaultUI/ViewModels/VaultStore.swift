@@ -296,13 +296,24 @@ public final class VaultStore {
         do {
             let count = try await session.drainAutoFillInbox()
             lastHandoffOutcome = count > 0 ? .imported(count: count) : .nonePending
-            await refreshAll()
+            if count > 0 {
+                await refreshAll()
+            } else {
+                syncStatus = await session.syncStatus()
+                pendingOutboxCount = await session.pendingOutboxCount()
+            }
             return count
         } catch {
             let mapped = VaultCoreError.map(error)
             lastHandoffOutcome = .failed(mapped.localizedDescription)
             return 0
         }
+    }
+
+    /// Lightweight lock-screen status refresh so pending AutoFill banners stay accurate while locked.
+    public func refreshPendingAutoFillStatus() async {
+        syncStatus = await session.syncStatus()
+        pendingOutboxCount = await session.pendingOutboxCount()
     }
 
     public func clearSyncFeedback() {

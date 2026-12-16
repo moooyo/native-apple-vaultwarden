@@ -11,6 +11,11 @@ public enum WorkspaceRepromptAction: Identifiable, Sendable, Equatable {
         field: SecretFieldKind,
         toastMessage: String
     )
+    case copyTOTP(
+        id: UUID = UUID(),
+        cipherID: String,
+        toastMessage: String
+    )
     case editCipher(
         id: UUID = UUID(),
         cipherID: String
@@ -23,6 +28,7 @@ public enum WorkspaceRepromptAction: Identifiable, Sendable, Equatable {
     public var id: UUID {
         switch self {
         case .copySecret(let id, _, _, _),
+             .copyTOTP(let id, _, _),
              .editCipher(let id, _),
              .cloneCipher(let id, _):
             return id
@@ -133,6 +139,11 @@ public final class WorkspaceCommandCoordinator {
             let detail = try await session.cipherDetail(id: cipherID, repromptPassword: password)
             if let secret = field.extract(from: detail), !secret.isEmpty {
                 onCopySecret?(secret, toast)
+            }
+        case .copyTOTP(_, let cipherID, let toast):
+            if let snapshot = try await session.totpCode(cipherID: cipherID, at: Date()) {
+                onCopySecret?(snapshot.code, toast)
+                await session.recordItemUse(id: cipherID)
             }
         case .editCipher(_, let cipherID):
             let detail = try await session.cipherDetail(id: cipherID, repromptPassword: password)

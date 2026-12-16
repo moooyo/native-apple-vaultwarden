@@ -307,6 +307,7 @@ struct CopyableFieldRow: View {
     @State private var isTruncated = false
     @State private var showLargeType = false
     @State private var hoverDelayTask: Task<Void, Never>?
+    @State private var copyResetTask: Task<Void, Never>?
 
     let label: Text
     let value: String
@@ -388,9 +389,19 @@ struct CopyableFieldRow: View {
         }
         #endif
         .vaultHaptic(.lightImpact, trigger: copyTrigger)
-        .onChange(of: detailResetToken) { _, _ in isCopied = false; showLargeType = false }
-        .onChange(of: value) { _, _ in isCopied = false }
-        .onDisappear { hoverDelayTask?.cancel() }
+        .onChange(of: detailResetToken) { _, _ in
+            copyResetTask?.cancel()
+            isCopied = false
+            showLargeType = false
+        }
+        .onChange(of: value) { _, _ in
+            copyResetTask?.cancel()
+            isCopied = false
+        }
+        .onDisappear {
+            hoverDelayTask?.cancel()
+            copyResetTask?.cancel()
+        }
     }
 
     private func performCopy() {
@@ -405,10 +416,12 @@ struct CopyableFieldRow: View {
     }
 
     private func triggerCopiedFeedback() {
+        copyResetTask?.cancel()
         isCopied = true
         copyTrigger &+= 1
-        Task {
+        copyResetTask = Task {
             try? await Task.sleep(for: VaultMotion.copyBadgeDuration)
+            guard !Task.isCancelled else { return }
             isCopied = false
         }
     }

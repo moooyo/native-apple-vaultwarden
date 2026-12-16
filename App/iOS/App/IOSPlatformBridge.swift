@@ -91,7 +91,7 @@ final class IOSPlatformBridge: PlatformBridge {
         return exportedURLs != nil
     }
 
-    func pickSendFileURL() async throws -> URL? {
+    func pickAttachmentFileURL() async throws -> URL? {
         dismissActivePicker()
 
         guard let presenter = Self.topmostViewController() else {
@@ -123,7 +123,7 @@ final class IOSPlatformBridge: PlatformBridge {
 
     /// Deletes a staged Send file (and its per-upload UUID directory under `tmp/openvault-send-staging/`),
     /// or cleans up all staged Send files tracked by this bridge when `url` is `nil`.
-    func cleanupStagedSendFile(at url: URL?) {
+    func cleanupStagedAttachmentFile(at url: URL?) {
         if let url {
             let standardized = url.standardizedFileURL
             trackedStagedSendFileURLs.remove(standardized)
@@ -153,7 +153,7 @@ final class IOSPlatformBridge: PlatformBridge {
         activeQRScanner = nil
         activeWebAuthnSession?.cancel()
         activeWebAuthnSession = nil
-        cleanupStagedSendFile(at: nil)
+        cleanupStagedAttachmentFile(at: nil)
     }
 
     // MARK: - TOTP QR Code Scanning (Camera, Image Picker, Clipboard)

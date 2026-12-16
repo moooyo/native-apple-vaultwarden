@@ -48,7 +48,6 @@ struct IOSVaultTab: View {
     @Environment(\.vaultToastCoordinator) private var toastCoordinator
 
     @Namespace private var pinnedZoomNamespace
-    @State private var availableWidth: CGFloat = 0
     @State private var navigationPath: [IOSVaultRoute] = []
     @State private var hasExplicitSelection = false
     @State private var editPresentation: IOSEditPresentation?
@@ -65,9 +64,7 @@ struct IOSVaultTab: View {
     ]
 
     private var usesPadSplitLayout: Bool {
-        let minSplitWidth: CGFloat = dynamicTypeSize.isAccessibilitySize ? 960 : 680
-        let meetsWidth = availableWidth == 0 ? !dynamicTypeSize.isAccessibilitySize : availableWidth >= minSplitWidth
-        return horizontalSizeClass == .regular && meetsWidth
+        horizontalSizeClass == .regular && !dynamicTypeSize.isAccessibilitySize
     }
 
     private var showPinnedOverview: Bool {
@@ -116,7 +113,6 @@ struct IOSVaultTab: View {
                 }
             }
         }
-        .onGeometryChange(for: CGFloat.self, of: \.size.width) { availableWidth = $0 }
         .vaultHaptic(.mediumImpact, trigger: trashHapticTrigger)
         .vaultHaptic(.selection, trigger: chipHapticTrigger)
         .onChange(of: usesPadSplitLayout) { wasSplit, isSplit in
@@ -240,7 +236,7 @@ struct IOSVaultTab: View {
 
     private func itemDetailDestination(cipherID: String, popOnMutate: Bool) -> some View {
         IOSItemDetailHost(
-            session: session,
+            store: store,
             accountID: account.id,
             cipherID: cipherID,
             clipboardLifetime: settingsModel.clipboardLifetime.timeInterval,
@@ -292,16 +288,9 @@ struct IOSVaultTab: View {
                 vaultListModel.selectedCipherID = cloned.id
                 hasExplicitSelection = true
                 if !usesPadSplitLayout { navigationPath = [.item(cloned.id)] }
-                Task {
-                    await store.refreshVaultProjections()
-                    await vaultListModel.reload()
-                }
             },
             onPasskeyDeleted: {
-                Task {
-                    await store.refreshVaultProjections()
-                    await vaultListModel.reload()
-                }
+                Task { await store.refreshVaultProjections() }
             }
         )
     }
