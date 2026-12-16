@@ -44,7 +44,6 @@ struct VaultUIScreenTests {
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let settingsVM = SettingsViewModel(store: store, preferences: defaults)
-        let syncVM = SyncStatusViewModel(store: store)
         let codesVM = CodesViewModel(store: store)
         let generatorVM = GeneratorViewModel(session: session)
         let sendVM = SendWorkspaceViewModel(session: session)
@@ -71,10 +70,9 @@ struct VaultUIScreenTests {
             serverBaseURL: sampleAccount.serverURL,
             clipboardLifetime: 30
         )
-        _ = SyncStatusScreen(viewModel: syncVM, accountID: sampleAccount.id)
+        _ = SyncStatusScreen(store: store, accountID: sampleAccount.id)
         _ = SettingsScreen(
             settingsModel: settingsVM,
-            syncModel: syncVM,
             store: store,
             account: sampleAccount,
             folders: [],
@@ -122,5 +120,35 @@ struct VaultUIScreenTests {
             locale: Locale(identifier: "en")
         )
         #expect(restore.contains("Work") || !restore.isEmpty)
+    }
+
+    @Test("OS 26 AppIntents generate strong passwords locally and return zero Spotlight entities while locked")
+    func appIntentsAndSpotlightPrivacy() async throws {
+        let genIntent = GeneratePasswordIntent(length: 24, includeSymbols: true)
+        let result = try await genIntent.perform()
+        let password = result.value ?? ""
+        #expect(password.count == 24)
+
+        // When locked / unattached, Spotlight entity query returns empty results (zero leakage).
+        let query = VaultItemEntityQuery()
+        let lockedSuggested = try await query.suggestedEntities()
+        #expect(lockedSuggested.isEmpty)
+
+        let summary = CipherSummary(
+            id: "c-entity-1",
+            accountID: "acct-1",
+            type: .login,
+            name: "GitHub",
+            subtitle: "octocat",
+            domains: ["github.com"],
+            revisionDate: Date()
+        )
+        let entity = VaultItemAppEntity(summary: summary)
+        #expect(entity.id == "c-entity-1")
+        #expect(entity.name == "GitHub")
+        #expect(entity.subtitle == "octocat")
+        #expect(entity.category == "Login")
+        #expect(entity.primaryDomain == "github.com")
+        #expect(OpenVaultShortcutsProvider.appShortcuts.count == 3)
     }
 }

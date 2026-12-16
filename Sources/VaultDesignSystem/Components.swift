@@ -59,7 +59,7 @@ public struct ConcentricRectangleCard<Content: View>: View {
     }
 
     public var body: some View {
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let shape = ConcentricRectangle(corners: .concentric(minimum: .fixed(cornerRadius)), isUniform: true)
         let isHighContrast = colorSchemeContrast == .increased
 
         content
@@ -67,10 +67,10 @@ public struct ConcentricRectangleCard<Content: View>: View {
             .background(VaultTokens.Colors.cardBackground, in: shape)
             .overlay {
                 if isHighContrast {
-                    shape.strokeBorder(VaultTokens.Colors.highContrastBorder, lineWidth: 1)
+                    shape.stroke(VaultTokens.Colors.highContrastBorder, lineWidth: 2)
                 } else {
                     #if os(macOS)
-                    shape.strokeBorder(VaultTokens.Colors.separator.opacity(0.45), lineWidth: 0.5)
+                    shape.stroke(VaultTokens.Colors.separator.opacity(0.45), lineWidth: 1)
                     #endif
                 }
             }
@@ -78,7 +78,7 @@ public struct ConcentricRectangleCard<Content: View>: View {
     }
 }
 
-// MARK: - GlassScrim
+// MARK: - GlassScrim & GlassActionGroup
 
 /// Navigation and chrome-layer Liquid Glass container backed directly by OS 26 `.glassEffect`.
 public struct GlassScrim<S: InsettableShape, Content: View>: View {
@@ -99,6 +99,29 @@ public struct GlassScrim<S: InsettableShape, Content: View>: View {
     public var body: some View {
         content
             .glassEffect(interactive ? .regular.interactive() : .regular, in: shape)
+    }
+}
+
+/// Groups adjacent OS 26 Liquid Glass action pills inside a native `GlassEffectContainer`
+/// so chrome controls blend and morph cohesively.
+public struct GlassActionGroup<Content: View>: View {
+    private let spacing: CGFloat
+    private let content: Content
+
+    public init(
+        spacing: CGFloat = VaultTokens.Spacing.sm,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.spacing = spacing
+        self.content = content()
+    }
+
+    public var body: some View {
+        GlassEffectContainer(spacing: spacing) {
+            HStack(spacing: spacing) {
+                content
+            }
+        }
     }
 }
 

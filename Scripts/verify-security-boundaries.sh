@@ -161,9 +161,22 @@ for forbidden_host_file in (
     "Sources/VaultAutoFillEngine/SecurityBridge/DatabaseKeyProvider.swift",
     "Sources/VaultAutoFillEngine/SecurityBridge/SessionTokenStore.swift",
     "Sources/VaultAutoFillEngine/Keyring/VaultKeyring+SendsAndAttachments.swift",
+    "Sources/VaultAutoFillEngine/SecurityBridge/AutoFillSnapshotStore.swift",
+    "Sources/VaultAutoFillEngine/SecurityBridge/AutoFillEventInbox.swift",
+    "Sources/VaultAutoFillEngine/SecurityBridge/AutoFillAccessState.swift",
 ):
     if (repo / forbidden_host_file).exists():
-        fail(f"{forbidden_host_file}: host-only privileged file must live in VaultCore, not VaultAutoFillEngine")
+        fail(f"{forbidden_host_file}: removed or host-only file must not exist in VaultAutoFillEngine")
+
+intents_file = repo / "Sources/VaultUI/Intents/OpenVaultAppIntents.swift"
+if intents_file.exists():
+    intents_code = "\n".join(
+        line for line in intents_file.read_text(encoding="utf-8").splitlines()
+        if not line.lstrip().startswith("//")
+    )
+    for forbidden_secret_prop in ("var password", "var totp", "var privateKey", "var cardNumber", "var cvv"):
+        if forbidden_secret_prop in intents_code:
+            fail(f"Sources/VaultUI/Intents/OpenVaultAppIntents.swift: Spotlight/AppIntents entity must never expose '{forbidden_secret_prop}'")
 
 vds_match = re.search(r'\.target\(\s*name:\s*"VaultDesignSystem".*?\n        \),', package_swift, re.S)
 if not vds_match:

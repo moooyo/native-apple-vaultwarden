@@ -43,49 +43,16 @@ public enum VaultTokens: Sendable {
     /// Compact badge, field, and nested control corner radius (8 pt).
     public static let compactRadius: CGFloat = 8
 
-    /// Typography roles aligned with platform HIG scales: iOS/iPadOS roles scale with Dynamic Type,
-    /// while macOS uses fixed desktop-density sizes for display/chrome roles (22pt title, 15pt
-    /// section title, 13pt subheadline, 11pt footnote/caption) alongside semantic text styles for
-    /// `largeTitle`, `headline`, `body`, and monospaced roles.
+    /// Semantic OS 26 typography roles scaling automatically with Dynamic Type across macOS, iOS, and iPadOS.
     public enum Typography: Sendable {
         public static let largeTitle: Font = .largeTitle.weight(.bold)
-        public static var title: Font {
-            #if os(macOS)
-            .system(size: 22, weight: .bold)
-            #else
-            .title2.weight(.bold)
-            #endif
-        }
-        public static var sectionTitle: Font {
-            #if os(macOS)
-            .system(size: 15, weight: .semibold)
-            #else
-            .title3.weight(.semibold)
-            #endif
-        }
+        public static let title: Font = .title2.weight(.bold)
+        public static let sectionTitle: Font = .title3.weight(.semibold)
         public static let headline: Font = .headline
         public static let body: Font = .body
-        public static var subheadline: Font {
-            #if os(macOS)
-            .system(size: 13)
-            #else
-            .subheadline
-            #endif
-        }
-        public static var footnote: Font {
-            #if os(macOS)
-            .system(size: 11)
-            #else
-            .footnote
-            #endif
-        }
-        public static var caption: Font {
-            #if os(macOS)
-            .system(size: 11)
-            #else
-            .caption
-            #endif
-        }
+        public static let subheadline: Font = .subheadline
+        public static let footnote: Font = .footnote
+        public static let caption: Font = .caption
         public static let monospacedCode: Font = .system(.title3, design: .monospaced).weight(.semibold)
         public static let monospacedCodeLarge: Font = .system(.largeTitle, design: .monospaced).weight(.bold)
         public static let monospacedSecret: Font = .system(.body, design: .monospaced)
@@ -117,15 +84,10 @@ public enum VaultTokens: Sendable {
             (colorScheme == .dark && contrast == .increased) ? .black : .white
         }
 
-        // MARK: Adaptive surfaces
+        // MARK: Adaptive surfaces (semantic system materials & colors)
         public static var cardBackground: Color {
             #if os(macOS)
-            Color(nsColor: NSColor(name: nil) { appearance in
-                let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-                return isDark
-                    ? NSColor(calibratedWhite: 0.165, alpha: 1.0)
-                    : NSColor.white
-            })
+            Color(nsColor: .controlBackgroundColor)
             #else
             Color(uiColor: .secondarySystemGroupedBackground)
             #endif
@@ -133,12 +95,7 @@ public enum VaultTokens: Sendable {
 
         public static var groupedBackground: Color {
             #if os(macOS)
-            Color(nsColor: NSColor(name: nil) { appearance in
-                let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-                return isDark
-                    ? NSColor(calibratedWhite: 0.11, alpha: 1.0)
-                    : NSColor(calibratedWhite: 0.955, alpha: 1.0)
-            })
+            Color(nsColor: .windowBackgroundColor)
             #else
             Color(uiColor: .systemGroupedBackground)
             #endif

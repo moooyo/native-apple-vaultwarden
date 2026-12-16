@@ -8,7 +8,6 @@ public struct SettingsScreen: View {
     @Environment(\.locale) private var locale
 
     private let settingsModel: SettingsViewModel
-    private let syncModel: SyncStatusViewModel
     private let store: VaultStore
     private let account: AccountInfo
     private let folders: [FolderSummary]
@@ -31,7 +30,6 @@ public struct SettingsScreen: View {
 
     public init(
         settingsModel: SettingsViewModel,
-        syncModel: SyncStatusViewModel,
         store: VaultStore,
         account: AccountInfo,
         folders: [FolderSummary],
@@ -43,7 +41,6 @@ public struct SettingsScreen: View {
         onLockVault: (() -> Void)? = nil
     ) {
         self.settingsModel = settingsModel
-        self.syncModel = syncModel
         self.store = store
         self.account = account
         self.folders = folders
@@ -318,7 +315,7 @@ public struct SettingsScreen: View {
     private var toolsAndSessionSection: some View {
         Section {
             NavigationLink {
-                SyncStatusScreen(viewModel: syncModel, accountID: account.id)
+                SyncStatusScreen(store: store, accountID: account.id)
             } label: {
                 Label { Text("Sync Status", bundle: .module) } icon: { Image(systemName: "arrow.triangle.2.circlepath") }
             }

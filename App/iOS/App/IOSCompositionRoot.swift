@@ -27,7 +27,6 @@ final class IOSCompositionRoot {
     private(set) var timeoutCoordinator: SessionTimeoutCoordinator?
     private(set) var settingsModel: SettingsViewModel?
     private(set) var generatorModel: GeneratorViewModel?
-    private(set) var syncModel: SyncStatusViewModel?
 
     private(set) var bootstrapError: String?
     /// Remains `false` while no app scene is active or while monotonic auto-lock evaluation
@@ -35,11 +34,11 @@ final class IOSCompositionRoot {
     private(set) var foregroundReady: Bool = false
 
     var pendingAutoFillStatus: PendingAutoFillHandoffStatus {
-        syncModel?.pendingAutoFillStatus ?? PendingAutoFillHandoffStatus()
+        store?.pendingAutoFillStatus ?? PendingAutoFillHandoffStatus()
     }
 
     var pendingAutoFillSaveCount: Int {
-        syncModel?.pendingAutoFillSaveCount ?? 0
+        store?.pendingAutoFillSaveCount ?? 0
     }
 
     var pendingAutoFillPromptMessage: String? {
@@ -223,7 +222,7 @@ final class IOSCompositionRoot {
 
         if case .unlocked(let account) = store.phase {
             await settingsModel.loadStatus(for: account)
-            _ = await syncModel?.drainAutoFillHandoffs()
+            _ = await store.drainAutoFillHandoffs()
         }
     }
 
@@ -239,18 +238,18 @@ final class IOSCompositionRoot {
                 return
             }
             let work = Task { @MainActor [weak self] in
-                guard let self, let syncModel = self.syncModel, self.store?.isUnlocked == true else {
+                guard let self, let store = self.store, store.isUnlocked else {
                     processingTask.setTaskCompleted(success: true)
                     return
                 }
                 await self.timeoutCoordinator?.evaluateIdleTimeout()
-                guard self.store?.isUnlocked == true else {
+                guard store.isUnlocked else {
                     processingTask.setTaskCompleted(success: true)
                     return
                 }
-                let drained = await syncModel.drainAutoFillHandoffs()
+                let drained = await store.drainAutoFillHandoffs()
                 if drained > 0 {
-                    _ = await syncModel.syncIfNeeded(forceFullSync: false)
+                    _ = await store.syncIfNeeded(forceFullSync: false)
                 }
                 processingTask.setTaskCompleted(success: true)
             }
@@ -281,7 +280,7 @@ final class IOSCompositionRoot {
     func clearUnlockedViewModels() {
         clipboard.clearIfOwned()
         generatorModel?.clear()
-        syncModel?.clear()
+        store?.clearSyncFeedback()
         settingsModel?.clearTransientSessionState()
         HostContainerBootstrap.cleanupTemporaryStagingDirectories()
     }
@@ -311,14 +310,12 @@ final class IOSCompositionRoot {
             let session = bootstrapped.session
             let store = VaultStore(session: session)
             let settingsModel = SettingsViewModel(store: store)
-            let syncModel = SyncStatusViewModel(store: store)
             let generatorModel = GeneratorViewModel(session: session)
             let timeout = SessionTimeoutCoordinator(store: store, settingsModel: settingsModel)
 
             self.session = session
             self.store = store
             self.settingsModel = settingsModel
-            self.syncModel = syncModel
             self.generatorModel = generatorModel
             self.timeoutCoordinator = timeout
 

@@ -3,6 +3,13 @@ import Observation
 import VaultCore
 import VaultPrimitives
 
+/// Feedback surfaced after manually draining staged AutoFill handoff events.
+public enum AutoFillHandoffFeedback: Sendable, Equatable {
+    case imported(count: Int)
+    case nonePending
+    case failed(String)
+}
+
 /// High-level UI lifecycle phase derived from `VaultStore`.
 public enum SessionPhase: Equatable, Sendable {
     case loading
@@ -42,11 +49,20 @@ public final class VaultStore {
     public private(set) var folders: [FolderSummary] = []
     public private(set) var sshAgentStatus: SSHAgentStatus = SSHAgentStatus()
     public private(set) var syncStatus: SyncStatusReport = SyncStatusReport(accountID: "")
+    public private(set) var pendingOutboxCount: Int = 0
     public private(set) var isBootstrapping: Bool = false
     public private(set) var isSyncing: Bool = false
+    public private(set) var isDrainingAutoFill: Bool = false
+    public private(set) var lastSyncOutcome: SyncOutcome?
+    public private(set) var lastHandoffOutcome: AutoFillHandoffFeedback?
+    public var syncErrorMessage: String?
     public private(set) var vaultRevision: UInt64 = 0
     public private(set) var contentGeneration: UUID = UUID()
     public var errorMessage: String?
+
+    public var pendingAutoFillStatus: PendingAutoFillHandoffStatus { syncStatus.pendingHandoffs }
+    public var hasPendingAutoFillHandoffs: Bool { pendingAutoFillStatus.hasPendingEvents }
+    public var pendingAutoFillSaveCount: Int { pendingAutoFillStatus.totalPendingCount }
 
     @ObservationIgnored
     private var searchDocuments: [String: SearchDocumentCipher] = [:]
@@ -153,6 +169,7 @@ public final class VaultStore {
     // MARK: - Lifecycle
 
     public func startObserving() {
+        OpenVaultIntentsBridge.shared.attach(store: self)
         guard eventTask == nil else { return }
         eventTask = Task { [weak self] in
             guard let self else { return }
@@ -184,6 +201,7 @@ public final class VaultStore {
             policy = await session.policy()
             sshAgentStatus = await session.sshAgentStatus()
             syncStatus = await session.syncStatus()
+            pendingOutboxCount = await session.pendingOutboxCount()
             await refreshVaultProjections()
             errorMessage = nil
         } catch {
@@ -262,9 +280,62 @@ public final class VaultStore {
     public func sync(forceFullSync: Bool = false) async throws -> SyncOutcome {
         isSyncing = true
         defer { isSyncing = false }
-        let outcome = try await session.sync(forceFullSync: forceFullSync)
-        await refreshAll()
-        return outcome
+        do {
+            let outcome = try await session.sync(forceFullSync: forceFullSync)
+            lastSyncOutcome = outcome
+            syncErrorMessage = nil
+            await refreshAll()
+            return outcome
+        } catch {
+            let mapped = VaultCoreError.map(error)
+            syncErrorMessage = mapped.localizedDescription
+            throw mapped
+        }
+    }
+
+    @discardableResult
+    public func syncIfNeeded(forceFullSync: Bool = false) async -> SyncOutcome? {
+        guard !isSyncing, isUnlocked else { return nil }
+        return try? await sync(forceFullSync: forceFullSync)
+    }
+
+    @discardableResult
+    public func drainAutoFillHandoffs() async -> Int {
+        guard !isDrainingAutoFill, isUnlocked else { return 0 }
+        isDrainingAutoFill = true
+        defer { isDrainingAutoFill = false }
+        do {
+            let count = try await session.drainAutoFillInbox()
+            lastHandoffOutcome = count > 0 ? .imported(count: count) : .nonePending
+            await refreshAll()
+            return count
+        } catch {
+            let mapped = VaultCoreError.map(error)
+            lastHandoffOutcome = .failed(mapped.localizedDescription)
+            return 0
+        }
+    }
+
+    @discardableResult
+    public func drainOfflineOutbox() async -> Int {
+        guard !isSyncing, isUnlocked else { return 0 }
+        isSyncing = true
+        defer { isSyncing = false }
+        do {
+            let count = try await session.drainOutbox()
+            syncErrorMessage = nil
+            await refreshAll()
+            return count
+        } catch {
+            syncErrorMessage = VaultCoreError.map(error).localizedDescription
+            return 0
+        }
+    }
+
+    public func clearSyncFeedback() {
+        lastSyncOutcome = nil
+        lastHandoffOutcome = nil
+        syncErrorMessage = nil
     }
 
     private func clearVaultProjections() {
@@ -287,15 +358,18 @@ public final class VaultStore {
             reconcileContentGeneration()
             await refreshVaultProjections()
             syncStatus = await session.syncStatus()
+            pendingOutboxCount = await session.pendingOutboxCount()
         case .vaultChanged:
             await refreshVaultProjections()
             syncStatus = await session.syncStatus()
+            pendingOutboxCount = await session.pendingOutboxCount()
         case .syncCompleted:
             accounts = (try? await session.accounts()) ?? []
             activeAccount = accounts.first(where: \.isActive) ?? accounts.first
             reconcileContentGeneration()
             await refreshVaultProjections()
             syncStatus = await session.syncStatus()
+            pendingOutboxCount = await session.pendingOutboxCount()
         case .policyChanged(let updated):
             policy = updated
         case .sshAgentChanged(let status):

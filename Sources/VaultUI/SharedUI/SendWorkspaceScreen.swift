@@ -206,15 +206,24 @@ public struct SendWorkspaceScreen: View {
                 if let detail = viewModel.selectedDetail, detail.id == send.id {
                     if let url = detail.shareURL, !url.isEmpty {
                         ConcentricRectangleCard {
-                            CopyableFieldRow(
-                                label: Text("Share Link", bundle: .module),
-                                value: url,
-                                monospaced: true,
-                                onCopy: {
-                                    platformBridge.copyPlaintext(url)
-                                    showToast(VaultSharedStrings.localized("Link copied", locale: locale))
+                            VStack(alignment: .leading, spacing: VaultTokens.Spacing.sm) {
+                                CopyableFieldRow(
+                                    label: Text("Share Link", bundle: .module),
+                                    value: url,
+                                    monospaced: true,
+                                    onCopy: {
+                                        platformBridge.copyPlaintext(url)
+                                        showToast(VaultSharedStrings.localized("Link copied", locale: locale))
+                                    }
+                                )
+                                if let parsedShareURL = URL(string: url) {
+                                    ShareLink(item: parsedShareURL) {
+                                        Label { Text("Share Link", bundle: .module) } icon: { Image(systemName: "square.and.arrow.up") }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
                                 }
-                            )
+                            }
                         }
                     }
                     if detail.type == .text, let text = detail.text, !text.isEmpty {

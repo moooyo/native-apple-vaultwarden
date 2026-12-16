@@ -25,7 +25,6 @@ struct IOSUnlockedWorkspace: View {
     let account: AccountInfo
     let settingsModel: SettingsViewModel
     let generatorModel: GeneratorViewModel
-    let syncModel: SyncStatusViewModel
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.locale) private var locale
@@ -56,8 +55,7 @@ struct IOSUnlockedWorkspace: View {
         platformBridge: IOSPlatformBridge,
         account: AccountInfo,
         settingsModel: SettingsViewModel,
-        generatorModel: GeneratorViewModel,
-        syncModel: SyncStatusViewModel
+        generatorModel: GeneratorViewModel
     ) {
         self.root = root
         self.session = session
@@ -66,7 +64,6 @@ struct IOSUnlockedWorkspace: View {
         self.account = account
         self.settingsModel = settingsModel
         self.generatorModel = generatorModel
-        self.syncModel = syncModel
         self._vaultListModel = State(initialValue: VaultListViewModel(store: store))
         self._searchListModel = State(initialValue: VaultListViewModel(store: store))
         self._codesModel = State(initialValue: CodesViewModel(store: store))
@@ -90,7 +87,6 @@ struct IOSUnlockedWorkspace: View {
             account: account,
             settingsModel: settingsModel,
             vaultListModel: vaultListModel,
-            syncModel: syncModel,
             commandCoordinator: commandCoordinator,
             forcedTitleKey: forcedTitleKey,
             forcedVerbatimTitle: forcedVerbatimTitle,
@@ -307,7 +303,6 @@ struct IOSUnlockedWorkspace: View {
         NavigationStack {
             SettingsScreen(
                 settingsModel: settingsModel,
-                syncModel: syncModel,
                 store: store,
                 account: account,
                 folders: vaultListModel.folders,
@@ -396,7 +391,7 @@ struct IOSUnlockedWorkspace: View {
                 root.recordUserActivity()
                 Task {
                     do {
-                        _ = try await syncModel.sync(forceFullSync: false)
+                        _ = try await store.sync(forceFullSync: false)
                         toastCoordinator.show(message: IOSLocalized.text("Vault synced", locale: locale))
                     } catch {
                         toastCoordinator.show(message: VaultCoreError.map(error).localizedDescription)
