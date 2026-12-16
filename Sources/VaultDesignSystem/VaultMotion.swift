@@ -1,11 +1,5 @@
 import SwiftUI
 
-/// Reduced-motion strategy resolved from accessibility preferences.
-public enum VaultMotionMode: Sendable, Equatable, Hashable {
-    case standard
-    case reducedOpacity
-}
-
 /// Lightweight, reduced-motion-aware native SwiftUI animation and transition helpers.
 public enum VaultMotion: Sendable {
     public static let copyBadgeDuration: Duration = .milliseconds(1600)
@@ -17,12 +11,6 @@ public enum VaultMotion: Sendable {
     public static let macColumnEnterDuration: TimeInterval = 0.28
     public static let macColumnStaggerStep: TimeInterval = 0.04
     public static let largeTypeHoverDelay: Duration = .milliseconds(450)
-    public static let sshApprovalDwellDuration: Duration = .milliseconds(700)
-    public static let sshApprovalCloseDuration: TimeInterval = 0.24
-
-    public static func mode(reduceMotion: Bool) -> VaultMotionMode {
-        reduceMotion ? .reducedOpacity : .standard
-    }
 
     public static func standard(reduceMotion: Bool) -> Animation {
         reduceMotion ? .easeInOut(duration: reducedFadeDuration) : .smooth(duration: 0.30)

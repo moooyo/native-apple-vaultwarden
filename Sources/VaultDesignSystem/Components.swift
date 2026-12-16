@@ -683,6 +683,41 @@ public struct ItemTileBadge: View {
     }
 }
 
+/// Applies native Liquid Glass button styling (`.glassProminent` / `.glass`) when transparency is
+/// enabled, automatically falling back to `.borderedProminent` / `.bordered` under Reduce Transparency
+/// or Increase Contrast without duplicating button bodies.
+private struct AdaptiveGlassButtonModifier: ViewModifier {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+    let prominent: Bool
+
+    func body(content: Content) -> some View {
+        let useGlass = GlassResolution.resolve(
+            reduceTransparency: reduceTransparency,
+            colorSchemeContrast: contrast
+        ).isTranslucent
+        if prominent {
+            if useGlass {
+                content.buttonStyle(.glassProminent)
+            } else {
+                content.buttonStyle(.borderedProminent)
+            }
+        } else {
+            if useGlass {
+                content.buttonStyle(.glass)
+            } else {
+                content.buttonStyle(.bordered)
+            }
+        }
+    }
+}
+
+public extension View {
+    func vaultAdaptiveGlassButton(prominent: Bool = false) -> some View {
+        modifier(AdaptiveGlassButtonModifier(prominent: prominent))
+    }
+}
+
 #if os(macOS)
 /// Attaches `window.sharingType = .none` to the hosting macOS `NSWindow` (including
 /// sheets, Settings windows, and `MenuBarExtra` popovers) so secrets and live TOTP codes

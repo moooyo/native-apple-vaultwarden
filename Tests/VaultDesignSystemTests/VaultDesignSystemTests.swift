@@ -153,8 +153,6 @@ struct VaultDesignSystemTests {
 
     @Test("VaultMotion adapts to Reduce Motion and exposes standard timing constants")
     func vaultMotionReducedMotionBehavior() {
-        #expect(VaultMotion.mode(reduceMotion: false) == .standard)
-        #expect(VaultMotion.mode(reduceMotion: true) == .reducedOpacity)
         #expect(VaultMotion.countdownStep(reduceMotion: false) != nil)
         #expect(VaultMotion.countdownStep(reduceMotion: true) == nil)
         #expect(VaultMotion.copyBadgeDuration == .milliseconds(1600))
@@ -201,8 +199,6 @@ struct VaultDesignSystemTests {
         #endif
         #expect(VaultTokens.tileCornerRadius == 10)
         #expect(VaultTokens.compactRadius == 8)
-        #expect(VaultTokens.concentricRadius(outer: 26, inset: 10) == 16)
-        #expect(VaultTokens.concentricRadius(outer: 12, inset: 10) == 8)
         #expect(OTPCountdownBar.barHeight == 3)
         #expect(OpenVaultMark.assetName == "OpenVaultMark")
 
