@@ -313,6 +313,18 @@ extension VaultSession {
             await keyring.lockAll()
             throw error
         }
+        // Single-account personal vault: purge any previously stored distinct account.
+        if let existingAccounts = try? await fileStore.accounts() {
+            for other in existingAccounts where other.id != stored.id {
+                invalidateAPIClient(accountID: other.id)
+                await authMiddleware.revoke(accountID: other.id)
+                await sessionTokenStore.clearAccount(accountID: other.id)
+                await keychain.disableBiometricUnlock(accountID: other.id)
+                await ConditionalPasskeyUpgradeTicketStore(keychain: keychain).clear(accountID: other.id)
+                await eventStore.purgeAccount(accountID: other.id)
+                try? await fileStore.deleteAccount(id: other.id)
+            }
+        }
         invalidateAPIClient(accountID: stored.id)
 
         generation &+= 1

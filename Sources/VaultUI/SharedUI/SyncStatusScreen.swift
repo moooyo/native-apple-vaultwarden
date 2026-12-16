@@ -78,36 +78,24 @@ public struct SyncStatusScreen: View {
             } header: { Text("Vault Sync", bundle: .module) }
 
             Section {
+                let pending = store.pendingAutoFillStatus
+                let totalAutoFillQueued = store.pendingOutboxCount + pending.totalPendingCount
                 LabeledContent {
-                    Text("\(store.pendingOutboxCount)").foregroundStyle(.secondary)
-                } label: { Text("Pending Offline Changes", bundle: .module) }
+                    Text("\(totalAutoFillQueued)").foregroundStyle(.secondary)
+                } label: { Text("Staged AutoFill Items", bundle: .module) }
 
-                if store.pendingOutboxCount > 0 {
+                if totalAutoFillQueued > 0 {
                     Button {
                         Task {
-                            let uploaded = await store.drainOfflineOutbox()
+                            let uploaded = await store.drainAutoFillHandoffs()
                             if uploaded > 0 { syncHapticTrigger &+= 1 }
                         }
                     } label: {
-                        Label { Text("Upload Offline Changes", bundle: .module) } icon: { Image(systemName: "icloud.and.arrow.up") }
-                    }
-                    .disabled(store.isSyncing)
-                }
-
-                let pending = store.pendingAutoFillStatus
-                LabeledContent {
-                    Text("\(pending.totalPendingCount)").foregroundStyle(.secondary)
-                } label: { Text("Staged AutoFill Items", bundle: .module) }
-
-                if pending.hasPendingEvents {
-                    Button {
-                        Task { _ = await store.drainAutoFillHandoffs() }
-                    } label: {
                         Label { Text("Upload Staged AutoFill Items", bundle: .module) } icon: { Image(systemName: "icloud.and.arrow.up") }
                     }
-                    .disabled(store.isDrainingAutoFill)
+                    .disabled(store.isDrainingAutoFill || store.isSyncing)
                 }
-            } header: { Text("Offline Queue & AutoFill", bundle: .module) }
+            } header: { Text("AutoFill Queue", bundle: .module) }
         }
         .formStyle(.grouped)
         .navigationTitle(showsNavigationTitle ? Text("Sync Status", bundle: .module) : Text(""))

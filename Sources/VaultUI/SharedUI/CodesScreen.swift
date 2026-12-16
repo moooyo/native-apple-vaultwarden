@@ -2,7 +2,19 @@ import SwiftUI
 import VaultCore
 import VaultPrimitives
 
-/// Live RFC 6238 TOTP authenticator codes workspace.
+/// Live TOTP entry pairing its `CipherSummary` with its current generated `TOTPCodeSnapshot`.
+public struct TOTPEntry: Identifiable, Sendable, Equatable, Hashable {
+    public var id: String { summary.id }
+    public let summary: CipherSummary
+    public let snapshot: TOTPCodeSnapshot
+
+    public init(summary: CipherSummary, snapshot: TOTPCodeSnapshot) {
+        self.summary = summary
+        self.snapshot = snapshot
+    }
+}
+
+/// Store-first live RFC 6238 TOTP authenticator codes workspace.
 public struct CodesScreen: View {
     @Environment(\.platformBridge) private var platformBridge
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -10,40 +22,53 @@ public struct CodesScreen: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
 
-    private let viewModel: CodesViewModel
+    private let store: VaultStore
     private let accountID: String
     private let clipboardLifetime: TimeInterval?
     private let onAddCodeLogin: (() -> Void)?
 
+    @State private var searchQuery = ""
+    @State private var entries: [TOTPEntry] = []
+    @State private var isLoading = false
+    @State private var errorMessage: String?
     @State private var copiedCipherID: String?
     @State private var copyTrigger = 0
     @State private var selectedEntryID: String?
 
     public init(
-        viewModel: CodesViewModel,
+        store: VaultStore,
         accountID: String,
         clipboardLifetime: TimeInterval?,
         onAddCodeLogin: (() -> Void)? = nil
     ) {
-        self.viewModel = viewModel
+        self.store = store
         self.accountID = accountID
         self.clipboardLifetime = clipboardLifetime
         self.onAddCodeLogin = onAddCodeLogin
     }
 
+    private var filteredEntries: [TOTPEntry] {
+        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return entries }
+        return entries.filter { entry in
+            entry.summary.name.lowercased().contains(trimmed)
+                || (entry.summary.subtitle?.lowercased().contains(trimmed) ?? false)
+                || entry.summary.domains.contains { $0.lowercased().contains(trimmed) }
+        }
+    }
+
     public var body: some View {
-        @Bindable var viewModel = viewModel
-        let entries = viewModel.filteredEntries
+        let displayed = filteredEntries
 
         Group {
-            if viewModel.isLoading && viewModel.entries.isEmpty {
+            if isLoading && entries.isEmpty {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let error = viewModel.errorMessage, entries.isEmpty {
-                ErrorBannerView(message: error) { Task { await viewModel.load(at: Date()) } }
+            } else if let error = errorMessage, displayed.isEmpty {
+                ErrorBannerView(message: error) { Task { await loadCodes(at: Date()) } }
                     .frame(maxWidth: 440)
                     .padding(VaultTokens.Spacing.lg)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if entries.isEmpty {
+            } else if displayed.isEmpty {
                 ContentUnavailableView {
                     Label { Text("No Verification Codes", bundle: .module) } icon: { Image(systemName: "clock.badge.checkmark") }
                 } description: {
@@ -58,19 +83,19 @@ public struct CodesScreen: View {
                 }
             } else {
                 #if os(macOS)
-                macLayout(entries: entries)
+                macLayout(entries: displayed)
                 #else
                 if horizontalSizeClass == .regular {
-                    regularGrid(entries: entries)
+                    regularGrid(entries: displayed)
                 } else {
-                    compactList(entries: entries)
+                    compactList(entries: displayed)
                 }
                 #endif
             }
         }
         .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
         #if os(macOS)
-        .searchable(text: $viewModel.searchQuery, prompt: Text("Search verification codes", bundle: .module))
+        .searchable(text: $searchQuery, prompt: Text("Search verification codes", bundle: .module))
         #endif
         .navigationTitle(Text("Codes", bundle: .module))
         .toolbar {
@@ -83,17 +108,54 @@ public struct CodesScreen: View {
             }
         }
         .vaultHaptic(.lightImpact, trigger: copyTrigger)
-        .task(id: accountID) {
-            await viewModel.load(at: Date())
-            if selectedEntryID == nil { selectedEntryID = viewModel.entries.first?.id }
+        .task(id: "\(accountID):\(store.vaultRevision)") {
+            await loadCodes(at: Date())
+            if selectedEntryID == nil || !entries.contains(where: { $0.id == selectedEntryID }) {
+                selectedEntryID = entries.first?.id
+            }
             while !Task.isCancelled {
                 let now = Date()
-                let next = viewModel.nextBoundaryDate(after: now)
+                let next = Self.nextBoundaryDate(for: entries, after: now)
                 try? await Task.sleep(for: .seconds(max(0.05, next.timeIntervalSince(now) + 0.05)))
                 guard !Task.isCancelled else { break }
-                if !viewModel.entries.isEmpty { await viewModel.tick(at: Date()) }
+                if !entries.isEmpty { await tickCodes(at: Date()) }
             }
         }
+    }
+
+    private func loadCodes(at date: Date) async {
+        isLoading = true
+        defer { isLoading = false }
+        do {
+            let byID = Dictionary(uniqueKeysWithValues: store.allSummaries.map { ($0.id, $0) })
+            let snapshots = try await store.session.totpCodes(at: date)
+            entries = snapshots.compactMap { snap in
+                guard let summary = byID[snap.cipherID] else { return nil }
+                return TOTPEntry(summary: summary, snapshot: snap)
+            }
+            errorMessage = nil
+        } catch {
+            errorMessage = VaultCoreError.map(error).localizedDescription
+        }
+    }
+
+    private func tickCodes(at date: Date) async {
+        guard !entries.isEmpty else { return }
+        if let snapshots = try? await store.session.totpCodes(at: date) {
+            let byID = Dictionary(uniqueKeysWithValues: store.allSummaries.map { ($0.id, $0) })
+            entries = snapshots.compactMap { snap in
+                guard let summary = byID[snap.cipherID] else { return nil }
+                return TOTPEntry(summary: summary, snapshot: snap)
+            }
+        }
+    }
+
+    private static func nextBoundaryDate(for entries: [TOTPEntry], after date: Date) -> Date {
+        let minPeriod = entries.map(\.snapshot.period).min() ?? 30
+        let period = max(1, minPeriod)
+        let epoch = Int(date.timeIntervalSince1970)
+        let nextEpoch = ((epoch / period) + 1) * period
+        return Date(timeIntervalSince1970: TimeInterval(nextEpoch))
     }
 
     #if os(macOS)

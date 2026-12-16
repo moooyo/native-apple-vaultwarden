@@ -217,7 +217,7 @@ struct MacVaultDetailColumnView: View {
         switch appState.sidebarSelection {
         case .codes:
             CodesScreen(
-                viewModel: appState.codesModel,
+                store: appState.store,
                 accountID: account.id,
                 clipboardLifetime: lifetime,
                 onAddCodeLogin: { appState.beginCreatingNewItem() }

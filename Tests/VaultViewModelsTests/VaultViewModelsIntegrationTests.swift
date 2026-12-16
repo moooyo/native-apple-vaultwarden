@@ -242,11 +242,11 @@ struct VaultViewModelsIntegrationTests {
         detailVM.hideAllSecrets()
         #expect(detailVM.isRevealed(.password) == false)
 
-        // 5. CodesViewModel surfaces live TOTP entry using VaultStore summaries
-        let codesVM = CodesViewModel(store: store)
-        await codesVM.load()
-        #expect(codesVM.entries.count == 1)
-        #expect(codesVM.entries[0].snapshot.code.count == 6)
+        // 5. Store-first live TOTP snapshot resolution via VaultSession + VaultStore summaries
+        let totpSnapshots = try await store.session.totpCodes()
+        #expect(totpSnapshots.count == 1)
+        #expect(totpSnapshots[0].code.count == 6)
+        #expect(store.summary(for: totpSnapshots[0].cipherID)?.name == "Work GitLab")
 
         // 6. Lock rotates contentGeneration; UnlockViewModel unlocks again
         await store.lock()

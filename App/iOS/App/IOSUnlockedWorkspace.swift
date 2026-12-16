@@ -29,15 +29,12 @@ struct IOSUnlockedWorkspace: View {
     @Environment(\.locale) private var locale
     @State private var vaultListModel: VaultListViewModel
     @State private var searchListModel: VaultListViewModel
-    @State private var codesModel: CodesViewModel
     @State private var commandCoordinator: WorkspaceCommandCoordinator
     @State private var toastCoordinator = VaultToastCoordinator()
     @State private var selectedTab: IOSDestination = .vault
     @State private var preserveFiltersOnNextVaultSwitch = false
     @State private var pendingCompactHiddenRoute: VaultScope?
     @State private var isShowingSettings = false
-    @State private var isPresentingAddAccountSheet = false
-    @State private var addAccountLoginModel: LoginViewModel?
     @State private var codesEditPresentation: IOSEditPresentation?
     @State private var editCommandTrigger = 0
     @State private var isSearchPresented = false
@@ -63,7 +60,6 @@ struct IOSUnlockedWorkspace: View {
         self.generatorModel = generatorModel
         self._vaultListModel = State(initialValue: VaultListViewModel(store: store))
         self._searchListModel = State(initialValue: VaultListViewModel(store: store))
-        self._codesModel = State(initialValue: CodesViewModel(store: store))
         self._commandCoordinator = State(initialValue: WorkspaceCommandCoordinator(store: store))
     }
 
@@ -126,7 +122,7 @@ struct IOSUnlockedWorkspace: View {
             Tab("Codes", systemImage: "number.square.fill", value: IOSDestination.codes) {
                 NavigationStack {
                     CodesScreen(
-                        viewModel: codesModel,
+                        store: store,
                         accountID: account.id,
                         clipboardLifetime: clipboardLifetime,
                         onAddCodeLogin: { codesEditPresentation = .create(type: .login, folderID: nil) }
@@ -288,44 +284,13 @@ struct IOSUnlockedWorkspace: View {
                 itemCount: vaultListModel.activeCount,
                 onCreateFolder: { _ = try? await vaultListModel.createFolder(name: $0) },
                 onRenameFolder: { _ = try? await vaultListModel.renameFolder(id: $0, name: $1) },
-                onDeleteFolder: { try? await vaultListModel.deleteFolder(id: $0) },
-                onAddAccount: {
-                    addAccountLoginModel = LoginViewModel(session: session)
-                    isPresentingAddAccountSheet = true
-                }
+                onDeleteFolder: { try? await vaultListModel.deleteFolder(id: $0) }
             )
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { isShowingSettings = false }
                         .accessibilityIdentifier("settings-done-button")
                 }
-            }
-        }
-        .sheet(
-            isPresented: $isPresentingAddAccountSheet,
-            onDismiss: {
-                addAccountLoginModel?.reset()
-                addAccountLoginModel = nil
-            }
-        ) {
-            if let loginModel = addAccountLoginModel {
-                NavigationStack {
-                    LoginScreen(
-                        viewModel: loginModel,
-                        onAuthenticated: {
-                            isPresentingAddAccountSheet = false
-                            isShowingSettings = false
-                            root.recordUserActivity(force: true)
-                            Task { await store.refreshAll() }
-                        }
-                    )
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("Cancel") { isPresentingAddAccountSheet = false }
-                        }
-                    }
-                }
-                .presentationSizing(.form)
             }
         }
         .presentationSizing(.page)

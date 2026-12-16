@@ -42,7 +42,6 @@ public enum SessionPhase: Equatable, Sendable {
 public final class VaultStore {
     public let session: VaultSession
 
-    public private(set) var accounts: [AccountInfo] = []
     public private(set) var activeAccount: AccountInfo?
     public private(set) var policy: CorePolicySnapshot = CorePolicySnapshot()
     public private(set) var allSummaries: [CipherSummary] = []
@@ -76,7 +75,7 @@ public final class VaultStore {
     private var lastUnlockedAccountID: String?
 
     public var phase: SessionPhase {
-        if isBootstrapping && accounts.isEmpty {
+        if isBootstrapping && activeAccount == nil {
             return .loading
         }
         guard let account = activeAccount else {
@@ -89,8 +88,8 @@ public final class VaultStore {
         activeAccount?.isUnlocked == true
     }
 
-    public var hasAccounts: Bool {
-        !accounts.isEmpty
+    public var hasAccount: Bool {
+        activeAccount != nil
     }
 
     public var activeAccountID: String? {
@@ -169,7 +168,6 @@ public final class VaultStore {
     // MARK: - Lifecycle
 
     public func startObserving() {
-        OpenVaultIntentsBridge.shared.attach(store: self)
         guard eventTask == nil else { return }
         eventTask = Task { [weak self] in
             guard let self else { return }
@@ -195,8 +193,8 @@ public final class VaultStore {
 
     public func refreshAll() async {
         do {
-            accounts = try await session.loadInitialState()
-            activeAccount = accounts.first(where: \.isActive) ?? accounts.first
+            let loaded = try await session.loadInitialState()
+            activeAccount = loaded.first(where: \.isActive) ?? loaded.first
             reconcileContentGeneration()
             policy = await session.policy()
             sshAgentStatus = await session.sshAgentStatus()
@@ -253,15 +251,6 @@ public final class VaultStore {
 
     // MARK: - Actions
 
-    public func switchAccount(to accountID: String) async {
-        do {
-            _ = try await session.switchActiveAccount(to: accountID)
-            await refreshAll()
-        } catch {
-            errorMessage = VaultCoreError.map(error).localizedDescription
-        }
-    }
-
     public func lock() async {
         await session.lockAll()
         await refreshAll()
@@ -316,22 +305,6 @@ public final class VaultStore {
         }
     }
 
-    @discardableResult
-    public func drainOfflineOutbox() async -> Int {
-        guard !isSyncing, isUnlocked else { return 0 }
-        isSyncing = true
-        defer { isSyncing = false }
-        do {
-            let count = try await session.drainOutbox()
-            syncErrorMessage = nil
-            await refreshAll()
-            return count
-        } catch {
-            syncErrorMessage = VaultCoreError.map(error).localizedDescription
-            return 0
-        }
-    }
-
     public func clearSyncFeedback() {
         lastSyncOutcome = nil
         lastHandoffOutcome = nil
@@ -353,8 +326,8 @@ public final class VaultStore {
     private func handleEvent(_ event: VaultEvent) async {
         switch event {
         case .sessionChanged:
-            accounts = (try? await session.accounts()) ?? []
-            activeAccount = accounts.first(where: \.isActive) ?? accounts.first
+            let loaded = (try? await session.accounts()) ?? []
+            activeAccount = loaded.first(where: \.isActive) ?? loaded.first
             reconcileContentGeneration()
             await refreshVaultProjections()
             syncStatus = await session.syncStatus()
@@ -364,8 +337,8 @@ public final class VaultStore {
             syncStatus = await session.syncStatus()
             pendingOutboxCount = await session.pendingOutboxCount()
         case .syncCompleted:
-            accounts = (try? await session.accounts()) ?? []
-            activeAccount = accounts.first(where: \.isActive) ?? accounts.first
+            let loaded = (try? await session.accounts()) ?? []
+            activeAccount = loaded.first(where: \.isActive) ?? loaded.first
             reconcileContentGeneration()
             await refreshVaultProjections()
             syncStatus = await session.syncStatus()
