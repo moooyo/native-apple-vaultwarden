@@ -18,30 +18,8 @@ public struct NormalizedDomain: Sendable, Equatable, Hashable {
 
 /// Domain, URI, and WebAuthn RP ID normalization helpers.
 public enum BlindIndex {
-
-    private static let awsRegionDirections: Set<String> = [
-        "east", "west", "north", "south", "central",
-        "northeast", "northwest", "southeast", "southwest",
-    ]
-
-    /// Dynamic DNS, developer tunnel, and legacy blogspot country suffixes not yet present in
-    /// upstream `psl.bin` that must always isolate distinct tenants without affecting first-party
-    /// SaaS domains (such as `squarespace.com`).
-    private static let ddnsAndTunnelSuffixes: Set<String> = [
-        "asuscomm.com",
-        "azurecontainerapps.io",
-        "blogspot.co.uk", "blogspot.jp", "blogspot.de", "blogspot.fr",
-        "blogspot.ca", "blogspot.com.au", "blogspot.com.br", "blogspot.in",
-        "blogspot.it", "blogspot.nl", "blogspot.es", "blogspot.kr",
-        "blogspot.tw", "blogspot.hk", "blogspot.sg",
-        "devtunnels.ms",
-        "koyeb.app",
-        "nip.io",
-        "sslip.io",
-    ]
-
     /// Extracts a normalized lowercase ASCII/Punycode host and registrable domain (eTLD+1)
-    /// from a URL or hostname using the compiled Mozilla Public Suffix List.
+    /// from a URL or hostname using `PublicSuffixList`.
     ///
     /// Pass `includeAppSchemes: true` (or use `normalizeURI(_:)`) to also extract bundle/package
     /// identifiers from `iosapp://` and `androidapp://` mobile app URIs.
@@ -79,115 +57,11 @@ public enum BlindIndex {
         for labels: [String],
         host: String
     ) -> String {
-        var matchedSuffixLength = PublicSuffixList.publicSuffixLabelCount(for: labels)
-
-        if let awsSuffixLength = regionalAWSPublicSuffixLength(for: labels) {
-            matchedSuffixLength = max(matchedSuffixLength, awsSuffixLength)
-        }
-
-        let maxCheck = min(labels.count, 3)
-        if maxCheck >= 2 {
-            for suffixLen in stride(from: maxCheck, through: 2, by: -1) where suffixLen > matchedSuffixLength {
-                let candidate = labels.suffix(suffixLen).joined(separator: ".")
-                if ddnsAndTunnelSuffixes.contains(candidate) {
-                    matchedSuffixLength = suffixLen
-                    break
-                }
-            }
-        }
-
+        let matchedSuffixLength = PublicSuffixList.publicSuffixLabelCount(for: labels)
         if labels.count <= matchedSuffixLength {
-            // Exact public suffix (e.g. `s3.amazonaws.com` or `github.io`):
-            // never collapse a public suffix down to its parent domain.
             return host
         }
         return labels.suffix(matchedSuffixLength + 1).joined(separator: ".")
-    }
-
-    /// Matches regional AWS multi-tenant wildcard public suffixes so distinct tenant
-    /// buckets, APIs, EC2 instances, ELBs, and Elastic Beanstalk apps are isolated.
-    private static func regionalAWSPublicSuffixLength(for labels: [String]) -> Int? {
-        let n = labels.count
-        guard n >= 3 else { return nil }
-
-        if labels[n - 2] == "amazonaws" && labels[n - 1] == "com" {
-            // *.s3.dualstack.<region>.amazonaws.com / *.s3-fips.dualstack.<region>.amazonaws.com
-            if n >= 5,
-               (labels[n - 5] == "s3" || labels[n - 5] == "s3-fips"),
-               labels[n - 4] == "dualstack",
-               isAWSRegionLabel(labels[n - 3]) {
-                return 5
-            }
-
-            // *.s3.<region>.amazonaws.com
-            // *.s3-fips.<region>.amazonaws.com
-            // *.s3-website.<region>.amazonaws.com
-            // *.execute-api.<region>.amazonaws.com
-            if n >= 4,
-               (labels[n - 4] == "s3"
-                    || labels[n - 4] == "s3-fips"
-                    || labels[n - 4] == "s3-website"
-                    || labels[n - 4] == "execute-api"),
-               isAWSRegionLabel(labels[n - 3]) {
-                return 4
-            }
-
-            // *.<region>.compute.amazonaws.com / *.<region>.elb.amazonaws.com
-            if n >= 4,
-               (labels[n - 3] == "compute" || labels[n - 3] == "elb"),
-               isAWSRegionLabel(labels[n - 4]) {
-                return 4
-            }
-
-            // *.s3-website-<region>.amazonaws.com / *.s3-<region>.amazonaws.com
-            let thirdFromEnd = labels[n - 3]
-            if thirdFromEnd.hasPrefix("s3-website-"),
-               isAWSRegionLabel(String(thirdFromEnd.dropFirst("s3-website-".count))) {
-                return 3
-            }
-            if thirdFromEnd.hasPrefix("s3-"),
-               isAWSRegionLabel(String(thirdFromEnd.dropFirst("s3-".count))) {
-                return 3
-            }
-        } else if labels[n - 2] == "elasticbeanstalk" && labels[n - 1] == "com" {
-            // *.<region>.elasticbeanstalk.com
-            if isAWSRegionLabel(labels[n - 3]) {
-                return 3
-            }
-        }
-
-        return nil
-    }
-
-    private static func isAWSRegionLabel(_ label: String) -> Bool {
-        let parts = label.split(separator: "-", omittingEmptySubsequences: false)
-        guard parts.count == 3 || parts.count == 4 else { return false }
-
-        let geo = parts[0]
-        guard geo.count == 2,
-              geo.unicodeScalars.allSatisfy({ $0.value >= 0x61 && $0.value <= 0x7A }) else {
-            return false
-        }
-
-        if parts.count == 4 {
-            let partition = parts[1]
-            guard partition == "gov" || partition.hasPrefix("iso") else {
-                return false
-            }
-        }
-
-        let direction = String(parts[parts.count - 2])
-        guard awsRegionDirections.contains(direction) else {
-            return false
-        }
-
-        let number = parts[parts.count - 1]
-        guard !number.isEmpty,
-              number.unicodeScalars.allSatisfy({ $0.value >= 0x30 && $0.value <= 0x39 }) else {
-            return false
-        }
-
-        return true
     }
 
     /// Normalizes a WebAuthn Relying Party ID (RP ID) to canonical lowercase hostname form.

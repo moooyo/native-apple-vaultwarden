@@ -65,7 +65,7 @@ public actor AutoFillAccessStateStore {
             updatedAt: now()
         )
         let data = try JSONEncoder().encode(state)
-        try await keychain.setSecret(data, account: Self.stateKey, biometryGated: false)
+        try await keychain.setSecret(data, account: Self.stateKey)
         return state
     }
 
@@ -84,7 +84,7 @@ public actor AutoFillAccessStateStore {
             updatedAt: now()
         )
         if let data = try? JSONEncoder().encode(updated) {
-            try? await keychain.setSecret(data, account: Self.stateKey, biometryGated: false)
+            try? await keychain.setSecret(data, account: Self.stateKey)
         }
     }
 

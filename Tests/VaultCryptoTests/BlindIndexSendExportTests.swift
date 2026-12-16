@@ -64,7 +64,7 @@ struct BlindIndexSendExportTests {
         #expect(BlindIndex.normalizeRPID("") == nil)
     }
 
-    @Test("Multi-tenant PSL isolation, regional AWS wildcards, and non-canonical IPv4 rejection")
+    @Test("Multi-tenant PSL isolation and non-canonical IPv4 rejection")
     func multiTenantPSLIsolationAndIPv4Rejection() {
         // Multi-tenant PaaS / Cloud / Tunneling isolation
         let victimRun = BlindIndex.normalizeDomain("https://victim.run.app/login")
@@ -97,42 +97,6 @@ struct BlindIndexSendExportTests {
         #expect(evilPK?.registrableDomain == "evil.com.pk")
         #expect(bankPK?.registrableDomain != evilPK?.registrableDomain)
 
-        // Regional AWS multi-tenant wildcard isolation
-        let attackerS3 = BlindIndex.normalizeDomain("https://attacker.s3.us-east-1.amazonaws.com/index.html")
-        let victimS3 = BlindIndex.normalizeDomain("https://victim.s3.us-east-1.amazonaws.com/index.html")
-        #expect(attackerS3?.registrableDomain == "attacker.s3.us-east-1.amazonaws.com")
-        #expect(victimS3?.registrableDomain == "victim.s3.us-east-1.amazonaws.com")
-        #expect(attackerS3?.registrableDomain != victimS3?.registrableDomain)
-
-        #expect(
-            BlindIndex.normalizeDomain("https://site.s3-website-us-east-1.amazonaws.com")?.registrableDomain
-                == "site.s3-website-us-east-1.amazonaws.com"
-        )
-        #expect(
-            BlindIndex.normalizeDomain("https://site.s3-website.eu-west-1.amazonaws.com")?.registrableDomain
-                == "site.s3-website.eu-west-1.amazonaws.com"
-        )
-        #expect(
-            BlindIndex.normalizeDomain("https://bucket.s3.dualstack.us-west-2.amazonaws.com")?.registrableDomain
-                == "bucket.s3.dualstack.us-west-2.amazonaws.com"
-        )
-        #expect(
-            BlindIndex.normalizeDomain("https://api123.execute-api.us-east-1.amazonaws.com")?.registrableDomain
-                == "api123.execute-api.us-east-1.amazonaws.com"
-        )
-        #expect(
-            BlindIndex.normalizeDomain("https://ec2-1-2-3-4.us-east-1.compute.amazonaws.com")?.registrableDomain
-                == "ec2-1-2-3-4.us-east-1.compute.amazonaws.com"
-        )
-        #expect(
-            BlindIndex.normalizeDomain("https://lb-123.us-east-1.elb.amazonaws.com")?.registrableDomain
-                == "lb-123.us-east-1.elb.amazonaws.com"
-        )
-        #expect(
-            BlindIndex.normalizeDomain("https://app-a.us-east-1.elasticbeanstalk.com")?.registrableDomain
-                == "app-a.us-east-1.elasticbeanstalk.com"
-        )
-
         // Octal, hex, and integer IPv4 literals must be recognized as IP addresses.
         for ipLiteral in ["0177.0.0.1", "0x7f000001", "2130706433"] {
             #expect(BlindIndex.isIPAddress(ipLiteral) == true)
@@ -146,33 +110,9 @@ struct BlindIndexSendExportTests {
         #expect(BlindIndex.isIPAddress("example.com") == false)
     }
 
-    @Test("Full Mozilla PSL loads compiled rules with wildcard, exception, self-hosted DDNS, and IDNA Punycode support")
-    func fullMozillaPSLAndIDNANormalization() {
-        #expect(PublicSuffixList.loadedRuleCount > 9_000)
-
-        // PSL wildcard (*) and exception (!) rules.
-        #expect(
-            BlindIndex.normalizeDomain("https://sub.tenant.anything.ck")?.registrableDomain
-                == "tenant.anything.ck"
-        )
-        #expect(
-            BlindIndex.normalizeDomain("https://sub.www.ck")?.registrableDomain
-                == "www.ck"
-        )
-        #expect(
-            BlindIndex.normalizeDomain("https://portal.city.kawasaki.jp")?.registrableDomain
-                == "city.kawasaki.jp"
-        )
-        #expect(
-            BlindIndex.normalizeDomain("https://portal.ward.kawasaki.jp")?.registrableDomain
-                == "portal.ward.kawasaki.jp"
-        )
-        #expect(
-            BlindIndex.normalizeDomain("https://mail.primary.essex.sch.uk")?.registrableDomain
-                == "primary.essex.sch.uk"
-        )
-
-        // Self-hosted NAS / DDNS / developer tunnels must isolate distinct tenants.
+    @Test("Compact PSL supports self-hosted DDNS, developer tunnels, and IDNA Punycode")
+    func compactPSLAndIDNANormalization() {
+        // Self-hosted NAS / DDNS / developer tunnels isolate distinct tenants.
         let nasA = BlindIndex.normalizeDomain("https://alice.synology.me:5001")
         let nasB = BlindIndex.normalizeDomain("https://bob.synology.me:5001")
         #expect(nasA?.registrableDomain == "alice.synology.me")

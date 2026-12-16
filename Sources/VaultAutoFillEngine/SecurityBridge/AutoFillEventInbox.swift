@@ -558,7 +558,7 @@ public actor AutoFillEventInbox {
         var generated = try SecureRandom.bytes(32)
         defer { generated.withUnsafeMutableBytes(SecureBytes.erase) }
         do {
-            try await keychain.addSecret(generated, account: Self.inboxKeyAccount, biometryGated: false)
+            try await keychain.addSecret(generated, account: Self.inboxKeyAccount)
             return SymmetricKey(data: generated)
         } catch {
             // Concurrent process may have created the key first; re-read before failing.

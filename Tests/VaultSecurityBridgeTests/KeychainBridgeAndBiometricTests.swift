@@ -156,15 +156,15 @@ struct KeychainBridgeAndBiometricTests {
         #expect(try await bridge.getSecret(account: "token") == nil)
 
         // Create-only add succeeds once, then throws .duplicate.
-        try await bridge.addSecret(Data("v1".utf8), account: "token", biometryGated: false)
+        try await bridge.addSecret(Data("v1".utf8), account: "token")
         #expect(try await bridge.getSecret(account: "token") == Data("v1".utf8))
 
         await #expect(throws: SecurityBridgeError.duplicate) {
-            try await bridge.addSecret(Data("v2".utf8), account: "token", biometryGated: false)
+            try await bridge.addSecret(Data("v2".utf8), account: "token")
         }
 
         // Atomic set updates in place.
-        try await bridge.setSecret(Data("v2".utf8), account: "token", biometryGated: false)
+        try await bridge.setSecret(Data("v2".utf8), account: "token")
         #expect(try await bridge.getSecret(account: "token") == Data("v2".utf8))
 
         // Remove deletes and is idempotent.

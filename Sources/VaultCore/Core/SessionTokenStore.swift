@@ -74,8 +74,7 @@ public actor KeychainSessionTokenStore: SessionTokenStoring {
         defer { data.withUnsafeMutableBytes(SecureBytes.erase) }
         try await keychain.setSecret(
             data,
-            account: OpenVaultConstants.KeychainAccount.refreshToken(accountID: accountID),
-            biometryGated: false
+            account: OpenVaultConstants.KeychainAccount.refreshToken(accountID: accountID)
         )
     }
 
@@ -123,7 +122,7 @@ public actor KeychainSessionTokenStore: SessionTokenStoring {
         if let token, !token.isEmpty {
             var data = Data(token.utf8)
             defer { data.withUnsafeMutableBytes(SecureBytes.erase) }
-            try await keychain.setSecret(data, account: account, biometryGated: false)
+            try await keychain.setSecret(data, account: account)
         } else {
             try await keychain.removeSecret(account: account)
         }
@@ -149,7 +148,7 @@ public actor KeychainSessionTokenStore: SessionTokenStoring {
         if let bundle, !bundle.isEmpty {
             var data = try JSONEncoder().encode(bundle)
             defer { data.withUnsafeMutableBytes(SecureBytes.erase) }
-            try await keychain.setSecret(data, account: account, biometryGated: false)
+            try await keychain.setSecret(data, account: account)
         } else {
             try await keychain.removeSecret(account: account)
         }
