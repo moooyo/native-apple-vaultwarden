@@ -1,5 +1,8 @@
 import CryptoKit
 import Foundation
+#if canImport(Security)
+import Security
+#endif
 import VaultPrimitives
 
 // MARK: - Errors
@@ -129,6 +132,10 @@ public struct SSHWireWriter {
         data.append(value)
     }
 
+    public mutating func writeRawBytes(_ bytes: Data) {
+        data.append(bytes)
+    }
+
     public mutating func writeUInt32(_ value: UInt32) {
         var be = value.bigEndian
         withUnsafeBytes(of: &be) { data.append(contentsOf: $0) }
@@ -227,7 +234,12 @@ public enum SSHKeyEncoding {
     }
 }
 
-// MARK: - OpenSSH Signing Key (Ed25519 + ECDSA P-256/P-384/P-521)
+// MARK: - OpenSSH Signing Key (Ed25519 + ECDSA P-256/P-384/P-521 + RSA)
+
+public enum SSHAgentSignFlags {
+    public static let rsaSHA256: UInt32 = 0x02
+    public static let rsaSHA512: UInt32 = 0x04
+}
 
 public struct SSHSigningKey: ~Copyable, @unchecked Sendable {
     private enum Storage {
@@ -235,6 +247,9 @@ public struct SSHSigningKey: ~Copyable, @unchecked Sendable {
         case p256(P256.Signing.PrivateKey)
         case p384(P384.Signing.PrivateKey)
         case p521(P521.Signing.PrivateKey)
+        #if canImport(Security)
+        case rsa(SecKey)
+        #endif
     }
 
     private let storage: Storage
@@ -359,6 +374,61 @@ public struct SSHSigningKey: ~Copyable, @unchecked Sendable {
             w.writeLengthPrefixed(derivedPoint)
             derivedPubBlob = w.data
 
+        #if canImport(Security)
+        case "ssh-rsa":
+            // OpenSSH private key order: n, e, d, iqmp (q^-1 mod p), p, q.
+            let n = try priv.readMPIntUnsignedBytes(maxLength: 2048)
+            let e = try priv.readMPIntUnsignedBytes(maxLength: 64)
+            var d = try priv.readMPIntUnsignedBytes(maxLength: 2048)
+            var iqmp = try priv.readMPIntUnsignedBytes(maxLength: 2048)
+            var p = try priv.readMPIntUnsignedBytes(maxLength: 2048)
+            var q = try priv.readMPIntUnsignedBytes(maxLength: 2048)
+            defer {
+                d.withUnsafeMutableBytes(SecureBytes.erase)
+                iqmp.withUnsafeMutableBytes(SecureBytes.erase)
+                p.withUnsafeMutableBytes(SecureBytes.erase)
+                q.withUnsafeMutableBytes(SecureBytes.erase)
+            }
+
+            guard n.count >= 128, !e.isEmpty, !d.isEmpty, !p.isEmpty, !q.isEmpty else {
+                throw SSHAgentError.malformedKey("Invalid RSA key parameters")
+            }
+
+            var pMinus1 = Self.bigIntSubtractOne(p)
+            var qMinus1 = Self.bigIntSubtractOne(q)
+            var dP = Self.bigIntMod(dividend: d, divisor: pMinus1)
+            var dQ = Self.bigIntMod(dividend: d, divisor: qMinus1)
+            defer {
+                pMinus1.withUnsafeMutableBytes(SecureBytes.erase)
+                qMinus1.withUnsafeMutableBytes(SecureBytes.erase)
+                dP.withUnsafeMutableBytes(SecureBytes.erase)
+                dQ.withUnsafeMutableBytes(SecureBytes.erase)
+            }
+
+            var pkcs1DER = Self.encodePKCS1RSAPrivateKey(
+                n: n, e: e, d: d, p: p, q: q, dP: dP, dQ: dQ, qInv: iqmp
+            )
+            defer { pkcs1DER.withUnsafeMutableBytes(SecureBytes.erase) }
+
+            let attrs: [String: Any] = [
+                kSecAttrKeyType as String: kSecAttrKeyTypeRSA,
+                kSecAttrKeyClass as String: kSecAttrKeyClassPrivate,
+            ]
+            var cfErr: Unmanaged<CFError>?
+            guard let secKey = SecKeyCreateWithData(pkcs1DER as CFData, attrs as CFDictionary, &cfErr) else {
+                cfErr?.release()
+                throw SSHAgentError.malformedKey("SecKey rejected RSA private key")
+            }
+
+            // OpenSSH public key wire format for ssh-rsa: "ssh-rsa", e, n.
+            var w = SSHWireWriter()
+            w.writeString("ssh-rsa")
+            w.writeMPIntUnsigned(e)
+            w.writeMPIntUnsigned(n)
+            derivedPubBlob = w.data
+            storage = .rsa(secKey)
+        #endif
+
         default:
             throw SSHAgentError.unsupportedKeyFormat(keyType)
         }
@@ -388,9 +458,8 @@ public struct SSHSigningKey: ~Copyable, @unchecked Sendable {
         return try parse(privateKeyPEM: pem)
     }
 
-    /// Signs `payload` and returns an RFC 4253 / OpenSSH wire-encoded signature blob.
+    /// Signs `payload` and returns an RFC 4253 / RFC 8332 OpenSSH wire-encoded signature blob.
     public borrowing func sign(_ payload: Data, flags: UInt32 = 0) throws -> Data {
-        _ = flags
         var outer = SSHWireWriter()
         switch storage {
         case .ed25519(let key):
@@ -409,6 +478,27 @@ public struct SSHSigningKey: ~Copyable, @unchecked Sendable {
             let raw = try key.signature(for: payload).rawRepresentation
             outer.writeString("ecdsa-sha2-nistp521")
             outer.writeLengthPrefixed(Self.encodeECDSASig(raw, half: 66))
+        #if canImport(Security)
+        case .rsa(let secKey):
+            let (sigType, algorithm): (String, SecKeyAlgorithm)
+            if (flags & SSHAgentSignFlags.rsaSHA512) != 0 {
+                sigType = "rsa-sha2-512"
+                algorithm = .rsaSignatureMessagePKCS1v15SHA512
+            } else if (flags & SSHAgentSignFlags.rsaSHA256) != 0 {
+                sigType = "rsa-sha2-256"
+                algorithm = .rsaSignatureMessagePKCS1v15SHA256
+            } else {
+                sigType = "ssh-rsa"
+                algorithm = .rsaSignatureMessagePKCS1v15SHA1
+            }
+            var cfErr: Unmanaged<CFError>?
+            guard let sig = SecKeyCreateSignature(secKey, algorithm, payload as CFData, &cfErr) as Data? else {
+                cfErr?.release()
+                throw SSHAgentError.signingFailed("RSA signature failed for \(sigType)")
+            }
+            outer.writeString(sigType)
+            outer.writeLengthPrefixed(sig)
+        #endif
         }
         return outer.data
     }
@@ -424,34 +514,198 @@ public struct SSHSigningKey: ~Copyable, @unchecked Sendable {
         var sigReader = SSHWireReader(data: signatureBlob)
         let sigType = try sigReader.readString()
         let sigBytes = try sigReader.readLengthPrefixedData()
-        guard sigType == pubType else { return false }
 
         switch pubType {
         case "ssh-ed25519":
+            guard sigType == pubType else { return false }
             let rawPub = try pubReader.readLengthPrefixedData()
             let key = try Curve25519.Signing.PublicKey(rawRepresentation: rawPub)
             return key.isValidSignature(sigBytes, for: payload)
         case "ecdsa-sha2-nistp256":
+            guard sigType == pubType else { return false }
             _ = try pubReader.readString()
             let point = try pubReader.readLengthPrefixedData()
             let key = try P256.Signing.PublicKey(x963Representation: point)
             let sig = try P256.Signing.ECDSASignature(rawRepresentation: decodeECDSASig(sigBytes, half: 32))
             return key.isValidSignature(sig, for: payload)
         case "ecdsa-sha2-nistp384":
+            guard sigType == pubType else { return false }
             _ = try pubReader.readString()
             let point = try pubReader.readLengthPrefixedData()
             let key = try P384.Signing.PublicKey(x963Representation: point)
             let sig = try P384.Signing.ECDSASignature(rawRepresentation: decodeECDSASig(sigBytes, half: 48))
             return key.isValidSignature(sig, for: payload)
         case "ecdsa-sha2-nistp521":
+            guard sigType == pubType else { return false }
             _ = try pubReader.readString()
             let point = try pubReader.readLengthPrefixedData()
             let key = try P521.Signing.PublicKey(x963Representation: point)
             let sig = try P521.Signing.ECDSASignature(rawRepresentation: decodeECDSASig(sigBytes, half: 66))
             return key.isValidSignature(sig, for: payload)
+        #if canImport(Security)
+        case "ssh-rsa":
+            let algorithm: SecKeyAlgorithm
+            switch sigType {
+            case "rsa-sha2-512": algorithm = .rsaSignatureMessagePKCS1v15SHA512
+            case "rsa-sha2-256": algorithm = .rsaSignatureMessagePKCS1v15SHA256
+            case "ssh-rsa": algorithm = .rsaSignatureMessagePKCS1v15SHA1
+            default: return false
+            }
+            let e = try pubReader.readMPIntUnsignedBytes(maxLength: 64)
+            let n = try pubReader.readMPIntUnsignedBytes(maxLength: 2048)
+            let pkcs1Pub = encodePKCS1RSAPublicKey(n: n, e: e)
+            let attrs: [String: Any] = [
+                kSecAttrKeyType as String: kSecAttrKeyTypeRSA,
+                kSecAttrKeyClass as String: kSecAttrKeyClassPublic,
+            ]
+            var cfErr: Unmanaged<CFError>?
+            guard let pubKey = SecKeyCreateWithData(pkcs1Pub as CFData, attrs as CFDictionary, &cfErr) else {
+                cfErr?.release()
+                return false
+            }
+            var verifyErr: Unmanaged<CFError>?
+            let valid = SecKeyVerifySignature(pubKey, algorithm, payload as CFData, sigBytes as CFData, &verifyErr)
+            verifyErr?.release()
+            return valid
+        #endif
         default:
             return false
         }
+    }
+
+    // MARK: - Minimal PKCS#1 RSA DER & BigInt Helpers
+
+    private static func derLength(_ count: Int) -> Data {
+        if count < 0x80 {
+            return Data([UInt8(count)])
+        }
+        var lenBytes: [UInt8] = []
+        var value = count
+        while value > 0 {
+            lenBytes.insert(UInt8(value & 0xFF), at: 0)
+            value >>= 8
+        }
+        var out = Data([0x80 | UInt8(lenBytes.count)])
+        out.append(contentsOf: lenBytes)
+        return out
+    }
+
+    private static func derUnsignedInteger(_ raw: Data) -> Data {
+        var trimmed = raw
+        while trimmed.first == 0x00 && trimmed.count > 1 {
+            trimmed.removeFirst()
+        }
+        var body = Data()
+        if trimmed.isEmpty {
+            body.append(0x00)
+        } else {
+            if (trimmed[trimmed.startIndex] & 0x80) != 0 {
+                body.append(0x00)
+            }
+            body.append(trimmed)
+        }
+        var out = Data([0x02])
+        out.append(derLength(body.count))
+        out.append(body)
+        return out
+    }
+
+    private static func derSequence(_ elements: [Data]) -> Data {
+        var body = Data()
+        for el in elements { body.append(el) }
+        var out = Data([0x30])
+        out.append(derLength(body.count))
+        out.append(body)
+        return out
+    }
+
+    private static func encodePKCS1RSAPrivateKey(
+        n: Data, e: Data, d: Data, p: Data, q: Data, dP: Data, dQ: Data, qInv: Data
+    ) -> Data {
+        derSequence([
+            derUnsignedInteger(Data([0x00])), // version = 0
+            derUnsignedInteger(n),
+            derUnsignedInteger(e),
+            derUnsignedInteger(d),
+            derUnsignedInteger(p),
+            derUnsignedInteger(q),
+            derUnsignedInteger(dP),
+            derUnsignedInteger(dQ),
+            derUnsignedInteger(qInv),
+        ])
+    }
+
+    private static func encodePKCS1RSAPublicKey(n: Data, e: Data) -> Data {
+        derSequence([derUnsignedInteger(n), derUnsignedInteger(e)])
+    }
+
+    private static func bigIntSubtractOne(_ value: Data) -> Data {
+        var bytes = Array(value)
+        var i = bytes.count - 1
+        while i >= 0 {
+            if bytes[i] > 0 {
+                bytes[i] &-= 1
+                break
+            } else {
+                bytes[i] = 0xFF
+                i -= 1
+            }
+        }
+        while bytes.first == 0 && bytes.count > 1 {
+            bytes.removeFirst()
+        }
+        return Data(bytes)
+    }
+
+    /// Computes `dividend mod divisor` for arbitrary-size unsigned big-endian integers.
+    private static func bigIntMod(dividend: Data, divisor: Data) -> Data {
+        var mod = Array(divisor)
+        while mod.first == 0 && mod.count > 1 { mod.removeFirst() }
+        guard !(mod.count == 1 && mod[0] == 0) else { return Data([0]) }
+
+        var rem: [UInt8] = [0]
+        for byte in dividend {
+            for bit in (0..<8).reversed() {
+                // rem = (rem << 1) | bit
+                var carry: UInt8 = (byte >> bit) & 1
+                for idx in stride(from: rem.count - 1, through: 0, by: -1) {
+                    let nextCarry = (rem[idx] & 0x80) >> 7
+                    rem[idx] = (rem[idx] << 1) | carry
+                    carry = nextCarry
+                }
+                if carry != 0 {
+                    rem.insert(carry, at: 0)
+                }
+                while rem.first == 0 && rem.count > 1 { rem.removeFirst() }
+
+                // if rem >= mod: rem -= mod
+                if bigIntCompare(rem, mod) >= 0 {
+                    var borrow: Int = 0
+                    let offset = rem.count - mod.count
+                    for idx in stride(from: rem.count - 1, through: 0, by: -1) {
+                        let mByte = idx >= offset ? Int(mod[idx - offset]) : 0
+                        var diff = Int(rem[idx]) - mByte - borrow
+                        if diff < 0 {
+                            diff += 256
+                            borrow = 1
+                        } else {
+                            borrow = 0
+                        }
+                        rem[idx] = UInt8(diff)
+                    }
+                    while rem.first == 0 && rem.count > 1 { rem.removeFirst() }
+                }
+            }
+        }
+        return Data(rem)
+    }
+
+    private static func bigIntCompare(_ a: [UInt8], _ b: [UInt8]) -> Int {
+        if a.count != b.count { return a.count < b.count ? -1 : 1 }
+        for i in 0..<a.count where a[i] != b[i] {
+            return a[i] < b[i] ? -1 : 1
+        }
+        return 0
     }
 
     private static func encodeECDSASig(_ raw: Data, half: Int) -> Data {
@@ -480,10 +734,13 @@ public struct SSHSigningKey: ~Copyable, @unchecked Sendable {
 
 public enum SSHAgentMessageType {
     public static let failure: UInt8 = 5
+    public static let success: UInt8 = 6
     public static let requestIdentities: UInt8 = 11
     public static let identitiesAnswer: UInt8 = 12
     public static let signRequest: UInt8 = 13
     public static let signResponse: UInt8 = 14
+    public static let extensionRequest: UInt8 = 27
+    public static let extensionFailure: UInt8 = 28
 }
 
 public struct SSHAgentIdentity: Sendable, Equatable {
@@ -499,13 +756,164 @@ public struct SSHAgentIdentity: Sendable, Equatable {
 public enum SSHAgentRequest: Sendable, Equatable {
     case requestIdentities
     case signRequest(keyBlob: Data, data: Data, flags: UInt32)
+    case extensionRequest(name: String, contents: Data)
     case unsupported(type: UInt8)
 }
 
 public enum SSHAgentResponse: Sendable, Equatable {
     case failure
+    case success
     case identitiesAnswer([SSHAgentIdentity])
     case signResponse(signature: Data)
+    case extensionFailure
+}
+
+/// Verified OpenSSH `session-bind@openssh.com` connection binding.
+public struct SSHSessionBinding: Sendable, Equatable, Hashable {
+    public let hostKeyBlob: Data
+    public let hostKeyFingerprint: String
+    public let sessionIdentifier: Data
+    public let isForwarding: Bool
+
+    public init(
+        hostKeyBlob: Data,
+        sessionIdentifier: Data,
+        isForwarding: Bool
+    ) {
+        self.hostKeyBlob = hostKeyBlob
+        self.hostKeyFingerprint = SSHPublicKey(keyType: "", wireBlob: hostKeyBlob).sha256Fingerprint
+        self.sessionIdentifier = sessionIdentifier
+        self.isForwarding = isForwarding
+    }
+
+    /// Parses and cryptographically verifies a `session-bind@openssh.com` extension payload.
+    public static func parseAndVerify(contents: Data) throws -> SSHSessionBinding {
+        var reader = SSHWireReader(data: contents)
+        let hostKeyBlob = try reader.readLengthPrefixedData(maxLength: 16 * 1024)
+        let sessionID = try reader.readLengthPrefixedData(maxLength: 1024)
+        let signature = try reader.readLengthPrefixedData(maxLength: 16 * 1024)
+        let isForwarding = (try reader.readByte()) != 0
+        guard reader.isAtEnd else {
+            throw SSHAgentError.malformedWireFrame("Unexpected trailing bytes in session-bind@openssh.com")
+        }
+        guard try SSHSigningKey.verify(signatureBlob: signature, over: sessionID, publicKeyBlob: hostKeyBlob) else {
+            throw SSHAgentError.peerAuthenticationFailed("Invalid host key signature in session-bind@openssh.com")
+        }
+        return SSHSessionBinding(
+            hostKeyBlob: hostKeyBlob,
+            sessionIdentifier: sessionID,
+            isForwarding: isForwarding
+        )
+    }
+}
+
+/// Parsed destination & purpose metadata extracted from a `SIGN_REQUEST` payload
+/// (`SSH_MSG_USERAUTH_REQUEST` per RFC 4252 §7 or `SSHSIG` for git signing) and active
+/// `session-bind@openssh.com` bindings.
+public struct SSHSignContext: Sendable, Equatable, Hashable {
+    public enum Purpose: Sendable, Equatable, Hashable {
+        case sshUserAuth(username: String, service: String)
+        case sshSig(namespace: String)
+        case generic
+    }
+
+    public let purpose: Purpose
+    public let hostKeyFingerprint: String?
+    public let isForwarded: Bool
+
+    public init(
+        purpose: Purpose = .generic,
+        hostKeyFingerprint: String? = nil,
+        isForwarded: Bool = false
+    ) {
+        self.purpose = purpose
+        self.hostKeyFingerprint = hostKeyFingerprint
+        self.isForwarded = isForwarded
+    }
+
+    /// Stable approval-cache destination scope key so approvals are isolated per `(peer, destination, key)`.
+    public var destinationCacheKey: String {
+        let hostPart = hostKeyFingerprint ?? "unbound"
+        let fwdPart = isForwarded ? "fwd" : "direct"
+        switch purpose {
+        case .sshUserAuth(let username, _):
+            return "auth:\(username)@\(hostPart):\(fwdPart)"
+        case .sshSig(let namespace):
+            return "sshsig:\(namespace):\(hostPart)"
+        case .generic:
+            return "generic:\(hostPart):\(fwdPart)"
+        }
+    }
+
+    /// Human-readable destination label shown in Touch ID / login-password approval prompts.
+    public var displaySummary: String {
+        let hostSuffix: String = {
+            guard let fp = hostKeyFingerprint else { return "" }
+            let shortFP = fp.count > 22 ? String(fp.prefix(22)) + "…" : fp
+            return isForwarded ? " (forwarded via \(shortFP))" : " (host \(shortFP))"
+        }()
+        switch purpose {
+        case .sshUserAuth(let username, _):
+            return "user \"\(username)\"\(hostSuffix)"
+        case .sshSig(let namespace):
+            return "\(namespace) signature\(hostSuffix)"
+        case .generic:
+            return hostSuffix.isEmpty ? "SSH operation" : "SSH operation\(hostSuffix)"
+        }
+    }
+
+    /// Parses an OpenSSH `SIGN_REQUEST` data payload, enriching with connection `sessionBindings`.
+    public static func parse(signData: Data, sessionBindings: [SSHSessionBinding] = []) -> SSHSignContext {
+        let lastBinding = sessionBindings.last
+        let anyForwarded = sessionBindings.contains(where: \.isForwarding)
+
+        // 1. Check `SSHSIG` format (git commit/tag signing): 6-byte magic "SSHSIG" + string namespace.
+        let sshSigMagic = Data("SSHSIG".utf8)
+        if signData.starts(with: sshSigMagic) {
+            var r = SSHWireReader(data: signData.dropFirst(sshSigMagic.count))
+            if let namespace = try? r.readString(maxLength: 256), !namespace.isEmpty {
+                return SSHSignContext(
+                    purpose: .sshSig(namespace: namespace),
+                    hostKeyFingerprint: lastBinding?.hostKeyFingerprint,
+                    isForwarded: anyForwarded
+                )
+            }
+        }
+
+        // 2. Check RFC 4252 §7 `SSH_MSG_USERAUTH_REQUEST` (byte 50):
+        //    string session_id, byte 50, string username, string service, string method,
+        //    bool TRUE, string alg, string pubkey [, string hostkey for hostbound]
+        var r = SSHWireReader(data: signData)
+        if let sessionID = try? r.readLengthPrefixedData(maxLength: 1024),
+           let msgType = try? r.readByte(),
+           msgType == 50,
+           let username = try? r.readString(maxLength: 256),
+           let service = try? r.readString(maxLength: 256),
+           let method = try? r.readString(maxLength: 256),
+           let hasSig = try? r.readByte(),
+           hasSig == 1,
+           (try? r.readString(maxLength: 256)) != nil,
+           (try? r.readLengthPrefixedData(maxLength: 16 * 1024)) != nil {
+            var hostFP = sessionBindings.first(where: { $0.sessionIdentifier == sessionID })?.hostKeyFingerprint
+                ?? lastBinding?.hostKeyFingerprint
+            if method == "publickey-hostbound-v00@openssh.com",
+               let hostKeyBlob = try? r.readLengthPrefixedData(maxLength: 16 * 1024),
+               !hostKeyBlob.isEmpty {
+                hostFP = SSHPublicKey(keyType: "", wireBlob: hostKeyBlob).sha256Fingerprint
+            }
+            return SSHSignContext(
+                purpose: .sshUserAuth(username: username, service: service),
+                hostKeyFingerprint: hostFP,
+                isForwarded: anyForwarded
+            )
+        }
+
+        return SSHSignContext(
+            purpose: .generic,
+            hostKeyFingerprint: lastBinding?.hostKeyFingerprint,
+            isForwarded: anyForwarded
+        )
+    }
 }
 
 public enum SSHAgentProtocol {
@@ -552,6 +960,10 @@ public enum SSHAgentProtocol {
                 throw SSHAgentError.malformedWireFrame("Unexpected trailing bytes on SIGN_REQUEST")
             }
             return .signRequest(keyBlob: keyBlob, data: data, flags: flags)
+        case SSHAgentMessageType.extensionRequest:
+            let name = try reader.readString(maxLength: 256)
+            let contents = reader.remainingBytes()
+            return .extensionRequest(name: name, contents: contents)
         default:
             return .unsupported(type: type)
         }
@@ -567,6 +979,10 @@ public enum SSHAgentProtocol {
             writer.writeLengthPrefixed(keyBlob)
             writer.writeLengthPrefixed(data)
             writer.writeUInt32(flags)
+        case .extensionRequest(let name, let contents):
+            writer.writeByte(SSHAgentMessageType.extensionRequest)
+            writer.writeString(name)
+            writer.writeRawBytes(contents)
         case .unsupported(let type):
             writer.writeByte(type)
         }
@@ -578,6 +994,8 @@ public enum SSHAgentProtocol {
         switch response {
         case .failure:
             writer.writeByte(SSHAgentMessageType.failure)
+        case .success:
+            writer.writeByte(SSHAgentMessageType.success)
         case .identitiesAnswer(let identities):
             writer.writeByte(SSHAgentMessageType.identitiesAnswer)
             writer.writeUInt32(UInt32(identities.count))
@@ -588,6 +1006,8 @@ public enum SSHAgentProtocol {
         case .signResponse(let signature):
             writer.writeByte(SSHAgentMessageType.signResponse)
             writer.writeLengthPrefixed(signature)
+        case .extensionFailure:
+            writer.writeByte(SSHAgentMessageType.extensionFailure)
         }
         return try encodeFrame(payload: writer.data)
     }
@@ -598,6 +1018,10 @@ public enum SSHAgentProtocol {
         switch type {
         case SSHAgentMessageType.failure:
             return .failure
+        case SSHAgentMessageType.success:
+            return .success
+        case SSHAgentMessageType.extensionFailure:
+            return .extensionFailure
         case SSHAgentMessageType.identitiesAnswer:
             let count = Int(try reader.readUInt32())
             guard count <= 1024 else {

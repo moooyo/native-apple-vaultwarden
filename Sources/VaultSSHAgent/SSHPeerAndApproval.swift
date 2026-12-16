@@ -1,8 +1,10 @@
 #if os(macOS)
 import Darwin
 import Foundation
+import LocalAuthentication
 import VaultAutoFillEngine
 import VaultCore
+import VaultPrimitives
 
 // MARK: - Peer Identity (UID + Process Path, Homebrew/Nix Compatible)
 
@@ -100,6 +102,7 @@ public struct SSHApprovalRequest: Sendable {
     public let itemName: String
     public let publicKeyFingerprint: String
     public let peer: SSHPeerIdentity
+    public let signContext: SSHSignContext
     public let isVaultLocked: Bool
     public let deadline: ContinuousClock.Instant
 
@@ -110,6 +113,7 @@ public struct SSHApprovalRequest: Sendable {
         itemName: String,
         publicKeyFingerprint: String,
         peer: SSHPeerIdentity,
+        signContext: SSHSignContext = SSHSignContext(),
         isVaultLocked: Bool,
         deadline: ContinuousClock.Instant
     ) {
@@ -119,8 +123,20 @@ public struct SSHApprovalRequest: Sendable {
         self.itemName = itemName
         self.publicKeyFingerprint = publicKeyFingerprint
         self.peer = peer
+        self.signContext = signContext
         self.isVaultLocked = isVaultLocked
         self.deadline = deadline
+    }
+
+    /// Destination-aware human-readable prompt reason shown in Touch ID / macOS login-password dialogs.
+    public var localizedPromptReason: String {
+        let peerLabel: String
+        if let path = peer.executablePath, !path.isEmpty {
+            peerLabel = "\(peer.displayName) (\(path))"
+        } else {
+            peerLabel = peer.displayName
+        }
+        return "Sign \(signContext.displaySummary) for \(peerLabel) using \"\(itemName)\" (\(publicKeyFingerprint))"
     }
 }
 
@@ -140,13 +156,95 @@ public struct DenyAllSSHApprovalPrompter: SSHApprovalPrompter, Sendable {
     }
 }
 
-/// In-memory cache of approved SSH signing authorizations scoped to `(accountID, cipherID, peer)`
-/// and automatically cleared whenever `VaultKeyring` emits a lock event.
+/// Headless macOS `SSHApprovalPrompter` used by the standalone `OpenVaultSSHAgent.app` helper.
+///
+/// Performs JIT single-cipher biometric unlock directly via `KeychainBridge` + `VaultKeyring`
+/// without waking or depending on the GUI app, and supports clamshell macOS login-password fallback.
+public final class StandaloneSSHBiometricPrompter: SSHApprovalPrompter, Sendable {
+    private let fileStore: VaultSQLiteStore
+    private let keyring: VaultKeyring
+    private let keychain: KeychainBridge
+
+    public init(
+        fileStore: VaultSQLiteStore,
+        keyring: VaultKeyring,
+        keychain: KeychainBridge
+    ) {
+        self.fileStore = fileStore
+        self.keyring = keyring
+        self.keychain = keychain
+    }
+
+    public func requestApproval(_ request: SSHApprovalRequest) async -> SSHApprovalDecision {
+        let policy = (try? await fileStore.loadPolicy().sshApprovalPolicy) ?? .cache15Minutes
+        let desiredDuration: SSHApprovalDuration = switch policy {
+        case .askEveryTime: .once
+        case .cache15Minutes: .minutes(15)
+        case .untilVaultLocks: .untilLock
+        }
+        let reason = request.localizedPromptReason
+
+        if !request.isVaultLocked {
+            let verified = await Self.evaluateDeviceOwnerPresence(reason: reason)
+            return verified ? .approved(duration: desiredDuration) : .denied
+        }
+
+        // JIT unlock solely for this single signing request without waking GUI.
+        guard await keychain.isBiometricUnlockEnabled(accountID: request.accountID) else {
+            return .denied
+        }
+        do {
+            let userKey = try await keychain.unlockWithBiometrics(reason: reason, accountID: request.accountID)
+            defer { userKey.erase() }
+            _ = try await keyring.unlock(accountID: request.accountID, userKey: userKey)
+            return .approved(duration: desiredDuration)
+        } catch {
+            return .denied
+        }
+    }
+
+    /// Evaluates Touch ID, Apple Watch, or macOS login password (clamshell fallback).
+    public static func evaluateDeviceOwnerPresence(reason: String) async -> Bool {
+        final class ContextBox: @unchecked Sendable {
+            let raw: LAContext
+            init() {
+                let ctx = LAContext()
+                ctx.touchIDAuthenticationAllowableReuseDuration = 0
+                self.raw = ctx
+            }
+        }
+        let box = ContextBox()
+        var error: NSError?
+        let policy: LAPolicy
+        if box.raw.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) {
+            policy = .deviceOwnerAuthentication
+        } else if box.raw.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error) {
+            policy = .deviceOwnerAuthenticationWithBiometrics
+        } else {
+            return false
+        }
+
+        return await withTaskCancellationHandler {
+            do {
+                return try await box.raw.evaluatePolicy(policy, localizedReason: reason)
+            } catch {
+                return false
+            }
+        } onCancel: {
+            box.raw.invalidate()
+        }
+    }
+}
+
+/// In-memory cache of approved SSH signing authorizations scoped to
+/// `(accountID, cipherID, peer, destination)` and automatically cleared whenever
+/// `VaultKeyring` emits a lock event.
 public actor SSHApprovalCache {
     private struct CacheKey: Hashable, Sendable {
         let accountID: String
         let cipherID: String
         let peerIdentityKey: String
+        let destinationKey: String
     }
 
     private struct CacheEntry: Sendable {
@@ -182,9 +280,15 @@ public actor SSHApprovalCache {
         accountID: String,
         cipherID: String,
         peer: SSHPeerIdentity,
+        destinationKey: String = "",
         now: ContinuousClock.Instant = .now
     ) -> Bool {
-        let key = CacheKey(accountID: accountID, cipherID: cipherID, peerIdentityKey: peer.peerIdentityKey)
+        let key = CacheKey(
+            accountID: accountID,
+            cipherID: cipherID,
+            peerIdentityKey: peer.peerIdentityKey,
+            destinationKey: destinationKey
+        )
         guard let entry = entries[key] else { return false }
         if let expiresAt = entry.expiresAt, expiresAt <= now {
             entries.removeValue(forKey: key)
@@ -197,10 +301,16 @@ public actor SSHApprovalCache {
         accountID: String,
         cipherID: String,
         peer: SSHPeerIdentity,
+        destinationKey: String = "",
         duration: SSHApprovalDuration,
         now: ContinuousClock.Instant = .now
     ) {
-        let key = CacheKey(accountID: accountID, cipherID: cipherID, peerIdentityKey: peer.peerIdentityKey)
+        let key = CacheKey(
+            accountID: accountID,
+            cipherID: cipherID,
+            peerIdentityKey: peer.peerIdentityKey,
+            destinationKey: destinationKey
+        )
         switch duration {
         case .once:
             return
