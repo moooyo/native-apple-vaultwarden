@@ -174,14 +174,14 @@ if not af_match:
     fail("project.yml: unable to locate AutoFillExtensionBase template")
 else:
     af_block = af_match.group(1)
-    for forbidden in ("VaultCore", "SQLCipher", "VaultUI"):
+    for forbidden in ("VaultCore", "VaultSSHAgent", "SQLCipher", "VaultUI"):
         if re.search(rf"product:\s*{re.escape(forbidden)}\b", af_block):
             fail(f"project.yml: AutoFillExtensionBase must not depend on '{forbidden}'")
 
-# 8. AutoFill extension source files must never import VaultCore or VaultUI.
+# 8. AutoFill extension source files must never import VaultCore, VaultSSHAgent, or VaultUI.
 for swift_file in sorted((repo / "App/AutoFill").rglob("*.swift")):
     text = swift_file.read_text(encoding="utf-8")
-    for forbidden in ("VaultCore", "VaultUI"):
+    for forbidden in ("VaultCore", "VaultSSHAgent", "VaultUI"):
         if re.search(rf"^\s*(?:@testable\s+)?import\s+{forbidden}\b", text, re.M):
             fail(f"{swift_file.relative_to(repo)}: AutoFill extension must not import {forbidden}")
 

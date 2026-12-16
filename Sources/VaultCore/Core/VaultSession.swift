@@ -32,10 +32,14 @@ public struct VaultSessionConfiguration: Sendable {
     }
 
     public static func defaultSSHAgentSocketPath() -> String {
+        #if os(macOS)
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".openvault", isDirectory: true)
             .appendingPathComponent("agent.sock", isDirectory: false)
             .path
+        #else
+        ""
+        #endif
     }
 }
 
