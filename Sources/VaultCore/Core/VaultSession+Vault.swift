@@ -182,7 +182,8 @@ extension VaultSession {
             favorite: plaintext.favorite,
             reprompt: plaintext.reprompt,
             key: encrypted.encCipherKey,
-            payload: encrypted.payload
+            payload: encrypted.payload,
+            encryptedFor: account.id
         )
 
         let client = try await apiClient(for: account)
@@ -253,7 +254,8 @@ extension VaultSession {
             reprompt: effectivePlaintext.reprompt,
             key: encrypted.encCipherKey,
             payload: encrypted.payload,
-            lastKnownRevision: existing.revision
+            lastKnownRevision: existing.revision,
+            encryptedFor: account.id
         )
 
         let client = try await apiClient(for: account)
@@ -324,7 +326,8 @@ extension VaultSession {
             reprompt: plaintext.reprompt,
             key: encrypted.encCipherKey,
             payload: encrypted.payload,
-            lastKnownRevision: existing.revision
+            lastKnownRevision: existing.revision,
+            encryptedFor: account.id
         )
         let client = try await apiClient(for: account)
         let updated: CipherResponse
@@ -719,6 +722,13 @@ extension VaultSession {
 
         let encryptedTempURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("openvault-att-dl-\(UUID().uuidString.lowercased()).tmp")
+        guard FileManager.default.createFile(
+            atPath: encryptedTempURL.path,
+            contents: nil,
+            attributes: [.posixPermissions: NSNumber(value: Int(0o600))]
+        ) else {
+            throw VaultCoreError.storage("Unable to create temporary download file.")
+        }
         defer { try? FileManager.default.removeItem(at: encryptedTempURL) }
 
         do {
