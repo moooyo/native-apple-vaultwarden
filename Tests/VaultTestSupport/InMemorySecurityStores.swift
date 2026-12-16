@@ -24,7 +24,7 @@ public final class InMemoryKeychainItemStore: KeychainItemStore, @unchecked Send
 
     public init() {}
 
-    public func set(_ data: Data, account: String, accessGroup: String, biometryGated: Bool) throws {
+    public func set(_ data: Data, account: String, accessGroup: String) throws {
         try lock.withLock {
             setCalls += 1
             if let error = nextSetError {
@@ -35,7 +35,7 @@ public final class InMemoryKeychainItemStore: KeychainItemStore, @unchecked Send
         }
     }
 
-    public func add(_ data: Data, account: String, accessGroup: String, biometryGated: Bool) throws {
+    public func add(_ data: Data, account: String, accessGroup: String) throws {
         try lock.withLock {
             addCalls += 1
             let key = Key(accessGroup: accessGroup, account: account)

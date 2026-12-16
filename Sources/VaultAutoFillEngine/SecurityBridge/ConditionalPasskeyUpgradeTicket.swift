@@ -89,7 +89,7 @@ public actor ConditionalPasskeyUpgradeTicketStore {
             expiresAt: now().addingTimeInterval(lifetime)
         )
         let data = try JSONEncoder().encode(ticket)
-        try await keychain.setSecret(data, account: Self.ticketKey, biometryGated: false)
+        try await keychain.setSecret(data, account: Self.ticketKey)
         return ticket
     }
 
@@ -141,7 +141,7 @@ public actor ConditionalPasskeyUpgradeTicketStore {
               let data = try? JSONEncoder().encode(ticket) else {
             return
         }
-        try? await keychain.setSecret(data, account: Self.ticketKey, biometryGated: false)
+        try? await keychain.setSecret(data, account: Self.ticketKey)
     }
 
     /// Clears the ticket (if `accountID` is provided, only clears when owned by that account).

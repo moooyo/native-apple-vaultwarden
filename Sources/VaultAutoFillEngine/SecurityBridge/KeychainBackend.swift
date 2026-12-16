@@ -13,9 +13,9 @@ import LocalAuthentication
 /// Low-level Keychain generic-password storage seam.
 public protocol KeychainItemStore: Sendable {
     /// Stores `data` for `account` in `accessGroup`, updating in place when possible.
-    func set(_ data: Data, account: String, accessGroup: String, biometryGated: Bool) throws
+    func set(_ data: Data, account: String, accessGroup: String) throws
     /// Inserts `data` for `account` in `accessGroup` only when absent; throws `.duplicate` on collision.
-    func add(_ data: Data, account: String, accessGroup: String, biometryGated: Bool) throws
+    func add(_ data: Data, account: String, accessGroup: String) throws
     /// Reads the stored bytes for `account` in `accessGroup`, or returns `nil` when absent.
     func get(account: String, accessGroup: String) async throws -> Data?
     /// Deletes the stored item for `account` in `accessGroup` (succeeding if already absent).
@@ -35,9 +35,6 @@ public protocol SecureEnclaveKeyStore: Sendable {
 
 /// Generic-password store backed by the Data Protection Keychain (`kSecUseDataProtectionKeychain`),
 /// shared across the main app and AutoFill extension via `kSecAttrAccessGroup`.
-///
-/// Uses **atomic update-first** semantics in `set(_:account:accessGroup:biometryGated:)` when
-/// `biometryGated == false`, avoiding the non-atomic delete-then-add data-loss window on crash.
 public struct DataProtectionKeychainItemStore: KeychainItemStore {
     public let service: String?
 
@@ -45,62 +42,34 @@ public struct DataProtectionKeychainItemStore: KeychainItemStore {
         self.service = service
     }
 
-    public func set(_ data: Data, account: String, accessGroup: String, biometryGated: Bool) throws {
-        if !biometryGated {
-            let query = baseQuery(account: account, accessGroup: accessGroup)
-            let update: [String: Any] = [
-                kSecValueData as String: data,
-                kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-            ]
-            let status = SecItemUpdate(query as CFDictionary, update as CFDictionary)
-            switch status {
-            case errSecSuccess:
-                return
-            case errSecItemNotFound:
-                do {
-                    try add(data, account: account, accessGroup: accessGroup, biometryGated: false)
-                } catch SecurityBridgeError.duplicate {
-                    // Concurrent creator inserted the item between update and add; retry update once.
-                    let retryStatus = SecItemUpdate(query as CFDictionary, update as CFDictionary)
-                    guard retryStatus == errSecSuccess else {
-                        throw SecurityBridgeError.unexpected(retryStatus)
-                    }
-                }
-                return
-            default:
-                throw SecurityBridgeError.unexpected(status)
-            }
-        }
-
-        // Security.framework rejects changing kSecAttrAccessControl via SecItemUpdate;
-        // validate the new ACL before touching any existing item.
-        let access = try makeBiometricAccessControl()
-        try remove(account: account, accessGroup: accessGroup)
-
-        var attributes = baseQuery(account: account, accessGroup: accessGroup)
-        attributes[kSecValueData as String] = data
-        attributes[kSecAttrAccessControl as String] = access
-
-        let status = SecItemAdd(attributes as CFDictionary, nil)
+    public func set(_ data: Data, account: String, accessGroup: String) throws {
+        let query = baseQuery(account: account, accessGroup: accessGroup)
+        let update: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+        ]
+        let status = SecItemUpdate(query as CFDictionary, update as CFDictionary)
         switch status {
         case errSecSuccess:
             return
-        case errSecDuplicateItem:
-            throw SecurityBridgeError.duplicate
+        case errSecItemNotFound:
+            do {
+                try add(data, account: account, accessGroup: accessGroup)
+            } catch SecurityBridgeError.duplicate {
+                let retryStatus = SecItemUpdate(query as CFDictionary, update as CFDictionary)
+                guard retryStatus == errSecSuccess else {
+                    throw SecurityBridgeError.unexpected(retryStatus)
+                }
+            }
         default:
             throw SecurityBridgeError.unexpected(status)
         }
     }
 
-    public func add(_ data: Data, account: String, accessGroup: String, biometryGated: Bool) throws {
+    public func add(_ data: Data, account: String, accessGroup: String) throws {
         var attributes = baseQuery(account: account, accessGroup: accessGroup)
         attributes[kSecValueData as String] = data
-
-        if biometryGated {
-            attributes[kSecAttrAccessControl as String] = try makeBiometricAccessControl()
-        } else {
-            attributes[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        }
+        attributes[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
 
         let status = SecItemAdd(attributes as CFDictionary, nil)
         switch status {
@@ -174,20 +143,6 @@ public struct DataProtectionKeychainItemStore: KeychainItemStore {
             query[kSecAttrService as String] = service
         }
         return query
-    }
-
-    private func makeBiometricAccessControl() throws -> SecAccessControl {
-        var acError: Unmanaged<CFError>?
-        guard let access = SecAccessControlCreateWithFlags(
-            kCFAllocatorDefault,
-            kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly,
-            [.biometryCurrentSet],
-            &acError
-        ) else {
-            acError?.release()
-            throw SecurityBridgeError.unavailable
-        }
-        return access
     }
 }
 
@@ -455,16 +410,14 @@ public struct DataProtectionSecureEnclaveKeyStore: SecureEnclaveKeyStore {
     }
 }
 
-// MARK: - Local macOS Login Keychain Store (Unsigned / Local Profile)
-
 // MARK: - Unavailable Store (Fixtures & Disabled Storage)
 
 private struct UnavailableKeychainItemStore: KeychainItemStore {
-    func set(_ data: Data, account: String, accessGroup: String, biometryGated: Bool) throws {
+    func set(_ data: Data, account: String, accessGroup: String) throws {
         throw SecurityBridgeError.unavailable
     }
 
-    func add(_ data: Data, account: String, accessGroup: String, biometryGated: Bool) throws {
+    func add(_ data: Data, account: String, accessGroup: String) throws {
         throw SecurityBridgeError.unavailable
     }
 
@@ -551,7 +504,7 @@ public actor KeychainBridge {
             return try secureEnclave.wrap(rawKey, tag: tag, accessGroup: scope)
         }
         // The ciphertext is protected by the SE biometric key; no second Keychain ACL needed.
-        try itemStore.set(ciphertext, account: account, accessGroup: scope, biometryGated: false)
+        try itemStore.set(ciphertext, account: account, accessGroup: scope)
     }
 
     /// Evaluates biometrics, unwraps the stored 64-byte `SymmetricCryptoKey`, and erases all
@@ -611,14 +564,14 @@ public actor KeychainBridge {
 
     // MARK: - Generic Secrets
 
-    /// Stores `data` for `account`, atomically updating in place when `biometryGated == false`.
-    public func setSecret(_ data: Data, account: String, biometryGated: Bool = false) throws {
-        try itemStore.set(data, account: account, accessGroup: scope, biometryGated: biometryGated)
+    /// Stores `data` for `account`, atomically updating in place.
+    public func setSecret(_ data: Data, account: String) throws {
+        try itemStore.set(data, account: account, accessGroup: scope)
     }
 
     /// Inserts `data` for `account` only if absent; throws `SecurityBridgeError.duplicate` on collision.
-    public func addSecret(_ data: Data, account: String, biometryGated: Bool = false) throws {
-        try itemStore.add(data, account: account, accessGroup: scope, biometryGated: biometryGated)
+    public func addSecret(_ data: Data, account: String) throws {
+        try itemStore.add(data, account: account, accessGroup: scope)
     }
 
     /// Reads the secret stored for `account`, or returns `nil` when absent.
