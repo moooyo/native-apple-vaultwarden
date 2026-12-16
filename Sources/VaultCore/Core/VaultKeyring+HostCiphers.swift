@@ -2,15 +2,48 @@ import Foundation
 import VaultAutoFillEngine
 import VaultPrimitives
 
-/// Strategy controlling how batch summary decryption handles records whose
-/// organization key is missing or whose metadata cannot be decrypted.
+/// Strategy controlling how batch summary decryption handles unreadable records.
 public enum MissingKeyStrategy: Sendable, Equatable {
     /// Emit a placeholder `CipherSummary` with the supplied display name instead of throwing.
     case placeholder(name: String = "[Unreadable Item]")
     /// Omit unreadable records from the returned summary array.
     case skip
-    /// Fail the batch with `VaultKeyringError.organizationKeyUnavailable` or `.decryptionFailed`.
+    /// Fail the batch with `VaultKeyringError.decryptionFailed`.
     case fail
+}
+
+/// Selects which zero-secret projections `VaultKeyring.decryptVaultProjections` builds in a single pass.
+public struct VaultProjectionScope: OptionSet, Sendable {
+    public let rawValue: UInt8
+
+    public init(rawValue: UInt8) {
+        self.rawValue = rawValue
+    }
+
+    public static let summaries = VaultProjectionScope(rawValue: 1 << 0)
+    public static let searchDocuments = VaultProjectionScope(rawValue: 1 << 1)
+    public static let identityAndAutoFill = VaultProjectionScope(rawValue: 1 << 2)
+    public static let all: VaultProjectionScope = [.summaries, .searchDocuments, .identityAndAutoFill]
+}
+
+/// Combined zero-secret projections produced by a single decryption pass over personal vault ciphers.
+public struct VaultDecryptedProjections: Sendable {
+    public let summaries: [CipherSummary]
+    public let searchDocuments: [String: SearchDocumentCipher]
+    public let identityProjections: [LoginIdentityProjection]
+    public let autoFillDisplayInputs: [String: AutoFillDisplayRecordInput]
+
+    public init(
+        summaries: [CipherSummary] = [],
+        searchDocuments: [String: SearchDocumentCipher] = [:],
+        identityProjections: [LoginIdentityProjection] = [],
+        autoFillDisplayInputs: [String: AutoFillDisplayRecordInput] = [:]
+    ) {
+        self.summaries = summaries
+        self.searchDocuments = searchDocuments
+        self.identityProjections = identityProjections
+        self.autoFillDisplayInputs = autoFillDisplayInputs
+    }
 }
 
 /// Encrypted outputs produced by `VaultKeyring.encryptCipher(accountID:plaintext:generatePerItemKey:)`.
@@ -33,8 +66,7 @@ public struct EncryptedCipherResult: Sendable, Equatable {
     }
 }
 
-/// Strictly non-secret plaintext fields extracted by `VaultKeyring.decryptSearchDocument`
-/// for encrypted full-field search indexing.
+/// Strictly non-secret plaintext fields extracted for encrypted full-field search indexing.
 ///
 /// Security boundary: passwords, TOTP seeds, full card numbers, CVVs, SSNs, passport/license
 /// numbers, hidden custom fields, password history, SSH/FIDO2 private keys, and `reprompt != 0`
@@ -212,35 +244,50 @@ public struct LoginIdentityProjection: Sendable, Equatable {
 }
 
 extension VaultKeyring {
-    private struct SummaryKeySnapshot: Sendable {
+    private struct ProjectedItem: Sendable {
+        var summary: CipherSummary?
+        var searchDocument: SearchDocumentCipher?
+        var identityProjection: LoginIdentityProjection?
+        var autoFillDisplay: (String, AutoFillDisplayRecordInput)?
+    }
+
+    private struct BatchKeySnapshot: Sendable {
         let userKey: SymmetricCryptoKey
         let generation: UInt64
     }
 
-    private static let concurrentSummaryBatchThreshold = 64
-    private static let maxSummaryConcurrency = 8
+    private static let concurrentBatchThreshold = 64
+    private static let maxBatchConcurrency = 8
 
-    /// Executes a single-hop batch decryption with bounded concurrent chunking for large inputs
-    /// and a post-batch generation check to reject concurrent `lock()` races.
+    /// Executes a single-hop batch decryption using an isolated copy of `UserKey` (eliminating
+    /// concurrent-`lock()` key-erasure races) with bounded chunked concurrency and a post-batch
+    /// generation check.
     private func decryptBatch<Element: Sendable>(
         accountID: String,
         records: [CipherRecordInput],
-        decryptRange: @escaping @Sendable ([CipherRecordInput], Range<Int>, SummaryKeySnapshot) throws -> [Element]
+        decryptRange: @escaping @Sendable ([CipherRecordInput], Range<Int>, BatchKeySnapshot) throws -> [Element]
     ) async throws -> [Element] {
         let context = try requireContext(for: accountID)
         guard !records.isEmpty else { return [] }
 
-        let snapshot = SummaryKeySnapshot(
-            userKey: context.userKey,
+        let isolatedKey = context.userKey.isolatedCopy()
+        defer { isolatedKey.erase() }
+
+        let snapshot = BatchKeySnapshot(
+            userKey: isolatedKey,
             generation: context.generation
         )
 
         let total = records.count
-        if total < Self.concurrentSummaryBatchThreshold {
-            return try decryptRange(records, 0..<total, snapshot)
+        if total < Self.concurrentBatchThreshold {
+            let result = try decryptRange(records, 0..<total, snapshot)
+            guard generation(for: accountID) == snapshot.generation else {
+                throw VaultKeyringError.locked
+            }
+            return result
         }
 
-        let workerCount = max(1, min(ProcessInfo.processInfo.activeProcessorCount, Self.maxSummaryConcurrency))
+        let workerCount = max(1, min(ProcessInfo.processInfo.activeProcessorCount, Self.maxBatchConcurrency))
         let chunkCount = min(workerCount, total)
         let baseChunkSize = total / chunkCount
         let remainder = total % chunkCount
@@ -281,7 +328,54 @@ extension VaultKeyring {
         return combined
     }
 
-    // MARK: - High-Performance Batch Summary & Search Operations
+    // MARK: - Unified Single-Pass Vault Projections
+
+    /// Decrypts all requested zero-secret vault projections (`CipherSummary`, `SearchDocumentCipher`,
+    /// `LoginIdentityProjection`, and `AutoFillDisplayRecordInput`) in **one** single pass over
+    /// `records`, decoding each `CipherPayload` JSON and unwrapping each per-item key at most once
+    /// and never materializing plaintext secrets into `Swift.String`s.
+    public func decryptVaultProjections(
+        accountID: String,
+        records: [CipherRecordInput],
+        scope: VaultProjectionScope = .all,
+        onMissingKey: MissingKeyStrategy = .placeholder()
+    ) async throws -> VaultDecryptedProjections {
+        let items = try await decryptBatch(accountID: accountID, records: records) { records, range, snapshot in
+            try Self.decryptProjectionRange(
+                records,
+                range: range,
+                snapshot: snapshot,
+                scope: scope,
+                onMissingKey: onMissingKey
+            )
+        }
+
+        var summaries: [CipherSummary] = []
+        var searchDocuments: [String: SearchDocumentCipher] = [:]
+        var identityProjections: [LoginIdentityProjection] = []
+        var autoFillDisplayInputs: [String: AutoFillDisplayRecordInput] = [:]
+
+        if scope.contains(.summaries) { summaries.reserveCapacity(items.count) }
+        if scope.contains(.searchDocuments) { searchDocuments.reserveCapacity(items.count) }
+        if scope.contains(.identityAndAutoFill) {
+            identityProjections.reserveCapacity(items.count)
+            autoFillDisplayInputs.reserveCapacity(items.count)
+        }
+
+        for item in items {
+            if let summary = item.summary { summaries.append(summary) }
+            if let doc = item.searchDocument { searchDocuments[doc.id] = doc }
+            if let projection = item.identityProjection { identityProjections.append(projection) }
+            if let (id, display) = item.autoFillDisplay { autoFillDisplayInputs[id] = display }
+        }
+
+        return VaultDecryptedProjections(
+            summaries: summaries,
+            searchDocuments: searchDocuments,
+            identityProjections: identityProjections,
+            autoFillDisplayInputs: autoFillDisplayInputs
+        )
+    }
 
     /// Decrypts ONLY UI-safe display metadata for a batch of cipher records in a single actor hop.
     /// Strictly NEVER decrypts passwords, notes, TOTP seeds, card CVVs, identity SSNs/IDs,
@@ -291,158 +385,58 @@ extension VaultKeyring {
         records: [CipherRecordInput],
         onMissingKey: MissingKeyStrategy = .placeholder()
     ) async throws -> [CipherSummary] {
-        try await decryptBatch(accountID: accountID, records: records) { records, range, snapshot in
-            try Self.decryptSummaryRange(records, range: range, snapshot: snapshot, onMissingKey: onMissingKey)
-        }
+        try await decryptVaultProjections(
+            accountID: accountID,
+            records: records,
+            scope: .summaries,
+            onMissingKey: onMissingKey
+        ).summaries
     }
 
-    nonisolated private static func decryptSummaryRange(
-        _ records: [CipherRecordInput],
-        range: Range<Int>,
-        snapshot: SummaryKeySnapshot,
-        onMissingKey: MissingKeyStrategy
-    ) throws -> [CipherSummary] {
-        let decoder = BitwardenJSON.decoder()
-        var summaries: [CipherSummary] = []
-        summaries.reserveCapacity(range.count)
-
-        for index in range {
-            if snapshot.userKey.isErased { throw VaultKeyringError.locked }
-
-            let record = records[index]
-            let payload: CipherPayload? = if let blob = record.encBlob, !blob.isEmpty {
-                try? decoder.decode(CipherPayload.self, from: Data(blob.utf8))
-            } else {
-                nil
-            }
-
-            let hasAttachments = !(payload?.attachments?.isEmpty ?? true)
-            let baseKey = snapshot.userKey
-            if baseKey.isErased { throw VaultKeyringError.locked }
-
-            let itemKey: SymmetricCryptoKey?
-            if let encCipherKey = record.encCipherKey {
-                do {
-                    itemKey = try Self.unwrapSymmetricKey(encCipherKey, using: baseKey)
-                } catch VaultKeyringError.locked {
-                    throw VaultKeyringError.locked
-                } catch {
-                    switch onMissingKey {
-                    case .placeholder(let placeholderName):
-                        summaries.append(Self.makePlaceholderSummary(
-                            record: record, name: placeholderName,
-                            hasAttachments: hasAttachments
-                        ))
-                        continue
-                    case .skip:
-                        continue
-                    case .fail:
-                        throw error
-                    }
-                }
-            } else {
-                itemKey = nil
-            }
-            defer { itemKey?.erase() }
-
-            let effectiveKey = itemKey ?? baseKey
-
-            let name: String
-            do {
-                name = try Self.decryptText(record.encName, using: effectiveKey)
-            } catch VaultKeyringError.locked {
-                throw VaultKeyringError.locked
-            } catch {
-                switch onMissingKey {
-                case .placeholder(let placeholderName):
-                    summaries.append(Self.makePlaceholderSummary(
-                        record: record, name: placeholderName,
-                        hasAttachments: hasAttachments
-                    ))
-                    continue
-                case .skip:
-                    continue
-                case .fail:
-                    throw error
-                }
-            }
-
-            var subtitle: String?
-            var domains: [String] = []
-            var hasTOTP = false
-            var hasPasskey = false
-
-            switch record.type {
-            case .login:
-                if let login = payload?.login {
-                    if let encUsername = login.username,
-                       let username = try Self.decryptOptionalSummaryText(encUsername, using: effectiveKey),
-                       !username.isEmpty {
-                        subtitle = username
-                    }
-                    hasTOTP = login.totp != nil
-                    hasPasskey = !(login.fido2Credentials?.isEmpty ?? true)
-
-                    if let uris = login.uris, !uris.isEmpty {
-                        var seenDomains = Set<String>()
-                        domains.reserveCapacity(uris.count)
-                        for uriEntry in uris {
-                            guard let encURI = uriEntry.uri,
-                                  let rawURI = try Self.decryptOptionalSummaryText(encURI, using: effectiveKey),
-                                  let normalized = BlindIndex.normalizeDomain(rawURI) else {
-                                continue
-                            }
-                            if seenDomains.insert(normalized.host).inserted {
-                                domains.append(normalized.host)
-                            }
-                        }
-                    }
-                }
-
-            case .card:
-                if let card = payload?.card {
-                    subtitle = try Self.cardSummarySubtitle(card: card, using: effectiveKey)
-                }
-
-            case .identity:
-                if let identity = payload?.identity {
-                    subtitle = try Self.identitySummarySubtitle(identity: identity, using: effectiveKey)
-                }
-
-            case .secureNote:
-                subtitle = nil
-
-            case .sshKey:
-                if let encFingerprint = payload?.sshKey?.keyFingerprint,
-                   let fingerprint = try Self.decryptOptionalSummaryText(encFingerprint, using: effectiveKey),
-                   !fingerprint.isEmpty {
-                    subtitle = fingerprint
-                }
-            }
-
-            summaries.append(
-                CipherSummary(
-                    id: record.id,
-                    accountID: record.accountID,
-                    type: record.type,
-                    name: name,
-                    subtitle: subtitle,
-                    folderID: record.folderID,
-                    favorite: record.favorite,
-                    reprompt: record.reprompt,
-                    hasTOTP: hasTOTP,
-                    hasPasskey: hasPasskey,
-                    hasAttachments: hasAttachments,
-                    domains: domains,
-                    revisionDate: record.revisionDate,
-                    creationDate: record.creationDate,
-                    deletedDate: record.deletedDate,
-                    archivedDate: record.archivedDate
-                )
-            )
+    /// Decrypts ONLY strictly allowlisted non-secret fields of a single cipher for search indexing.
+    public func decryptSearchDocument(
+        accountID: String,
+        record: CipherRecordInput
+    ) throws -> SearchDocumentCipher {
+        let context = try requireContext(for: accountID)
+        let projected = try Self.decryptProjectionRecord(
+            record: record,
+            baseKey: context.userKey,
+            decoder: BitwardenJSON.decoder(),
+            scope: .searchDocuments,
+            onMissingKey: .fail,
+            strictSearchDocument: true
+        )
+        guard let doc = projected.searchDocument else {
+            throw VaultKeyringError.decryptionFailed
         }
+        return doc
+    }
 
-        return summaries
+    /// Decrypts ONLY strictly allowlisted non-secret search documents for a batch of cipher records.
+    public func decryptSearchDocuments(
+        accountID: String,
+        records: [CipherRecordInput]
+    ) async throws -> [String: SearchDocumentCipher] {
+        try await decryptVaultProjections(
+            accountID: accountID,
+            records: records,
+            scope: .searchDocuments,
+            onMissingKey: .skip
+        ).searchDocuments
+    }
+
+    /// Decrypts ONLY non-secret AutoFill identity projection metadata for active login records.
+    public func decryptIdentityProjections(
+        accountID: String,
+        records: [CipherRecordInput]
+    ) async throws -> [LoginIdentityProjection] {
+        try await decryptVaultProjections(
+            accountID: accountID,
+            records: records,
+            scope: .identityAndAutoFill,
+            onMissingKey: .skip
+        ).identityProjections
     }
 
     /// Decrypts only the login TOTP secret field for a single cipher record.
@@ -472,234 +466,6 @@ extension VaultKeyring {
         return try Self.decryptText(encTOTP, using: itemKey ?? baseKey)
     }
 
-    /// Decrypts ONLY strictly allowlisted non-secret fields of a cipher for in-memory search indexing.
-    public func decryptSearchDocument(
-        accountID: String,
-        record: CipherRecordInput
-    ) throws -> SearchDocumentCipher {
-        let context = try requireContext(for: accountID)
-        return try Self.decryptSingleSearchDocument(
-            record: record,
-            baseKey: context.userKey,
-            decoder: BitwardenJSON.decoder()
-        )
-    }
-
-    /// Decrypts ONLY strictly allowlisted non-secret search documents for a batch of cipher records
-    /// in a single actor hop, using bounded concurrent chunking for large batches.
-    public func decryptSearchDocuments(
-        accountID: String,
-        records: [CipherRecordInput]
-    ) async throws -> [String: SearchDocumentCipher] {
-        let docs = try await decryptBatch(
-            accountID: accountID,
-            records: records,
-            decryptRange: Self.decryptSearchDocumentRange
-        )
-        var result: [String: SearchDocumentCipher] = [:]
-        result.reserveCapacity(docs.count)
-        for doc in docs {
-            result[doc.id] = doc
-        }
-        return result
-    }
-
-    nonisolated private static func decryptSearchDocumentRange(
-        _ records: [CipherRecordInput],
-        range: Range<Int>,
-        snapshot: SummaryKeySnapshot
-    ) throws -> [SearchDocumentCipher] {
-        let decoder = BitwardenJSON.decoder()
-        var documents: [SearchDocumentCipher] = []
-        documents.reserveCapacity(range.count)
-
-        for index in range {
-            try Task.checkCancellation()
-            if snapshot.userKey.isErased { throw VaultKeyringError.locked }
-
-            let record = records[index]
-            let baseKey = snapshot.userKey
-            if baseKey.isErased { throw VaultKeyringError.locked }
-
-            do {
-                let doc = try Self.decryptSingleSearchDocument(
-                    record: record,
-                    baseKey: baseKey,
-                    decoder: decoder
-                )
-                documents.append(doc)
-            } catch VaultKeyringError.locked {
-                throw VaultKeyringError.locked
-            } catch {
-                // Skip individual unreadable records cleanly so callers can emit placeholders.
-                continue
-            }
-        }
-
-        return documents
-    }
-
-    nonisolated private static func decryptSingleSearchDocument(
-        record: CipherRecordInput,
-        baseKey: SymmetricCryptoKey,
-        decoder: JSONDecoder
-    ) throws -> SearchDocumentCipher {
-        if baseKey.isErased { throw VaultKeyringError.locked }
-        let itemKey = try record.encCipherKey.map { try Self.unwrapSymmetricKey($0, using: baseKey) }
-        defer { itemKey?.erase() }
-        let effectiveKey = itemKey ?? baseKey
-
-        let payload: CipherPayload
-        if let blob = record.encBlob, !blob.isEmpty {
-            do {
-                payload = try decoder.decode(CipherPayload.self, from: Data(blob.utf8))
-            } catch {
-                throw VaultKeyringError.decryptionFailed
-            }
-        } else {
-            payload = CipherPayload()
-        }
-
-        let name = try Self.decryptText(record.encName, using: effectiveKey)
-        let notes: String? = if record.reprompt == 0, let encNotes = record.encNotes {
-            try Self.decryptText(encNotes, using: effectiveKey)
-        } else {
-            nil
-        }
-
-        var loginUsername: String?
-        var loginURIs: [String] = []
-        var passkeyRPIDs: [String] = []
-        var hasTOTP = false
-        var hasPasskey = false
-        if let login = payload.login {
-            hasTOTP = login.totp != nil
-            hasPasskey = !(login.fido2Credentials?.isEmpty ?? true)
-            if let encUsername = login.username {
-                loginUsername = try Self.decryptText(encUsername, using: effectiveKey)
-            }
-            for entry in login.uris ?? [] {
-                if let encURI = entry.uri {
-                    loginURIs.append(try Self.decryptText(encURI, using: effectiveKey))
-                }
-            }
-            for cred in login.fido2Credentials ?? [] {
-                if let encRPID = cred.rpId {
-                    passkeyRPIDs.append(try Self.decryptText(encRPID, using: effectiveKey))
-                }
-            }
-        }
-
-        var cardBrand: String?
-        var cardholderName: String?
-        var cardLastFour: String?
-        if let card = payload.card {
-            if let encBrand = card.brand {
-                cardBrand = try Self.decryptText(encBrand, using: effectiveKey)
-            }
-            if let encHolder = card.cardholderName {
-                cardholderName = try Self.decryptText(encHolder, using: effectiveKey)
-            }
-            if let encNumber = card.number {
-                cardLastFour = try Self.decryptCardLastFourDigits(encNumber, using: effectiveKey)
-            }
-        }
-
-        var identityEmail: String?
-        var identityFirstName: String?
-        var identityMiddleName: String?
-        var identityLastName: String?
-        var identityUsername: String?
-        var identityCompany: String?
-        var identitySearchValues: [String] = []
-        if let identity = payload.identity {
-            func decryptAllowed(_ enc: EncString?) throws -> String? {
-                guard let enc else { return nil }
-                let value = try Self.decryptText(enc, using: effectiveKey)
-                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty { identitySearchValues.append(trimmed) }
-                return value
-            }
-            _ = try decryptAllowed(identity.title)
-            identityFirstName = try decryptAllowed(identity.firstName)
-            identityMiddleName = try decryptAllowed(identity.middleName)
-            identityLastName = try decryptAllowed(identity.lastName)
-            identityUsername = try decryptAllowed(identity.username)
-            identityCompany = try decryptAllowed(identity.company)
-            identityEmail = try decryptAllowed(identity.email)
-            _ = try decryptAllowed(identity.phone)
-            _ = try decryptAllowed(identity.address1)
-            _ = try decryptAllowed(identity.address2)
-            _ = try decryptAllowed(identity.address3)
-            _ = try decryptAllowed(identity.city)
-            _ = try decryptAllowed(identity.state)
-            _ = try decryptAllowed(identity.postalCode)
-            _ = try decryptAllowed(identity.country)
-        }
-
-        var sshFingerprint: String?
-        var sshPublicKeyComment: String?
-        if let ssh = payload.sshKey {
-            if let encFP = ssh.keyFingerprint {
-                sshFingerprint = try Self.decryptText(encFP, using: effectiveKey)
-            }
-            if let encPub = ssh.publicKey {
-                var pubBytes = try Self.decryptData(encPub, using: effectiveKey)
-                defer { pubBytes.withUnsafeMutableBytes(SecureBytes.erase) }
-                if let pubText = String(data: pubBytes, encoding: .utf8) {
-                    let parts = pubText.trimmingCharacters(in: .whitespacesAndNewlines)
-                        .split(maxSplits: 2, omittingEmptySubsequences: true, whereSeparator: \.isWhitespace)
-                    if parts.count == 3 {
-                        let comment = String(parts[2]).trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !comment.isEmpty { sshPublicKeyComment = comment }
-                    }
-                }
-            }
-        }
-
-        var customFields: [SearchDocumentCipher.CustomField] = []
-        if record.reprompt == 0 {
-            for field in payload.fields ?? [] where field.type != .hidden {
-                let fieldName = try field.name.map { try Self.decryptText($0, using: effectiveKey) }
-                let fieldValue = try field.value.map { try Self.decryptText($0, using: effectiveKey) }
-                customFields.append(.init(name: fieldName, value: fieldValue))
-            }
-        }
-
-        return SearchDocumentCipher(
-            id: record.id,
-            type: record.type,
-            name: name,
-            notes: notes,
-            folderID: record.folderID,
-            favorite: record.favorite,
-            reprompt: record.reprompt,
-            hasTOTP: hasTOTP,
-            hasPasskey: hasPasskey,
-            hasAttachments: !(payload.attachments?.isEmpty ?? true),
-            loginUsername: loginUsername,
-            loginURIs: loginURIs,
-            passkeyRPIDs: passkeyRPIDs,
-            cardBrand: cardBrand,
-            cardholderName: cardholderName,
-            cardLastFour: cardLastFour,
-            identityEmail: identityEmail,
-            identityFirstName: identityFirstName,
-            identityMiddleName: identityMiddleName,
-            identityLastName: identityLastName,
-            identityUsername: identityUsername,
-            identityCompany: identityCompany,
-            identitySearchValues: identitySearchValues,
-            sshFingerprint: sshFingerprint,
-            sshPublicKeyComment: sshPublicKeyComment,
-            customFields: customFields,
-            revisionDate: record.revisionDate,
-            creationDate: record.creationDate,
-            deletedDate: record.deletedDate,
-            archivedDate: record.archivedDate
-        )
-    }
-
     /// Decrypts a batch of folder names in a single actor hop.
     public func decryptFolderNames(
         accountID: String,
@@ -723,6 +489,606 @@ extension VaultKeyring {
         }
         return summaries
     }
+
+    // MARK: - Single-Pass Projection Worker
+
+    nonisolated private static func decryptProjectionRange(
+        _ records: [CipherRecordInput],
+        range: Range<Int>,
+        snapshot: BatchKeySnapshot,
+        scope: VaultProjectionScope,
+        onMissingKey: MissingKeyStrategy
+    ) throws -> [ProjectedItem] {
+        let decoder = BitwardenJSON.decoder()
+        var output: [ProjectedItem] = []
+        output.reserveCapacity(range.count)
+
+        for index in range {
+            try Task.checkCancellation()
+            if snapshot.userKey.isErased { throw VaultKeyringError.locked }
+            let item = try decryptProjectionRecord(
+                record: records[index],
+                baseKey: snapshot.userKey,
+                decoder: decoder,
+                scope: scope,
+                onMissingKey: onMissingKey,
+                strictSearchDocument: false
+            )
+            output.append(item)
+        }
+
+        return output
+    }
+
+    nonisolated private static func decryptProjectionRecord(
+        record: CipherRecordInput,
+        baseKey: SymmetricCryptoKey,
+        decoder: JSONDecoder,
+        scope: VaultProjectionScope,
+        onMissingKey: MissingKeyStrategy,
+        strictSearchDocument: Bool
+    ) throws -> ProjectedItem {
+        if baseKey.isErased { throw VaultKeyringError.locked }
+
+        let wantSummary = scope.contains(.summaries)
+        let wantSearch = scope.contains(.searchDocuments)
+        let wantAutoFill = scope.contains(.identityAndAutoFill)
+            && record.deletedDate == nil
+            && record.archivedDate == nil
+
+        // 1. Decode CipherPayload JSON ONCE.
+        let payload: CipherPayload?
+        let payloadDecodeFailed: Bool
+        if let blob = record.encBlob, !blob.isEmpty {
+            if let decoded = try? decoder.decode(CipherPayload.self, from: Data(blob.utf8)) {
+                payload = decoded
+                payloadDecodeFailed = false
+            } else {
+                payload = nil
+                payloadDecodeFailed = true
+            }
+        } else {
+            payload = nil
+            payloadDecodeFailed = false
+        }
+
+        if strictSearchDocument && payloadDecodeFailed {
+            throw VaultKeyringError.decryptionFailed
+        }
+
+        let hasAttachments = !(payload?.attachments?.isEmpty ?? true)
+
+        // 2. Unwrap optional per-item key ONCE.
+        let itemKey: SymmetricCryptoKey?
+        if let encCipherKey = record.encCipherKey {
+            do {
+                itemKey = try Self.unwrapSymmetricKey(encCipherKey, using: baseKey)
+            } catch VaultKeyringError.locked {
+                throw VaultKeyringError.locked
+            } catch {
+                return try handleUnreadableRecord(
+                    record: record,
+                    hasAttachments: hasAttachments,
+                    wantSummary: wantSummary,
+                    onMissingKey: onMissingKey,
+                    error: error
+                )
+            }
+        } else {
+            itemKey = nil
+        }
+        defer { itemKey?.erase() }
+        let effectiveKey = itemKey ?? baseKey
+
+        // 3. Decrypt display name ONCE.
+        let name: String
+        do {
+            name = try Self.decryptText(record.encName, using: effectiveKey)
+        } catch VaultKeyringError.locked {
+            throw VaultKeyringError.locked
+        } catch {
+            return try handleUnreadableRecord(
+                record: record,
+                hasAttachments: hasAttachments,
+                wantSummary: wantSummary,
+                onMissingKey: onMissingKey,
+                error: error
+            )
+        }
+
+        // Shared non-secret fields extracted ONCE per cipher and reused across all requested projections.
+        var summarySubtitle: String?
+        var summaryDomains: [String] = []
+        var hasTOTP = false
+        var hasPasskey = false
+
+        var loginUsername: String?
+        var loginURIs: [PlaintextUri] = []
+        var passkeyRPIDs: [String] = []
+        var loginIdentityProjection: LoginIdentityProjection?
+        var autoFillDisplay: AutoFillDisplayRecordInput?
+
+        var cardBrand: String?
+        var cardholderName: String?
+        var cardLastFour: String?
+
+        var identityEmail: String?
+        var identityFirstName: String?
+        var identityMiddleName: String?
+        var identityLastName: String?
+        var identityUsername: String?
+        var identityCompany: String?
+        var identitySearchValues: [String] = []
+
+        var sshFingerprint: String?
+        var sshPublicKeyComment: String?
+
+        var searchFieldFailed = payloadDecodeFailed
+
+        // 4. Type-specific single-pass field decryption.
+        switch record.type {
+        case .login:
+            if let login = payload?.login {
+                hasTOTP = login.totp != nil
+                hasPasskey = !(login.fido2Credentials?.isEmpty ?? true)
+
+                var loginProjectionValid = true
+
+                if let encUsername = login.username {
+                    do {
+                        let decoded = try Self.decryptText(encUsername, using: effectiveKey)
+                        loginUsername = decoded
+                        if !decoded.isEmpty { summarySubtitle = decoded }
+                    } catch VaultKeyringError.locked {
+                        throw VaultKeyringError.locked
+                    } catch {
+                        if strictSearchDocument { throw error }
+                        searchFieldFailed = true
+                        loginProjectionValid = false
+                    }
+                }
+
+                if let rawURIs = login.uris, !rawURIs.isEmpty {
+                    loginURIs.reserveCapacity(rawURIs.count)
+                    var seenDomains = Set<String>()
+                    summaryDomains.reserveCapacity(rawURIs.count)
+                    for entry in rawURIs {
+                        guard let encURI = entry.uri else { continue }
+                        do {
+                            let rawURI = try Self.decryptText(encURI, using: effectiveKey)
+                            loginURIs.append(PlaintextUri(uri: rawURI, match: entry.match))
+                            if let normalized = BlindIndex.normalizeDomain(rawURI),
+                               seenDomains.insert(normalized.host).inserted {
+                                summaryDomains.append(normalized.host)
+                            }
+                        } catch VaultKeyringError.locked {
+                            throw VaultKeyringError.locked
+                        } catch {
+                            if strictSearchDocument { throw error }
+                            searchFieldFailed = true
+                            loginProjectionValid = false
+                        }
+                    }
+                }
+
+                // Only decrypt passkey non-secret metadata when search or AutoFill/identity projections need it.
+                if wantSearch || wantAutoFill {
+                    var passkeyProjections: [LoginIdentityProjection.Passkey] = []
+                    var displayPasskeys: [AutoFillDisplayPasskey] = []
+                    if let creds = login.fido2Credentials, !creds.isEmpty {
+                        if wantSearch { passkeyRPIDs.reserveCapacity(creds.count) }
+                        if wantAutoFill {
+                            passkeyProjections.reserveCapacity(creds.count)
+                            displayPasskeys.reserveCapacity(creds.count)
+                        }
+                        for cred in creds {
+                            do {
+                                let rpID = try cred.rpId.map { try Self.decryptText($0, using: effectiveKey) }
+                                if let rpID { passkeyRPIDs.append(rpID) }
+
+                                if wantAutoFill && loginProjectionValid {
+                                    let credID = try cred.credentialId.map { try Self.decryptText($0, using: effectiveKey) }
+                                    let rpName = try cred.rpName.map { try Self.decryptText($0, using: effectiveKey) }
+                                    let userHandle = try cred.userHandle.map { try Self.decryptText($0, using: effectiveKey) }
+                                    let userName = try cred.userName.map { try Self.decryptText($0, using: effectiveKey) }
+                                    let userDisplayName = try cred.userDisplayName.map { try Self.decryptText($0, using: effectiveKey) }
+                                    let discoverable = try cred.discoverable.map { try Self.decryptText($0, using: effectiveKey) }
+
+                                    let hasValidPrivateKey: Bool
+                                    if let encKeyValue = cred.keyValue {
+                                        hasValidPrivateKey = try Self.validateSecretBytes(encKeyValue, using: effectiveKey) { bytes in
+                                            Self.isValidPKCS8PrivateKey(utf8Bytes: bytes)
+                                        }
+                                    } else {
+                                        hasValidPrivateKey = false
+                                    }
+
+                                    passkeyProjections.append(
+                                        LoginIdentityProjection.Passkey(
+                                            rpID: rpID,
+                                            credentialID: credID,
+                                            userHandle: userHandle,
+                                            userName: userName,
+                                            userDisplayName: userDisplayName,
+                                            discoverable: discoverable,
+                                            hasValidPrivateKey: hasValidPrivateKey
+                                        )
+                                    )
+
+                                    if let rawRP = rpID,
+                                       let normalizedRP = BlindIndex.normalizeRPID(rawRP),
+                                       let credBytes = credID.flatMap(AutoFillSnapshotStore.decodeCredentialIDBytes),
+                                       !credBytes.isEmpty {
+                                        let isDiscoverable = discoverable.map { $0.lowercased() != "false" } ?? true
+                                        displayPasskeys.append(
+                                            AutoFillDisplayPasskey(
+                                                credentialID: credBytes,
+                                                rpID: normalizedRP,
+                                                rpName: rpName,
+                                                userName: userName,
+                                                userDisplayName: userDisplayName,
+                                                isDiscoverable: isDiscoverable
+                                            )
+                                        )
+                                    }
+                                }
+                            } catch VaultKeyringError.locked {
+                                throw VaultKeyringError.locked
+                            } catch {
+                                if strictSearchDocument { throw error }
+                                searchFieldFailed = true
+                                loginProjectionValid = false
+                            }
+                        }
+                    }
+
+                    if wantAutoFill && loginProjectionValid {
+                        let hasPassword: Bool
+                        if let encPassword = login.password {
+                            do {
+                                hasPassword = try Self.validateSecretBytes(encPassword, using: effectiveKey) { !$0.isEmpty }
+                            } catch VaultKeyringError.locked {
+                                throw VaultKeyringError.locked
+                            } catch {
+                                hasPassword = false
+                                loginProjectionValid = false
+                            }
+                        } else {
+                            hasPassword = false
+                        }
+
+                        let hasNonEmptyTOTP: Bool
+                        let hasValidTOTP: Bool
+                        if loginProjectionValid, let encTOTP = login.totp {
+                            do {
+                                (hasNonEmptyTOTP, hasValidTOTP) = try Self.validateSecretBytes(encTOTP, using: effectiveKey) { bytes in
+                                    let nonEmpty = Self.hasNonWhitespaceASCII(bytes)
+                                    let valid = nonEmpty && TOTP.isValidConfiguration(utf8Bytes: bytes)
+                                    return (nonEmpty, valid)
+                                }
+                            } catch VaultKeyringError.locked {
+                                throw VaultKeyringError.locked
+                            } catch {
+                                hasNonEmptyTOTP = false
+                                hasValidTOTP = false
+                                loginProjectionValid = false
+                            }
+                        } else {
+                            hasNonEmptyTOTP = false
+                            hasValidTOTP = false
+                        }
+
+                        if loginProjectionValid {
+                            loginIdentityProjection = LoginIdentityProjection(
+                                cipherID: record.id,
+                                name: name,
+                                favorite: record.favorite,
+                                username: loginUsername,
+                                uris: loginURIs,
+                                hasPassword: hasPassword,
+                                hasValidTOTP: hasValidTOTP,
+                                passkeys: passkeyProjections
+                            )
+
+                            autoFillDisplay = Self.makeLoginAutoFillDisplay(
+                                name: name,
+                                username: loginUsername,
+                                uris: loginURIs,
+                                hasPassword: hasPassword,
+                                hasTOTP: hasNonEmptyTOTP,
+                                passkeys: displayPasskeys
+                            )
+                        }
+                    }
+                }
+            }
+
+        case .card:
+            if let card = payload?.card {
+                if let encBrand = card.brand {
+                    do {
+                        cardBrand = try Self.decryptText(encBrand, using: effectiveKey)
+                    } catch VaultKeyringError.locked {
+                        throw VaultKeyringError.locked
+                    } catch {
+                        if strictSearchDocument { throw error }
+                        searchFieldFailed = true
+                    }
+                }
+                if let encHolder = card.cardholderName {
+                    do {
+                        cardholderName = try Self.decryptText(encHolder, using: effectiveKey)
+                    } catch VaultKeyringError.locked {
+                        throw VaultKeyringError.locked
+                    } catch {
+                        if strictSearchDocument { throw error }
+                        searchFieldFailed = true
+                    }
+                }
+                if let encNumber = card.number {
+                    do {
+                        cardLastFour = try Self.decryptCardLastFourDigits(encNumber, using: effectiveKey)
+                    } catch VaultKeyringError.locked {
+                        throw VaultKeyringError.locked
+                    } catch {
+                        if strictSearchDocument { throw error }
+                        searchFieldFailed = true
+                    }
+                }
+
+                let trimmedBrand = cardBrand?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let nonEmptyBrand = (trimmedBrand?.isEmpty == false) ? trimmedBrand : nil
+                let trimmedHolder = cardholderName?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let nonEmptyHolder = (trimmedHolder?.isEmpty == false) ? trimmedHolder : nil
+
+                if let last4 = cardLastFour {
+                    let masked = "•••• \(last4)"
+                    summarySubtitle = nonEmptyBrand.map { "\($0) \(masked)" } ?? masked
+                } else {
+                    summarySubtitle = nonEmptyBrand ?? nonEmptyHolder
+                }
+
+                if wantAutoFill && !payloadDecodeFailed {
+                    let afSubtitle = [nonEmptyBrand, nonEmptyHolder]
+                        .compactMap { $0 }
+                        .joined(separator: " · ")
+                    let trimmedTitle = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    autoFillDisplay = AutoFillDisplayRecordInput(
+                        title: trimmedTitle.isEmpty ? "Untitled" : trimmedTitle,
+                        subtitle: afSubtitle.isEmpty ? nil : afSubtitle,
+                        username: nil,
+                        uris: [],
+                        domains: [],
+                        hasPassword: false,
+                        hasTOTP: false,
+                        passkeys: []
+                    )
+                }
+            } else if wantAutoFill && !payloadDecodeFailed {
+                autoFillDisplay = Self.makeBasicAutoFillDisplay(name: name, subtitle: nil)
+            }
+
+        case .identity:
+            if let identity = payload?.identity {
+                func decryptOptionalIdentityField(
+                    _ enc: EncString?,
+                    appendToSearch: Bool
+                ) throws -> String? {
+                    guard let enc else { return nil }
+                    do {
+                        let value = try Self.decryptText(enc, using: effectiveKey)
+                        if appendToSearch {
+                            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !trimmed.isEmpty { identitySearchValues.append(trimmed) }
+                        }
+                        return value
+                    } catch VaultKeyringError.locked {
+                        throw VaultKeyringError.locked
+                    } catch {
+                        if strictSearchDocument { throw error }
+                        searchFieldFailed = true
+                        return nil
+                    }
+                }
+
+                if wantSearch {
+                    _ = try decryptOptionalIdentityField(identity.title, appendToSearch: true)
+                }
+                identityFirstName = try decryptOptionalIdentityField(identity.firstName, appendToSearch: wantSearch)
+                if wantSearch {
+                    identityMiddleName = try decryptOptionalIdentityField(identity.middleName, appendToSearch: true)
+                }
+                identityLastName = try decryptOptionalIdentityField(identity.lastName, appendToSearch: wantSearch)
+                identityUsername = try decryptOptionalIdentityField(identity.username, appendToSearch: wantSearch)
+                if wantSearch || wantAutoFill {
+                    identityCompany = try decryptOptionalIdentityField(identity.company, appendToSearch: wantSearch)
+                }
+                identityEmail = try decryptOptionalIdentityField(identity.email, appendToSearch: wantSearch)
+
+                if wantSearch {
+                    _ = try decryptOptionalIdentityField(identity.phone, appendToSearch: true)
+                    _ = try decryptOptionalIdentityField(identity.address1, appendToSearch: true)
+                    _ = try decryptOptionalIdentityField(identity.address2, appendToSearch: true)
+                    _ = try decryptOptionalIdentityField(identity.address3, appendToSearch: true)
+                    _ = try decryptOptionalIdentityField(identity.city, appendToSearch: true)
+                    _ = try decryptOptionalIdentityField(identity.state, appendToSearch: true)
+                    _ = try decryptOptionalIdentityField(identity.postalCode, appendToSearch: true)
+                    _ = try decryptOptionalIdentityField(identity.country, appendToSearch: true)
+                }
+
+                let trimmedEmail = identityEmail?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmedFirst = identityFirstName?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmedLast = identityLastName?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmedUser = identityUsername?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmedCompany = identityCompany?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let fullName = [trimmedFirst, trimmedLast]
+                    .compactMap { ($0?.isEmpty == false) ? $0 : nil }
+                    .joined(separator: " ")
+
+                if let trimmedEmail, !trimmedEmail.isEmpty {
+                    summarySubtitle = trimmedEmail
+                } else if !fullName.isEmpty {
+                    summarySubtitle = fullName
+                } else if let trimmedUser, !trimmedUser.isEmpty {
+                    summarySubtitle = trimmedUser
+                }
+
+                if wantAutoFill && !payloadDecodeFailed {
+                    let afSubtitle = !fullName.isEmpty
+                        ? fullName
+                        : ((trimmedCompany?.isEmpty == false) ? trimmedCompany : nil)
+                    autoFillDisplay = Self.makeBasicAutoFillDisplay(name: name, subtitle: afSubtitle)
+                }
+            } else if wantAutoFill && !payloadDecodeFailed {
+                autoFillDisplay = Self.makeBasicAutoFillDisplay(name: name, subtitle: nil)
+            }
+
+        case .secureNote:
+            summarySubtitle = nil
+            if wantAutoFill && !payloadDecodeFailed {
+                autoFillDisplay = Self.makeBasicAutoFillDisplay(name: name, subtitle: nil)
+            }
+
+        case .sshKey:
+            if let ssh = payload?.sshKey {
+                if let encFP = ssh.keyFingerprint {
+                    do {
+                        let fp = try Self.decryptText(encFP, using: effectiveKey)
+                        sshFingerprint = fp
+                        if !fp.isEmpty { summarySubtitle = fp }
+                    } catch VaultKeyringError.locked {
+                        throw VaultKeyringError.locked
+                    } catch {
+                        if strictSearchDocument { throw error }
+                        searchFieldFailed = true
+                    }
+                }
+                if wantSearch, let encPub = ssh.publicKey {
+                    do {
+                        var pubBytes = try Self.decryptData(encPub, using: effectiveKey)
+                        defer { pubBytes.withUnsafeMutableBytes(SecureBytes.erase) }
+                        if let pubText = String(data: pubBytes, encoding: .utf8) {
+                            let parts = pubText.trimmingCharacters(in: .whitespacesAndNewlines)
+                                .split(maxSplits: 2, omittingEmptySubsequences: true, whereSeparator: \.isWhitespace)
+                            if parts.count == 3 {
+                                let comment = String(parts[2]).trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !comment.isEmpty { sshPublicKeyComment = comment }
+                            }
+                        }
+                    } catch VaultKeyringError.locked {
+                        throw VaultKeyringError.locked
+                    } catch {
+                        if strictSearchDocument { throw error }
+                        searchFieldFailed = true
+                    }
+                }
+            }
+        }
+
+        // 5. Assemble requested projections.
+        var result = ProjectedItem()
+
+        if wantSummary {
+            result.summary = CipherSummary(
+                id: record.id,
+                accountID: record.accountID,
+                type: record.type,
+                name: name,
+                subtitle: summarySubtitle,
+                folderID: record.folderID,
+                favorite: record.favorite,
+                reprompt: record.reprompt,
+                hasTOTP: hasTOTP,
+                hasPasskey: hasPasskey,
+                hasAttachments: hasAttachments,
+                domains: summaryDomains,
+                revisionDate: record.revisionDate,
+                creationDate: record.creationDate,
+                deletedDate: record.deletedDate,
+                archivedDate: record.archivedDate
+            )
+        }
+
+        if wantSearch && !searchFieldFailed {
+            var notes: String?
+            var customFields: [SearchDocumentCipher.CustomField] = []
+            var notesOrFieldsFailed = false
+
+            if record.reprompt == 0 {
+                if let encNotes = record.encNotes {
+                    do {
+                        notes = try Self.decryptText(encNotes, using: effectiveKey)
+                    } catch VaultKeyringError.locked {
+                        throw VaultKeyringError.locked
+                    } catch {
+                        if strictSearchDocument { throw error }
+                        notesOrFieldsFailed = true
+                    }
+                }
+                if !notesOrFieldsFailed {
+                    for field in payload?.fields ?? [] where field.type != .hidden {
+                        do {
+                            let fieldName = try field.name.map { try Self.decryptText($0, using: effectiveKey) }
+                            let fieldValue = try field.value.map { try Self.decryptText($0, using: effectiveKey) }
+                            customFields.append(.init(name: fieldName, value: fieldValue))
+                        } catch VaultKeyringError.locked {
+                            throw VaultKeyringError.locked
+                        } catch {
+                            if strictSearchDocument { throw error }
+                            notesOrFieldsFailed = true
+                            break
+                        }
+                    }
+                }
+            }
+
+            if !notesOrFieldsFailed {
+                result.searchDocument = SearchDocumentCipher(
+                    id: record.id,
+                    type: record.type,
+                    name: name,
+                    notes: notes,
+                    folderID: record.folderID,
+                    favorite: record.favorite,
+                    reprompt: record.reprompt,
+                    hasTOTP: hasTOTP,
+                    hasPasskey: hasPasskey,
+                    hasAttachments: hasAttachments,
+                    loginUsername: loginUsername,
+                    loginURIs: loginURIs.map(\.uri),
+                    passkeyRPIDs: passkeyRPIDs,
+                    cardBrand: cardBrand,
+                    cardholderName: cardholderName,
+                    cardLastFour: cardLastFour,
+                    identityEmail: identityEmail,
+                    identityFirstName: identityFirstName,
+                    identityMiddleName: identityMiddleName,
+                    identityLastName: identityLastName,
+                    identityUsername: identityUsername,
+                    identityCompany: identityCompany,
+                    identitySearchValues: identitySearchValues,
+                    sshFingerprint: sshFingerprint,
+                    sshPublicKeyComment: sshPublicKeyComment,
+                    customFields: customFields,
+                    revisionDate: record.revisionDate,
+                    creationDate: record.creationDate,
+                    deletedDate: record.deletedDate,
+                    archivedDate: record.archivedDate
+                )
+            }
+        }
+
+        if wantAutoFill {
+            result.identityProjection = loginIdentityProjection
+            if let autoFillDisplay {
+                result.autoFillDisplay = (record.id, autoFillDisplay)
+            }
+        }
+
+        return result
+    }
+
+    // MARK: - Host Cipher Encryption
 
     /// Encrypts a full personal `PlaintextCipher` using an existing per-item key, a fresh per-item key,
     /// or the account's `UserKey` directly.
@@ -875,19 +1241,135 @@ extension VaultKeyring {
         )
     }
 
-    // MARK: - Summary Subtitle Helpers
+    // MARK: - Private Zero-Secret Helpers
 
-    nonisolated private static func decryptOptionalSummaryText(
-        _ encString: EncString,
-        using key: SymmetricCryptoKey
-    ) throws -> String? {
-        do {
-            return try Self.decryptText(encString, using: key)
-        } catch VaultKeyringError.locked {
-            throw VaultKeyringError.locked
-        } catch {
-            return nil
+    nonisolated private static func handleUnreadableRecord(
+        record: CipherRecordInput,
+        hasAttachments: Bool,
+        wantSummary: Bool,
+        onMissingKey: MissingKeyStrategy,
+        error: any Error
+    ) throws -> ProjectedItem {
+        switch onMissingKey {
+        case .placeholder(let placeholderName):
+            var item = ProjectedItem()
+            if wantSummary {
+                item.summary = CipherSummary(
+                    id: record.id,
+                    accountID: record.accountID,
+                    type: record.type,
+                    name: placeholderName,
+                    subtitle: nil,
+                    folderID: record.folderID,
+                    favorite: record.favorite,
+                    reprompt: record.reprompt,
+                    hasTOTP: false,
+                    hasPasskey: false,
+                    hasAttachments: hasAttachments,
+                    domains: [],
+                    revisionDate: record.revisionDate,
+                    creationDate: record.creationDate,
+                    deletedDate: record.deletedDate,
+                    archivedDate: record.archivedDate
+                )
+            }
+            return item
+        case .skip:
+            return ProjectedItem()
+        case .fail:
+            throw error
         }
+    }
+
+    nonisolated private static func validateSecretBytes<T>(
+        _ encString: EncString,
+        using key: SymmetricCryptoKey,
+        _ validator: (UnsafeRawBufferPointer) throws -> T
+    ) throws -> T {
+        var raw = try Self.decryptData(encString, using: key)
+        let buffer = ErasableBuffer(copying: raw)
+        raw.withUnsafeMutableBytes(SecureBytes.erase)
+        defer { buffer.erase() }
+        return try buffer.withLiveBytes(validator)
+    }
+
+    nonisolated private static func hasNonWhitespaceASCII(_ rawBytes: UnsafeRawBufferPointer) -> Bool {
+        let bytes = rawBytes.bindMemory(to: UInt8.self)
+        for byte in bytes {
+            if byte != 0x20 && !(byte >= 0x09 && byte <= 0x0D) {
+                return true
+            }
+        }
+        return false
+    }
+
+    nonisolated private static func makeBasicAutoFillDisplay(
+        name: String,
+        subtitle: String?
+    ) -> AutoFillDisplayRecordInput {
+        let trimmedTitle = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return AutoFillDisplayRecordInput(
+            title: trimmedTitle.isEmpty ? "Untitled" : trimmedTitle,
+            subtitle: subtitle,
+            username: nil,
+            uris: [],
+            domains: [],
+            hasPassword: false,
+            hasTOTP: false,
+            passkeys: []
+        )
+    }
+
+    nonisolated private static func makeLoginAutoFillDisplay(
+        name: String,
+        username: String?,
+        uris: [PlaintextUri],
+        hasPassword: Bool,
+        hasTOTP: Bool,
+        passkeys: [AutoFillDisplayPasskey]
+    ) -> AutoFillDisplayRecordInput {
+        let trimmedTitle = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedUser = username?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanUser = (trimmedUser?.isEmpty == false) ? trimmedUser : nil
+
+        var displayURIs: [AutoFillDisplayURI] = []
+        displayURIs.reserveCapacity(uris.count)
+        var domains: [String] = []
+        var seenDomains = Set<String>()
+
+        for entry in uris {
+            let raw = entry.uri.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !raw.isEmpty else { continue }
+            let normalized = BlindIndex.normalizeDomain(raw)
+            displayURIs.append(
+                AutoFillDisplayURI(
+                    rawURI: raw,
+                    host: normalized?.host,
+                    registrableDomain: normalized?.registrableDomain,
+                    matchType: entry.match?.rawValue
+                )
+            )
+            if let host = normalized?.host, seenDomains.insert(host).inserted {
+                domains.append(host)
+            }
+        }
+
+        for pk in passkeys {
+            if seenDomains.insert(pk.rpID).inserted {
+                domains.append(pk.rpID)
+            }
+        }
+
+        return AutoFillDisplayRecordInput(
+            title: trimmedTitle.isEmpty ? "Untitled" : trimmedTitle,
+            subtitle: cleanUser ?? domains.first,
+            username: cleanUser,
+            uris: displayURIs,
+            domains: domains,
+            hasPassword: hasPassword,
+            hasTOTP: hasTOTP,
+            passkeys: passkeys
+        )
     }
 
     nonisolated private static func decryptCardLastFourDigits(
@@ -905,283 +1387,6 @@ extension VaultKeyring {
         guard lastFourASCII.count == 4 else { return nil }
         lastFourASCII.reverse()
         return String(decoding: lastFourASCII, as: UTF8.self)
-    }
-
-    nonisolated private static func makePlaceholderSummary(
-        record: CipherRecordInput,
-        name: String,
-        hasAttachments: Bool
-    ) -> CipherSummary {
-        CipherSummary(
-            id: record.id,
-            accountID: record.accountID,
-            type: record.type,
-            name: name,
-            subtitle: nil,
-            folderID: record.folderID,
-            favorite: record.favorite,
-            reprompt: record.reprompt,
-            hasTOTP: false,
-            hasPasskey: false,
-            hasAttachments: hasAttachments,
-            domains: [],
-            revisionDate: record.revisionDate,
-            creationDate: record.creationDate,
-            deletedDate: record.deletedDate,
-            archivedDate: record.archivedDate
-        )
-    }
-
-    nonisolated private static func cardSummarySubtitle(
-        card: CardModel,
-        using key: SymmetricCryptoKey
-    ) throws -> String? {
-        let brand = try card.brand.flatMap { try decryptOptionalSummaryText($0, using: key) }?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let nonEmptyBrand = (brand?.isEmpty == false) ? brand : nil
-
-        if let encNumber = card.number {
-            do {
-                if let last4 = try decryptCardLastFourDigits(encNumber, using: key) {
-                    let masked = "•••• \(last4)"
-                    return nonEmptyBrand.map { "\($0) \(masked)" } ?? masked
-                }
-            } catch VaultKeyringError.locked {
-                throw VaultKeyringError.locked
-            } catch {
-                // Ignore corrupt optional subtitle field in summary mode.
-            }
-        }
-        if let nonEmptyBrand { return nonEmptyBrand }
-        if let encHolder = card.cardholderName,
-           let holder = try decryptOptionalSummaryText(encHolder, using: key) {
-            let trimmed = holder.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty { return trimmed }
-        }
-        return nil
-    }
-
-    nonisolated private static func identitySummarySubtitle(
-        identity: IdentityModel,
-        using key: SymmetricCryptoKey
-    ) throws -> String? {
-        if let encEmail = identity.email,
-           let email = try decryptOptionalSummaryText(encEmail, using: key) {
-            let trimmed = email.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty { return trimmed }
-        }
-        let firstName = try identity.firstName.flatMap { try decryptOptionalSummaryText($0, using: key) }?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let lastName = try identity.lastName.flatMap { try decryptOptionalSummaryText($0, using: key) }?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let fullName = [firstName, lastName].compactMap { ($0?.isEmpty == false) ? $0 : nil }.joined(separator: " ")
-        if !fullName.isEmpty { return fullName }
-        if let encUsername = identity.username,
-           let username = try decryptOptionalSummaryText(encUsername, using: key) {
-            let trimmed = username.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty { return trimmed }
-        }
-        return nil
-    }
-
-    // MARK: - Zero-Secret Login Identity Projections (OS AutoFill Credential Store)
-
-    /// Decrypts ONLY non-secret AutoFill identity projection metadata for active login records
-    /// in a single actor hop + concurrent chunked worker pass.
-    ///
-    /// Checks `password`, `totp`, and `passkey.keyValue` strictly inside zeroized `ErasableBuffer`s,
-    /// returning only boolean flags and NEVER returning secrets or touching notes, custom fields,
-    /// or password history.
-    public func decryptIdentityProjections(
-        accountID: String,
-        records: [CipherRecordInput]
-    ) async throws -> [LoginIdentityProjection] {
-        try await decryptBatch(
-            accountID: accountID,
-            records: records,
-            decryptRange: Self.decryptIdentityProjectionRange
-        )
-    }
-
-    nonisolated private static func decryptIdentityProjectionRange(
-        _ records: [CipherRecordInput],
-        range: Range<Int>,
-        snapshot: SummaryKeySnapshot
-    ) throws -> [LoginIdentityProjection] {
-        let decoder = BitwardenJSON.decoder()
-        var projections: [LoginIdentityProjection] = []
-        projections.reserveCapacity(range.count)
-
-        for index in range {
-            if snapshot.userKey.isErased { throw VaultKeyringError.locked }
-
-            let record = records[index]
-            guard record.type == .login,
-                  record.deletedDate == nil,
-                  record.archivedDate == nil,
-                  let blob = record.encBlob,
-                  !blob.isEmpty,
-                  let payload = try? decoder.decode(CipherPayload.self, from: Data(blob.utf8)),
-                  let login = payload.login else {
-                continue
-            }
-
-            let baseKey = snapshot.userKey
-            if baseKey.isErased { throw VaultKeyringError.locked }
-
-            let itemKey: SymmetricCryptoKey?
-            if let encCipherKey = record.encCipherKey {
-                do {
-                    itemKey = try Self.unwrapSymmetricKey(encCipherKey, using: baseKey)
-                } catch VaultKeyringError.locked {
-                    throw VaultKeyringError.locked
-                } catch {
-                    continue
-                }
-            } else {
-                itemKey = nil
-            }
-            defer { itemKey?.erase() }
-            let effectiveKey = itemKey ?? baseKey
-
-            let name: String
-            do {
-                name = try Self.decryptText(record.encName, using: effectiveKey)
-            } catch VaultKeyringError.locked {
-                throw VaultKeyringError.locked
-            } catch {
-                continue
-            }
-
-            let username: String?
-            do {
-                username = try login.username.map { try Self.decryptText($0, using: effectiveKey) }
-            } catch VaultKeyringError.locked {
-                throw VaultKeyringError.locked
-            } catch {
-                continue
-            }
-
-            var uris: [PlaintextUri] = []
-            if let rawURIs = login.uris, !rawURIs.isEmpty {
-                uris.reserveCapacity(rawURIs.count)
-                var failedURI = false
-                for entry in rawURIs {
-                    guard let encURI = entry.uri else { continue }
-                    do {
-                        let decryptedURI = try Self.decryptText(encURI, using: effectiveKey)
-                        uris.append(PlaintextUri(uri: decryptedURI, match: entry.match))
-                    } catch VaultKeyringError.locked {
-                        throw VaultKeyringError.locked
-                    } catch {
-                        failedURI = true
-                        break
-                    }
-                }
-                if failedURI { continue }
-            }
-
-            // Strictly check password presence inside a zeroized ErasableBuffer; never emit secret text.
-            let hasPassword: Bool
-            if let encPassword = login.password {
-                do {
-                    var raw = try Self.decryptData(encPassword, using: effectiveKey)
-                    let buffer = ErasableBuffer(copying: raw)
-                    raw.withUnsafeMutableBytes(SecureBytes.erase)
-                    defer { buffer.erase() }
-                    hasPassword = buffer.count > 0
-                } catch VaultKeyringError.locked {
-                    throw VaultKeyringError.locked
-                } catch {
-                    continue
-                }
-            } else {
-                hasPassword = false
-            }
-
-            // Strictly validate TOTP directly over UTF-8 bytes inside a zeroized ErasableBuffer;
-            // never allocate an unzeroized Swift.String copy of the seed.
-            let hasValidTOTP: Bool
-            if let encTOTP = login.totp {
-                do {
-                    var raw = try Self.decryptData(encTOTP, using: effectiveKey)
-                    let buffer = ErasableBuffer(copying: raw)
-                    raw.withUnsafeMutableBytes(SecureBytes.erase)
-                    defer { buffer.erase() }
-                    hasValidTOTP = try buffer.withLiveBytes { bytes -> Bool in
-                        TOTP.isValidConfiguration(utf8Bytes: bytes)
-                    }
-                } catch VaultKeyringError.locked {
-                    throw VaultKeyringError.locked
-                } catch {
-                    continue
-                }
-            } else {
-                hasValidTOTP = false
-            }
-
-            var passkeyProjections: [LoginIdentityProjection.Passkey] = []
-            if let creds = login.fido2Credentials, !creds.isEmpty {
-                passkeyProjections.reserveCapacity(creds.count)
-                var failedPasskey = false
-                for cred in creds {
-                    do {
-                        let rpID = try cred.rpId.map { try Self.decryptText($0, using: effectiveKey) }
-                        let credID = try cred.credentialId.map { try Self.decryptText($0, using: effectiveKey) }
-                        let userHandle = try cred.userHandle.map { try Self.decryptText($0, using: effectiveKey) }
-                        let userName = try cred.userName.map { try Self.decryptText($0, using: effectiveKey) }
-                        let userDisplayName = try cred.userDisplayName.map { try Self.decryptText($0, using: effectiveKey) }
-                        let discoverable = try cred.discoverable.map { try Self.decryptText($0, using: effectiveKey) }
-
-                        let hasValidPrivateKey: Bool
-                        if let encKeyValue = cred.keyValue {
-                            var raw = try Self.decryptData(encKeyValue, using: effectiveKey)
-                            let buffer = ErasableBuffer(copying: raw)
-                            raw.withUnsafeMutableBytes(SecureBytes.erase)
-                            defer { buffer.erase() }
-                            hasValidPrivateKey = try buffer.withLiveBytes { bytes -> Bool in
-                                Self.isValidPKCS8PrivateKey(utf8Bytes: bytes)
-                            }
-                        } else {
-                            hasValidPrivateKey = false
-                        }
-
-                        passkeyProjections.append(
-                            LoginIdentityProjection.Passkey(
-                                rpID: rpID,
-                                credentialID: credID,
-                                userHandle: userHandle,
-                                userName: userName,
-                                userDisplayName: userDisplayName,
-                                discoverable: discoverable,
-                                hasValidPrivateKey: hasValidPrivateKey
-                            )
-                        )
-                    } catch VaultKeyringError.locked {
-                        throw VaultKeyringError.locked
-                    } catch {
-                        failedPasskey = true
-                        break
-                    }
-                }
-                if failedPasskey { continue }
-            }
-
-            projections.append(
-                LoginIdentityProjection(
-                    cipherID: record.id,
-                    name: name,
-                    favorite: record.favorite,
-                    username: username,
-                    uris: uris,
-                    hasPassword: hasPassword,
-                    hasValidTOTP: hasValidTOTP,
-                    passkeys: passkeyProjections
-                )
-            )
-        }
-
-        return projections
     }
 
     /// Validates a canonical unpadded Base64URL or standard Base64 PKCS#8 FIDO2 private key

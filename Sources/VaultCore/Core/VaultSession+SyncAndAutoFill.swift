@@ -431,6 +431,7 @@ extension VaultSession {
                 equivalentDomains: cache.equivalentDomains,
                 recentCipherIDs: Array(recentIDs),
                 ciphers: snapshotCiphers,
+                precomputedDisplays: cachedAutoFillDisplays,
                 publishedAt: Date()
             )
             if (try? await snapshotStore.publish(input, keyring: keyring)) != nil {
@@ -442,21 +443,13 @@ extension VaultSession {
 
         guard generation == expectedGeneration, unlockedAccountID == accountID else { return }
 
-        // 4. Full replacement of OS AutoFill credential identities.
-        let loginRecords = activeCiphers
-            .filter { $0.type == .login }
-            .compactMap { try? CipherRecordInput(accountID: accountID, response: $0) }
-        if let projections = try? await keyring.decryptIdentityProjections(
+        // 3. Full replacement of OS AutoFill credential identities using single-pass cached projections.
+        let identities = SystemCredentialIdentityPublisher.buildIdentities(
             accountID: accountID,
-            records: loginRecords
-        ) {
-            let identities = SystemCredentialIdentityPublisher.buildIdentities(
-                accountID: accountID,
-                projections: projections,
-                recentUse: localState.recentUse
-            )
-            await identityPublisher.replaceAll(identities)
-        }
+            projections: cachedIdentityProjections,
+            recentUse: localState.recentUse
+        )
+        await identityPublisher.replaceAll(identities)
     }
 
     private static func coseAlgorithmDescriptor(_ algorithm: Int) -> (String, String?) {

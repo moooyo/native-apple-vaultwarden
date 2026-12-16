@@ -78,6 +78,8 @@ public actor VaultSession {
     // In-memory decrypted projections for the currently unlocked account ONLY
     var cachedSummaries: [CipherSummary] = []
     var cachedSearchDocs: [String: SearchDocumentCipher] = [:]
+    var cachedIdentityProjections: [LoginIdentityProjection] = []
+    var cachedAutoFillDisplays: [String: AutoFillDisplayRecordInput] = [:]
     var cachedFolders: [FolderSummary] = []
     var cachedRecentUse: [String: Date] = [:]
     var cachedSends: [String: SendResponse] = [:]
@@ -312,6 +314,8 @@ public actor VaultSession {
     func clearInMemoryVaultState() {
         cachedSummaries.removeAll(keepingCapacity: false)
         cachedSearchDocs.removeAll(keepingCapacity: false)
+        cachedIdentityProjections.removeAll(keepingCapacity: false)
+        cachedAutoFillDisplays.removeAll(keepingCapacity: false)
         cachedFolders.removeAll(keepingCapacity: false)
         cachedRecentUse.removeAll(keepingCapacity: false)
         cachedSends.removeAll(keepingCapacity: false)
@@ -326,14 +330,11 @@ public actor VaultSession {
             .filter { $0.organizationId == nil }
             .compactMap { try? CipherRecordInput(accountID: accountID, response: $0) }
 
-        let summaries = try await keyring.decryptSummaries(
+        let projections = try await keyring.decryptVaultProjections(
             accountID: accountID,
             records: records,
+            scope: .all,
             onMissingKey: .placeholder()
-        )
-        let searchDocs = try await keyring.decryptSearchDocuments(
-            accountID: accountID,
-            records: records
         )
         let folderInputs = cache.folders.values.map {
             (id: $0.id, encName: Optional($0.name), revisionDate: $0.revisionDate)
@@ -344,7 +345,7 @@ public actor VaultSession {
         )
 
         var countsByFolder: [String: Int] = [:]
-        for summary in summaries where summary.isActive {
+        for summary in projections.summaries where summary.isActive {
             if let folderID = summary.folderID {
                 countsByFolder[folderID, default: 0] += 1
             }
@@ -362,8 +363,10 @@ public actor VaultSession {
             .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
 
         try requireGeneration(expectedGeneration, accountID: accountID)
-        self.cachedSummaries = summaries
-        self.cachedSearchDocs = searchDocs
+        self.cachedSummaries = projections.summaries
+        self.cachedSearchDocs = projections.searchDocuments
+        self.cachedIdentityProjections = projections.identityProjections
+        self.cachedAutoFillDisplays = projections.autoFillDisplayInputs
         self.cachedFolders = folders
         self.cachedRecentUse = localState.recentUse
         self.projectionRevision &+= 1

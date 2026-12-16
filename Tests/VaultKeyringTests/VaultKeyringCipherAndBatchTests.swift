@@ -882,4 +882,150 @@ struct VaultKeyringCipherAndBatchTests {
         #expect(pInvalid.hasPassword == false)
         #expect(pInvalid.hasValidTOTP == false)
     }
+
+    @Test("Single-pass decryptVaultProjections produces consistent summaries, search docs, identity projections, and precomputed OVS1 displays across all 5 cipher types")
+    func singlePassVaultProjectionsParityAndPrecomputedSnapshot() async throws {
+        let (keyring, userKey) = try await Self.makeUnlockedKeyring(accountID: "acct-single-pass")
+        defer { userKey.erase() }
+
+        let p256Key = try CredentialKey.generate(algorithm: .es256)
+        let pkcs8B64URL = Base64URL.encode(p256Key.pkcs8Representation)
+        let credID = Base64URL.encode(Data([0xAA, 0xBB, 0xCC, 0xDD]))
+
+        let login = PlaintextCipher(
+            type: .login,
+            name: "GitHub",
+            notes: "Work account",
+            favorite: true,
+            login: PlaintextLogin(
+                username: "alice@example.com",
+                password: "super-secret-password",
+                totp: "JBSWY3DPEHPK3PXP",
+                uris: [PlaintextUri(uri: "https://github.com/login", match: .domain)],
+                passkeys: [
+                    PlaintextPasskey(
+                        credentialID: credID,
+                        keyType: "public-key",
+                        keyAlgorithm: "ECDSA",
+                        keyCurve: "P-256",
+                        keyValue: pkcs8B64URL,
+                        rpID: "github.com",
+                        rpName: "GitHub",
+                        userHandle: Data([0x01, 0x02]).base64EncodedString(),
+                        userName: "alice@example.com",
+                        userDisplayName: "Alice",
+                        counter: "0",
+                        discoverable: "true"
+                    ),
+                ]
+            )
+        )
+        let card = PlaintextCipher(
+            type: .card,
+            name: "Corporate Card",
+            card: PlaintextCard(cardholderName: "Alice Doe", brand: "Visa", number: "4111-1111-1111-4242", code: "123")
+        )
+        let identity = PlaintextCipher(
+            type: .identity,
+            name: "Personal ID",
+            identity: PlaintextIdentity(firstName: "Alice", lastName: "Doe", company: "Acme", email: "alice@acme.test", ssn: "123-45-6789")
+        )
+        let note = PlaintextCipher(
+            type: .secureNote,
+            name: "Recovery Note",
+            notes: "Reprompted note",
+            reprompt: 1,
+            secureNote: PlaintextSecureNote(type: .generic)
+        )
+        let ssh = PlaintextCipher(
+            type: .sshKey,
+            name: "Prod SSH",
+            sshKey: PlaintextSshKey(
+                privateKey: "-----BEGIN OPENSSH PRIVATE KEY-----\nsecret\n-----END OPENSSH PRIVATE KEY-----",
+                publicKey: "ssh-ed25519 AAAA alice@prod",
+                keyFingerprint: "SHA256:abcdef"
+            )
+        )
+
+        let pairs: [(String, PlaintextCipher)] = [
+            ("c-login", login),
+            ("c-card", card),
+            ("c-identity", identity),
+            ("c-note", note),
+            ("c-ssh", ssh),
+        ]
+        var records: [CipherRecordInput] = []
+        var snapshotCiphers: [AutoFillSnapshotCipher] = []
+        for (id, plain) in pairs {
+            let enc = try await keyring.encryptCipher(accountID: "acct-single-pass", plaintext: plain)
+            let rec = try Self.makeRecord(id: id, accountID: "acct-single-pass", plaintext: plain, encrypted: enc)
+            records.append(rec)
+            snapshotCiphers.append(
+                AutoFillSnapshotCipher(
+                    id: id,
+                    type: plain.type.rawValue,
+                    reprompt: plain.reprompt,
+                    revisionDate: BitwardenJSON.formatISO8601Date(rec.revisionDate),
+                    encName: enc.encName.stringValue,
+                    encNotes: enc.encNotes?.stringValue,
+                    encBlob: try enc.payload.encodedJSON(),
+                    encCipherKey: enc.encCipherKey?.stringValue
+                )
+            )
+        }
+
+        let unified = try await keyring.decryptVaultProjections(
+            accountID: "acct-single-pass",
+            records: records,
+            scope: .all,
+            onMissingKey: .placeholder()
+        )
+
+        #expect(unified.summaries.count == 5)
+        #expect(unified.searchDocuments.count == 5)
+        #expect(unified.searchDocuments["c-note"]?.notes == nil) // reprompt != 0 notes excluded
+        #expect(unified.searchDocuments["c-ssh"]?.sshPublicKeyComment == "alice@prod")
+        #expect(unified.identityProjections.count == 1)
+        #expect(unified.identityProjections[0].hasPassword == true)
+        #expect(unified.identityProjections[0].hasValidTOTP == true)
+        #expect(unified.identityProjections[0].passkeys.first?.hasValidPrivateKey == true)
+        // SSH keys are excluded from AutoFill display inputs
+        #expect(Set(unified.autoFillDisplayInputs.keys) == Set(["c-login", "c-card", "c-identity", "c-note"]))
+
+        // Verify precomputed OVS1 snapshot matches fallback decryptDetail path field-for-field
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ov-single-pass-snap-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let dirPre = tmpDir.appendingPathComponent("pre", isDirectory: true)
+        let dirFallback = tmpDir.appendingPathComponent("fallback", isDirectory: true)
+        let storePre = AutoFillSnapshotStore(directoryURL: dirPre)
+        let storeFallback = AutoFillSnapshotStore(directoryURL: dirFallback)
+
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        try await storePre.publish(
+            AutoFillSnapshotBuildInput(
+                accountID: "acct-single-pass",
+                ciphers: snapshotCiphers,
+                precomputedDisplays: unified.autoFillDisplayInputs,
+                publishedAt: now
+            ),
+            keyring: keyring
+        )
+        try await storeFallback.publish(
+            AutoFillSnapshotBuildInput(
+                accountID: "acct-single-pass",
+                ciphers: snapshotCiphers,
+                publishedAt: now
+            ),
+            keyring: keyring
+        )
+
+        let readerPre = try await storePre.openSnapshot(accountID: "acct-single-pass", keyring: keyring)
+        let readerFallback = try await storeFallback.openSnapshot(accountID: "acct-single-pass", keyring: keyring)
+        #expect(await readerPre.allRecords() == readerFallback.allRecords())
+        await readerPre.close()
+        await readerFallback.close()
+    }
 }

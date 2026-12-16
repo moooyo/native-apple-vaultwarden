@@ -73,12 +73,46 @@ public struct AutoFillSnapshotCipher: Codable, Sendable, Equatable {
     }
 }
 
+/// Precomputed zero-secret display metadata produced by host single-pass vault decryption so
+/// `AutoFillSnapshotStore.publish` never re-decrypts ciphers or materializes plaintext secrets.
+public struct AutoFillDisplayRecordInput: Sendable, Equatable {
+    public let title: String
+    public let subtitle: String?
+    public let username: String?
+    public let uris: [AutoFillDisplayURI]
+    public let domains: [String]
+    public let hasPassword: Bool
+    public let hasTOTP: Bool
+    public let passkeys: [AutoFillDisplayPasskey]
+
+    public init(
+        title: String,
+        subtitle: String?,
+        username: String?,
+        uris: [AutoFillDisplayURI],
+        domains: [String],
+        hasPassword: Bool,
+        hasTOTP: Bool,
+        passkeys: [AutoFillDisplayPasskey]
+    ) {
+        self.title = title
+        self.subtitle = subtitle
+        self.username = username
+        self.uris = uris
+        self.domains = domains
+        self.hasPassword = hasPassword
+        self.hasTOTP = hasTOTP
+        self.passkeys = passkeys
+    }
+}
+
 /// Complete input assembled by the host process to atomically publish an `OVS1` snapshot.
 public struct AutoFillSnapshotBuildInput: Sendable {
     public let accountID: String
     public let equivalentDomains: [[String]]
     public let recentCipherIDs: [String]
     public let ciphers: [AutoFillSnapshotCipher]
+    public let precomputedDisplays: [String: AutoFillDisplayRecordInput]?
     public let publishedAt: Date
 
     public init(
@@ -86,12 +120,14 @@ public struct AutoFillSnapshotBuildInput: Sendable {
         equivalentDomains: [[String]] = [],
         recentCipherIDs: [String] = [],
         ciphers: [AutoFillSnapshotCipher] = [],
+        precomputedDisplays: [String: AutoFillDisplayRecordInput]? = nil,
         publishedAt: Date = Date()
     ) {
         self.accountID = accountID
         self.equivalentDomains = equivalentDomains
         self.recentCipherIDs = recentCipherIDs
         self.ciphers = ciphers
+        self.precomputedDisplays = precomputedDisplays
         self.publishedAt = publishedAt
     }
 }
@@ -484,19 +520,28 @@ public actor AutoFillSnapshotStore {
 
         for cipher in input.ciphers {
             guard cipher.type != CipherType.sshKey.rawValue else { continue }
-            guard let recordInput = cipher.toRecordInput(accountID: input.accountID) else {
+
+            let precomputed = input.precomputedDisplays?[cipher.id]
+            let detail: PlaintextCipher?
+            if precomputed != nil {
+                detail = nil
+            } else if input.precomputedDisplays != nil {
+                // Host already ran single-pass zero-secret projection and skipped unreadable ciphers.
                 continue
-            }
-            let detail: PlaintextCipher
-            do {
-                detail = try await keyring.decryptDetail(
-                    accountID: input.accountID,
-                    record: recordInput
-                )
-            } catch VaultKeyringError.locked {
-                throw VaultKeyringError.locked
-            } catch {
-                continue
+            } else {
+                guard let recordInput = cipher.toRecordInput(accountID: input.accountID) else {
+                    continue
+                }
+                do {
+                    detail = try await keyring.decryptDetail(
+                        accountID: input.accountID,
+                        record: recordInput
+                    )
+                } catch VaultKeyringError.locked {
+                    throw VaultKeyringError.locked
+                } catch {
+                    continue
+                }
             }
 
             let blobData = try encoder.encode(cipher)
@@ -505,14 +550,35 @@ public actor AutoFillSnapshotStore {
             let blobLength = UInt32(blobData.count)
             cipherSection.append(blobData)
 
-            displayRecords.append(
-                Self.buildDisplayRecord(
-                    cipher: cipher,
-                    detail: detail,
-                    blobOffset: blobOffset,
-                    blobLength: blobLength
+            if let precomputed {
+                displayRecords.append(
+                    AutoFillDisplayRecord(
+                        id: cipher.id,
+                        type: cipher.type,
+                        reprompt: cipher.reprompt,
+                        revisionDate: cipher.revisionDate,
+                        title: precomputed.title,
+                        subtitle: precomputed.subtitle,
+                        username: precomputed.username,
+                        uris: precomputed.uris,
+                        domains: precomputed.domains,
+                        hasPassword: precomputed.hasPassword,
+                        hasTOTP: precomputed.hasTOTP,
+                        passkeys: precomputed.passkeys,
+                        blobOffset: blobOffset,
+                        blobLength: blobLength
+                    )
                 )
-            )
+            } else if let detail {
+                displayRecords.append(
+                    Self.buildDisplayRecord(
+                        cipher: cipher,
+                        detail: detail,
+                        blobOffset: blobOffset,
+                        blobLength: blobLength
+                    )
+                )
+            }
         }
 
         let index = AutoFillSnapshotIndex(

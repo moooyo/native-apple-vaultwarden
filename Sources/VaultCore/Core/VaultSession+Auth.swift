@@ -284,12 +284,14 @@ extension VaultSession {
             grant: AccessGrant(token: tokenResponse.accessToken, expiresIn: TimeInterval(tokenResponse.expiresIn))
         )
 
-        // Sync personal vault immediately after sign-in (best-effort; surface if initial sync fails?
-        // Succeeding sign-in with local unlock then attempting full sync matches standard client UX).
-        _ = try? await sync(forceFullSync: true)
-        try? await rebuildInMemoryIndex(accountID: stored.id, expectedGeneration: activeGen)
+        // Sync personal vault immediately after sign-in; only run fallback index/projection
+        // rebuild if the initial sync failed or skipped rebuilding.
+        let initialSyncOutcome = try? await sync(forceFullSync: true)
         await syncAutoFillAccessState(accountID: stored.id, isUnlocked: true)
-        await refreshDerivedProjections(accountID: stored.id, expectedGeneration: activeGen)
+        if initialSyncOutcome == nil || initialSyncOutcome?.skippedUnchanged == true {
+            try? await rebuildInMemoryIndex(accountID: stored.id, expectedGeneration: activeGen)
+            await refreshDerivedProjections(accountID: stored.id, expectedGeneration: activeGen)
+        }
         restartBackgroundSyncLoop()
         emit(.sessionChanged)
 
