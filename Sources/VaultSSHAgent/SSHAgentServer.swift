@@ -150,8 +150,8 @@ public actor SSHAgentServer {
             && cipher.deletedDate == nil
             && cipher.archivedDate == nil
         {
-            guard let record = try? CipherRecordInput(accountID: accountID, response: cipher),
-                  let detail = try? await keyring.decryptDetail(accountID: accountID, record: record),
+            let record = CipherRecordInput(accountID: accountID, response: cipher)
+            guard let detail = try? await keyring.decryptDetail(accountID: accountID, record: record),
                   let pubLine = detail.sshKey?.publicKey,
                   let parsed = try? SSHKeyEncoding.parseAuthorizedPublicKey(pubLine) else {
                 continue
@@ -390,8 +390,10 @@ public actor SSHAgentServer {
               cipher.type == .sshKey,
               cipher.deletedDate == nil,
               cipher.archivedDate == nil,
-              let record = try? CipherRecordInput(accountID: accountID, response: cipher),
-              let detail = try? await keyring.decryptDetail(accountID: accountID, record: record),
+              let detail = try? await keyring.decryptDetail(
+                  accountID: accountID,
+                  record: CipherRecordInput(accountID: accountID, response: cipher)
+              ),
               let pem = detail.sshKey?.privateKey,
               let signingKey = try? SSHSigningKey.parse(privateKeyPEM: pem),
               signingKey.publicKey.wireBlob == keyBlob,

@@ -140,8 +140,10 @@ extension VaultSession {
         snapshots.reserveCapacity(totpSummaries.count)
         for summary in totpSummaries {
             guard let response = cache.ciphers[summary.id],
-                  let record = try? CipherRecordInput(accountID: account.id, response: response),
-                  let rawSeed = try? await keyring.decryptLoginTOTP(accountID: account.id, record: record),
+                  let rawSeed = try? await keyring.decryptLoginTOTP(
+                      accountID: account.id,
+                      record: CipherRecordInput(accountID: account.id, response: response)
+                  ),
                   let config = try? TOTP.parse(rawSeed) else {
                 continue
             }
@@ -166,8 +168,10 @@ extension VaultSession {
         let (account, _) = try await requireUnlockedAccount()
         let cache = try await fileStore.loadVaultCache(accountID: account.id)
         guard let response = cache.ciphers[cipherID],
-              let record = try? CipherRecordInput(accountID: account.id, response: response),
-              let rawSeed = try? await keyring.decryptLoginTOTP(accountID: account.id, record: record),
+              let rawSeed = try? await keyring.decryptLoginTOTP(
+                  accountID: account.id,
+                  record: CipherRecordInput(accountID: account.id, response: response)
+              ),
               let config = try? TOTP.parse(rawSeed) else {
             return nil
         }
@@ -215,7 +219,7 @@ extension VaultSession {
         response: CipherResponse,
         accountID: String
     ) async throws -> PlaintextCipher {
-        let record = try CipherRecordInput(accountID: accountID, response: response)
+        let record = CipherRecordInput(accountID: accountID, response: response)
         do {
             return try await keyring.decryptDetail(accountID: accountID, record: record)
         } catch {
@@ -287,8 +291,8 @@ extension VaultSession {
 
         // Append previous login password to password history if changed.
         var effectivePlaintext = plaintext
+        let existingRecord = CipherRecordInput(accountID: account.id, response: existing)
         if plaintext.type == .login,
-           let existingRecord = try? CipherRecordInput(accountID: account.id, response: existing),
            let previousDetail = try? await keyring.decryptDetail(accountID: account.id, record: existingRecord),
            let oldPassword = previousDetail.login?.password,
            !oldPassword.isEmpty,
@@ -367,7 +371,7 @@ extension VaultSession {
         guard let existing = cache.ciphers[id] else {
             throw VaultCoreError.itemNotFound
         }
-        let record = try CipherRecordInput(accountID: account.id, response: existing)
+        let record = CipherRecordInput(accountID: account.id, response: existing)
         var detail = try await keyring.decryptDetail(accountID: account.id, record: record)
         try requireGeneration(expectedGen, accountID: account.id)
         detail.favorite.toggle()
@@ -496,7 +500,7 @@ extension VaultSession {
         try await fileStore.mutateVaultCache(accountID: account.id) { cache in
             cache.ciphers.removeValue(forKey: id)
         }
-        try await rebuildInMemoryIndex(accountID: account.id, expectedGeneration: expectedGen)
+        removeIncrementalCipher(id: id)
         emit(.vaultChanged(accountID: account.id))
         await refreshDerivedProjections(accountID: account.id, expectedGeneration: expectedGen)
     }
@@ -606,10 +610,19 @@ extension VaultSession {
         try await fileStore.mutateVaultCache(accountID: account.id) { cache in
             cache.folders[created.id] = created
         }
-        try await rebuildInMemoryIndex(accountID: account.id, expectedGeneration: expectedGen)
+        let summary = FolderSummary(
+            id: created.id,
+            accountID: account.id,
+            name: trimmed,
+            itemCount: 0,
+            revisionDate: created.revisionDate
+        )
+        cachedFolders.removeAll { $0.id == created.id }
+        cachedFolders.append(summary)
+        recomputeFolderCounts()
+        projectionRevision &+= 1
         emit(.vaultChanged(accountID: account.id))
-        return cachedFolders.first { $0.id == created.id }
-            ?? FolderSummary(id: created.id, accountID: account.id, name: trimmed, revisionDate: created.revisionDate)
+        return cachedFolders.first { $0.id == created.id } ?? summary
     }
 
     @discardableResult
@@ -644,10 +657,19 @@ extension VaultSession {
         try await fileStore.mutateVaultCache(accountID: account.id) { cache in
             cache.folders[updated.id] = updated
         }
-        try await rebuildInMemoryIndex(accountID: account.id, expectedGeneration: expectedGen)
+        let summary = FolderSummary(
+            id: updated.id,
+            accountID: account.id,
+            name: trimmed,
+            itemCount: 0,
+            revisionDate: updated.revisionDate
+        )
+        cachedFolders.removeAll { $0.id == updated.id }
+        cachedFolders.append(summary)
+        recomputeFolderCounts()
+        projectionRevision &+= 1
         emit(.vaultChanged(accountID: account.id))
-        return cachedFolders.first { $0.id == updated.id }
-            ?? FolderSummary(id: updated.id, accountID: account.id, name: trimmed, revisionDate: updated.revisionDate)
+        return cachedFolders.first { $0.id == updated.id } ?? summary
     }
 
     public func deleteFolder(id: String) async throws {
@@ -667,7 +689,35 @@ extension VaultSession {
                 cache.ciphers[cipherID] = cipher
             }
         }
-        try await rebuildInMemoryIndex(accountID: account.id, expectedGeneration: expectedGen)
+        cachedFolders.removeAll { $0.id == id }
+        cachedSummaries = cachedSummaries.map { s in
+            guard s.folderID == id else { return s }
+            return CipherSummary(
+                id: s.id, accountID: s.accountID, type: s.type, name: s.name, subtitle: s.subtitle,
+                folderID: nil, favorite: s.favorite, reprompt: s.reprompt, hasTOTP: s.hasTOTP,
+                hasPasskey: s.hasPasskey, hasAttachments: s.hasAttachments, domains: s.domains,
+                revisionDate: s.revisionDate, creationDate: s.creationDate,
+                deletedDate: s.deletedDate, archivedDate: s.archivedDate
+            )
+        }
+        for (docID, d) in cachedSearchDocs where d.folderID == id {
+            cachedSearchDocs[docID] = SearchDocumentCipher(
+                id: d.id, type: d.type, name: d.name, notes: d.notes, folderID: nil,
+                favorite: d.favorite, reprompt: d.reprompt, hasTOTP: d.hasTOTP,
+                hasPasskey: d.hasPasskey, hasAttachments: d.hasAttachments,
+                loginUsername: d.loginUsername, loginURIs: d.loginURIs, passkeyRPIDs: d.passkeyRPIDs,
+                cardBrand: d.cardBrand, cardholderName: d.cardholderName, cardLastFour: d.cardLastFour,
+                identityEmail: d.identityEmail, identityFirstName: d.identityFirstName,
+                identityMiddleName: d.identityMiddleName, identityLastName: d.identityLastName,
+                identityUsername: d.identityUsername, identityCompany: d.identityCompany,
+                identitySearchValues: d.identitySearchValues, sshFingerprint: d.sshFingerprint,
+                sshPublicKeyComment: d.sshPublicKeyComment, customFields: d.customFields,
+                revisionDate: d.revisionDate, creationDate: d.creationDate,
+                deletedDate: d.deletedDate, archivedDate: d.archivedDate
+            )
+        }
+        recomputeFolderCounts()
+        projectionRevision &+= 1
         emit(.vaultChanged(accountID: account.id))
     }
 
@@ -952,14 +1002,16 @@ extension VaultSession {
         try await fileStore.mutateVaultCache(accountID: accountID) { cache in
             cache.ciphers[response.id] = response
         }
-        try await rebuildInMemoryIndex(accountID: accountID, expectedGeneration: expectedGeneration)
+        let summary = try await applyIncrementalCipher(
+            response,
+            accountID: accountID,
+            expectedGeneration: expectedGeneration
+        )
         emit(.vaultChanged(accountID: accountID))
-        await refreshDerivedProjections(accountID: accountID, expectedGeneration: expectedGeneration)
-
-        if let summary = cachedSummaries.first(where: { $0.id == response.id }) {
-            return summary
+        if !suppressDerivedProjectionRefresh {
+            await refreshDerivedProjections(accountID: accountID, expectedGeneration: expectedGeneration)
         }
-        throw VaultCoreError.itemNotFound
+        return summary
     }
 
     private static func matchScore(

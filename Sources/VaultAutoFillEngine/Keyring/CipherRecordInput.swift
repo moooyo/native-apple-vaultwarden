@@ -2,7 +2,10 @@ import Foundation
 import VaultPrimitives
 
 /// Storage-agnostic encrypted personal cipher input passed into `VaultKeyring`
-/// summary and single-item detail decryption APIs.
+/// projection and single-item detail decryption APIs.
+///
+/// Carries either an already-decoded `payload` (zero JSON round-trip on host reads)
+/// or an `encBlob` JSON string (used when opening `OVS2` AutoFill snapshots).
 public struct CipherRecordInput: Sendable, Equatable {
     public let id: String
     public let accountID: String
@@ -17,6 +20,7 @@ public struct CipherRecordInput: Sendable, Equatable {
     public let encName: EncString
     public let encNotes: EncString?
     public let encBlob: String?
+    public let payload: CipherPayload?
     public let encCipherKey: EncString?
 
     public init(
@@ -33,6 +37,7 @@ public struct CipherRecordInput: Sendable, Equatable {
         encName: EncString,
         encNotes: EncString? = nil,
         encBlob: String? = nil,
+        payload: CipherPayload? = nil,
         encCipherKey: EncString? = nil
     ) {
         self.id = id
@@ -48,15 +53,12 @@ public struct CipherRecordInput: Sendable, Equatable {
         self.encName = encName
         self.encNotes = encNotes
         self.encBlob = encBlob
+        self.payload = payload
         self.encCipherKey = encCipherKey
     }
 
-    /// Convenience initializer bridging a wire `CipherResponse` directly into a `CipherRecordInput`.
-    public init(
-        accountID: String,
-        response: CipherResponse
-    ) throws {
-        let blob = try CipherPayload(from: response).encodedJSON()
+    /// Bridges a wire `CipherResponse` directly into a `CipherRecordInput` with zero JSON round-tripping.
+    public init(accountID: String, response: CipherResponse) {
         self.init(
             id: response.id,
             accountID: accountID,
@@ -70,8 +72,18 @@ public struct CipherRecordInput: Sendable, Equatable {
             archivedDate: response.archivedDate,
             encName: response.name,
             encNotes: response.notes,
-            encBlob: blob,
+            payload: CipherPayload(from: response),
             encCipherKey: response.key
         )
+    }
+
+    /// Returns the already-decoded `payload` or decodes `encBlob` lazily when loaded from an `OVS2` snapshot.
+    public func resolvedPayload(using decoder: JSONDecoder? = nil) throws -> CipherPayload? {
+        if let payload { return payload }
+        guard let blob = encBlob, !blob.isEmpty else { return nil }
+        if let decoder {
+            return try decoder.decode(CipherPayload.self, from: Data(blob.utf8))
+        }
+        return try CipherPayload.decode(from: blob)
     }
 }
