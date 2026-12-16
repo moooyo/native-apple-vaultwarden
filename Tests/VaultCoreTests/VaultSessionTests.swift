@@ -93,7 +93,7 @@ private final class FakeVaultwardenServer: @unchecked Sendable {
         self.accountID = accountID
         self.userKey = try SymmetricCryptoKey.random()
 
-        var masterKey = try KDF.deriveMasterKey(
+        let masterKey = try KDF.deriveMasterKey(
             password: password,
             email: email,
             parameters: .pbkdf2(iterations: kdfIterations)

@@ -73,7 +73,7 @@ public actor VaultSession {
     var cachedSummaries: [CipherSummary] = []
     var cachedSearchDocs: [String: SearchDocumentCipher] = [:]
     var cachedIdentityProjections: [LoginIdentityProjection] = []
-    var cachedAutoFillDisplays: [String: AutoFillDisplayRecordInput] = [:]
+    var cachedAutoFillDisplays: [String: AutoFillDisplayRecord] = [:]
     var cachedFolders: [FolderSummary] = []
     var cachedRecentUse: [String: Date] = [:]
     var projectionRevision: UInt64 = 0
@@ -352,7 +352,7 @@ public actor VaultSession {
         self.cachedSummaries = projections.summaries
         self.cachedSearchDocs = projections.searchDocuments
         self.cachedIdentityProjections = projections.identityProjections
-        self.cachedAutoFillDisplays = projections.autoFillDisplayInputs
+        self.cachedAutoFillDisplays = projections.autoFillDisplays
         self.cachedFolders = folders
         self.cachedRecentUse = localState.recentUse
         self.projectionRevision &+= 1
@@ -390,7 +390,7 @@ public actor VaultSession {
         if let proj = projections.identityProjections.first {
             cachedIdentityProjections.append(proj)
         }
-        if let display = projections.autoFillDisplayInputs[response.id] {
+        if let display = projections.autoFillDisplays[response.id] {
             cachedAutoFillDisplays[response.id] = display
         } else {
             cachedAutoFillDisplays.removeValue(forKey: response.id)

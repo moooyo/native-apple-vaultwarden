@@ -52,15 +52,35 @@ extension VaultSession {
     // MARK: - Sync & Pending Handoff Status
 
     public func pendingHandoffStatus() async -> PendingAutoFillHandoffStatus {
-        guard let accountID = await currentActiveAccountID(),
-              let snapshot = try? await eventStore.inspectPendingSnapshot(accountID: accountID) else {
+        guard let accountID = await currentActiveAccountID() else {
             return PendingAutoFillHandoffStatus()
         }
+        let cipherOutboxCount = (try? await fileStore.pendingOutboxMutations(
+            accountID: accountID,
+            entityType: .cipher
+        ).count) ?? 0
+
+        if await keyring.isUnlocked(accountID: accountID),
+           let snapshot = try? await eventStore.inspectPendingSnapshot(accountID: accountID, keyring: keyring) {
+            return PendingAutoFillHandoffStatus(
+                passkeyRegistrations: snapshot.passkeyRegistrations.count,
+                passkeySignCountUpdates: snapshot.passkeySignCounts.count,
+                passwordSaves: cipherOutboxCount,
+                passwordUpdates: snapshot.credentialUpdates.count
+            )
+        }
+
+        // While locked, non-UI events are write-only encrypted to the account's X25519 public key;
+        // surface accurate pending counts from SQLite row metadata without decrypting payloads.
+        let opaqueEventCount = (try? await fileStore.pendingOutboxMutations(
+            accountID: accountID,
+            entityType: .autoFillEvent
+        ).count) ?? 0
         return PendingAutoFillHandoffStatus(
-            passkeyRegistrations: snapshot.passkeyRegistrations.count,
-            passkeySignCountUpdates: snapshot.passkeySignCounts.count,
-            passwordSaves: snapshot.confirmedPasswordSaves.count,
-            passwordUpdates: snapshot.credentialUpdates.count
+            passkeyRegistrations: 0,
+            passkeySignCountUpdates: 0,
+            passwordSaves: cipherOutboxCount,
+            passwordUpdates: opaqueEventCount
         )
     }
 
@@ -115,7 +135,7 @@ extension VaultSession {
 
         let snapshot: AutoFillInboxSnapshot
         do {
-            snapshot = try await inbox.drainSnapshot(accountID: account.id)
+            snapshot = try await inbox.drainSnapshot(accountID: account.id, keyring: keyring)
         } catch {
             throw VaultCoreError.map(error)
         }
@@ -251,58 +271,12 @@ extension VaultSession {
             drainedCount += 1
         }
 
-        // Clean up superseded draft password saves.
-        if !snapshot.supersededDraftEventIDs.isEmpty {
-            await inbox.acknowledge(ids: snapshot.supersededDraftEventIDs, accountID: account.id)
+        // Clean up expired abandoned draft password saves (>24h TTL) so they never leak in SQLite.
+        if !snapshot.expiredDraftEventIDs.isEmpty {
+            await inbox.acknowledge(ids: snapshot.expiredDraftEventIDs, accountID: account.id)
         }
 
-        // 3. Confirmed password saves / updates from AutoFill extension (`ASSavePasswordRequest`)
-        for save in snapshot.confirmedPasswordSaves {
-            try requireGeneration(expectedGen, accountID: account.id)
-            let receiptKey = "pw-save:\(save.id)"
-            if importedReceipts.contains(receiptKey) {
-                try? await inbox.acknowledge(id: save.id, accountID: account.id)
-                continue
-            }
-
-            do {
-                if let targetID = save.targetCipherID, !targetID.isEmpty,
-                   var existing = try? await cipherDetail(id: targetID),
-                   existing.type == .login,
-                   existing.reprompt == 0 {
-                    var login = existing.login ?? PlaintextLogin()
-                    if !save.username.isEmpty {
-                        login.username = save.username
-                    }
-                    login.password = save.password
-                    existing.login = login
-                    _ = try await updateCipher(existing)
-                } else {
-                    let uri = save.serviceIdentifier.contains("://")
-                        ? save.serviceIdentifier
-                        : "https://\(save.serviceIdentifier)"
-                    let draft = PlaintextCipher(
-                        body: .login(PlaintextLogin(
-                            username: save.username,
-                            password: save.password,
-                            uris: [PlaintextUri(uri: uri, match: .domain)]
-                        )),
-                        name: save.title.isEmpty ? save.serviceIdentifier : save.title
-                    )
-                    _ = try await createCipher(draft)
-                }
-            } catch {
-                continue
-            }
-            importedReceipts.insert(receiptKey)
-            _ = try? await fileStore.mutateLocalState(accountID: account.id) { state in
-                state.passkeyImportReceipts[receiptKey] = Date()
-            }
-            try? await inbox.acknowledge(id: save.id, accountID: account.id)
-            drainedCount += 1
-        }
-
-        // 4. Relying-party credential updates (`ASCredentialUpdater`)
+        // 3. Relying-party credential updates (`ASCredentialUpdater`)
         func mutateActivePasskeys(_ transform: (inout [PlaintextPasskey]) -> Bool) async -> Bool {
             var hadFailure = false
             for summary in cachedSummaries where summary.isActive && summary.type == .login && summary.hasPasskey {

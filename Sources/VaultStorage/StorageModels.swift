@@ -377,27 +377,8 @@ public struct OutboxMutation: Identifiable, Codable, Sendable, Equatable {
 
 // MARK: - Sealed AutoFill Display Index
 
-public enum DisplayIndexTokenKind: Int, Codable, Sendable, Equatable, Hashable {
-    case baseDomain = 1
-    case host = 2
-    case rpID = 3
-    case credentialID = 4
-    case specialURIRule = 5
-}
-
-public struct DisplayIndexToken: Sendable, Equatable, Hashable {
-    public let kind: DisplayIndexTokenKind
-    /// Keyed HMAC-SHA256 digest of the normalized domain / RP ID / credential ID.
-    public let hash: Data
-
-    public init(kind: DisplayIndexTokenKind, hash: Data) {
-        self.kind = kind
-        self.hash = hash
-    }
-}
-
 /// Per-cipher AES-256-GCM sealed non-secret display metadata stored in SQLite `display_index`
-/// so AutoFill extensions can resolve candidates in O(1) with ~1-2 MB peak RAM.
+/// so AutoFill extensions can resolve candidates within the extension memory budget.
 public struct SealedDisplayIndexRow: Sendable, Equatable {
     public let cipherID: String
     /// Bitmask of credential modalities (`1 = password`, `2 = totp`, `4 = passkey`, `8 = textInsert`).

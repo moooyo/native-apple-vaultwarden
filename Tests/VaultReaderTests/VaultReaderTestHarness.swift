@@ -126,6 +126,10 @@ struct VaultReaderTestFixture {
         try await keychain.enableBiometricUnlock(userKey: userKey, accountID: accountID)
 
         let eventStore = AutoFillOutboxEventStore(keychain: keychain, store: store)
+        let initKeyring = VaultKeyring()
+        _ = try await initKeyring.unlock(accountID: accountID, userKey: userKey)
+        try await eventStore.publishRecipientPublicKey(accountID: accountID, keyring: initKeyring)
+        await initKeyring.lockAll()
         let keyring = VaultKeyring()
         let reader = VaultReader(
             store: store,

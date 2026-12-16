@@ -160,7 +160,7 @@ extension VaultReader {
                 revision: existingCipher.revision,
                 creationDate: existingCipher.creationDate
             )
-            let displayEntry = try await AutoFillDisplayIndex.buildEntry(
+            let displayRow = try await AutoFillDisplayIndex.buildRow(
                 accountID: accountID,
                 cipher: optimistic,
                 plaintext: updatedDetail,
@@ -182,7 +182,7 @@ extension VaultReader {
                 try await store.applyOptimisticCipherMutation(
                     accountID: accountID,
                     upsertedCipher: optimistic,
-                    displayIndexEntry: displayEntry,
+                    displayIndexRow: displayRow,
                     mutation: mutation
                 )
             } catch {
@@ -208,7 +208,7 @@ extension VaultReader {
                 revision: RevisionTimestamp(date: now),
                 creationDate: now
             )
-            let displayEntry = try await AutoFillDisplayIndex.buildEntry(
+            let displayRow = try await AutoFillDisplayIndex.buildRow(
                 accountID: accountID,
                 cipher: optimistic,
                 plaintext: draft,
@@ -230,7 +230,7 @@ extension VaultReader {
                 try await store.applyOptimisticCipherMutation(
                     accountID: accountID,
                     upsertedCipher: optimistic,
-                    displayIndexEntry: displayEntry,
+                    displayIndexRow: displayRow,
                     mutation: mutation
                 )
             } catch {
@@ -361,91 +361,7 @@ extension VaultReader {
         return Self.buildTextInsertableFields(from: detail, at: date)
     }
 
-    // MARK: - Staged Password Save & Text-Insert Helpers
-
-    func computeStagedPasswordTOTP(
-        targetCipherID: String?,
-        accountID: String,
-        includeTOTP: Bool,
-        at date: Date
-    ) async -> String? {
-        guard includeTOTP,
-              let targetID = targetCipherID,
-              let (_, detail) = try? await loadActiveLoginDetail(cipherID: targetID, accountID: accountID),
-              let rawTOTP = detail.login?.totp?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !rawTOTP.isEmpty else {
-            return nil
-        }
-        return try? TOTP.code(for: rawTOTP, at: date)
-    }
-
-    func appendConfirmedPasswordSaveSearchCandidates(
-        accountID: String,
-        loweredQuery: String?,
-        into ranked: inout [RankedCandidate]
-    ) async {
-        let confirmed = await loadConfirmedPasswordSaves(accountID: accountID)
-        guard !confirmed.isEmpty else { return }
-
-        var emittedPasswordIDs = Set(ranked.filter { $0.candidate.kind == .password }.map(\.candidate.cipherID))
-        for staged in confirmed.reversed() {
-            let backingID = staged.targetCipherID ?? staged.id
-            guard emittedPasswordIDs.insert(backingID).inserted else { continue }
-            let host = DomainNormalizer.normalizeDomain(staged.serviceIdentifier)?.host ?? staged.serviceIdentifier
-            let displayTitle = staged.title.isEmpty ? host : staged.title
-            if let loweredQuery {
-                let matches = displayTitle.lowercased().contains(loweredQuery)
-                    || staged.username.lowercased().contains(loweredQuery)
-                    || host.lowercased().contains(loweredQuery)
-                guard matches else { continue }
-            }
-            let exact = loweredQuery.map { displayTitle.lowercased() == $0 || host.lowercased() == $0 } ?? false
-            ranked.append(
-                RankedCandidate(
-                    candidate: CredentialCandidate(
-                        id: CredentialRecordIdentifier.encode(accountID: accountID, cipherID: backingID),
-                        cipherID: backingID,
-                        accountID: accountID,
-                        kind: .password,
-                        title: displayTitle,
-                        username: staged.username.isEmpty ? nil : staged.username,
-                        domain: host,
-                        isPendingHandoff: true,
-                        recentlyUsed: true,
-                        isExactDomainMatch: exact
-                    ),
-                    isExactMatch: exact,
-                    recentRank: 0
-                )
-            )
-        }
-    }
-
-    func loadConfirmedPasswordSaves(accountID: String) async -> [StagedPasswordSave] {
-        (try? await cachedPendingInboxSnapshot(accountID: accountID).confirmedPasswordSaves) ?? []
-    }
-
-    func matchingConfirmedPasswordSave(
-        accountID: String,
-        cipherOrEntryID: String,
-        serviceIdentifier: String?,
-        user: String?
-    ) async -> StagedPasswordSave? {
-        for staged in (await loadConfirmedPasswordSaves(accountID: accountID)).reversed() {
-            guard staged.id == cipherOrEntryID || staged.targetCipherID == cipherOrEntryID else { continue }
-            if let serviceIdentifier {
-                let stagedHost = DomainNormalizer.normalizeDomain(staged.serviceIdentifier)?.host ?? staged.serviceIdentifier.lowercased()
-                let queryHost = DomainNormalizer.normalizeDomain(serviceIdentifier)?.host ?? serviceIdentifier.lowercased()
-                guard stagedHost == queryHost else { continue }
-            }
-            if let user, !user.isEmpty {
-                let effective = Self.effectiveUser(username: staged.username, title: staged.title)
-                guard user == staged.username || user == effective else { continue }
-            }
-            return staged
-        }
-        return nil
-    }
+    // MARK: - Text-Insert Helpers
 
     private static func textInsertableCategory(for rawType: Int) -> TextInsertableItemCategory? {
         guard let type = CipherType(rawValue: rawType) else { return nil }

@@ -217,26 +217,18 @@ struct VaultSQLiteStoreTests {
             kindFlags: 0b111,
             encIndexBlob: Data("gcm-sealed-display".utf8)
         )
-        let domainHash = Data(repeating: 0xAB, count: 32)
-        let rpHash = Data(repeating: 0xCD, count: 32)
-        try await store.upsertDisplayIndexRow(
-            row,
-            tokens: [
-                DisplayIndexToken(kind: .baseDomain, hash: domainHash),
-                DisplayIndexToken(kind: .rpID, hash: rpHash),
-            ],
-            accountID: "acct-1"
-        )
+        try await store.upsertDisplayIndexRow(row, accountID: "acct-1")
 
-        let byDomain = try await store.lookupDisplayIndexRows(accountID: "acct-1", tokenKind: .baseDomain, tokenHash: domainHash)
-        #expect(byDomain.map(\.cipherID) == ["c-github"])
-        #expect(byDomain.first?.encIndexBlob == Data("gcm-sealed-display".utf8))
+        let fetched = try await store.displayIndexRow(cipherID: "c-github", accountID: "acct-1")
+        #expect(fetched?.cipherID == "c-github")
+        #expect(fetched?.encIndexBlob == Data("gcm-sealed-display".utf8))
 
-        let byRP = try await store.lookupDisplayIndexRows(accountID: "acct-1", tokenKind: .rpID, tokenHash: rpHash)
-        #expect(byRP.map(\.cipherID) == ["c-github"])
+        let byMask = try await store.allDisplayIndexRows(accountID: "acct-1", requiredKindMask: 0b100)
+        #expect(byMask.map(\.cipherID) == ["c-github"])
 
         try await store.deleteCipher(id: "c-github", accountID: "acct-1")
-        #expect(try await store.lookupDisplayIndexRows(accountID: "acct-1", tokenKind: .baseDomain, tokenHash: domainHash).isEmpty)
+        #expect(try await store.displayIndexRow(cipherID: "c-github", accountID: "acct-1") == nil)
+        #expect(try await store.allDisplayIndexRows(accountID: "acct-1").isEmpty)
     }
 
     @Test("Preferences persistence round-trips CorePolicySnapshot and corrupt database fails closed")

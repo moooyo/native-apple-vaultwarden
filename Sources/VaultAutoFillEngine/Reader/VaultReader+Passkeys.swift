@@ -32,18 +32,21 @@ extension VaultReader {
             expectedCipherID = nil
         }
 
-        // 1. O(1) lookup in SQLite `display_index`.
+        // 1. Direct row read when recordIdentifier is present; otherwise scan sealed passkey rows.
         let displayCandidates: [AutoFillDisplayRecord]
         do {
-            if let expectedCipherID,
-               let direct = try await openDisplayRecord(cipherID: expectedCipherID, accountID: accountID, keys: keys) {
-                displayCandidates = [direct]
-            } else if let credentialID, !credentialID.isEmpty {
-                let hash = AutoFillDisplayIndex.tokenHash(kind: .credentialID, value: credentialID, keys: keys)
-                displayCandidates = try await lookupDisplayRecords(accountID: accountID, tokenKind: .credentialID, tokenHash: hash, keys: keys)
+            if let expectedCipherID {
+                if let direct = try await openDisplayRecord(cipherID: expectedCipherID, accountID: accountID, keys: keys) {
+                    displayCandidates = [direct]
+                } else {
+                    displayCandidates = []
+                }
             } else {
-                let hash = AutoFillDisplayIndex.tokenHash(kind: .rpID, string: normalizedRPID, keys: keys)
-                displayCandidates = try await lookupDisplayRecords(accountID: accountID, tokenKind: .rpID, tokenHash: hash, keys: keys)
+                displayCandidates = try await allDisplayRecords(
+                    accountID: accountID,
+                    requiredKindMask: AutoFillDisplayKindFlags.passkey,
+                    keys: keys
+                )
             }
         } catch {
             throw Self.mapStorageError(error)
@@ -271,7 +274,7 @@ extension VaultReader {
             revision: RevisionTimestamp(date: now),
             creationDate: now
         )
-        let displayEntry = try await AutoFillDisplayIndex.buildEntry(
+        let displayRow = try await AutoFillDisplayIndex.buildRow(
             accountID: accountID,
             cipher: optimisticCipher,
             plaintext: draft,
@@ -294,7 +297,7 @@ extension VaultReader {
             try await store.applyOptimisticCipherMutation(
                 accountID: accountID,
                 upsertedCipher: optimisticCipher,
-                displayIndexEntry: displayEntry,
+                displayIndexRow: displayRow,
                 mutation: mutation
             )
         } catch {
@@ -365,13 +368,14 @@ extension VaultReader {
         }
 
         var existingCredIDs = Set<Data>()
-        for rp in queriedRPIDs {
-            let rpHash = AutoFillDisplayIndex.tokenHash(kind: .rpID, string: rp, keys: keys)
-            if let matches = try? await lookupDisplayRecords(accountID: accountID, tokenKind: .rpID, tokenHash: rpHash, keys: keys) {
-                for display in matches {
-                    for pk in display.passkeys where queriedRPIDSet.contains(pk.rpID) {
-                        existingCredIDs.insert(pk.credentialID)
-                    }
+        if let passkeyDisplays = try? await allDisplayRecords(
+            accountID: accountID,
+            requiredKindMask: AutoFillDisplayKindFlags.passkey,
+            keys: keys
+        ) {
+            for display in passkeyDisplays {
+                for pk in display.passkeys where queriedRPIDSet.contains(pk.rpID) {
+                    existingCredIDs.insert(pk.credentialID)
                 }
             }
         }
@@ -429,13 +433,14 @@ extension VaultReader {
         accountID: String,
         keys: AutoFillDisplayIndex.DerivedKeys
     ) async throws {
-        for credID in excludedSet {
-            let hash = AutoFillDisplayIndex.tokenHash(kind: .credentialID, value: credID, keys: keys)
-            let matches = try await lookupDisplayRecords(accountID: accountID, tokenKind: .credentialID, tokenHash: hash, keys: keys)
-            for display in matches {
-                if display.passkeys.contains(where: { $0.rpID == normalizedRPID && excludedSet.contains($0.credentialID) }) {
-                    throw VaultReaderError.excludedCredentialExists
-                }
+        let passkeyDisplays = try await allDisplayRecords(
+            accountID: accountID,
+            requiredKindMask: AutoFillDisplayKindFlags.passkey,
+            keys: keys
+        )
+        for display in passkeyDisplays {
+            if display.passkeys.contains(where: { $0.rpID == normalizedRPID && excludedSet.contains($0.credentialID) }) {
+                throw VaultReaderError.excludedCredentialExists
             }
         }
 

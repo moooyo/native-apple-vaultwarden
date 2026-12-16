@@ -40,7 +40,7 @@ public actor VaultSQLiteStore {
 
     private let maxGeneratorHistoryCount = 100
     private let maxPasskeyReceiptsCount = 500
-    private static let schemaVersion: Int32 = 1
+    private static let schemaVersion: Int32 = 2
 
     public init(rootDirectory: URL) throws {
         self.rootDirectory = rootDirectory
@@ -131,9 +131,10 @@ public actor VaultSQLiteStore {
                 Self.hardenDatabaseFile(databaseURL)
             }
             // Connection-local pragmas only (no write lock acquired on routine open).
+            // DELETE journal mode requires synchronous = FULL to stay crash/power-loss durable.
             try exec(opened, sql: """
                 PRAGMA busy_timeout = 5000;
-                PRAGMA synchronous = NORMAL;
+                PRAGMA synchronous = FULL;
                 PRAGMA foreign_keys = ON;
                 """)
             try initializeSchemaIfNeeded(opened)
@@ -231,17 +232,7 @@ public actor VaultSQLiteStore {
                     PRIMARY KEY (account_id, cipher_id)
                 );
 
-                CREATE TABLE IF NOT EXISTS display_index_tokens (
-                    account_id TEXT NOT NULL,
-                    token_kind INTEGER NOT NULL,
-                    token_hash BLOB NOT NULL,
-                    cipher_id TEXT NOT NULL,
-                    PRIMARY KEY (account_id, token_kind, token_hash, cipher_id),
-                    FOREIGN KEY (account_id, cipher_id)
-                        REFERENCES display_index(account_id, cipher_id) ON DELETE CASCADE
-                );
-                CREATE INDEX IF NOT EXISTS idx_display_tokens_lookup
-                    ON display_index_tokens(account_id, token_kind, token_hash);
+                DROP TABLE IF EXISTS display_index_tokens;
 
                 CREATE TABLE IF NOT EXISTS outbox_mutations (
                     mutation_id TEXT PRIMARY KEY NOT NULL,
@@ -366,7 +357,6 @@ public actor VaultSQLiteStore {
         try withTransaction(handle) {
             let statements = [
                 "DELETE FROM outbox_mutations WHERE account_id = ?1;",
-                "DELETE FROM display_index_tokens WHERE account_id = ?1;",
                 "DELETE FROM display_index WHERE account_id = ?1;",
                 "DELETE FROM local_state WHERE account_id = ?1;",
                 "DELETE FROM folders WHERE account_id = ?1;",
@@ -752,7 +742,7 @@ public actor VaultSQLiteStore {
         accountID: String,
         upsertedCipher: CipherResponse? = nil,
         deletedCipherID: String? = nil,
-        displayIndexEntry: (row: SealedDisplayIndexRow, tokens: [DisplayIndexToken])? = nil,
+        displayIndexRow: SealedDisplayIndexRow? = nil,
         mutation: OutboxMutation
     ) throws {
         guard !accountID.isEmpty else { throw VaultStorageError.invalidAccountID }
@@ -766,8 +756,8 @@ public actor VaultSQLiteStore {
                 try run(handle, sql: "DELETE FROM ciphers WHERE account_id = ?1 AND cipher_id = ?2;", bindings: [.text(accountID), .text(deletedCipherID)], context: "optimisticDeleteCipher")
                 try run(handle, sql: "DELETE FROM display_index WHERE account_id = ?1 AND cipher_id = ?2;", bindings: [.text(accountID), .text(deletedCipherID)], context: "optimisticDeleteDisplayIndex")
             }
-            if let displayIndexEntry {
-                try writeDisplayIndexRow(handle, row: displayIndexEntry.row, tokens: displayIndexEntry.tokens, accountID: accountID)
+            if let displayIndexRow {
+                try writeDisplayIndexRow(handle, row: displayIndexRow, accountID: accountID)
             }
             try insertOrReplaceOutboxMutation(handle, mutation: mutation)
         }
@@ -850,7 +840,7 @@ public actor VaultSQLiteStore {
         mutationID: String,
         committedCipher: CipherResponse? = nil,
         replacedTemporaryCipherID: String? = nil,
-        displayIndexEntry: (row: SealedDisplayIndexRow, tokens: [DisplayIndexToken])? = nil,
+        displayIndexRow: SealedDisplayIndexRow? = nil,
         accountID: String
     ) throws {
         guard !accountID.isEmpty else { throw VaultStorageError.invalidAccountID }
@@ -872,8 +862,8 @@ public actor VaultSQLiteStore {
             if let committedCipher {
                 try insertOrReplaceCipher(handle, cipher: committedCipher, accountID: accountID, encoder: encoder)
             }
-            if let displayIndexEntry {
-                try writeDisplayIndexRow(handle, row: displayIndexEntry.row, tokens: displayIndexEntry.tokens, accountID: accountID)
+            if let displayIndexRow {
+                try writeDisplayIndexRow(handle, row: displayIndexRow, accountID: accountID)
             }
             try run(handle, sql: "DELETE FROM outbox_mutations WHERE mutation_id = ?1;", bindings: [.text(mutationID)], context: "completeOutbox.deleteMutation")
         }
@@ -898,13 +888,12 @@ public actor VaultSQLiteStore {
 
     public func upsertDisplayIndexRow(
         _ row: SealedDisplayIndexRow,
-        tokens: [DisplayIndexToken],
         accountID: String
     ) throws {
         guard !accountID.isEmpty else { throw VaultStorageError.invalidAccountID }
         let handle = try ensureOpen()
         try withTransaction(handle) {
-            try writeDisplayIndexRow(handle, row: row, tokens: tokens, accountID: accountID)
+            try writeDisplayIndexRow(handle, row: row, accountID: accountID)
         }
     }
 
@@ -957,39 +946,16 @@ public actor VaultSQLiteStore {
 
     public func replaceAllDisplayIndex(
         accountID: String,
-        entries: [(row: SealedDisplayIndexRow, tokens: [DisplayIndexToken])]
+        rows: [SealedDisplayIndexRow]
     ) throws {
         guard !accountID.isEmpty else { throw VaultStorageError.invalidAccountID }
         let handle = try ensureOpen()
         try withTransaction(handle) {
             try run(handle, sql: "DELETE FROM display_index WHERE account_id = ?1;", bindings: [.text(accountID)], context: "replaceAllDisplayIndex.delete")
-            for entry in entries {
-                try writeDisplayIndexRow(handle, row: entry.row, tokens: entry.tokens, accountID: accountID)
+            for row in rows {
+                try writeDisplayIndexRow(handle, row: row, accountID: accountID)
             }
         }
-    }
-
-    public func lookupDisplayIndexRows(
-        accountID: String,
-        tokenKind: DisplayIndexTokenKind,
-        tokenHash: Data
-    ) throws -> [SealedDisplayIndexRow] {
-        guard !accountID.isEmpty else { return [] }
-        let handle = try ensureOpen(readOnly: true)
-        let sql = """
-            SELECT d.cipher_id, d.kind_flags, d.enc_index_blob, d.updated_at
-            FROM display_index d
-            INNER JOIN display_index_tokens t
-                ON d.account_id = t.account_id AND d.cipher_id = t.cipher_id
-            WHERE t.account_id = ?1 AND t.token_kind = ?2 AND t.token_hash = ?3;
-            """
-        return try queryRows(
-            handle,
-            sql: sql,
-            bindings: [.text(accountID), .int(Int32(tokenKind.rawValue)), .blob(tokenHash)],
-            context: "lookupDisplayIndexRows",
-            map: decodeDisplayIndexRow
-        )
     }
 
     // MARK: - Private Row Helpers
@@ -1166,7 +1132,6 @@ public actor VaultSQLiteStore {
     private func writeDisplayIndexRow(
         _ handle: OpaquePointer,
         row: SealedDisplayIndexRow,
-        tokens: [DisplayIndexToken],
         accountID: String
     ) throws {
         let upsertSQL = """
@@ -1189,24 +1154,6 @@ public actor VaultSQLiteStore {
             ],
             context: "writeDisplayIndexRow.upsert"
         )
-        try run(
-            handle,
-            sql: "DELETE FROM display_index_tokens WHERE account_id = ?1 AND cipher_id = ?2;",
-            bindings: [.text(accountID), .text(row.cipherID)],
-            context: "writeDisplayIndexRow.clearTokens"
-        )
-        let tokSQL = """
-            INSERT OR IGNORE INTO display_index_tokens (account_id, token_kind, token_hash, cipher_id)
-            VALUES (?1, ?2, ?3, ?4);
-            """
-        for token in tokens {
-            try run(
-                handle,
-                sql: tokSQL,
-                bindings: [.text(accountID), .int(Int32(token.kind.rawValue)), .blob(token.hash), .text(row.cipherID)],
-                context: "writeDisplayIndexRow.token"
-            )
-        }
     }
 
     private func loadLocalStateRow(

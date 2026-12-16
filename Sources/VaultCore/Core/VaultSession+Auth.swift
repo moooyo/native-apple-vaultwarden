@@ -331,6 +331,7 @@ extension VaultSession {
             generation: activeGen,
             grant: grant
         )
+        try? await eventStore.publishRecipientPublicKey(accountID: stored.id, keyring: keyring)
 
         // Sync personal vault immediately after sign-in; only run fallback index/projection
         // rebuild if the initial sync failed or skipped rebuilding.
@@ -454,6 +455,7 @@ extension VaultSession {
         unlockedAccountID = account.id
 
         await authMiddleware.registerSession(accountID: account.id, generation: activeGen)
+        try? await eventStore.publishRecipientPublicKey(accountID: account.id, keyring: keyring)
         try await rebuildInMemoryIndex(accountID: account.id, expectedGeneration: activeGen)
         await refreshDerivedProjections(accountID: account.id, expectedGeneration: activeGen)
         restartBackgroundSyncLoop()

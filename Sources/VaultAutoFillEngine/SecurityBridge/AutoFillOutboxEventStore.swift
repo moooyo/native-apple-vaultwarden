@@ -7,7 +7,7 @@ import VaultStorage
 
 // MARK: - Domain Event Payloads
 
-/// Monotonic WebAuthn `signCount` update staged by AutoFill when direct cipher update falls back.
+/// Monotonic WebAuthn `signCount` update staged by AutoFill.
 public struct StagedPasskeySignCount: Codable, Sendable, Equatable {
     public let id: String
     public let accountID: String
@@ -194,7 +194,8 @@ public struct StagedCredentialUpdate: Codable, Sendable, Equatable {
 
 // MARK: - Unified Outbox AutoFill Event & Snapshot
 
-/// Unified typed non-UI AutoFill event persisted as an AES-256-GCM sealed row in SQLite `outbox_mutations`.
+/// Unified typed non-UI AutoFill event persisted as a write-only X25519+AES-256-GCM sealed row
+/// in SQLite `outbox_mutations`.
 public enum AutoFillInboxEvent: Codable, Sendable, Equatable {
     case passkeyRegistered(StagedPasskeyRegistration)
     case passkeySignCount(StagedPasskeySignCount)
@@ -229,15 +230,14 @@ public enum AutoFillInboxEvent: Codable, Sendable, Equatable {
     }
 }
 
-/// Coalesced view of pending staged AutoFill events in SQLite `outbox_mutations`.
+/// Coalesced view of pending staged non-UI AutoFill events in SQLite `outbox_mutations`.
 public struct AutoFillInboxSnapshot: Sendable, Equatable {
     public var passkeyRegistrations: [StagedPasskeyRegistration]
     public var passkeySignCountUpdates: [StagedPasskeySignCount]
     public var passkeySignCounts: [String: UInt32]
     public var signCountEventIDsByKey: [String: [String]]
-    public var confirmedPasswordSaves: [StagedPasswordSave]
     public var draftPasswordSaves: [StagedPasswordSave]
-    public var supersededDraftEventIDs: [String]
+    public var expiredDraftEventIDs: [String]
     public var credentialUpdates: [StagedCredentialUpdate]
 
     public init(
@@ -245,25 +245,22 @@ public struct AutoFillInboxSnapshot: Sendable, Equatable {
         passkeySignCountUpdates: [StagedPasskeySignCount] = [],
         passkeySignCounts: [String: UInt32] = [:],
         signCountEventIDsByKey: [String: [String]] = [:],
-        confirmedPasswordSaves: [StagedPasswordSave] = [],
         draftPasswordSaves: [StagedPasswordSave] = [],
-        supersededDraftEventIDs: [String] = [],
+        expiredDraftEventIDs: [String] = [],
         credentialUpdates: [StagedCredentialUpdate] = []
     ) {
         self.passkeyRegistrations = passkeyRegistrations
         self.passkeySignCountUpdates = passkeySignCountUpdates
         self.passkeySignCounts = passkeySignCounts
         self.signCountEventIDsByKey = signCountEventIDsByKey
-        self.confirmedPasswordSaves = confirmedPasswordSaves
         self.draftPasswordSaves = draftPasswordSaves
-        self.supersededDraftEventIDs = supersededDraftEventIDs
+        self.expiredDraftEventIDs = expiredDraftEventIDs
         self.credentialUpdates = credentialUpdates
     }
 
     public var isEmpty: Bool {
         passkeyRegistrations.isEmpty
             && passkeySignCountUpdates.isEmpty
-            && confirmedPasswordSaves.isEmpty
             && draftPasswordSaves.isEmpty
             && credentialUpdates.isEmpty
     }
@@ -273,17 +270,29 @@ public struct AutoFillInboxSnapshot: Sendable, Equatable {
     }
 }
 
-// MARK: - SQLite-Backed Encrypted AutoFill Event Outbox
+// MARK: - Write-Only Asymmetric SQLite AutoFill Event Outbox
 
-/// Zero-`.ovbox` SQLite-backed store for non-UI AutoFill handoff events (conditional passkey
-/// upgrades, draft password fills, and RP credential updates).
+/// SQLite-backed write-only asymmetric store for non-UI AutoFill handoff events (conditional
+/// passkey upgrades, draft password fills, and RP credential updates).
 ///
-/// Every event is AES-256-GCM sealed under an account-scoped 256-bit key stored in the shared
-/// Data Protection Keychain (`ov.af.event-key.<accountID>`) and persisted directly in SQLite
-/// `outbox_mutations` (`entity_type = 'autofill_event'`).
+/// Security model:
+/// - The unlocked host / reader deterministically derives an X25519 keypair from `UserKey`
+///   (`HKDF-SHA256(UserKey, "OpenVault.AutoFillEventBox.v1")`) and publishes ONLY the 32-byte
+///   public key to the shared Data Protection Keychain (`ov.af.event-pubkey.<accountID>`).
+/// - Non-UI AutoFill extensions seal each event with a fresh ephemeral X25519 key + HKDF-SHA256 +
+///   AES-256-GCM (`ephemeralPublicKey(32B) || combinedSealedBox`), so locked/headless processes are
+///   strictly **write-only** and cannot decrypt staged passkey private keys or draft passwords.
+/// - Only a caller holding an unlocked `VaultKeyring` (after biometrics or master password) can
+///   derive the X25519 private key and open pending events.
 public actor AutoFillOutboxEventStore {
     public static let darwinNotificationName = "com.openvault.outbox.updated"
-    private static let keyAccountPrefix = "ov.af.event-key."
+    public static let draftExpirationInterval: TimeInterval = 24 * 60 * 60
+
+    private static let publicKeyAccountPrefix = "ov.af.event-pubkey."
+    private static let legacySymmetricKeyPrefix = "ov.af.event-key."
+    private static let boxKeyHKDFInfo = "OpenVault.AutoFillEventBox.v1"
+    private static let envelopeVersionTag = "OpenVault.AutoFillEvent.v2"
+    private static let ephemeralPublicKeyLength = 32
 
     private let keychain: KeychainBridge
     private let store: VaultSQLiteStore
@@ -299,19 +308,58 @@ public actor AutoFillOutboxEventStore {
         }
     }
 
-    /// Seals and atomically enqueues an AutoFill handoff event into SQLite `outbox_mutations`.
+    /// Publishes the deterministic 32-byte X25519 public key derived from `accountID`'s unlocked
+    /// `UserKey` into the shared Data Protection Keychain so headless AutoFill callbacks can
+    /// seal events write-only without biometric interaction.
+    public func publishRecipientPublicKey(accountID: String, keyring: VaultKeyring) async throws {
+        guard !accountID.isEmpty else { throw SecurityBridgeError.storageUnavailable }
+        let privateKey = try await deriveRecipientPrivateKey(accountID: accountID, keyring: keyring)
+        let publicKeyBytes = privateKey.publicKey.rawRepresentation
+        let acct = Self.publicKeyAccountPrefix + accountID
+        if let existing = try await keychain.getSecret(account: acct), existing == publicKeyBytes {
+            return
+        }
+        try await keychain.setSecret(publicKeyBytes, account: acct)
+        // Clean up any pre-V8 symmetric event key left in Keychain.
+        try? await keychain.removeSecret(account: Self.legacySymmetricKeyPrefix + accountID)
+    }
+
+    /// Write-only: seals an AutoFill handoff event to the account's published X25519 public key
+    /// and atomically enqueues it into SQLite `outbox_mutations`. Never requires biometrics or `UserKey`.
     public func append(_ event: AutoFillInboxEvent) async throws {
         guard event.isValid else {
             throw SecurityBridgeError.invalidHandoffEnvelope
         }
         let accountID = event.accountID
-        let key = try await getOrCreateEventKey(accountID: accountID)
-        let plaintext = try JSONEncoder().encode(event)
-        let aad = Data("OpenVault.AutoFillEvent.v1:\(accountID):\(event.id)".utf8)
-        let sealed = try AES.GCM.seal(plaintext, using: key, authenticating: aad)
+        let recipientPublicKey = try await loadRecipientPublicKey(accountID: accountID)
+
+        let ephemeralPrivate = Curve25519.KeyAgreement.PrivateKey()
+        let ephemeralPublicBytes = ephemeralPrivate.publicKey.rawRepresentation
+        let sharedSecret = try ephemeralPrivate.sharedSecretFromKeyAgreement(with: recipientPublicKey)
+
+        var salt = Data(capacity: 64)
+        salt.append(ephemeralPublicBytes)
+        salt.append(recipientPublicKey.rawRepresentation)
+
+        let aad = Data("\(Self.envelopeVersionTag):\(accountID):\(event.id)".utf8)
+        let symKey = sharedSecret.hkdfDerivedSymmetricKey(
+            using: SHA256.self,
+            salt: salt,
+            sharedInfo: aad,
+            outputByteCount: 32
+        )
+
+        var plaintext = try JSONEncoder().encode(event)
+        defer { plaintext.withUnsafeMutableBytes(SecureBytes.erase) }
+
+        let sealed = try AES.GCM.seal(plaintext, using: symKey, authenticating: aad)
         guard let combined = sealed.combined else {
             throw SecurityBridgeError.invalidHandoffEnvelope
         }
+
+        var payload = Data(capacity: Self.ephemeralPublicKeyLength + combined.count)
+        payload.append(ephemeralPublicBytes)
+        payload.append(combined)
 
         let mutation = OutboxMutation(
             mutationID: event.id,
@@ -320,20 +368,29 @@ public actor AutoFillOutboxEventStore {
             entityID: event.id,
             operation: .create,
             openedRevision: nil,
-            encPayload: combined
+            encPayload: payload
         )
         try await store.enqueueOutboxMutation(mutation)
         Self.postOutboxNotification()
     }
 
-    /// Returns a coalesced snapshot of pending non-UI AutoFill events for `accountID`.
-    public func inspectPendingSnapshot(accountID: String) async throws -> AutoFillInboxSnapshot {
-        try await loadCoalescedSnapshot(accountID: accountID)
+    /// Returns a coalesced snapshot of pending non-UI AutoFill events for `accountID`,
+    /// decrypting them using the X25519 private key derived from an unlocked `VaultKeyring`.
+    public func inspectPendingSnapshot(
+        accountID: String,
+        keyring: VaultKeyring,
+        now: Date = Date()
+    ) async throws -> AutoFillInboxSnapshot {
+        try await loadCoalescedSnapshot(accountID: accountID, keyring: keyring, now: now)
     }
 
     /// Returns a coalesced snapshot for host drain. Callers acknowledge processed IDs individually.
-    public func drainSnapshot(accountID: String) async throws -> AutoFillInboxSnapshot {
-        try await loadCoalescedSnapshot(accountID: accountID)
+    public func drainSnapshot(
+        accountID: String,
+        keyring: VaultKeyring,
+        now: Date = Date()
+    ) async throws -> AutoFillInboxSnapshot {
+        try await loadCoalescedSnapshot(accountID: accountID, keyring: keyring, now: now)
     }
 
     public func acknowledge(id: String, accountID _: String) async throws {
@@ -344,12 +401,13 @@ public actor AutoFillOutboxEventStore {
         try? await store.removeOutboxMutations(ids: ids)
     }
 
-    /// Removes all queued AutoFill events and the Keychain sealing key for `accountID` (used on sign-out).
+    /// Removes all queued AutoFill events and the published Keychain public key for `accountID`.
     public func purgeAccount(accountID: String) async {
         if let rows = try? await store.pendingOutboxMutations(accountID: accountID, entityType: .autoFillEvent) {
             try? await store.removeOutboxMutations(ids: rows.map(\.mutationID))
         }
-        try? await keychain.removeSecret(account: Self.keyAccountPrefix + accountID)
+        try? await keychain.removeSecret(account: Self.publicKeyAccountPrefix + accountID)
+        try? await keychain.removeSecret(account: Self.legacySymmetricKeyPrefix + accountID)
     }
 
     /// Posts the cross-process Darwin notification waking the macOS host when AutoFill writes to SQLite.
@@ -357,25 +415,57 @@ public actor AutoFillOutboxEventStore {
         _ = notify_post(darwinNotificationName)
     }
 
-    // MARK: - Private Coalescing & Key Management
+    // MARK: - Private Coalescing & Asymmetric Key Derivation
 
-    private func loadCoalescedSnapshot(accountID: String) async throws -> AutoFillInboxSnapshot {
+    private func loadCoalescedSnapshot(
+        accountID: String,
+        keyring: VaultKeyring,
+        now: Date
+    ) async throws -> AutoFillInboxSnapshot {
         guard !accountID.isEmpty else { return AutoFillInboxSnapshot() }
         let rows = try await store.pendingOutboxMutations(accountID: accountID, entityType: .autoFillEvent)
         guard !rows.isEmpty else { return AutoFillInboxSnapshot() }
-        guard let key = try await loadEventKeyIfPresent(accountID: accountID) else {
+
+        let privateKey: Curve25519.KeyAgreement.PrivateKey
+        do {
+            privateKey = try await deriveRecipientPrivateKey(accountID: accountID, keyring: keyring)
+        } catch {
             return AutoFillInboxSnapshot()
         }
+        let recipientPublicBytes = privateKey.publicKey.rawRepresentation
 
         var snapshot = AutoFillInboxSnapshot()
-        var confirmedSessionIDs = Set<String>()
-        var allPasswordSaves: [StagedPasswordSave] = []
+        let draftCutoff = now.addingTimeInterval(-Self.draftExpirationInterval)
 
         for row in rows {
-            let aad = Data("OpenVault.AutoFillEvent.v1:\(accountID):\(row.mutationID)".utf8)
-            guard let box = try? AES.GCM.SealedBox(combined: row.encPayload),
-                  let plaintext = try? AES.GCM.open(box, using: key, authenticating: aad),
-                  let event = try? JSONDecoder().decode(AutoFillInboxEvent.self, from: plaintext),
+            guard row.encPayload.count > Self.ephemeralPublicKeyLength else { continue }
+            let ephemeralBytes = Data(row.encPayload.prefix(Self.ephemeralPublicKeyLength))
+            let ciphertext = Data(row.encPayload.dropFirst(Self.ephemeralPublicKeyLength))
+
+            guard let ephemeralPublic = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: ephemeralBytes),
+                  let sharedSecret = try? privateKey.sharedSecretFromKeyAgreement(with: ephemeralPublic) else {
+                continue
+            }
+
+            var salt = Data(capacity: 64)
+            salt.append(ephemeralBytes)
+            salt.append(recipientPublicBytes)
+
+            let aad = Data("\(Self.envelopeVersionTag):\(accountID):\(row.mutationID)".utf8)
+            let symKey = sharedSecret.hkdfDerivedSymmetricKey(
+                using: SHA256.self,
+                salt: salt,
+                sharedInfo: aad,
+                outputByteCount: 32
+            )
+
+            guard let box = try? AES.GCM.SealedBox(combined: ciphertext),
+                  var plaintext = try? AES.GCM.open(box, using: symKey, authenticating: aad) else {
+                continue
+            }
+            defer { plaintext.withUnsafeMutableBytes(SecureBytes.erase) }
+
+            guard let event = try? JSONDecoder().decode(AutoFillInboxEvent.self, from: plaintext),
                   event.accountID == accountID,
                   event.isValid else {
                 continue
@@ -390,51 +480,38 @@ public actor AutoFillOutboxEventStore {
                 snapshot.passkeySignCounts[scKey] = max(snapshot.passkeySignCounts[scKey] ?? 0, sc.signCount)
                 snapshot.signCountEventIDsByKey[scKey, default: []].append(sc.id)
             case .passwordSaved(let save):
-                allPasswordSaves.append(save)
-                if save.state == .confirmed {
-                    confirmedSessionIDs.insert(save.sessionID)
+                if save.state == .draft {
+                    if save.updatedAt < draftCutoff {
+                        snapshot.expiredDraftEventIDs.append(save.id)
+                    } else {
+                        snapshot.draftPasswordSaves.append(save)
+                    }
                 }
             case .credentialUpdated(let upd):
                 snapshot.credentialUpdates.append(upd)
             }
         }
 
-        for save in allPasswordSaves {
-            if save.state == .confirmed {
-                snapshot.confirmedPasswordSaves.append(save)
-            } else if confirmedSessionIDs.contains(save.sessionID) {
-                snapshot.supersededDraftEventIDs.append(save.id)
-            } else {
-                snapshot.draftPasswordSaves.append(save)
-            }
-        }
-
         return snapshot
     }
 
-    private func loadEventKeyIfPresent(accountID: String) async throws -> SymmetricKey? {
-        let acct = Self.keyAccountPrefix + accountID
-        guard var raw = try await keychain.getSecret(account: acct) else { return nil }
-        defer { raw.withUnsafeMutableBytes(SecureBytes.erase) }
-        guard raw.count == 32 else { return nil }
-        return SymmetricKey(data: raw)
+    private func deriveRecipientPrivateKey(
+        accountID: String,
+        keyring: VaultKeyring
+    ) async throws -> Curve25519.KeyAgreement.PrivateKey {
+        let seedBox = try await keyring.derivePurposeKey(accountID: accountID, info: Self.boxKeyHKDFInfo)
+        defer { seedBox.erase() }
+        return try seedBox.withLiveBytes { raw in
+            try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(raw))
+        }
     }
 
-    private func getOrCreateEventKey(accountID: String) async throws -> SymmetricKey {
-        if let existing = try await loadEventKeyIfPresent(accountID: accountID) {
-            return existing
+    private func loadRecipientPublicKey(accountID: String) async throws -> Curve25519.KeyAgreement.PublicKey {
+        let acct = Self.publicKeyAccountPrefix + accountID
+        guard let raw = try await keychain.getSecret(account: acct),
+              raw.count == Self.ephemeralPublicKeyLength else {
+            throw SecurityBridgeError.notFound
         }
-        let acct = Self.keyAccountPrefix + accountID
-        var fresh = try SecureRandom.bytes(32)
-        defer { fresh.withUnsafeMutableBytes(SecureBytes.erase) }
-        do {
-            try await keychain.addSecret(fresh, account: acct)
-            return SymmetricKey(data: fresh)
-        } catch SecurityBridgeError.duplicate {
-            if let winner = try await loadEventKeyIfPresent(accountID: accountID) {
-                return winner
-            }
-            throw SecurityBridgeError.storageUnavailable
-        }
+        return try Curve25519.KeyAgreement.PublicKey(rawRepresentation: raw)
     }
 }

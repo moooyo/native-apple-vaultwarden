@@ -913,7 +913,7 @@ struct VaultKeyringCipherAndBatchTests {
         #expect(unified.identityProjections[0].hasValidTOTP == true)
         #expect(unified.identityProjections[0].passkeys.first?.hasValidPrivateKey == true)
         // SSH keys are excluded from AutoFill display inputs
-        #expect(Set(unified.autoFillDisplayInputs.keys) == Set(["c-login", "c-card", "c-identity", "c-note"]))
+        #expect(Set(unified.autoFillDisplays.keys) == Set(["c-login", "c-card", "c-identity", "c-note"]))
 
         // Verify precomputed SQLite display_index matches fallback decryptDetail path field-for-field
         let tmpDir = FileManager.default.temporaryDirectory
@@ -927,7 +927,7 @@ struct VaultKeyringCipherAndBatchTests {
         try await AutoFillDisplayIndex.publishAll(
             accountID: "acct-single-pass",
             ciphers: cipherResponses,
-            precomputedDisplays: unified.autoFillDisplayInputs,
+            precomputedDisplays: unified.autoFillDisplays,
             store: storePre,
             keyring: keyring
         )

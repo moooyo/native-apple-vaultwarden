@@ -574,6 +574,13 @@ public actor KeychainBridge {
         } catch SecurityBridgeError.notFound {
             // Wrapped blob existed in Keychain, but `.biometryCurrentSet` invalidated the SE key.
             throw SecurityBridgeError.biometricInvalidated
+        } catch let error as SecurityBridgeError where error == .unavailable || error == .authenticationFailed {
+            // With `interactionNotAllowed = true`, an invalidated `.biometryCurrentSet` key may
+            // surface `errSecInteractionNotAllowed` or `errSecAuthFailed` instead of `errSecItemNotFound`.
+            if !secureEnclave.hasKey(tag: tag, accessGroup: scope) {
+                throw SecurityBridgeError.biometricInvalidated
+            }
+            throw error
         }
         defer { rawKey.withUnsafeMutableBytes(SecureBytes.erase) }
 

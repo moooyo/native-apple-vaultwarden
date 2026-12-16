@@ -100,7 +100,7 @@ struct Phase0ReaderFixesTests {
         #expect(Self.readAuthenticatorDataSignCount(first.authenticatorData) == 5)
 
         let scKey = AutoFillInboxSnapshot.signCountKey(cipherID: offlineCipherID, credentialID: registered.credentialID)
-        let pendingAfterFirst = try await fixture.eventStore.inspectPendingSnapshot(accountID: fixture.accountID).passkeySignCounts[scKey]
+        let pendingAfterFirst = try await fixture.eventStore.inspectPendingSnapshot(accountID: fixture.accountID, keyring: fixture.keyring).passkeySignCounts[scKey]
         #expect(pendingAfterFirst == 5)
 
         let second = try await fixture.reader.assertPasskey(
@@ -113,7 +113,7 @@ struct Phase0ReaderFixesTests {
         #expect(second.nextSignCount == 6)
         #expect(Self.readAuthenticatorDataSignCount(second.authenticatorData) == 6)
 
-        let pendingAfterSecond = try await fixture.eventStore.inspectPendingSnapshot(accountID: fixture.accountID).passkeySignCounts[scKey]
+        let pendingAfterSecond = try await fixture.eventStore.inspectPendingSnapshot(accountID: fixture.accountID, keyring: fixture.keyring).passkeySignCounts[scKey]
         #expect(pendingAfterSecond == 6)
     }
 

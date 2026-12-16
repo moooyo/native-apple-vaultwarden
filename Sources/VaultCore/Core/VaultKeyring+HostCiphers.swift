@@ -22,18 +22,18 @@ public struct VaultDecryptedProjections: Sendable {
     public let summaries: [CipherSummary]
     public let searchDocuments: [String: SearchDocumentCipher]
     public let identityProjections: [LoginIdentityProjection]
-    public let autoFillDisplayInputs: [String: AutoFillDisplayRecordInput]
+    public let autoFillDisplays: [String: AutoFillDisplayRecord]
 
     public init(
         summaries: [CipherSummary] = [],
         searchDocuments: [String: SearchDocumentCipher] = [:],
         identityProjections: [LoginIdentityProjection] = [],
-        autoFillDisplayInputs: [String: AutoFillDisplayRecordInput] = [:]
+        autoFillDisplays: [String: AutoFillDisplayRecord] = [:]
     ) {
         self.summaries = summaries
         self.searchDocuments = searchDocuments
         self.identityProjections = identityProjections
-        self.autoFillDisplayInputs = autoFillDisplayInputs
+        self.autoFillDisplays = autoFillDisplays
     }
 }
 
@@ -205,7 +205,7 @@ extension VaultKeyring {
         var summary: CipherSummary?
         var searchDocument: SearchDocumentCipher?
         var identityProjection: LoginIdentityProjection?
-        var autoFillDisplay: (String, AutoFillDisplayRecordInput)?
+        var autoFillDisplay: (String, AutoFillDisplayRecord)?
     }
 
     // MARK: - Single-Pass Vault Projections
@@ -243,27 +243,27 @@ extension VaultKeyring {
         var summaries: [CipherSummary] = []
         var searchDocuments: [String: SearchDocumentCipher] = [:]
         var identityProjections: [LoginIdentityProjection] = []
-        var autoFillDisplayInputs: [String: AutoFillDisplayRecordInput] = [:]
+        var autoFillDisplays: [String: AutoFillDisplayRecord] = [:]
 
         if scope.contains(.summaries) { summaries.reserveCapacity(items.count) }
         if scope.contains(.searchDocuments) { searchDocuments.reserveCapacity(items.count) }
         if scope.contains(.identityAndAutoFill) {
             identityProjections.reserveCapacity(items.count)
-            autoFillDisplayInputs.reserveCapacity(items.count)
+            autoFillDisplays.reserveCapacity(items.count)
         }
 
         for item in items {
             if let s = item.summary { summaries.append(s) }
             if let d = item.searchDocument { searchDocuments[d.id] = d }
             if let p = item.identityProjection { identityProjections.append(p) }
-            if let (id, display) = item.autoFillDisplay { autoFillDisplayInputs[id] = display }
+            if let (id, display) = item.autoFillDisplay { autoFillDisplays[id] = display }
         }
 
         return VaultDecryptedProjections(
             summaries: summaries,
             searchDocuments: searchDocuments,
             identityProjections: identityProjections,
-            autoFillDisplayInputs: autoFillDisplayInputs
+            autoFillDisplays: autoFillDisplays
         )
     }
 
@@ -377,7 +377,7 @@ extension VaultKeyring {
         var loginURIs: [PlaintextUri] = []
         var passkeyRPIDs: [String] = []
         var identityProjection: LoginIdentityProjection?
-        var autoFillDisplay: AutoFillDisplayRecordInput?
+        var autoFillDisplay: AutoFillDisplayRecord?
         var cardBrand: String?
         var cardholderName: String?
         var cardLastFour: String?
@@ -479,6 +479,7 @@ extension VaultKeyring {
                             passkeys: pkProjections
                         )
                         autoFillDisplay = Self.makeLoginAutoFillDisplay(
+                            cipher: cipher,
                             name: name,
                             username: loginUsername,
                             uris: loginURIs,
@@ -512,10 +513,10 @@ extension VaultKeyring {
                 }
                 if wantAutoFill {
                     let afSub = [brand, holder].compactMap { $0 }.joined(separator: " · ")
-                    autoFillDisplay = makeBasicAutoFillDisplay(name: name, subtitle: afSub.isEmpty ? nil : afSub)
+                    autoFillDisplay = makeBasicAutoFillDisplay(cipher: cipher, name: name, subtitle: afSub.isEmpty ? nil : afSub)
                 }
             } else if wantAutoFill {
-                autoFillDisplay = makeBasicAutoFillDisplay(name: name, subtitle: nil)
+                autoFillDisplay = makeBasicAutoFillDisplay(cipher: cipher, name: name, subtitle: nil)
             }
 
         case .identity:
@@ -541,17 +542,18 @@ extension VaultKeyring {
                 subtitle = nonEmptyTrimmed(idEmail) ?? (fullName.isEmpty ? nil : fullName) ?? nonEmptyTrimmed(idUser)
                 if wantAutoFill {
                     autoFillDisplay = makeBasicAutoFillDisplay(
+                        cipher: cipher,
                         name: name,
                         subtitle: nonEmptyTrimmed(fullName) ?? nonEmptyTrimmed(idEmail) ?? nonEmptyTrimmed(idCompany)
                     )
                 }
             } else if wantAutoFill {
-                autoFillDisplay = makeBasicAutoFillDisplay(name: name, subtitle: nil)
+                autoFillDisplay = makeBasicAutoFillDisplay(cipher: cipher, name: name, subtitle: nil)
             }
 
         case .secureNote:
             if wantAutoFill {
-                autoFillDisplay = makeBasicAutoFillDisplay(name: name, subtitle: nil)
+                autoFillDisplay = makeBasicAutoFillDisplay(cipher: cipher, name: name, subtitle: nil)
             }
 
         case .sshKey:
@@ -699,8 +701,16 @@ extension VaultKeyring {
         }
     }
 
-    nonisolated private static func makeBasicAutoFillDisplay(name: String, subtitle: String?) -> AutoFillDisplayRecordInput {
-        AutoFillDisplayRecordInput(
+    nonisolated private static func makeBasicAutoFillDisplay(
+        cipher: CipherResponse,
+        name: String,
+        subtitle: String?
+    ) -> AutoFillDisplayRecord {
+        AutoFillDisplayRecord(
+            id: cipher.id,
+            type: cipher.type.rawValue,
+            reprompt: cipher.reprompt,
+            revisionDate: BitwardenJSON.formatISO8601Date(cipher.revisionDate),
             title: nonEmptyTrimmed(name) ?? "Untitled",
             subtitle: subtitle,
             username: nil,
@@ -713,13 +723,14 @@ extension VaultKeyring {
     }
 
     nonisolated private static func makeLoginAutoFillDisplay(
+        cipher: CipherResponse,
         name: String,
         username: String?,
         uris: [PlaintextUri],
         hasPassword: Bool,
         hasTOTP: Bool,
         passkeys: [AutoFillDisplayPasskey]
-    ) -> AutoFillDisplayRecordInput {
+    ) -> AutoFillDisplayRecord {
         let cleanUser = nonEmptyTrimmed(username)
         var displayURIs: [AutoFillDisplayURI] = []
         var domains: [String] = []
@@ -735,7 +746,11 @@ extension VaultKeyring {
         for pk in passkeys where seen.insert(pk.rpID).inserted {
             domains.append(pk.rpID)
         }
-        return AutoFillDisplayRecordInput(
+        return AutoFillDisplayRecord(
+            id: cipher.id,
+            type: cipher.type.rawValue,
+            reprompt: cipher.reprompt,
+            revisionDate: BitwardenJSON.formatISO8601Date(cipher.revisionDate),
             title: nonEmptyTrimmed(name) ?? "Untitled",
             subtitle: cleanUser ?? domains.first,
             username: cleanUser,
