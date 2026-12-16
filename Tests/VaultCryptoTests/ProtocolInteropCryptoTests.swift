@@ -107,18 +107,13 @@ struct Phase3ProtocolInteropAndLinearRegexTests {
         #expect(PublicSuffixList.validateCompiledTrie(cyclic) == false)
     }
 
-    @Test("Decoupled supplemental multi-tenant suffixes, bare colons in path, app schemes, and IPv6 canonicalization")
+    @Test("Standard Mozilla PSL SaaS behavior, bare colons in path, app schemes, and IPv6 canonicalization")
     func blindIndexProtocolParity() {
-        // First-party SaaS subdomains share registrable domain under default Mozilla PSL,
-        // while strict multi-tenant isolation is available via opt-in.
+        // First-party SaaS subdomains share registrable domain under standard Mozilla PSL.
         let sqLogin = BlindIndex.normalizeDomain("https://login.squarespace.com")
         let sqAccount = BlindIndex.normalizeDomain("https://account.squarespace.com")
         #expect(sqLogin?.registrableDomain == "squarespace.com")
         #expect(sqAccount?.registrableDomain == "squarespace.com")
-        #expect(
-            BlindIndex.normalizeDomain("https://login.squarespace.com", includeSupplementalMultiTenant: true)?.registrableDomain
-                == "login.squarespace.com"
-        )
 
         // Bare URI with colon in path or `://` in query extracts host cleanly.
         #expect(

@@ -45,11 +45,9 @@ public enum BlindIndex {
     ///
     /// Pass `includeAppSchemes: true` (or use `normalizeURI(_:)`) to also extract bundle/package
     /// identifiers from `iosapp://` and `androidapp://` mobile app URIs.
-    /// Pass `includeSupplementalMultiTenant: true` to opt into strict supplemental SaaS isolation.
     public static func normalizeDomain(
         _ raw: String,
-        includeAppSchemes: Bool = false,
-        includeSupplementalMultiTenant: Bool = false
+        includeAppSchemes: Bool = false
     ) -> NormalizedDomain? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -67,36 +65,21 @@ public enum BlindIndex {
         let labels = host.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
         guard labels.allSatisfy({ !$0.isEmpty }) else { return nil }
 
-        let registrable = registrableDomain(
-            for: labels,
-            host: host,
-            includeSupplementalMultiTenant: includeSupplementalMultiTenant
-        )
+        let registrable = registrableDomain(for: labels, host: host)
         return NormalizedDomain(host: host, registrableDomain: registrable)
     }
 
     /// Normalizes a Bitwarden login URI including web (`http://`, `https://`, bare hostnames)
     /// and mobile app schemes (`iosapp://`, `androidapp://`).
-    public static func normalizeURI(
-        _ raw: String,
-        includeSupplementalMultiTenant: Bool = false
-    ) -> NormalizedDomain? {
-        normalizeDomain(
-            raw,
-            includeAppSchemes: true,
-            includeSupplementalMultiTenant: includeSupplementalMultiTenant
-        )
+    public static func normalizeURI(_ raw: String) -> NormalizedDomain? {
+        normalizeDomain(raw, includeAppSchemes: true)
     }
 
     private static func registrableDomain(
         for labels: [String],
-        host: String,
-        includeSupplementalMultiTenant: Bool
+        host: String
     ) -> String {
-        var matchedSuffixLength = PublicSuffixList.publicSuffixLabelCount(
-            for: labels,
-            includeSupplementalMultiTenant: includeSupplementalMultiTenant
-        )
+        var matchedSuffixLength = PublicSuffixList.publicSuffixLabelCount(for: labels)
 
         if let awsSuffixLength = regionalAWSPublicSuffixLength(for: labels) {
             matchedSuffixLength = max(matchedSuffixLength, awsSuffixLength)

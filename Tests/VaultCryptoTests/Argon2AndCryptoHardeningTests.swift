@@ -304,36 +304,4 @@ struct Phase3Argon2AndCryptoHardeningTests {
         )
         #expect(decoded == "cipher-uuid-42")
     }
-
-    // MARK: - 8. Expanded COSEAlgorithm & COSEKey Verification (ES384 / ES512)
-
-    @Test("COSEAlgorithm includes ES384, ES512, PS256, RS384, RS512 and COSEKey verifies ES384/ES512")
-    func expandedCOSEAlgorithmsAndVerification() throws {
-        #expect(COSEAlgorithm.es384.rawValue == -35)
-        #expect(COSEAlgorithm.es512.rawValue == -36)
-        #expect(COSEAlgorithm.ps256.rawValue == -37)
-        #expect(COSEAlgorithm.rs384.rawValue == -258)
-        #expect(COSEAlgorithm.rs512.rawValue == -259)
-
-        let payload = Data("webauthn-authenticatorData-and-clientDataHash".utf8)
-
-        let p384Key = P384.Signing.PrivateKey()
-        let cose384 = COSEKey.es384(publicKey: p384Key.publicKey)
-        let decoded384 = try COSEKey.decode(try cose384.encoded(), strictCanonical: true)
-        #expect(decoded384 == cose384)
-        let sig384 = try p384Key.signature(for: payload).derRepresentation
-        #expect(try decoded384.verify(signature: sig384, for: payload))
-
-        let p521Key = P521.Signing.PrivateKey()
-        let cose512 = COSEKey.es512(publicKey: p521Key.publicKey)
-        let decoded512 = try COSEKey.decode(try cose512.encoded(), strictCanonical: true)
-        #expect(decoded512 == cose512)
-        let sig512 = try p521Key.signature(for: payload).derRepresentation
-        #expect(try decoded512.verify(signature: sig512, for: payload))
-
-        // Unsupported CredentialKey generation throws explicit keyGenerationFailed.
-        #expect(throws: Fido2Error.keyGenerationFailed) {
-            _ = try CredentialKey.generate(algorithm: .es384)
-        }
-    }
 }

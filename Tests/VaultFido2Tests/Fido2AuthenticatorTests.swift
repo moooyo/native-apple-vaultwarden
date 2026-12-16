@@ -35,7 +35,6 @@ struct Fido2AuthenticatorTests {
             #expect(regResult.credentialId == credentialId)
             #expect(regResult.credentialKey.algorithm == algorithm)
             #expect(regResult.signCount == 0)
-            #expect(regResult.extensionOutputs == nil)
 
             // 2. Relying Party decodes canonical CBOR attestationObject.
             let attObj = try CBOR.decode(regResult.attestationObject, strictCanonical: true)
@@ -67,7 +66,6 @@ struct Fido2AuthenticatorTests {
             let assertResult = try Fido2Authenticator.assert(assertRequest)
 
             #expect(assertResult.signCount == 0)
-            #expect(assertResult.extensionOutputs == nil)
 
             let parsedAssertAuthData = try AuthenticatorData.parse(assertResult.authenticatorData, strictCanonical: true)
             #expect(parsedAssertAuthData.rpIdHash == Self.sha256(rpId))
@@ -122,70 +120,6 @@ struct Fido2AuthenticatorTests {
         )
         let assertAuth = try AuthenticatorData.parse(assertion.authenticatorData)
         #expect(assertAuth.flags == [.userPresent, .backupEligible])
-    }
-
-    @Test("Registration and assertion frame credProps, prf, and authenticator CBOR extensions")
-    func extensionsFraming() throws {
-        let clientDataHash = Self.sha256("ext-challenge")
-        let firstPRF = Data(repeating: 0x11, count: 32)
-        let secondPRF = Data(repeating: 0x22, count: 32)
-
-        let regExt = RegistrationExtensionInputs(
-            includeCredProps: true,
-            discoverable: true,
-            prf: PRFRegistrationOutput(
-                enabled: true,
-                results: PRFValues(first: firstPRF, second: secondPRF)
-            ),
-            authenticatorExtensions: [.text("hmac-secret"): .bool(true)]
-        )
-
-        let reg = try Fido2Authenticator.register(
-            RegistrationRequest(
-                rpId: "prf.example.com",
-                clientDataHash: clientDataHash,
-                credentialId: Data([0x10, 0x20, 0x30, 0x40]),
-                extensions: regExt
-            )
-        )
-
-        let regOutputs = try #require(reg.extensionOutputs)
-        #expect(regOutputs.credProps == CredPropsOutput(rk: true))
-        #expect(regOutputs.prf == PRFRegistrationOutput(enabled: true, results: PRFValues(first: firstPRF, second: secondPRF)))
-
-        let regOutputsCBOR = regOutputs.cbor()
-        #expect(regOutputsCBOR["credProps"]?["rk"] == .bool(true))
-        #expect(regOutputsCBOR["prf"]?["enabled"] == .bool(true))
-        #expect(regOutputsCBOR["prf"]?["results"]?["first"] == .bytes(firstPRF))
-        #expect(regOutputsCBOR["prf"]?["results"]?["second"] == .bytes(secondPRF))
-
-        let parsedRegAuth = try AuthenticatorData.parse(reg.authenticatorData, strictCanonical: true)
-        #expect(parsedRegAuth.flags.contains(.extensionDataIncluded))
-        #expect(parsedRegAuth.extensions == [.text("hmac-secret"): .bool(true)])
-
-        // Assertion with PRF output and authenticator CBOR extension.
-        let assertExt = AssertionExtensionInputs(
-            prf: PRFAssertionOutput(results: PRFValues(first: firstPRF)),
-            authenticatorExtensions: [.text("hmac-secret"): .bytes(firstPRF)]
-        )
-        let assertion = try Fido2Authenticator.assert(
-            AssertionRequest(
-                rpId: "prf.example.com",
-                clientDataHash: clientDataHash,
-                credentialKey: reg.credentialKey,
-                extensions: assertExt
-            )
-        )
-
-        let assertOutputs = try #require(assertion.extensionOutputs)
-        #expect(assertOutputs.prf == PRFAssertionOutput(results: PRFValues(first: firstPRF)))
-        #expect(assertOutputs.cbor()["prf"]?["results"]?["first"] == .bytes(firstPRF))
-        #expect(assertOutputs.cbor()["prf"]?["results"]?["second"] == nil)
-
-        let parsedAssertAuth = try AuthenticatorData.parse(assertion.authenticatorData, strictCanonical: true)
-        #expect(parsedAssertAuth.flags.contains(.extensionDataIncluded))
-        #expect(parsedAssertAuth.extensions == [.text("hmac-secret"): .bytes(firstPRF)])
-        #expect(try reg.credentialKey.verify(signature: assertion.signature, for: assertion.authenticatorData + clientDataHash))
     }
 
     @Test("signCount stays 0 when stored is 0, increments when > 0, and checks UInt32 overflow")
@@ -330,18 +264,6 @@ struct Fido2AuthenticatorTests {
                     algorithm: .edDSA
                 ),
                 key: key
-            )
-        }
-
-        // Empty authenticatorExtensions map.
-        #expect(throws: Fido2Error.invalidExtensions) {
-            _ = try Fido2Authenticator.register(
-                RegistrationRequest(
-                    rpId: "example.com",
-                    clientDataHash: validHash,
-                    credentialId: Data([0x01]),
-                    extensions: RegistrationExtensionInputs(authenticatorExtensions: [:])
-                )
             )
         }
     }

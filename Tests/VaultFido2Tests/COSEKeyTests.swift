@@ -11,8 +11,7 @@ struct COSEKeyTests {
         #expect(COSEAlgorithm.edDSA.rawValue == -8)
         #expect(COSEAlgorithm.rs256.rawValue == -257)
         #expect(COSEAlgorithm.supportedSigningAlgorithms == [.es256, .edDSA, .rs256])
-        #expect(COSEAlgorithm.allCases.contains(.es384))
-        #expect(COSEAlgorithm.allCases.contains(.ps256))
+        #expect(COSEAlgorithm.allCases == [.es256, .edDSA, .rs256])
 
         let encoded = try JSONEncoder().encode(COSEAlgorithm.allCases)
         let decoded = try JSONDecoder().decode([COSEAlgorithm].self, from: encoded)

@@ -281,43 +281,6 @@ public enum PublicSuffixList {
         return CompiledTrie(data: data)
     }()
 
-    /// Supplemental multi-tenant cloud, SaaS, and tunneling suffixes not yet listed in upstream PSL
-    /// so distinct tenants are never collapsed onto a shared parent domain.
-    private static let supplementalMultiTenantSuffixes: Set<String> = [
-        "asuscomm.com",
-        "blogspot.co.uk", "blogspot.jp", "blogspot.de", "blogspot.fr",
-        "blogspot.ca", "blogspot.com.au", "blogspot.com.br", "blogspot.in",
-        "blogspot.it", "blogspot.nl", "blogspot.es", "blogspot.kr",
-        "blogspot.tw", "blogspot.hk", "blogspot.sg",
-        "trycloudflare.com",
-        "ts.net",
-        "devtunnels.ms",
-        "app.github.dev",
-        "nip.io",
-        "sslip.io",
-        "up.railway.app",
-        "railway.app",
-        "blob.core.windows.net",
-        "azurecontainerapps.io",
-        "cloudapp.azure.com",
-        "ngrok-free.app",
-        "ngrok.io",
-        "ngrok.app",
-        "sharepoint.com",
-        "my.salesforce.com",
-        "force.com",
-        "zendesk.com",
-        "supabase.co",
-        "notion.site",
-        "substack.com",
-        "ghost.io",
-        "wixsite.com",
-        "webflow.io",
-        "squarespace.com",
-        "koyeb.app",
-        "zeabur.app",
-    ]
-
     /// Number of compiled Mozilla PSL rules loaded from `psl.bin` (0 if resource failed to load).
     public static var loadedRuleCount: Int {
         sharedTrie?.ruleCount ?? 0
@@ -329,63 +292,29 @@ public enum PublicSuffixList {
         CompiledTrie(data: data) != nil
     }
 
-    /// Computes the public suffix label count for normalized lowercase ASCII/Punycode `labels`.
+    /// Computes the public suffix label count for normalized lowercase ASCII/Punycode `labels`
+    /// using standard Mozilla PSL ICANN + PRIVATE rules.
     ///
     /// Fails closed when `psl.bin` is unavailable or invalid (returning `labels.count` so distinct
-    /// subdomains are never silently collapsed). By default uses standard Mozilla PSL ICANN + PRIVATE
-    /// rules; pass `includeSupplementalMultiTenant: true` to opt into strict supplemental SaaS isolation.
-    public static func publicSuffixLabelCount(
-        for labels: [String],
-        includeSupplementalMultiTenant: Bool = false
-    ) -> Int {
+    /// subdomains are never silently collapsed).
+    public static func publicSuffixLabelCount(for labels: [String]) -> Int {
         guard !labels.isEmpty else { return 0 }
         guard let trie = sharedTrie else {
             // Fail closed: never degrade to matched = 1 when psl.bin fails validation.
             return labels.count
         }
-        return suffixLabelCount(
-            for: labels,
-            using: trie,
-            includeSupplementalMultiTenant: includeSupplementalMultiTenant
-        )
+        return trie.publicSuffixLabelCount(for: labels)
     }
 
     /// Evaluates `publicSuffixLabelCount` against a caller-supplied compiled `psl.bin` payload,
     /// returning `nil` (fail closed) if the payload fails load-time bounds validation.
     static func publicSuffixLabelCount(
         for labels: [String],
-        trieData: Data,
-        includeSupplementalMultiTenant: Bool = false
+        trieData: Data
     ) -> Int? {
         guard let trie = CompiledTrie(data: trieData) else { return nil }
         guard !labels.isEmpty else { return 0 }
-        return suffixLabelCount(
-            for: labels,
-            using: trie,
-            includeSupplementalMultiTenant: includeSupplementalMultiTenant
-        )
-    }
-
-    private static func suffixLabelCount(
-        for labels: [String],
-        using trie: CompiledTrie,
-        includeSupplementalMultiTenant: Bool
-    ) -> Int {
-        var matched = trie.publicSuffixLabelCount(for: labels)
-
-        if includeSupplementalMultiTenant {
-            let maxCheck = min(labels.count, 4)
-            if maxCheck >= 2 {
-                for suffixLen in stride(from: maxCheck, through: 2, by: -1) where suffixLen > matched {
-                    let candidate = labels.suffix(suffixLen).joined(separator: ".")
-                    if supplementalMultiTenantSuffixes.contains(candidate) {
-                        matched = suffixLen
-                        break
-                    }
-                }
-            }
-        }
-        return matched
+        return trie.publicSuffixLabelCount(for: labels)
     }
 
     // MARK: - IDNA / UTS #46 & RFC 3492 Punycode Normalization
