@@ -58,7 +58,6 @@ struct CBORTests {
     func primitivesAndCollections() throws {
         #expect(CBOR.bool(false).encoded() == Data([0xF4]))
         #expect(CBOR.bool(true).encoded() == Data([0xF5]))
-        #expect(CBOR.null.encoded() == Data([0xF6]))
 
         let sample = CBOR.array([
             .bytes(Data()),
@@ -69,7 +68,6 @@ struct CBORTests {
             .text("passkey-\u{2713}-\u{1F511}"),
             .bool(true),
             .bool(false),
-            .null,
             .array([.int(0), .int(-1)]),
         ])
 
@@ -78,7 +76,6 @@ struct CBORTests {
         #expect(decoded == sample)
         #expect(decoded.arrayValue?[6].boolValue == true)
         #expect(decoded.arrayValue?[7].boolValue == false)
-        #expect(decoded.arrayValue?[8].isNull == true)
     }
 
     @Test("Map keys are sorted by RFC 8949 Section 4.2.1 bytewise lexicographic order")
@@ -171,9 +168,19 @@ struct CBORTests {
             _ = try CBOR.decode(Data([0x1C]))
         }
 
-        // Major type 6 (tag) and simple value 23 (undefined) are supported in WebAuthn L3 extensions.
-        #expect(try CBOR.decode(Data([0xC0, 0x60])) == .tagged(0, .text("")))
-        #expect(try CBOR.decode(Data([0xF7])) == .undefined)
+        // Unsupported major type 6 (tag) and unsupported simple/float values (null, undefined, float16).
+        #expect(throws: Fido2Error.cborUnsupportedMajorType(6)) {
+            _ = try CBOR.decode(Data([0xC0, 0x60]))
+        }
+        #expect(throws: Fido2Error.cborUnsupportedAdditionalInfo(22)) {
+            _ = try CBOR.decode(Data([0xF6]))
+        }
+        #expect(throws: Fido2Error.cborUnsupportedAdditionalInfo(23)) {
+            _ = try CBOR.decode(Data([0xF7]))
+        }
+        #expect(throws: Fido2Error.cborUnsupportedAdditionalInfo(25)) {
+            _ = try CBOR.decode(Data([0xF9, 0x3C, 0x00]))
+        }
 
         // Invalid UTF-8 bytes in text string.
         #expect(throws: Fido2Error.cborInvalidUTF8) {
