@@ -340,4 +340,64 @@ struct VaultSQLiteStoreTests {
         #expect(remaining[0].mutationID == "m-update")
         #expect(remaining[0].entityID == serverID)
     }
+
+    @Test("V7 Phase 2: cross-connection atomic mutateLocalState, read-only open upgrade, and closeConnection handle release")
+    func crossConnectionAtomicityAndLifecycle() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ov-sqlite-v7p2-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let writerA = try VaultSQLiteStore(rootDirectory: root)
+        let writerB = try VaultSQLiteStore(rootDirectory: root)
+        let reader = try VaultSQLiteStore(rootDirectory: root)
+        defer {
+            Task {
+                await writerA.closeConnection()
+                await writerB.closeConnection()
+                await reader.closeConnection()
+            }
+        }
+
+        // Initialize DB first
+        try await writerA.savePolicy(CorePolicySnapshot(clipboardClearSeconds: 45))
+
+        // Read-only open succeeds without acquiring write lock, then upgrades cleanly on write
+        let policy = try await reader.loadPolicy()
+        #expect(policy.clipboardClearSeconds == 45)
+        #expect(await reader.hasOpenConnection == true)
+        try await reader.mutatePolicy { $0.clipboardClearSeconds = 25 }
+        #expect(try await reader.loadPolicy().clipboardClearSeconds == 25)
+
+        // Close releases cached statements and handle immediately (`0xdead10cc` safety)
+        await reader.closeConnection()
+        #expect(await reader.hasOpenConnection == false)
+        #expect(try await reader.loadPolicy().clipboardClearSeconds == 25)
+
+        // Concurrent cross-connection mutateLocalState preserves every single update (no lost-update race)
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                for i in 0..<20 {
+                    try await writerA.mutateLocalState(accountID: "acct-race") { state in
+                        state.recentUse["a-\(i)"] = Date(timeIntervalSince1970: Double(1000 + i))
+                    }
+                }
+            }
+            group.addTask {
+                for i in 0..<20 {
+                    try await writerB.mutateLocalState(accountID: "acct-race") { state in
+                        state.recentUse["b-\(i)"] = Date(timeIntervalSince1970: Double(2000 + i))
+                    }
+                }
+            }
+            try await group.waitForAll()
+        }
+
+        let merged = try await reader.loadLocalState(accountID: "acct-race")
+        #expect(merged.recentUse.count == 40)
+        for i in 0..<20 {
+            #expect(merged.recentUse["a-\(i)"] != nil)
+            #expect(merged.recentUse["b-\(i)"] != nil)
+        }
+    }
 }

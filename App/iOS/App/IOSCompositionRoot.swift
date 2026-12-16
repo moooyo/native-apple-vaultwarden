@@ -11,10 +11,9 @@ import VaultUI
 
 /// Signed-only composition root for the iOS/iPadOS application shell.
 ///
-/// Composes `HostContainerBootstrap` (`VaultFileStore` + single-active `VaultSession`),
-/// `VaultStore`, and shared ViewModels. Because `VaultFileStore` uses atomic per-account JSON
-/// files with zero long-lived file descriptors, there is no SQLite background suspension or
-/// `0xdead10cc` termination risk.
+/// Composes `HostContainerBootstrap` (`VaultSQLiteStore` + `VaultSession`), `VaultStore`,
+/// and shared ViewModels. Explicitly closes the shared App Group SQLite handle on background
+/// entry and `BGProcessingTask` completion to guarantee zero `0xdead10cc` terminations.
 @MainActor
 @Observable
 final class IOSCompositionRoot {
@@ -201,8 +200,16 @@ final class IOSCompositionRoot {
     func handleEnterBackground() async {
         guard !hasForegroundScene else { return }
         foregroundReady = false
+        let bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "OpenVault.SQLiteBackgroundClose")
+        defer {
+            if bgTaskID != .invalid {
+                UIApplication.shared.endBackgroundTask(bgTaskID)
+            }
+        }
         await timeoutCoordinator?.handleSystemEvent(.background)
         scheduleBackgroundInboxDrainIfUnlocked()
+        // Close the shared App Group SQLite handle before suspension to prevent iOS `0xdead10cc`.
+        await session?.fileStore.closeConnection()
     }
 
     func prepareForeground() async {
@@ -238,19 +245,16 @@ final class IOSCompositionRoot {
                 return
             }
             let work = Task { @MainActor [weak self] in
-                guard let self, let store = self.store, store.isUnlocked else {
-                    processingTask.setTaskCompleted(success: true)
-                    return
+                if let self, let store = self.store, store.isUnlocked {
+                    await self.timeoutCoordinator?.evaluateIdleTimeout()
+                    if store.isUnlocked {
+                        let drained = await store.drainAutoFillHandoffs()
+                        if drained > 0 {
+                            _ = await store.syncIfNeeded(forceFullSync: false)
+                        }
+                    }
                 }
-                await self.timeoutCoordinator?.evaluateIdleTimeout()
-                guard store.isUnlocked else {
-                    processingTask.setTaskCompleted(success: true)
-                    return
-                }
-                let drained = await store.drainAutoFillHandoffs()
-                if drained > 0 {
-                    _ = await store.syncIfNeeded(forceFullSync: false)
-                }
+                await self?.session?.fileStore.closeConnection()
                 processingTask.setTaskCompleted(success: true)
             }
             processingTask.expirationHandler = {
