@@ -34,9 +34,18 @@ final class MacInProcessSSHPrompter: SSHApprovalPrompter, Sendable {
             return .denied
         }
 
+        // Locked vault: unwrap a single-use UserKey directly via Keychain biometrics without
+        // unlocking the host VaultSession, GUI, full-vault projections, or background sync.
         do {
-            _ = try await session.unlockWithBiometrics(accountID: request.accountID, reason: reason)
-            return .approved(duration: desiredDuration)
+            let ephemeralUserKey = try await session.keychain.unlockWithBiometrics(
+                reason: reason,
+                accountID: request.accountID
+            )
+            if Task.isCancelled {
+                ephemeralUserKey.erase()
+                return .denied
+            }
+            return .approvedWithEphemeralKey(ephemeralUserKey)
         } catch {
             return .denied
         }
