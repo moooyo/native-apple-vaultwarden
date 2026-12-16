@@ -5,6 +5,7 @@ import LocalAuthentication
 #endif
 import Testing
 import VaultPrimitives
+import VaultTestSupport
 @testable import VaultAutoFillEngine
 
 @Suite("KeychainBridge & Biometric Wrapping")

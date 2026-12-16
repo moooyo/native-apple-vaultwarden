@@ -30,7 +30,7 @@ flowchart LR
 | --- | --- | --- |
 | `CArgon2` | Vendored `phc-winner-argon2` (`20190702`) for Argon2id KDF. | None |
 | `VaultPrimitives` | Cryptography (`SecretBox`, `SymmetricCrypto`, `ASN1DER`, `StrictBase64`, `KDF`, `KeyStretch`, `SendCryptography`, `TOTP`, `BlindIndex` domain/IP normalization, `PublicSuffixList`), Bitwarden wire models (`CipherPayload`, `EncString`, `CipherResponse`, `PlaintextCipher`, `CipherSummary`, `SyncResponse`, `SendResponse`), FIDO2/WebAuthn (`CBOR`, `Fido2Authenticator`, `CredentialKey`), and password/passphrase/username generators. | `CArgon2` |
-| `VaultAutoFillEngine` | Least-privilege AutoFill engine: personal `VaultKeyring` (JIT `decryptDetail`), `VaultReader`, atomic `OVS1` `AutoFillSnapshotStore`, `AutoFillAccessStateStore`, Data Protection Keychain `AutoFillEventInbox`, `ConditionalPasskeyUpgradeTicketStore`, and `KeychainBridge`. **Never imports `VaultCore`, `VaultUI`, or `SQLite3`.** | `VaultPrimitives` |
+| `VaultAutoFillEngine` | Least-privilege AutoFill engine: personal `VaultKeyring` (JIT `decryptDetail`), `VaultReader`, single-sealed `OVS2` `AutoFillSnapshotStore`, `AutoFillAccessStateStore`, encrypted App Group `AutoFillEventInbox`, `ConditionalPasskeyUpgradeTicketStore`, and `KeychainBridge`. **Never imports `VaultCore`, `VaultUI`, or `SQLite3`.** | `VaultPrimitives` |
 | `VaultCore` | Host runtime: `HostContainerBootstrap`, `VaultFileStore` (atomic JSON cache), single-active `VaultSession` actor, `VaultSyncService`, `SystemCredentialIdentityPublisher`, `KeychainSessionTokenStore`, `BitwardenAPIClient` + streaming `HTTPTransport` + `AuthMiddleware`, `VaultKeyring+HostCiphers`, `VaultKeyring+SendsAndAttachments`, and macOS `SSHAgentServer` / `SSHAgentController`. | `VaultPrimitives`, `VaultAutoFillEngine` |
 | `VaultDesignSystem` | Zero-dependency SwiftUI design tokens (`VaultTokens`, `VaultMotion`, `GlassResolution`, `Components`, `OTPRingMath`, `PasswordStrengthStyle`) shared by host apps and `OpenVaultAutoFill.appex`. | None |
 | `VaultUI` | Host-only shared SwiftUI screens, `@MainActor @Observable VaultStore` (single source of truth for lifecycle `SessionPhase`, policy, synchronous in-memory search/filter projections), focused ViewModels (`VaultListViewModel`, `ItemDetailViewModel`, `ItemEditViewModel`, `CodesViewModel`, `GeneratorViewModel`, `SendWorkspaceViewModel`, `SettingsViewModel`, `SyncStatusViewModel`, `LoginViewModel`, `UnlockViewModel`), `SessionTimeoutCoordinator`, and `WorkspaceCommandCoordinator`. Never linked into `OpenVaultAutoFill.appex`. | `VaultDesignSystem`, `VaultPrimitives`, `VaultAutoFillEngine`, `VaultCore` |
@@ -56,7 +56,7 @@ Local storage lives under the app-private `Application Support/OpenVault/` direc
 - `accounts.json`: Registered account metadata, KDF parameters, `protectedUserKey`, and `activeAccountID`.
 - `preferences.json`: Global `CorePolicySnapshot` (auto-lock, clipboard lifetime, appearance, macOS SSH agent policy).
 - `accounts/<accountTag>/vault-cache.json`: Rebuildable server mirror of E2EE `CipherResponse` / `FolderResponse` records, `VaultSyncState`, and equivalent domains.
-- `accounts/<accountTag>/local-state.json`: Device-local state (recent use timestamps, generator history, passkey import receipts, cached SSH public identities, AutoFill access mode).
+- `accounts/<accountTag>/local-state.json`: Device-local state (recent use timestamps, E2EE encrypted generator history, passkey import receipts, cached SSH public identities, AutoFill access mode).
 
 Because `VaultFileStore` keeps zero long-lived file descriptors open, iOS requires no SQLite background suspension plumbing (`0xdead10cc` is eliminated by construction). OAuth refresh tokens, 2FA remembered-device tokens, Homelab custom HTTP header secrets, and biometric envelopes are never written to `VaultFileStore` — they live strictly in Data Protection Keychain.
 
@@ -95,5 +95,5 @@ Static and bundle-level invariants enforced by `./Scripts/verify-security-bounda
 - Zero `com.apple.security.temporary-exception.*` or `disable-library-validation` entitlements on any app or extension target.
 - Zero `SQLite3`, `SQLCipher`, or `swift-syntax` dependencies across `Sources/` and `Package.swift`.
 - `OpenVaultAutoFill.appex` carries zero network entitlements and never links or imports `VaultCore` or `VaultUI`.
-- Strict separation between process-private Keychain (OAuth refresh tokens, remembered-device tokens, Homelab custom HTTP header values) and shared App Group Keychain (biometric unlock envelopes, `AutoFillAccessState`, `AutoFillEventInbox`).
+- Strict separation between process-private Keychain (OAuth refresh tokens, remembered-device tokens, Homelab custom HTTP header values) and shared App Group Keychain (biometric unlock envelopes, `AutoFillAccessState`, `AutoFillEventInbox` wrapping key).
 - `VaultFileStore.swift` never persists `refreshToken`, `rememberedDevice`, or `biometricEnvelope`.

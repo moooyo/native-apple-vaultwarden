@@ -525,7 +525,7 @@ extension VaultSession {
         let (account, expectedGen) = try await requireUnlockedAccount()
 
         // Both activeAppSession and independentBiometric use Secure Enclave biometric UserKey wrapping
-        // inside the shared Keychain so the AutoFill extension can unwrap the OVS1 snapshot key.
+        // inside the shared Keychain so the AutoFill extension can unwrap the OVS2 snapshot key.
         if !(await keychain.isBiometricUnlockEnabled(accountID: account.id)) {
             let exported = try await keyring.exportUserKeyForWrapping(accountID: account.id)
             defer { exported.erase() }

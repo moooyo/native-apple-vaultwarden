@@ -657,7 +657,7 @@ public actor AutoFillEventInbox {
         coordinator.coordinate(writingItemAt: lockURL, options: [], error: &coordError) { _ in
             bodyResult = Result { try body() }
         }
-        if let coordError {
+        if coordError != nil {
             throw SecurityBridgeError.storageUnavailable
         }
         guard let bodyResult else {

@@ -52,6 +52,13 @@ let package = Package(
             dependencies: ["VaultPrimitives"]
         ),
 
+        // MARK: - Shared Test Support (not exported as a product)
+        .target(
+            name: "VaultTestSupport",
+            dependencies: ["VaultAutoFillEngine", "VaultPrimitives"],
+            path: "Tests/VaultTestSupport"
+        ),
+
         // MARK: - 3. VaultAutoFillEngine (Least-Privilege Keyring, SecurityBridge, Reader — zero Network / Host Storage)
         .target(
             name: "VaultAutoFillEngine",
@@ -63,11 +70,11 @@ let package = Package(
         ),
         .testTarget(
             name: "VaultSecurityBridgeTests",
-            dependencies: ["VaultAutoFillEngine", "VaultPrimitives"]
+            dependencies: ["VaultAutoFillEngine", "VaultPrimitives", "VaultTestSupport"]
         ),
         .testTarget(
             name: "VaultReaderTests",
-            dependencies: ["VaultAutoFillEngine", "VaultCore", "VaultPrimitives"]
+            dependencies: ["VaultAutoFillEngine", "VaultCore", "VaultPrimitives", "VaultTestSupport"]
         ),
 
         // MARK: - 4. VaultCore (Single-Active Session, Atomic File Store, Network, Sync, SSHAgent)
@@ -96,7 +103,7 @@ let package = Package(
         ),
         .testTarget(
             name: "VaultCoreTests",
-            dependencies: ["VaultCore", "VaultAutoFillEngine", "VaultPrimitives"]
+            dependencies: ["VaultCore", "VaultAutoFillEngine", "VaultPrimitives", "VaultTestSupport"]
         ),
 
         // MARK: - 5. VaultDesignSystem (Zero-Dependency Pure SwiftUI Tokens, Motion & Components)
@@ -123,11 +130,11 @@ let package = Package(
         ),
         .testTarget(
             name: "VaultViewModelsTests",
-            dependencies: ["VaultUI", "VaultCore", "VaultAutoFillEngine", "VaultPrimitives"]
+            dependencies: ["VaultUI", "VaultCore", "VaultAutoFillEngine", "VaultPrimitives", "VaultTestSupport"]
         ),
         .testTarget(
             name: "VaultUITests",
-            dependencies: ["VaultUI", "VaultDesignSystem", "VaultCore", "VaultAutoFillEngine", "VaultPrimitives"]
+            dependencies: ["VaultUI", "VaultDesignSystem", "VaultCore", "VaultAutoFillEngine", "VaultPrimitives", "VaultTestSupport"]
         ),
     ]
 )

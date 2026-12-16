@@ -2,6 +2,7 @@ import Foundation
 import os
 import Testing
 import VaultPrimitives
+import VaultTestSupport
 @testable import VaultAutoFillEngine
 
 @Suite("AutoFillEventInbox (Encrypted File Queue)")

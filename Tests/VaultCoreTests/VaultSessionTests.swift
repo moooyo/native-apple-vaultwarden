@@ -3,44 +3,10 @@ import os
 import Testing
 import VaultAutoFillEngine
 import VaultPrimitives
+import VaultTestSupport
 @testable import VaultCore
 
 // MARK: - In-Memory Test Infrastructure (Zero Protocol Mocks)
-
-private final class TestKeychainStore: KeychainItemStore, @unchecked Sendable {
-    private let lock = NSLock()
-    private var storage: [String: Data] = [:]
-
-    private func key(_ accessGroup: String, _ account: String) -> String { "\(accessGroup)::\(account)" }
-
-    func set(_ data: Data, account: String, accessGroup: String, biometryGated: Bool) throws {
-        lock.withLock { storage[key(accessGroup, account)] = data }
-    }
-
-    func add(_ data: Data, account: String, accessGroup: String, biometryGated: Bool) throws {
-        try lock.withLock {
-            let k = key(accessGroup, account)
-            if storage[k] != nil { throw SecurityBridgeError.duplicate }
-            storage[k] = data
-        }
-    }
-
-    func get(account: String, accessGroup: String) async throws -> Data? {
-        lock.withLock { storage[key(accessGroup, account)] }
-    }
-
-    func remove(account: String, accessGroup: String) throws {
-        lock.withLock { _ = storage.removeValue(forKey: key(accessGroup, account)) }
-    }
-
-    func listAccounts(prefix: String, accessGroup: String) throws -> [String] {
-        let p = "\(accessGroup)::\(prefix)"
-        let groupPrefix = "\(accessGroup)::"
-        return lock.withLock {
-            storage.keys.filter { $0.hasPrefix(p) }.map { String($0.dropFirst(groupPrefix.count)) }
-        }
-    }
-}
 
 final class SessionStubURLProtocol: URLProtocol, @unchecked Sendable {
     typealias Handler = @Sendable (URLRequest, Data) -> (Int, Data)

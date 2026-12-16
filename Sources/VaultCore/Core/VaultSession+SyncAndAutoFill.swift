@@ -386,7 +386,7 @@ extension VaultSession {
         return drainedCount
     }
 
-    // MARK: - Derived Projections (OVS1 Snapshot + OS AutoFill Identities + SSH Public Keys)
+    // MARK: - Derived Projections (OVS2 Snapshot + OS AutoFill Identities + SSH Public Keys)
 
     func refreshDerivedProjections(accountID: String, expectedGeneration: UInt64) async {
         guard generation == expectedGeneration, unlockedAccountID == accountID else { return }
@@ -401,7 +401,7 @@ extension VaultSession {
             $0.organizationId == nil && $0.deletedDate == nil && $0.archivedDate == nil
         }
 
-        // 2. Publish OVS1 AutoFill snapshot.
+        // 2. Publish OVS2 AutoFill snapshot.
         if let snapshotStore {
             var snapshotCiphers: [AutoFillSnapshotCipher] = []
             snapshotCiphers.reserveCapacity(activeCiphers.count)

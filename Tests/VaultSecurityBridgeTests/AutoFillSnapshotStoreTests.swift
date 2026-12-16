@@ -1,9 +1,10 @@
 import Foundation
 import Testing
 import VaultPrimitives
+import VaultTestSupport
 @testable import VaultAutoFillEngine
 
-@Suite("AutoFillSnapshotStore (OVS1)")
+@Suite("AutoFillSnapshotStore (OVS2)")
 struct AutoFillSnapshotStoreTests {
     private func makeEncryptedLoginCipher(
         id: String,

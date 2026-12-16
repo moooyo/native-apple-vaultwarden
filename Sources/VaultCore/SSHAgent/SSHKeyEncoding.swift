@@ -610,7 +610,7 @@ public enum SSHKeyEncoding {
             guard reader.isAtEnd else {
                 throw SSHAgentError.invalidPublicKey
             }
-            try SSHRSAKey.validatePublicComponents(e: e, n: n)
+            _ = try SSHRSAKey.validatePublicComponents(e: e, n: n)
         }
     }
 }
