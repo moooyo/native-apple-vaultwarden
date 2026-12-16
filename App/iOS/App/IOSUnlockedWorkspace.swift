@@ -35,7 +35,8 @@ struct IOSUnlockedWorkspace: View {
     @State private var preserveFiltersOnNextVaultSwitch = false
     @State private var pendingCompactHiddenRoute: VaultScope?
     @State private var isShowingSettings = false
-    @State private var codesEditPresentation: IOSEditPresentation?
+    @State private var editPresentation: IOSEditPresentation?
+    @State private var detailReloadToken = 0
     @State private var editCommandTrigger = 0
     @State private var isSearchPresented = false
     @State private var commandCopyHapticTrigger = 0
@@ -84,8 +85,10 @@ struct IOSUnlockedWorkspace: View {
             forcedVerbatimTitle: forcedVerbatimTitle,
             pendingCompactHiddenRoute: pendingCompactHiddenRoute,
             editCommandTrigger: selectedTab == destination ? editCommandTrigger : 0,
+            detailReloadToken: detailReloadToken,
             deletedFolderID: lastDeletedFolderID,
             permanentlyDeletedCipherIDs: lastPermanentlyDeletedCipherIDs,
+            onPresentEdit: { editPresentation = $0 },
             onOpenSettings: { isShowingSettings = true },
             onActivity: { root.recordUserActivity() }
         )
@@ -97,12 +100,14 @@ struct IOSUnlockedWorkspace: View {
             IOSHiddenItemsView(
                 session: session,
                 store: store,
+                commandCoordinator: commandCoordinator,
                 accountID: account.id,
                 scope: scope,
                 includeArchivedSection: false,
                 clipboardLifetime: clipboardLifetime,
-                folders: vaultListModel.folders,
-                showUsername: settingsModel.showUsernamesInList
+                showUsername: settingsModel.showUsernamesInList,
+                detailReloadToken: detailReloadToken,
+                onPresentEdit: { editPresentation = $0 }
             )
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -125,7 +130,7 @@ struct IOSUnlockedWorkspace: View {
                         store: store,
                         accountID: account.id,
                         clipboardLifetime: clipboardLifetime,
-                        onAddCodeLogin: { codesEditPresentation = .create(type: .login, folderID: nil) }
+                        onAddCodeLogin: { editPresentation = .create(type: .login, folderID: nil) }
                     )
                     .toolbar {
                         ToolbarItem(placement: .topBarTrailing) { IOSSettingsGearButton { isShowingSettings = true } }
@@ -153,7 +158,9 @@ struct IOSUnlockedWorkspace: View {
                     searchModel: searchListModel,
                     vaultListModel: vaultListModel,
                     commandCoordinator: commandCoordinator,
+                    detailReloadToken: detailReloadToken,
                     isSearchPresented: $isSearchPresented,
+                    onPresentEdit: { editPresentation = $0 },
                     onOpenSettings: { isShowingSettings = true },
                     onActivity: { root.recordUserActivity() }
                 )
@@ -214,7 +221,7 @@ struct IOSUnlockedWorkspace: View {
                     toastCoordinator.show(message: toast)
                 }
                 commandCoordinator.onOpenEditDraft = { draft, repromptPassword in
-                    codesEditPresentation = .edit(draft, repromptPassword: repromptPassword)
+                    editPresentation = .edit(draft, repromptPassword: repromptPassword)
                 }
                 commandCoordinator.onItemsMutated = {
                     if let selectedID = vaultListModel.selectedCipherID, store.summary(for: selectedID) == nil {
@@ -251,18 +258,19 @@ struct IOSUnlockedWorkspace: View {
                     break
                 }
             }
-            .sheet(item: $codesEditPresentation) { presentation in
+            .sheet(item: $editPresentation) { presentation in
                 IOSItemEditHost(
                     session: session,
                     accountID: account.id,
                     folders: vaultListModel.folders,
                     presentation: presentation,
                     onSaved: { saved in
-                        codesEditPresentation = nil
+                        editPresentation = nil
                         vaultListModel.selectedCipherID = saved.id
+                        detailReloadToken &+= 1
                         Task { await store.refreshVaultProjections() }
                     },
-                    onCancel: { codesEditPresentation = nil }
+                    onCancel: { editPresentation = nil }
                 )
                 .presentationSizing(.form)
             }
@@ -316,7 +324,7 @@ struct IOSUnlockedWorkspace: View {
             newItem: {
                 root.recordUserActivity()
                 let defaults = NewItemDefaults.resolve(from: vaultListModel)
-                codesEditPresentation = .create(type: defaults.type, folderID: defaults.folderID)
+                editPresentation = .create(type: defaults.type, folderID: defaults.folderID)
             },
             newFolder: {
                 root.recordUserActivity()

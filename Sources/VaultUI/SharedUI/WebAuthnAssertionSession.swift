@@ -128,4 +128,35 @@ public final class WebAuthnTwoFactorAssertionSession: NSObject,
             ? ASAuthorizationSecurityKeyPublicKeyCredentialDescriptor.Transport.allSupported
             : mapped
     }
+
+    /// Runs a cancellable WebAuthn 2FA assertion session against `anchorProvider`, invoking
+    /// `onSessionChanged` so host bridges retain the live session and can cancel it on teardown.
+    public static func perform(
+        challenge: WebAuthnTwoFactorChallenge,
+        anchorProvider: @escaping @MainActor () -> ASPresentationAnchor?,
+        onSessionChanged: @escaping @MainActor (WebAuthnTwoFactorAssertionSession?) -> Void
+    ) async throws -> String? {
+        onSessionChanged(nil)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                do {
+                    let session = try WebAuthnTwoFactorAssertionSession(
+                        challenge: challenge,
+                        anchorProvider: anchorProvider
+                    ) { result in
+                        onSessionChanged(nil)
+                        continuation.resume(with: result)
+                    }
+                    onSessionChanged(session)
+                    session.start()
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in
+                onSessionChanged(nil)
+            }
+        }
+    }
 }

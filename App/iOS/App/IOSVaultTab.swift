@@ -36,8 +36,10 @@ struct IOSVaultTab: View {
     var forcedVerbatimTitle: String? = nil
     var pendingCompactHiddenRoute: Binding<VaultScope?> = .constant(nil)
     var editCommandTrigger: Int = 0
+    let detailReloadToken: Int
     var deletedFolderID: String? = nil
     var permanentlyDeletedCipherIDs: Set<String> = []
+    let onPresentEdit: (IOSEditPresentation) -> Void
     let onOpenSettings: () -> Void
     let onActivity: () -> Void
 
@@ -50,18 +52,10 @@ struct IOSVaultTab: View {
     @Namespace private var pinnedZoomNamespace
     @State private var navigationPath: [IOSVaultRoute] = []
     @State private var hasExplicitSelection = false
-    @State private var editPresentation: IOSEditPresentation?
     @State private var trashHapticTrigger = 0
     @State private var chipHapticTrigger = 0
-    @State private var detailReloadToken = 0
 
-    private static let creatableTypes: [(type: CipherType, title: LocalizedStringKey, symbol: String)] = [
-        (.login, "Login", "key.fill"),
-        (.card, "Card", "creditcard.fill"),
-        (.identity, "Identity", "person.text.rectangle.fill"),
-        (.secureNote, "Secure Note", "note.text"),
-        (.sshKey, "SSH Key", "terminal.fill"),
-    ]
+    private static let creatableTypes: [CipherType] = [.login, .card, .identity, .secureNote, .sshKey]
 
     private var usesPadSplitLayout: Bool {
         horizontalSizeClass == .regular && !dynamicTypeSize.isAccessibilitySize
@@ -150,22 +144,6 @@ struct IOSVaultTab: View {
                 break
             }
         }
-        .sheet(item: $editPresentation) { presentation in
-            IOSItemEditHost(
-                session: session,
-                accountID: account.id,
-                folders: vaultListModel.folders,
-                presentation: presentation,
-                onSaved: { saved in
-                    editPresentation = nil
-                    vaultListModel.selectedCipherID = saved.id
-                    detailReloadToken &+= 1
-                    Task { await store.refreshVaultProjections() }
-                },
-                onCancel: { editPresentation = nil }
-            )
-            .presentationSizing(.form)
-        }
         .onChange(of: deletedFolderID) { _, removedID in
             guard let removedID else { return }
             navigationPath.removeAll { if case .folder(let id) = $0 { return id == removedID }; return false }
@@ -193,14 +171,12 @@ struct IOSVaultTab: View {
 
         case .folder(let folderID):
             IOSFolderDetailView(
-                session: session,
                 store: store,
-                account: account,
                 folderID: folderID,
                 settingsModel: settingsModel,
                 vaultListModel: vaultListModel,
                 onCopyPassword: { copyPasswordFromList(summary: $0) },
-                onNewItemInFolder: { editPresentation = .create(type: .login, folderID: folderID) },
+                onNewItemInFolder: { onPresentEdit(.create(type: .login, folderID: folderID)) },
                 onRenameFolder: { commandCoordinator.beginRenameFolder($0) },
                 onDeleteFolder: { folder in
                     commandCoordinator.beginDeleteFolder(folder)
@@ -220,12 +196,14 @@ struct IOSVaultTab: View {
         IOSHiddenItemsView(
             session: session,
             store: store,
+            commandCoordinator: commandCoordinator,
             accountID: account.id,
             scope: scope,
             includeArchivedSection: includeArchivedSection,
             clipboardLifetime: settingsModel.clipboardLifetime.timeInterval,
-            folders: vaultListModel.folders,
             showUsername: settingsModel.showUsernamesInList,
+            detailReloadToken: detailReloadToken,
+            onPresentEdit: onPresentEdit,
             onSelectCipher: { cipherID in
                 vaultListModel.selectedCipherID = cipherID
                 hasExplicitSelection = true
@@ -243,7 +221,7 @@ struct IOSVaultTab: View {
             folders: vaultListModel.folders,
             reloadToken: detailReloadToken,
             editCommandTrigger: editCommandTrigger,
-            onEdit: { editPresentation = .edit($0, repromptPassword: $1) },
+            onEdit: { onPresentEdit(.edit($0, repromptPassword: $1)) },
             onTrash: {
                 trashHapticTrigger &+= 1
                 if popOnMutate && !navigationPath.isEmpty { navigationPath.removeLast() }
@@ -344,11 +322,9 @@ struct IOSVaultTab: View {
                 } else {
                     Menu {
                         Picker("Sort By", selection: $vaultListModel.sortOrder) {
-                            Text("Name (A–Z)").tag(VaultSortOrder.nameAscending)
-                            Text("Name (Z–A)").tag(VaultSortOrder.nameDescending)
-                            Text("Recently Used").tag(VaultSortOrder.recentlyUsed)
-                            Text("Modified Date").tag(VaultSortOrder.recentlyModified)
-                            Text("Created Date").tag(VaultSortOrder.recentlyCreated)
+                            ForEach(VaultSortOrder.allCases, id: \.self) { order in
+                                Text(order.displayTitleKey).tag(order)
+                            }
                         }
                         Divider()
                         if !vaultListModel.items.isEmpty {
@@ -381,9 +357,9 @@ struct IOSVaultTab: View {
                         .disabled(vaultListModel.isMutating)
                 } else {
                     Menu {
-                        ForEach(Self.creatableTypes, id: \.type) { entry in
-                            Button { editPresentation = makeCreatePresentation(type: entry.type) } label: {
-                                Label(entry.title, systemImage: entry.symbol)
+                        ForEach(Self.creatableTypes, id: \.self) { cipherType in
+                            Button { onPresentEdit(makeCreatePresentation(type: cipherType)) } label: {
+                                Label(cipherType.localizationKey, systemImage: cipherType.symbolName)
                             }
                         }
                     } label: { Image(systemName: "plus") }
@@ -452,7 +428,7 @@ struct IOSVaultTab: View {
         }
 
         Section {
-            if (vaultListModel.isLoading || store.isSyncing) && vaultListModel.items.isEmpty {
+            if store.isSyncing && vaultListModel.items.isEmpty {
                 ProgressView().frame(maxWidth: .infinity)
             } else if vaultListModel.items.isEmpty {
                 ContentUnavailableView(
@@ -531,7 +507,7 @@ struct IOSVaultTab: View {
                     }
                 }
                 .contextMenu {
-                    Button { editPresentation = .create(type: .login, folderID: folder.id) } label: {
+                    Button { onPresentEdit(.create(type: .login, folderID: folder.id)) } label: {
                         Label("New Item in Folder", systemImage: "plus")
                     }
                     Button { commandCoordinator.beginRenameFolder(folder) } label: {

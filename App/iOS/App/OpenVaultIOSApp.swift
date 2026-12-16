@@ -318,22 +318,10 @@ private struct IOSSessionRouterView: View {
         @Bindable var settings = settingsModel
         return NavigationStack {
             Form {
-                Section {
-                    TextField("Identity URL", text: $settings.customIdentityURL, prompt: Text("Identity URL (Optional)"))
-                        .textContentType(.URL)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                        .keyboardType(.URL)
-                    TextField("API URL", text: $settings.customAPIURL, prompt: Text("API URL (Optional)"))
-                        .textContentType(.URL)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                        .keyboardType(.URL)
-                } header: {
-                    Text("Custom Server Endpoints")
-                } footer: {
-                    Text("Optional overrides for split-host Bitwarden or self-hosted deployments. Leave blank to derive endpoints from the server URL.")
-                }
+                CustomServerEndpointsSection(
+                    identityURL: $settings.customIdentityURL,
+                    apiURL: $settings.customAPIURL
+                )
             }
             .formStyle(.grouped)
             .navigationTitle("Settings")

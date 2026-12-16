@@ -18,19 +18,12 @@ final class IOSPlatformBridge: PlatformBridge {
     let supportsSystemAutoFill: Bool = true
     var contentGenerationProvider: (() -> UUID)?
 
-    private static let importAllowedContentTypes: [UTType] = [
-        .json,
-        .commaSeparatedText,
-        .zip,
-        .data,
-        .item,
-    ]
-    private static let sendAllowedContentTypes: [UTType] = [.item, .data]
+    private static let attachmentAllowedContentTypes: [UTType] = [.item, .data]
     private let clipboard: IOSClipboard
     private var activePickerSession: DocumentPickerSession?
     private var activeWebAuthnSession: WebAuthnTwoFactorAssertionSession?
     private weak var activeQRScanner: IOSQRCodeScannerViewController?
-    private var trackedStagedSendFileURLs: Set<URL> = []
+    private var trackedStagedAttachmentURLs: Set<URL> = []
 
     var supportsCameraQRScanning: Bool {
         AVCaptureDevice.default(for: .video) != nil
@@ -100,7 +93,7 @@ final class IOSPlatformBridge: PlatformBridge {
 
         let pickedURLs: [URL]? = await withCheckedContinuation { continuation in
             let picker = UIDocumentPickerViewController(
-                forOpeningContentTypes: Self.sendAllowedContentTypes,
+                forOpeningContentTypes: Self.attachmentAllowedContentTypes,
                 asCopy: false
             )
             picker.allowsMultipleSelection = false
@@ -116,23 +109,23 @@ final class IOSPlatformBridge: PlatformBridge {
             return nil
         }
 
-        let stagedURL = try Self.stageSecurityScopedSendFile(from: sourceURL)
-        trackedStagedSendFileURLs.insert(stagedURL.standardizedFileURL)
+        let stagedURL = try Self.stageSecurityScopedAttachmentFile(from: sourceURL)
+        trackedStagedAttachmentURLs.insert(stagedURL.standardizedFileURL)
         return stagedURL
     }
 
-    /// Deletes a staged Send file (and its per-upload UUID directory under `tmp/openvault-send-staging/`),
-    /// or cleans up all staged Send files tracked by this bridge when `url` is `nil`.
+    /// Deletes a staged attachment file (and its per-upload UUID directory),
+    /// or cleans up all staged attachment files tracked by this bridge when `url` is `nil`.
     func cleanupStagedAttachmentFile(at url: URL?) {
         if let url {
             let standardized = url.standardizedFileURL
-            trackedStagedSendFileURLs.remove(standardized)
-            Self.removeStagedSendFile(at: standardized)
+            trackedStagedAttachmentURLs.remove(standardized)
+            Self.removeStagedAttachmentFile(at: standardized)
         } else {
-            let urls = trackedStagedSendFileURLs
-            trackedStagedSendFileURLs.removeAll()
+            let urls = trackedStagedAttachmentURLs
+            trackedStagedAttachmentURLs.removeAll()
             for stagedURL in urls {
-                Self.removeStagedSendFile(at: stagedURL)
+                Self.removeStagedAttachmentFile(at: stagedURL)
             }
         }
     }
@@ -283,31 +276,14 @@ final class IOSPlatformBridge: PlatformBridge {
     func performWebAuthnTwoFactorAssertion(
         _ challenge: WebAuthnTwoFactorChallenge
     ) async throws -> String? {
-        activeWebAuthnSession?.cancel()
-        activeWebAuthnSession = nil
-
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                do {
-                    let session = try WebAuthnTwoFactorAssertionSession(
-                        challenge: challenge,
-                        anchorProvider: { Self.activeWindow() }
-                    ) { [weak self] result in
-                        self?.activeWebAuthnSession = nil
-                        continuation.resume(with: result)
-                    }
-                    self.activeWebAuthnSession = session
-                    session.start()
-                } catch {
-                    continuation.resume(throwing: error)
-                }
+        try await WebAuthnTwoFactorAssertionSession.perform(
+            challenge: challenge,
+            anchorProvider: { Self.activeWindow() },
+            onSessionChanged: { [weak self] session in
+                if session == nil { self?.activeWebAuthnSession?.cancel() }
+                self?.activeWebAuthnSession = session
             }
-        } onCancel: {
-            Task { @MainActor [weak self] in
-                self?.activeWebAuthnSession?.cancel()
-                self?.activeWebAuthnSession = nil
-            }
-        }
+        )
     }
 
     // MARK: - Private Helpers
@@ -371,8 +347,8 @@ final class IOSPlatformBridge: PlatformBridge {
     }
 
     /// Copies a security-scoped document picker URL into an app-private temporary directory
-    /// with `FileProtectionType.complete` so `VaultSession.createSend` can safely stream it.
-    private static func stageSecurityScopedSendFile(from sourceURL: URL) throws -> URL {
+    /// with `FileProtectionType.complete` so `VaultSession.uploadAttachment` can safely stream it.
+    private static func stageSecurityScopedAttachmentFile(from sourceURL: URL) throws -> URL {
         let accessed = sourceURL.startAccessingSecurityScopedResource()
         defer {
             if accessed {
@@ -381,7 +357,7 @@ final class IOSPlatformBridge: PlatformBridge {
         }
 
         let stagingDirectory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("openvault-send-staging", isDirectory: true)
+            .appendingPathComponent("openvault-attachment-staging", isDirectory: true)
             .appendingPathComponent(UUID().uuidString.lowercased(), isDirectory: true)
 
         try FileManager.default.createDirectory(
@@ -393,7 +369,7 @@ final class IOSPlatformBridge: PlatformBridge {
             ]
         )
 
-        let fileName = sourceURL.lastPathComponent.isEmpty ? "send-upload" : sourceURL.lastPathComponent
+        let fileName = sourceURL.lastPathComponent.isEmpty ? "attachment-upload" : sourceURL.lastPathComponent
         let destinationURL = stagingDirectory.appendingPathComponent(fileName, isDirectory: false)
         try FileManager.default.copyItem(at: sourceURL, to: destinationURL)
         try? FileManager.default.setAttributes(
@@ -403,9 +379,9 @@ final class IOSPlatformBridge: PlatformBridge {
         return destinationURL
     }
 
-    private static func removeStagedSendFile(at fileURL: URL) {
+    private static func removeStagedAttachmentFile(at fileURL: URL) {
         let stagingRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent("openvault-send-staging", isDirectory: true)
+            .appendingPathComponent("openvault-attachment-staging", isDirectory: true)
             .standardizedFileURL
         let standardized = fileURL.standardizedFileURL
         guard standardized.path.hasPrefix(stagingRoot.path + "/") else { return }

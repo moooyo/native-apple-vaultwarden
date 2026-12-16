@@ -374,18 +374,10 @@ private struct MacSettingsHostView: View {
     private var signedOutSettingsForm: some View {
         @Bindable var settings = appState.settingsModel
         return Form {
-            Section {
-                TextField("Identity URL", text: $settings.customIdentityURL, prompt: Text("Identity URL (Optional)"))
-                    .textContentType(.URL)
-                    .autocorrectionDisabled()
-                TextField("API URL", text: $settings.customAPIURL, prompt: Text("API URL (Optional)"))
-                    .textContentType(.URL)
-                    .autocorrectionDisabled()
-            } header: {
-                Text("Custom Server Endpoints")
-            } footer: {
-                Text("Optional overrides for split-host Bitwarden or self-hosted deployments. Leave blank to derive endpoints from the server URL.")
-            }
+            CustomServerEndpointsSection(
+                identityURL: $settings.customIdentityURL,
+                apiURL: $settings.customAPIURL
+            )
 
             Section("Display") {
                 Picker("Language", selection: $settings.language) {
