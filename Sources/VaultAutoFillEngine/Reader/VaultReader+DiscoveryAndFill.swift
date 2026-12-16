@@ -1,5 +1,6 @@
 import Foundation
 import VaultPrimitives
+import VaultStorage
 
 extension VaultReader {
     // MARK: - Candidate Discovery & Search
@@ -15,7 +16,7 @@ extension VaultReader {
         forDomains domains: [String],
         kind: CredentialCandidateKind? = nil
     ) async throws -> [CredentialCandidate] {
-        let (accountID, snapshot) = try await requireActiveSession()
+        let (accountID, keys) = try await requireActiveSession()
         let equivalentMatcher = equivalentDomainMatcher()
 
         var normalizedQueries: [(raw: String, normalized: NormalizedDomain, rpID: String?)] = []
@@ -33,31 +34,36 @@ extension VaultReader {
         }
         guard !normalizedQueries.isEmpty else { return [] }
 
-        let recentIDs = await snapshot.recentLoginRecords(limit: Self.recentLookupLimit).map(\.id)
-        let recentRankByCipher = Dictionary(uniqueKeysWithValues: recentIDs.enumerated().map { ($1, $0) })
+        let recentRankByCipher = recentRankByCipherID()
 
-        // Collect candidate display records from in-memory OVS2 indexes.
+        // O(1) SQLite HMAC-token JOIN lookups — zero full-vault scan!
         var candidateRecordsByID: [String: AutoFillDisplayRecord] = [:]
-        for query in normalizedQueries {
-            let eqDomains = equivalentMatcher.equivalentDomains(for: query.normalized.registrableDomain)
-            for domain in eqDomains {
-                for rec in await snapshot.records(forBaseDomain: domain) {
+        do {
+            for query in normalizedQueries {
+                let eqDomains = equivalentMatcher.equivalentDomains(for: query.normalized.registrableDomain)
+                for domain in eqDomains {
+                    let hash = AutoFillDisplayIndex.tokenHash(kind: .baseDomain, string: domain, keys: keys)
+                    for rec in try await lookupDisplayRecords(accountID: accountID, tokenKind: .baseDomain, tokenHash: hash, keys: keys) {
+                        candidateRecordsByID[rec.id] = rec
+                    }
+                }
+                let hostHash = AutoFillDisplayIndex.tokenHash(kind: .host, string: query.normalized.host, keys: keys)
+                for rec in try await lookupDisplayRecords(accountID: accountID, tokenKind: .host, tokenHash: hostHash, keys: keys) {
                     candidateRecordsByID[rec.id] = rec
                 }
-            }
-            for rec in await snapshot.records(forHost: query.normalized.host) {
-                candidateRecordsByID[rec.id] = rec
-            }
-            if let rpID = query.rpID {
-                for rec in await snapshot.records(forRPID: rpID) {
-                    candidateRecordsByID[rec.id] = rec
+                if let rpID = query.rpID {
+                    let rpHash = AutoFillDisplayIndex.tokenHash(kind: .rpID, string: rpID, keys: keys)
+                    for rec in try await lookupDisplayRecords(accountID: accountID, tokenKind: .rpID, tokenHash: rpHash, keys: keys) {
+                        candidateRecordsByID[rec.id] = rec
+                    }
                 }
             }
-        }
-        for rule in await snapshot.allSpecialURIRules() {
-            if let rec = await snapshot.record(at: rule.recordIndex) {
+            let specialHash = AutoFillDisplayIndex.specialURIRuleTokenHash(keys: keys)
+            for rec in try await lookupDisplayRecords(accountID: accountID, tokenKind: .specialURIRule, tokenHash: specialHash, keys: keys) {
                 candidateRecordsByID[rec.id] = rec
             }
+        } catch {
+            throw Self.mapStorageError(error)
         }
 
         var ranked: [RankedCandidate] = []
@@ -66,8 +72,8 @@ extension VaultReader {
         for display in candidateRecordsByID.values where display.type == CipherType.login.rawValue {
             let recentRank = recentRankByCipher[display.id]
             let isRecent = recentRank != nil
+            let isOfflinePending = display.id.hasPrefix("offline-")
 
-            // Password / TOTP candidates via Bitwarden 5-mode URI matcher.
             if kind == nil || kind == .password || kind == .oneTimeCode {
                 var bestMatch: URIMatchResult?
                 let decryptedURIs = Self.decryptedURIs(from: display)
@@ -105,11 +111,12 @@ extension VaultReader {
                                     username: display.username,
                                     domain: bestMatch.host,
                                     hasTOTP: display.hasTOTP,
-                                    recentlyUsed: isRecent,
+                                    isPendingHandoff: isOfflinePending,
+                                    recentlyUsed: isRecent || isOfflinePending,
                                     isExactDomainMatch: bestMatch.isExactHost
                                 ),
                                 isExactMatch: bestMatch.isExactHost,
-                                recentRank: recentRank
+                                recentRank: isOfflinePending ? 0 : recentRank
                             )
                         )
                     }
@@ -132,18 +139,18 @@ extension VaultReader {
                                     username: display.username,
                                     domain: bestMatch.host,
                                     hasTOTP: true,
-                                    recentlyUsed: isRecent,
+                                    isPendingHandoff: isOfflinePending,
+                                    recentlyUsed: isRecent || isOfflinePending,
                                     isExactDomainMatch: bestMatch.isExactHost
                                 ),
                                 isExactMatch: bestMatch.isExactHost,
-                                recentRank: recentRank
+                                recentRank: isOfflinePending ? 0 : recentRank
                             )
                         )
                     }
                 }
             }
 
-            // Passkey candidates via strict RP ID match.
             if kind == nil || kind == .passkey {
                 let queriedRPIDs = Set(normalizedQueries.compactMap(\.rpID))
                 for pk in display.passkeys where queriedRPIDs.contains(pk.rpID) {
@@ -170,18 +177,19 @@ extension VaultReader {
                                 rpID: pk.rpID,
                                 credentialID: pk.credentialID,
                                 hasTOTP: display.hasTOTP,
-                                recentlyUsed: isRecent,
+                                isPendingHandoff: isOfflinePending,
+                                recentlyUsed: isRecent || isOfflinePending,
                                 isExactDomainMatch: true
                             ),
                             isExactMatch: true,
-                            recentRank: recentRank
+                            recentRank: isOfflinePending ? 0 : recentRank
                         )
                     )
                 }
             }
         }
 
-        // Merge un-drained inbox confirmed passwords and staged passkeys.
+        // Merge un-drained non-UI background AutoFill events (conditional passkeys / confirmed saves).
         let pending = (try? await cachedPendingInboxSnapshot(accountID: accountID)) ?? AutoFillInboxSnapshot()
 
         if kind == nil || kind == .password {
@@ -278,33 +286,26 @@ extension VaultReader {
         kind: CredentialCandidateKind? = nil,
         limit: Int = 50
     ) async throws -> [CredentialCandidate] {
-        let (accountID, snapshot) = try await requireActiveSession()
+        let (accountID, keys) = try await requireActiveSession()
         let boundedLimit = min(max(limit, 0), Self.maximumSearchLimit)
         guard boundedLimit > 0 else { return [] }
 
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let loweredQuery = trimmed.isEmpty ? nil : trimmed.lowercased()
+        let recentRankByCipher = recentRankByCipherID()
 
-        let recentIDs = await snapshot.recentLoginRecords(limit: Self.recentLookupLimit).map(\.id)
-        let recentRankByCipher = Dictionary(uniqueKeysWithValues: recentIDs.enumerated().map { ($1, $0) })
+        let requiredMask: Int = switch kind {
+        case .password: AutoFillDisplayKindFlags.password
+        case .oneTimeCode: AutoFillDisplayKindFlags.totp
+        case .passkey: AutoFillDisplayKindFlags.passkey
+        case nil: AutoFillDisplayKindFlags.password | AutoFillDisplayKindFlags.totp | AutoFillDisplayKindFlags.passkey
+        }
 
         let sourceRecords: [AutoFillDisplayRecord]
-        if loweredQuery == nil {
-            let recents = await snapshot.recentLoginRecords(limit: boundedLimit)
-            if recents.count >= boundedLimit {
-                sourceRecords = recents
-            } else {
-                var seen = Set(recents.map(\.id))
-                var combined = recents
-                for rec in await snapshot.allRecords() where rec.type == CipherType.login.rawValue {
-                    if seen.insert(rec.id).inserted {
-                        combined.append(rec)
-                    }
-                }
-                sourceRecords = combined
-            }
-        } else {
-            sourceRecords = await snapshot.allRecords()
+        do {
+            sourceRecords = try await allDisplayRecords(accountID: accountID, requiredKindMask: requiredMask, keys: keys)
+        } catch {
+            throw Self.mapStorageError(error)
         }
 
         var ranked: [RankedCandidate] = []
@@ -323,7 +324,8 @@ extension VaultReader {
             }
 
             let recentRank = recentRankByCipher[display.id]
-            let isRecent = recentRank != nil
+            let isOfflinePending = display.id.hasPrefix("offline-")
+            let isRecent = recentRank != nil || isOfflinePending
             let primaryDomain = display.domains.first
             let exact = loweredQuery.map { q in
                 display.title.lowercased() == q || display.domains.contains { $0.lowercased() == q }
@@ -341,11 +343,12 @@ extension VaultReader {
                             username: display.username,
                             domain: primaryDomain,
                             hasTOTP: display.hasTOTP,
+                            isPendingHandoff: isOfflinePending,
                             recentlyUsed: isRecent,
                             isExactDomainMatch: exact
                         ),
                         isExactMatch: exact,
-                        recentRank: recentRank
+                        recentRank: isOfflinePending ? 0 : recentRank
                     )
                 )
             }
@@ -362,11 +365,12 @@ extension VaultReader {
                             username: display.username,
                             domain: primaryDomain,
                             hasTOTP: true,
+                            isPendingHandoff: isOfflinePending,
                             recentlyUsed: isRecent,
                             isExactDomainMatch: exact
                         ),
                         isExactMatch: exact,
-                        recentRank: recentRank
+                        recentRank: isOfflinePending ? 0 : recentRank
                     )
                 )
             }
@@ -388,11 +392,12 @@ extension VaultReader {
                                 rpID: pk.rpID,
                                 credentialID: pk.credentialID,
                                 hasTOTP: display.hasTOTP,
+                                isPendingHandoff: isOfflinePending,
                                 recentlyUsed: isRecent,
                                 isExactDomainMatch: exact
                             ),
                             isExactMatch: exact,
-                            recentRank: recentRank
+                            recentRank: isOfflinePending ? 0 : recentRank
                         )
                     )
                 }
@@ -457,7 +462,7 @@ extension VaultReader {
         includeTOTP: Bool = false,
         at date: Date = Date()
     ) async throws -> FilledPasswordCredential {
-        let (accountID, snapshot) = try await requireActiveSession()
+        let (accountID, keys) = try await requireActiveSession()
         guard let rawCipherID = CredentialRecordIdentifier.decode(
             recordIdentifier,
             expectedAccountID: accountID
@@ -472,7 +477,7 @@ extension VaultReader {
             user: user
         ) {
             if let targetID = staged.targetCipherID,
-               let existingDisplay = await snapshot.record(forCipherID: targetID),
+               let existingDisplay = try? await openDisplayRecord(cipherID: targetID, accountID: accountID, keys: keys),
                existingDisplay.reprompt != 0 {
                 throw VaultReaderError.repromptRequired
             }
@@ -490,7 +495,7 @@ extension VaultReader {
             )
         }
 
-        let (row, detail) = try await loadActiveLoginDetail(cipherID: rawCipherID, accountID: accountID)
+        let (cipher, detail) = try await loadActiveLoginDetail(cipherID: rawCipherID, accountID: accountID)
         guard let login = detail.login else { throw VaultReaderError.notFound }
         guard Self.liveLoginMatchesRecord(
             detail: detail,
@@ -502,17 +507,17 @@ extension VaultReader {
             throw VaultReaderError.invalidRecordIdentifier
         }
 
-        return try makeFilledPassword(cipherID: row.id, login: login, includeTOTP: includeTOTP, at: date)
+        return try makeFilledPassword(cipherID: cipher.id, login: login, includeTOTP: includeTOTP, at: date)
     }
 
     public func editablePasswordCandidates(
         forDomain domain: String
     ) async throws -> [CredentialCandidate] {
-        let (_, snapshot) = try await requireActiveSession()
+        let (accountID, keys) = try await requireActiveSession()
         let allMatches = try await candidates(forDomain: domain, kind: .password)
         var result: [CredentialCandidate] = []
         for candidate in allMatches where !candidate.isPendingHandoff {
-            if let display = await snapshot.record(forCipherID: candidate.cipherID),
+            if let display = try? await openDisplayRecord(cipherID: candidate.cipherID, accountID: accountID, keys: keys),
                display.reprompt == 0 {
                 result.append(candidate)
             }
@@ -525,7 +530,7 @@ extension VaultReader {
         includeTOTP: Bool = false,
         at date: Date = Date()
     ) async throws -> FilledPasswordCredential {
-        let (accountID, snapshot) = try await requireActiveSession()
+        let (accountID, keys) = try await requireActiveSession()
 
         if let staged = await matchingConfirmedPasswordSave(
             accountID: accountID,
@@ -534,7 +539,7 @@ extension VaultReader {
             user: nil
         ) {
             if let targetID = staged.targetCipherID,
-               let existingDisplay = await snapshot.record(forCipherID: targetID),
+               let existingDisplay = try? await openDisplayRecord(cipherID: targetID, accountID: accountID, keys: keys),
                existingDisplay.reprompt != 0 {
                 throw VaultReaderError.repromptRequired
             }
@@ -552,9 +557,9 @@ extension VaultReader {
             )
         }
 
-        let (row, detail) = try await loadActiveLoginDetail(cipherID: cipherID, accountID: accountID)
+        let (cipher, detail) = try await loadActiveLoginDetail(cipherID: cipherID, accountID: accountID)
         guard let login = detail.login else { throw VaultReaderError.notFound }
-        return try makeFilledPassword(cipherID: row.id, login: login, includeTOTP: includeTOTP, at: date)
+        return try makeFilledPassword(cipherID: cipher.id, login: login, includeTOTP: includeTOTP, at: date)
     }
 
     public func fillOneTimeCode(
@@ -571,7 +576,7 @@ extension VaultReader {
             throw VaultReaderError.invalidRecordIdentifier
         }
 
-        let (row, detail) = try await loadActiveLoginDetail(cipherID: rawCipherID, accountID: accountID)
+        let (cipher, detail) = try await loadActiveLoginDetail(cipherID: rawCipherID, accountID: accountID)
         guard let login = detail.login else { throw VaultReaderError.notFound }
         guard Self.liveLoginMatchesRecord(
             detail: detail,
@@ -583,7 +588,7 @@ extension VaultReader {
             throw VaultReaderError.invalidRecordIdentifier
         }
 
-        return try makeFilledOneTimeCode(cipherID: row.id, login: login, at: date)
+        return try makeFilledOneTimeCode(cipherID: cipher.id, login: login, at: date)
     }
 
     public func fillOneTimeCode(
@@ -591,9 +596,9 @@ extension VaultReader {
         at date: Date = Date()
     ) async throws -> FilledOneTimeCodeCredential {
         let (accountID, _) = try await requireActiveSession()
-        let (row, detail) = try await loadActiveLoginDetail(cipherID: cipherID, accountID: accountID)
+        let (cipher, detail) = try await loadActiveLoginDetail(cipherID: cipherID, accountID: accountID)
         guard let login = detail.login else { throw VaultReaderError.notFound }
-        return try makeFilledOneTimeCode(cipherID: row.id, login: login, at: date)
+        return try makeFilledOneTimeCode(cipherID: cipher.id, login: login, at: date)
     }
 
     // MARK: - Internal Helpers
@@ -630,35 +635,39 @@ extension VaultReader {
         }
     }
 
+    /// O(1) single-row SQLite fetch and JIT decryption for a single login cipher.
     func loadActiveLoginDetail(
         cipherID: String,
         accountID: String
-    ) async throws -> (AutoFillSnapshotCipher, PlaintextCipher) {
-        let (_, snapshot) = try await requireActiveSession()
-        let row: AutoFillSnapshotCipher?
+    ) async throws -> (CipherResponse, PlaintextCipher) {
+        let cipher: CipherResponse?
         do {
-            row = try await snapshot.loadCipher(id: cipherID)
+            cipher = try await store.cipher(accountID: accountID, id: cipherID)
         } catch {
             throw Self.mapStorageError(error)
         }
-        guard let row, row.type == CipherType.login.rawValue else {
+        guard let cipher,
+              cipher.organizationId == nil,
+              cipher.deletedDate == nil,
+              cipher.archivedDate == nil,
+              cipher.type == .login else {
             throw VaultReaderError.notFound
         }
-        if row.reprompt != 0 {
+        if cipher.reprompt != 0 {
             throw VaultReaderError.repromptRequired
-        }
-        guard let recordInput = row.toRecordInput(accountID: accountID) else {
-            throw VaultReaderError.invalidCredentialMaterial
         }
         let detail: PlaintextCipher
         do {
-            detail = try await keyring.decryptDetail(accountID: accountID, record: recordInput)
+            detail = try await keyring.decryptDetail(
+                accountID: accountID,
+                record: CipherRecordInput(accountID: accountID, response: cipher)
+            )
         } catch VaultKeyringError.locked {
             throw VaultReaderError.locked
         } catch {
             throw VaultReaderError.invalidCredentialMaterial
         }
-        return (row, detail)
+        return (cipher, detail)
     }
 
     func makeFilledPassword(
@@ -733,7 +742,6 @@ extension VaultReader {
     static func mapStorageError(_ error: Error) -> VaultReaderError {
         if let readerError = error as? VaultReaderError { return readerError }
         if case VaultKeyringError.locked = error { return .locked }
-        if case SecurityBridgeError.unsupportedSnapshotVersion = error { return .snapshotUpgradeRequired }
         if case SecurityBridgeError.notFound = error { return .notFound }
         return .storageError(LogRedaction.redact(String(describing: error)))
     }

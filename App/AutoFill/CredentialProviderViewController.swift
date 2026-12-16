@@ -467,7 +467,9 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         let code: ASExtensionError.Code
         if let readerError = error as? VaultReaderError {
             switch readerError {
-            case .biometricUnavailable, .leaseRevoked, .locked, .snapshotUpgradeRequired:
+            case .userCanceled:
+                code = .userCanceled
+            case .biometricUnavailable, .biometricInvalidated, .locked:
                 code = .userInteractionRequired
             case .notFound, .invalidRecordIdentifier:
                 code = .credentialIdentityNotFound

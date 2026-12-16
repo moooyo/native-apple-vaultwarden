@@ -158,8 +158,7 @@ final class AutoFillDirectFillCoordinator {
     private func resolveTargetAccountID(
         for _: any ASCredentialRequest
     ) async -> String? {
-        let accessState = await host.environment.makeAccessState()
-        return (try? await accessState.currentState())?.accountID
+        await host.environment.activeAccountID()
     }
 
     // MARK: - Credential Identity Store Publishing & Cleanup

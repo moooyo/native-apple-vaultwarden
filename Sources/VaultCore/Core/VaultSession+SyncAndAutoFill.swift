@@ -52,8 +52,7 @@ extension VaultSession {
 
     public func pendingHandoffStatus() async -> PendingAutoFillHandoffStatus {
         guard let accountID = await currentActiveAccountID(),
-              let inbox = eventInbox,
-              let snapshot = try? await inbox.inspectPendingSnapshot(accountID: accountID) else {
+              let snapshot = try? await eventStore.inspectPendingSnapshot(accountID: accountID) else {
             return PendingAutoFillHandoffStatus()
         }
         return PendingAutoFillHandoffStatus(
@@ -79,24 +78,26 @@ extension VaultSession {
             lastRevisionDate: syncMeta.syncState.lastRevisionDate,
             totalCiphers: totalCiphers,
             totalFolders: totalFolders,
-            autoFillAccessMode: localState.autoFillAccessMode,
-            autoFillSnapshotPublishedAt: localState.autoFillSnapshotPublishedAt,
+            autoFillIndexPublishedAt: localState.autoFillIndexPublishedAt,
             pendingHandoffs: pending,
             lastError: lastSyncErrorMessage
         )
     }
 
-    // MARK: - AutoFill Event Inbox Drain
+    // MARK: - AutoFill Event Outbox Drain
 
     /// Drains all staged AutoFill extension events (passkey registrations, monotonic signCount
-    /// updates, password saves, and password updates) for the active unlocked account.
+    /// updates, password saves, and credential updates) plus any AutoFill-enqueued cipher outbox
+    /// mutations for the active unlocked account.
     @discardableResult
     public func drainAutoFillInbox() async throws -> Int {
         if let active = inFlightInboxDrain {
             return try await active.value
         }
         let task = Task<Int, Error> {
-            try await self.performDrainAutoFillInbox()
+            let cipherDrained = (try? await self.drainOutbox()) ?? 0
+            let eventDrained = try await self.performDrainAutoFillInbox()
+            return cipherDrained + eventDrained
         }
         inFlightInboxDrain = task
         defer {
@@ -109,7 +110,7 @@ extension VaultSession {
 
     private func performDrainAutoFillInbox() async throws -> Int {
         let (account, expectedGen) = try await requireUnlockedAccount()
-        guard let inbox = eventInbox else { return 0 }
+        let inbox = eventStore
 
         let snapshot: AutoFillInboxSnapshot
         do {
@@ -381,7 +382,7 @@ extension VaultSession {
         return drainedCount
     }
 
-    // MARK: - Derived Projections (OVS2 Snapshot + OS AutoFill Identities + SSH Public Keys)
+    // MARK: - Derived Projections (SQLite Sealed Display Index + OS AutoFill Identities + SSH Public Keys)
 
     func refreshDerivedProjections(accountID: String, expectedGeneration: UInt64) async {
         guard generation == expectedGeneration, unlockedAccountID == accountID else { return }
@@ -398,43 +399,17 @@ extension VaultSession {
             $0.organizationId == nil && $0.deletedDate == nil && $0.archivedDate == nil
         }
 
-        // 2. Publish OVS2 AutoFill snapshot.
-        if let snapshotStore {
-            var snapshotCiphers: [AutoFillSnapshotCipher] = []
-            snapshotCiphers.reserveCapacity(activeCiphers.count)
-            for cipher in activeCiphers {
-                guard let payloadJSON = try? CipherPayload(from: cipher).encodedJSON() else { continue }
-                snapshotCiphers.append(
-                    AutoFillSnapshotCipher(
-                        id: cipher.id,
-                        type: cipher.type.rawValue,
-                        reprompt: cipher.reprompt,
-                        revisionDate: BitwardenJSON.formatISO8601Date(cipher.revisionDate),
-                        encName: cipher.name.stringValue,
-                        encNotes: cipher.notes?.stringValue,
-                        encBlob: payloadJSON,
-                        encCipherKey: cipher.key?.stringValue
-                    )
-                )
-            }
-
-            let recentIDs = localState.recentUse
-                .sorted { $0.value > $1.value }
-                .prefix(20)
-                .map(\.key)
-
-            let input = AutoFillSnapshotBuildInput(
-                accountID: accountID,
-                equivalentDomains: cache.equivalentDomains,
-                recentCipherIDs: Array(recentIDs),
-                ciphers: snapshotCiphers,
-                precomputedDisplays: cachedAutoFillDisplays,
-                publishedAt: Date()
-            )
-            if (try? await snapshotStore.publish(input, keyring: keyring)) != nil {
-                _ = try? await fileStore.mutateLocalState(accountID: accountID) { state in
-                    state.autoFillSnapshotPublishedAt = input.publishedAt
-                }
+        // 2. Publish per-row AES-256-GCM sealed `display_index` + HMAC lookup tokens into SQLite.
+        let publishedAt = Date()
+        if (try? await AutoFillDisplayIndex.publishAll(
+            accountID: accountID,
+            ciphers: Array(activeCiphers),
+            precomputedDisplays: cachedAutoFillDisplays,
+            store: fileStore,
+            keyring: keyring
+        )) != nil {
+            _ = try? await fileStore.mutateLocalState(accountID: accountID) { state in
+                state.autoFillIndexPublishedAt = publishedAt
             }
         }
 

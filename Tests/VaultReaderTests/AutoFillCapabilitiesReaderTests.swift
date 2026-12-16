@@ -3,14 +3,14 @@ import Testing
 import VaultPrimitives
 @testable import VaultAutoFillEngine
 
-@Suite("Architecture v4 Phase 3 — VaultReader Equivalent Domains, Multi-Account Unlock & Inbox Cache")
+@Suite("Hybrid AutoFill — Equivalent Domains & Multi-Account Isolation")
 struct AutoFillV3ReaderTests {
-    @Test("Equivalent domains from .ovsnap v3 match passwords across apple.com <-> icloud.com while keeping passkeys strict RP ID")
-    func equivalentDomainsEndToEndThroughSnapshotAndVaultReader() async throws {
+    @Test("Equivalent domains match passwords across apple.com <-> icloud.com while keeping passkeys strict RP ID")
+    func equivalentDomainsEndToEndThroughSQLiteAndVaultReader() async throws {
         let fixture = try await VaultReaderTestFixture()
         defer { Task { await fixture.cleanup() } }
 
-        try await fixture.snapshotBuilder.setEquivalentDomains([
+        try await fixture.builder.setEquivalentDomains([
             ["apple.com", "icloud.com"],
         ])
 
@@ -49,19 +49,15 @@ struct AutoFillV3ReaderTests {
             passkeys: [passkey]
         )
 
-        _ = try await fixture.publishLease(mode: .independentBiometric)
         _ = try await fixture.reader.unlockWithBiometrics(reason: "Equivalent domain test")
 
-        // Password discovery on icloud.com finds apple.com login via equivalentDomains metadata.
         let icloudPasswords = try await fixture.reader.candidates(forDomain: "icloud.com", kind: .password)
         #expect(icloudPasswords.count == 1)
         #expect(icloudPasswords[0].cipherID == "cipher-apple")
 
-        // Passkey discovery on icloud.com MUST NOT return apple.com's passkey (WebAuthn strict rpId).
         let icloudPasskeys = try await fixture.reader.candidates(forDomain: "icloud.com", kind: .passkey)
         #expect(icloudPasskeys.isEmpty)
 
-        // Passkey discovery on apple.com still finds it.
         let applePasskeys = try await fixture.reader.candidates(forDomain: "apple.com", kind: .passkey)
         #expect(applePasskeys.count == 1)
     }
@@ -79,7 +75,6 @@ struct AutoFillV3ReaderTests {
             uris: [PlaintextUri(uri: "https://work.example", match: .domain)]
         )
 
-        _ = try await fixture.publishLease(accountID: "acct-A", mode: .independentBiometric)
         let recIDA = CredentialRecordIdentifier.encode(accountID: "acct-A", cipherID: "cipher-a-1", kind: .password)
 
         let unlockedID = try await fixture.reader.unlockWithBiometrics(reason: "Fill Work Login", targetAccountID: "acct-A")
@@ -92,16 +87,22 @@ struct AutoFillV3ReaderTests {
         )
         #expect(filled.password == "WorkPassword!1")
 
-        // Switching active account to B rejects A's targetAccountID under single-active model.
+        // Switching active account in SQLite to B authorizes B and rejects A's recordIdentifier.
         let userKeyB = try SymmetricCryptoKey.random()
         defer { userKeyB.erase() }
         try await fixture.keychain.enableBiometricUnlock(userKey: userKeyB, accountID: "acct-B")
-        let builderB = try await SnapshotFixtureBuilder(accountID: "acct-B", userKey: userKeyB, snapshotStore: fixture.snapshotStore)
+        let builderB = try await SQLiteAutoFillFixtureBuilder(accountID: "acct-B", userKey: userKeyB, store: fixture.store)
         try await builderB.republish()
-        _ = try await fixture.publishLease(accountID: "acct-B", mode: .independentBiometric)
 
-        await #expect(throws: VaultReaderError.leaseRevoked) {
-            _ = try await fixture.reader.unlockWithBiometrics(reason: "Stale A", targetAccountID: "acct-A")
+        let unlockedB = try await fixture.reader.unlockWithBiometrics(reason: "Unlock B")
+        #expect(unlockedB == "acct-B")
+
+        await #expect(throws: VaultReaderError.invalidRecordIdentifier) {
+            _ = try await fixture.reader.fillPassword(
+                recordIdentifier: recIDA,
+                serviceIdentifier: "work.example",
+                user: "alice@work.example"
+            )
         }
     }
 }

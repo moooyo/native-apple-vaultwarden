@@ -1,17 +1,17 @@
 import Foundation
 
-/// Unified error surface for Keychain, Secure Enclave, local Touch ID wrapping,
-/// database key provisioning, AutoFill session leases, and passkey handoff operations.
+/// Unified error surface for Keychain, Secure Enclave biometric wrapping,
+/// and shared AutoFill handoff operations.
 public enum SecurityBridgeError: Error, Equatable, Sendable {
     case notFound
     case duplicate
     case userCanceled
     case authenticationFailed
     case passwordFallback
+    case biometricInvalidated
     case unavailable
     case invalidUserKey
     case invalidHandoffEnvelope
-    case unsupportedSnapshotVersion
     case storageUnavailable
     case unexpected(Int32)
 }
@@ -29,16 +29,16 @@ extension SecurityBridgeError: LocalizedError {
             return "Biometric authentication failed."
         case .passwordFallback:
             return "Fallback to master password was requested."
+        case .biometricInvalidated:
+            return "Biometric enrollment changed. Re-enable Touch ID or Face ID in OpenVault."
         case .unavailable:
             return "The requested security service is unavailable."
         case .invalidUserKey:
             return "The unwrapped user key is invalid."
         case .invalidHandoffEnvelope:
-            return "The passkey handoff payload or envelope is invalid."
-        case .unsupportedSnapshotVersion:
-            return "The AutoFill snapshot version is unsupported and must be republished by OpenVault."
+            return "The AutoFill handoff payload or envelope is invalid."
         case .storageUnavailable:
-            return "Shared secure handoff storage is unavailable."
+            return "Shared secure storage is unavailable."
         case .unexpected(let status):
             return "Unexpected Security framework status (\(status))."
         }

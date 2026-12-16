@@ -57,9 +57,8 @@ public actor VaultSession {
     public let keyring: VaultKeyring
     public let keychain: KeychainBridge
     public let sessionTokenStore: any SessionTokenStoring
-    public let autoFillAccessState: AutoFillAccessStateStore?
-    public let snapshotStore: AutoFillSnapshotStore?
-    public let eventInbox: AutoFillEventInbox?
+    public let eventStore: AutoFillOutboxEventStore
+    public let uploadGrantStore: AutoFillUploadGrantStore
     public let identityPublisher: any CredentialIdentityPublishing
     public let configuration: VaultSessionConfiguration
 
@@ -96,9 +95,8 @@ public actor VaultSession {
         keyring: VaultKeyring = VaultKeyring(),
         keychain: KeychainBridge,
         sessionTokenStore: any SessionTokenStoring,
-        autoFillAccessState: AutoFillAccessStateStore? = nil,
-        snapshotStore: AutoFillSnapshotStore? = nil,
-        eventInbox: AutoFillEventInbox? = nil,
+        eventStore: AutoFillOutboxEventStore? = nil,
+        uploadGrantStore: AutoFillUploadGrantStore? = nil,
         identityPublisher: any CredentialIdentityPublishing = NoopCredentialIdentityPublisher(),
         sshAgentManager: any SSHAgentManaging = NoopSSHAgentManager(),
         configuration: VaultSessionConfiguration = VaultSessionConfiguration()
@@ -107,9 +105,8 @@ public actor VaultSession {
         self.keyring = keyring
         self.keychain = keychain
         self.sessionTokenStore = sessionTokenStore
-        self.autoFillAccessState = autoFillAccessState
-        self.snapshotStore = snapshotStore
-        self.eventInbox = eventInbox
+        self.eventStore = eventStore ?? AutoFillOutboxEventStore(keychain: keychain, store: fileStore)
+        self.uploadGrantStore = uploadGrantStore ?? AutoFillUploadGrantStore(keychain: keychain)
         self.identityPublisher = identityPublisher
         self.configuration = configuration
         self.syncService = VaultSyncService(fileStore: fileStore)
@@ -506,7 +503,6 @@ public actor VaultSession {
 
     func buildAccountInfo(for account: StoredAccount, activeID: String?) async -> AccountInfo {
         let secrets = try? await sessionTokenStore.homelabSecrets(accountID: account.id)
-        let localState = (try? await fileStore.loadLocalState(accountID: account.id)) ?? AccountLocalState()
         let autoFillKeyAvailable = await keychain.isBiometricUnlockEnabled(accountID: account.id)
         let keyringUnlocked = await keyring.isUnlocked(accountID: account.id)
         let isAccountUnlocked = (unlockedAccountID == account.id) && keyringUnlocked
@@ -531,7 +527,6 @@ public actor VaultSession {
             isUnlocked: isAccountUnlocked,
             biometricUnlockEnabled: account.biometricUnlockEnabled,
             kdfConfig: account.kdfConfig,
-            autoFillAccessMode: localState.autoFillAccessMode,
             autoFillKeyAvailable: autoFillKeyAvailable,
             sessionStatus: account.sessionStatus,
             lastSyncDate: lastSync

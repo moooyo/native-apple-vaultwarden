@@ -18,7 +18,6 @@ public struct AccountInfo: Identifiable, Codable, Sendable, Equatable, Hashable 
     public let isUnlocked: Bool
     public let biometricUnlockEnabled: Bool
     public let kdfConfig: KdfParameters
-    public let autoFillAccessMode: AutoFillAccessMode
     public let autoFillKeyAvailable: Bool
     public let sessionStatus: AccountSessionStatus
     public let lastSyncDate: Date?
@@ -52,7 +51,6 @@ public struct AccountInfo: Identifiable, Codable, Sendable, Equatable, Hashable 
         isUnlocked: Bool = false,
         biometricUnlockEnabled: Bool = false,
         kdfConfig: KdfParameters = .pbkdf2(iterations: KDF.recommendedPBKDF2Iterations),
-        autoFillAccessMode: AutoFillAccessMode = .activeAppSession,
         autoFillKeyAvailable: Bool = false,
         sessionStatus: AccountSessionStatus = .active,
         lastSyncDate: Date? = nil
@@ -68,7 +66,6 @@ public struct AccountInfo: Identifiable, Codable, Sendable, Equatable, Hashable 
         self.isUnlocked = isUnlocked
         self.biometricUnlockEnabled = biometricUnlockEnabled
         self.kdfConfig = kdfConfig
-        self.autoFillAccessMode = autoFillAccessMode
         self.autoFillKeyAvailable = autoFillKeyAvailable
         self.sessionStatus = sessionStatus
         self.lastSyncDate = lastSyncDate
@@ -342,8 +339,7 @@ public struct SyncStatusReport: Codable, Sendable, Equatable {
     public let lastRevisionDate: String?
     public let totalCiphers: Int
     public let totalFolders: Int
-    public let autoFillAccessMode: AutoFillAccessMode
-    public let autoFillSnapshotPublishedAt: Date?
+    public let autoFillIndexPublishedAt: Date?
     public let pendingHandoffs: PendingAutoFillHandoffStatus
     public let lastError: String?
 
@@ -357,8 +353,7 @@ public struct SyncStatusReport: Codable, Sendable, Equatable {
         lastRevisionDate: String? = nil,
         totalCiphers: Int = 0,
         totalFolders: Int = 0,
-        autoFillAccessMode: AutoFillAccessMode = .activeAppSession,
-        autoFillSnapshotPublishedAt: Date? = nil,
+        autoFillIndexPublishedAt: Date? = nil,
         pendingHandoffs: PendingAutoFillHandoffStatus = PendingAutoFillHandoffStatus(),
         lastError: String? = nil
     ) {
@@ -367,8 +362,7 @@ public struct SyncStatusReport: Codable, Sendable, Equatable {
         self.lastRevisionDate = lastRevisionDate
         self.totalCiphers = totalCiphers
         self.totalFolders = totalFolders
-        self.autoFillAccessMode = autoFillAccessMode
-        self.autoFillSnapshotPublishedAt = autoFillSnapshotPublishedAt
+        self.autoFillIndexPublishedAt = autoFillIndexPublishedAt
         self.pendingHandoffs = pendingHandoffs
         self.lastError = lastError
     }

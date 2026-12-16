@@ -152,13 +152,13 @@ final class AutoFillCredentialUpdateCoordinator {
         environment: AutoFillExtensionEnvironment
     ) async {
         guard !Task.isCancelled else { return }
-        let accessState = await environment.makeAccessState()
-        guard let active = try? await accessState.requireFillAuthorized(),
+        guard let activeAccountID = await environment.activeAccountID(),
               !Task.isCancelled else {
             return
         }
-        guard let inbox = try? await environment.makeEventInbox() else { return }
-        let staged = StagedCredentialUpdate(accountID: active.accountID, event: event)
-        try? await inbox.append(.credentialUpdated(staged))
+        guard let eventStore = try? await environment.makeEventStore() else { return }
+        let staged = StagedCredentialUpdate(accountID: activeAccountID, event: event)
+        try? await eventStore.append(.credentialUpdated(staged))
+        await environment.lockAndReset()
     }
 }

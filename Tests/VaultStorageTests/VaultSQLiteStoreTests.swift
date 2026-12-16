@@ -133,14 +133,14 @@ struct VaultSQLiteStoreTests {
         let encItem = try EncString(parsing: "2.AAAAAAAAAAAAAAAAAAAAAA==|BBBBBBBBBBBBBBBBBBBBBA==|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
         _ = try await store.mutateLocalState(accountID: "acct-a") { state in
             state.recentUse["c-login"] = syncNow
-            state.autoFillAccessMode = .independentBiometric
+            state.autoFillIndexPublishedAt = syncNow
             state.generatorHistory.append(
                 EncryptedGeneratorHistoryItem(id: "g-1", encryptedValue: encItem, createdAt: syncNow)
             )
         }
         let stateA = try await store.loadLocalState(accountID: "acct-a")
         #expect(stateA.recentUse["c-login"] == syncNow)
-        #expect(stateA.autoFillAccessMode == .independentBiometric)
+        #expect(stateA.autoFillIndexPublishedAt == syncNow)
         #expect(stateA.generatorHistory.first?.encryptedValue == encItem)
 
         // Deleting account atomically removes all per-account rows

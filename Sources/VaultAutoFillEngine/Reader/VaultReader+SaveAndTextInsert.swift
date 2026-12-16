@@ -1,5 +1,6 @@
 import Foundation
 import VaultPrimitives
+import VaultStorage
 
 /// Matches Bitwarden equivalent domains (e.g., `apple.com` <-> `icloud.com`) using normalized
 /// registrable domains / hosts in O(1) lookup time.
@@ -74,8 +75,11 @@ public struct EquivalentDomainMatcher: Sendable, Equatable {
 }
 
 extension VaultReader {
-    // MARK: - iOS Save Password Handoff (`SupportsSavePasswordCredentials`)
+    // MARK: - iOS Save Password Hybrid Write (`SupportsSavePasswordCredentials`)
 
+    /// Encrypts and commits a confirmed password save/update directly into SQLite (`ciphers` +
+    /// `display_index` + `outbox_mutations`), attempting an immediate direct Vaultwarden upload
+    /// when online and falling back seamlessly to SQLite Outbox when offline.
     public func stageConfirmedPasswordSave(
         sessionID: String,
         targetCipherID: String?,
@@ -96,12 +100,28 @@ extension VaultReader {
         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveTitle = trimmedTitle.isEmpty ? normalizedHost : trimmedTitle
         let trimmedUsername = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let now = Date()
+
+        let entry = StagedPasswordSave(
+            accountID: accountID,
+            sessionID: sessionID.isEmpty ? UUID().uuidString.lowercased() : sessionID,
+            state: .confirmed,
+            targetCipherID: targetCipherID,
+            title: effectiveTitle,
+            serviceIdentifier: normalizedHost,
+            username: trimmedUsername,
+            password: password,
+            createdAt: now,
+            updatedAt: now
+        )
+
+        var finalCipherID: String
 
         if let targetCipherID {
-            let (row, detail) = try await loadActiveLoginDetail(cipherID: targetCipherID, accountID: accountID)
-            guard row.reprompt == 0 else { throw VaultReaderError.repromptRequired }
+            let (existingCipher, existingDetail) = try await loadActiveLoginDetail(cipherID: targetCipherID, accountID: accountID)
+            guard existingCipher.reprompt == 0 else { throw VaultReaderError.repromptRequired }
             let equivalentMatcher = equivalentDomainMatcher()
-            let uris = detail.login?.uris ?? []
+            let uris = existingDetail.login?.uris ?? []
             let matchesDomain = uris.contains { uri in
                 guard uri.match != .never,
                       let candidate = DomainNormalizer.normalizeDomain(uri.uri) else {
@@ -117,30 +137,182 @@ extension VaultReader {
             guard matchesDomain else {
                 throw VaultReaderError.invalidCredentialMaterial
             }
+
+            var updatedDetail = existingDetail
+            var login = updatedDetail.login ?? PlaintextLogin()
+            if !trimmedUsername.isEmpty {
+                login.username = trimmedUsername
+            }
+            login.password = password
+            updatedDetail.login = login
+
+            let encrypted = try await keyring.encryptCipher(
+                accountID: accountID,
+                plaintext: updatedDetail,
+                generatePerItemKey: existingCipher.key != nil,
+                existingEncCipherKey: existingCipher.key,
+                existingAttachments: existingCipher.attachments
+            )
+            let request = CipherRequest(
+                type: existingCipher.type,
+                name: encrypted.encName,
+                notes: encrypted.encNotes,
+                folderId: existingCipher.folderId,
+                favorite: existingCipher.favorite,
+                reprompt: existingCipher.reprompt,
+                key: encrypted.encCipherKey,
+                payload: encrypted.payload,
+                lastKnownRevision: existingCipher.revision
+            )
+            let optimistic = Self.makeOptimisticCipherResponse(
+                id: existingCipher.id,
+                request: request,
+                revisionDate: now,
+                creationDate: existingCipher.creationDate,
+                attachments: existingCipher.attachments
+            )
+            let displayEntry = try await AutoFillDisplayIndex.buildEntry(
+                accountID: accountID,
+                cipher: optimistic,
+                plaintext: updatedDetail,
+                keyring: keyring
+            )
+            let sealed = try await sealOutboxCipherRequest(request, accountID: accountID)
+            let mutation = OutboxMutation(
+                mutationID: entry.id,
+                accountID: accountID,
+                entityType: .cipher,
+                entityID: existingCipher.id,
+                operation: .update,
+                openedRevision: existingCipher.revision.rawValue,
+                encPayload: sealed,
+                createdAt: now
+            )
+
+            do {
+                try await store.applyOptimisticCipherMutation(
+                    accountID: accountID,
+                    upsertedCipher: optimistic,
+                    displayIndexEntry: displayEntry,
+                    mutation: mutation
+                )
+            } catch {
+                throw Self.mapStorageError(error)
+            }
+
+            finalCipherID = existingCipher.id
+            if let directUploader,
+               !existingCipher.id.hasPrefix("offline-"),
+               let uploaded = await directUploader.updateCipher(id: existingCipher.id, request: request, accountID: accountID) {
+                if let uploadedEntry = try? await AutoFillDisplayIndex.buildEntry(
+                    accountID: accountID,
+                    cipher: uploaded,
+                    plaintext: updatedDetail,
+                    keyring: keyring
+                ) {
+                    try? await store.completeOutboxMutation(
+                        mutationID: entry.id,
+                        committedCipher: uploaded,
+                        displayIndexEntry: uploadedEntry,
+                        accountID: accountID
+                    )
+                }
+            }
+        } else {
+            let uriString = normalizedHost.contains("://") ? normalizedHost : "https://\(normalizedHost)"
+            let draft = PlaintextCipher(
+                type: .login,
+                name: effectiveTitle,
+                login: PlaintextLogin(
+                    username: trimmedUsername.isEmpty ? nil : trimmedUsername,
+                    password: password,
+                    uris: [PlaintextUri(uri: uriString, match: .domain)]
+                )
+            )
+            let tempID = "offline-\(entry.id)"
+            let encrypted = try await keyring.encryptCipher(accountID: accountID, plaintext: draft)
+            let request = CipherRequest(
+                type: .login,
+                name: encrypted.encName,
+                notes: encrypted.encNotes,
+                folderId: nil,
+                favorite: false,
+                reprompt: 0,
+                key: encrypted.encCipherKey,
+                payload: encrypted.payload
+            )
+            let optimistic = Self.makeOptimisticCipherResponse(
+                id: tempID,
+                request: request,
+                revisionDate: now,
+                creationDate: now
+            )
+            let displayEntry = try await AutoFillDisplayIndex.buildEntry(
+                accountID: accountID,
+                cipher: optimistic,
+                plaintext: draft,
+                keyring: keyring
+            )
+            let sealed = try await sealOutboxCipherRequest(request, accountID: accountID)
+            let mutation = OutboxMutation(
+                mutationID: entry.id,
+                accountID: accountID,
+                entityType: .cipher,
+                entityID: tempID,
+                operation: .create,
+                openedRevision: nil,
+                encPayload: sealed,
+                createdAt: now
+            )
+
+            do {
+                try await store.applyOptimisticCipherMutation(
+                    accountID: accountID,
+                    upsertedCipher: optimistic,
+                    displayIndexEntry: displayEntry,
+                    mutation: mutation
+                )
+            } catch {
+                throw Self.mapStorageError(error)
+            }
+
+            finalCipherID = tempID
+            if let directUploader,
+               let uploaded = await directUploader.createCipher(request, accountID: accountID) {
+                if let uploadedEntry = try? await AutoFillDisplayIndex.buildEntry(
+                    accountID: accountID,
+                    cipher: uploaded,
+                    plaintext: draft,
+                    keyring: keyring
+                ),
+                   (try? await store.completeOutboxMutation(
+                    mutationID: entry.id,
+                    committedCipher: uploaded,
+                    replacedTemporaryCipherID: tempID,
+                    displayIndexEntry: uploadedEntry,
+                    accountID: accountID
+                   )) != nil {
+                    finalCipherID = uploaded.id
+                }
+            }
         }
 
-        let entry = StagedPasswordSave(
-            accountID: accountID,
-            sessionID: sessionID.isEmpty ? UUID().uuidString.lowercased() : sessionID,
-            state: .confirmed,
-            targetCipherID: targetCipherID,
-            title: effectiveTitle,
-            serviceIdentifier: normalizedHost,
-            username: trimmedUsername,
-            password: password
-        )
-
-        do {
-            try await eventInbox.append(.passwordSaved(entry))
-            invalidateInboxCache()
-        } catch {
-            throw VaultReaderError.storageError(LogRedaction.redact(String(describing: error)))
+        // Clean up any prior .draft save for this sessionID in the background event outbox.
+        if let pending = try? await cachedPendingInboxSnapshot(accountID: accountID, forceRefresh: true) {
+            let matchingDraftIDs = pending.draftPasswordSaves
+                .filter { $0.sessionID == entry.sessionID }
+                .map(\.id)
+            if !matchingDraftIDs.isEmpty {
+                await eventStore.acknowledge(ids: matchingDraftIDs, accountID: accountID)
+                invalidateInboxCache()
+            }
         }
 
-        let backingID = targetCipherID ?? entry.id
+        AutoFillOutboxEventStore.postOutboxNotification()
+
         let recordID = CredentialRecordIdentifier.encode(
             accountID: accountID,
-            cipherID: backingID,
+            cipherID: finalCipherID,
             kind: .password,
             serviceIdentifier: normalizedHost,
             user: Self.effectiveUser(username: trimmedUsername, title: effectiveTitle)
@@ -155,18 +327,27 @@ extension VaultReader {
         category: TextInsertableItemCategory? = nil,
         limit: Int = 50
     ) async throws -> [TextInsertableItemSummary] {
-        let (accountID, snapshot) = try await requireActiveSession()
+        let (accountID, keys) = try await requireActiveSession()
         let boundedLimit = min(max(limit, 0), Self.maximumSearchLimit)
         guard boundedLimit > 0 else { return [] }
 
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let loweredQuery = trimmed.isEmpty ? nil : trimmed.lowercased()
+        let recentRankByCipher = recentRankByCipherID()
 
-        let recentIDs = await snapshot.recentLoginRecords(limit: Self.recentLookupLimit).map(\.id)
-        let recentRankByCipher = Dictionary(uniqueKeysWithValues: recentIDs.enumerated().map { ($1, $0) })
+        let records: [AutoFillDisplayRecord]
+        do {
+            records = try await allDisplayRecords(
+                accountID: accountID,
+                requiredKindMask: AutoFillDisplayKindFlags.textInsert,
+                keys: keys
+            )
+        } catch {
+            throw Self.mapStorageError(error)
+        }
 
         var items: [(summary: TextInsertableItemSummary, recentRank: Int?)] = []
-        for display in await snapshot.allRecords() {
+        for display in records {
             guard display.reprompt == 0,
                   let itemCategory = Self.textInsertableCategory(for: display.type) else {
                 continue
@@ -211,26 +392,29 @@ extension VaultReader {
         cipherID: String,
         at date: Date = Date()
     ) async throws -> [TextInsertableField] {
-        let (accountID, snapshot) = try await requireActiveSession()
-        let row: AutoFillSnapshotCipher?
+        let (accountID, _) = try await requireActiveSession()
+        let cipher: CipherResponse?
         do {
-            row = try await snapshot.loadCipher(id: cipherID)
+            cipher = try await store.cipher(accountID: accountID, id: cipherID)
         } catch {
             throw Self.mapStorageError(error)
         }
 
-        guard let row,
-              row.reprompt == 0,
-              Self.textInsertableCategory(for: row.type) != nil else {
+        guard let cipher,
+              cipher.organizationId == nil,
+              cipher.deletedDate == nil,
+              cipher.archivedDate == nil,
+              cipher.reprompt == 0,
+              Self.textInsertableCategory(for: cipher.type.rawValue) != nil else {
             throw VaultReaderError.notFound
         }
 
-        guard let recordInput = row.toRecordInput(accountID: accountID) else {
-            throw VaultReaderError.invalidCredentialMaterial
-        }
         let detail: PlaintextCipher
         do {
-            detail = try await keyring.decryptDetail(accountID: accountID, record: recordInput)
+            detail = try await keyring.decryptDetail(
+                accountID: accountID,
+                record: CipherRecordInput(accountID: accountID, response: cipher)
+            )
         } catch VaultKeyringError.locked {
             throw VaultReaderError.locked
         } catch {

@@ -1,11 +1,13 @@
 import Foundation
 import VaultPrimitives
+import VaultStorage
 
 extension VaultReader {
     // MARK: - WebAuthn Passkey Assertion & Registration
 
-    /// Signs a WebAuthn assertion for `(rpID, credentialID, recordIdentifier)` via the open
-    /// `OVS2` snapshot and seamless fallback to un-drained `AutoFillEventInbox` registrations.
+    /// Signs a WebAuthn assertion for `(rpID, credentialID, recordIdentifier)` via O(1) SQLite
+    /// `display_index` + single-row `ciphers` fetch, with seamless fallback to un-drained
+    /// background conditional passkey registrations.
     public func assertPasskey(
         recordIdentifier: String?,
         rpID: String,
@@ -13,7 +15,7 @@ extension VaultReader {
         clientDataHash: Data,
         userVerified: Bool = true
     ) async throws -> FilledPasskeyAssertion {
-        let (accountID, snapshot) = try await requireActiveSession()
+        let (accountID, keys) = try await requireActiveSession()
 
         guard let normalizedRPID = DomainNormalizer.normalizeRPID(rpID),
               clientDataHash.count == 32 else {
@@ -30,14 +32,21 @@ extension VaultReader {
             expectedCipherID = nil
         }
 
-        // 1. Lookup in OVS2 snapshot (by credentialID when present, else by rpID).
+        // 1. O(1) lookup in SQLite `display_index`.
         let displayCandidates: [AutoFillDisplayRecord]
-        if let expectedCipherID, let direct = await snapshot.record(forCipherID: expectedCipherID) {
-            displayCandidates = [direct]
-        } else if let credentialID, !credentialID.isEmpty {
-            displayCandidates = await snapshot.records(forCredentialID: credentialID)
-        } else {
-            displayCandidates = await snapshot.records(forRPID: normalizedRPID)
+        do {
+            if let expectedCipherID,
+               let direct = try await openDisplayRecord(cipherID: expectedCipherID, accountID: accountID, keys: keys) {
+                displayCandidates = [direct]
+            } else if let credentialID, !credentialID.isEmpty {
+                let hash = AutoFillDisplayIndex.tokenHash(kind: .credentialID, value: credentialID, keys: keys)
+                displayCandidates = try await lookupDisplayRecords(accountID: accountID, tokenKind: .credentialID, tokenHash: hash, keys: keys)
+            } else {
+                let hash = AutoFillDisplayIndex.tokenHash(kind: .rpID, string: normalizedRPID, keys: keys)
+                displayCandidates = try await lookupDisplayRecords(accountID: accountID, tokenKind: .rpID, tokenHash: hash, keys: keys)
+            }
+        } catch {
+            throw Self.mapStorageError(error)
         }
 
         for display in displayCandidates where display.type == CipherType.login.rawValue {
@@ -50,29 +59,24 @@ extension VaultReader {
             guard hasMatchingDisplayPK else { continue }
             if display.reprompt != 0 { throw VaultReaderError.repromptRequired }
 
-            let row: AutoFillSnapshotCipher
-            do {
-                row = try await snapshot.loadCipher(for: display)
-            } catch {
-                throw Self.mapStorageError(error)
-            }
-
-            guard let recordInput = row.toRecordInput(accountID: accountID) else { continue }
+            let cipher: CipherResponse
             let detail: PlaintextCipher
             do {
-                detail = try await keyring.decryptDetail(accountID: accountID, record: recordInput)
-            } catch VaultKeyringError.locked {
+                (cipher, detail) = try await loadActiveLoginDetail(cipherID: display.id, accountID: accountID)
+            } catch VaultReaderError.locked {
                 throw VaultReaderError.locked
+            } catch VaultReaderError.repromptRequired {
+                throw VaultReaderError.repromptRequired
             } catch {
                 continue
             }
             guard let login = detail.login else { continue }
 
-            for passkey in login.passkeys {
+            for (pkIdx, passkey) in login.passkeys.enumerated() {
                 guard let rawRP = passkey.rpID,
                       DomainNormalizer.normalizeRPID(rawRP) == normalizedRPID,
                       let rawCredID = passkey.credentialID,
-                      let passkeyCredID = AutoFillSnapshotStore.decodeCredentialIDBytes(rawCredID),
+                      let passkeyCredID = VaultKeyring.decodeCredentialIDBytes(rawCredID),
                       !passkeyCredID.isEmpty else {
                     continue
                 }
@@ -87,7 +91,7 @@ extension VaultReader {
                 defer { keyDER.withUnsafeMutableBytes(SecureBytes.erase) }
 
                 let dbSignCount = Self.parseSignCount(passkey.counter)
-                let scKey = AutoFillInboxSnapshot.signCountKey(cipherID: row.id, credentialID: passkeyCredID)
+                let scKey = AutoFillInboxSnapshot.signCountKey(cipherID: cipher.id, credentialID: passkeyCredID)
                 let stagedSignCount: UInt32
                 if dbSignCount > 0 {
                     let inboxSnapshot = try await cachedPendingInboxSnapshot(accountID: accountID)
@@ -106,9 +110,11 @@ extension VaultReader {
                     userVerified: userVerified
                 )
                 if assertion.nextSignCount > 0 {
-                    try await stageSignCount(
+                    try await persistSignCountUpdate(
                         accountID: accountID,
-                        cipherID: row.id,
+                        cipher: cipher,
+                        detail: detail,
+                        passkeyIndex: pkIdx,
                         credentialID: passkeyCredID,
                         nextSignCount: assertion.nextSignCount
                     )
@@ -117,7 +123,7 @@ extension VaultReader {
             }
         }
 
-        // 2. Fallback to un-drained staged passkey registrations in Keychain inbox.
+        // 2. Fallback to un-drained non-UI conditional passkey registrations in SQLite outbox.
         let pending = try await cachedPendingInboxSnapshot(accountID: accountID)
         for staged in pending.passkeyRegistrations.reversed() {
             guard DomainNormalizer.normalizeRPID(staged.rpId) == normalizedRPID else { continue }
@@ -145,7 +151,7 @@ extension VaultReader {
                 userVerified: userVerified
             )
             if assertion.nextSignCount > 0 {
-                try await stageSignCount(
+                try await stageSignCountEvent(
                     accountID: accountID,
                     cipherID: scCipherID,
                     credentialID: staged.credentialID,
@@ -158,9 +164,10 @@ extension VaultReader {
         throw expectedCipherID != nil ? VaultReaderError.invalidRecordIdentifier : VaultReaderError.notFound
     }
 
-    /// Registers a new synced WebAuthn passkey, enforcing `excludeCredentials` across both
-    /// the `OVS2` snapshot and pending inbox registrations, and durably staging the private
-    /// key in the encrypted App Group inbox BEFORE returning `attestationObject`.
+    /// Registers a new synced WebAuthn passkey, enforcing `excludeCredentials` across SQLite
+    /// `display_index` and pending outbox events, atomically committing the encrypted cipher +
+    /// sealed `display_index` + `outbox_mutations` BEFORE returning `attestationObject`, and
+    /// attempting a best-effort direct Vaultwarden upload when online.
     public func registerPasskey(
         rpID: String,
         rpName: String,
@@ -171,7 +178,7 @@ extension VaultReader {
         supportedAlgorithms: [COSEAlgorithm] = [.es256],
         excludedCredentialIDs: [Data] = []
     ) async throws -> RegisteredPasskeyOutput {
-        let (accountID, snapshot) = try await requireActiveSession()
+        let (accountID, keys) = try await requireActiveSession()
 
         guard let normalizedRPID = DomainNormalizer.normalizeRPID(rpID),
               clientDataHash.count == 32,
@@ -190,7 +197,7 @@ extension VaultReader {
                 excludedSet,
                 normalizedRPID: normalizedRPID,
                 accountID: accountID,
-                snapshot: snapshot
+                keys: keys
             )
         }
 
@@ -222,33 +229,119 @@ extension VaultReader {
         var pkcs8DER = regResult.credentialKey.pkcs8Representation
         defer { pkcs8DER.withUnsafeMutableBytes(SecureBytes.erase) }
 
-        let stagedUUID = UUID()
-        let stagedID = stagedUUID.uuidString.lowercased()
-        let staged = StagedPasskeyRegistration(
-            id: stagedID,
-            accountID: accountID,
-            cipherID: nil,
-            rpId: normalizedRPID,
+        let now = Date()
+        let (keyAlgorithm, keyCurve) = Self.coseAlgorithmDescriptor(selectedAlgorithm.rawValue)
+        let passkey = PlaintextPasskey(
+            credentialID: Base64URL.encode(regResult.credentialId),
+            keyType: "public-key",
+            keyAlgorithm: keyAlgorithm,
+            keyCurve: keyCurve,
+            keyValue: Base64URL.encode(pkcs8DER),
+            rpID: normalizedRPID,
             rpName: rpName.isEmpty ? nil : rpName,
+            userHandle: userHandle.base64EncodedString(),
             userName: userName,
-            userHandle: userHandle,
             userDisplayName: userDisplayName.isEmpty ? nil : userDisplayName,
-            credentialID: regResult.credentialId,
-            algorithm: selectedAlgorithm.rawValue,
-            pkcs8PrivateKeyBase64URL: Base64URL.encode(pkcs8DER),
-            creationDate: Date()
+            counter: "0",
+            discoverable: "true",
+            creationDate: now
         )
 
+        let draft = PlaintextCipher(
+            type: .login,
+            name: rpName.isEmpty ? normalizedRPID : rpName,
+            login: PlaintextLogin(
+                username: userName,
+                uris: [PlaintextUri(uri: "https://\(normalizedRPID)", match: .domain)],
+                passkeys: [passkey]
+            )
+        )
+
+        let stagedUUID = UUID()
+        let stagedID = stagedUUID.uuidString.lowercased()
+        let tempCipherID = "offline-\(stagedID)"
+
+        let encrypted: EncryptedCipherResult
         do {
-            try await eventInbox.append(.passkeyRegistered(staged))
-            invalidateInboxCache()
+            encrypted = try await keyring.encryptCipher(accountID: accountID, plaintext: draft)
         } catch {
-            throw VaultReaderError.storageError(LogRedaction.redact(String(describing: error)))
+            throw VaultReaderError.invalidCredentialMaterial
         }
+
+        let request = CipherRequest(
+            type: .login,
+            name: encrypted.encName,
+            notes: encrypted.encNotes,
+            folderId: nil,
+            favorite: false,
+            reprompt: 0,
+            key: encrypted.encCipherKey,
+            payload: encrypted.payload
+        )
+
+        let optimisticCipher = Self.makeOptimisticCipherResponse(
+            id: tempCipherID,
+            request: request,
+            revisionDate: now,
+            creationDate: now
+        )
+        let displayEntry = try await AutoFillDisplayIndex.buildEntry(
+            accountID: accountID,
+            cipher: optimisticCipher,
+            plaintext: draft,
+            keyring: keyring
+        )
+        let sealedRequest = try await sealOutboxCipherRequest(request, accountID: accountID)
+        let mutation = OutboxMutation(
+            mutationID: stagedID,
+            accountID: accountID,
+            entityType: .cipher,
+            entityID: tempCipherID,
+            operation: .create,
+            openedRevision: nil,
+            encPayload: sealedRequest,
+            createdAt: now
+        )
+
+        // Commit durably to SQLite BEFORE returning attestationObject.
+        do {
+            try await store.applyOptimisticCipherMutation(
+                accountID: accountID,
+                upsertedCipher: optimisticCipher,
+                displayIndexEntry: displayEntry,
+                mutation: mutation
+            )
+        } catch {
+            throw Self.mapStorageError(error)
+        }
+
+        // Hybrid write path: attempt immediate direct Vaultwarden upload (short timeout);
+        // on failure/offline, the optimistic cipher + SQLite Outbox row remain durable.
+        var finalCipherID = tempCipherID
+        if let directUploader,
+           let uploaded = await directUploader.createCipher(request, accountID: accountID) {
+            if let uploadedEntry = try? await AutoFillDisplayIndex.buildEntry(
+                accountID: accountID,
+                cipher: uploaded,
+                plaintext: draft,
+                keyring: keyring
+            ),
+               (try? await store.completeOutboxMutation(
+                mutationID: stagedID,
+                committedCipher: uploaded,
+                replacedTemporaryCipherID: tempCipherID,
+                displayIndexEntry: uploadedEntry,
+                accountID: accountID
+               )) != nil {
+                finalCipherID = uploaded.id
+            }
+        }
+
+        AutoFillOutboxEventStore.postOutboxNotification()
 
         let recordIdentifier = CredentialRecordIdentifier.encode(
             accountID: accountID,
-            cipherID: stagedID,
+            cipherID: finalCipherID,
             kind: .passkey,
             serviceIdentifier: normalizedRPID,
             user: userName
@@ -268,7 +361,7 @@ extension VaultReader {
         domain: String,
         username: String
     ) async throws -> ConditionalPasskeyUpgradeContext? {
-        let (accountID, snapshot) = try await requireActiveSession()
+        let (accountID, keys) = try await requireActiveSession()
         let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cipherID.isEmpty,
               !trimmedUser.isEmpty,
@@ -277,13 +370,12 @@ extension VaultReader {
             return nil
         }
 
-        guard let targetDisplay = await snapshot.record(forCipherID: cipherID),
+        guard let targetDisplay = try? await openDisplayRecord(cipherID: cipherID, accountID: accountID, keys: keys),
               targetDisplay.type == CipherType.login.rawValue,
               targetDisplay.reprompt == 0 else {
             return nil
         }
 
-        // Collect RP hierarchy from host up to registrableDomain.
         var queriedRPIDs = [normalizedRPID]
         if normalizedDomain.registrableDomain != normalizedRPID,
            normalizedRPID.hasSuffix("." + normalizedDomain.registrableDomain) {
@@ -313,9 +405,12 @@ extension VaultReader {
 
         var existingCredIDs = Set<Data>()
         for rp in queriedRPIDs {
-            for display in await snapshot.records(forRPID: rp) {
-                for pk in display.passkeys where queriedRPIDSet.contains(pk.rpID) {
-                    existingCredIDs.insert(pk.credentialID)
+            let rpHash = AutoFillDisplayIndex.tokenHash(kind: .rpID, string: rp, keys: keys)
+            if let matches = try? await lookupDisplayRecords(accountID: accountID, tokenKind: .rpID, tokenHash: rpHash, keys: keys) {
+                for display in matches {
+                    for pk in display.passkeys where queriedRPIDSet.contains(pk.rpID) {
+                        existingCredIDs.insert(pk.credentialID)
+                    }
                 }
             }
         }
@@ -346,7 +441,100 @@ extension VaultReader {
 
     // MARK: - Private Passkey Helpers
 
-    private func stageSignCount(
+    private func persistSignCountUpdate(
+        accountID: String,
+        cipher: CipherResponse,
+        detail: PlaintextCipher,
+        passkeyIndex: Int,
+        credentialID: Data,
+        nextSignCount: UInt32
+    ) async throws {
+        // Temporary offline-created ciphers have not been assigned a real server ID yet:
+        // record a lightweight coalesced signCount event so host drain applies it cleanly.
+        if cipher.id.hasPrefix("offline-") {
+            try await stageSignCountEvent(
+                accountID: accountID,
+                cipherID: cipher.id,
+                credentialID: credentialID,
+                nextSignCount: nextSignCount
+            )
+            return
+        }
+
+        var updatedDetail = detail
+        guard var login = updatedDetail.login, passkeyIndex < login.passkeys.count else {
+            try await stageSignCountEvent(accountID: accountID, cipherID: cipher.id, credentialID: credentialID, nextSignCount: nextSignCount)
+            return
+        }
+        login.passkeys[passkeyIndex].counter = String(nextSignCount)
+        updatedDetail.login = login
+
+        guard let encrypted = try? await keyring.encryptCipher(
+            accountID: accountID,
+            plaintext: updatedDetail,
+            generatePerItemKey: cipher.key != nil,
+            existingEncCipherKey: cipher.key,
+            existingAttachments: cipher.attachments
+        ) else {
+            try await stageSignCountEvent(accountID: accountID, cipherID: cipher.id, credentialID: credentialID, nextSignCount: nextSignCount)
+            return
+        }
+
+        let request = CipherRequest(
+            type: cipher.type,
+            name: encrypted.encName,
+            notes: encrypted.encNotes,
+            folderId: cipher.folderId,
+            favorite: cipher.favorite,
+            reprompt: cipher.reprompt,
+            key: encrypted.encCipherKey,
+            payload: encrypted.payload,
+            lastKnownRevision: cipher.revision
+        )
+
+        let now = Date()
+        let optimistic = Self.makeOptimisticCipherResponse(
+            id: cipher.id,
+            request: request,
+            revisionDate: now,
+            creationDate: cipher.creationDate,
+            attachments: cipher.attachments
+        )
+        let mutationID = UUID().uuidString.lowercased()
+        let sealed = try await sealOutboxCipherRequest(request, accountID: accountID)
+        let mutation = OutboxMutation(
+            mutationID: mutationID,
+            accountID: accountID,
+            entityType: .cipher,
+            entityID: cipher.id,
+            operation: .update,
+            openedRevision: cipher.revision.rawValue,
+            encPayload: sealed,
+            createdAt: now
+        )
+
+        do {
+            try await store.applyOptimisticCipherMutation(
+                accountID: accountID,
+                upsertedCipher: optimistic,
+                mutation: mutation
+            )
+        } catch {
+            throw Self.mapStorageError(error)
+        }
+
+        if let directUploader,
+           let uploaded = await directUploader.updateCipher(id: cipher.id, request: request, accountID: accountID) {
+            try? await store.completeOutboxMutation(
+                mutationID: mutationID,
+                committedCipher: uploaded,
+                accountID: accountID
+            )
+        }
+        AutoFillOutboxEventStore.postOutboxNotification()
+    }
+
+    private func stageSignCountEvent(
         accountID: String,
         cipherID: String,
         credentialID: Data,
@@ -360,7 +548,7 @@ extension VaultReader {
             updatedAt: Date()
         )
         do {
-            try await eventInbox.append(.passkeySignCount(entry))
+            try await eventStore.append(.passkeySignCount(entry))
             invalidateInboxCache()
         } catch {
             throw VaultReaderError.storageError(LogRedaction.redact(String(describing: error)))
@@ -371,10 +559,12 @@ extension VaultReader {
         _ excludedSet: Set<Data>,
         normalizedRPID: String,
         accountID: String,
-        snapshot: AutoFillSnapshotReader
+        keys: AutoFillDisplayIndex.DerivedKeys
     ) async throws {
         for credID in excludedSet {
-            for display in await snapshot.records(forCredentialID: credID) {
+            let hash = AutoFillDisplayIndex.tokenHash(kind: .credentialID, value: credID, keys: keys)
+            let matches = try await lookupDisplayRecords(accountID: accountID, tokenKind: .credentialID, tokenHash: hash, keys: keys)
+            for display in matches {
                 if display.passkeys.contains(where: { $0.rpID == normalizedRPID && excludedSet.contains($0.credentialID) }) {
                     throw VaultReaderError.excludedCredentialExists
                 }
@@ -387,6 +577,14 @@ extension VaultReader {
             if excludedSet.contains(staged.credentialID) {
                 throw VaultReaderError.excludedCredentialExists
             }
+        }
+    }
+
+    private static func coseAlgorithmDescriptor(_ algorithm: Int) -> (String, String?) {
+        switch algorithm {
+        case -7: return ("ECDSA", "P-256")
+        case -8: return ("EdDSA", "Ed25519")
+        default: return (String(algorithm), nil)
         }
     }
 }

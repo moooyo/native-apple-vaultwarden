@@ -786,12 +786,13 @@ public actor VaultSQLiteStore {
         try insertOrReplaceOutboxMutation(handle, mutation: mutation)
     }
 
-    /// Atomically applies an optimistic local cipher write/delete AND enqueues its offline outbox
-    /// mutation in a single SQLite transaction.
+    /// Atomically applies an optimistic local cipher write/delete, updates its sealed display index,
+    /// AND enqueues its offline outbox mutation in a single SQLite transaction.
     public func applyOptimisticCipherMutation(
         accountID: String,
         upsertedCipher: CipherResponse? = nil,
         deletedCipherID: String? = nil,
+        displayIndexEntry: (row: SealedDisplayIndexRow, tokens: [DisplayIndexToken])? = nil,
         mutation: OutboxMutation
     ) throws {
         guard !accountID.isEmpty else { throw VaultStorageError.invalidAccountID }
@@ -807,24 +808,50 @@ public actor VaultSQLiteStore {
                 bindText(del, index: 1, value: accountID)
                 bindText(del, index: 2, value: deletedCipherID)
                 try stepDone(handle, stmt: del, context: "optimisticDeleteCipher")
+
+                let delIdx = try prepare(handle, sql: "DELETE FROM display_index WHERE account_id = ?1 AND cipher_id = ?2;")
+                defer { sqlite3_finalize(delIdx) }
+                bindText(delIdx, index: 1, value: accountID)
+                bindText(delIdx, index: 2, value: deletedCipherID)
+                try stepDone(handle, stmt: delIdx, context: "optimisticDeleteDisplayIndex")
+            }
+            if let displayIndexEntry {
+                try writeDisplayIndexRow(handle, row: displayIndexEntry.row, tokens: displayIndexEntry.tokens, accountID: accountID)
             }
             try insertOrReplaceOutboxMutation(handle, mutation: mutation)
         }
     }
 
-    public func pendingOutboxMutations(accountID: String) throws -> [OutboxMutation] {
+    public func pendingOutboxMutations(
+        accountID: String,
+        entityType: OutboxEntityType? = nil
+    ) throws -> [OutboxMutation] {
         guard !accountID.isEmpty else { throw VaultStorageError.invalidAccountID }
         let handle = try ensureOpen()
-        let sql = """
-            SELECT mutation_id, account_id, entity_type, entity_id, operation,
-                   opened_revision, enc_payload, created_at, attempts, last_error
-            FROM outbox_mutations
-            WHERE account_id = ?1
-            ORDER BY created_at ASC;
-            """
+        let sql: String
+        if entityType != nil {
+            sql = """
+                SELECT mutation_id, account_id, entity_type, entity_id, operation,
+                       opened_revision, enc_payload, created_at, attempts, last_error
+                FROM outbox_mutations
+                WHERE account_id = ?1 AND entity_type = ?2
+                ORDER BY created_at ASC;
+                """
+        } else {
+            sql = """
+                SELECT mutation_id, account_id, entity_type, entity_id, operation,
+                       opened_revision, enc_payload, created_at, attempts, last_error
+                FROM outbox_mutations
+                WHERE account_id = ?1
+                ORDER BY created_at ASC;
+                """
+        }
         let stmt = try prepare(handle, sql: sql)
         defer { sqlite3_finalize(stmt) }
         bindText(stmt, index: 1, value: accountID)
+        if let entityType {
+            bindText(stmt, index: 2, value: entityType.rawValue)
+        }
 
         var result: [OutboxMutation] = []
         while true {
@@ -885,11 +912,13 @@ public actor VaultSQLiteStore {
         try stepDone(handle, stmt: stmt, context: "recordOutboxAttempt")
     }
 
-    /// Atomically removes a drained outbox mutation and commits the authoritative server cipher.
+    /// Atomically removes a drained outbox mutation and commits the authoritative server cipher
+    /// (and optional updated sealed display index entry).
     public func completeOutboxMutation(
         mutationID: String,
         committedCipher: CipherResponse? = nil,
         replacedTemporaryCipherID: String? = nil,
+        displayIndexEntry: (row: SealedDisplayIndexRow, tokens: [DisplayIndexToken])? = nil,
         accountID: String
     ) throws {
         guard !accountID.isEmpty else { throw VaultStorageError.invalidAccountID }
@@ -902,9 +931,18 @@ public actor VaultSQLiteStore {
                 bindText(delTemp, index: 1, value: accountID)
                 bindText(delTemp, index: 2, value: tempID)
                 try stepDone(handle, stmt: delTemp, context: "completeOutbox.deleteTempCipher")
+
+                let delTempIdx = try prepare(handle, sql: "DELETE FROM display_index WHERE account_id = ?1 AND cipher_id = ?2;")
+                defer { sqlite3_finalize(delTempIdx) }
+                bindText(delTempIdx, index: 1, value: accountID)
+                bindText(delTempIdx, index: 2, value: tempID)
+                try stepDone(handle, stmt: delTempIdx, context: "completeOutbox.deleteTempDisplayIndex")
             }
             if let committedCipher {
                 try insertOrReplaceCipher(handle, cipher: committedCipher, accountID: accountID, encoder: encoder)
+            }
+            if let displayIndexEntry {
+                try writeDisplayIndexRow(handle, row: displayIndexEntry.row, tokens: displayIndexEntry.tokens, accountID: accountID)
             }
             let del = try prepare(handle, sql: "DELETE FROM outbox_mutations WHERE mutation_id = ?1;")
             defer { sqlite3_finalize(del) }
@@ -921,6 +959,21 @@ public actor VaultSQLiteStore {
         try stepDone(handle, stmt: stmt, context: "removeOutboxMutation")
     }
 
+    public func removeOutboxMutations(ids: [String]) throws {
+        guard !ids.isEmpty else { return }
+        let handle = try ensureOpen()
+        try withTransaction(handle) {
+            let stmt = try prepare(handle, sql: "DELETE FROM outbox_mutations WHERE mutation_id = ?1;")
+            defer { sqlite3_finalize(stmt) }
+            for id in ids {
+                sqlite3_reset(stmt)
+                sqlite3_clear_bindings(stmt)
+                bindText(stmt, index: 1, value: id)
+                try stepDone(handle, stmt: stmt, context: "removeOutboxMutations")
+            }
+        }
+    }
+
     // MARK: - Sealed AutoFill Display Index (`display_index`)
 
     public func upsertDisplayIndexRow(
@@ -933,6 +986,86 @@ public actor VaultSQLiteStore {
         try withTransaction(handle) {
             try writeDisplayIndexRow(handle, row: row, tokens: tokens, accountID: accountID)
         }
+    }
+
+    public func deleteDisplayIndexRow(cipherID: String, accountID: String) throws {
+        guard !accountID.isEmpty else { throw VaultStorageError.invalidAccountID }
+        let handle = try ensureOpen()
+        let stmt = try prepare(handle, sql: "DELETE FROM display_index WHERE account_id = ?1 AND cipher_id = ?2;")
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, index: 1, value: accountID)
+        bindText(stmt, index: 2, value: cipherID)
+        try stepDone(handle, stmt: stmt, context: "deleteDisplayIndexRow")
+    }
+
+    public func displayIndexRow(cipherID: String, accountID: String) throws -> SealedDisplayIndexRow? {
+        guard !accountID.isEmpty else { return nil }
+        let handle = try ensureOpen()
+        let stmt = try prepare(handle, sql: """
+            SELECT cipher_id, kind_flags, enc_index_blob, updated_at
+            FROM display_index
+            WHERE account_id = ?1 AND cipher_id = ?2
+            LIMIT 1;
+            """)
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, index: 1, value: accountID)
+        bindText(stmt, index: 2, value: cipherID)
+        let step = sqlite3_step(stmt)
+        if step == SQLITE_DONE { return nil }
+        guard step == SQLITE_ROW, let cid = columnText(stmt, index: 0) else {
+            throw Self.classifyError(handle, context: "displayIndexRow")
+        }
+        return SealedDisplayIndexRow(
+            cipherID: cid,
+            kindFlags: Int(sqlite3_column_int(stmt, 1)),
+            encIndexBlob: columnBlob(stmt, index: 2),
+            updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 3))
+        )
+    }
+
+    public func allDisplayIndexRows(
+        accountID: String,
+        requiredKindMask: Int = 0
+    ) throws -> [SealedDisplayIndexRow] {
+        guard !accountID.isEmpty else { return [] }
+        let handle = try ensureOpen()
+        let sql: String
+        if requiredKindMask != 0 {
+            sql = """
+                SELECT cipher_id, kind_flags, enc_index_blob, updated_at
+                FROM display_index
+                WHERE account_id = ?1 AND (kind_flags & ?2) != 0;
+                """
+        } else {
+            sql = """
+                SELECT cipher_id, kind_flags, enc_index_blob, updated_at
+                FROM display_index
+                WHERE account_id = ?1;
+                """
+        }
+        let stmt = try prepare(handle, sql: sql)
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, index: 1, value: accountID)
+        if requiredKindMask != 0 {
+            sqlite3_bind_int(stmt, 2, Int32(requiredKindMask))
+        }
+        var rows: [SealedDisplayIndexRow] = []
+        while true {
+            let step = sqlite3_step(stmt)
+            if step == SQLITE_DONE { break }
+            guard step == SQLITE_ROW, let cid = columnText(stmt, index: 0) else {
+                throw Self.classifyError(handle, context: "allDisplayIndexRows")
+            }
+            rows.append(
+                SealedDisplayIndexRow(
+                    cipherID: cid,
+                    kindFlags: Int(sqlite3_column_int(stmt, 1)),
+                    encIndexBlob: columnBlob(stmt, index: 2),
+                    updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 3))
+                )
+            )
+        }
+        return rows
     }
 
     public func replaceAllDisplayIndex(

@@ -1,11 +1,11 @@
 import Foundation
-import os
 import Testing
 import VaultPrimitives
+import VaultStorage
 import VaultTestSupport
 @testable import VaultAutoFillEngine
 
-@Suite("AutoFillEventInbox (Encrypted File Queue)")
+@Suite("AutoFillOutboxEventStore (SQLite Encrypted Event Outbox)")
 struct AutoFillEventInboxTests {
     private func makeBridge(
         itemStore: InMemoryKeychainItemStore = InMemoryKeychainItemStore()
@@ -17,16 +17,14 @@ struct AutoFillEventInboxTests {
         )
     }
 
-    @Test("Stages all 4 event kinds, coalesces signCount in-place, supersedes drafts, encrypts on disk, and fires notifications")
+    @Test("Stages all 4 event kinds in SQLite outbox_mutations, coalesces signCount, supersedes drafts, and seals on disk")
     func roundTripCoalescingAndAcknowledge() async throws {
-        let dir = try TempTestDirectory.make(prefix: "Inbox-RoundTrip")
+        let dir = try TempTestDirectory.make(prefix: "OutboxEvent-RoundTrip")
         defer { TempTestDirectory.remove(dir) }
 
         let keychain = makeBridge()
-        let notifiedCount = OSAllocatedUnfairLock<Int>(initialState: 0)
-        let inbox = AutoFillEventInbox(keychain: keychain, directoryURL: dir) {
-            notifiedCount.withLock { $0 += 1 }
-        }
+        let sqlite = try VaultSQLiteStore(rootDirectory: dir)
+        let eventStore = AutoFillOutboxEventStore(keychain: keychain, store: sqlite)
 
         let now = Date()
         let passkey = StagedPasskeyRegistration(
@@ -62,87 +60,80 @@ struct AutoFillEventInboxTests {
             title: "Other", serviceIdentifier: "other.example", username: "alice", password: "OtherDraft!3",
             createdAt: now, updatedAt: now
         )
-        let expiredDraft = StagedPasswordSave(
-            accountID: "acct-1", sessionID: "sess-expired", state: .draft,
-            title: "Old", serviceIdentifier: "old.example", username: "alice", password: "OldDraftPassword!9",
-            createdAt: now.addingTimeInterval(-30 * 3600),
-            updatedAt: now.addingTimeInterval(-30 * 3600)
-        )
         let update = StagedCredentialUpdate(
             accountID: "acct-1",
             event: .unknownPasskey(rpID: "example.com", credentialID: Data("stale".utf8), reportedAt: now),
             createdAt: now
         )
 
-        try await inbox.append(.passkeyRegistered(passkey))
-        try await inbox.append(.passkeySignCount(sc1))
-        try await inbox.append(.passkeySignCount(sc2)) // coalesced in-place over sc1
-        try await inbox.append(.passwordSaved(draft))
-        try await inbox.append(.passwordSaved(confirmed)) // supersedes draft in-place
-        try await inbox.append(.passwordSaved(standaloneDraft))
-        try await inbox.append(.passwordSaved(expiredDraft))
-        try await inbox.append(.credentialUpdated(update)) // prunes expiredDraft (>24h)
+        try await eventStore.append(.passkeyRegistered(passkey))
+        try await eventStore.append(.passkeySignCount(sc1))
+        try await eventStore.append(.passkeySignCount(sc2))
+        try await eventStore.append(.passwordSaved(draft))
+        try await eventStore.append(.passwordSaved(confirmed))
+        try await eventStore.append(.passwordSaved(standaloneDraft))
+        try await eventStore.append(.credentialUpdated(update))
 
-        #expect(notifiedCount.withLock { $0 } == 8)
-        // passkey + coalesced sc2 + confirmed + standaloneDraft + update = 5
-        #expect(try await inbox.pendingCount(accountID: "acct-1") == 5)
-        #expect(try await inbox.pendingCount(accountID: "acct-2") == 0)
-        #expect(try await inbox.hasAnyPendingEvents() == true)
+        // Verify SQLite DB file contains NO plaintext passwords or private keys
+        await sqlite.closeConnection()
+        let rawDB = try Data(contentsOf: dir.appendingPathComponent("openvault.sqlite3"))
+        #expect(rawDB.range(of: Data("FinalPassword!2".utf8)) == nil)
+        #expect(rawDB.range(of: Data("OtherDraft!3".utf8)) == nil)
+        #expect(rawDB.range(of: Data(passkey.pkcs8PrivateKeyBase64URL.utf8)) == nil)
 
-        // Verify encrypted `.ovbox` file on disk contains NO plaintext passwords or private keys
-        let fileURL = AutoFillEventInbox.inboxFileURL(in: dir, accountID: "acct-1")
-        let rawBytes = try Data(contentsOf: fileURL)
-        #expect(rawBytes.range(of: Data("FinalPassword!2".utf8)) == nil)
-        #expect(rawBytes.range(of: Data("OtherDraft!3".utf8)) == nil)
-        #expect(rawBytes.range(of: Data(passkey.pkcs8PrivateKeyBase64URL.utf8)) == nil)
-
-        // Host drain returns coalesced signCount (7) and valid events.
-        let drained = try await inbox.drainSnapshot(accountID: "acct-1")
+        // Drain returns coalesced max signCount (7), confirmed save, and superseded draft ID
+        let drained = try await eventStore.drainSnapshot(accountID: "acct-1")
         #expect(drained.passkeyRegistrations == [passkey])
         let scKey = AutoFillInboxSnapshot.signCountKey(cipherID: "cipher-1", credentialID: Data("cred-1".utf8))
         #expect(drained.passkeySignCounts[scKey] == 7)
-        #expect(drained.passkeySignCountUpdates.map(\.signCount) == [7])
-        #expect(drained.signCountEventIDsByKey[scKey] == [sc2.id])
         #expect(drained.confirmedPasswordSaves == [confirmed])
         #expect(drained.draftPasswordSaves == [standaloneDraft])
+        #expect(drained.supersededDraftEventIDs == [draft.id])
         #expect(drained.credentialUpdates == [update])
 
-        // Idempotent acknowledge and batch acknowledge.
-        try await inbox.acknowledge(id: passkey.id, accountID: "acct-1")
-        try await inbox.acknowledge(id: passkey.id, accountID: "acct-1")
-        await inbox.acknowledge(ids: [sc2.id], accountID: "acct-1")
-        #expect(try await inbox.pendingCount(accountID: "acct-1") == 3)
+        // Account isolation
+        #expect(try await eventStore.inspectPendingSnapshot(accountID: "acct-2").isEmpty == true)
 
-        await inbox.clearAccount(accountID: "acct-1")
-        #expect(try await inbox.pendingCount(accountID: "acct-1") == 0)
-        #expect(try await inbox.hasAnyPendingEvents() == false)
+        // Acknowledge & purge
+        try await eventStore.acknowledge(id: passkey.id, accountID: "acct-1")
+        await eventStore.acknowledge(ids: [sc1.id, sc2.id], accountID: "acct-1")
+        let afterAck = try await eventStore.inspectPendingSnapshot(accountID: "acct-1")
+        #expect(afterAck.passkeyRegistrations.isEmpty)
+        #expect(afterAck.passkeySignCounts.isEmpty)
+
+        await eventStore.purgeAccount(accountID: "acct-1")
+        #expect(try await eventStore.inspectPendingSnapshot(accountID: "acct-1").isEmpty == true)
     }
 
-    @Test("Quarantines corrupt encrypted inbox file on drain instead of silently deleting it")
-    func quarantinesCorruptInboxFileOnDrain() async throws {
-        let dir = try TempTestDirectory.make(prefix: "Inbox-Corrupt")
+    @Test("Rejects invalid event payloads and ignores tampered SQLite outbox blobs")
+    func rejectsInvalidAndTamperedRows() async throws {
+        let dir = try TempTestDirectory.make(prefix: "OutboxEvent-Tamper")
         defer { TempTestDirectory.remove(dir) }
 
         let keychain = makeBridge()
-        let inbox = AutoFillEventInbox(keychain: keychain, directoryURL: dir) {}
+        let sqlite = try VaultSQLiteStore(rootDirectory: dir)
+        let eventStore = AutoFillOutboxEventStore(keychain: keychain, store: sqlite)
 
-        let valid = StagedCredentialUpdate(
-            accountID: "acct-1",
-            event: .unusedPassword(domain: "example.com", userName: "alice", reportedAt: Date())
+        let invalid = StagedPasswordSave(
+            accountID: "acct-1", sessionID: "s1", state: .confirmed,
+            title: "Bad", serviceIdentifier: "", username: "a", password: ""
         )
-        try await inbox.append(.credentialUpdated(valid))
+        await #expect(throws: SecurityBridgeError.invalidHandoffEnvelope) {
+            try await eventStore.append(.passwordSaved(invalid))
+        }
 
-        let fileURL = AutoFillEventInbox.inboxFileURL(in: dir, accountID: "acct-1")
-        let corruptPayload = Data("OVB1corrupt-ciphertext-payload-bytes-0000000000".utf8)
-        try corruptPayload.write(to: fileURL)
+        // Insert a tampered row directly into SQLite outbox_mutations
+        let corrupt = OutboxMutation(
+            mutationID: "corrupt-1",
+            accountID: "acct-1",
+            entityType: .autoFillEvent,
+            entityID: "corrupt-1",
+            operation: .create,
+            encPayload: Data("tampered-garbage-bytes-000000000000000".utf8)
+        )
+        try await sqlite.enqueueOutboxMutation(corrupt)
 
-        let snap = try await inbox.drainSnapshot(accountID: "acct-1")
+        let snap = try await eventStore.drainSnapshot(accountID: "acct-1")
         #expect(snap.isEmpty == true)
-        #expect(FileManager.default.fileExists(atPath: fileURL.path) == false)
-
-        let quarantined = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
-            .filter { $0.lastPathComponent.hasPrefix("\(fileURL.lastPathComponent).corrupt-") }
-        #expect(quarantined.count == 1)
-        #expect(try Data(contentsOf: quarantined[0]) == corruptPayload)
     }
 }

@@ -1,14 +1,15 @@
 import Foundation
 import VaultPrimitives
 
-/// Errors thrown by the least-privilege AutoFill `VaultReader` facade.
+/// Errors thrown by the hybrid SQLite-backed AutoFill `VaultReader` facade.
 public enum VaultReaderError: Error, Equatable, Sendable {
     /// The reader has not been unlocked or has been locked.
     case locked
-    /// The cross-process AutoFill session lease is missing, expired, reboot-invalidated,
-    /// switched to another account/session, or explicitly revoked.
-    case leaseRevoked
-    /// Biometric authentication is unavailable, not configured, canceled, or failed.
+    /// The user explicitly canceled the biometric authentication prompt.
+    case userCanceled
+    /// Biometric enrollment changed (`.biometryCurrentSet` invalidated) and must be re-enabled in OpenVault.
+    case biometricInvalidated
+    /// Biometric authentication is unavailable, not configured, or failed.
     case biometricUnavailable
     /// The requested credential or passkey could not be found in the active vault.
     case notFound
@@ -20,13 +21,11 @@ public enum VaultReaderError: Error, Equatable, Sendable {
     /// None of the relying party's requested COSE algorithms are supported.
     case unsupportedAlgorithm
     /// A credential listed in WebAuthn `excludeCredentials` already exists in the vault
-    /// or pending passkey handoff queue.
+    /// or pending passkey outbox queue.
     case excludedCredentialExists
     /// Stored or supplied cryptographic credential material is malformed or unusable.
     case invalidCredentialMaterial
-    /// The on-disk AutoFill snapshot uses an outdated format version and must be republished by OpenVault.
-    case snapshotUpgradeRequired
-    /// Underlying read-only snapshot storage or handoff persistence failed.
+    /// Underlying SQLite storage or handoff persistence failed.
     case storageError(String)
 }
 
@@ -35,10 +34,12 @@ extension VaultReaderError: LocalizedError {
         switch self {
         case .locked:
             return "The vault is locked."
-        case .leaseRevoked:
-            return "The AutoFill session lease has been revoked or expired."
+        case .userCanceled:
+            return "Authentication was canceled."
+        case .biometricInvalidated:
+            return "Biometric enrollment changed. Open OpenVault and re-enable Face ID or Touch ID."
         case .biometricUnavailable:
-            return "Biometric authentication is unavailable or failed."
+            return "Biometric authentication is unavailable or not enabled for this account."
         case .notFound:
             return "The requested credential was not found."
         case .repromptRequired:
@@ -51,8 +52,6 @@ extension VaultReaderError: LocalizedError {
             return "An excluded passkey credential already exists for this relying party."
         case .invalidCredentialMaterial:
             return "The credential cryptographic material is invalid."
-        case .snapshotUpgradeRequired:
-            return "Open OpenVault to update your AutoFill snapshot."
         case .storageError(let message):
             return "Vault storage error: \(LogRedaction.redact(message))"
         }

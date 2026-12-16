@@ -6,10 +6,10 @@ import VaultAutoFillEngine
 
 @Suite("VaultReader L1 AutoFill Facade Tests")
 struct VaultReaderTests {
-    // MARK: - 1. Unlock, Lock, & Lease Revocation
+    // MARK: - 1. Unlock, Lock, & Biometric Error Semantics
 
-    @Test("Unlock validates lease, unwraps via biometrics, and lease revocation blocks fill immediately")
-    func unlockAndLeaseRevocationBlocksImmediately() async throws {
+    @Test("Unlock enforces single biometric policy, maps userCanceled & biometricInvalidated explicitly, and lock wipes keyring")
+    func unlockAndBiometricErrorSemantics() async throws {
         let fixture = try await VaultReaderTestFixture()
         defer { Task { await fixture.cleanup() } }
 
@@ -26,52 +26,46 @@ struct VaultReaderTests {
             _ = try await fixture.reader.candidates(forDomain: "example.com")
         }
 
-        // Calling unlock without an active lease fails with .leaseRevoked.
-        await #expect(throws: VaultReaderError.leaseRevoked) {
-            _ = try await fixture.reader.unlockWithBiometrics(reason: "AutoFill test")
+        // User canceling Face ID / Touch ID surfaces explicit `.userCanceled`.
+        fixture.seStore.injectNextUnwrapError(.userCanceled)
+        await #expect(throws: VaultReaderError.userCanceled) {
+            _ = try await fixture.reader.unlockWithBiometrics(reason: "Canceled test")
+        }
+        #expect(await fixture.reader.isUnlocked == false)
+
+        // `.biometryCurrentSet` invalidation surfaces explicit `.biometricInvalidated`.
+        fixture.seStore.injectNextUnwrapError(.biometricInvalidated)
+        await #expect(throws: VaultReaderError.biometricInvalidated) {
+            _ = try await fixture.reader.unlockWithBiometrics(reason: "Invalidated test")
         }
 
-        // Publish access state and unlock.
-        _ = try await fixture.publishLease(mode: .activeAppSession, hostUnlocked: true)
+        // Successful unlock opens SQLite display_index and fills credentials.
         let unlockedAccount = try await fixture.reader.unlockWithBiometrics(reason: "AutoFill test")
         #expect(unlockedAccount == fixture.accountID)
         #expect(await fixture.reader.isUnlocked == true)
-        #expect(await fixture.snapshotStore.hasSnapshot(accountID: fixture.accountID) == true)
+        #expect((try await fixture.store.allDisplayIndexRows(accountID: fixture.accountID)).count == 1)
 
-        // Fill works while unlocked.
         let filled = try await fixture.reader.fillPassword(cipherID: "cipher-1")
         #expect(filled.username == "alice")
         #expect(filled.password == "super-secret-password")
 
-        // Marking host locked under activeAppSession blocks subsequent unlock.
+        // Disabling biometric unlock blocks subsequent unlock cleanly.
         await fixture.reader.lock()
-        await fixture.accessState.markHostLocked(accountID: fixture.accountID)
-        await #expect(throws: VaultReaderError.leaseRevoked) {
-            _ = try await fixture.reader.unlockWithBiometrics(reason: "Blocked when host locked")
+        await fixture.keychain.disableBiometricUnlock(accountID: fixture.accountID)
+        await #expect(throws: VaultReaderError.biometricUnavailable) {
+            _ = try await fixture.reader.unlockWithBiometrics(reason: "Blocked when disabled")
         }
         #expect(await fixture.reader.isUnlocked == false)
         #expect(await fixture.keyring.isUnlocked(accountID: fixture.accountID) == false)
-
-        // Switching to independentBiometric allows unlock even when hostUnlocked == false.
-        _ = try await fixture.publishLease(mode: .independentBiometric, hostUnlocked: false)
-        _ = try await fixture.reader.unlockWithBiometrics(reason: "Independent biometric")
-        #expect(await fixture.reader.isUnlocked == true)
     }
 
-    @Test("Cross-process lease revocation or account switch during biometric prompt fails closed")
-    func leaseRevokedDuringBiometricPromptFailsClosed() async throws {
+    @Test("Biometric prompt failure or cancellation fails closed without leaving keyring unlocked")
+    func biometricFailureDuringPromptFailsClosed() async throws {
         let fixture = try await VaultReaderTestFixture()
         defer { Task { await fixture.cleanup() } }
 
-        _ = try await fixture.publishLease(mode: .independentBiometric)
-
-        // Simulate main app switching accounts while user is viewing Touch ID / Face ID.
-        let accessState = fixture.accessState
-        fixture.seStore.setNextUnwrapHook {
-            _ = try? await accessState.publish(accountID: "acct-other-2", mode: .independentBiometric)
-        }
-
-        await #expect(throws: VaultReaderError.leaseRevoked) {
+        fixture.seStore.injectNextUnwrapError(.authenticationFailed)
+        await #expect(throws: VaultReaderError.biometricUnavailable) {
             _ = try await fixture.reader.unlockWithBiometrics(reason: "AutoFill unlock")
         }
         #expect(await fixture.reader.isUnlocked == false)
@@ -83,7 +77,6 @@ struct VaultReaderTests {
         let fixture = try await VaultReaderTestFixture()
         defer { Task { await fixture.cleanup() } }
 
-        _ = try await fixture.publishLease()
         _ = try await fixture.reader.unlockWithBiometrics(reason: "Unlock")
         #expect(await fixture.keyring.isUnlocked(accountID: fixture.accountID) == true)
 
@@ -105,7 +98,7 @@ struct VaultReaderTests {
 
         let totalCount = 1_500
         let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
-        var cipherRows: [AutoFillSnapshotCipher] = []
+        var cipherRows: [CipherResponse] = []
         cipherRows.reserveCapacity(totalCount)
 
         // Pre-encrypt shared static secret once for fast test fixture setup.
@@ -121,29 +114,24 @@ struct VaultReaderTests {
             let encUser = try SymmetricCrypto.encrypt(username, using: fixture.userKey)
             let encURI = try SymmetricCrypto.encrypt("https://\(domain)/signin", using: fixture.userKey)
 
-            let payload = CipherPayload(
+            let revDate = baseDate.addingTimeInterval(TimeInterval(totalCount - index))
+            let row = CipherResponse(
+                id: cipherID,
+                type: .login,
+                name: encName,
                 login: LoginModel(
                     username: encUser,
                     password: sharedPassword,
                     uris: [LoginUriModel(uri: encURI, match: .domain)]
-                )
-            )
-            // Make item #1,499 the OLDEST revisionDate so naive top-200 queries would always miss it.
-            let revDate = baseDate.addingTimeInterval(TimeInterval(totalCount - index))
-            let row = AutoFillSnapshotCipher(
-                id: cipherID,
-                type: CipherType.login.rawValue,
-                revisionDate: BitwardenJSON.formatISO8601Date(revDate),
-                encName: encName.stringValue,
-                encBlob: try payload.encodedJSON()
+                ),
+                revisionDate: revDate
             )
             cipherRows.append(row)
         }
 
-        // Bulk-publish into a single `.ovsnap` snapshot.
-        try await fixture.snapshotBuilder.upsertCiphers(cipherRows, republishNow: true)
+        // Bulk-publish into SQLite ciphers + sealed display_index.
+        try await fixture.builder.upsertCiphers(cipherRows, republishNow: true)
 
-        _ = try await fixture.publishLease()
         _ = try await fixture.reader.unlockWithBiometrics(reason: "Discover 1500 items")
 
         // Exact host lookup finds item #1,499 immediately.
@@ -197,12 +185,12 @@ struct VaultReaderTests {
                 ]
             )
         )
-        let poisonedRow = AutoFillSnapshotCipher(
+        let poisonedRow = CipherResponse(
             id: "cipher-poison",
-            type: CipherType.login.rawValue,
-            revisionDate: BitwardenJSON.formatISO8601Date(Date()),
-            encName: try SymmetricCrypto.encrypt("Poisoned Secrets Login", using: fixture.userKey).stringValue,
-            encBlob: try poisonedPayload.encodedJSON()
+            type: .login,
+            name: try SymmetricCrypto.encrypt("Poisoned Secrets Login", using: fixture.userKey),
+            login: poisonedPayload.login,
+            revisionDate: Date()
         )
         let precomputed = AutoFillDisplayRecordInput(
             title: "Poisoned Secrets Login",
@@ -216,16 +204,15 @@ struct VaultReaderTests {
         )
         let pubKeyring = VaultKeyring()
         _ = try await pubKeyring.unlock(accountID: fixture.accountID, userKey: fixture.userKey)
-        try await fixture.snapshotStore.publish(
-            AutoFillSnapshotBuildInput(
-                accountID: fixture.accountID,
-                ciphers: [poisonedRow],
-                precomputedDisplays: ["cipher-poison": precomputed]
-            ),
+        try await fixture.store.upsertCipher(poisonedRow, accountID: fixture.accountID)
+        try await AutoFillDisplayIndex.publishAll(
+            accountID: fixture.accountID,
+            ciphers: [poisonedRow],
+            precomputedDisplays: ["cipher-poison": precomputed],
+            store: fixture.store,
             keyring: pubKeyring
         )
 
-        _ = try await fixture.publishLease()
         _ = try await fixture.reader.unlockWithBiometrics(reason: "Listing test")
 
         let allCandidates = try await fixture.reader.candidates(forDomain: "poison.test")
@@ -251,7 +238,6 @@ struct VaultReaderTests {
             uris: [PlaintextUri(uri: "https://bank.example/signin")]
         )
 
-        _ = try await fixture.publishLease()
         _ = try await fixture.reader.unlockWithBiometrics(reason: "Fill test")
 
         let validRecordID = CredentialRecordIdentifier.encode(
@@ -337,7 +323,6 @@ struct VaultReaderTests {
             uris: [PlaintextUri(uri: "https://github.com/login")]
         )
 
-        _ = try await fixture.publishLease()
         _ = try await fixture.reader.unlockWithBiometrics(reason: "JIT fill")
 
         let pwCandidates = try await fixture.reader.candidates(forDomain: "github.com", kind: .password)
@@ -389,7 +374,6 @@ struct VaultReaderTests {
         let fixture = try await VaultReaderTestFixture()
         defer { Task { await fixture.cleanup() } }
 
-        _ = try await fixture.publishLease()
         _ = try await fixture.reader.unlockWithBiometrics(reason: "Register passkey")
 
         let regClientDataHash = Data(SHA256.hash(data: Data("registration-challenge".utf8)))
@@ -423,9 +407,10 @@ struct VaultReaderTests {
         #expect(attestedData.credentialId == registered.credentialID)
         #expect(attestedData.cosePublicKey.algorithm == .edDSA)
 
-        // Confirm immutable snapshot does NOT contain the passkey yet (un-drained in inbox).
-        let dbRows = await fixture.snapshotBuilder.allCiphers()
-        #expect(dbRows.isEmpty)
+        // Confirm the optimistic passkey cipher + sealed Outbox mutation are durably in SQLite.
+        let expectedOfflineID = "offline-\(registered.stagedEntryID.uuidString.lowercased())"
+        #expect(try await fixture.store.cipher(accountID: fixture.accountID, id: expectedOfflineID) != nil)
+        #expect(try await fixture.store.pendingOutboxCount(accountID: fixture.accountID) == 1)
 
         // 1. Immediately visible in domain-filtered discovery (.passkey).
         let domainCandidates = try await fixture.reader.candidates(
@@ -438,7 +423,7 @@ struct VaultReaderTests {
         #expect(pendingCandidate.rpID == "passkeys.example.com")
         #expect(pendingCandidate.username == "alice@passkeys.example.com")
         #expect(pendingCandidate.credentialID == registered.credentialID)
-        #expect(pendingCandidate.cipherID == registered.stagedEntryID.uuidString.lowercased())
+        #expect(pendingCandidate.cipherID == expectedOfflineID)
 
         // 2. Immediately visible in manual picker searchCandidates (both query and empty recent view).
         let searchHits = try await fixture.reader.searchCandidates(query: "passkeys.example")
@@ -496,7 +481,6 @@ struct VaultReaderTests {
             passkeys: [passkey]
         )
 
-        _ = try await fixture.publishLease()
         _ = try await fixture.reader.unlockWithBiometrics(reason: "Assert DB passkey")
 
         let challengeHash = Data(SHA256.hash(data: Data("db-assert-challenge".utf8)))
@@ -543,23 +527,22 @@ struct VaultReaderTests {
         let sharedPassword = try SymmetricCrypto.encrypt("pw-1500", using: fixture.userKey)
 
         // Bulk insert 1,499 dummy logins first.
-        var rows: [AutoFillSnapshotCipher] = []
+        var rows: [CipherResponse] = []
         rows.reserveCapacity(totalCount - 1)
         for index in 0..<(totalCount - 1) {
             let encName = try SymmetricCrypto.encrypt("Dummy \(index)", using: fixture.userKey)
-            let payload = CipherPayload(login: LoginModel(password: sharedPassword))
             let revDate = baseDate.addingTimeInterval(TimeInterval(totalCount - index))
             rows.append(
-                AutoFillSnapshotCipher(
+                CipherResponse(
                     id: String(format: "bulk-%04d", index),
-                    type: CipherType.login.rawValue,
-                    revisionDate: BitwardenJSON.formatISO8601Date(revDate),
-                    encName: encName.stringValue,
-                    encBlob: try payload.encodedJSON()
+                    type: .login,
+                    name: encName,
+                    login: LoginModel(password: sharedPassword),
+                    revisionDate: revDate
                 )
             )
         }
-        try await fixture.snapshotBuilder.upsertCiphers(rows, republishNow: false)
+        try await fixture.builder.upsertCiphers(rows, republishNow: false)
 
         // Insert item #1,499 (the oldest item in the 1,500-item DB) with a passkey.
         let item1499CredID = Data("cred-id-item-1499-exact-bytes".utf8)
@@ -576,7 +559,6 @@ struct VaultReaderTests {
             revisionDate: baseDate.addingTimeInterval(-100)
         )
 
-        _ = try await fixture.publishLease()
         _ = try await fixture.reader.unlockWithBiometrics(reason: "Exclude credentials test")
 
         let challengeHash = Data(SHA256.hash(data: Data("exclude-challenge".utf8)))
@@ -656,16 +638,14 @@ struct VaultReaderTests {
             password: "pw2",
             uris: [PlaintextUri(uri: "https://exact.example.net", match: .never)]
         )
-        try await fixture.snapshotBuilder.recordUse(of: "cipher-host-only")
+        try await fixture.builder.recordUse(of: "cipher-host-only")
 
         let urlReader = VaultReader(
-            snapshotStore: fixture.snapshotStore,
+            store: fixture.store,
             keychain: fixture.keychain,
-            accessState: fixture.accessState,
-            eventInbox: fixture.eventInbox
+            eventStore: fixture.eventStore
         )
 
-        _ = try await fixture.publishLease(mode: .activeAppSession, hostUnlocked: true)
         _ = try await urlReader.unlockWithBiometrics(reason: "URL init unlock")
 
         let exact = try await urlReader.candidates(forDomain: "exact.example.net", kind: .password)
@@ -677,9 +657,9 @@ struct VaultReaderTests {
         #expect(sibling.isEmpty)
 
         await urlReader.lock()
-        await fixture.accessState.markHostLocked(accountID: fixture.accountID)
-        await #expect(throws: VaultReaderError.leaseRevoked) {
-            _ = try await urlReader.unlockWithBiometrics(reason: "Locked host")
+        await fixture.keychain.disableBiometricUnlock(accountID: fixture.accountID)
+        await #expect(throws: VaultReaderError.biometricUnavailable) {
+            _ = try await urlReader.unlockWithBiometrics(reason: "Disabled biometrics")
         }
         #expect(await urlReader.isUnlocked == false)
     }
@@ -703,7 +683,6 @@ struct VaultReaderTests {
             uris: [PlaintextUri(uri: "https://unrelated.example.org", match: .domain)]
         )
 
-        _ = try await fixture.publishLease()
         _ = try await fixture.reader.unlockWithBiometrics(reason: "Regex URI lookup")
 
         let urlMatches = try await fixture.reader.candidates(
@@ -748,7 +727,6 @@ struct VaultReaderTests {
             passkeys: [passkey]
         )
 
-        _ = try await fixture.publishLease()
         _ = try await fixture.reader.unlockWithBiometrics(reason: "Monotonic signCount assertions")
 
         let challenge1 = Data(SHA256.hash(data: Data("challenge-1".utf8)))
@@ -771,12 +749,13 @@ struct VaultReaderTests {
         )
         #expect(second.nextSignCount == 7)
 
-        let staged = try await fixture.eventInbox.inspectPendingSnapshot(
-            accountID: fixture.accountID
-        ).passkeySignCountUpdates
-        #expect(staged.count == 1)
-        #expect(staged.last?.cipherID == "cipher-pk-counter")
-        #expect(staged.last?.signCount == 7)
+        let storedCipher = try #require(try await fixture.store.cipher(accountID: fixture.accountID, id: "cipher-pk-counter"))
+        let detail = try await fixture.keyring.decryptDetail(
+            accountID: fixture.accountID,
+            record: CipherRecordInput(accountID: fixture.accountID, response: storedCipher)
+        )
+        #expect(detail.login?.passkeys.first?.counter == "7")
+        #expect(try await fixture.store.pendingOutboxMutations(accountID: fixture.accountID, entityType: .cipher).count == 2)
         await fixture.cleanup()
     }
 
@@ -803,9 +782,8 @@ struct VaultReaderTests {
             totp: "JBSWY3DPEHPK3PXP",
             uris: [PlaintextUri(uri: "https://example.com/login", match: .domain)]
         )
-        try await fixture.snapshotBuilder.recordUse(of: "cipher-mobile-otp")
+        try await fixture.builder.recordUse(of: "cipher-mobile-otp")
 
-        _ = try await fixture.publishLease()
         _ = try await fixture.reader.unlockWithBiometrics(reason: "Unlock for OTP list")
 
         // Ordered multi-serviceIdentifier lookup: `m.example.com` exact match ranks first, deduplicated.
@@ -868,7 +846,6 @@ struct VaultReaderTests {
             ]
         )
 
-        _ = try await fixture.publishLease()
         _ = try await fixture.reader.unlockWithBiometrics(reason: "Unlock for conditional upgrade")
 
         // Sibling already has a passkey -> nil.
@@ -906,7 +883,7 @@ struct VaultReaderTests {
             algorithm: COSEAlgorithm.es256.rawValue,
             pkcs8PrivateKeyBase64URL: Base64URL.encode(condKey.pkcs8Representation)
         )
-        try await fixture.eventInbox.append(.passkeyRegistered(staged))
+        try await fixture.eventStore.append(.passkeyRegistered(staged))
 
         // Re-unlock reader: write-only staged passkey is immediately discoverable & target is no longer eligible.
         _ = try await fixture.reader.unlockWithBiometrics(reason: "Re-unlock")
@@ -927,8 +904,6 @@ struct VaultReaderTests {
     func textInsertableTwoStageAndViewPasswordEnforcement() async throws {
         let fixture = try await VaultReaderTestFixture()
         defer { Task { await fixture.cleanup() } }
-
-        let nowStr = BitwardenJSON.formatISO8601Date(Date())
 
         // 1. Real card for stage-2 JIT decrypt & masking check.
         let readableCardPayload = CipherPayload(
@@ -970,31 +945,32 @@ struct VaultReaderTests {
             )
         )
 
-        try await fixture.snapshotBuilder.upsertCiphers([
-            AutoFillSnapshotCipher(
+        let nowDate = Date()
+        try await fixture.builder.upsertCiphers([
+            CipherResponse(
                 id: "card-real",
-                type: CipherType.card.rawValue,
-                revisionDate: nowStr,
-                encName: try SymmetricCrypto.encrypt("Corporate Card", using: fixture.userKey).stringValue,
-                encBlob: try readableCardPayload.encodedJSON()
+                type: .card,
+                name: try SymmetricCrypto.encrypt("Corporate Card", using: fixture.userKey),
+                card: readableCardPayload.card,
+                revisionDate: nowDate
             ),
-            AutoFillSnapshotCipher(
+            CipherResponse(
                 id: "login-personal",
-                type: CipherType.login.rawValue,
-                revisionDate: nowStr,
-                encName: try SymmetricCrypto.encrypt("Personal Login", using: fixture.userKey).stringValue,
-                encBlob: try restrictedLoginPayload.encodedJSON()
+                type: .login,
+                name: try SymmetricCrypto.encrypt("Personal Login", using: fixture.userKey),
+                login: restrictedLoginPayload.login,
+                fields: restrictedLoginPayload.fields,
+                revisionDate: nowDate
             ),
-            AutoFillSnapshotCipher(
+            CipherResponse(
                 id: "ssh-never-insert",
-                type: CipherType.sshKey.rawValue,
-                revisionDate: nowStr,
-                encName: try SymmetricCrypto.encrypt("Prod SSH Key", using: fixture.userKey).stringValue,
-                encBlob: try sshPayload.encodedJSON()
+                type: .sshKey,
+                name: try SymmetricCrypto.encrypt("Prod SSH Key", using: fixture.userKey),
+                sshKey: sshPayload.sshKey,
+                revisionDate: nowDate
             ),
         ])
 
-        _ = try await fixture.publishLease()
         _ = try await fixture.reader.unlockWithBiometrics(reason: "Unlock for text insert")
 
         // Stage 1: lists cards & login cleanly and excludes SSH key.
@@ -1036,7 +1012,6 @@ struct VaultReaderTests {
 
         let readerWithSaves = fixture.reader
 
-        _ = try await fixture.publishLease()
         _ = try await readerWithSaves.unlockWithBiometrics(reason: "Unlock for save")
 
         let result = try await readerWithSaves.stageConfirmedPasswordSave(
@@ -1072,7 +1047,6 @@ struct VaultReaderTests {
         let fixture = try await VaultReaderTestFixture()
         defer { Task { await fixture.cleanup() } }
 
-        let nowStr = BitwardenJSON.formatISO8601Date(Date())
         let reader = fixture.reader
 
         // 1. Reprompt-protected login (must be excluded from textInsertableItems/Fields AND conditional upgrade).
@@ -1093,25 +1067,25 @@ struct VaultReaderTests {
             )
         )
 
-        try await fixture.snapshotBuilder.upsertCiphers([
-            AutoFillSnapshotCipher(
+        let nowDate = Date()
+        try await fixture.builder.upsertCiphers([
+            CipherResponse(
                 id: "login-reprompt",
-                type: CipherType.login.rawValue,
+                type: .login,
+                name: try SymmetricCrypto.encrypt("Reprompt Bank", using: fixture.userKey),
                 reprompt: 1,
-                revisionDate: nowStr,
-                encName: try SymmetricCrypto.encrypt("Reprompt Bank", using: fixture.userKey).stringValue,
-                encBlob: try repromptPayload.encodedJSON()
+                login: repromptPayload.login,
+                revisionDate: nowDate
             ),
-            AutoFillSnapshotCipher(
+            CipherResponse(
                 id: "login-pk-only",
-                type: CipherType.login.rawValue,
-                revisionDate: nowStr,
-                encName: try SymmetricCrypto.encrypt("Passkey Only Login", using: fixture.userKey).stringValue,
-                encBlob: try pkOnlyPayload.encodedJSON()
+                type: .login,
+                name: try SymmetricCrypto.encrypt("Passkey Only Login", using: fixture.userKey),
+                login: pkOnlyPayload.login,
+                revisionDate: nowDate
             ),
         ], republishNow: true)
 
-        _ = try await fixture.publishLease()
         _ = try await reader.unlockWithBiometrics(reason: "Unlock for hardening test")
 
         // A. Reprompt items excluded from ProvidesTextToInsert (both stages).
@@ -1171,7 +1145,6 @@ struct VaultReaderTests {
             passkeys: [parentPasskey]
         )
 
-        _ = try await fixture.publishLease()
         _ = try await fixture.reader.unlockWithBiometrics(reason: "Exact RP ID test")
 
         // Also stage a pending handoff passkey for `corp.example.com` to verify pending passkeys
@@ -1251,7 +1224,6 @@ struct VaultReaderTests {
             ]
         )
 
-        _ = try await fixture.publishLease()
         _ = try await fixture.reader.unlockWithBiometrics(reason: "URI hardening test")
 
         // 1. HTTPS-saved credential rejected on explicit `http://` query, allowed on `https://` and bare host.
@@ -1324,7 +1296,6 @@ struct VaultReaderTests {
             reprompt: 1
         )
 
-        _ = try await fixture.publishLease()
         _ = try await fixture.reader.unlockWithBiometrics(reason: "Reprompt enforcement test")
 
         let pwRecordID = CredentialRecordIdentifier.encode(

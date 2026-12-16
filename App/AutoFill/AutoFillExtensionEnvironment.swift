@@ -1,11 +1,17 @@
 import Foundation
 import VaultPrimitives
 import VaultAutoFillEngine
+import VaultStorage
 
-/// Composes the least-privilege, zero-SQLite, zero-network AutoFill runtime inside the
-/// credential provider extension process.
+/// Composes the hybrid SQLite-backed AutoFill runtime inside the credential provider extension.
+///
+/// - Read path: 100% local SQLite `display_index` + O(1) single-row cipher reads.
+/// - Write path: Atomic SQLite optimistic cipher + `outbox_mutations` commit with optional
+///   bounded 2.5s direct Vaultwarden upload via short-lived scoped access grants.
+/// - Explicit `closeConnection()` on `lockAndReset()` / memory warning to prevent iOS `0xdead10cc`.
 actor AutoFillExtensionEnvironment {
     private var reader: VaultReader?
+    private var sharedStore: VaultSQLiteStore?
 
     private nonisolated func sharedKeychain() -> KeychainBridge {
         KeychainBridge(
@@ -25,36 +31,42 @@ actor AutoFillExtensionEnvironment {
         return groupURL
     }
 
-    func makeAccessState() -> AutoFillAccessStateStore {
-        AutoFillAccessStateStore(keychain: sharedKeychain())
+    func makeSQLiteStore() throws -> VaultSQLiteStore {
+        if let sharedStore { return sharedStore }
+        let store = try VaultSQLiteStore(rootDirectory: try sharedGroupURL())
+        self.sharedStore = store
+        return store
+    }
+
+    func activeAccountID() async -> String? {
+        guard let store = try? makeSQLiteStore() else { return nil }
+        let id = (try? await store.activeAccountID()) ?? nil
+        return id
     }
 
     func makeConditionalTicketStore() -> ConditionalPasskeyUpgradeTicketStore {
         ConditionalPasskeyUpgradeTicketStore(keychain: sharedKeychain())
     }
 
-    func makeEventInbox() throws -> AutoFillEventInbox {
-        let inboxDir = try sharedGroupURL().appendingPathComponent("inbox", isDirectory: true)
-        return AutoFillEventInbox(keychain: sharedKeychain(), directoryURL: inboxDir)
+    func makeEventStore() throws -> AutoFillOutboxEventStore {
+        AutoFillOutboxEventStore(keychain: sharedKeychain(), store: try makeSQLiteStore())
     }
 
     func makeReader() async throws -> VaultReader {
         if let reader { return reader }
 
-        let groupURL = try sharedGroupURL()
+        let store = try makeSQLiteStore()
         let keychain = sharedKeychain()
-        let snapshotsDir = groupURL.appendingPathComponent("snapshots", isDirectory: true)
-        let snapshotStore = AutoFillSnapshotStore(directoryURL: snapshotsDir)
-        let accessState = AutoFillAccessStateStore(keychain: keychain)
-        let inboxDir = groupURL.appendingPathComponent("inbox", isDirectory: true)
-        let inbox = AutoFillEventInbox(keychain: keychain, directoryURL: inboxDir)
+        let eventStore = AutoFillOutboxEventStore(keychain: keychain, store: store)
+        let grantStore = AutoFillUploadGrantStore(keychain: keychain)
+        let uploader = URLSessionAutoFillDirectUploader(grantStore: grantStore, timeoutSeconds: 2.5)
 
         let created = VaultReader(
-            snapshotStore: snapshotStore,
+            store: store,
             keyring: VaultKeyring(maximumArgon2MemoryKiB: KDF.extensionSafeMaximumMemoryKiB),
             keychain: keychain,
-            accessState: accessState,
-            eventInbox: inbox
+            eventStore: eventStore,
+            directUploader: uploader
         )
         self.reader = created
         return created
@@ -80,6 +92,9 @@ actor AutoFillExtensionEnvironment {
         if let reader {
             await reader.handleMemoryWarning()
         }
+        if let sharedStore {
+            await sharedStore.closeConnection()
+        }
     }
 
     func lockAndReset() async {
@@ -87,6 +102,9 @@ actor AutoFillExtensionEnvironment {
         self.reader = nil
         if let existing {
             await existing.lock()
+        }
+        if let sharedStore {
+            await sharedStore.closeConnection()
         }
     }
 }

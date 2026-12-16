@@ -217,16 +217,11 @@ public final class SettingsViewModel {
         store.activeAccount?.biometricUnlockEnabled ?? false
     }
 
-    public var autoFillIndependentBiometric: Bool {
-        store.activeAccount?.autoFillAccessMode == .independentBiometric
-    }
-
     public var sshAgentStatus: SSHAgentStatus {
         store.sshAgentStatus
     }
 
     public private(set) var isUpdatingBiometrics: Bool = false
-    public private(set) var isUpdatingAutoFillAccessMode: Bool = false
     public private(set) var isUpdatingSSHAgent: Bool = false
     public var errorMessage: String?
 
@@ -302,23 +297,6 @@ public final class SettingsViewModel {
         defer { isUpdatingBiometrics = false }
         do {
             let updated = try await session.setBiometricUnlock(enabled: enabled)
-            await store.refreshAll()
-            errorMessage = nil
-            return updated
-        } catch {
-            let mapped = VaultCoreError.map(error)
-            errorMessage = mapped.localizedDescription
-            throw mapped
-        }
-    }
-
-    @discardableResult
-    public func setAutoFillIndependentBiometric(_ enabled: Bool) async throws -> AccountInfo {
-        isUpdatingAutoFillAccessMode = true
-        defer { isUpdatingAutoFillAccessMode = false }
-        let mode: AutoFillAccessMode = enabled ? .independentBiometric : .activeAppSession
-        do {
-            let updated = try await session.configureAutoFillAccess(mode: mode)
             await store.refreshAll()
             errorMessage = nil
             return updated

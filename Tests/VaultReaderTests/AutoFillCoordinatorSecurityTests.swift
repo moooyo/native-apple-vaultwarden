@@ -9,7 +9,6 @@ struct AutoFillCoordinatorSecurityTests {
     func ensureUnlockedCoalescesSameTargetAccount() async throws {
         let fixture = try await VaultReaderTestFixture(accountID: "acct-coalesce-1")
         defer { Task { await fixture.cleanup() } }
-        try await fixture.publishLease()
 
         fixture.seStore.setNextUnwrapHook {
             try? await Task.sleep(for: .milliseconds(80))

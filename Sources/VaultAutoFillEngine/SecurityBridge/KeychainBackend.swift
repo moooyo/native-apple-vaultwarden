@@ -83,29 +83,35 @@ public struct DataProtectionKeychainItemStore: KeychainItemStore {
     }
 
     public func get(account: String, accessGroup: String) async throws -> Data? {
-        var query = baseQuery(account: account, accessGroup: accessGroup)
-        query[kSecReturnData as String] = true
-        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(with: Result {
+                    var readQuery = self.baseQuery(account: account, accessGroup: accessGroup)
+                    readQuery[kSecReturnData as String] = true
+                    readQuery[kSecMatchLimit as String] = kSecMatchLimitOne
 
-        return try autoreleasepool {
-            var item: CFTypeRef?
-            let status = SecItemCopyMatching(query as CFDictionary, &item)
-            switch status {
-            case errSecSuccess:
-                guard let cfData = item, CFGetTypeID(cfData) == CFDataGetTypeID() else {
-                    throw SecurityBridgeError.unexpected(errSecDecode)
-                }
-                // Copy into uniquely-owned mutable Swift `Data` so callers' `SecureBytes.erase`
-                // wipes the live buffer in place without triggering CoW on bridged `CFData`.
-                return Self.copyMutableData(from: cfData as! CFData)
-            case errSecItemNotFound:
-                return nil
-            case errSecUserCanceled:
-                throw SecurityBridgeError.userCanceled
-            case errSecAuthFailed:
-                throw SecurityBridgeError.authenticationFailed
-            default:
-                throw SecurityBridgeError.unexpected(status)
+                    return try autoreleasepool {
+                        var item: CFTypeRef?
+                        let status = SecItemCopyMatching(readQuery as CFDictionary, &item)
+                        switch status {
+                        case errSecSuccess:
+                            guard let cfData = item, CFGetTypeID(cfData) == CFDataGetTypeID() else {
+                                throw SecurityBridgeError.unexpected(errSecDecode)
+                            }
+                            // Copy into uniquely-owned mutable Swift `Data` so callers' `SecureBytes.erase`
+                            // wipes the live buffer in place without triggering CoW on bridged `CFData`.
+                            return Self.copyMutableData(from: cfData as! CFData)
+                        case errSecItemNotFound:
+                            return nil
+                        case errSecUserCanceled:
+                            throw SecurityBridgeError.userCanceled
+                        case errSecAuthFailed:
+                            throw SecurityBridgeError.authenticationFailed
+                        default:
+                            throw SecurityBridgeError.unexpected(status)
+                        }
+                    }
+                })
             }
         }
     }
@@ -159,10 +165,6 @@ public struct DataProtectionSecureEnclaveKeyStore: SecureEnclaveKeyStore {
     public init() {}
 
     public func createBiometricKey(tag: String, accessGroup: String) throws {
-        // Always rotate the Secure Enclave key on enrollment so re-enabling biometrics after
-        // adding/removing a fingerprint never wraps under a permanently invalidated .biometryCurrentSet key.
-        deleteKey(tag: tag, accessGroup: accessGroup)
-
         var acError: Unmanaged<CFError>?
         guard let access = SecAccessControlCreateWithFlags(
             kCFAllocatorDefault,
@@ -384,6 +386,8 @@ public struct DataProtectionSecureEnclaveKeyStore: SecureEnclaveKeyStore {
                 return .userCanceled
             case .userFallback:
                 return .passwordFallback
+            case .biometryNotEnrolled, .biometryLockout:
+                return .biometricInvalidated
             default:
                 return .unavailable
             }
@@ -474,37 +478,68 @@ public actor KeychainBridge {
 
     // MARK: - Biometric Unlock
 
-    /// Generates (or reuses) the account's Secure Enclave biometric key, ECIES-wraps `userKey`,
-    /// and stores the ciphertext in Keychain. All temporary plaintext buffers are zeroed via `SecureBytes.erase`.
+    private static let biometricEnvelopeMagic = Data("OVBK2:".utf8)
+
+    /// Non-destructively rotates the account's Secure Enclave biometric key: creates a fresh
+    /// `.biometryCurrentSet` SE key under a unique generation tag, ECIES-wraps `userKey`,
+    /// commits the versioned envelope to Keychain, and only THEN deletes any previous SE key.
     public func enableBiometricUnlock(
         userKey: SymmetricCryptoKey,
         accountID: String? = nil
-    ) throws {
+    ) async throws {
         guard let secureEnclave else {
             throw SecurityBridgeError.unavailable
         }
 
-        let tag = biometricKeyTag(accountID: accountID)
+        let baseTag = biometricKeyTag(accountID: accountID)
         let account = biometricWrappedKeyAccount(accountID: accountID)
 
-        let ciphertext: Data = try autoreleasepool {
-            var rawKey: Data
-            do {
-                rawKey = try userKey.withLiveCombinedBytes { Data($0) }
-            } catch {
-                throw SecurityBridgeError.invalidUserKey
-            }
-            defer { rawKey.withUnsafeMutableBytes(SecureBytes.erase) }
-
-            guard rawKey.count == 64, !rawKey.allSatisfy({ $0 == 0 }) else {
-                throw SecurityBridgeError.invalidUserKey
-            }
-
-            try secureEnclave.createBiometricKey(tag: tag, accessGroup: scope)
-            return try secureEnclave.wrap(rawKey, tag: tag, accessGroup: scope)
+        let previousTag: String?
+        if let existing = try? await itemStore.get(account: account, accessGroup: scope) {
+            previousTag = Self.decodeBiometricEnvelope(existing, defaultTag: baseTag).tag
+        } else {
+            previousTag = nil
         }
-        // The ciphertext is protected by the SE biometric key; no second Keychain ACL needed.
-        try itemStore.set(ciphertext, account: account, accessGroup: scope)
+
+        let nextTag = "\(baseTag).\(UUID().uuidString.prefix(8).lowercased())"
+        let ciphertext: Data
+        do {
+            ciphertext = try autoreleasepool {
+                var rawKey: Data
+                do {
+                    rawKey = try userKey.withLiveCombinedBytes { Data($0) }
+                } catch {
+                    throw SecurityBridgeError.invalidUserKey
+                }
+                defer { rawKey.withUnsafeMutableBytes(SecureBytes.erase) }
+
+                guard rawKey.count == 64, !rawKey.allSatisfy({ $0 == 0 }) else {
+                    throw SecurityBridgeError.invalidUserKey
+                }
+
+                try secureEnclave.createBiometricKey(tag: nextTag, accessGroup: scope)
+                return try secureEnclave.wrap(rawKey, tag: nextTag, accessGroup: scope)
+            }
+        } catch {
+            secureEnclave.deleteKey(tag: nextTag, accessGroup: scope)
+            throw error
+        }
+
+        let envelope = Self.encodeBiometricEnvelope(tag: nextTag, ciphertext: ciphertext)
+        do {
+            // The ciphertext is protected by the SE biometric key; no second Keychain ACL needed.
+            try itemStore.set(envelope, account: account, accessGroup: scope)
+        } catch {
+            secureEnclave.deleteKey(tag: nextTag, accessGroup: scope)
+            throw error
+        }
+
+        if let previousTag, previousTag != nextTag {
+            secureEnclave.deleteKey(tag: previousTag, accessGroup: scope)
+        }
+        if baseTag != nextTag {
+            secureEnclave.deleteKey(tag: baseTag, accessGroup: scope)
+        }
     }
 
     /// Evaluates biometrics, unwraps the stored 64-byte `SymmetricCryptoKey`, and erases all
@@ -517,19 +552,29 @@ public actor KeychainBridge {
             throw SecurityBridgeError.unavailable
         }
 
-        let tag = biometricKeyTag(accountID: accountID)
+        let baseTag = biometricKeyTag(accountID: accountID)
         let account = biometricWrappedKeyAccount(accountID: accountID)
 
-        guard let ciphertext = try await itemStore.get(account: account, accessGroup: scope) else {
+        guard let stored = try await itemStore.get(account: account, accessGroup: scope) else {
             throw SecurityBridgeError.notFound
         }
+        let (tag, ciphertext) = Self.decodeBiometricEnvelope(stored, defaultTag: baseTag)
+        guard secureEnclave.hasKey(tag: tag, accessGroup: scope) else {
+            throw SecurityBridgeError.biometricInvalidated
+        }
 
-        var rawKey = try await secureEnclave.unwrap(
-            ciphertext,
-            tag: tag,
-            accessGroup: scope,
-            reason: reason
-        )
+        var rawKey: Data
+        do {
+            rawKey = try await secureEnclave.unwrap(
+                ciphertext,
+                tag: tag,
+                accessGroup: scope,
+                reason: reason
+            )
+        } catch SecurityBridgeError.notFound {
+            // Wrapped blob existed in Keychain, but `.biometryCurrentSet` invalidated the SE key.
+            throw SecurityBridgeError.biometricInvalidated
+        }
         defer { rawKey.withUnsafeMutableBytes(SecureBytes.erase) }
 
         guard rawKey.count == 64, !rawKey.allSatisfy({ $0 == 0 }) else {
@@ -546,20 +591,49 @@ public actor KeychainBridge {
     /// Returns `true` only when both the Secure Enclave key and the wrapped-key ciphertext exist.
     public func isBiometricUnlockEnabled(accountID: String? = nil) async -> Bool {
         guard let secureEnclave else { return false }
-        let tag = biometricKeyTag(accountID: accountID)
-        guard secureEnclave.hasKey(tag: tag, accessGroup: scope) else { return false }
+        let baseTag = biometricKeyTag(accountID: accountID)
         let account = biometricWrappedKeyAccount(accountID: accountID)
-        let ciphertext = try? await itemStore.get(account: account, accessGroup: scope)
-        return (ciphertext ?? nil) != nil
+        guard let stored = (try? await itemStore.get(account: account, accessGroup: scope)) ?? nil else {
+            return false
+        }
+        let (tag, _) = Self.decodeBiometricEnvelope(stored, defaultTag: baseTag)
+        return secureEnclave.hasKey(tag: tag, accessGroup: scope)
     }
 
     /// Removes both the wrapped-key ciphertext and the Secure Enclave key for `accountID`.
-    public func disableBiometricUnlock(accountID: String? = nil) {
+    public func disableBiometricUnlock(accountID: String? = nil) async {
         guard let secureEnclave else { return }
-        let tag = biometricKeyTag(accountID: accountID)
+        let baseTag = biometricKeyTag(accountID: accountID)
         let account = biometricWrappedKeyAccount(accountID: accountID)
+        if let stored = (try? await itemStore.get(account: account, accessGroup: scope)) ?? nil {
+            let (activeTag, _) = Self.decodeBiometricEnvelope(stored, defaultTag: baseTag)
+            secureEnclave.deleteKey(tag: activeTag, accessGroup: scope)
+        }
         try? itemStore.remove(account: account, accessGroup: scope)
-        secureEnclave.deleteKey(tag: tag, accessGroup: scope)
+        secureEnclave.deleteKey(tag: baseTag, accessGroup: scope)
+    }
+
+    private static func encodeBiometricEnvelope(tag: String, ciphertext: Data) -> Data {
+        var data = Data()
+        data.append(biometricEnvelopeMagic)
+        data.append(contentsOf: tag.utf8)
+        data.append(0)
+        data.append(ciphertext)
+        return data
+    }
+
+    private static func decodeBiometricEnvelope(_ data: Data, defaultTag: String) -> (tag: String, ciphertext: Data) {
+        guard data.starts(with: biometricEnvelopeMagic) else {
+            return (defaultTag, data)
+        }
+        let body = data.dropFirst(biometricEnvelopeMagic.count)
+        guard let sep = body.firstIndex(of: 0),
+              let tag = String(data: body[..<sep], encoding: .utf8),
+              !tag.isEmpty else {
+            return (defaultTag, data)
+        }
+        let payloadStart = body.index(after: sep)
+        return (tag, Data(body[payloadStart...]))
     }
 
     // MARK: - Generic Secrets

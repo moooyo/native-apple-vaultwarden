@@ -34,12 +34,6 @@ public enum VaultStorageError: Error, LocalizedError, Sendable, Equatable {
 
 // MARK: - Shared Policy & Account Enums
 
-/// AutoFill extension unlock policy for an account.
-public enum AutoFillAccessMode: String, Codable, Sendable, Equatable, Hashable {
-    case activeAppSession
-    case independentBiometric
-}
-
 /// Remote authentication status of a locally stored account.
 public enum AccountSessionStatus: String, Codable, Sendable, Equatable, Hashable {
     case active
@@ -310,23 +304,20 @@ public struct AccountLocalState: Codable, Sendable, Equatable {
     public var generatorHistory: [EncryptedGeneratorHistoryItem]
     public var passkeyImportReceipts: [String: Date]
     public var sshPublicIdentities: [SSHPublicIdentityRecord]
-    public var autoFillAccessMode: AutoFillAccessMode
-    public var autoFillSnapshotPublishedAt: Date?
+    public var autoFillIndexPublishedAt: Date?
 
     public init(
         recentUse: [String: Date] = [:],
         generatorHistory: [EncryptedGeneratorHistoryItem] = [],
         passkeyImportReceipts: [String: Date] = [:],
         sshPublicIdentities: [SSHPublicIdentityRecord] = [],
-        autoFillAccessMode: AutoFillAccessMode = .activeAppSession,
-        autoFillSnapshotPublishedAt: Date? = nil
+        autoFillIndexPublishedAt: Date? = nil
     ) {
         self.recentUse = recentUse
         self.generatorHistory = generatorHistory
         self.passkeyImportReceipts = passkeyImportReceipts
         self.sshPublicIdentities = sshPublicIdentities
-        self.autoFillAccessMode = autoFillAccessMode
-        self.autoFillSnapshotPublishedAt = autoFillSnapshotPublishedAt
+        self.autoFillIndexPublishedAt = autoFillIndexPublishedAt
     }
 }
 
@@ -337,6 +328,7 @@ public enum OutboxEntityType: String, Codable, Sendable, Equatable, Hashable {
     case folder
     case passkeySignCount
     case credentialUpdate
+    case autoFillEvent = "autofill_event"
 }
 
 public enum OutboxOperation: String, Codable, Sendable, Equatable, Hashable {
@@ -396,6 +388,7 @@ public enum DisplayIndexTokenKind: Int, Codable, Sendable, Equatable, Hashable {
     case host = 2
     case rpID = 3
     case credentialID = 4
+    case specialURIRule = 5
 }
 
 public struct DisplayIndexToken: Sendable, Equatable, Hashable {
