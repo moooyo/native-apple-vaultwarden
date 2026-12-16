@@ -1,73 +1,125 @@
 import Foundation
 
+/// Strongly-typed decrypted payload body for a `PlaintextCipher`.
+///
+/// Makes `CipherType` vs payload mismatches structurally unrepresentable.
+public enum CipherBody: Codable, Sendable, Equatable {
+    case login(PlaintextLogin)
+    case secureNote(PlaintextSecureNote)
+    case card(PlaintextCard)
+    case identity(PlaintextIdentity)
+    case sshKey(PlaintextSshKey)
+
+    public var cipherType: CipherType {
+        switch self {
+        case .login: return .login
+        case .secureNote: return .secureNote
+        case .card: return .card
+        case .identity: return .identity
+        case .sshKey: return .sshKey
+        }
+    }
+
+    public static func defaultBody(for type: CipherType) -> CipherBody {
+        switch type {
+        case .login: return .login(PlaintextLogin())
+        case .secureNote: return .secureNote(PlaintextSecureNote())
+        case .card: return .card(PlaintextCard())
+        case .identity: return .identity(PlaintextIdentity())
+        case .sshKey: return .sshKey(PlaintextSshKey())
+        }
+    }
+}
+
 /// Full just-in-time decrypted cipher used for single-item inspection and editing.
 ///
 /// Intentionally carries zero cryptographic wire types (`EncString` is never exposed here);
 /// key-envelope status is represented strictly as domain metadata (`usesPerItemKey`).
 public struct PlaintextCipher: Codable, Sendable, Equatable {
     public var id: String?
-    public var type: CipherType
+    public var body: CipherBody
     public var name: String
     public var notes: String?
     public var folderID: String?
     public var favorite: Bool
     public var reprompt: Int
     public var usesPerItemKey: Bool
-    public var login: PlaintextLogin?
-    public var card: PlaintextCard?
-    public var identity: PlaintextIdentity?
-    public var secureNote: PlaintextSecureNote?
-    public var sshKey: PlaintextSshKey?
     public var fields: [PlaintextField]
     public var attachments: [PlaintextAttachment]
     public var passwordHistory: [PlaintextPasswordHistory]
     public var revision: RevisionTimestamp?
-    public var revisionDate: Date?
     public var creationDate: Date?
     public var deletedDate: Date?
     public var archivedDate: Date?
 
+    /// Derived from `body.cipherType`; assigning a different `CipherType` switches `body`
+    /// to that type's default payload.
+    public var type: CipherType {
+        get { body.cipherType }
+        set {
+            if body.cipherType != newValue {
+                body = .defaultBody(for: newValue)
+            }
+        }
+    }
+
+    /// Derived directly from `revision` so the two can never drift out of sync.
+    public var revisionDate: Date? { revision?.date }
+
+    public var login: PlaintextLogin? {
+        get { if case .login(let v) = body { return v }; return nil }
+        set { if let v = newValue { body = .login(v) } }
+    }
+
+    public var card: PlaintextCard? {
+        get { if case .card(let v) = body { return v }; return nil }
+        set { if let v = newValue { body = .card(v) } }
+    }
+
+    public var identity: PlaintextIdentity? {
+        get { if case .identity(let v) = body { return v }; return nil }
+        set { if let v = newValue { body = .identity(v) } }
+    }
+
+    public var secureNote: PlaintextSecureNote? {
+        get { if case .secureNote(let v) = body { return v }; return nil }
+        set { if let v = newValue { body = .secureNote(v) } }
+    }
+
+    public var sshKey: PlaintextSshKey? {
+        get { if case .sshKey(let v) = body { return v }; return nil }
+        set { if let v = newValue { body = .sshKey(v) } }
+    }
+
     public init(
         id: String? = nil,
-        type: CipherType = .login,
+        body: CipherBody = .login(PlaintextLogin()),
         name: String = "",
         notes: String? = nil,
         folderID: String? = nil,
         favorite: Bool = false,
         reprompt: Int = 0,
         usesPerItemKey: Bool = false,
-        login: PlaintextLogin? = nil,
-        card: PlaintextCard? = nil,
-        identity: PlaintextIdentity? = nil,
-        secureNote: PlaintextSecureNote? = nil,
-        sshKey: PlaintextSshKey? = nil,
         fields: [PlaintextField] = [],
         attachments: [PlaintextAttachment] = [],
         passwordHistory: [PlaintextPasswordHistory] = [],
         revision: RevisionTimestamp? = nil,
-        revisionDate: Date? = nil,
         creationDate: Date? = nil,
         deletedDate: Date? = nil,
         archivedDate: Date? = nil
     ) {
         self.id = id
-        self.type = type
+        self.body = body
         self.name = name
         self.notes = notes
         self.folderID = folderID
         self.favorite = favorite
         self.reprompt = reprompt
         self.usesPerItemKey = usesPerItemKey
-        self.login = login
-        self.card = card
-        self.identity = identity
-        self.secureNote = secureNote
-        self.sshKey = sshKey
         self.fields = fields
         self.attachments = attachments
         self.passwordHistory = passwordHistory
         self.revision = revision
-        self.revisionDate = revisionDate
         self.creationDate = creationDate
         self.deletedDate = deletedDate
         self.archivedDate = archivedDate
@@ -522,18 +574,5 @@ public struct PlaintextSend: Identifiable, Codable, Sendable, Equatable, Hashabl
             shareURL: rawShareURL,
             publicationState: publicationState
         )
-    }
-}
-
-/// Decrypted vault folder.
-public struct PlaintextFolder: Identifiable, Codable, Sendable, Equatable, Hashable {
-    public var id: String
-    public var name: String
-    public var revisionDate: Date?
-
-    public init(id: String, name: String, revisionDate: Date? = nil) {
-        self.id = id
-        self.name = name
-        self.revisionDate = revisionDate
     }
 }

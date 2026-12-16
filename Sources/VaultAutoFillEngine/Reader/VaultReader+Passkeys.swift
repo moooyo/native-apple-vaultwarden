@@ -248,41 +248,29 @@ extension VaultReader {
         )
 
         let draft = PlaintextCipher(
-            type: .login,
-            name: rpName.isEmpty ? normalizedRPID : rpName,
-            login: PlaintextLogin(
+            body: .login(PlaintextLogin(
                 username: userName,
                 uris: [PlaintextUri(uri: "https://\(normalizedRPID)", match: .domain)],
                 passkeys: [passkey]
-            )
+            )),
+            name: rpName.isEmpty ? normalizedRPID : rpName
         )
 
         let stagedUUID = UUID()
         let stagedID = stagedUUID.uuidString.lowercased()
         let tempCipherID = "offline-\(stagedID)"
 
-        let encrypted: EncryptedCipherResult
+        let request: CipherRequest
         do {
-            encrypted = try await keyring.encryptCipher(accountID: accountID, plaintext: draft)
+            request = try await keyring.encryptCipher(accountID: accountID, plaintext: draft)
         } catch {
             throw VaultReaderError.invalidCredentialMaterial
         }
 
-        let request = CipherRequest(
-            type: .login,
-            name: encrypted.encName,
-            notes: encrypted.encNotes,
-            folderId: nil,
-            favorite: false,
-            reprompt: 0,
-            key: encrypted.encCipherKey,
-            payload: encrypted.payload
-        )
-
-        let optimisticCipher = Self.makeOptimisticCipherResponse(
+        let optimisticCipher = CipherResponse(
             id: tempCipherID,
             request: request,
-            revisionDate: now,
+            revision: RevisionTimestamp(date: now),
             creationDate: now
         )
         let displayEntry = try await AutoFillDisplayIndex.buildEntry(
@@ -341,10 +329,7 @@ extension VaultReader {
 
         let recordIdentifier = CredentialRecordIdentifier.encode(
             accountID: accountID,
-            cipherID: finalCipherID,
-            kind: .passkey,
-            serviceIdentifier: normalizedRPID,
-            user: userName
+            cipherID: finalCipherID
         )
         return RegisteredPasskeyOutput(
             credentialID: regResult.credentialId,
@@ -469,36 +454,25 @@ extension VaultReader {
         login.passkeys[passkeyIndex].counter = String(nextSignCount)
         updatedDetail.login = login
 
-        guard let encrypted = try? await keyring.encryptCipher(
+        guard let request = try? await keyring.encryptCipher(
             accountID: accountID,
             plaintext: updatedDetail,
             generatePerItemKey: cipher.key != nil,
             existingEncCipherKey: cipher.key,
-            existingAttachments: cipher.attachments
+            existingAttachments: cipher.attachments,
+            lastKnownRevision: cipher.revision
         ) else {
             try await stageSignCountEvent(accountID: accountID, cipherID: cipher.id, credentialID: credentialID, nextSignCount: nextSignCount)
             return
         }
 
-        let request = CipherRequest(
-            type: cipher.type,
-            name: encrypted.encName,
-            notes: encrypted.encNotes,
-            folderId: cipher.folderId,
-            favorite: cipher.favorite,
-            reprompt: cipher.reprompt,
-            key: encrypted.encCipherKey,
-            payload: encrypted.payload,
-            lastKnownRevision: cipher.revision
-        )
-
         let now = Date()
-        let optimistic = Self.makeOptimisticCipherResponse(
+        let optimistic = CipherResponse(
             id: cipher.id,
             request: request,
-            revisionDate: cipher.revisionDate,
-            creationDate: cipher.creationDate,
-            attachments: cipher.attachments
+            attachments: cipher.attachments,
+            revision: cipher.revision,
+            creationDate: cipher.creationDate
         )
         let mutationID = UUID().uuidString.lowercased()
         let sealed = try await sealOutboxCipherRequest(request, accountID: accountID)

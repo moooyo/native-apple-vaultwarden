@@ -170,7 +170,10 @@ struct VaultReaderTests {
         let wrongKey = try SymmetricCryptoKey.random()
         defer { wrongKey.erase() }
         let poisoned = try SymmetricCrypto.encrypt("poison-secret", using: wrongKey)
-        let poisonedPayload = CipherPayload(
+        let poisonedRow = CipherResponse(
+            id: "cipher-poison",
+            type: .login,
+            name: try SymmetricCrypto.encrypt("Poisoned Secrets Login", using: fixture.userKey),
             login: LoginModel(
                 username: try SymmetricCrypto.encrypt("alice@poison.test", using: fixture.userKey),
                 password: poisoned,
@@ -183,13 +186,7 @@ struct VaultReaderTests {
                         rpId: try SymmetricCrypto.encrypt("poison.test", using: fixture.userKey)
                     ),
                 ]
-            )
-        )
-        let poisonedRow = CipherResponse(
-            id: "cipher-poison",
-            type: .login,
-            name: try SymmetricCrypto.encrypt("Poisoned Secrets Login", using: fixture.userKey),
-            login: poisonedPayload.login,
+            ),
             revisionDate: Date()
         )
         let precomputed = AutoFillDisplayRecordInput(
@@ -242,10 +239,7 @@ struct VaultReaderTests {
 
         let validRecordID = CredentialRecordIdentifier.encode(
             accountID: fixture.accountID,
-            cipherID: "cipher-bank",
-            kind: .password,
-            serviceIdentifier: "bank.example",
-            user: "alice@bank.example"
+            cipherID: "cipher-bank"
         )
 
         // Tampered account tag character is rejected.
@@ -265,10 +259,7 @@ struct VaultReaderTests {
         // Cross-account record identifier is rejected.
         let wrongAccountRecordID = CredentialRecordIdentifier.encode(
             accountID: "other-account",
-            cipherID: "cipher-bank",
-            kind: .password,
-            serviceIdentifier: "bank.example",
-            user: "alice@bank.example"
+            cipherID: "cipher-bank"
         )
         await #expect(throws: VaultReaderError.invalidRecordIdentifier) {
             _ = try await fixture.reader.fillPassword(
@@ -290,10 +281,7 @@ struct VaultReaderTests {
         // Valid record bound to a domain that no longer exists on the live cipher is rejected.
         let staleDomainRecordID = CredentialRecordIdentifier.encode(
             accountID: fixture.accountID,
-            cipherID: "cipher-bank",
-            kind: .password,
-            serviceIdentifier: "old-bank.example",
-            user: "alice@bank.example"
+            cipherID: "cipher-bank"
         )
         await #expect(throws: VaultReaderError.invalidRecordIdentifier) {
             _ = try await fixture.reader.fillPassword(
@@ -752,7 +740,7 @@ struct VaultReaderTests {
         let storedCipher = try #require(try await fixture.store.cipher(accountID: fixture.accountID, id: "cipher-pk-counter"))
         let detail = try await fixture.keyring.decryptDetail(
             accountID: fixture.accountID,
-            record: CipherRecordInput(accountID: fixture.accountID, response: storedCipher)
+            cipher: storedCipher
         )
         #expect(detail.login?.passkeys.first?.counter == "7")
         #expect(try await fixture.store.pendingOutboxMutations(accountID: fixture.accountID, entityType: .cipher).count == 2)
@@ -905,68 +893,54 @@ struct VaultReaderTests {
         let fixture = try await VaultReaderTestFixture()
         defer { Task { await fixture.cleanup() } }
 
-        // 1. Real card for stage-2 JIT decrypt & masking check.
-        let readableCardPayload = CipherPayload(
-            card: CardModel(
-                cardholderName: try SymmetricCrypto.encrypt("Alice Smith", using: fixture.userKey),
-                brand: try SymmetricCrypto.encrypt("Mastercard", using: fixture.userKey),
-                number: try SymmetricCrypto.encrypt("5555 4444 3333 1234", using: fixture.userKey),
-                expMonth: try SymmetricCrypto.encrypt("9", using: fixture.userKey),
-                expYear: try SymmetricCrypto.encrypt("2029", using: fixture.userKey),
-                code: try SymmetricCrypto.encrypt("777", using: fixture.userKey)
-            )
-        )
-        // 3. Restricted login (`viewPassword == false`) with hidden custom field.
-        let restrictedLoginPayload = CipherPayload(
-            login: LoginModel(
-                username: try SymmetricCrypto.encrypt("restricted@corp.example", using: fixture.userKey),
-                password: try SymmetricCrypto.encrypt("TopSecretOrgPass!", using: fixture.userKey),
-                uris: [LoginUriModel(uri: try SymmetricCrypto.encrypt("https://corp.example", using: fixture.userKey), match: .domain)]
-            ),
-            fields: [
-                FieldModel(
-                    type: .text,
-                    name: try SymmetricCrypto.encrypt("Department", using: fixture.userKey),
-                    value: try SymmetricCrypto.encrypt("Security", using: fixture.userKey)
-                ),
-                FieldModel(
-                    type: .hidden,
-                    name: try SymmetricCrypto.encrypt("API Secret", using: fixture.userKey),
-                    value: try SymmetricCrypto.encrypt("sk-hidden-999", using: fixture.userKey)
-                ),
-            ]
-        )
-        // 4. SSH Key (must NEVER appear in ProvidesTextToInsert).
-        let sshPayload = CipherPayload(
-            sshKey: SshKeyModel(
-                privateKey: try SymmetricCrypto.encrypt("-----BEGIN OPENSSH PRIVATE KEY-----", using: fixture.userKey),
-                publicKey: try SymmetricCrypto.encrypt("ssh-ed25519 AAAA...", using: fixture.userKey),
-                keyFingerprint: try SymmetricCrypto.encrypt("SHA256:abc", using: fixture.userKey)
-            )
-        )
-
         let nowDate = Date()
         try await fixture.builder.upsertCiphers([
             CipherResponse(
                 id: "card-real",
                 type: .card,
                 name: try SymmetricCrypto.encrypt("Corporate Card", using: fixture.userKey),
-                card: readableCardPayload.card,
+                card: CardModel(
+                    cardholderName: try SymmetricCrypto.encrypt("Alice Smith", using: fixture.userKey),
+                    brand: try SymmetricCrypto.encrypt("Mastercard", using: fixture.userKey),
+                    number: try SymmetricCrypto.encrypt("5555 4444 3333 1234", using: fixture.userKey),
+                    expMonth: try SymmetricCrypto.encrypt("9", using: fixture.userKey),
+                    expYear: try SymmetricCrypto.encrypt("2029", using: fixture.userKey),
+                    code: try SymmetricCrypto.encrypt("777", using: fixture.userKey)
+                ),
                 revisionDate: nowDate
             ),
             CipherResponse(
                 id: "login-personal",
                 type: .login,
                 name: try SymmetricCrypto.encrypt("Personal Login", using: fixture.userKey),
-                login: restrictedLoginPayload.login,
-                fields: restrictedLoginPayload.fields,
+                login: LoginModel(
+                    username: try SymmetricCrypto.encrypt("restricted@corp.example", using: fixture.userKey),
+                    password: try SymmetricCrypto.encrypt("TopSecretOrgPass!", using: fixture.userKey),
+                    uris: [LoginUriModel(uri: try SymmetricCrypto.encrypt("https://corp.example", using: fixture.userKey), match: .domain)]
+                ),
+                fields: [
+                    FieldModel(
+                        type: .text,
+                        name: try SymmetricCrypto.encrypt("Department", using: fixture.userKey),
+                        value: try SymmetricCrypto.encrypt("Security", using: fixture.userKey)
+                    ),
+                    FieldModel(
+                        type: .hidden,
+                        name: try SymmetricCrypto.encrypt("API Secret", using: fixture.userKey),
+                        value: try SymmetricCrypto.encrypt("sk-hidden-999", using: fixture.userKey)
+                    ),
+                ],
                 revisionDate: nowDate
             ),
             CipherResponse(
                 id: "ssh-never-insert",
                 type: .sshKey,
                 name: try SymmetricCrypto.encrypt("Prod SSH Key", using: fixture.userKey),
-                sshKey: sshPayload.sshKey,
+                sshKey: SshKeyModel(
+                    privateKey: try SymmetricCrypto.encrypt("-----BEGIN OPENSSH PRIVATE KEY-----", using: fixture.userKey),
+                    publicKey: try SymmetricCrypto.encrypt("ssh-ed25519 AAAA...", using: fixture.userKey),
+                    keyFingerprint: try SymmetricCrypto.encrypt("SHA256:abc", using: fixture.userKey)
+                ),
                 revisionDate: nowDate
             ),
         ])
@@ -1049,24 +1023,6 @@ struct VaultReaderTests {
 
         let reader = fixture.reader
 
-        // 1. Reprompt-protected login (must be excluded from textInsertableItems/Fields AND conditional upgrade).
-        let repromptPayload = CipherPayload(
-            login: LoginModel(
-                username: try SymmetricCrypto.encrypt("vip@bank.example", using: fixture.userKey),
-                password: try SymmetricCrypto.encrypt("VaultSecret!1", using: fixture.userKey),
-                uris: [LoginUriModel(uri: try SymmetricCrypto.encrypt("https://bank.example", using: fixture.userKey), match: .domain)]
-            )
-        )
-        // 2. Passkey-only login (no password yet) on `passkeyonly.example` for testing immediate visibility after Save Password.
-        let pkOnlyPayload = CipherPayload(
-            login: LoginModel(
-                username: try SymmetricCrypto.encrypt("pkuser@passkeyonly.example", using: fixture.userKey),
-                password: nil,
-                totp: try SymmetricCrypto.encrypt("JBSWY3DPEHPK3PXP", using: fixture.userKey),
-                uris: [LoginUriModel(uri: try SymmetricCrypto.encrypt("https://passkeyonly.example", using: fixture.userKey), match: .domain)]
-            )
-        )
-
         let nowDate = Date()
         try await fixture.builder.upsertCiphers([
             CipherResponse(
@@ -1074,14 +1030,23 @@ struct VaultReaderTests {
                 type: .login,
                 name: try SymmetricCrypto.encrypt("Reprompt Bank", using: fixture.userKey),
                 reprompt: 1,
-                login: repromptPayload.login,
+                login: LoginModel(
+                    username: try SymmetricCrypto.encrypt("vip@bank.example", using: fixture.userKey),
+                    password: try SymmetricCrypto.encrypt("VaultSecret!1", using: fixture.userKey),
+                    uris: [LoginUriModel(uri: try SymmetricCrypto.encrypt("https://bank.example", using: fixture.userKey), match: .domain)]
+                ),
                 revisionDate: nowDate
             ),
             CipherResponse(
                 id: "login-pk-only",
                 type: .login,
                 name: try SymmetricCrypto.encrypt("Passkey Only Login", using: fixture.userKey),
-                login: pkOnlyPayload.login,
+                login: LoginModel(
+                    username: try SymmetricCrypto.encrypt("pkuser@passkeyonly.example", using: fixture.userKey),
+                    password: nil,
+                    totp: try SymmetricCrypto.encrypt("JBSWY3DPEHPK3PXP", using: fixture.userKey),
+                    uris: [LoginUriModel(uri: try SymmetricCrypto.encrypt("https://passkeyonly.example", using: fixture.userKey), match: .domain)]
+                ),
                 revisionDate: nowDate
             ),
         ], republishNow: true)
@@ -1300,25 +1265,10 @@ struct VaultReaderTests {
 
         let pwRecordID = CredentialRecordIdentifier.encode(
             accountID: fixture.accountID,
-            cipherID: "cipher-reprompt-fill",
-            kind: .password,
-            serviceIdentifier: "vip.example.com",
-            user: "vip@example.com"
+            cipherID: "cipher-reprompt-fill"
         )
-        let otpRecordID = CredentialRecordIdentifier.encode(
-            accountID: fixture.accountID,
-            cipherID: "cipher-reprompt-fill",
-            kind: .oneTimeCode,
-            serviceIdentifier: "vip.example.com",
-            user: "vip@example.com"
-        )
-        let pkRecordID = CredentialRecordIdentifier.encode(
-            accountID: fixture.accountID,
-            cipherID: "cipher-reprompt-fill",
-            kind: .passkey,
-            serviceIdentifier: "vip.example.com",
-            user: "vip@example.com"
-        )
+        let otpRecordID = pwRecordID
+        let pkRecordID = pwRecordID
         let challengeHash = Data(SHA256.hash(data: Data("reprompt-pk-challenge".utf8)))
 
         await #expect(throws: VaultReaderError.repromptRequired) {

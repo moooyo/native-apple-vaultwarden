@@ -310,7 +310,23 @@ public final class ErasableBuffer: @unchecked Sendable {
     ) rethrows -> R {
         let byteCount = count
         return try state.withLock { locked in
-            try body(UnsafeMutableRawBufferPointer(start: locked.storage, count: byteCount))
+            precondition(!locked.erased, "Cannot mutate an already-erased ErasableBuffer")
+            return try body(UnsafeMutableRawBufferPointer(start: locked.storage, count: byteCount))
+        }
+    }
+
+    public func withMutableSpan<R: ~Copyable>(
+        _ body: (inout MutableSpan<UInt8>) throws -> R
+    ) rethrows -> R {
+        let byteCount = count
+        return try state.withLock { locked in
+            precondition(!locked.erased, "Cannot mutate an already-erased ErasableBuffer")
+            let typed = UnsafeMutableBufferPointer(
+                start: locked.storage.assumingMemoryBound(to: UInt8.self),
+                count: byteCount
+            )
+            var span = typed.mutableSpan
+            return try body(&span)
         }
     }
 

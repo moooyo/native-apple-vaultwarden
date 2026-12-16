@@ -269,39 +269,4 @@ public actor VaultReader {
         }
         return combined
     }
-
-    static func makeOptimisticCipherResponse(
-        id: String,
-        request: CipherRequest,
-        revisionDate: Date,
-        creationDate: Date? = nil,
-        attachments: [AttachmentModel]? = nil
-    ) -> CipherResponse {
-        CipherResponse(
-            id: id,
-            organizationId: nil,
-            folderId: request.folderId,
-            type: request.type,
-            name: request.name,
-            notes: request.notes,
-            favorite: request.favorite,
-            reprompt: request.reprompt,
-            edit: true,
-            viewPassword: true,
-            login: request.login,
-            card: request.card,
-            identity: request.identity,
-            secureNote: request.secureNote,
-            sshKey: request.sshKey,
-            fields: request.fields,
-            attachments: attachments,
-            collectionIds: nil,
-            passwordHistory: request.passwordHistory,
-            key: request.key,
-            revisionDate: revisionDate,
-            creationDate: creationDate,
-            deletedDate: nil,
-            archivedDate: nil
-        )
-    }
 }

@@ -73,17 +73,16 @@ struct LiveVaultwardenIntegrationTests {
         // 3. Create Login (with TOTP + URI) and Secure Note
         let createdLogin = try await harness.session.createCipher(
             PlaintextCipher(
-                type: .login,
-                name: "GitHub Live",
-                notes: "Integration login note",
-                folderID: renamedFolder.id,
-                favorite: true,
-                login: PlaintextLogin(
+                body: .login(PlaintextLogin(
                     username: "live-user@example.test",
                     password: "S3cure!LivePassword#99",
                     totp: "JBSWY3DPEHPK3PXP",
                     uris: [PlaintextUri(uri: "https://github.com/login", match: .domain)]
-                )
+                )),
+                name: "GitHub Live",
+                notes: "Integration login note",
+                folderID: renamedFolder.id,
+                favorite: true
             )
         )
         #expect(createdLogin.hasTOTP)
@@ -91,10 +90,9 @@ struct LiveVaultwardenIntegrationTests {
 
         let createdNote = try await harness.session.createCipher(
             PlaintextCipher(
-                type: .secureNote,
+                body: .secureNote(PlaintextSecureNote(type: .generic)),
                 name: "Recovery Note",
-                notes: "BACKUP-CODE-1234",
-                secureNote: PlaintextSecureNote(type: .generic)
+                notes: "BACKUP-CODE-1234"
             )
         )
         #expect(createdNote.type == .secureNote)
@@ -228,9 +226,8 @@ struct LiveVaultwardenIntegrationTests {
 
         let created = try await harness.session.createCipher(
             PlaintextCipher(
-                type: .login,
-                name: "Argon2 Test Login",
-                login: PlaintextLogin(username: "argon2@example.test", password: "Argon2-Secret-Password!")
+                body: .login(PlaintextLogin(username: "argon2@example.test", password: "Argon2-Secret-Password!")),
+                name: "Argon2 Test Login"
             )
         )
         let syncOutcome = try await harness.session.sync(forceFullSync: true)

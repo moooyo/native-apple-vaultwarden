@@ -89,16 +89,15 @@ struct Phase3ProtocolAndKeyringInteropTests {
 
         let personalPlain = PlaintextCipher(
             id: "c-update",
-            type: .login,
-            name: "Personal Tool",
-            login: PlaintextLogin(username: "alice", password: "pw-1")
+            body: .login(PlaintextLogin(username: "alice", password: "pw-1")),
+            name: "Personal Tool"
         )
-        let personalEnc = try await keyring.encryptCipher(
+        let personalReq = try await keyring.encryptCipher(
             accountID: "acct-update",
             plaintext: personalPlain,
             generatePerItemKey: true
         )
-        let personalWrappedKey = try #require(personalEnc.encCipherKey)
+        let personalWrappedKey = try #require(personalReq.key)
         let originalItemKey = try await keyring.unwrapCipherKey(personalWrappedKey, accountID: "acct-update")
         defer { originalItemKey.erase() }
 
@@ -117,22 +116,18 @@ struct Phase3ProtocolAndKeyringInteropTests {
             existingEncCipherKey: personalWrappedKey,
             existingAttachments: [attachment]
         )
-        let reWrappedKey = try #require(reEncrypted.encCipherKey)
+        let reWrappedKey = try #require(reEncrypted.key)
         let unwrappedAgain = try await keyring.unwrapCipherKey(reWrappedKey, accountID: "acct-update")
         defer { unwrappedAgain.erase() }
         #expect(unwrappedAgain == originalItemKey)
 
-        let record = CipherRecordInput(
+        let cipher = CipherResponse(
             id: "c-update",
-            accountID: "acct-update",
-            type: .login,
-            revisionDate: Date(timeIntervalSince1970: 1_700_000_000),
-            encName: reEncrypted.encName,
-            encNotes: reEncrypted.encNotes,
-            encBlob: try reEncrypted.payload.encodedJSON(),
-            encCipherKey: reWrappedKey
+            request: reEncrypted,
+            attachments: [attachment],
+            revision: RevisionTimestamp(date: Date(timeIntervalSince1970: 1_700_000_000))
         )
-        let detail = try await keyring.decryptDetail(accountID: "acct-update", record: record)
+        let detail = try await keyring.decryptDetail(accountID: "acct-update", cipher: cipher)
         #expect(detail.attachments.map(\.fileName) == ["keys.pem"])
     }
 

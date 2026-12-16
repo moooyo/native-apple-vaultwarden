@@ -80,10 +80,16 @@ public enum BitwardenJSON {
     }
 
     /// Converts leading PascalCase prefixes to camelCase while leaving snake_case and
-    /// already-camelCase keys untouched.
+    /// already-camelCase keys untouched. Handles common Bitwarden acronyms (`URIs` -> `uris`,
+    /// `RPID` -> `rpId`, `IPAddress` -> `ipAddress`, `FIDO2Credentials` -> `fido2Credentials`).
     static func foldPascalToCamel(_ key: String) -> String {
         guard let first = key.first, first.isASCII, first.isUppercase else {
             return key
+        }
+        switch key {
+        case "URIs": return "uris"
+        case "RPID": return "rpId"
+        default: break
         }
         let scalars = Array(key.unicodeScalars)
         var upperRunEnd = 0
@@ -97,6 +103,10 @@ public enum BitwardenJSON {
         }
         if upperRunEnd == 1 {
             return key.prefix(1).lowercased() + key.dropFirst()
+        }
+        // Pluralized trailing 's' directly after an acronym (e.g. "IDs" -> "ids", "URLs" -> "urls").
+        if upperRunEnd == scalars.count - 1, scalars[upperRunEnd] == "s" {
+            return key.lowercased()
         }
         // Leading acronym followed by another word (e.g. "IPAddress" -> "ipAddress", "URLPath" -> "urlPath").
         let nextScalar = scalars[upperRunEnd]
@@ -188,7 +198,10 @@ struct CaseInsensitiveDecodingContainer {
         let container = try decoder.container(keyedBy: AnyCodingKey.self)
         var map: [String: AnyCodingKey] = [:]
         map.reserveCapacity(container.allKeys.count)
-        for key in container.allKeys {
+        // Sort deterministically (preferring lowercase/camelCase ASCII keys over PascalCase)
+        // so case-collision resolution never depends on Dictionary hash-seed iteration order.
+        let sortedKeys = container.allKeys.sorted { $0.stringValue > $1.stringValue }
+        for key in sortedKeys {
             let folded = key.stringValue.lowercased()
             if map[folded] == nil {
                 map[folded] = key
@@ -200,14 +213,6 @@ struct CaseInsensitiveDecodingContainer {
 
     private func resolvedKey(for name: String) -> AnyCodingKey? {
         keyMap[name.lowercased()]
-    }
-
-    /// Ignore absent values, but not future fields a full replacement could lose.
-    func hasValuesOutside(_ known: Set<String>) throws -> Bool {
-        for (key, actual) in keyMap where !known.contains(key) {
-            if try !container.decodeNil(forKey: actual) { return true }
-        }
-        return false
     }
 
     func presence(of key: some CodingKey) throws -> FieldPresence {

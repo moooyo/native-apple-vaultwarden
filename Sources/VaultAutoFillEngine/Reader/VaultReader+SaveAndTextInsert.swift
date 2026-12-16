@@ -146,30 +146,20 @@ extension VaultReader {
             login.password = password
             updatedDetail.login = login
 
-            let encrypted = try await keyring.encryptCipher(
+            let request = try await keyring.encryptCipher(
                 accountID: accountID,
                 plaintext: updatedDetail,
                 generatePerItemKey: existingCipher.key != nil,
                 existingEncCipherKey: existingCipher.key,
-                existingAttachments: existingCipher.attachments
-            )
-            let request = CipherRequest(
-                type: existingCipher.type,
-                name: encrypted.encName,
-                notes: encrypted.encNotes,
-                folderId: existingCipher.folderId,
-                favorite: existingCipher.favorite,
-                reprompt: existingCipher.reprompt,
-                key: encrypted.encCipherKey,
-                payload: encrypted.payload,
+                existingAttachments: existingCipher.attachments,
                 lastKnownRevision: existingCipher.revision
             )
-            let optimistic = Self.makeOptimisticCipherResponse(
+            let optimistic = CipherResponse(
                 id: existingCipher.id,
                 request: request,
-                revisionDate: existingCipher.revisionDate,
-                creationDate: existingCipher.creationDate,
-                attachments: existingCipher.attachments
+                attachments: existingCipher.attachments,
+                revision: existingCipher.revision,
+                creationDate: existingCipher.creationDate
             )
             let displayEntry = try await AutoFillDisplayIndex.buildEntry(
                 accountID: accountID,
@@ -221,30 +211,19 @@ extension VaultReader {
         } else {
             let uriString = normalizedHost.contains("://") ? normalizedHost : "https://\(normalizedHost)"
             let draft = PlaintextCipher(
-                type: .login,
-                name: effectiveTitle,
-                login: PlaintextLogin(
+                body: .login(PlaintextLogin(
                     username: trimmedUsername.isEmpty ? nil : trimmedUsername,
                     password: password,
                     uris: [PlaintextUri(uri: uriString, match: .domain)]
-                )
+                )),
+                name: effectiveTitle
             )
             let tempID = "offline-\(entry.id)"
-            let encrypted = try await keyring.encryptCipher(accountID: accountID, plaintext: draft)
-            let request = CipherRequest(
-                type: .login,
-                name: encrypted.encName,
-                notes: encrypted.encNotes,
-                folderId: nil,
-                favorite: false,
-                reprompt: 0,
-                key: encrypted.encCipherKey,
-                payload: encrypted.payload
-            )
-            let optimistic = Self.makeOptimisticCipherResponse(
+            let request = try await keyring.encryptCipher(accountID: accountID, plaintext: draft)
+            let optimistic = CipherResponse(
                 id: tempID,
                 request: request,
-                revisionDate: now,
+                revision: RevisionTimestamp(date: now),
                 creationDate: now
             )
             let displayEntry = try await AutoFillDisplayIndex.buildEntry(
@@ -312,10 +291,7 @@ extension VaultReader {
 
         let recordID = CredentialRecordIdentifier.encode(
             accountID: accountID,
-            cipherID: finalCipherID,
-            kind: .password,
-            serviceIdentifier: normalizedHost,
-            user: Self.effectiveUser(username: trimmedUsername, title: effectiveTitle)
+            cipherID: finalCipherID
         )
         return (entry, recordID, normalizedHost)
     }
@@ -411,10 +387,7 @@ extension VaultReader {
 
         let detail: PlaintextCipher
         do {
-            detail = try await keyring.decryptDetail(
-                accountID: accountID,
-                record: CipherRecordInput(accountID: accountID, response: cipher)
-            )
+            detail = try await keyring.decryptDetail(accountID: accountID, cipher: cipher)
         } catch VaultKeyringError.locked {
             throw VaultReaderError.locked
         } catch {
@@ -466,7 +439,7 @@ extension VaultReader {
             ranked.append(
                 RankedCandidate(
                     candidate: CredentialCandidate(
-                        id: CredentialRecordIdentifier.encode(accountID: accountID, cipherID: backingID, kind: .password),
+                        id: CredentialRecordIdentifier.encode(accountID: accountID, cipherID: backingID),
                         cipherID: backingID,
                         accountID: accountID,
                         kind: .password,

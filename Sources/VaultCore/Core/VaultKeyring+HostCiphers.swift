@@ -212,25 +212,24 @@ extension VaultKeyring {
 
     public func decryptVaultProjections(
         accountID: String,
-        records: [CipherRecordInput],
+        ciphers: [CipherResponse],
         scope: VaultProjectionScope = .all,
         onMissingKey: MissingKeyStrategy = .placeholder()
     ) async throws -> VaultDecryptedProjections {
         let context = try requireContext(for: accountID)
-        guard !records.isEmpty else { return VaultDecryptedProjections() }
+        guard !ciphers.isEmpty else { return VaultDecryptedProjections() }
 
         let isolatedKey = context.userKey.isolatedCopy()
         let expectedGen = context.generation
         defer { isolatedKey.erase() }
 
         let items: [ProjectedItem] = try await NonCooperativeWorkerPool.shared.run { context in
-            let decoder = BitwardenJSON.decoder()
-            return try records.map { record in
+            return try ciphers.map { cipher in
                 try context.checkCancellation()
                 return try Self.decryptProjectionRecord(
-                    record: record,
+                    accountID: accountID,
+                    cipher: cipher,
                     baseKey: isolatedKey,
-                    decoder: decoder,
                     scope: scope,
                     onMissingKey: onMissingKey
                 )
@@ -270,12 +269,12 @@ extension VaultKeyring {
 
     public func decryptSummaries(
         accountID: String,
-        records: [CipherRecordInput],
+        ciphers: [CipherResponse],
         onMissingKey: MissingKeyStrategy = .placeholder()
     ) async throws -> [CipherSummary] {
         try await decryptVaultProjections(
             accountID: accountID,
-            records: records,
+            ciphers: ciphers,
             scope: .summaries,
             onMissingKey: onMissingKey
         ).summaries
@@ -283,29 +282,22 @@ extension VaultKeyring {
 
     public func decryptIdentityProjections(
         accountID: String,
-        records: [CipherRecordInput]
+        ciphers: [CipherResponse]
     ) async throws -> [LoginIdentityProjection] {
         try await decryptVaultProjections(
             accountID: accountID,
-            records: records,
+            ciphers: ciphers,
             scope: .identityAndAutoFill,
             onMissingKey: .skip
         ).identityProjections
     }
 
-    public func decryptLoginTOTP(accountID: String, record: CipherRecordInput) throws -> String? {
-        guard record.type == .login else { return nil }
-        let payload: CipherPayload?
-        do {
-            payload = try record.resolvedPayload()
-        } catch {
-            throw VaultKeyringError.decryptionFailed
-        }
-        guard let encTOTP = payload?.login?.totp else { return nil }
+    public func decryptLoginTOTP(accountID: String, cipher: CipherResponse) throws -> String? {
+        guard cipher.type == .login, let encTOTP = cipher.login?.totp else { return nil }
 
         let context = try requireContext(for: accountID)
         let baseKey = context.userKey
-        let itemKey = try record.encCipherKey.map { try Self.unwrapSymmetricKey($0, using: baseKey) }
+        let itemKey = try cipher.key.map { try Self.unwrapSymmetricKey($0, using: baseKey) }
         defer { itemKey?.erase() }
         return try Self.decryptText(encTOTP, using: itemKey ?? baseKey)
     }
@@ -330,37 +322,31 @@ extension VaultKeyring {
     // MARK: - Single-Record Projection
 
     nonisolated private static func decryptProjectionRecord(
-        record: CipherRecordInput,
+        accountID: String,
+        cipher: CipherResponse,
         baseKey: SymmetricCryptoKey,
-        decoder: JSONDecoder,
         scope: VaultProjectionScope,
         onMissingKey: MissingKeyStrategy
     ) throws -> ProjectedItem {
         let wantSummary = scope.contains(.summaries)
         let wantSearch = scope.contains(.searchDocuments)
         let wantAutoFill = scope.contains(.identityAndAutoFill)
-            && record.deletedDate == nil
-            && record.archivedDate == nil
+            && cipher.deletedDate == nil
+            && cipher.archivedDate == nil
 
-        var payload: CipherPayload?
-        var payloadDecodeFailed = false
-        do {
-            payload = try record.resolvedPayload(using: decoder)
-        } catch {
-            payloadDecodeFailed = true
-        }
-        let hasAttachments = !(payload?.attachments?.isEmpty ?? true)
+        let hasAttachments = !(cipher.attachments?.isEmpty ?? true)
 
         let itemKey: SymmetricCryptoKey?
         let name: String
         do {
-            itemKey = try record.encCipherKey.map { try Self.unwrapSymmetricKey($0, using: baseKey) }
-            name = try Self.decryptText(record.encName, using: itemKey ?? baseKey)
+            itemKey = try cipher.key.map { try Self.unwrapSymmetricKey($0, using: baseKey) }
+            name = try Self.decryptText(cipher.name, using: itemKey ?? baseKey)
         } catch VaultKeyringError.locked {
             throw VaultKeyringError.locked
         } catch {
             return try handleUnreadableRecord(
-                record: record,
+                accountID: accountID,
+                cipher: cipher,
                 hasAttachments: hasAttachments,
                 wantSummary: wantSummary,
                 onMissingKey: onMissingKey,
@@ -370,7 +356,7 @@ extension VaultKeyring {
         defer { itemKey?.erase() }
         let key = itemKey ?? baseKey
 
-        var fieldFailed = payloadDecodeFailed
+        var fieldFailed = false
         func tryField(_ enc: EncString?) throws -> String? {
             guard let enc else { return nil }
             do {
@@ -405,9 +391,9 @@ extension VaultKeyring {
         var sshFP: String?
         var sshComment: String?
 
-        switch record.type {
+        switch cipher.type {
         case .login:
-            if let login = payload?.login {
+            if let login = cipher.login {
                 hasTOTP = login.totp != nil
                 hasPasskey = !(login.fido2Credentials?.isEmpty ?? true)
 
@@ -474,7 +460,7 @@ extension VaultKeyring {
                         }
                     }
 
-                    if wantAutoFill && !payloadDecodeFailed && loginFieldsOK {
+                    if wantAutoFill && loginFieldsOK {
                         let hasPassword = try login.password.map { enc in
                             (try tryField(enc))?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
                         } ?? false
@@ -483,9 +469,9 @@ extension VaultKeyring {
                         let hasValidTOTP = totpRaw.flatMap { try? TOTP.parse($0) } != nil
 
                         identityProjection = LoginIdentityProjection(
-                            cipherID: record.id,
+                            cipherID: cipher.id,
                             name: name,
-                            favorite: record.favorite,
+                            favorite: cipher.favorite,
                             username: loginUsername,
                             uris: loginURIs,
                             hasPassword: hasPassword,
@@ -505,7 +491,7 @@ extension VaultKeyring {
             }
 
         case .card:
-            if let card = payload?.card {
+            if let card = cipher.card {
                 cardBrand = try tryField(card.brand)
                 cardholderName = try tryField(card.cardholderName)
                 if let encNumber = card.number {
@@ -524,16 +510,16 @@ extension VaultKeyring {
                 } else {
                     subtitle = brand ?? holder
                 }
-                if wantAutoFill && !payloadDecodeFailed {
+                if wantAutoFill {
                     let afSub = [brand, holder].compactMap { $0 }.joined(separator: " · ")
                     autoFillDisplay = makeBasicAutoFillDisplay(name: name, subtitle: afSub.isEmpty ? nil : afSub)
                 }
-            } else if wantAutoFill && !payloadDecodeFailed {
+            } else if wantAutoFill {
                 autoFillDisplay = makeBasicAutoFillDisplay(name: name, subtitle: nil)
             }
 
         case .identity:
-            if let id = payload?.identity {
+            if let id = cipher.identity {
                 func idField(_ enc: EncString?, index: Bool) throws -> String? {
                     let value = try tryField(enc)
                     if index, let t = nonEmptyTrimmed(value) { idSearchValues.append(t) }
@@ -553,20 +539,23 @@ extension VaultKeyring {
                 }
                 let fullName = [nonEmptyTrimmed(idFirst), nonEmptyTrimmed(idLast)].compactMap { $0 }.joined(separator: " ")
                 subtitle = nonEmptyTrimmed(idEmail) ?? (fullName.isEmpty ? nil : fullName) ?? nonEmptyTrimmed(idUser)
-                if wantAutoFill && !payloadDecodeFailed {
-                    autoFillDisplay = makeBasicAutoFillDisplay(name: name, subtitle: fullName.isEmpty ? nonEmptyTrimmed(idCompany) : fullName)
+                if wantAutoFill {
+                    autoFillDisplay = makeBasicAutoFillDisplay(
+                        name: name,
+                        subtitle: nonEmptyTrimmed(fullName) ?? nonEmptyTrimmed(idEmail) ?? nonEmptyTrimmed(idCompany)
+                    )
                 }
-            } else if wantAutoFill && !payloadDecodeFailed {
+            } else if wantAutoFill {
                 autoFillDisplay = makeBasicAutoFillDisplay(name: name, subtitle: nil)
             }
 
         case .secureNote:
-            if wantAutoFill && !payloadDecodeFailed {
+            if wantAutoFill {
                 autoFillDisplay = makeBasicAutoFillDisplay(name: name, subtitle: nil)
             }
 
         case .sshKey:
-            if let ssh = payload?.sshKey {
+            if let ssh = cipher.sshKey {
                 if let fp = try tryField(ssh.keyFingerprint) {
                     sshFP = fp
                     if !fp.isEmpty { subtitle = fp }
@@ -584,32 +573,32 @@ extension VaultKeyring {
         var result = ProjectedItem()
         if wantSummary {
             result.summary = CipherSummary(
-                id: record.id,
-                accountID: record.accountID,
-                type: record.type,
+                id: cipher.id,
+                accountID: accountID,
+                type: cipher.type,
                 name: name,
                 subtitle: subtitle,
-                folderID: record.folderID,
-                favorite: record.favorite,
-                reprompt: record.reprompt,
+                folderID: cipher.folderId,
+                favorite: cipher.favorite,
+                reprompt: cipher.reprompt,
                 hasTOTP: hasTOTP,
                 hasPasskey: hasPasskey,
                 hasAttachments: hasAttachments,
                 domains: domains,
-                revisionDate: record.revisionDate,
-                creationDate: record.creationDate,
-                deletedDate: record.deletedDate,
-                archivedDate: record.archivedDate
+                revisionDate: cipher.revisionDate,
+                creationDate: cipher.creationDate,
+                deletedDate: cipher.deletedDate,
+                archivedDate: cipher.archivedDate
             )
         }
 
         if wantSearch && !fieldFailed {
             var notes: String?
             var customFields: [SearchDocumentCipher.CustomField] = []
-            if record.reprompt == 0 {
-                notes = try tryField(record.encNotes)
+            if cipher.reprompt == 0 {
+                notes = try tryField(cipher.notes)
                 if !fieldFailed {
-                    for field in payload?.fields ?? [] where field.type != .hidden {
+                    for field in cipher.fields ?? [] where field.type != .hidden {
                         let fName = try tryField(field.name)
                         let fVal = try tryField(field.value)
                         if fieldFailed { break }
@@ -619,13 +608,13 @@ extension VaultKeyring {
             }
             if !fieldFailed {
                 result.searchDocument = SearchDocumentCipher(
-                    id: record.id,
-                    type: record.type,
+                    id: cipher.id,
+                    type: cipher.type,
                     name: name,
                     notes: notes,
-                    folderID: record.folderID,
-                    favorite: record.favorite,
-                    reprompt: record.reprompt,
+                    folderID: cipher.folderId,
+                    favorite: cipher.favorite,
+                    reprompt: cipher.reprompt,
                     hasTOTP: hasTOTP,
                     hasPasskey: hasPasskey,
                     hasAttachments: hasAttachments,
@@ -645,10 +634,10 @@ extension VaultKeyring {
                     sshFingerprint: sshFP,
                     sshPublicKeyComment: sshComment,
                     customFields: customFields,
-                    revisionDate: record.revisionDate,
-                    creationDate: record.creationDate,
-                    deletedDate: record.deletedDate,
-                    archivedDate: record.archivedDate
+                    revisionDate: cipher.revisionDate,
+                    creationDate: cipher.creationDate,
+                    deletedDate: cipher.deletedDate,
+                    archivedDate: cipher.archivedDate
                 )
             }
         }
@@ -656,7 +645,7 @@ extension VaultKeyring {
         if wantAutoFill {
             result.identityProjection = identityProjection
             if let autoFillDisplay {
-                result.autoFillDisplay = (record.id, autoFillDisplay)
+                result.autoFillDisplay = (cipher.id, autoFillDisplay)
             }
         }
         return result
@@ -672,7 +661,8 @@ extension VaultKeyring {
     }
 
     nonisolated private static func handleUnreadableRecord(
-        record: CipherRecordInput,
+        accountID: String,
+        cipher: CipherResponse,
         hasAttachments: Bool,
         wantSummary: Bool,
         onMissingKey: MissingKeyStrategy,
@@ -683,22 +673,22 @@ extension VaultKeyring {
             var item = ProjectedItem()
             if wantSummary {
                 item.summary = CipherSummary(
-                    id: record.id,
-                    accountID: record.accountID,
-                    type: record.type,
+                    id: cipher.id,
+                    accountID: accountID,
+                    type: cipher.type,
                     name: placeholderName,
                     subtitle: nil,
-                    folderID: record.folderID,
-                    favorite: record.favorite,
-                    reprompt: record.reprompt,
+                    folderID: cipher.folderId,
+                    favorite: cipher.favorite,
+                    reprompt: cipher.reprompt,
                     hasTOTP: false,
                     hasPasskey: false,
                     hasAttachments: hasAttachments,
                     domains: [],
-                    revisionDate: record.revisionDate,
-                    creationDate: record.creationDate,
-                    deletedDate: record.deletedDate,
-                    archivedDate: record.archivedDate
+                    revisionDate: cipher.revisionDate,
+                    creationDate: cipher.creationDate,
+                    deletedDate: cipher.deletedDate,
+                    archivedDate: cipher.archivedDate
                 )
             }
             return item

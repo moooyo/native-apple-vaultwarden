@@ -389,10 +389,9 @@ struct VaultViewModelsIntegrationTests {
 
         let created = try await harness.session.createCipher(
             PlaintextCipher(
-                type: .login,
+                body: .login(PlaintextLogin(username: "alice", password: "bank-secret")),
                 name: "Protected Bank",
-                reprompt: 1,
-                login: PlaintextLogin(username: "alice", password: "bank-secret")
+                reprompt: 1
             )
         )
         await store.refreshVaultProjections()

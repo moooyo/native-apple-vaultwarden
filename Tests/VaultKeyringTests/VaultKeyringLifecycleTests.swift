@@ -273,8 +273,8 @@ struct VaultKeyringLifecycleTests {
         try await keyring.unlock(accountID: "acct-a", userKey: keyA)
         try await keyring.unlock(accountID: "acct-b", userKey: keyB)
 
-        let derivedA = try await keyring.deriveAutoFillSnapshotKey(accountID: "acct-a")
-        let derivedB = try await keyring.deriveAutoFillSnapshotKey(accountID: "acct-b")
+        let derivedA = try await keyring.derivePurposeKey(accountID: "acct-a", info: "OpenVault.TestPurpose.v1")
+        let derivedB = try await keyring.derivePurposeKey(accountID: "acct-b", info: "OpenVault.TestPurpose.v1")
         defer {
             derivedA.erase()
             derivedB.erase()
@@ -286,7 +286,7 @@ struct VaultKeyringLifecycleTests {
 
         await keyring.lock(accountID: "acct-a")
         await #expect(throws: VaultKeyringError.locked) {
-            _ = try await keyring.deriveAutoFillSnapshotKey(accountID: "acct-a")
+            _ = try await keyring.derivePurposeKey(accountID: "acct-a", info: "OpenVault.TestPurpose.v1")
         }
     }
 

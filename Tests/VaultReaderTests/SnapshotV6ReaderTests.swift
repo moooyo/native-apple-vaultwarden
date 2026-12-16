@@ -163,7 +163,7 @@ struct OVS1ReaderTests {
         let storedCipher = try #require(try await fixture.store.cipher(accountID: fixture.accountID, id: "cipher-sc-mono"))
         let detail = try await fixture.keyring.decryptDetail(
             accountID: fixture.accountID,
-            record: CipherRecordInput(accountID: fixture.accountID, response: storedCipher)
+            cipher: storedCipher
         )
         #expect(detail.login?.passkeys.first?.counter == "7")
         #expect(try await fixture.store.pendingOutboxMutations(accountID: fixture.accountID, entityType: .cipher).count == 2)

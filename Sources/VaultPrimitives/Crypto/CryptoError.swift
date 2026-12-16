@@ -11,9 +11,5 @@ public enum CryptoError: Error, Equatable, Sendable {
     case kdfFailed
     case insufficientKdfParameters
     case excessiveKdfParameters
-    case unsupportedKdfType(Int)
     case randomGenerationFailed
-    case invalidRSAKey
-    case rsaOperationFailed
-    case invalidExportFormat
 }

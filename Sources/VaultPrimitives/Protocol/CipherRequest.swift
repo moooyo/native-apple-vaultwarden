@@ -61,38 +61,6 @@ public struct CipherRequest: Codable, Sendable, Equatable {
         self.encryptedFor = encryptedFor
     }
 
-    public init(
-        type: CipherType,
-        name: EncString,
-        notes: EncString? = nil,
-        folderId: String? = nil,
-        favorite: Bool = false,
-        reprompt: Int = 0,
-        key: EncString? = nil,
-        payload: CipherPayload,
-        lastKnownRevision: RevisionTimestamp? = nil,
-        encryptedFor: String? = nil
-    ) {
-        self.init(
-            type: type,
-            name: name,
-            notes: notes,
-            folderId: folderId,
-            favorite: favorite,
-            reprompt: reprompt,
-            key: key,
-            login: payload.login,
-            card: payload.card,
-            identity: payload.identity,
-            secureNote: payload.secureNote,
-            sshKey: payload.sshKey,
-            fields: payload.fields,
-            passwordHistory: payload.passwordHistory,
-            lastKnownRevision: lastKnownRevision,
-            encryptedFor: encryptedFor
-        )
-    }
-
     enum CodingKeys: String, CodingKey {
         case type
         case name

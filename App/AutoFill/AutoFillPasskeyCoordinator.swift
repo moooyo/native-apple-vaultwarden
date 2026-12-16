@@ -249,10 +249,7 @@ final class AutoFillPasskeyCoordinator {
 
                 let passkeyRecordID = CredentialRecordIdentifier.encode(
                     accountID: activeAccountID,
-                    cipherID: ticket.cipherID,
-                    kind: .passkey,
-                    serviceIdentifier: input.normalizedRPID,
-                    user: input.userName
+                    cipherID: ticket.cipherID
                 )
                 return .registered(
                     ConditionalPasskeyResult(

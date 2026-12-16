@@ -80,6 +80,42 @@ public struct CipherResponse: Codable, Sendable, Equatable {
         self.archivedDate = archivedDate
     }
 
+    /// Constructs a local wire `CipherResponse` directly from an encrypted `CipherRequest`.
+    public init(
+        id: String,
+        request: CipherRequest,
+        attachments: [AttachmentModel]? = nil,
+        revision: RevisionTimestamp,
+        creationDate: Date? = nil,
+        deletedDate: Date? = nil,
+        archivedDate: Date? = nil
+    ) {
+        self.id = id
+        self.organizationId = nil
+        self.folderId = request.folderId
+        self.type = request.type
+        self.name = request.name
+        self.notes = request.notes
+        self.favorite = request.favorite
+        self.reprompt = request.reprompt
+        self.edit = true
+        self.viewPassword = true
+        self.login = request.login
+        self.card = request.card
+        self.identity = request.identity
+        self.secureNote = request.secureNote
+        self.sshKey = request.sshKey
+        self.fields = request.fields
+        self.attachments = attachments
+        self.collectionIds = nil
+        self.passwordHistory = request.passwordHistory
+        self.key = request.key
+        self.revision = revision
+        self.creationDate = creationDate
+        self.deletedDate = deletedDate
+        self.archivedDate = archivedDate
+    }
+
     enum CodingKeys: String, CodingKey, CaseIterable {
         case id
         case organizationId

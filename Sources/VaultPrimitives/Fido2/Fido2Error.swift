@@ -6,14 +6,10 @@ public enum Fido2Error: Error, Sendable, Equatable {
 
     /// Key material could not be parsed or failed format validation.
     case invalidKey
-    /// Generating a new credential key pair failed.
-    case keyGenerationFailed
     /// The provided key's algorithm does not match the requested algorithm.
     case algorithmMismatch(expected: COSEAlgorithm, actual: COSEAlgorithm)
     /// Signing a payload failed.
     case signingFailed
-    /// Signature verification failed due to malformed input or cryptographic error.
-    case verificationFailed
 
     // MARK: - Authenticator Data and WebAuthn Parameters
 

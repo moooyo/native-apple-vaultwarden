@@ -201,13 +201,12 @@ public final class ItemEditViewModel {
     ) {
         self.session = session
         self.isEditing = false
-        var initial = PlaintextCipher(
-            type: type,
+        let initial = PlaintextCipher(
+            body: .defaultBody(for: type),
             name: "",
             folderID: folderID,
             favorite: favorite
         )
-        Self.ensureSubpayload(for: &initial)
         self.draft = initial
         self.loginURIs = []
         self.fields = []
@@ -310,7 +309,7 @@ public final class ItemEditViewModel {
     }
 
     public func clear() {
-        draft = PlaintextCipher(type: draft.type, name: "")
+        draft = PlaintextCipher(body: .defaultBody(for: draft.type), name: "")
         loginURIs = []
         fields = []
         repromptPassword = nil

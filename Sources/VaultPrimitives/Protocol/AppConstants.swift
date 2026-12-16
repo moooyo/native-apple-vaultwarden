@@ -41,26 +41,12 @@ public enum CredentialRecordIdentifier {
         return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 
-    public static func encode(
-        accountID: String,
-        cipherID: String,
-        kind: Kind = .password,
-        serviceIdentifier: String = "",
-        user: String = ""
-    ) -> String {
-        _ = (kind, serviceIdentifier, user)
+    public static func encode(accountID: String, cipherID: String) -> String {
         guard !accountID.isEmpty, !cipherID.isEmpty else { return "" }
         return "\(version)|\(accountTag(for: accountID))|\(cipherID)"
     }
 
-    public static func decode(
-        _ value: String,
-        expectedAccountID: String,
-        expectedKind: Kind = .password,
-        expectedServiceIdentifier: String = "",
-        expectedUser: String = ""
-    ) -> String? {
-        _ = (expectedKind, expectedServiceIdentifier, expectedUser)
+    public static func decode(_ value: String, expectedAccountID: String) -> String? {
         guard !expectedAccountID.isEmpty else { return nil }
         let parts = value.split(separator: "|", omittingEmptySubsequences: false)
         guard parts.count == 3,

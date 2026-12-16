@@ -336,13 +336,11 @@ public actor VaultSession {
             cache = VaultCache()
         }
         let localState = (try? await fileStore.loadLocalState(accountID: accountID)) ?? AccountLocalState()
-        let records = cache.ciphers.values
-            .filter { $0.organizationId == nil }
-            .map { CipherRecordInput(accountID: accountID, response: $0) }
+        let ciphers = cache.ciphers.values.filter { $0.organizationId == nil }
 
         let projections = try await keyring.decryptVaultProjections(
             accountID: accountID,
-            records: records,
+            ciphers: Array(ciphers),
             scope: .all,
             onMissingKey: .placeholder()
         )
@@ -389,10 +387,9 @@ public actor VaultSession {
         accountID: String,
         expectedGeneration: UInt64
     ) async throws -> CipherSummary {
-        let record = CipherRecordInput(accountID: accountID, response: response)
         let projections = try await keyring.decryptVaultProjections(
             accountID: accountID,
-            records: [record],
+            ciphers: [response],
             scope: .all,
             onMissingKey: .placeholder()
         )

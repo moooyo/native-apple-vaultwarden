@@ -22,6 +22,9 @@ let package = Package(
             exclude: [
                 "upstream/LICENSE",
                 "upstream/README.md",
+                "upstream/src/argon2.c",
+                "upstream/src/encoding.c",
+                "upstream/src/encoding.h",
                 "upstream/src/ref.c",
             ],
             publicHeadersPath: "include",

@@ -158,7 +158,7 @@ struct ProtocolParserFuzzTests {
         }
     }
 
-    @Test("Fuzz TOTP, Base32, ApplePasswordRules, CipherPayload JSON, and ISO8601 date parsers")
+    @Test("Fuzz TOTP, Base32, ApplePasswordRules, CipherResponse JSON, and ISO8601 date parsers")
     func fuzzTextAndProtocolParsers() {
         var mutator = FuzzMutator(seed: 0xF007_0007)
         let corpus = [
@@ -166,18 +166,19 @@ struct ProtocolParserFuzzTests {
             "steam://JBSWY3DPEHPK3PXP",
             "JBSWY3DPEHPK3PXP",
             "minlength: 12; maxlength: 64; required: upper; required: lower; required: digit; max-consecutive: 2;",
-            #"{"login":{"username":"2.a|b|c","uris":[{"uri":"2.a|b|c","match":0}]}}"#,
+            #"{"id":"c1","type":1,"name":"2.a|b|c","revisionDate":"2026-12-14T12:34:56Z","login":{"username":"2.a|b|c"}}"#,
             "2026-12-14T12:34:56.7891234Z",
             "",
         ]
         let alphabet = Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:/?=&%{}[]\"',;:-._+ \0\n")
+        let decoder = BitwardenJSON.decoder()
 
         for _ in 0..<1_200 {
             let input = mutator.mutateString(corpus, alphabet: alphabet, maxLength: 300)
             _ = try? TOTP.parse(input)
             _ = try? Base32.decode(input)
             _ = ApplePasswordRules.parse(input)
-            _ = try? CipherPayload.decode(from: input)
+            _ = try? decoder.decode(CipherResponse.self, from: Data(input.utf8))
             _ = BitwardenJSON.parseISO8601Date(input)
         }
     }

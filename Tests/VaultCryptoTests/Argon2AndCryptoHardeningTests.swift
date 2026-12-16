@@ -230,18 +230,30 @@ struct Phase3Argon2AndCryptoHardeningTests {
         // Verify CredentialRecordIdentifier delegates cleanly to VaultCrypto Base64URL & constantTimeEqual.
         let recordID = CredentialRecordIdentifier.encode(
             accountID: "acct-1",
-            cipherID: "cipher-uuid-42",
-            kind: .password,
-            serviceIdentifier: "example.com",
-            user: "alice@example.com"
+            cipherID: "cipher-uuid-42"
         )
         let decoded = CredentialRecordIdentifier.decode(
             recordID,
-            expectedAccountID: "acct-1",
-            expectedKind: .password,
-            expectedServiceIdentifier: "example.com",
-            expectedUser: "alice@example.com"
+            expectedAccountID: "acct-1"
         )
         #expect(decoded == "cipher-uuid-42")
+    }
+
+    @Test("SymmetricCrypto.encrypt(Span) and decryptToSecretBox round-trip without plain heap Data")
+    func symmetricCryptoSpanAndSecretBoxRoundTrip() throws {
+        let wrappingKey = try SymmetricCryptoKey.random()
+        let innerKey = try SymmetricCryptoKey.random()
+        defer {
+            wrappingKey.erase()
+            innerKey.erase()
+        }
+
+        let wrapped = try innerKey.withLiveCombinedSpan { span in
+            try SymmetricCrypto.encrypt(span, using: wrappingKey)
+        }
+        let unwrappedBox = try SymmetricCrypto.decryptToSecretBox(wrapped, using: wrappingKey)
+        let restored = try SymmetricCryptoKey(combined: unwrappedBox)
+        defer { restored.erase() }
+        #expect(restored == innerKey)
     }
 }
