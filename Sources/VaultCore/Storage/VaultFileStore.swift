@@ -216,6 +216,11 @@ public struct AccountLocalState: Codable, Sendable, Equatable {
 /// eliminating WAL locks and iOS `0xdead10cc` background termination risk.
 public actor VaultFileStore {
     public nonisolated let rootDirectory: URL
+    private nonisolated let ioQueue = DispatchSerialQueue(label: "dev.moooyo.openvault.filestore", qos: .userInitiated)
+
+    public nonisolated var unownedExecutor: UnownedSerialExecutor {
+        ioQueue.asUnownedSerialExecutor()
+    }
 
     private var cachedRegistry: AccountsRegistry?
     private var cachedPolicy: CorePolicySnapshot?
@@ -362,7 +367,7 @@ public actor VaultFileStore {
     public func mutatePolicy(
         _ body: (inout CorePolicySnapshot) -> Void
     ) throws -> CorePolicySnapshot {
-        var current = (try? loadPolicy()) ?? CorePolicySnapshot()
+        var current = try loadPolicy()
         body(&current)
         try savePolicy(current)
         return current

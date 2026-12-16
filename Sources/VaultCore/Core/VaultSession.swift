@@ -330,8 +330,15 @@ public actor VaultSession {
     }
 
     func rebuildInMemoryIndex(accountID: String, expectedGeneration: UInt64) async throws {
-        let cache = try await fileStore.loadVaultCache(accountID: accountID)
-        let localState = try await fileStore.loadLocalState(accountID: accountID)
+        let cache: VaultCache
+        do {
+            cache = try await fileStore.loadVaultCache(accountID: accountID)
+        } catch {
+            // Recover from a corrupt local mirror so unlock succeeds and sync can rebuild it.
+            try? await fileStore.clearVaultCache(accountID: accountID)
+            cache = VaultCache()
+        }
+        let localState = (try? await fileStore.loadLocalState(accountID: accountID)) ?? AccountLocalState()
         let records = cache.ciphers.values
             .filter { $0.organizationId == nil }
             .compactMap { try? CipherRecordInput(accountID: accountID, response: $0) }

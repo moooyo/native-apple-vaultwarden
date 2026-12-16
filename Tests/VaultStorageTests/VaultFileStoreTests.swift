@@ -155,5 +155,15 @@ struct VaultFileStoreTests {
         #expect(loaded == custom)
         #expect(loaded.autoLockPolicy == .onSystemIdle(15))
         #expect(loaded.autoLockMinutes == 15)
+
+        // Corrupt preferences.json must fail closed instead of silently resetting user preferences
+        let prefURL = root.appendingPathComponent("preferences.json")
+        try Data("corrupt-json".utf8).write(to: prefURL, options: .atomic)
+        let store3 = try VaultFileStore(rootDirectory: root)
+        await #expect(throws: VaultFileStoreError.self) {
+            _ = try await store3.mutatePolicy { $0.clipboardClearSeconds = 10 }
+        }
+        let diskAfter = try Data(contentsOf: prefURL)
+        #expect(diskAfter == Data("corrupt-json".utf8))
     }
 }

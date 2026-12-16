@@ -71,7 +71,7 @@ extension BitwardenAPIClient {
             accountID: accountID,
             generation: generation,
             isCipherCreate: true,
-            allowRetryOn401: false
+            allowRetryOn401: true
         )
     }
 
@@ -198,7 +198,7 @@ extension BitwardenAPIClient {
             body: body,
             accountID: accountID,
             generation: generation,
-            allowRetryOn401: false
+            allowRetryOn401: true
         )
     }
 
@@ -265,7 +265,7 @@ extension BitwardenAPIClient {
             body: body,
             accountID: accountID,
             generation: generation,
-            allowRetryOn401: false
+            allowRetryOn401: true
         )
     }
 
@@ -283,7 +283,7 @@ extension BitwardenAPIClient {
             body: body,
             accountID: accountID,
             generation: generation,
-            allowRetryOn401: false
+            allowRetryOn401: true
         )
     }
 
@@ -307,7 +307,7 @@ extension BitwardenAPIClient {
                 fileName: encryptedFileName ?? "data",
                 accountID: accountID,
                 generation: generation,
-                allowRetryOn401: false
+                allowRetryOn401: true
             )
         case .azure:
             guard let uploadURL else {
@@ -394,7 +394,7 @@ extension BitwardenAPIClient {
             body: body,
             accountID: accountID,
             generation: generation,
-            allowRetryOn401: false
+            allowRetryOn401: true
         )
     }
 
@@ -416,7 +416,7 @@ extension BitwardenAPIClient {
                 fileURL: fileURL,
                 accountID: accountID,
                 generation: generation,
-                allowRetryOn401: false
+                allowRetryOn401: true
             )
         case .azure:
             guard let uploadURL else {

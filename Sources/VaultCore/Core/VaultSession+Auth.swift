@@ -255,22 +255,27 @@ extension VaultSession {
             throw VaultCoreError.map(error)
         }
 
-        // Persist tokens & custom headers strictly inside Core's private Keychain.
-        if let refresh = tokenResponse.refreshToken, !refresh.isEmpty {
-            try await sessionTokenStore.setRefreshToken(refresh, accountID: stored.id, sessionID: sessionID)
-        }
-        if let remembered = tokenResponse.twoFactorToken, !remembered.isEmpty {
-            try await sessionTokenStore.setRememberedDevice(remembered, accountID: stored.id)
-        }
-        let sanitizedHeaders = ServerEnvironment.sanitizeCustomHeaders(customHeaders)
-        if !sanitizedHeaders.isEmpty {
-            try await sessionTokenStore.setHomelabSecrets(
-                HomelabSecretBundle(customHeaders: sanitizedHeaders),
-                accountID: stored.id
-            )
-        }
+        // Persist tokens, headers, and account metadata; roll back the unlocked keyring on failure.
+        do {
+            if let refresh = tokenResponse.refreshToken, !refresh.isEmpty {
+                try await sessionTokenStore.setRefreshToken(refresh, accountID: stored.id, sessionID: sessionID)
+            }
+            if let remembered = tokenResponse.twoFactorToken, !remembered.isEmpty {
+                try await sessionTokenStore.setRememberedDevice(remembered, accountID: stored.id)
+            }
+            let sanitizedHeaders = ServerEnvironment.sanitizeCustomHeaders(customHeaders)
+            if !sanitizedHeaders.isEmpty {
+                try await sessionTokenStore.setHomelabSecrets(
+                    HomelabSecretBundle(customHeaders: sanitizedHeaders),
+                    accountID: stored.id
+                )
+            }
 
-        try await fileStore.upsertAccount(stored, setActive: true)
+            try await fileStore.upsertAccount(stored, setActive: true)
+        } catch {
+            await keyring.lockAll()
+            throw error
+        }
         invalidateAPIClient(accountID: stored.id)
 
         generation &+= 1
@@ -447,6 +452,7 @@ extension VaultSession {
         await authMiddleware.revoke(accountID: accountID)
         await sessionTokenStore.clearAccount(accountID: accountID)
         await keychain.disableBiometricUnlock(accountID: accountID)
+        await ConditionalPasskeyUpgradeTicketStore(keychain: keychain).clear(accountID: accountID)
         await snapshotStore?.deleteSnapshot(accountID: accountID)
         await eventInbox?.clearAccount(accountID: accountID)
         if let activeState = try? await autoFillAccessState?.currentState(), activeState.accountID == accountID {

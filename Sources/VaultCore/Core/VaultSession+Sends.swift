@@ -225,12 +225,14 @@ extension VaultSession {
         // Populate `cachedSends` on cold cache so `existingEncryptedKey` is never silently rotated
         // (which would invalidate existing share URLs and render uploaded file Sends undecryptable).
         if cachedSends[id] == nil {
-            _ = try? await listSends()
+            _ = try await listSends()
             try requireGeneration(expectedGen, accountID: account.id)
         }
-        let existing = cachedSends[id]
+        guard let existing = cachedSends[id] else {
+            throw VaultCoreError.itemNotFound
+        }
         let keyringDraft = SendDraft(
-            type: existing?.type ?? draft.type,
+            type: existing.type,
             name: trimmedName,
             notes: draft.notes,
             text: draft.text,
@@ -246,7 +248,7 @@ extension VaultSession {
         let encrypted = try await keyring.encryptSend(
             accountID: account.id,
             draft: keyringDraft,
-            existingEncryptedKey: existing?.key
+            existingEncryptedKey: existing.key
         )
         defer { encrypted.contentKey.erase() }
 
