@@ -21,10 +21,7 @@ struct MacMainWorkspaceView: View {
 
     var body: some View {
         let isWorkspaceOnly = appState.sidebarSelection?.isWorkspaceOnly == true
-        let useOpaqueFrost = !GlassResolution.resolve(
-            reduceTransparency: reduceTransparency,
-            colorSchemeContrast: colorSchemeContrast
-        ).isTranslucent
+        let useOpaqueFrost = reduceTransparency || colorSchemeContrast == .increased
         let isBlurred = (!hasEntered || isFrostingForLock) && !reduceMotion && !useOpaqueFrost
         let showFrostScrim = !hasEntered || isFrostingForLock
         let sidebarEntryOffset: CGFloat = layoutDirection == .rightToLeft ? 18 : -18

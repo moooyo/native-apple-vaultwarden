@@ -174,7 +174,7 @@ public final class HomelabNetworkViewModel {
     }
 
     /// Resolves the effective identity URL override, falling back to `preferences` if unset.
-    public func resolvedIdentityURL(fallbackPreferences: (any PreferencesStoring)? = nil) -> String? {
+    public func resolvedIdentityURL(fallbackPreferences: UserDefaults? = nil) -> String? {
         let explicit = identityURL.trimmingCharacters(in: .whitespacesAndNewlines)
         if !explicit.isEmpty {
             return explicit
@@ -185,7 +185,7 @@ public final class HomelabNetworkViewModel {
     }
 
     /// Resolves the effective API URL override, falling back to `preferences` if unset.
-    public func resolvedAPIURL(fallbackPreferences: (any PreferencesStoring)? = nil) -> String? {
+    public func resolvedAPIURL(fallbackPreferences: UserDefaults? = nil) -> String? {
         let explicit = apiURL.trimmingCharacters(in: .whitespacesAndNewlines)
         if !explicit.isEmpty {
             return explicit

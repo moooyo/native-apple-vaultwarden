@@ -97,126 +97,53 @@ public final class ItemEditViewModel {
         get { draft.reprompt != 0 }
         set { draft.reprompt = newValue ? 1 : 0 }
     }
-    public var loginUsername: String {
-        get { draft.login?.username ?? "" }
-        set { var l = draft.login ?? PlaintextLogin(); l.username = newValue; draft.login = l }
+    private func loginText(_ kp: WritableKeyPath<PlaintextLogin, String?>) -> String { draft.login?[keyPath: kp] ?? "" }
+    private func setLoginText(_ kp: WritableKeyPath<PlaintextLogin, String?>, _ v: String) {
+        var l = draft.login ?? PlaintextLogin(); l[keyPath: kp] = v; draft.login = l
     }
-    public var loginPassword: String {
-        get { draft.login?.password ?? "" }
-        set { var l = draft.login ?? PlaintextLogin(); l.password = newValue; draft.login = l }
+    private func cardText(_ kp: WritableKeyPath<PlaintextCard, String?>) -> String { draft.card?[keyPath: kp] ?? "" }
+    private func setCardText(_ kp: WritableKeyPath<PlaintextCard, String?>, _ v: String) {
+        var c = draft.card ?? PlaintextCard(); c[keyPath: kp] = v; draft.card = c
     }
-    public var loginTOTP: String {
-        get { draft.login?.totp ?? "" }
-        set { var l = draft.login ?? PlaintextLogin(); l.totp = newValue; draft.login = l }
+    private func identityText(_ kp: WritableKeyPath<PlaintextIdentity, String?>) -> String { draft.identity?[keyPath: kp] ?? "" }
+    private func setIdentityText(_ kp: WritableKeyPath<PlaintextIdentity, String?>, _ v: String) {
+        var i = draft.identity ?? PlaintextIdentity(); i[keyPath: kp] = v; draft.identity = i
     }
-    public var cardholderName: String {
-        get { draft.card?.cardholderName ?? "" }
-        set { var c = draft.card ?? PlaintextCard(); c.cardholderName = newValue; draft.card = c }
+    private func sshText(_ kp: WritableKeyPath<PlaintextSshKey, String?>) -> String { draft.sshKey?[keyPath: kp] ?? "" }
+    private func setSSHText(_ kp: WritableKeyPath<PlaintextSshKey, String?>, _ v: String) {
+        var s = draft.sshKey ?? PlaintextSshKey(); s[keyPath: kp] = v; draft.sshKey = s
     }
-    public var cardBrand: String {
-        get { draft.card?.brand ?? "" }
-        set { var c = draft.card ?? PlaintextCard(); c.brand = newValue; draft.card = c }
-    }
-    public var cardNumber: String {
-        get { draft.card?.number ?? "" }
-        set { var c = draft.card ?? PlaintextCard(); c.number = newValue; draft.card = c }
-    }
-    public var cardExpMonth: String {
-        get { draft.card?.expMonth ?? "" }
-        set { var c = draft.card ?? PlaintextCard(); c.expMonth = newValue; draft.card = c }
-    }
-    public var cardExpYear: String {
-        get { draft.card?.expYear ?? "" }
-        set { var c = draft.card ?? PlaintextCard(); c.expYear = newValue; draft.card = c }
-    }
-    public var cardCode: String {
-        get { draft.card?.code ?? "" }
-        set { var c = draft.card ?? PlaintextCard(); c.code = newValue; draft.card = c }
-    }
-    public var identityTitle: String {
-        get { draft.identity?.title ?? "" }
-        set { var i = draft.identity ?? PlaintextIdentity(); i.title = newValue; draft.identity = i }
-    }
-    public var identityFirstName: String {
-        get { draft.identity?.firstName ?? "" }
-        set { var i = draft.identity ?? PlaintextIdentity(); i.firstName = newValue; draft.identity = i }
-    }
-    public var identityMiddleName: String {
-        get { draft.identity?.middleName ?? "" }
-        set { var i = draft.identity ?? PlaintextIdentity(); i.middleName = newValue; draft.identity = i }
-    }
-    public var identityLastName: String {
-        get { draft.identity?.lastName ?? "" }
-        set { var i = draft.identity ?? PlaintextIdentity(); i.lastName = newValue; draft.identity = i }
-    }
-    public var identityUsername: String {
-        get { draft.identity?.username ?? "" }
-        set { var i = draft.identity ?? PlaintextIdentity(); i.username = newValue; draft.identity = i }
-    }
-    public var identityCompany: String {
-        get { draft.identity?.company ?? "" }
-        set { var i = draft.identity ?? PlaintextIdentity(); i.company = newValue; draft.identity = i }
-    }
-    public var identitySSN: String {
-        get { draft.identity?.ssn ?? "" }
-        set { var i = draft.identity ?? PlaintextIdentity(); i.ssn = newValue; draft.identity = i }
-    }
-    public var identityPassportNumber: String {
-        get { draft.identity?.passportNumber ?? "" }
-        set { var i = draft.identity ?? PlaintextIdentity(); i.passportNumber = newValue; draft.identity = i }
-    }
-    public var identityLicenseNumber: String {
-        get { draft.identity?.licenseNumber ?? "" }
-        set { var i = draft.identity ?? PlaintextIdentity(); i.licenseNumber = newValue; draft.identity = i }
-    }
-    public var identityEmail: String {
-        get { draft.identity?.email ?? "" }
-        set { var i = draft.identity ?? PlaintextIdentity(); i.email = newValue; draft.identity = i }
-    }
-    public var identityPhone: String {
-        get { draft.identity?.phone ?? "" }
-        set { var i = draft.identity ?? PlaintextIdentity(); i.phone = newValue; draft.identity = i }
-    }
-    public var identityAddress1: String {
-        get { draft.identity?.address1 ?? "" }
-        set { var i = draft.identity ?? PlaintextIdentity(); i.address1 = newValue; draft.identity = i }
-    }
-    public var identityAddress2: String {
-        get { draft.identity?.address2 ?? "" }
-        set { var i = draft.identity ?? PlaintextIdentity(); i.address2 = newValue; draft.identity = i }
-    }
-    public var identityAddress3: String {
-        get { draft.identity?.address3 ?? "" }
-        set { var i = draft.identity ?? PlaintextIdentity(); i.address3 = newValue; draft.identity = i }
-    }
-    public var identityCity: String {
-        get { draft.identity?.city ?? "" }
-        set { var i = draft.identity ?? PlaintextIdentity(); i.city = newValue; draft.identity = i }
-    }
-    public var identityState: String {
-        get { draft.identity?.state ?? "" }
-        set { var i = draft.identity ?? PlaintextIdentity(); i.state = newValue; draft.identity = i }
-    }
-    public var identityPostalCode: String {
-        get { draft.identity?.postalCode ?? "" }
-        set { var i = draft.identity ?? PlaintextIdentity(); i.postalCode = newValue; draft.identity = i }
-    }
-    public var identityCountry: String {
-        get { draft.identity?.country ?? "" }
-        set { var i = draft.identity ?? PlaintextIdentity(); i.country = newValue; draft.identity = i }
-    }
-    public var sshPrivateKey: String {
-        get { draft.sshKey?.privateKey ?? "" }
-        set { var s = draft.sshKey ?? PlaintextSshKey(); s.privateKey = newValue; draft.sshKey = s }
-    }
-    public var sshPublicKey: String {
-        get { draft.sshKey?.publicKey ?? "" }
-        set { var s = draft.sshKey ?? PlaintextSshKey(); s.publicKey = newValue; draft.sshKey = s }
-    }
-    public var sshKeyFingerprint: String {
-        get { draft.sshKey?.keyFingerprint ?? "" }
-        set { var s = draft.sshKey ?? PlaintextSshKey(); s.keyFingerprint = newValue; draft.sshKey = s }
-    }
+
+    public var loginUsername: String { get { loginText(\.username) } set { setLoginText(\.username, newValue) } }
+    public var loginPassword: String { get { loginText(\.password) } set { setLoginText(\.password, newValue) } }
+    public var loginTOTP: String { get { loginText(\.totp) } set { setLoginText(\.totp, newValue) } }
+    public var cardholderName: String { get { cardText(\.cardholderName) } set { setCardText(\.cardholderName, newValue) } }
+    public var cardBrand: String { get { cardText(\.brand) } set { setCardText(\.brand, newValue) } }
+    public var cardNumber: String { get { cardText(\.number) } set { setCardText(\.number, newValue) } }
+    public var cardExpMonth: String { get { cardText(\.expMonth) } set { setCardText(\.expMonth, newValue) } }
+    public var cardExpYear: String { get { cardText(\.expYear) } set { setCardText(\.expYear, newValue) } }
+    public var cardCode: String { get { cardText(\.code) } set { setCardText(\.code, newValue) } }
+    public var identityTitle: String { get { identityText(\.title) } set { setIdentityText(\.title, newValue) } }
+    public var identityFirstName: String { get { identityText(\.firstName) } set { setIdentityText(\.firstName, newValue) } }
+    public var identityMiddleName: String { get { identityText(\.middleName) } set { setIdentityText(\.middleName, newValue) } }
+    public var identityLastName: String { get { identityText(\.lastName) } set { setIdentityText(\.lastName, newValue) } }
+    public var identityUsername: String { get { identityText(\.username) } set { setIdentityText(\.username, newValue) } }
+    public var identityCompany: String { get { identityText(\.company) } set { setIdentityText(\.company, newValue) } }
+    public var identitySSN: String { get { identityText(\.ssn) } set { setIdentityText(\.ssn, newValue) } }
+    public var identityPassportNumber: String { get { identityText(\.passportNumber) } set { setIdentityText(\.passportNumber, newValue) } }
+    public var identityLicenseNumber: String { get { identityText(\.licenseNumber) } set { setIdentityText(\.licenseNumber, newValue) } }
+    public var identityEmail: String { get { identityText(\.email) } set { setIdentityText(\.email, newValue) } }
+    public var identityPhone: String { get { identityText(\.phone) } set { setIdentityText(\.phone, newValue) } }
+    public var identityAddress1: String { get { identityText(\.address1) } set { setIdentityText(\.address1, newValue) } }
+    public var identityAddress2: String { get { identityText(\.address2) } set { setIdentityText(\.address2, newValue) } }
+    public var identityAddress3: String { get { identityText(\.address3) } set { setIdentityText(\.address3, newValue) } }
+    public var identityCity: String { get { identityText(\.city) } set { setIdentityText(\.city, newValue) } }
+    public var identityState: String { get { identityText(\.state) } set { setIdentityText(\.state, newValue) } }
+    public var identityPostalCode: String { get { identityText(\.postalCode) } set { setIdentityText(\.postalCode, newValue) } }
+    public var identityCountry: String { get { identityText(\.country) } set { setIdentityText(\.country, newValue) } }
+    public var sshPrivateKey: String { get { sshText(\.privateKey) } set { setSSHText(\.privateKey, newValue) } }
+    public var sshPublicKey: String { get { sshText(\.publicKey) } set { setSSHText(\.publicKey, newValue) } }
+    public var sshKeyFingerprint: String { get { sshText(\.keyFingerprint) } set { setSSHText(\.keyFingerprint, newValue) } }
 
     public private(set) var isSaving: Bool = false
     public var errorMessage: String?

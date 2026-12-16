@@ -64,7 +64,7 @@ public final class LoginViewModel {
     }
 
     @ObservationIgnored private let session: VaultSession
-    @ObservationIgnored private let preferences: (any PreferencesStoring)?
+    @ObservationIgnored private let preferences: UserDefaults?
     @ObservationIgnored private var pendingTwoFactorPassword: String? {
         didSet {
             let next = pendingTwoFactorPassword != nil
@@ -74,7 +74,7 @@ public final class LoginViewModel {
 
     public init(
         session: VaultSession,
-        preferences: (any PreferencesStoring)? = UserDefaultsPreferencesStore(),
+        preferences: UserDefaults? = OpenVaultConstants.Preference.defaults,
         initialServerURL: String = OpenVaultConstants.defaultServerURL
     ) {
         self.session = session

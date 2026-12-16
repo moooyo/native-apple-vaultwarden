@@ -80,11 +80,8 @@ public struct ConcentricRectangleCard<Content: View>: View {
 
 // MARK: - GlassScrim
 
-/// Navigation and chrome-layer Liquid Glass container with automatic accessibility fallbacks.
+/// Navigation and chrome-layer Liquid Glass container backed directly by OS 26 `.glassEffect`.
 public struct GlassScrim<S: InsettableShape, Content: View>: View {
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
-
     private let shape: S
     private let interactive: Bool
     private let content: Content
@@ -100,31 +97,8 @@ public struct GlassScrim<S: InsettableShape, Content: View>: View {
     }
 
     public var body: some View {
-        let style = GlassResolution.resolve(
-            reduceTransparency: reduceTransparency,
-            colorSchemeContrast: colorSchemeContrast
-        )
-
-        switch style {
-        case .glass:
-            content
-                .glassEffect(interactive ? .regular.interactive() : .regular, in: shape)
-        case .opaqueMaterial:
-            content
-                .background(VaultTokens.Colors.cardBackground, in: shape)
-                .overlay {
-                    shape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 1)
-                }
-                .clipShape(shape)
-                .shadow(color: Color.black.opacity(0.10), radius: 12, y: 4)
-        case .highContrastOpaque:
-            content
-                .background(VaultTokens.Colors.cardBackground, in: shape)
-                .overlay {
-                    shape.strokeBorder(VaultTokens.Colors.highContrastBorder, lineWidth: 1)
-                }
-                .clipShape(shape)
-        }
+        content
+            .glassEffect(interactive ? .regular.interactive() : .regular, in: shape)
     }
 }
 
@@ -683,38 +657,15 @@ public struct ItemTileBadge: View {
     }
 }
 
-/// Applies native Liquid Glass button styling (`.glassProminent` / `.glass`) when transparency is
-/// enabled, automatically falling back to `.borderedProminent` / `.bordered` under Reduce Transparency
-/// or Increase Contrast without duplicating button bodies.
-private struct AdaptiveGlassButtonModifier: ViewModifier {
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorSchemeContrast) private var contrast
-    let prominent: Bool
-
-    func body(content: Content) -> some View {
-        let useGlass = GlassResolution.resolve(
-            reduceTransparency: reduceTransparency,
-            colorSchemeContrast: contrast
-        ).isTranslucent
-        if prominent {
-            if useGlass {
-                content.buttonStyle(.glassProminent)
-            } else {
-                content.buttonStyle(.borderedProminent)
-            }
-        } else {
-            if useGlass {
-                content.buttonStyle(.glass)
-            } else {
-                content.buttonStyle(.bordered)
-            }
-        }
-    }
-}
-
 public extension View {
+    /// Applies native OS 26 Liquid Glass button styling (`.glassProminent` / `.glass`).
+    @ViewBuilder
     func vaultAdaptiveGlassButton(prominent: Bool = false) -> some View {
-        modifier(AdaptiveGlassButtonModifier(prominent: prominent))
+        if prominent {
+            buttonStyle(.glassProminent)
+        } else {
+            buttonStyle(.glass)
+        }
     }
 }
 

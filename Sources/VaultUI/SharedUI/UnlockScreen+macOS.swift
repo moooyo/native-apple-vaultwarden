@@ -8,22 +8,7 @@ extension UnlockScreen {
 
         return ZStack {
             if showsFrostedBackdrop {
-                let useOpaqueBackdrop = !GlassResolution.resolve(
-                    reduceTransparency: reduceTransparency,
-                    colorSchemeContrast: colorSchemeContrast
-                ).isTranslucent
-                if useOpaqueBackdrop {
-                    Color(nsColor: .windowBackgroundColor)
-                        .ignoresSafeArea()
-                } else {
-                    VaultSkeletonBackdrop()
-                        .blur(radius: 12)
-                        .scaleEffect(reduceMotion ? 1.0 : 1.015)
-
-                    Color(nsColor: .windowBackgroundColor)
-                        .opacity(0.46)
-                        .ignoresSafeArea()
-                }
+                VaultSkeletonBackdrop()
             }
 
             GeometryReader { proxy in
