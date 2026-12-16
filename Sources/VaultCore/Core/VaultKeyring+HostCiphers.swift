@@ -393,39 +393,6 @@ extension VaultKeyring {
         ).summaries
     }
 
-    /// Decrypts ONLY strictly allowlisted non-secret fields of a single cipher for search indexing.
-    public func decryptSearchDocument(
-        accountID: String,
-        record: CipherRecordInput
-    ) throws -> SearchDocumentCipher {
-        let context = try requireContext(for: accountID)
-        let projected = try Self.decryptProjectionRecord(
-            record: record,
-            baseKey: context.userKey,
-            decoder: BitwardenJSON.decoder(),
-            scope: .searchDocuments,
-            onMissingKey: .fail,
-            strictSearchDocument: true
-        )
-        guard let doc = projected.searchDocument else {
-            throw VaultKeyringError.decryptionFailed
-        }
-        return doc
-    }
-
-    /// Decrypts ONLY strictly allowlisted non-secret search documents for a batch of cipher records.
-    public func decryptSearchDocuments(
-        accountID: String,
-        records: [CipherRecordInput]
-    ) async throws -> [String: SearchDocumentCipher] {
-        try await decryptVaultProjections(
-            accountID: accountID,
-            records: records,
-            scope: .searchDocuments,
-            onMissingKey: .skip
-        ).searchDocuments
-    }
-
     /// Decrypts ONLY non-secret AutoFill identity projection metadata for active login records.
     public func decryptIdentityProjections(
         accountID: String,
@@ -511,8 +478,7 @@ extension VaultKeyring {
                 baseKey: snapshot.userKey,
                 decoder: decoder,
                 scope: scope,
-                onMissingKey: onMissingKey,
-                strictSearchDocument: false
+                onMissingKey: onMissingKey
             )
             output.append(item)
         }
@@ -525,8 +491,7 @@ extension VaultKeyring {
         baseKey: SymmetricCryptoKey,
         decoder: JSONDecoder,
         scope: VaultProjectionScope,
-        onMissingKey: MissingKeyStrategy,
-        strictSearchDocument: Bool
+        onMissingKey: MissingKeyStrategy
     ) throws -> ProjectedItem {
         if baseKey.isErased { throw VaultKeyringError.locked }
 
@@ -550,10 +515,6 @@ extension VaultKeyring {
         } else {
             payload = nil
             payloadDecodeFailed = false
-        }
-
-        if strictSearchDocument && payloadDecodeFailed {
-            throw VaultKeyringError.decryptionFailed
         }
 
         let hasAttachments = !(payload?.attachments?.isEmpty ?? true)
@@ -642,7 +603,6 @@ extension VaultKeyring {
                     } catch VaultKeyringError.locked {
                         throw VaultKeyringError.locked
                     } catch {
-                        if strictSearchDocument { throw error }
                         searchFieldFailed = true
                         loginProjectionValid = false
                     }
@@ -664,7 +624,6 @@ extension VaultKeyring {
                         } catch VaultKeyringError.locked {
                             throw VaultKeyringError.locked
                         } catch {
-                            if strictSearchDocument { throw error }
                             searchFieldFailed = true
                             loginProjectionValid = false
                         }
@@ -735,7 +694,6 @@ extension VaultKeyring {
                             } catch VaultKeyringError.locked {
                                 throw VaultKeyringError.locked
                             } catch {
-                                if strictSearchDocument { throw error }
                                 searchFieldFailed = true
                                 loginProjectionValid = false
                             }
@@ -811,7 +769,6 @@ extension VaultKeyring {
                     } catch VaultKeyringError.locked {
                         throw VaultKeyringError.locked
                     } catch {
-                        if strictSearchDocument { throw error }
                         searchFieldFailed = true
                     }
                 }
@@ -821,7 +778,6 @@ extension VaultKeyring {
                     } catch VaultKeyringError.locked {
                         throw VaultKeyringError.locked
                     } catch {
-                        if strictSearchDocument { throw error }
                         searchFieldFailed = true
                     }
                 }
@@ -831,7 +787,6 @@ extension VaultKeyring {
                     } catch VaultKeyringError.locked {
                         throw VaultKeyringError.locked
                     } catch {
-                        if strictSearchDocument { throw error }
                         searchFieldFailed = true
                     }
                 }
@@ -885,7 +840,6 @@ extension VaultKeyring {
                     } catch VaultKeyringError.locked {
                         throw VaultKeyringError.locked
                     } catch {
-                        if strictSearchDocument { throw error }
                         searchFieldFailed = true
                         return nil
                     }
@@ -959,7 +913,6 @@ extension VaultKeyring {
                     } catch VaultKeyringError.locked {
                         throw VaultKeyringError.locked
                     } catch {
-                        if strictSearchDocument { throw error }
                         searchFieldFailed = true
                     }
                 }
@@ -978,7 +931,6 @@ extension VaultKeyring {
                     } catch VaultKeyringError.locked {
                         throw VaultKeyringError.locked
                     } catch {
-                        if strictSearchDocument { throw error }
                         searchFieldFailed = true
                     }
                 }
@@ -1021,7 +973,6 @@ extension VaultKeyring {
                     } catch VaultKeyringError.locked {
                         throw VaultKeyringError.locked
                     } catch {
-                        if strictSearchDocument { throw error }
                         notesOrFieldsFailed = true
                     }
                 }
@@ -1034,7 +985,6 @@ extension VaultKeyring {
                         } catch VaultKeyringError.locked {
                             throw VaultKeyringError.locked
                         } catch {
-                            if strictSearchDocument { throw error }
                             notesOrFieldsFailed = true
                             break
                         }

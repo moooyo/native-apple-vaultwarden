@@ -4,37 +4,10 @@ import Testing
 import VaultAutoFillEngine
 import VaultCore
 import VaultPrimitives
+import VaultTestSupport
 @testable import VaultUI
 
 // MARK: - Real-Core Test Harness (Replaces 4,300-LOC MockVaultCoreService)
-
-private final class VMKeychainStore: KeychainItemStore, @unchecked Sendable {
-    private let lock = NSLock()
-    private var storage: [String: Data] = [:]
-    private func k(_ g: String, _ a: String) -> String { "\(g)::\(a)" }
-
-    func set(_ data: Data, account: String, accessGroup: String, biometryGated: Bool) throws {
-        lock.withLock { storage[k(accessGroup, account)] = data }
-    }
-    func add(_ data: Data, account: String, accessGroup: String, biometryGated: Bool) throws {
-        try lock.withLock {
-            let key = k(accessGroup, account)
-            if storage[key] != nil { throw SecurityBridgeError.duplicate }
-            storage[key] = data
-        }
-    }
-    func get(account: String, accessGroup: String) async throws -> Data? {
-        lock.withLock { storage[k(accessGroup, account)] }
-    }
-    func remove(account: String, accessGroup: String) throws {
-        lock.withLock { _ = storage.removeValue(forKey: k(accessGroup, account)) }
-    }
-    func listAccounts(prefix: String, accessGroup: String) throws -> [String] {
-        let p = "\(accessGroup)::\(prefix)"
-        let gp = "\(accessGroup)::"
-        return lock.withLock { storage.keys.filter { $0.hasPrefix(p) }.map { String($0.dropFirst(gp.count)) } }
-    }
-}
 
 private final class VMStubURLProtocol: URLProtocol, @unchecked Sendable {
     typealias Handler = @Sendable (URLRequest, Data) -> (Int, Data)
@@ -107,7 +80,7 @@ private final class VMTestHarness: @unchecked Sendable {
         )
 
         let store = try VaultFileStore(rootDirectory: rootDir)
-        let kc = VMKeychainStore()
+        let kc = InMemoryKeychainItemStore()
         let keychain = KeychainBridge(
             configuration: .dataProtection(accessGroup: "test.vm", service: "dev.openvault.test.vm"),
             itemStore: kc

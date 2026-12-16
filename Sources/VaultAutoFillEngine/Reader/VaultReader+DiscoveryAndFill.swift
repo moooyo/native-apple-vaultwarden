@@ -36,7 +36,7 @@ extension VaultReader {
         let recentIDs = await snapshot.recentLoginRecords(limit: Self.recentLookupLimit).map(\.id)
         let recentRankByCipher = Dictionary(uniqueKeysWithValues: recentIDs.enumerated().map { ($1, $0) })
 
-        // Collect candidate display records from in-memory OVS1 indexes.
+        // Collect candidate display records from in-memory OVS2 indexes.
         var candidateRecordsByID: [String: AutoFillDisplayRecord] = [:]
         for query in normalizedQueries {
             let eqDomains = equivalentMatcher.equivalentDomains(for: query.normalized.registrableDomain)

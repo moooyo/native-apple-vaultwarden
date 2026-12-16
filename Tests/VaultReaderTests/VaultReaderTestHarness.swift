@@ -1,166 +1,10 @@
 import CryptoKit
 import Foundation
-import VaultPrimitives
 import VaultAutoFillEngine
+import VaultPrimitives
+import VaultTestSupport
 
-/// Thread-safe in-memory `KeychainItemStore` for isolated `VaultReader` integration tests.
-final class TestKeychainItemStore: KeychainItemStore, @unchecked Sendable {
-    private struct Key: Hashable {
-        let accessGroup: String
-        let account: String
-    }
-
-    private let lock = NSLock()
-    private var storage: [Key: Data] = [:]
-
-    func set(_ data: Data, account: String, accessGroup: String, biometryGated: Bool) throws {
-        lock.withLock {
-            storage[Key(accessGroup: accessGroup, account: account)] = data
-        }
-    }
-
-    func add(_ data: Data, account: String, accessGroup: String, biometryGated: Bool) throws {
-        try lock.withLock {
-            let key = Key(accessGroup: accessGroup, account: account)
-            if storage[key] != nil {
-                throw SecurityBridgeError.duplicate
-            }
-            storage[key] = data
-        }
-    }
-
-    func get(account: String, accessGroup: String) async throws -> Data? {
-        lock.withLock {
-            storage[Key(accessGroup: accessGroup, account: account)]
-        }
-    }
-
-    func remove(account: String, accessGroup: String) throws {
-        _ = lock.withLock {
-            storage.removeValue(forKey: Key(accessGroup: accessGroup, account: account))
-        }
-    }
-
-    func listAccounts(prefix: String, accessGroup: String) throws -> [String] {
-        lock.withLock {
-            storage.keys
-                .filter { $0.accessGroup == accessGroup && $0.account.hasPrefix(prefix) }
-                .map(\.account)
-                .sorted()
-        }
-    }
-}
-
-/// Thread-safe in-memory `SecureEnclaveKeyStore` with optional async hook during biometric unwrap
-/// so tests can deterministically exercise cross-process lease revocation races.
-final class TestSecureEnclaveKeyStore: SecureEnclaveKeyStore, @unchecked Sendable {
-    private struct KeyID: Hashable {
-        let accessGroup: String
-        let tag: String
-    }
-
-    private let lock = NSLock()
-    private var keys: [KeyID: SymmetricKey] = [:]
-    private var nextUnwrapError: SecurityBridgeError?
-    private var onBeforeUnwrap: (@Sendable () async -> Void)?
-    private var _unwrapCount: Int = 0
-
-    var unwrapCount: Int {
-        lock.withLock { _unwrapCount }
-    }
-
-    func createBiometricKey(tag: String, accessGroup: String) throws {
-        lock.withLock {
-            let id = KeyID(accessGroup: accessGroup, tag: tag)
-            if keys[id] == nil {
-                keys[id] = SymmetricKey(size: .bits256)
-            }
-        }
-    }
-
-    func hasKey(tag: String, accessGroup: String) -> Bool {
-        lock.withLock { keys[KeyID(accessGroup: accessGroup, tag: tag)] != nil }
-    }
-
-    func deleteKey(tag: String, accessGroup: String) {
-        _ = lock.withLock { keys.removeValue(forKey: KeyID(accessGroup: accessGroup, tag: tag)) }
-    }
-
-    func wrap(_ plaintext: Data, tag: String, accessGroup: String) throws -> Data {
-        let key: SymmetricKey = try lock.withLock {
-            guard let existing = keys[KeyID(accessGroup: accessGroup, tag: tag)] else {
-                throw SecurityBridgeError.notFound
-            }
-            return existing
-        }
-        let sealed = try AES.GCM.seal(plaintext, using: key)
-        guard let combined = sealed.combined else {
-            throw SecurityBridgeError.unavailable
-        }
-        return combined
-    }
-
-    func unwrap(_ ciphertext: Data, tag: String, accessGroup: String, reason: String) async throws -> Data {
-        let (key, error, hook): (SymmetricKey?, SecurityBridgeError?, (@Sendable () async -> Void)?) = lock.withLock {
-            _unwrapCount += 1
-            let err = nextUnwrapError
-            nextUnwrapError = nil
-            let h = onBeforeUnwrap
-            onBeforeUnwrap = nil
-            return (keys[KeyID(accessGroup: accessGroup, tag: tag)], err, h)
-        }
-
-        if let hook {
-            await hook()
-        }
-        if let error {
-            throw error
-        }
-        guard let key else {
-            throw SecurityBridgeError.notFound
-        }
-        let box = try AES.GCM.SealedBox(combined: ciphertext)
-        return try AES.GCM.open(box, using: key)
-    }
-
-    func injectNextUnwrapError(_ error: SecurityBridgeError?) {
-        lock.withLock { nextUnwrapError = error }
-    }
-
-    func setNextUnwrapHook(_ hook: (@Sendable () async -> Void)?) {
-        lock.withLock { onBeforeUnwrap = hook }
-    }
-}
-
-/// Deterministic monotonic clock & boot session controller for lease expiry/reboot tests.
-final class TestClock: @unchecked Sendable {
-    private let lock = NSLock()
-    private var _uptime: TimeInterval = 5_000
-    private var _bootSessionID: String = "BOOT-TEST-001"
-
-    var uptime: TimeInterval {
-        get { lock.withLock { _uptime } }
-        set { lock.withLock { _uptime = newValue } }
-    }
-
-    var bootSessionID: String {
-        get { lock.withLock { _bootSessionID } }
-        set { lock.withLock { _bootSessionID = newValue } }
-    }
-
-    func advance(by seconds: TimeInterval) {
-        lock.withLock { _uptime += seconds }
-    }
-
-    func simulateReboot(newBootSessionID: String) {
-        lock.withLock {
-            _bootSessionID = newBootSessionID
-            _uptime = 10
-        }
-    }
-}
-
-/// Mutable in-memory fixture builder that publishes immutable `OVS1` snapshots to `snapshotStore`.
+/// Mutable in-memory fixture builder that publishes single-sealed `OVS2` snapshots to `snapshotStore`.
 actor SnapshotFixtureBuilder {
     let accountID: String
     let snapshotStore: AutoFillSnapshotStore
@@ -216,9 +60,9 @@ actor SnapshotFixtureBuilder {
     }
 }
 
-/// End-to-end zero-SQLite test environment wiring an immutable `OVS1` `AutoFillSnapshotStore`,
+/// End-to-end zero-SQLite test environment wiring a single-sealed `OVS2` `AutoFillSnapshotStore`,
 /// real `VaultKeyring`, real `VaultFido2`, in-memory `KeychainBridge`, `AutoFillAccessStateStore`,
-/// and Keychain-backed `AutoFillEventInbox`.
+/// and encrypted App Group `AutoFillEventInbox`.
 struct VaultReaderTestFixture {
     let tempDir: URL
     let snapshotsDir: URL
@@ -227,8 +71,8 @@ struct VaultReaderTestFixture {
     let snapshotStore: AutoFillSnapshotStore
     let snapshotBuilder: SnapshotFixtureBuilder
     let keyring: VaultKeyring
-    let itemStore: TestKeychainItemStore
-    let seStore: TestSecureEnclaveKeyStore
+    let itemStore: InMemoryKeychainItemStore
+    let seStore: InMemorySecureEnclaveKeyStore
     let keychain: KeychainBridge
     let accessState: AutoFillAccessStateStore
     let eventInbox: AutoFillEventInbox
@@ -250,8 +94,8 @@ struct VaultReaderTestFixture {
         )
         try await snapshotBuilder.republish()
 
-        let itemStore = TestKeychainItemStore()
-        let seStore = TestSecureEnclaveKeyStore()
+        let itemStore = InMemoryKeychainItemStore()
+        let seStore = InMemorySecureEnclaveKeyStore()
         let keychain = KeychainBridge(
             configuration: .dataProtection(
                 accessGroup: "test.group",

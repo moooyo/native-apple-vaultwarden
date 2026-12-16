@@ -232,7 +232,7 @@ public actor VaultKeyring {
     }
 
     /// Derives a dedicated 32-byte HKDF-SHA256 encryption key from `accountID`'s `UserKey`
-    /// for encrypting and decrypting `OVS1` AutoFill snapshots. Caller MUST erase when done.
+    /// for encrypting and decrypting `OVS2` AutoFill snapshots. Caller MUST erase when done.
     public func deriveAutoFillSnapshotKey(accountID: String) throws -> ErasableBuffer {
         let context = try requireContext(for: accountID)
         let derived = try context.userKey.deriveScopedKey(info: Self.autoFillSnapshotHKDFInfo)

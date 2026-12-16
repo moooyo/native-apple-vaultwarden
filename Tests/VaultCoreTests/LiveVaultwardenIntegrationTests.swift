@@ -4,6 +4,7 @@ import Testing
 import VaultAutoFillEngine
 import VaultCore
 import VaultPrimitives
+import VaultTestSupport
 
 private enum LiveIntegrationEnv {
     static var serverURL: URL? {

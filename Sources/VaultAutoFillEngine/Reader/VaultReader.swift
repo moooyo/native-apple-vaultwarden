@@ -4,9 +4,9 @@ import VaultPrimitives
 /// Least-privilege, zero-SQLite, zero-network AutoFill reader designed for the strict
 /// iOS/macOS Credential Provider Extension memory budget.
 ///
-/// Reads immutable `OVS1` snapshots (`O_RDONLY | O_NOFOLLOW`) encrypted under a `UserKey`-derived
-/// HKDF key, decrypts passwords/TOTP/FIDO2 private keys strictly just-in-time for a single chosen
-/// item, and merges pending Keychain-backed `AutoFillEventInbox` entries.
+/// Reads single-sealed `OVS2` snapshots encrypted under a `UserKey`-derived HKDF key,
+/// decrypts passwords/TOTP/FIDO2 private keys strictly just-in-time for a single chosen
+/// item, and merges pending encrypted App Group `AutoFillEventInbox` entries.
 public actor VaultReader {
     static let maximumSearchLimit = 500
     static let recentLookupLimit = 100
@@ -81,7 +81,7 @@ public actor VaultReader {
     }
 
     /// Evaluates `AutoFillAccessStateStore`, unwraps `UserKey` via Secure Enclave biometrics,
-    /// unlocks `VaultKeyring`, and opens the account's `OVS1` snapshot.
+    /// unlocks `VaultKeyring`, and opens the account's `OVS2` snapshot.
     @discardableResult
     public func unlockWithBiometrics(
         reason: String,

@@ -176,12 +176,6 @@ struct VaultReaderTests {
         defer { Task { await fixture.cleanup() } }
 
         let credID = Data("cred-poison-test-1234".utf8)
-        let (passkey, _) = try VaultReaderTestFixture.makePasskey(
-            rpID: "poison.test",
-            rpName: "Poison RP",
-            userName: "alice@poison.test",
-            credentialID: credID
-        )
         // Publish a valid GCM-authenticated OVS2 snapshot whose stored Bitwarden E2EE payload has
         // poisoned password/TOTP/passkey ciphertexts encrypted under a wrong key: listing must still
         // succeed purely from the zero-secret display index without decrypting any secrets.
@@ -874,7 +868,7 @@ struct VaultReaderTests {
             ]
         )
 
-        let leaseRecord = try await fixture.publishLease()
+        _ = try await fixture.publishLease()
         _ = try await fixture.reader.unlockWithBiometrics(reason: "Unlock for conditional upgrade")
 
         // Sibling already has a passkey -> nil.
@@ -934,22 +928,9 @@ struct VaultReaderTests {
         let fixture = try await VaultReaderTestFixture()
         defer { Task { await fixture.cleanup() } }
 
-        let poisonKey = try SymmetricCryptoKey.random()
-        defer { poisonKey.erase() }
         let nowStr = BitwardenJSON.formatISO8601Date(Date())
 
-        // 1. Card with poisoned number & CVV: stage-1 listing must succeed without decrypting them.
-        let cardPayload = CipherPayload(
-            card: CardModel(
-                cardholderName: try SymmetricCrypto.encrypt("Alice Smith", using: fixture.userKey),
-                brand: try SymmetricCrypto.encrypt("Visa", using: fixture.userKey),
-                number: try SymmetricCrypto.encrypt("4111111111114242", using: poisonKey),
-                expMonth: try SymmetricCrypto.encrypt("08", using: fixture.userKey),
-                expYear: try SymmetricCrypto.encrypt("2030", using: fixture.userKey),
-                code: try SymmetricCrypto.encrypt("999", using: poisonKey)
-            )
-        )
-        // 2. Real card for stage-2 JIT decrypt & masking check.
+        // 1. Real card for stage-2 JIT decrypt & masking check.
         let readableCardPayload = CipherPayload(
             card: CardModel(
                 cardholderName: try SymmetricCrypto.encrypt("Alice Smith", using: fixture.userKey),
@@ -1102,24 +1083,7 @@ struct VaultReaderTests {
                 uris: [LoginUriModel(uri: try SymmetricCrypto.encrypt("https://bank.example", using: fixture.userKey), match: .domain)]
             )
         )
-        // 2. Restricted card (`viewPassword == false`, must hide `card.code`) + restricted login with TOTP (`viewPassword == false`, must hide `login.totp`).
-        let restrictedCardPayload = CipherPayload(
-            card: CardModel(
-                cardholderName: try SymmetricCrypto.encrypt("Org Holder", using: fixture.userKey),
-                brand: try SymmetricCrypto.encrypt("Visa", using: fixture.userKey),
-                number: try SymmetricCrypto.encrypt("4111222233334444", using: fixture.userKey),
-                code: try SymmetricCrypto.encrypt("888", using: fixture.userKey)
-            )
-        )
-        let restrictedTotpPayload = CipherPayload(
-            login: LoginModel(
-                username: try SymmetricCrypto.encrypt("orguser", using: fixture.userKey),
-                password: try SymmetricCrypto.encrypt("OrgPass!", using: fixture.userKey),
-                totp: try SymmetricCrypto.encrypt("JBSWY3DPEHPK3PXP", using: fixture.userKey),
-                uris: [LoginUriModel(uri: try SymmetricCrypto.encrypt("https://org.example", using: fixture.userKey), match: .domain)]
-            )
-        )
-        // 3. Passkey-only login (no password yet) on `passkeyonly.example` for testing immediate visibility after Save Password.
+        // 2. Passkey-only login (no password yet) on `passkeyonly.example` for testing immediate visibility after Save Password.
         let pkOnlyPayload = CipherPayload(
             login: LoginModel(
                 username: try SymmetricCrypto.encrypt("pkuser@passkeyonly.example", using: fixture.userKey),

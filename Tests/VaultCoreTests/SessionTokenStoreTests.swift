@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 import Testing
 import VaultPrimitives
+import VaultTestSupport
 @testable import VaultAutoFillEngine
 @testable import VaultCore
 

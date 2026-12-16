@@ -8,36 +8,15 @@ import UniformTypeIdentifiers
 import VaultAutoFillEngine
 import VaultCore
 import VaultPrimitives
+import VaultTestSupport
 @testable import VaultUI
-
-private final class UIKeychainStore: KeychainItemStore, @unchecked Sendable {
-    private let lock = NSLock()
-    private var storage: [String: Data] = [:]
-    func set(_ data: Data, account: String, accessGroup: String, biometryGated: Bool) throws {
-        lock.withLock { storage["\(accessGroup)::\(account)"] = data }
-    }
-    func add(_ data: Data, account: String, accessGroup: String, biometryGated: Bool) throws {
-        try lock.withLock {
-            let k = "\(accessGroup)::\(account)"
-            if storage[k] != nil { throw SecurityBridgeError.duplicate }
-            storage[k] = data
-        }
-    }
-    func get(account: String, accessGroup: String) async throws -> Data? {
-        lock.withLock { storage["\(accessGroup)::\(account)"] }
-    }
-    func remove(account: String, accessGroup: String) throws {
-        lock.withLock { _ = storage.removeValue(forKey: "\(accessGroup)::\(account)") }
-    }
-    func listAccounts(prefix: String, accessGroup: String) throws -> [String] { [] }
-}
 
 @Suite("VaultUI Screens & Formatting")
 @MainActor
 struct VaultUIScreenTests {
     private func makeSession(rootDir: URL) throws -> VaultSession {
         let fileStore = try VaultFileStore(rootDirectory: rootDir)
-        let kc = UIKeychainStore()
+        let kc = InMemoryKeychainItemStore()
         let keychain = KeychainBridge(
             configuration: .dataProtection(accessGroup: "test.ui", service: "dev.openvault.test.ui"),
             itemStore: kc

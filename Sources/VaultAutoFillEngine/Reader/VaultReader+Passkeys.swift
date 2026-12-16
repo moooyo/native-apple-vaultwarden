@@ -4,8 +4,8 @@ import VaultPrimitives
 extension VaultReader {
     // MARK: - WebAuthn Passkey Assertion & Registration
 
-    /// Signs a WebAuthn assertion for `(rpID, credentialID, recordIdentifier)` via on-demand
-    /// `OVS1` `pread` and seamless fallback to un-drained Keychain `AutoFillEventInbox` registrations.
+    /// Signs a WebAuthn assertion for `(rpID, credentialID, recordIdentifier)` via the open
+    /// `OVS2` snapshot and seamless fallback to un-drained `AutoFillEventInbox` registrations.
     public func assertPasskey(
         recordIdentifier: String?,
         rpID: String,
@@ -30,7 +30,7 @@ extension VaultReader {
             expectedCipherID = nil
         }
 
-        // 1. Lookup in OVS1 snapshot (by credentialID when present, else by rpID).
+        // 1. Lookup in OVS2 snapshot (by credentialID when present, else by rpID).
         let displayCandidates: [AutoFillDisplayRecord]
         if let expectedCipherID, let direct = await snapshot.record(forCipherID: expectedCipherID) {
             displayCandidates = [direct]
@@ -159,8 +159,8 @@ extension VaultReader {
     }
 
     /// Registers a new synced WebAuthn passkey, enforcing `excludeCredentials` across both
-    /// the `OVS1` snapshot and pending inbox registrations, and durably staging the private
-    /// key in shared Keychain BEFORE returning `attestationObject`.
+    /// the `OVS2` snapshot and pending inbox registrations, and durably staging the private
+    /// key in the encrypted App Group inbox BEFORE returning `attestationObject`.
     public func registerPasskey(
         rpID: String,
         rpName: String,
