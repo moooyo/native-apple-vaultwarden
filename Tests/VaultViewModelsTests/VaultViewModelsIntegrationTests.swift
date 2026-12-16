@@ -79,7 +79,7 @@ private final class VMTestHarness: @unchecked Sendable {
             using: stretched
         )
 
-        let store = try VaultFileStore(rootDirectory: rootDir)
+        let store = try VaultSQLiteStore(rootDirectory: rootDir)
         let kc = InMemoryKeychainItemStore()
         let keychain = KeychainBridge(
             configuration: .dataProtection(accessGroup: "test.vm", service: "dev.openvault.test.vm"),

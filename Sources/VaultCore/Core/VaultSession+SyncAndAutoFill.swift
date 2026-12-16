@@ -65,15 +65,17 @@ extension VaultSession {
         guard let accountID = await currentActiveAccountID() else {
             return SyncStatusReport(accountID: "")
         }
-        let cache = (try? await fileStore.loadVaultCache(accountID: accountID)) ?? VaultCache()
+        let syncMeta = (try? await fileStore.loadSyncMetadata(accountID: accountID)) ?? (syncState: VaultSyncState(), equivalentDomains: [])
+        let totalCiphers = (try? await fileStore.cipherCount(accountID: accountID)) ?? 0
+        let totalFolders = (try? await fileStore.folderCount(accountID: accountID)) ?? 0
         let localState = (try? await fileStore.loadLocalState(accountID: accountID)) ?? AccountLocalState()
         let pending = await pendingHandoffStatus()
         return SyncStatusReport(
             accountID: accountID,
-            lastSyncDate: cache.syncState.lastSyncDate,
-            lastRevisionDate: cache.syncState.lastRevisionDate,
-            totalCiphers: cache.ciphers.count,
-            totalFolders: cache.folders.count,
+            lastSyncDate: syncMeta.syncState.lastSyncDate,
+            lastRevisionDate: syncMeta.syncState.lastRevisionDate,
+            totalCiphers: totalCiphers,
+            totalFolders: totalFolders,
             autoFillAccessMode: localState.autoFillAccessMode,
             autoFillSnapshotPublishedAt: localState.autoFillSnapshotPublishedAt,
             pendingHandoffs: pending,

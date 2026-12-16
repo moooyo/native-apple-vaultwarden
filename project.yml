@@ -40,6 +40,7 @@ targetTemplates:
     dependencies:
       - {package: OpenVault, product: VaultAutoFillEngine}
       - {package: OpenVault, product: VaultDesignSystem}
+      - {package: OpenVault, product: VaultStorage}
       - {package: OpenVault, product: VaultPrimitives}
 
 targets:
@@ -71,6 +72,7 @@ targets:
       - {package: OpenVault, product: VaultCore}
       - {package: OpenVault, product: VaultSSHAgent}
       - {package: OpenVault, product: VaultAutoFillEngine}
+      - {package: OpenVault, product: VaultStorage}
       - {package: OpenVault, product: VaultPrimitives}
       - target: OpenVaultAutoFill-macOS
         embed: true
@@ -115,6 +117,7 @@ targets:
       - {package: OpenVault, product: VaultUI}
       - {package: OpenVault, product: VaultCore}
       - {package: OpenVault, product: VaultAutoFillEngine}
+      - {package: OpenVault, product: VaultStorage}
       - {package: OpenVault, product: VaultPrimitives}
       - target: OpenVaultAutoFill-iOS
         embed: true

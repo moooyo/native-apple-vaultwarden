@@ -53,7 +53,7 @@ public struct VaultSessionConfiguration: Sendable {
 ///   in-flight background sync or token refresh.
 /// - Zero SQLite3, zero `AccountSessionLease` ABA matrices, zero organization/collection RBAC.
 public actor VaultSession {
-    public let fileStore: VaultFileStore
+    public let fileStore: VaultSQLiteStore
     public let keyring: VaultKeyring
     public let keychain: KeychainBridge
     public let sessionTokenStore: any SessionTokenStoring
@@ -90,7 +90,7 @@ public actor VaultSession {
     private var backgroundSyncTask: Task<Void, Never>?
 
     public init(
-        fileStore: VaultFileStore,
+        fileStore: VaultSQLiteStore,
         keyring: VaultKeyring = VaultKeyring(),
         keychain: KeychainBridge,
         sessionTokenStore: any SessionTokenStoring,
@@ -501,7 +501,7 @@ public actor VaultSession {
         if let persisted = account.lastSyncDate {
             lastSync = persisted
         } else if isAccountUnlocked {
-            lastSync = (try? await fileStore.loadVaultCache(accountID: account.id))?.syncState.lastSyncDate
+            lastSync = (try? await fileStore.loadSyncMetadata(accountID: account.id))?.syncState.lastSyncDate
         } else {
             lastSync = nil
         }

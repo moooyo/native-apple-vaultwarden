@@ -1,12 +1,6 @@
 import Foundation
 import VaultPrimitives
-
-/// Access policy controlling whether AutoFill requires an unlocked host app session
-/// or allows independent biometric unlock while the host app is locked or suspended.
-public enum AutoFillAccessMode: String, Codable, Sendable, Equatable, Hashable {
-    case activeAppSession
-    case independentBiometric
-}
+@_exported import VaultStorage
 
 /// Active single-account AutoFill state stored in the shared Data Protection Keychain.
 public struct AutoFillAccessState: Codable, Sendable, Equatable {

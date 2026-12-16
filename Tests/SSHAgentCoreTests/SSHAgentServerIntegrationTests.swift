@@ -113,7 +113,7 @@ struct SSHAgentServerIntegrationTests {
     private struct TestContext {
         let rootDir: URL
         let socketPath: String
-        let fileStore: VaultFileStore
+        let fileStore: VaultSQLiteStore
         let keyring: VaultKeyring
         let userKey: SymmetricCryptoKey
         let accountID: String
@@ -123,7 +123,7 @@ struct SSHAgentServerIntegrationTests {
             let rootDir = URL(fileURLWithPath: "/tmp", isDirectory: true)
                 .appendingPathComponent("ov-ssh-\(shortID)", isDirectory: true)
             try FileManager.default.createDirectory(at: rootDir, withIntermediateDirectories: true)
-            let fileStore = try VaultFileStore(rootDirectory: rootDir)
+            let fileStore = try VaultSQLiteStore(rootDirectory: rootDir)
             let accountID = "acct-\(shortID)"
             try await fileStore.upsertAccount(
                 StoredAccount(

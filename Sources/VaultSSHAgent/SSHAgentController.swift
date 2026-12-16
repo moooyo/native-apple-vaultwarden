@@ -6,7 +6,7 @@ import VaultPrimitives
 
 /// macOS-only `SSHAgentManaging` actor bridging `VaultSession` with `SSHAgentServer`.
 public actor SSHAgentController: SSHAgentManaging {
-    private let fileStore: VaultFileStore
+    private let fileStore: VaultSQLiteStore
     private let keyring: VaultKeyring
     private let prompter: any SSHApprovalPrompter
     private let socketPath: String
@@ -17,7 +17,7 @@ public actor SSHAgentController: SSHAgentManaging {
     private var lastError: String?
 
     public init(
-        fileStore: VaultFileStore,
+        fileStore: VaultSQLiteStore,
         keyring: VaultKeyring,
         prompter: any SSHApprovalPrompter,
         socketPath: String

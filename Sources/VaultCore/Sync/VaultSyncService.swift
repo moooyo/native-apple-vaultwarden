@@ -7,10 +7,10 @@ import VaultPrimitives
 /// ciphers (`organizationId != nil`), detects server `profile.key` rotations, recovers cleanly
 /// from corrupted local cache files, and persists updates atomically into `VaultFileStore`.
 public actor VaultSyncService {
-    private let fileStore: VaultFileStore
+    private let fileStore: VaultSQLiteStore
     private var inFlightSyncs: [String: (forceFull: Bool, task: Task<SyncOutcome, Error>)] = [:]
 
-    public init(fileStore: VaultFileStore) {
+    public init(fileStore: VaultSQLiteStore) {
         self.fileStore = fileStore
     }
 
@@ -44,20 +44,18 @@ public actor VaultSyncService {
     }
 
     private static func performSync(
-        fileStore: VaultFileStore,
+        fileStore: VaultSQLiteStore,
         account: StoredAccount,
         generation: UInt64,
         apiClient: BitwardenAPIClient,
         forceFullSync: Bool
     ) async throws -> SyncOutcome {
-        // `vault-cache.json` is strictly a rebuildable server mirror; recover from corrupt disk JSON
-        // by treating it as empty so `/api/sync` rebuilds it cleanly.
-        let existingCache = (try? await fileStore.loadVaultCache(accountID: account.id)) ?? VaultCache()
+        let syncMeta = (try? await fileStore.loadSyncMetadata(accountID: account.id)) ?? (syncState: VaultSyncState(), equivalentDomains: [])
         let now = Date()
 
         // 1. Cheap revision-date pre-check when not forcing a full sync.
         var remoteRevisionString: String?
-        if !forceFullSync, let localRevision = existingCache.syncState.lastRevisionDate {
+        if !forceFullSync, let localRevision = syncMeta.syncState.lastRevisionDate {
             do {
                 let revResponse = try await apiClient.revisionDate(
                     accountID: account.id,
@@ -67,16 +65,16 @@ public actor VaultSyncService {
                     let formatted = BitwardenJSON.formatISO8601Date(remoteDate)
                     remoteRevisionString = formatted
                     if formatted == localRevision {
-                        // Record lastSyncDate in lightweight accounts.json without rewriting multi-MB vault-cache.json.
-                        _ = try? await fileStore.mutateAccount(id: account.id) { stored in
-                            stored.lastSyncDate = now
-                        }
+                        // Atomically update lastSyncDate in both `accounts` and `local_state.sync_state_json`.
+                        try? await fileStore.touchLastSyncDate(now, accountID: account.id)
+                        let cipherCount = (try? await fileStore.cipherCount(accountID: account.id)) ?? 0
+                        let folderCount = (try? await fileStore.folderCount(accountID: account.id)) ?? 0
                         return SyncOutcome(
                             accountID: account.id,
                             skippedUnchanged: true,
                             fullSyncPerformed: false,
-                            cipherCount: existingCache.ciphers.count,
-                            folderCount: existingCache.folders.count,
+                            cipherCount: cipherCount,
+                            folderCount: folderCount,
                             syncedAt: now
                         )
                     }

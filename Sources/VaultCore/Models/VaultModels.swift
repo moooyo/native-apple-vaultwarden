@@ -1,14 +1,9 @@
 import Foundation
 import VaultAutoFillEngine
 import VaultPrimitives
+@_exported import VaultStorage
 
 // MARK: - Account & Session Models
-
-/// Remote authentication status of a locally stored account.
-public enum AccountSessionStatus: String, Codable, Sendable, Equatable, Hashable {
-    case active
-    case reauthenticationRequired
-}
 
 /// UI-facing summary of a stored account.
 public struct AccountInfo: Identifiable, Codable, Sendable, Equatable, Hashable {
@@ -105,69 +100,7 @@ public enum SignInOutcome: Sendable, Equatable {
     case twoFactorRequired(TwoFactorChallenge)
 }
 
-// MARK: - Policy & Appearance
-
-public enum VaultAppearanceMode: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
-    case system
-    case light
-    case dark
-}
-
-public enum SSHApprovalPolicyPreference: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
-    case askEveryTime
-    case cache15Minutes
-    case untilVaultLocks
-}
-
-/// Persisted global user preferences stored in `preferences.json`.
-public struct CorePolicySnapshot: Codable, Sendable, Equatable {
-    public var autoLockPolicy: AutoLockPolicy
-    public var autoLockMinutes: Int
-    public var lockOnSleep: Bool
-    public var lockOnScreenLock: Bool
-    public var clipboardClearSeconds: Int
-    public var appearanceMode: VaultAppearanceMode
-    public var syncIntervalSeconds: Int
-    public var sshAgentEnabled: Bool
-    public var sshApprovalPolicy: SSHApprovalPolicyPreference
-
-    public init(
-        autoLockPolicy: AutoLockPolicy? = nil,
-        autoLockMinutes: Int = 15,
-        lockOnSleep: Bool = true,
-        lockOnScreenLock: Bool = true,
-        clipboardClearSeconds: Int = 30,
-        appearanceMode: VaultAppearanceMode = .system,
-        syncIntervalSeconds: Int = 300,
-        sshAgentEnabled: Bool = false,
-        sshApprovalPolicy: SSHApprovalPolicyPreference = .cache15Minutes
-    ) {
-        if let autoLockPolicy {
-            self.autoLockPolicy = autoLockPolicy
-            self.autoLockMinutes = Self.minutes(for: autoLockPolicy)
-        } else {
-            let clamped = max(0, autoLockMinutes)
-            self.autoLockMinutes = clamped
-            self.autoLockPolicy = clamped == 0 ? .never : .minutes(clamped)
-        }
-        self.lockOnSleep = lockOnSleep
-        self.lockOnScreenLock = lockOnScreenLock
-        self.clipboardClearSeconds = max(0, clipboardClearSeconds)
-        self.appearanceMode = appearanceMode
-        self.syncIntervalSeconds = max(30, syncIntervalSeconds)
-        self.sshAgentEnabled = sshAgentEnabled
-        self.sshApprovalPolicy = sshApprovalPolicy
-    }
-
-    public static func minutes(for policy: AutoLockPolicy) -> Int {
-        switch policy {
-        case .minutes(let m), .onSystemIdle(let m):
-            return max(1, m)
-        case .immediately, .onSleep, .onScreenLock, .onRestart, .never:
-            return 0
-        }
-    }
-}
+// MARK: - Policy Patch
 
 /// Partial update applied to `CorePolicySnapshot`.
 public struct CorePolicyPatch: Sendable, Equatable {
@@ -335,23 +268,6 @@ public struct GeneratorHistoryItem: Identifiable, Codable, Sendable, Equatable, 
     public init(id: String = UUID().uuidString.lowercased(), value: String, createdAt: Date = Date()) {
         self.id = id
         self.value = value
-        self.createdAt = createdAt
-    }
-}
-
-/// Encrypted-at-rest password generator history entry stored in `local-state.json`.
-public struct EncryptedGeneratorHistoryItem: Identifiable, Codable, Sendable, Equatable, Hashable {
-    public let id: String
-    public let encryptedValue: EncString
-    public let createdAt: Date
-
-    public init(
-        id: String = UUID().uuidString.lowercased(),
-        encryptedValue: EncString,
-        createdAt: Date = Date()
-    ) {
-        self.id = id
-        self.encryptedValue = encryptedValue
         self.createdAt = createdAt
     }
 }
