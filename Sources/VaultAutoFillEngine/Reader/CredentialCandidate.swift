@@ -51,6 +51,14 @@ public struct CredentialCandidate: Identifiable, Sendable, Equatable {
     /// Indicates whether the candidate matched the exact requesting host/RP ID rather than a parent/sibling domain.
     public let isExactDomainMatch: Bool
 
+    /// Unique SwiftUI list identity distinguishing multiple modalities and passkeys sharing one cipher.
+    public var rowID: String {
+        if let credentialID {
+            return "\(id)|\(kind.rawValue)|\(Base64URL.encode(credentialID))"
+        }
+        return "\(id)|\(kind.rawValue)"
+    }
+
     public init(
         id: String,
         cipherID: String,

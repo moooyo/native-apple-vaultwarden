@@ -56,7 +56,7 @@ extension VaultSession {
         return PendingAutoFillHandoffStatus(
             passkeyRegistrations: snapshot.passkeyRegistrations.count,
             passkeySignCountUpdates: snapshot.passkeySignCounts.count,
-            passwordSaves: snapshot.confirmedPasswordSaves.count + snapshot.draftPasswordSaves.count,
+            passwordSaves: snapshot.confirmedPasswordSaves.count,
             passwordUpdates: snapshot.credentialUpdates.count
         )
     }

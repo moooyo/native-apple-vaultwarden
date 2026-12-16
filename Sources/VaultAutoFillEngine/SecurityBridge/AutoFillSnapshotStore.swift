@@ -740,18 +740,7 @@ public actor AutoFillSnapshotStore {
     }
 
     public static func decodeCredentialIDBytes(_ raw: String) -> Data? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        if let decoded = Base64URL.decode(trimmed), !decoded.isEmpty {
-            return decoded
-        }
-        if let decoded = Data(base64Encoded: trimmed), !decoded.isEmpty {
-            return decoded
-        }
-        if let uuid = UUID(uuidString: trimmed) {
-            return withUnsafeBytes(of: uuid.uuid) { Data($0) }
-        }
-        return nil
+        VaultKeyring.decodeCredentialIDBytes(raw)
     }
 }
 

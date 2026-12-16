@@ -118,8 +118,8 @@ struct AutoFillEventInboxTests {
         #expect(try await inbox.hasAnyPendingEvents() == false)
     }
 
-    @Test("Recovers cleanly from corrupt encrypted inbox file on drain")
-    func recoversFromCorruptInboxFileOnDrain() async throws {
+    @Test("Quarantines corrupt encrypted inbox file on drain instead of silently deleting it")
+    func quarantinesCorruptInboxFileOnDrain() async throws {
         let dir = try TempTestDirectory.make(prefix: "Inbox-Corrupt")
         defer { TempTestDirectory.remove(dir) }
 
@@ -133,10 +133,16 @@ struct AutoFillEventInboxTests {
         try await inbox.append(.credentialUpdated(valid))
 
         let fileURL = AutoFillEventInbox.inboxFileURL(in: dir, accountID: "acct-1")
-        try Data("OVB1corrupt-ciphertext-payload-bytes-0000000000".utf8).write(to: fileURL)
+        let corruptPayload = Data("OVB1corrupt-ciphertext-payload-bytes-0000000000".utf8)
+        try corruptPayload.write(to: fileURL)
 
         let snap = try await inbox.drainSnapshot(accountID: "acct-1")
         #expect(snap.isEmpty == true)
         #expect(FileManager.default.fileExists(atPath: fileURL.path) == false)
+
+        let quarantined = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix("\(fileURL.lastPathComponent).corrupt-") }
+        #expect(quarantined.count == 1)
+        #expect(try Data(contentsOf: quarantined[0]) == corruptPayload)
     }
 }

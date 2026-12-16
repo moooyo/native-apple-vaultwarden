@@ -191,7 +191,7 @@ struct AutoFillPickerView: View {
                         }
                     } else if isSearchingOther {
                         Section("Search Results") {
-                            ForEach(displayedCandidates) { candidate in
+                            ForEach(displayedCandidates, id: \.rowID) { candidate in
                                 candidateRow(candidate)
                             }
                         }
@@ -205,7 +205,7 @@ struct AutoFillPickerView: View {
                                     ? "Credentials"
                                     : "Matching Credentials"
                             ) {
-                                ForEach(exactMatches) { candidate in
+                                ForEach(exactMatches, id: \.rowID) { candidate in
                                     candidateRow(candidate)
                                 }
                             }
@@ -213,7 +213,7 @@ struct AutoFillPickerView: View {
 
                         if !otherMatches.isEmpty {
                             Section(exactMatches.isEmpty && !requestingDomain.isEmpty ? "Matches for \(requestingDomain)" : "Other Matches") {
-                                ForEach(otherMatches) { candidate in
+                                ForEach(otherMatches, id: \.rowID) { candidate in
                                     candidateRow(candidate)
                                 }
                             }

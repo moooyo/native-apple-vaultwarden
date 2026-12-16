@@ -21,6 +21,7 @@ public struct PlaintextCipher: Codable, Sendable, Equatable {
     public var fields: [PlaintextField]
     public var attachments: [PlaintextAttachment]
     public var passwordHistory: [PlaintextPasswordHistory]
+    public var revision: RevisionTimestamp?
     public var revisionDate: Date?
     public var creationDate: Date?
     public var deletedDate: Date?
@@ -43,6 +44,7 @@ public struct PlaintextCipher: Codable, Sendable, Equatable {
         fields: [PlaintextField] = [],
         attachments: [PlaintextAttachment] = [],
         passwordHistory: [PlaintextPasswordHistory] = [],
+        revision: RevisionTimestamp? = nil,
         revisionDate: Date? = nil,
         creationDate: Date? = nil,
         deletedDate: Date? = nil,
@@ -64,6 +66,7 @@ public struct PlaintextCipher: Codable, Sendable, Equatable {
         self.fields = fields
         self.attachments = attachments
         self.passwordHistory = passwordHistory
+        self.revision = revision
         self.revisionDate = revisionDate
         self.creationDate = creationDate
         self.deletedDate = deletedDate

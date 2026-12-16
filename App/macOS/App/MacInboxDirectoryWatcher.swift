@@ -1,16 +1,19 @@
-import CoreFoundation
+import Darwin
 import Foundation
+import notify
 import VaultAutoFillEngine
 
 /// Lightweight Darwin notification listener waking macOS `OpenVault.app` when the AutoFill
-/// extension stages a passkey, `signCount` update, password save, or credential update in the
-/// shared Data Protection Keychain.
+/// extension stages a passkey, `signCount` update, password save, or credential update.
+///
+/// Uses `notify_register_dispatch` on `DispatchQueue.main` so callback delivery and
+/// `notify_cancel` teardown are serialized on the main actor with zero raw observer pointers.
 @MainActor
 final class MacInboxDirectoryWatcher {
     private var watchedAccountID: String?
     private var debounceTask: Task<Void, Never>?
     private var onEventsDetected: (@MainActor (String) async -> Void)?
-    private var isRegistered = false
+    private var notifyToken: Int32 = NOTIFY_TOKEN_INVALID
 
     init(inboxDirectoryURL: URL = FileManager.default.temporaryDirectory) {
         _ = inboxDirectoryURL
@@ -27,36 +30,25 @@ final class MacInboxDirectoryWatcher {
         self.watchedAccountID = accountID
         self.onEventsDetected = onEventsDetected
 
-        let center = CFNotificationCenterGetDarwinNotifyCenter()
-        let observer = Unmanaged.passUnretained(self).toOpaque()
-        CFNotificationCenterAddObserver(
-            center,
-            observer,
-            { _, observer, _, _, _ in
-                guard let observer else { return }
-                let watcher = Unmanaged<MacInboxDirectoryWatcher>.fromOpaque(observer).takeUnretainedValue()
-                Task { @MainActor [weak watcher] in
-                    watcher?.scheduleDebouncedDrain()
-                }
-            },
-            AutoFillEventInbox.darwinNotificationName as CFString,
-            nil,
-            .deliverImmediately
-        )
-        isRegistered = true
+        var token: Int32 = NOTIFY_TOKEN_INVALID
+        let status = notify_register_dispatch(
+            AutoFillEventInbox.darwinNotificationName,
+            &token,
+            DispatchQueue.main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.scheduleDebouncedDrain()
+            }
+        }
+        if status == NOTIFY_STATUS_OK {
+            self.notifyToken = token
+        }
     }
 
     func stop() {
-        if isRegistered {
-            let center = CFNotificationCenterGetDarwinNotifyCenter()
-            let observer = Unmanaged.passUnretained(self).toOpaque()
-            CFNotificationCenterRemoveObserver(
-                center,
-                observer,
-                CFNotificationName(AutoFillEventInbox.darwinNotificationName as CFString),
-                nil
-            )
-            isRegistered = false
+        if notifyToken != NOTIFY_TOKEN_INVALID {
+            notify_cancel(notifyToken)
+            notifyToken = NOTIFY_TOKEN_INVALID
         }
         debounceTask?.cancel()
         debounceTask = nil

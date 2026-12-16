@@ -213,4 +213,29 @@ struct AutoFillSnapshotStoreTests {
             _ = try await store.openSnapshot(accountID: "acct-rep", keyring: keyring)
         }
     }
+
+    @Test("Decodes UUID-formatted passkey credentialId identically to 16 bytes across Keyring and SnapshotStore")
+    func decodesUUIDPasskeyCredentialIDConsistently() {
+        let uuid = UUID()
+        let expectedBytes = withUnsafeBytes(of: uuid.uuid) { Data($0) }
+        #expect(expectedBytes.count == 16)
+
+        let snapshotBytes = AutoFillSnapshotStore.decodeCredentialIDBytes(uuid.uuidString)
+        let keyringCanonical = VaultKeyring.canonicalCredentialID(uuid.uuidString)
+
+        #expect(snapshotBytes == expectedBytes)
+        #expect(keyringCanonical == Base64URL.encode(expectedBytes))
+    }
+
+    @Test("CredentialCandidate.rowID uniquely identifies password, TOTP, and multiple passkeys on one cipher")
+    func credentialCandidateRowIDUniqueness() {
+        let recID = CredentialRecordIdentifier.encode(accountID: "acct-1", cipherID: "cipher-1", kind: .password)
+        let pw = CredentialCandidate(id: recID, cipherID: "cipher-1", accountID: "acct-1", kind: .password, title: "Ex")
+        let otp = CredentialCandidate(id: recID, cipherID: "cipher-1", accountID: "acct-1", kind: .oneTimeCode, title: "Ex")
+        let pk1 = CredentialCandidate(id: recID, cipherID: "cipher-1", accountID: "acct-1", kind: .passkey, title: "Ex", credentialID: Data([1, 2, 3]))
+        let pk2 = CredentialCandidate(id: recID, cipherID: "cipher-1", accountID: "acct-1", kind: .passkey, title: "Ex", credentialID: Data([4, 5, 6]))
+
+        let rowIDs = Set([pw.rowID, otp.rowID, pk1.rowID, pk2.rowID])
+        #expect(rowIDs.count == 4)
+    }
 }
