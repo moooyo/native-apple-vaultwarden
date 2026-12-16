@@ -9,6 +9,7 @@ let package = Package(
         .library(name: "VaultPrimitives", targets: ["VaultPrimitives"]),
         .library(name: "VaultAutoFillEngine", targets: ["VaultAutoFillEngine"]),
         .library(name: "VaultCore", targets: ["VaultCore"]),
+        .library(name: "VaultSSHAgent", targets: ["VaultSSHAgent"]),
         .library(name: "VaultDesignSystem", targets: ["VaultDesignSystem"]),
         .library(name: "VaultUI", targets: ["VaultUI"]),
     ],
@@ -97,9 +98,18 @@ let package = Package(
             name: "VaultSyncTests",
             dependencies: ["VaultCore", "VaultAutoFillEngine", "VaultPrimitives"]
         ),
+        // MARK: - 4b. VaultSSHAgent (macOS-only lightweight OpenSSH agent — never linked into iOS)
+        .target(
+            name: "VaultSSHAgent",
+            dependencies: [
+                "VaultPrimitives",
+                "VaultAutoFillEngine",
+                "VaultCore",
+            ]
+        ),
         .testTarget(
             name: "SSHAgentCoreTests",
-            dependencies: ["VaultCore", "VaultAutoFillEngine", "VaultPrimitives"]
+            dependencies: ["VaultSSHAgent", "VaultCore", "VaultAutoFillEngine", "VaultPrimitives"]
         ),
         .testTarget(
             name: "VaultCoreTests",

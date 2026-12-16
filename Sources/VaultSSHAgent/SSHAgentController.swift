@@ -1,10 +1,11 @@
+#if os(macOS)
 import Foundation
 import VaultAutoFillEngine
+import VaultCore
 import VaultPrimitives
 
-/// Dedicated actor owning the in-process macOS SSH agent server lifecycle,
-/// approval policy synchronization, approval cache cleanup, and public identity indexing.
-actor SSHAgentController {
+/// macOS-only `SSHAgentManaging` actor bridging `VaultSession` with `SSHAgentServer`.
+public actor SSHAgentController: SSHAgentManaging {
     private let fileStore: VaultFileStore
     private let keyring: VaultKeyring
     private let prompter: any SSHApprovalPrompter
@@ -12,10 +13,10 @@ actor SSHAgentController {
 
     private var server: SSHAgentServer?
     private var desiredGeneration: UInt64 = 0
-    private(set) var isEnabled: Bool = false
+    private var isEnabled: Bool = false
     private var lastError: String?
 
-    init(
+    public init(
         fileStore: VaultFileStore,
         keyring: VaultKeyring,
         prompter: any SSHApprovalPrompter,
@@ -27,7 +28,7 @@ actor SSHAgentController {
         self.socketPath = socketPath
     }
 
-    func status(approvalPolicy: SSHApprovalPolicyPreference) async -> SSHAgentStatus {
+    public func status(approvalPolicy: SSHApprovalPolicyPreference) async -> SSHAgentStatus {
         let running: Bool
         let cachedCount: Int
         let activeConns: Int
@@ -59,7 +60,7 @@ actor SSHAgentController {
         )
     }
 
-    func applyEnabled(
+    public func applyEnabled(
         _ enabled: Bool,
         approvalPolicy: SSHApprovalPolicyPreference,
         onEphemeralRelock: @escaping @Sendable (_ accountID: String) async -> Void
@@ -84,9 +85,8 @@ actor SSHAgentController {
             return await status(approvalPolicy: approvalPolicy)
         }
 
-        let agentConfig = SSHAgentConfiguration(socketPath: socketPath)
         let newServer = SSHAgentServer(
-            configuration: agentConfig,
+            configuration: SSHAgentConfiguration(socketPath: socketPath),
             fileStore: fileStore,
             keyring: keyring,
             prompter: prompter,
@@ -112,19 +112,15 @@ actor SSHAgentController {
         return await status(approvalPolicy: approvalPolicy)
     }
 
-    func updateApprovalPolicy(_ policy: SSHApprovalPolicyPreference) async {
-        if let server {
-            await server.setApprovalPolicy(policy)
-        }
+    public func updateApprovalPolicy(_ policy: SSHApprovalPolicyPreference) async {
+        await server?.setApprovalPolicy(policy)
     }
 
-    func clearApprovals() async {
-        if let server {
-            await server.approvalCache.clearAll()
-        }
+    public func clearApprovals() async {
+        await server?.approvalCache.clearAll()
     }
 
-    func stopForTeardown() async {
+    public func stopForTeardown() async {
         desiredGeneration &+= 1
         isEnabled = false
         if let existing = server {
@@ -133,9 +129,7 @@ actor SSHAgentController {
         }
     }
 
-    /// Rebuilds the cached SSH public identities in `local-state.json` via the single shared indexer,
-    /// keeping `SSHAgentServer.cachedIdentityRevisions` synchronized when the server is running.
-    func refreshPublicIdentities(accountID: String) async {
+    public func refreshPublicIdentities(accountID: String) async {
         if let server {
             await server.refreshUnlockedIdentities(accountID: accountID)
         } else {
@@ -147,3 +141,4 @@ actor SSHAgentController {
         }
     }
 }
+#endif

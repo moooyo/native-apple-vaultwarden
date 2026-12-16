@@ -32,15 +32,9 @@ public struct VaultSessionConfiguration: Sendable {
     }
 
     public static func defaultSSHAgentSocketPath() -> String {
-        let appSupport = (try? FileManager.default.url(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask,
-            appropriateFor: nil,
-            create: false
-        )) ?? FileManager.default.temporaryDirectory
-        return appSupport
-            .appendingPathComponent("OpenVault", isDirectory: true)
-            .appendingPathComponent("ssh-agent.sock", isDirectory: false)
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".openvault", isDirectory: true)
+            .appendingPathComponent("agent.sock", isDirectory: false)
             .path
     }
 }
@@ -68,7 +62,7 @@ public actor VaultSession {
     let computePool = NonCooperativeWorkerPool.shared
     let authMiddleware = AuthMiddleware()
     let syncService: VaultSyncService
-    let sshController: SSHAgentController
+    let sshController: any SSHAgentManaging
 
     // Single-active session state
     var activeAccountID: String?
@@ -99,7 +93,7 @@ public actor VaultSession {
         snapshotStore: AutoFillSnapshotStore? = nil,
         eventInbox: AutoFillEventInbox? = nil,
         identityPublisher: any CredentialIdentityPublishing = NoopCredentialIdentityPublisher(),
-        sshApprovalPrompter: any SSHApprovalPrompter = DenyAllSSHApprovalPrompter(),
+        sshAgentManager: any SSHAgentManaging = NoopSSHAgentManager(),
         configuration: VaultSessionConfiguration = VaultSessionConfiguration()
     ) {
         self.fileStore = fileStore
@@ -112,12 +106,7 @@ public actor VaultSession {
         self.identityPublisher = identityPublisher
         self.configuration = configuration
         self.syncService = VaultSyncService(fileStore: fileStore)
-        self.sshController = SSHAgentController(
-            fileStore: fileStore,
-            keyring: keyring,
-            prompter: sshApprovalPrompter,
-            socketPath: configuration.sshAgentSocketPath
-        )
+        self.sshController = sshAgentManager
     }
 
     deinit {

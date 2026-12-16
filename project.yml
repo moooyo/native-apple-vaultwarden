@@ -69,6 +69,7 @@ targets:
       - {package: OpenVault, product: VaultDesignSystem}
       - {package: OpenVault, product: VaultUI}
       - {package: OpenVault, product: VaultCore}
+      - {package: OpenVault, product: VaultSSHAgent}
       - {package: OpenVault, product: VaultAutoFillEngine}
       - {package: OpenVault, product: VaultPrimitives}
       - target: OpenVaultAutoFill-macOS

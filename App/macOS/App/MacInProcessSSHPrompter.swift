@@ -2,13 +2,10 @@ import Foundation
 import LocalAuthentication
 import os
 import VaultCore
+import VaultSSHAgent
 
-/// Pure headless macOS `SSHApprovalPrompter` backed directly by system `LAContext`
+/// Headless macOS `SSHApprovalPrompter` backed directly by system `LAContext`
 /// (Touch ID / Apple Watch / macOS login password).
-///
-/// Eliminates custom floating approval panels and double-prompting: each uncached SSH signing
-/// request triggers a single out-of-process system authentication sheet whose caching duration
-/// follows `CorePolicySnapshot.sshApprovalPolicy` (clamped to `.once` for untrusted/unbound peers).
 final class MacInProcessSSHPrompter: SSHApprovalPrompter, Sendable {
     private let sessionProviderLock = OSAllocatedUnfairLock<(@Sendable () -> VaultSession?)?>(initialState: nil)
 
@@ -24,16 +21,14 @@ final class MacInProcessSSHPrompter: SSHApprovalPrompter, Sendable {
         }
 
         let policy = await session.policy().sshApprovalPolicy
-        let desiredDuration = Self.duration(for: policy, peer: request.peer, request: request)
+        let desiredDuration = Self.duration(for: policy)
         let reason = Self.localizedReason(for: request)
 
-        // Unlocked vault -> single native macOS LAContext prompt.
         if !request.isVaultLocked {
             let verified = await Self.evaluateFreshHardwarePresence(reason: reason)
             return verified ? .approved(duration: desiredDuration) : .denied
         }
 
-        // Locked vault -> headless biometric unlock when enabled; fail closed otherwise.
         let accounts = (try? await session.accounts()) ?? []
         let targetAccount = accounts.first(where: { $0.id == request.accountID })
         guard targetAccount?.biometricEnabled == true else {
@@ -48,16 +43,7 @@ final class MacInProcessSSHPrompter: SSHApprovalPrompter, Sendable {
         }
     }
 
-    static func duration(
-        for policy: SSHApprovalPolicyPreference,
-        peer: SSHPeerIdentity,
-        request: SSHApprovalRequest
-    ) -> SSHApprovalDuration {
-        guard peer.canCacheApproval,
-              let hostFP = request.verifiedHostKeyFingerprint,
-              !hostFP.isEmpty else {
-            return .once
-        }
+    static func duration(for policy: SSHApprovalPolicyPreference) -> SSHApprovalDuration {
         switch policy {
         case .askEveryTime:
             return .once
@@ -69,18 +55,13 @@ final class MacInProcessSSHPrompter: SSHApprovalPrompter, Sendable {
     }
 
     static func localizedReason(for request: SSHApprovalRequest) -> String {
-        let trustPrefix = request.peer.canCacheApproval ? "" : "[UNSIGNED] "
         let peerDescription: String
         if let executablePath = request.peer.executablePath, !executablePath.isEmpty {
             peerDescription = "\(request.peer.displayName) (\(executablePath))"
         } else {
             peerDescription = request.peer.displayName
         }
-
-        let hostSuffix = (request.verifiedHostKeyFingerprint?.isEmpty == false)
-            ? " on \(request.verifiedHostKeyFingerprint!)"
-            : ""
-        return "\(trustPrefix)Sign SSH request for \(peerDescription)\(hostSuffix) using \"\(request.itemName)\" (\(request.publicKeyFingerprint))"
+        return "Sign SSH request for \(peerDescription) using \"\(request.itemName)\" (\(request.publicKeyFingerprint))"
     }
 
     private final class SendableLAContext: @unchecked Sendable {

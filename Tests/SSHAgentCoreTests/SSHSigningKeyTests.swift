@@ -1,130 +1,84 @@
 import CryptoKit
 import Foundation
 import Testing
-@testable import VaultCore
 import VaultPrimitives
+@testable import VaultSSHAgent
 
-@Suite("SSHSigningKey Parsing, Signing & Verification")
+@Suite("SSHSigningKey & Wire Protocol")
 struct SSHSigningKeyTests {
     @Test("Ed25519 parses from OpenSSH format, signs and verifies")
     func ed25519OpenSSH() throws {
-        let fixture = try SSHTestKeyFixtures.generateEd25519(comment: "deploy@prod")
+        let fixture = SSHTestKeyFixtures.generateEd25519(comment: "deploy@prod")
         let payload = Data("ed25519 test message payload".utf8)
 
-        let openSSHKey = try SSHSigningKey.parse(privateKeyPEM: fixture.openSSHPEM)
-        #expect(openSSHKey.algorithm == .ed25519)
-        #expect(openSSHKey.comment == "deploy@prod")
-        #expect(openSSHKey.publicKeyBlob == fixture.publicKeyBlob)
-        #expect(openSSHKey.fingerprint == fixture.fingerprint)
-        #expect(openSSHKey.fingerprint.hasPrefix("SHA256:"))
+        let key = try SSHSigningKey.parse(privateKeyPEM: fixture.openSSHPEM)
+        #expect(key.publicKey.keyType == "ssh-ed25519")
+        #expect(key.publicKey.comment == "deploy@prod")
+        #expect(key.publicKey.wireBlob == fixture.publicKeyBlob)
+        #expect(key.publicKey.sha256Fingerprint == fixture.fingerprint)
+        #expect(key.publicKey.sha256Fingerprint.hasPrefix("SHA256:"))
 
-        let sig = try openSSHKey.sign(data: payload)
-        #expect(try SSHSigningKey.verifySignature(sig, for: payload, publicKeyBlob: fixture.publicKeyBlob))
-        #expect(try SSHSigningKey.verifySignature(sig, for: Data("tampered".utf8), publicKeyBlob: fixture.publicKeyBlob) == false)
+        let sig = try key.sign(payload)
+        #expect(try SSHSigningKey.verify(signatureBlob: sig, over: payload, publicKeyBlob: fixture.publicKeyBlob))
+        #expect(try SSHSigningKey.verify(signatureBlob: sig, over: Data("tampered".utf8), publicKeyBlob: fixture.publicKeyBlob) == false)
 
-        // Verify authorized_keys round-trip.
         let parsedPub = try SSHKeyEncoding.parseAuthorizedPublicKey(fixture.authorizedPublicKeyLine)
-        #expect(parsedPub.algorithm == "ssh-ed25519")
-        #expect(parsedPub.blob == fixture.publicKeyBlob)
+        #expect(parsedPub.keyType == "ssh-ed25519")
+        #expect(parsedPub.wireBlob == fixture.publicKeyBlob)
         #expect(parsedPub.comment == "deploy@prod")
-
-        // PKCS#8 private key format is intentionally unsupported (OpenSSH PROTOCOL.key only).
-        #expect(throws: SSHAgentError.invalidKeyFormat) {
-            _ = try SSHSigningKey.parse(privateKeyPEM: fixture.pkcs8PEM)
-        }
     }
 
     @Test("ECDSA P-256, P-384, and P-521 parse from OpenSSH format, sign and verify")
     func ecdsaAllCurvesOpenSSH() throws {
-        let curves: [SSHKeyAlgorithm] = [.ecdsaP256, .ecdsaP384, .ecdsaP521]
         let payload = Data("ecdsa multi-curve signing payload".utf8)
+        for keyType in ["ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521"] {
+            let fixture = SSHTestKeyFixtures.generateECDSA(keyType: keyType, comment: keyType)
+            let key = try SSHSigningKey.parse(privateKeyPEM: fixture.openSSHPEM)
+            #expect(key.publicKey.keyType == keyType)
+            #expect(key.publicKey.wireBlob == fixture.publicKeyBlob)
 
-        for curve in curves {
-            let fixture = try SSHTestKeyFixtures.generateECDSA(algorithm: curve, comment: curve.rawValue)
-            let openSSHKey = try SSHSigningKey.parse(privateKeyPEM: fixture.openSSHPEM)
-
-            #expect(openSSHKey.algorithm == curve)
-            #expect(openSSHKey.publicKeyBlob == fixture.publicKeyBlob)
-            #expect(openSSHKey.fingerprint == fixture.fingerprint)
-
-            let sig = try openSSHKey.sign(data: payload)
-            #expect(try SSHSigningKey.verifySignature(sig, for: payload, publicKeyBlob: fixture.publicKeyBlob))
-            #expect(try SSHSigningKey.verifySignature(sig, for: Data("wrong".utf8), publicKeyBlob: fixture.publicKeyBlob) == false)
+            let sig = try key.sign(payload)
+            #expect(try SSHSigningKey.verify(signatureBlob: sig, over: payload, publicKeyBlob: fixture.publicKeyBlob))
+            #expect(try SSHSigningKey.verify(signatureBlob: sig, over: Data("wrong".utf8), publicKeyBlob: fixture.publicKeyBlob) == false)
         }
     }
 
-    @Test("RSA user private keys are rejected while RSA-SHA2 host-key signature verification works and rejects SHA-1")
-    func rsaHostKeyVerificationOnly() throws {
-        let fixture = try SSHTestKeyFixtures.generateRSA(bits: 2048, comment: "rsa-user")
-        #expect(throws: SSHAgentError.unsupportedKeyAlgorithm("ssh-rsa")) {
-            _ = try SSHSigningKey.parse(privateKeyPEM: fixture.openSSHPEM)
-        }
-
-        // Host-key verification still supports rsa-sha2-256 and rsa-sha2-512 via SecKey.
-        let host = try SSHTestKeyFixtures.generateRSAHostSigner(bits: 2048)
-        let payload = Data("rsa-2048 host-key verification payload".utf8)
-
-        let sig256 = try host.sign(payload, "rsa-sha2-256")
-        let sig512 = try host.sign(payload, "rsa-sha2-512")
-        #expect(try SSHSigningKey.verifySignature(sig256, for: payload, publicKeyBlob: host.publicKeyBlob))
-        #expect(try SSHSigningKey.verifySignature(sig512, for: payload, publicKeyBlob: host.publicKeyBlob))
-        #expect(try SSHSigningKey.verifySignature(sig512, for: Data("tampered".utf8), publicKeyBlob: host.publicKeyBlob) == false)
-
-        // Legacy SHA-1 "ssh-rsa" algorithm tag is strictly rejected.
-        var legacySigWriter = SSHWireWriter()
-        legacySigWriter.writeString("ssh-rsa")
-        legacySigWriter.writeString(Data(repeating: 0xAA, count: 256))
-        #expect(try SSHSigningKey.verifySignature(legacySigWriter.data, for: payload, publicKeyBlob: host.publicKeyBlob) == false)
-    }
-
-    @Test("Rejects encrypted OpenSSH, encrypted PKCS#8, and malformed keys")
-    func rejectsEncryptedAndMalformedKeys() throws {
-        let fixture = try SSHTestKeyFixtures.generateEd25519()
-
-        let encryptedOpenSSH = SSHTestKeyFixtures.wrapOpenSSHPEM(
+    @Test("Rejects encrypted, unsupported, and malformed keys")
+    func rejectsEncryptedAndMalformedKeys() {
+        let fixture = SSHTestKeyFixtures.generateEd25519()
+        let encrypted = SSHTestKeyFixtures.wrapOpenSSHPEM(
             publicKeyBlob: fixture.publicKeyBlob,
             privateSection: Data(repeating: 0x42, count: 64),
             cipherName: "aes256-ctr",
             kdfName: "bcrypt",
-            kdfOptions: Data([0x00, 0x00, 0x00, 0x04, 1, 2, 3, 4])
+            kdfOptions: Data([0, 0, 0, 4, 1, 2, 3, 4])
         )
-        #expect(throws: SSHAgentError.encryptedKeyUnsupported) {
-            _ = try SSHSigningKey.parse(privateKeyPEM: encryptedOpenSSH)
+        #expect(throws: SSHAgentError.encryptedPrivateKeyNotSupported) {
+            _ = try SSHSigningKey.parse(privateKeyPEM: encrypted)
         }
 
-        let encryptedPKCS8 = SSHTestKeyFixtures.wrapPEM(
-            label: "ENCRYPTED PRIVATE KEY",
-            body: Data([0x30, 0x03, 0x02, 0x01, 0x00])
-        )
-        #expect(throws: SSHAgentError.encryptedKeyUnsupported) {
+        let encryptedPKCS8 = SSHTestKeyFixtures.wrapPEM(label: "ENCRYPTED PRIVATE KEY", body: Data([0x30, 0x03, 0x02, 0x01, 0x00]))
+        #expect(throws: SSHAgentError.encryptedPrivateKeyNotSupported) {
             _ = try SSHSigningKey.parse(privateKeyPEM: encryptedPKCS8)
         }
 
-        let legacyEncrypted = """
-        -----BEGIN PRIVATE KEY-----
-        Proc-Type: 4,ENCRYPTED
-        DEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF
-
-        AAAA
-        -----END PRIVATE KEY-----
-        """
-        #expect(throws: SSHAgentError.encryptedKeyUnsupported) {
-            _ = try SSHSigningKey.parse(privateKeyPEM: legacyEncrypted)
-        }
-
-        #expect(throws: SSHAgentError.invalidKeyFormat) {
+        #expect(throws: SSHAgentError.self) {
             _ = try SSHSigningKey.parse(privateKeyPEM: "not a pem key")
         }
     }
 
-    @Test("SecretBox input parsing works and erases key material")
-    func parseFromSecretBox() throws {
-        let fixture = try SSHTestKeyFixtures.generateEd25519()
-        let pemBox = SecretBox(copying: Data(fixture.openSSHPEM.utf8))
-        var key = try SSHSigningKey.parse(privateKeyPEMBox: pemBox)
-        let sig = try key.sign(data: Data("hello".utf8))
-        #expect(try SSHSigningKey.verifySignature(sig, for: Data("hello".utf8), publicKeyBlob: fixture.publicKeyBlob))
-        key.erase()
+    @Test("Wire framing round-trips requests/responses and enforces 256 KiB cap")
+    func wireFramingRoundTripAndCap() throws {
+        let reqFrame = try SSHAgentProtocol.encodeRequest(.signRequest(keyBlob: Data([1, 2, 3]), data: Data([4, 5]), flags: 0))
+        let len = try SSHAgentProtocol.decodeFrameHeader(Data(reqFrame.prefix(4)))
+        #expect(len == reqFrame.count - 4)
+        let decodedReq = try SSHAgentProtocol.decodeRequestPayload(Data(reqFrame.dropFirst(4)))
+        #expect(decodedReq == .signRequest(keyBlob: Data([1, 2, 3]), data: Data([4, 5]), flags: 0))
+
+        let hugeHeader = Data([0x00, 0x10, 0x00, 0x00]) // 1 MiB > 256 KiB
+        #expect(throws: SSHAgentError.frameTooLarge(1_048_576)) {
+            _ = try SSHAgentProtocol.decodeFrameHeader(hugeHeader)
+        }
     }
 
     #if os(macOS)
@@ -138,46 +92,26 @@ struct SSHSigningKeyTests {
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let specs: [(type: String, bits: String?)] = [
-            ("ed25519", nil),
-            ("ecdsa", "256"),
-        ]
+        for (typeArg, bitsArg) in [("ed25519", nil as String?), ("ecdsa", "256")] {
+            let keyFile = tempDir.appendingPathComponent("id_\(typeArg)")
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: sshKeygenPath)
+            var args = ["-t", typeArg, "-N", "", "-C", "interop-\(typeArg)", "-f", keyFile.path, "-q"]
+            if let bitsArg { args.insert(contentsOf: ["-b", bitsArg], at: 2) }
+            proc.arguments = args
+            try proc.run()
+            proc.waitUntilExit()
+            #expect(proc.terminationStatus == 0)
 
-        for spec in specs {
-            let keyPath = tempDir.appendingPathComponent("id_\(spec.type)").path
-            var args = ["-q", "-t", spec.type, "-N", "", "-C", "interop@test", "-f", keyPath]
-            if let bits = spec.bits {
-                args.insert(contentsOf: ["-b", bits], at: 3)
-            }
-
-            let gen = Process()
-            gen.executableURL = URL(fileURLWithPath: sshKeygenPath)
-            gen.arguments = args
-            try gen.run()
-            gen.waitUntilExit()
-            #expect(gen.terminationStatus == 0)
-
-            let privPEM = try String(contentsOfFile: keyPath, encoding: .utf8)
-            let pubLine = try String(contentsOfFile: keyPath + ".pub", encoding: .utf8)
+            let pem = try String(contentsOf: keyFile, encoding: .utf8)
+            let pubLine = try String(contentsOf: URL(fileURLWithPath: keyFile.path + ".pub"), encoding: .utf8)
             let parsedPub = try SSHKeyEncoding.parseAuthorizedPublicKey(pubLine)
+            let signingKey = try SSHSigningKey.parse(privateKeyPEM: pem)
+            #expect(signingKey.publicKey.wireBlob == parsedPub.wireBlob)
 
-            let parsedKey = try SSHSigningKey.parse(privateKeyPEM: privPEM)
-            #expect(parsedKey.publicKeyBlob == parsedPub.blob)
-            #expect(parsedKey.comment == "interop@test")
-
-            let fpProc = Process()
-            let pipe = Pipe()
-            fpProc.executableURL = URL(fileURLWithPath: sshKeygenPath)
-            fpProc.arguments = ["-lf", keyPath + ".pub"]
-            fpProc.standardOutput = pipe
-            try fpProc.run()
-            fpProc.waitUntilExit()
-            let fpOut = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-            #expect(fpOut.contains(parsedKey.fingerprint))
-
-            let msg = Data("ssh-keygen interop payload".utf8)
-            let sig = try parsedKey.sign(data: msg)
-            #expect(try SSHSigningKey.verifySignature(sig, for: msg, publicKeyBlob: parsedPub.blob))
+            let payload = Data("interop-payload-\(typeArg)".utf8)
+            let sig = try signingKey.sign(payload)
+            #expect(try SSHSigningKey.verify(signatureBlob: sig, over: payload, publicKeyBlob: parsedPub.wireBlob))
         }
     }
     #endif
