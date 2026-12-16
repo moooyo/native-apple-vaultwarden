@@ -603,7 +603,7 @@ struct VaultReaderTests {
             userHandle: Data("uh-corp".utf8),
             userDisplayName: "Alice",
             clientDataHash: challengeHash,
-            supportedAlgorithms: [.rs256],
+            supportedAlgorithms: [.edDSA],
             excludedCredentialIDs: [Data("unrelated-cred-id".utf8)]
         )
 

@@ -164,35 +164,7 @@ public struct WebAuthnTwoFactorChallenge: Codable, Sendable, Equatable {
     }
 
     private static func normalizedValidRPID(_ raw: String) -> String? {
-        for scalar in raw.unicodeScalars {
-            if scalar.value <= 0x20 || scalar.value == 0x7F || scalar == "%" {
-                return nil
-            }
-        }
-        if raw.contains(":") || raw.contains("[") || raw.contains("]") {
-            return nil
-        }
-        var host = raw.lowercased()
-        if host.hasSuffix(".") {
-            host.removeLast()
-        }
-        guard !host.isEmpty,
-              let ascii = PublicSuffixList.toASCIIHostname(host) else {
-            return nil
-        }
-        var v4 = in_addr()
-        if inet_pton(AF_INET, ascii, &v4) == 1 {
-            return nil
-        }
-        var ipv6 = in6_addr()
-        if inet_pton(AF_INET6, ascii, &ipv6) == 1 {
-            return nil
-        }
-        let labels = ascii.split(separator: ".", omittingEmptySubsequences: false)
-        guard !labels.isEmpty, !labels.contains(where: \.isEmpty) else {
-            return nil
-        }
-        return ascii
+        DomainNormalizer.normalizeRPID(raw)
     }
 
     private static func isValidRPID(_ rpID: String, forOriginHost originHost: String) -> Bool {

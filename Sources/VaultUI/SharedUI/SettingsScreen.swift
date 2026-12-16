@@ -132,7 +132,7 @@ public struct SettingsScreen: View {
                 }
             }
             LabeledContent {
-                Text(KdfType(rawValue: account.kdfConfig.kdfType)?.displayName ?? "PBKDF2-SHA256").foregroundStyle(.secondary)
+                Text(account.kdfConfig.displayName).foregroundStyle(.secondary)
             } label: { Text("KDF", bundle: .module) }
 
             if let itemCount {

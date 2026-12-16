@@ -174,30 +174,6 @@ public struct SymmetricCryptoKey: Sendable, Equatable {
 }
 
 public enum KeyStretch {
-    /// HKDF-Expand (RFC 5869, expand-only, no extract step) using SHA-256.
-    public static func hkdfExpand(
-        prk: borrowing SecretBox,
-        info: String,
-        length: Int
-    ) -> SecretBox {
-        precondition(length >= 0)
-        var result = SecretBox(count: length)
-        if length == 0 { return result }
-        prk.withUnsafeBytes { prkBytes in
-            let expanded = HKDF<SHA256>.expand(
-                pseudoRandomKey: SymmetricKey(data: prkBytes),
-                info: Data(info.utf8),
-                outputByteCount: length
-            )
-            expanded.withUnsafeBytes { source in
-                result.withUnsafeMutableBytes { destination in
-                    destination.copyMemory(from: source)
-                }
-            }
-        }
-        return result
-    }
-
     /// Bitwarden stretched master key: HKDF-Expand("enc", 32) || HKDF-Expand("mac", 32).
     public static func stretchMasterKey(_ masterKey: borrowing SecretBox) -> SymmetricCryptoKey {
         masterKey.withUnsafeBytes { bytes in

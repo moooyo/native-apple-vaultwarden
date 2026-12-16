@@ -15,7 +15,7 @@ extension VaultReader {
     ) async throws -> FilledPasskeyAssertion {
         let (accountID, snapshot) = try await requireActiveSession()
 
-        guard let normalizedRPID = BlindIndex.normalizeRPID(rpID),
+        guard let normalizedRPID = DomainNormalizer.normalizeRPID(rpID),
               clientDataHash.count == 32 else {
             throw VaultReaderError.invalidCredentialMaterial
         }
@@ -70,7 +70,7 @@ extension VaultReader {
 
             for passkey in login.passkeys {
                 guard let rawRP = passkey.rpID,
-                      BlindIndex.normalizeRPID(rawRP) == normalizedRPID,
+                      DomainNormalizer.normalizeRPID(rawRP) == normalizedRPID,
                       let rawCredID = passkey.credentialID,
                       let passkeyCredID = AutoFillSnapshotStore.decodeCredentialIDBytes(rawCredID),
                       !passkeyCredID.isEmpty else {
@@ -120,7 +120,7 @@ extension VaultReader {
         // 2. Fallback to un-drained staged passkey registrations in Keychain inbox.
         let pending = try await cachedPendingInboxSnapshot(accountID: accountID)
         for staged in pending.passkeyRegistrations.reversed() {
-            guard BlindIndex.normalizeRPID(staged.rpId) == normalizedRPID else { continue }
+            guard DomainNormalizer.normalizeRPID(staged.rpId) == normalizedRPID else { continue }
             if let credentialID, !credentialID.isEmpty, staged.credentialID != credentialID { continue }
             if let expectedCipherID, staged.cipherID != expectedCipherID && staged.id != expectedCipherID {
                 continue
@@ -173,7 +173,7 @@ extension VaultReader {
     ) async throws -> RegisteredPasskeyOutput {
         let (accountID, snapshot) = try await requireActiveSession()
 
-        guard let normalizedRPID = BlindIndex.normalizeRPID(rpID),
+        guard let normalizedRPID = DomainNormalizer.normalizeRPID(rpID),
               clientDataHash.count == 32,
               !userName.isEmpty,
               !userHandle.isEmpty else {
@@ -272,8 +272,8 @@ extension VaultReader {
         let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cipherID.isEmpty,
               !trimmedUser.isEmpty,
-              let normalizedDomain = BlindIndex.normalizeDomain(domain),
-              let normalizedRPID = BlindIndex.normalizeRPID(normalizedDomain.host) else {
+              let normalizedDomain = DomainNormalizer.normalizeDomain(domain),
+              let normalizedRPID = DomainNormalizer.normalizeRPID(normalizedDomain.host) else {
             return nil
         }
 
@@ -290,7 +290,7 @@ extension VaultReader {
             var current = normalizedRPID
             while let dotIndex = current.firstIndex(of: ".") {
                 let parent = String(current[current.index(after: dotIndex)...])
-                if let parentRPID = BlindIndex.normalizeRPID(parent) {
+                if let parentRPID = DomainNormalizer.normalizeRPID(parent) {
                     queriedRPIDs.append(parentRPID)
                 }
                 if parent == normalizedDomain.registrableDomain { break }
@@ -324,7 +324,7 @@ extension VaultReader {
             return nil
         }
         for staged in inboxSnapshot.passkeyRegistrations {
-            guard let stagedRP = BlindIndex.normalizeRPID(staged.rpId),
+            guard let stagedRP = DomainNormalizer.normalizeRPID(staged.rpId),
                   queriedRPIDSet.contains(stagedRP) else {
                 continue
             }
@@ -383,7 +383,7 @@ extension VaultReader {
 
         let pending = try await cachedPendingInboxSnapshot(accountID: accountID)
         for staged in pending.passkeyRegistrations {
-            guard BlindIndex.normalizeRPID(staged.rpId) == normalizedRPID else { continue }
+            guard DomainNormalizer.normalizeRPID(staged.rpId) == normalizedRPID else { continue }
             if excludedSet.contains(staged.credentialID) {
                 throw VaultReaderError.excludedCredentialExists
             }

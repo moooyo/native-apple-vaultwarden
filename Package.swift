@@ -15,16 +15,18 @@ let package = Package(
     ],
     dependencies: [],
     targets: [
-        // MARK: - 1. CArgon2 (Audited upstream phc-winner-argon2 20190702 with pthreads)
+        // MARK: - 1. CArgon2 (Audited upstream phc-winner-argon2 20190702 with ARM64 NEON + pthreads)
         .target(
             name: "CArgon2",
             exclude: [
                 "upstream/LICENSE",
                 "upstream/README.md",
+                "upstream/src/ref.c",
             ],
             publicHeadersPath: "include",
             cSettings: [
                 .headerSearchPath("upstream/include"),
+                .headerSearchPath("upstream/src"),
             ]
         ),
 

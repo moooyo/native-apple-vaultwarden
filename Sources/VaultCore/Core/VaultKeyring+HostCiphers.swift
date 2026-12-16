@@ -242,11 +242,10 @@ extension VaultKeyring {
         let expectedGen = context.generation
         defer { isolatedKey.erase() }
 
-        let items: [ProjectedItem] = try await NonCooperativeWorkerPool.shared.run { _ in
+        let items: [ProjectedItem] = try await NonCooperativeWorkerPool.shared.run { context in
             let decoder = BitwardenJSON.decoder()
             return try records.map { record in
-                try Task.checkCancellation()
-                if isolatedKey.isErased { throw VaultKeyringError.locked }
+                try context.checkCancellation()
                 return try Self.decryptProjectionRecord(
                     record: record,
                     baseKey: isolatedKey,
@@ -442,7 +441,7 @@ extension VaultKeyring {
                     guard let encURI = entry.uri else { continue }
                     if let raw = try tryField(encURI) {
                         loginURIs.append(PlaintextUri(uri: raw, match: entry.match))
-                        if let norm = BlindIndex.normalizeDomain(raw), seenDomains.insert(norm.host).inserted {
+                        if let norm = DomainNormalizer.normalizeDomain(raw), seenDomains.insert(norm.host).inserted {
                             domains.append(norm.host)
                         }
                     }
@@ -480,7 +479,7 @@ extension VaultKeyring {
                         ))
 
                         if let rawRP = rpID,
-                           let normRP = BlindIndex.normalizeRPID(rawRP),
+                           let normRP = DomainNormalizer.normalizeRPID(rawRP),
                            let credBytes = credID.flatMap(AutoFillSnapshotStore.decodeCredentialIDBytes),
                            !credBytes.isEmpty {
                             displayPKs.append(AutoFillDisplayPasskey(
@@ -883,7 +882,7 @@ extension VaultKeyring {
         for entry in uris {
             let raw = entry.uri.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !raw.isEmpty else { continue }
-            let norm = BlindIndex.normalizeDomain(raw)
+            let norm = DomainNormalizer.normalizeDomain(raw)
             displayURIs.append(.init(rawURI: raw, host: norm?.host, registrableDomain: norm?.registrableDomain, matchType: entry.match?.rawValue))
             if let host = norm?.host, seen.insert(host).inserted { domains.append(host) }
         }
@@ -918,7 +917,7 @@ extension VaultKeyring {
     nonisolated private static func isValidPKCS8Key(_ raw: String) -> Bool {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
-              let der = (try? Base64URL.decode(trimmed)) ?? Data(base64Encoded: trimmed),
+              let der = Base64URL.decode(trimmed) ?? Data(base64Encoded: trimmed),
               !der.isEmpty else {
             return false
         }

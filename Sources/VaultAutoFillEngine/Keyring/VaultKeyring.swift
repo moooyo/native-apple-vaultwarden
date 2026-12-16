@@ -141,6 +141,44 @@ public actor VaultKeyring {
         return await installContext(accountID: accountID, ownedUserKey: userKey)
     }
 
+    /// Unlocks `accountID` using an already-derived 32-byte `masterKey` (avoiding a redundant KDF
+    /// run during sign-in when `masterKey` was just derived for the login password hash).
+    @discardableResult
+    public func unlock(
+        accountID: String,
+        masterKey: borrowing SecretBox,
+        protectedUserKey: EncString
+    ) throws -> UInt64 {
+        let stretchedKey = KeyStretch.stretchMasterKey(masterKey)
+        defer { stretchedKey.erase() }
+
+        var userKeyData: Data
+        do {
+            userKeyData = try SymmetricCrypto.decrypt(protectedUserKey, using: stretchedKey)
+        } catch let cryptoError as CryptoError {
+            switch cryptoError {
+            case .unsupportedEncStringType(let raw):
+                throw VaultKeyringError.unsupportedEncryptionType(raw)
+            default:
+                throw VaultKeyringError.unlockFailed
+            }
+        } catch {
+            throw VaultKeyringError.unlockFailed
+        }
+        defer { userKeyData.withUnsafeMutableBytes(SecureBytes.erase) }
+
+        guard userKeyData.count == 64 else {
+            throw VaultKeyringError.invalidUserKey
+        }
+        let derived: SymmetricCryptoKey
+        do {
+            derived = try SymmetricCryptoKey(combined: userKeyData)
+        } catch {
+            throw VaultKeyringError.invalidUserKey
+        }
+        return installContext(accountID: accountID, ownedUserKey: derived)
+    }
+
     /// Unlocks `accountID` directly from an already-unwrapped 64-byte `userKey`.
     @discardableResult
     public func unlock(

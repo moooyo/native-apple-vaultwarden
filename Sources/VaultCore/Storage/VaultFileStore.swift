@@ -41,6 +41,8 @@ public struct StoredAccount: Identifiable, Codable, Sendable, Equatable {
     public var kdfIterations: Int
     public var kdfMemory: Int?
     public var kdfParallelism: Int?
+    /// Optional Bitwarden v2 `userDecryptionOptions.masterPasswordUnlock.salt` (defaults to `email` when nil).
+    public var kdfSalt: String?
     /// Bitwarden server-protected UserKey (`EncString`, Type 2). Encrypted under stretched MasterKey.
     public var protectedUserKey: String
     public var securityStamp: String?
@@ -50,6 +52,13 @@ public struct StoredAccount: Identifiable, Codable, Sendable, Equatable {
     public var sessionStatus: AccountSessionStatus
     public var createdAt: Date
     public var lastSyncDate: Date?
+
+    public var effectiveKdfSalt: String {
+        if let kdfSalt, !kdfSalt.isEmpty {
+            return kdfSalt
+        }
+        return email
+    }
 
     public var kdfConfig: KdfParameters {
         KdfParameters.fromWire(
@@ -71,6 +80,7 @@ public struct StoredAccount: Identifiable, Codable, Sendable, Equatable {
         kdfIterations: Int = KDF.recommendedPBKDF2Iterations,
         kdfMemory: Int? = nil,
         kdfParallelism: Int? = nil,
+        kdfSalt: String? = nil,
         protectedUserKey: String,
         securityStamp: String? = nil,
         biometricUnlockEnabled: Bool = false,
@@ -89,6 +99,7 @@ public struct StoredAccount: Identifiable, Codable, Sendable, Equatable {
         self.kdfIterations = kdfIterations
         self.kdfMemory = kdfMemory
         self.kdfParallelism = kdfParallelism
+        self.kdfSalt = kdfSalt
         self.protectedUserKey = protectedUserKey
         self.securityStamp = securityStamp
         self.biometricUnlockEnabled = biometricUnlockEnabled

@@ -58,13 +58,13 @@ struct CasingAndPreloginTests {
 
         #expect(p1 == p2)
         #expect(p1.kdf == 1)
-        #expect(p1.kdfType == .argon2id)
+        #expect(p1.kdfParameters == .argon2id(iterations: 3, memoryMiB: 64, parallelism: 4))
         #expect(p1.kdfIterations == 3)
         #expect(p1.kdfMemory == 64)
         #expect(p1.kdfParallelism == 4)
 
         #expect(p3.kdf == 0)
-        #expect(p3.kdfType == .pbkdf2)
+        #expect(p3.kdfParameters == .pbkdf2(iterations: 600_000))
         #expect(p3.kdfIterations == 600_000)
         #expect(p3.kdfMemory == nil)
         #expect(p3.kdfParallelism == nil)
@@ -624,11 +624,8 @@ struct AppConstantsAndSecurityTests {
         #expect(redacted.contains("lead=<redacted>"))
     }
 
-    @Test("Constants, AutoLockPolicy, CipherSummary, and PlaintextCipher round-trip")
+    @Test("AutoLockPolicy, CipherSummary, and PlaintextCipher round-trip")
     func constantsAndDomainModels() throws {
-        #expect(OpenVaultConstants.appGroupID == "group.dev.moooyo.openvault")
-        #expect(OpenVaultConstants.keychainService == "dev.moooyo.openvault")
-
         let policies: [AutoLockPolicy] = [
             .immediately, .minutes(5), .onSystemIdle(15), .onSleep, .onScreenLock, .onRestart, .never,
         ]
@@ -755,8 +752,6 @@ struct AppConstantsAndSecurityTests {
         #expect(CipherType.identity.rawValue == 4)
         #expect(CipherType.sshKey.rawValue == 5)
         #expect(TwoFactorProvider.webAuthn.rawValue == 7)
-        #expect(EmergencyAccessType.takeover.rawValue == 1)
-        #expect(EmergencyAccessStatus.recoveryApproved.rawValue == 4)
         #expect(TimeoutAction.signOut.rawValue == "signOut")
         #expect(VaultScope.trashed.rawValue == "trashed")
 

@@ -523,7 +523,6 @@ struct SecretBoxAndSymmetricTests {
             "2a.Zm9v|Zm9v|Zm9v",
             " 2.Zm9v|Zm9v|Zm9v",
             "2 .Zm9v|Zm9v|Zm9v",
-            "99.Zm9v|Zm9v|Zm9v",
             "99999999999999999999999999.Zm9v",
             // Wrong part counts & trailing/empty pipes
             "0.Zm9v",
@@ -567,6 +566,11 @@ struct SecretBoxAndSymmetricTests {
                     try EncString(parsingUTF8: buf.span)
                 }
             }
+        }
+
+        // Unknown numeric wire type throws `.unsupportedEncStringType(rawType)` rather than `.invalidEncString`.
+        #expect(throws: CryptoError.unsupportedEncStringType(99)) {
+            _ = try EncString(parsing: "99.Zm9v|Zm9v|Zm9v")
         }
     }
 

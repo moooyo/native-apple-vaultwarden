@@ -115,7 +115,7 @@ public struct EncString: Equatable, Hashable, Sendable {
             rawType = add
         }
         guard let type = EncryptionType(rawValue: rawType) else {
-            throw CryptoError.invalidEncString
+            throw CryptoError.unsupportedEncStringType(rawType)
         }
 
         let bodyStart = dotIndex + 1

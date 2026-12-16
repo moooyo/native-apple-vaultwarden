@@ -259,7 +259,7 @@ final class AutoFillPickerCoordinator {
                     }
                     let clientDataHash = passkeyParams.clientDataHash
                     let requestedRPID = passkeyParams.relyingPartyIdentifier
-                    guard let normalizedRequestedRPID = BlindIndex.normalizeRPID(requestedRPID),
+                    guard let normalizedRequestedRPID = DomainNormalizer.normalizeRPID(requestedRPID),
                           Self.isPasskeyRPID(candidate.rpID, validForRequestedRPID: normalizedRequestedRPID) else {
                         throw VaultReaderError.invalidCredentialMaterial
                     }
@@ -356,9 +356,9 @@ final class AutoFillPickerCoordinator {
         _ candidateRPID: String?,
         validForRequestedRPID requestedRPID: String
     ) -> Bool {
-        guard let normalizedRequested = BlindIndex.normalizeRPID(requestedRPID),
+        guard let normalizedRequested = DomainNormalizer.normalizeRPID(requestedRPID),
               let rawCandidate = candidateRPID,
-              let normalizedCandidate = BlindIndex.normalizeRPID(rawCandidate) else {
+              let normalizedCandidate = DomainNormalizer.normalizeRPID(rawCandidate) else {
             return false
         }
         return normalizedCandidate == normalizedRequested

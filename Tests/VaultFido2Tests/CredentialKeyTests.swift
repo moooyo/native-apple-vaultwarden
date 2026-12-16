@@ -1,12 +1,11 @@
 import CryptoKit
 import Foundation
-import Security
 import Testing
 @testable import VaultPrimitives
 
 @Suite("CredentialKey Generation, PKCS#8, and Signatures")
 struct CredentialKeyTests {
-    @Test("All three algorithms generate, round-trip PKCS#8 DER, sign, and verify")
+    @Test("Supported algorithms (ES256, EdDSA) generate, round-trip PKCS#8 DER, sign, and verify")
     func allAlgorithmsRoundTrip() throws {
         let payload = Data("authenticatorData||clientDataHash-payload".utf8)
         let wrongPayload = Data("authenticatorData||tampered-payload".utf8)
@@ -51,9 +50,6 @@ struct CredentialKeyTests {
                     0x03, 0x2B, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
                 ])
                 #expect(pkcs8.prefix(16) == expectedPrefix)
-            case .rs256:
-                // RSA-2048 signature is 256 bytes.
-                #expect(signature.count == 256)
             }
         }
     }
@@ -119,23 +115,6 @@ struct CredentialKeyTests {
         // Truncated valid PKCS#8 key.
         #expect(throws: Fido2Error.invalidKey) {
             _ = try CredentialKey(pkcs8Representation: validES256.dropLast(4))
-        }
-    }
-
-    @Test("Rejects weak 1024-bit RSA private key PKCS#8 import")
-    func weak1024BitRSAImportRejected() throws {
-        let attributes: [CFString: Any] = [
-            kSecAttrKeyType: kSecAttrKeyTypeRSA,
-            kSecAttrKeySizeInBits: 1024,
-        ]
-        var cfError: Unmanaged<CFError>?
-        let weakSecKey = try #require(SecKeyCreateRandomKey(attributes as CFDictionary, &cfError))
-        var exportError: Unmanaged<CFError>?
-        let pkcs1Private = try #require(SecKeyCopyExternalRepresentation(weakSecKey, &exportError) as Data?)
-        let weakPKCS8 = ASN1DER.encodeRSAPKCS8(pkcs1PrivateKey: pkcs1Private)
-
-        #expect(throws: Fido2Error.invalidKey) {
-            _ = try CredentialKey(pkcs8Representation: weakPKCS8)
         }
     }
 }

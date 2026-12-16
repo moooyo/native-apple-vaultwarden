@@ -772,7 +772,7 @@ extension VaultSession {
 
         let contentKey = prepared.contentKey
         let maxBytes = configuration.maximumSendFileBytes
-        let encryptedByteCount: Int = try await computePool.run {
+        let encryptedByteCount: Int = try await computePool.run { context in
             let input = try FileHandle(forReadingFrom: fileURL)
             defer { try? input.close() }
             FileManager.default.createFile(
@@ -782,11 +782,12 @@ extension VaultSession {
             )
             let output = try FileHandle(forWritingTo: tempURL)
             defer { try? output.close() }
-            return try SendCryptography.writeEncryptedFile(
+            return try SendFileCrypto.writeEncryptedFile(
                 from: input,
                 to: output,
                 using: contentKey,
-                maximumBytes: maxBytes
+                maximumBytes: maxBytes,
+                checkCancellation: { try context.checkCancellation() }
             )
         }
 
@@ -843,7 +844,7 @@ extension VaultSession {
         try await requireRepromptIfNeeded(reprompt: existing.reprompt, password: repromptPassword)
 
         let client = try await apiClient(for: account)
-        let info: AttachmentDownloadInfo
+        let info: AttachmentModel
         do {
             info = try await client.attachmentDownloadInfo(
                 cipherID: cipherID,
@@ -853,6 +854,9 @@ extension VaultSession {
             )
         } catch {
             throw VaultCoreError.map(error)
+        }
+        guard let rawDownloadURL = info.url, let downloadURL = URL(string: rawDownloadURL) else {
+            throw VaultCoreError.network("Attachment download response did not include a valid URL.")
         }
 
         let localAtt = existing.attachments?.first { $0.id == attachmentID }
@@ -877,7 +881,7 @@ extension VaultSession {
 
         do {
             try await client.downloadAttachment(
-                from: info.url,
+                from: downloadURL,
                 to: encryptedTempURL,
                 maximumBytes: configuration.maximumSendFileBytes
             )
@@ -887,7 +891,7 @@ extension VaultSession {
 
         let contentKey = resolved.contentKey
         let maxBytes = configuration.maximumSendFileBytes
-        let decryptedData: Data = try await computePool.run {
+        let decryptedData: Data = try await computePool.run { context in
             let input = try FileHandle(forReadingFrom: encryptedTempURL)
             defer { try? input.close() }
             let outURL = FileManager.default.temporaryDirectory
@@ -898,11 +902,12 @@ extension VaultSession {
             }
             _ = Darwin.unlink(outURL.path)
             let output = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-            _ = try SendCryptography.readDecryptedFile(
+            _ = try SendFileCrypto.readDecryptedFile(
                 from: input,
                 to: output,
                 using: contentKey,
-                maximumBytes: maxBytes
+                maximumBytes: maxBytes,
+                checkCancellation: { try context.checkCancellation() }
             )
             try output.seek(toOffset: 0)
             return try output.readToEnd() ?? Data()

@@ -450,6 +450,9 @@ public struct ApplePasswordRules: Sendable, Equatable {
             chars.append(allowedPool[idx])
         }
         try random.shuffle(&chars)
+        if let maxConsecutive {
+            repairConsecutive(&chars, maxConsecutive: maxConsecutive, pool: allowedPool, random: random)
+        }
         return String(chars)
     }
 

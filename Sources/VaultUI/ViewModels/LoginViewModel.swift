@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import VaultAutoFillEngine
 import VaultCore
 import VaultPrimitives
 

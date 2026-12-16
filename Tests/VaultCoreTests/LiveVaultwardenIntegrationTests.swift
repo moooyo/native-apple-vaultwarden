@@ -56,7 +56,7 @@ struct LiveVaultwardenIntegrationTests {
             Issue.record("Expected immediate authentication for fresh PBKDF2 account")
             return
         }
-        #expect(account.kdfType == .pbkdf2)
+        #expect(account.kdfConfig.kdfType == 0)
         #expect(account.isUnlocked)
 
         // 1. Initial sync + revision-date unchanged short-circuit
@@ -223,7 +223,7 @@ struct LiveVaultwardenIntegrationTests {
             Issue.record("Expected authentication for Argon2id account")
             return
         }
-        #expect(account.kdfType == .argon2id)
+        #expect(account.kdfConfig.kdfType == 1)
         #expect(account.isUnlocked)
 
         let created = try await harness.session.createCipher(

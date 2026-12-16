@@ -17,9 +17,14 @@ public struct PreloginResponse: Codable, Sendable, Equatable, Hashable {
     public let kdfMemory: Int?
     public let kdfParallelism: Int?
 
-    /// Parsed KDF algorithm enum, or `nil` if the server returned an unknown identifier.
-    public var kdfType: KdfType? {
-        KdfType(rawValue: kdf)
+    /// Parsed canonical `KdfParameters`, or `nil` if the server returned an unknown identifier.
+    public var kdfParameters: KdfParameters? {
+        KdfParameters.fromWire(
+            kdf: kdf,
+            iterations: kdfIterations,
+            memory: kdfMemory,
+            parallelism: kdfParallelism
+        )
     }
 
     public init(

@@ -80,7 +80,9 @@ extension VaultSession {
             email: normalizedEmail,
             customHeaders: customHeaders
         )
-        let hash = try await deriveLoginPasswordHash(password: masterPassword, email: normalizedEmail, kdf: kdf)
+        let material = try await deriveLoginMaterial(password: masterPassword, salt: normalizedEmail, kdf: kdf)
+        material.masterKeyBuffer.erase()
+        let hash = material.passwordHash
         let client = try makeEphemeralAPIClient(
             serverURL: serverURL,
             identityURL: identityURL,
@@ -141,11 +143,13 @@ extension VaultSession {
             email: normalizedEmail,
             customHeaders: customHeaders
         )
-        let passwordHash = try await deriveLoginPasswordHash(
+        let derivedLogin = try await deriveLoginMaterial(
             password: masterPassword,
-            email: normalizedEmail,
+            salt: normalizedEmail,
             kdf: kdf
         )
+        defer { derivedLogin.masterKeyBuffer.erase() }
+        let passwordHash = derivedLogin.passwordHash
 
         let client = try makeEphemeralAPIClient(
             serverURL: serverURL,
@@ -183,8 +187,19 @@ extension VaultSession {
             throw VaultCoreError.map(error)
         }
 
+        let v2Unlock = tokenResponse.userDecryptionOptions?.masterPasswordUnlock
         let effectiveKDF: KdfParameters
-        if let k = tokenResponse.kdf, let iters = tokenResponse.kdfIterations,
+        if let v2Kdf = v2Unlock?.kdf,
+           let k = v2Kdf.kdfType,
+           let iters = v2Kdf.iterations,
+           let parsed = KdfParameters.fromWire(
+               kdf: k,
+               iterations: iters,
+               memory: v2Kdf.memory,
+               parallelism: v2Kdf.parallelism
+           ) {
+            effectiveKDF = parsed
+        } else if let k = tokenResponse.kdf, let iters = tokenResponse.kdfIterations,
            let parsed = KdfParameters.fromWire(
                kdf: k,
                iterations: iters,
@@ -214,9 +229,15 @@ extension VaultSession {
         }
         client.invalidateAndCancel()
 
-        guard let protectedKey = tokenResponse.key ?? profile.key else {
+        guard let protectedKey = v2Unlock?.masterKeyEncryptedUserKey ?? tokenResponse.key ?? profile.key else {
             throw VaultCoreError.crypto("Server did not return an encrypted UserKey.")
         }
+
+        let effectiveSalt = v2Unlock?.salt?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let storedKdfSalt = (effectiveSalt?.isEmpty == false && effectiveSalt != profile.email.lowercased())
+            ? effectiveSalt
+            : nil
+        let unlockSalt = storedKdfSalt ?? profile.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
         // Enforce single-active session: lock any currently unlocked account before installing the new one.
         await lockAll()
@@ -234,6 +255,7 @@ extension VaultSession {
             kdfIterations: effectiveKDF.iterations,
             kdfMemory: effectiveKDF.memoryMiB,
             kdfParallelism: effectiveKDF.parallelism,
+            kdfSalt: storedKdfSalt,
             protectedUserKey: protectedKey.stringValue,
             securityStamp: profile.securityStamp,
             biometricUnlockEnabled: existingAccount?.biometricUnlockEnabled ?? false,
@@ -242,15 +264,30 @@ extension VaultSession {
             createdAt: existingAccount?.createdAt ?? Date()
         )
 
-        // Unlock keyring first to verify master password actually unwraps `protectedKey`.
+        // Unlock keyring reusing the already-derived masterKey whenever KDF parameters and salt match.
         do {
-            _ = try await keyring.unlock(
-                accountID: stored.id,
-                password: masterPassword,
-                email: stored.email,
-                parameters: effectiveKDF,
-                protectedUserKey: protectedKey
-            )
+            if effectiveKDF == kdf, unlockSalt == normalizedEmail {
+                let masterBox = try derivedLogin.masterKeyBuffer.withLiveBytes { raw -> SecretBox in
+                    var box = SecretBox(count: raw.count)
+                    box.withUnsafeMutableBytes { dst in
+                        dst.copyMemory(from: raw)
+                    }
+                    return box
+                }
+                _ = try await keyring.unlock(
+                    accountID: stored.id,
+                    masterKey: masterBox,
+                    protectedUserKey: protectedKey
+                )
+            } else {
+                _ = try await keyring.unlock(
+                    accountID: stored.id,
+                    password: masterPassword,
+                    email: unlockSalt,
+                    parameters: effectiveKDF,
+                    protectedUserKey: protectedKey
+                )
+            }
         } catch {
             throw VaultCoreError.map(error)
         }
@@ -335,7 +372,7 @@ extension VaultSession {
             _ = try await keyring.unlock(
                 accountID: account.id,
                 password: masterPassword,
-                email: account.email,
+                email: account.effectiveKdfSalt,
                 parameters: account.kdfConfig,
                 protectedUserKey: protectedKey
             )
@@ -473,12 +510,12 @@ extension VaultSession {
         guard let protectedKey = try? EncString(parsing: account.protectedUserKey) else {
             return false
         }
-        let email = account.email
+        let salt = account.effectiveKdfSalt
         let kdf = account.kdfConfig
         return (try? await computePool.run {
             guard let masterKey = try? KDF.deriveMasterKey(
                 password: password,
-                email: email,
+                email: salt,
                 parameters: kdf
             ) else {
                 return false
@@ -678,15 +715,22 @@ extension VaultSession {
         return BitwardenAPIClient(environment: env, transport: transport)
     }
 
-    private func deriveLoginPasswordHash(
+    private struct DerivedLoginMaterial: Sendable {
+        let masterKeyBuffer: ErasableBuffer
+        let passwordHash: String
+    }
+
+    private func deriveLoginMaterial(
         password: String,
-        email: String,
+        salt: String,
         kdf: KdfParameters
-    ) async throws -> String {
+    ) async throws -> DerivedLoginMaterial {
         do {
             return try await computePool.run {
-                let masterKey = try KDF.deriveMasterKey(password: password, email: email, parameters: kdf)
-                return try KDF.masterPasswordHash(masterKey: masterKey, password: password)
+                let masterKey = try KDF.deriveMasterKey(password: password, email: salt, parameters: kdf)
+                let hash = try KDF.masterPasswordHash(masterKey: masterKey, password: password)
+                let buffer = ErasableBuffer(copying: masterKey)
+                return DerivedLoginMaterial(masterKeyBuffer: buffer, passwordHash: hash)
             }
         } catch {
             throw VaultCoreError.map(error)
