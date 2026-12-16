@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 import UIKit.UIGestureRecognizerSubclass
-import VaultCoreAPI
+import VaultCore
 import VaultUI
 import VaultPrimitives
 
@@ -263,18 +263,18 @@ private struct IOSRootView: View {
                     await root.retryBootstrap()
                 }
             }
-        } else if let coreService = root.coreService,
+        } else if let session = root.session,
+                  let store = root.store,
                   let sessionModel = root.sessionModel,
-                  let overviewStore = root.overviewStore,
                   let settingsModel = root.settingsModel,
                   let generatorModel = root.generatorModel,
                   let syncModel = root.syncModel {
             IOSSessionRouterView(
                 root: root,
-                core: coreService,
+                session: session,
+                store: store,
                 scenePlatformBridge: platformBridge,
                 sessionModel: sessionModel,
-                overviewStore: overviewStore,
                 settingsModel: settingsModel,
                 generatorModel: generatorModel,
                 syncModel: syncModel
@@ -330,10 +330,10 @@ private struct IOSBootstrapErrorView: View {
 
 private struct IOSSessionRouterView: View {
     let root: IOSCompositionRoot
-    let core: any VaultCoreServicing
+    let session: VaultSession
+    let store: VaultStore
     let scenePlatformBridge: IOSPlatformBridge
     let sessionModel: AppSessionViewModel
-    let overviewStore: VaultOverviewStore
     let settingsModel: SettingsViewModel
     let generatorModel: GeneratorViewModel
     let syncModel: SyncStatusViewModel
@@ -346,19 +346,19 @@ private struct IOSSessionRouterView: View {
 
     init(
         root: IOSCompositionRoot,
-        core: any VaultCoreServicing,
+        session: VaultSession,
+        store: VaultStore,
         scenePlatformBridge: IOSPlatformBridge,
         sessionModel: AppSessionViewModel,
-        overviewStore: VaultOverviewStore,
         settingsModel: SettingsViewModel,
         generatorModel: GeneratorViewModel,
         syncModel: SyncStatusViewModel
     ) {
         self.root = root
-        self.core = core
+        self.session = session
+        self.store = store
         self.scenePlatformBridge = scenePlatformBridge
         self.sessionModel = sessionModel
-        self.overviewStore = overviewStore
         self.settingsModel = settingsModel
         self.generatorModel = generatorModel
         self.syncModel = syncModel
@@ -377,8 +377,11 @@ private struct IOSSessionRouterView: View {
 
             case .signedOut:
                 IOSCenteredAuthContainer(maxWidth: horizontalSizeClass == .regular ? 420 : .infinity) {
-                    IOSLoginHostView(core: core) {
+                    IOSLoginHostView(session: session) {
                         root.recordUserActivity()
+                        Task {
+                            await sessionModel.refreshAccounts()
+                        }
                     }
                 }
                 .focusedSceneValue(
@@ -396,7 +399,7 @@ private struct IOSSessionRouterView: View {
 
             case .locked(let account):
                 IOSUnlockHostView(
-                    core: core,
+                    session: session,
                     account: account,
                     isBiometricAutoTriggerPaused: !root.foregroundReady
                 ) {
@@ -419,11 +422,11 @@ private struct IOSSessionRouterView: View {
             case .unlocked(let account):
                 IOSUnlockedWorkspace(
                     root: root,
-                    core: core,
+                    session: session,
+                    store: store,
                     platformBridge: scenePlatformBridge,
                     account: account,
                     sessionModel: sessionModel,
-                    overviewStore: overviewStore,
                     settingsModel: settingsModel,
                     generatorModel: generatorModel,
                     syncModel: syncModel
@@ -452,7 +455,6 @@ private struct IOSSessionRouterView: View {
             unlockDelayTask?.cancel()
             switch (oldPhase, newPhase) {
             case (.locked, .unlocked):
-                // Hold the lock screen for the 0.14s lock-open beat before starting the interruptible zoom-blur exit (§0, §3.4).
                 if reduceMotion {
                     displayedPhase = newPhase
                 } else {
@@ -469,11 +471,21 @@ private struct IOSSessionRouterView: View {
             switch newPhase {
             case .locked, .signedOut:
                 scenePlatformBridge.cancelPendingDocumentOperations()
-            case .unlocked, .loading:
+            case .unlocked(let unlockedAccount):
+                root.recordUserActivity(force: true)
+                Task {
+                    await settingsModel.loadStatus(for: unlockedAccount)
+                    _ = await syncModel.drainAutoFillHandoffs()
+                    if unlockedAccount.lastSyncedAt == nil {
+                        _ = await syncModel.syncIfNeeded(forceFullSync: false)
+                    }
+                }
+            case .loading:
                 break
             }
         }
         .onChange(of: sessionModel.contentGeneration) { _, _ in
+            root.clearUnlockedViewModels()
             scenePlatformBridge.cancelPendingDocumentOperations()
         }
     }
@@ -502,8 +514,8 @@ private struct IOSLoginHostView: View {
     @State private var viewModel: LoginViewModel
     let onAuthenticated: () -> Void
 
-    init(core: any VaultCoreServicing, onAuthenticated: @escaping () -> Void) {
-        _viewModel = State(initialValue: LoginViewModel(core: core))
+    init(session: VaultSession, onAuthenticated: @escaping () -> Void) {
+        _viewModel = State(initialValue: LoginViewModel(session: session))
         self.onAuthenticated = onAuthenticated
     }
 
@@ -563,12 +575,12 @@ private struct IOSUnlockHostView: View {
     let onSignOut: () -> Void
 
     init(
-        core: any VaultCoreServicing,
+        session: VaultSession,
         account: AccountInfo,
         isBiometricAutoTriggerPaused: Bool = false,
         onSignOut: @escaping () -> Void
     ) {
-        _viewModel = State(initialValue: UnlockViewModel(core: core, account: account))
+        _viewModel = State(initialValue: UnlockViewModel(session: session, account: account))
         self.isBiometricAutoTriggerPaused = isBiometricAutoTriggerPaused
         self.onSignOut = onSignOut
     }

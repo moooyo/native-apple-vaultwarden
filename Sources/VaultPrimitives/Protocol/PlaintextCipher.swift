@@ -10,12 +10,8 @@ public struct PlaintextCipher: Codable, Sendable, Equatable {
     public var name: String
     public var notes: String?
     public var folderID: String?
-    public var organizationID: String?
-    public var collectionIDs: [String]
     public var favorite: Bool
     public var reprompt: Int
-    public var edit: Bool
-    public var viewPassword: Bool
     public var usesPerItemKey: Bool
     public var login: PlaintextLogin?
     public var card: PlaintextCard?
@@ -33,15 +29,11 @@ public struct PlaintextCipher: Codable, Sendable, Equatable {
     public init(
         id: String? = nil,
         type: CipherType = .login,
-        name: String,
+        name: String = "",
         notes: String? = nil,
         folderID: String? = nil,
-        organizationID: String? = nil,
-        collectionIDs: [String] = [],
         favorite: Bool = false,
         reprompt: Int = 0,
-        edit: Bool = true,
-        viewPassword: Bool = true,
         usesPerItemKey: Bool = false,
         login: PlaintextLogin? = nil,
         card: PlaintextCard? = nil,
@@ -61,12 +53,8 @@ public struct PlaintextCipher: Codable, Sendable, Equatable {
         self.name = name
         self.notes = notes
         self.folderID = folderID
-        self.organizationID = organizationID
-        self.collectionIDs = collectionIDs
         self.favorite = favorite
         self.reprompt = reprompt
-        self.edit = edit
-        self.viewPassword = viewPassword
         self.usesPerItemKey = usesPerItemKey
         self.login = login
         self.card = card

@@ -1,6 +1,6 @@
 import AppKit
 import SwiftUI
-import VaultCoreAPI
+import VaultCore
 import VaultUI
 import VaultPrimitives
 
@@ -287,7 +287,7 @@ struct MacMenuBarPopoverView: View {
         if !trimmed.isEmpty {
             return Array(quickResults.prefix(8))
         }
-        return Array(appState.overviewStore.recentActiveSummaries.prefix(7))
+        return Array(appState.store.recentActiveSummaries.prefix(7))
     }
 
     private func resolvedActiveRowID(in items: [CipherSummary]) -> String? {
@@ -363,11 +363,7 @@ struct MacMenuBarPopoverView: View {
                         flashCopied("\(summary.id)-u")
                         VaultAccessibility.announce(appState.localized("Copied username"))
                         Task {
-                            try? await appState.core.recordUse(
-                                accountID: accountID,
-                                cipherID: summary.id,
-                                context: "menubar.username"
-                            )
+                            await appState.session.recordItemUse(id: summary.id)
                         }
                     } label: {
                         Image(systemName: isCopied ? "checkmark" : "person")
@@ -460,17 +456,15 @@ struct MacMenuBarPopoverView: View {
     }
 
     private func refreshQuickResults(accountID: String) async {
+        _ = accountID
         let trimmed = quickQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             quickResults = []
             return
         }
-        if let results = try? await appState.core.searchSummaries(
-            accountID: accountID,
-            query: trimmed,
-            scope: .active,
-            typeFilter: nil,
-            folderID: nil
+        if let results = try? await appState.session.queryCiphers(
+            filter: VaultFilter(scope: .active, searchQuery: trimmed),
+            sort: .recentlyUsed
         ) {
             quickResults = results
         }
@@ -512,32 +506,24 @@ struct MacMenuBarPopoverView: View {
         field: SecretFieldKind,
         key: String
     ) {
+        _ = accountID
         if summary.reprompt != 0 {
             appState.navigateToCipher(id: summary.id)
             openMainWindow()
             appState.copySecretWithRepromptSupport(
-                accountID: accountID,
                 cipherID: summary.id,
                 reprompt: summary.reprompt,
                 field: field,
-                context: "menubar",
                 toastMessage: appState.localized("Copied password")
             )
             return
         }
         let lifetime = appState.settingsModel.clipboardLifetime.timeInterval
         Task {
-            if let value = try? await appState.core.revealSecret(
-                accountID: accountID,
-                cipherID: summary.id,
-                field: field
-            ) {
+            if let detail = try? await appState.session.cipherDetail(id: summary.id),
+               let value = detail.login?.password, !value.isEmpty {
                 appState.platformBridge.copySecret(value, lifetime: lifetime)
-                try? await appState.core.recordUse(
-                    accountID: accountID,
-                    cipherID: summary.id,
-                    context: "menubar"
-                )
+                await appState.session.recordItemUse(id: summary.id)
                 flashCopied(key)
                 VaultAccessibility.announce(appState.localized("Copied password"))
             }
@@ -545,12 +531,9 @@ struct MacMenuBarPopoverView: View {
     }
 
     private func loadLiveTOTP(accountID: String, cipherID: String) async {
+        _ = accountID
         let now = Date()
-        if let snapshot = try? await appState.core.totpCode(
-            accountID: accountID,
-            cipherID: cipherID,
-            at: now
-        ) {
+        if let snapshot = try? await appState.session.totpCode(cipherID: cipherID, at: now) {
             let period = max(1, snapshot.period)
             let resolvedStep = Int(now.timeIntervalSince1970) / period
             liveTOTPCodes[cipherID] = CachedMenuBarTOTP(period: period, step: resolvedStep, code: snapshot.code)
@@ -564,19 +547,12 @@ struct MacMenuBarPopoverView: View {
     }
 
     private func copyTOTP(accountID: String, cipherID: String, key: String) {
+        _ = accountID
         let lifetime = appState.settingsModel.clipboardLifetime.timeInterval
         Task {
-            if let snapshot = try? await appState.core.totpCode(
-                accountID: accountID,
-                cipherID: cipherID,
-                at: Date()
-            ) {
+            if let snapshot = try? await appState.session.totpCode(cipherID: cipherID, at: Date()) {
                 appState.platformBridge.copySecret(snapshot.code, lifetime: lifetime)
-                try? await appState.core.recordUse(
-                    accountID: accountID,
-                    cipherID: cipherID,
-                    context: "menubar.totp"
-                )
+                await appState.session.recordItemUse(id: cipherID)
                 flashCopied(key)
                 VaultAccessibility.announce(appState.localized("Copied verification code"))
             }

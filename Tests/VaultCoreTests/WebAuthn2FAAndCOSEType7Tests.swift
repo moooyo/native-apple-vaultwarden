@@ -1,23 +1,10 @@
 import Foundation
 import Testing
 @testable import VaultCore
-import VaultCoreAPI
 import VaultPrimitives
 
-@Suite("WebAuthn 2FA & Type 7 Read-Only Fallback")
+@Suite("WebAuthn 2FA")
 struct WebAuthn2FAAndCOSEType7Tests {
-    @Test("Type 7 COSE_Encrypt0 ciphers are flagged as non-Type-2 unsupported envelopes")
-    func type7FlaggedAsNonType2ReadOnlyFallback() {
-        let encName = EncString(type: .coseEncrypt0_B64, iv: nil, ciphertext: Data([0xD0, 0x01]), mac: nil)
-        let serverCipher = CipherResponse(
-            id: "c-type7",
-            type: .login,
-            name: encName,
-            revisionDate: Date()
-        )
-        #expect(SyncEngine.firstNonType2EncryptionType(in: serverCipher) == .coseEncrypt0_B64)
-    }
-
     // MARK: - WebAuthn 2FA
 
     @Test("BitwardenAPIClient preserves full TwoFactorProviders2[\"7\"] WebAuthn challenge including allowCredentials")
@@ -28,7 +15,7 @@ struct WebAuthn2FAAndCOSEType7Tests {
         let challengeB64 = Base64URL.encode(challengeBytes)
         let credIDB64 = Base64URL.encode(credIDBytes)
 
-        VaultCoreStubURLProtocol.register(host: host) { _, _ in
+        SessionStubURLProtocol.register(host: host) { _, _ in
             let body = """
             {
               "error": "invalid_grant",
@@ -48,13 +35,13 @@ struct WebAuthn2FAAndCOSEType7Tests {
               }
             }
             """
-            return .success((400, Data(body.utf8)))
+            return (400, Data(body.utf8))
         }
-        defer { VaultCoreStubURLProtocol.unregister(host: host) }
+        defer { SessionStubURLProtocol.unregister(host: host) }
 
         let env = try ServerEnvironment(baseURL: URL(string: "https://\(host)")!)
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.protocolClasses = [VaultCoreStubURLProtocol.self]
+        cfg.protocolClasses = [SessionStubURLProtocol.self]
         let client = BitwardenAPIClient(
             environment: env,
             transport: HTTPTransport(baseConfiguration: cfg),
@@ -65,7 +52,7 @@ struct WebAuthn2FAAndCOSEType7Tests {
             _ = try await client.passwordToken(
                 email: "alice@example.com",
                 masterPasswordHash: "hash",
-                device: VaultContainerConfiguration.defaultDeviceMetadata()
+                device: VaultSessionConfiguration().deviceMetadata
             )
             Issue.record("Expected NetworkingError.twoFactorRequired")
         } catch let NetworkingError.twoFactorRequired(providers, details) {

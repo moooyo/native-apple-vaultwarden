@@ -1,6 +1,6 @@
 import AppKit
 import SwiftUI
-import VaultCoreAPI
+import VaultCore
 import VaultUI
 import VaultPrimitives
 
@@ -163,7 +163,7 @@ private struct OpenVaultCommands: Commands {
 
             Button("New Folder") {
                 revealMainWindow()
-                appState.commandCoordinator.presentCreateFolder()
+                appState.commandCoordinator.beginCreateFolder()
             }
             .keyboardShortcut("n", modifiers: [.shift, .command])
             .disabled(!appState.sessionModel.phase.isUnlocked)
@@ -201,16 +201,13 @@ private struct OpenVaultCommands: Commands {
             let selected = appState.selectedSummary
             let isTrashSelection = appState.sidebarSelection == .trash || selected?.isTrashed == true
             let hasActiveSelection = appState.sessionModel.phase.isUnlocked && selected != nil && !isTrashSelection
-            let isSelectedReadOnly = selected != nil
-                && appState.itemDetailModel.cipher?.id == selected?.id
-                && appState.itemDetailModel.cipher?.edit == false
 
             Button("Edit") {
                 revealMainWindow()
                 appState.editCommandTrigger &+= 1
             }
             .keyboardShortcut("e", modifiers: .command)
-            .disabled(!hasActiveSelection || isSelectedReadOnly)
+            .disabled(!hasActiveSelection)
 
             Button(selected?.favorite == true ? "Unpin" : "Pin") {
                 appState.toggleSelectedFavorite()
@@ -419,6 +416,9 @@ private struct MacRootSceneView: View {
                 displayedPhase = appState.sessionModel.phase
             }
         }
+        .onChange(of: appState.sessionModel.contentGeneration) { _, _ in
+            appState.handleContentGenerationChanged()
+        }
         .onChange(of: appState.sessionModel.phase) { oldPhase, newPhase in
             // Metadata-only refresh (e.g. `lastSyncedAt` updated on sync) for the same unlocked
             // account must not tear down the workspace or re-run `handlePhaseChanged()`.
@@ -428,6 +428,10 @@ private struct MacRootSceneView: View {
                     displayedPhase = newPhase
                 }
                 return
+            }
+
+            Task {
+                await appState.handlePhaseChanged()
             }
 
             unlockDelayTask?.cancel()
@@ -691,22 +695,18 @@ private struct MacSettingsHostView: View {
                     sessionModel: appState.sessionModel,
                     account: account,
                     folders: appState.vaultListModel.folders,
-                    itemCount: appState.vaultListModel.totalActiveCount,
+                    itemCount: appState.vaultListModel.activeCount,
                     onCreateFolder: { name in
-                        _ = try? await appState.vaultListModel.createFolder(accountID: account.id, name: name)
+                        _ = try? await appState.vaultListModel.createFolder(name: name)
                     },
                     onRenameFolder: { id, name in
-                        _ = try? await appState.vaultListModel.renameFolder(
-                            accountID: account.id,
-                            folderID: id,
-                            name: name
-                        )
+                        _ = try? await appState.vaultListModel.renameFolder(id: id, name: name)
                     },
                     onDeleteFolder: { id in
-                        await appState.deleteFolder(accountID: account.id, folderID: id)
+                        await appState.deleteFolder(folderID: id)
                     },
                     onAddAccount: {
-                        addAccountLoginModel = LoginViewModel(core: appState.core)
+                        addAccountLoginModel = LoginViewModel(session: appState.session)
                         appState.isPresentingAddAccountSheet = true
                     },
                     onLockVault: {

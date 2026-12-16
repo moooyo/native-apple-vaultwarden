@@ -77,49 +77,29 @@ struct Phase3ProtocolAndKeyringInteropTests {
         }
     }
 
-    // MARK: - Cross-Vault Cipher Re-Keying
+    // MARK: - Personal Per-Item Cipher Key Preservation
 
-    @Test("VaultKeyring.encryptCipher re-keys existing per-item cipher key across personal <-> org moves")
-    func crossVaultCipherReKeyingPreservesItemKey() async throws {
+    @Test("VaultKeyring.encryptCipher preserves existing per-item cipher key and attachments on update")
+    func personalCipherKeyPreservesItemKey() async throws {
         let keyring = VaultKeyring()
         let userKey = try SymmetricCryptoKey.random()
-        let orgKey = try SymmetricCryptoKey.random()
-        defer {
-            userKey.erase()
-            orgKey.erase()
-        }
+        defer { userKey.erase() }
 
-        let rsaPair = try RSACrypto.generateKeyPair()
-        var pkcs8 = rsaPair.privateKeyPKCS8.withUnsafeBytes { Data($0) }
-        defer { pkcs8.withUnsafeMutableBytes(SecureBytes.erase) }
-        let encPriv = try SymmetricCrypto.encrypt(pkcs8, using: userKey)
-        let encOrg = try RSACrypto.encrypt(
-            try orgKey.withLiveCombinedBytes { Data($0) },
-            publicKeySPKI: rsaPair.publicKeySPKI,
-            type: .rsa2048_OaepSha256_B64
-        )
-        try await keyring.unlock(
-            accountID: "acct-move",
-            userKey: userKey,
-            protectedPrivateKey: encPriv,
-            protectedOrgKeys: ["org-team": encOrg]
-        )
+        try await keyring.unlock(accountID: "acct-update", userKey: userKey)
 
-        // 1. Create personal cipher with a per-item key + attachment encrypted under that per-item key.
         let personalPlain = PlaintextCipher(
-            id: "c-move",
+            id: "c-update",
             type: .login,
-            name: "Shared Tool",
-            organizationID: nil,
+            name: "Personal Tool",
             login: PlaintextLogin(username: "alice", password: "pw-1")
         )
         let personalEnc = try await keyring.encryptCipher(
-            accountID: "acct-move",
+            accountID: "acct-update",
             plaintext: personalPlain,
             generatePerItemKey: true
         )
         let personalWrappedKey = try #require(personalEnc.encCipherKey)
-        let originalItemKey = try await keyring.unwrapCipherKey(personalWrappedKey, accountID: "acct-move")
+        let originalItemKey = try await keyring.unwrapCipherKey(personalWrappedKey, accountID: "acct-update")
         defer { originalItemKey.erase() }
 
         let attachment = AttachmentModel(
@@ -128,56 +108,32 @@ struct Phase3ProtocolAndKeyringInteropTests {
             size: "512"
         )
 
-        // 2. Move Personal -> Org (`sourceOrganizationID: nil`, `plaintext.organizationID: "org-team"`).
-        var orgPlain = personalPlain
-        orgPlain.organizationID = "org-team"
-        orgPlain.collectionIDs = ["col-eng"]
-        let movedToOrg = try await keyring.encryptCipher(
-            accountID: "acct-move",
-            plaintext: orgPlain,
+        var updatedPlain = personalPlain
+        updatedPlain.name = "Personal Tool v2"
+        let reEncrypted = try await keyring.encryptCipher(
+            accountID: "acct-update",
+            plaintext: updatedPlain,
             generatePerItemKey: true,
             existingEncCipherKey: personalWrappedKey,
-            existingAttachments: [attachment],
-            sourceOrganizationID: nil
+            existingAttachments: [attachment]
         )
-        let orgWrappedKey = try #require(movedToOrg.encCipherKey)
-        #expect(orgWrappedKey != personalWrappedKey)
+        let reWrappedKey = try #require(reEncrypted.encCipherKey)
+        let unwrappedAgain = try await keyring.unwrapCipherKey(reWrappedKey, accountID: "acct-update")
+        defer { unwrappedAgain.erase() }
+        #expect(unwrappedAgain == originalItemKey)
 
-        // Verify the exact same per-item key is now wrapped under orgKey and attachment decrypts!
-        let unwrappedFromOrg = try await keyring.unwrapCipherKey(orgWrappedKey, accountID: "acct-move", organizationID: "org-team")
-        defer { unwrappedFromOrg.erase() }
-        #expect(unwrappedFromOrg == originalItemKey)
-
-        let orgRecord = CipherRecordInput(
-            id: "c-move",
-            accountID: "acct-move",
+        let record = CipherRecordInput(
+            id: "c-update",
+            accountID: "acct-update",
             type: .login,
-            organizationID: "org-team",
             revisionDate: Date(timeIntervalSince1970: 1_700_000_000),
-            encName: movedToOrg.encName,
-            encNotes: movedToOrg.encNotes,
-            encBlob: try movedToOrg.payload.encodedJSON(),
-            encCipherKey: orgWrappedKey
+            encName: reEncrypted.encName,
+            encNotes: reEncrypted.encNotes,
+            encBlob: try reEncrypted.payload.encodedJSON(),
+            encCipherKey: reWrappedKey
         )
-        let orgDetail = try await keyring.decryptDetail(accountID: "acct-move", record: orgRecord)
-        #expect(orgDetail.attachments.map(\.fileName) == ["keys.pem"])
-
-        // 3. Move Org -> Personal (`sourceOrganizationID: "org-team"`, `plaintext.organizationID: nil`).
-        var backToPersonal = orgPlain
-        backToPersonal.organizationID = nil
-        backToPersonal.collectionIDs = []
-        let movedBack = try await keyring.encryptCipher(
-            accountID: "acct-move",
-            plaintext: backToPersonal,
-            generatePerItemKey: true,
-            existingEncCipherKey: orgWrappedKey,
-            existingAttachments: [attachment],
-            sourceOrganizationID: "org-team"
-        )
-        let reWrappedPersonalKey = try #require(movedBack.encCipherKey)
-        let unwrappedPersonalAgain = try await keyring.unwrapCipherKey(reWrappedPersonalKey, accountID: "acct-move", organizationID: nil)
-        defer { unwrappedPersonalAgain.erase() }
-        #expect(unwrappedPersonalAgain == originalItemKey)
+        let detail = try await keyring.decryptDetail(accountID: "acct-update", record: record)
+        #expect(detail.attachments.map(\.fileName) == ["keys.pem"])
     }
 
     // MARK: - Canonical Passkey Credential ID Normalization
@@ -242,10 +198,6 @@ struct Phase3ProtocolAndKeyringInteropTests {
         let decoder = BitwardenJSON.decoder()
         let sync = try decoder.decode(SyncResponse.self, from: Data(syncJSON.utf8))
         #expect(sync.profile.usesKeyConnector == true)
-        #expect(sync.profile.organizations.first?.usesKeyConnector == true)
-        #expect(sync.profile.organizations.first?.useSso == true)
-        #expect(sync.profile.organizations.first?.usePolicies == true)
-        #expect(sync.profile.organizations.first?.useTotp == false)
 
         let domains = try #require(sync.domains)
         #expect(domains.equivalentDomains == [["corp.example", "corp-sso.example"]])

@@ -1,5 +1,5 @@
 import Foundation
-import VaultCoreAPI
+import VaultCore
 import VaultPrimitives
 
 /// Bulk operation action type formatted by `VaultFeedbackFormatter.bulkToast(...)`.

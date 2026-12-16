@@ -1,5 +1,5 @@
 import SwiftUI
-import VaultCoreAPI
+import VaultCore
 import VaultPrimitives
 
 /// Lightweight synchronization status screen displaying manual sync triggers,
@@ -31,7 +31,7 @@ public struct SyncStatusScreen: View {
             VStack(alignment: .leading, spacing: VaultTokens.Spacing.lg) {
                 if let error = viewModel.errorMessage {
                     ErrorBannerView(message: error) {
-                        Task { await viewModel.loadStatus(accountID: accountID) }
+                        Task { await viewModel.loadStatus() }
                     }
                 }
 
@@ -45,12 +45,11 @@ public struct SyncStatusScreen: View {
         .background(VaultTokens.Colors.groupedBackground)
         .modifier(ConditionalNavigationTitleModifier(title: "Sync Status", enabled: showsNavigationTitle))
         .task(id: accountID) {
-            viewModel.observe(accountID: accountID)
-            await viewModel.loadStatus(accountID: accountID)
+            await viewModel.loadStatus()
         }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .active {
-                Task { await viewModel.loadStatus(accountID: accountID) }
+                Task { await viewModel.loadStatus() }
             }
         }
         .sensoryFeedback(.success, trigger: syncHapticTrigger)
@@ -129,58 +128,36 @@ public struct SyncStatusScreen: View {
 
     @ViewBuilder
     private func statusBadge(for report: SyncStatusReport) -> some View {
-        switch report.headline {
-        case .accountKeyChanged:
-            StatusPillBadge(text: Text("Key Changed", bundle: .module), tint: VaultTokens.Colors.weak)
-        case .syncFailed:
+        if report.lastError != nil {
             StatusPillBadge(text: Text("Sync Failed", bundle: .module), tint: VaultTokens.Colors.weak)
-        case .partialSync:
-            StatusPillBadge(text: Text("Partial Sync", bundle: .module), tint: VaultTokens.Colors.expiring)
-        case .refreshRequired:
-            StatusPillBadge(text: Text("Refresh Needed", bundle: .module), tint: VaultTokens.Colors.expiring)
-        case .pendingAutoFillSaves:
+        } else if report.pendingHandoffs.hasPendingEvents {
             StatusPillBadge(text: Text("AutoFill Pending", bundle: .module), tint: VaultTokens.Colors.expiring)
-        case .upToDate:
+        } else {
             StatusPillBadge(text: Text("Up to Date", bundle: .module), tint: VaultTokens.Colors.strong)
         }
     }
 
     @ViewBuilder
     private func statusDetails(for report: SyncStatusReport) -> some View {
-        switch report.headline {
-        case .accountKeyChanged:
-            Text("Your account encryption key changed on the server. Lock and sign in again to re-verify.", bundle: .module)
+        if let error = report.lastError {
+            Text(error)
                 .font(VaultTokens.Typography.subheadline)
                 .foregroundStyle(VaultTokens.Colors.weak)
-        case .syncFailed:
-            Text("The last sync attempt could not complete. Check your server connection and try again.", bundle: .module)
-                .font(VaultTokens.Typography.subheadline)
-                .foregroundStyle(VaultTokens.Colors.weak)
-        case .partialSync:
-            Text("Some server items (\(report.partialPullDropCount)) could not be decoded. Run Full Refresh to retry.", bundle: .module)
-                .font(VaultTokens.Typography.subheadline)
-                .foregroundStyle(VaultTokens.Colors.expiring)
-        case .refreshRequired:
-            Text("A full vault refresh is recommended to reconcile local cache state with the server.", bundle: .module)
-                .font(VaultTokens.Typography.subheadline)
-                .foregroundStyle(VaultTokens.Colors.expiring)
-        case .pendingAutoFillSaves:
+        } else if report.pendingHandoffs.hasPendingEvents {
             Text("Items saved from AutoFill are waiting to upload to Vaultwarden.", bundle: .module)
                 .font(VaultTokens.Typography.subheadline)
                 .foregroundStyle(.secondary)
-        case .upToDate:
-            if let outcome = viewModel.lastOutcome {
-                Text(
-                    "Vault is up to date (\(outcome.syncedCiphers) synced, \(outcome.deletedCiphers) removed).",
-                    bundle: .module
-                )
+        } else if let outcome = viewModel.lastOutcome {
+            Text(
+                "Vault is up to date (\(outcome.cipherCount) items, \(outcome.folderCount) folders).",
+                bundle: .module
+            )
+            .font(VaultTokens.Typography.subheadline)
+            .foregroundStyle(.secondary)
+        } else {
+            Text("Changes are sent directly to your Vaultwarden server when online.", bundle: .module)
                 .font(VaultTokens.Typography.subheadline)
                 .foregroundStyle(.secondary)
-            } else {
-                Text("Changes are sent directly to your Vaultwarden server when online.", bundle: .module)
-                    .font(VaultTokens.Typography.subheadline)
-                    .foregroundStyle(.secondary)
-            }
         }
     }
 
@@ -197,7 +174,7 @@ public struct SyncStatusScreen: View {
                     .font(VaultTokens.Typography.headline)
                 Spacer()
                 if status.hasPendingEvents {
-                    StatusPillBadge(text: Text("\(status.pendingEventCount)"), tint: VaultTokens.Colors.expiring)
+                    StatusPillBadge(text: Text("\(status.totalPendingCount)"), tint: VaultTokens.Colors.expiring)
                 }
             }
 
@@ -206,18 +183,11 @@ public struct SyncStatusScreen: View {
                     .font(VaultTokens.Typography.subheadline)
             } else if status.hasPendingEvents {
                 Text(
-                    "\(status.pendingEventCount) item(s) saved by AutoFill are waiting to upload.",
+                    "\(status.totalPendingCount) item(s) saved by AutoFill are waiting to upload.",
                     bundle: .module
                 )
                 .font(VaultTokens.Typography.subheadline)
                 .foregroundStyle(.secondary)
-            } else if status.hasQuarantinedEvents {
-                Text(
-                    "\(status.quarantinedEventCount) staged AutoFill item(s) could not be imported.",
-                    bundle: .module
-                )
-                .font(VaultTokens.Typography.subheadline)
-                .foregroundStyle(VaultTokens.Colors.expiring)
             } else {
                 Text("No pending AutoFill saves.", bundle: .module)
                     .font(VaultTokens.Typography.subheadline)
@@ -255,26 +225,15 @@ public struct SyncStatusScreen: View {
     @ViewBuilder
     private func handoffFeedbackText(_ feedback: AutoFillHandoffFeedback) -> some View {
         switch feedback {
-        case .waitingForUnlock(let pendingCount):
-            Text("\(pendingCount) AutoFill save(s) waiting for unlock.", bundle: .module)
-                .foregroundStyle(.secondary)
-        case .importedAndSynced(let importedCount):
-            Text("Uploaded \(importedCount) AutoFill save(s) to Vaultwarden.", bundle: .module)
+        case .imported(let count):
+            Text("Uploaded \(count) AutoFill save(s) to Vaultwarden.", bundle: .module)
                 .foregroundStyle(VaultTokens.Colors.strong)
-        case .stagedRemaining(let importedCount, let pendingCount, _):
-            Text(
-                "Uploaded \(importedCount) AutoFill save(s); \(pendingCount) still waiting for network.",
-                bundle: .module
-            )
-            .foregroundStyle(VaultTokens.Colors.expiring)
-        case .needsAttention(let quarantinedCount, let isIndeterminate):
-            if isIndeterminate {
-                Text("AutoFill inbox status could not be verified.", bundle: .module)
-                    .foregroundStyle(VaultTokens.Colors.expiring)
-            } else {
-                Text("\(quarantinedCount) staged AutoFill item(s) could not be imported.", bundle: .module)
-                    .foregroundStyle(VaultTokens.Colors.expiring)
-            }
+        case .nonePending:
+            Text("No pending AutoFill saves.", bundle: .module)
+                .foregroundStyle(.secondary)
+        case .failed(let message):
+            Text(message)
+                .foregroundStyle(VaultTokens.Colors.weak)
         }
     }
 
@@ -283,7 +242,7 @@ public struct SyncStatusScreen: View {
     private func triggerSync(forceFullSync: Bool) {
         Task {
             do {
-                _ = try await viewModel.sync(accountID: accountID, forceFullSync: forceFullSync)
+                _ = try await viewModel.sync(forceFullSync: forceFullSync)
                 syncHapticTrigger += 1
             } catch {
                 // Error surfaced via viewModel.errorMessage
@@ -293,10 +252,7 @@ public struct SyncStatusScreen: View {
 
     private func drainAutoFillHandoffs() {
         Task {
-            _ = try? await viewModel.drainPasskeyHandoffs(
-                accountID: accountID,
-                queueSyncAfterImport: true
-            )
+            _ = await viewModel.drainAutoFillHandoffs()
         }
     }
 }

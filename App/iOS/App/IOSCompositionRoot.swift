@@ -4,17 +4,17 @@ import Observation
 import os
 import SwiftUI
 import UIKit
-import VaultCore
-import VaultCoreAPI
-import VaultPrimitives
 import VaultAutoFillEngine
+import VaultCore
+import VaultPrimitives
 import VaultUI
 
 /// Signed-only composition root for the iOS/iPadOS application shell.
 ///
-/// Composes `HostContainerBootstrap` and shared ViewModels, coordinates SQLite
-/// lifecycle on background entry (`0xdead10cc` prevention), and schedules `BGProcessingTask`
-/// AutoFill inbox draining.
+/// Composes `HostContainerBootstrap` (`VaultFileStore` + single-active `VaultSession`),
+/// `VaultStore`, and shared ViewModels. Because `VaultFileStore` uses atomic per-account JSON
+/// files with zero long-lived file descriptors, there is no SQLite background suspension or
+/// `0xdead10cc` termination risk.
 @MainActor
 @Observable
 final class IOSCompositionRoot {
@@ -22,38 +22,31 @@ final class IOSCompositionRoot {
 
     // MARK: - Observable State
 
-    private(set) var container: VaultContainer?
-    var coreService: (any VaultCoreServicing)? { container }
-    private(set) var eventDispatcher: VaultEventDispatcher?
+    private(set) var session: VaultSession?
+    private(set) var store: VaultStore?
     private(set) var timeoutCoordinator: SessionTimeoutCoordinator?
     private(set) var sessionModel: AppSessionViewModel?
-    private(set) var overviewStore: VaultOverviewStore?
     private(set) var settingsModel: SettingsViewModel?
     private(set) var generatorModel: GeneratorViewModel?
     private(set) var syncModel: SyncStatusViewModel?
 
     private(set) var bootstrapError: String?
-    /// Remains `false` while no app scene is active or while SQLite reopen
-    /// and monotonic auto-lock evaluation are still running on foreground return.
+    /// Remains `false` while no app scene is active or while monotonic auto-lock evaluation
+    /// is still running on foreground return.
     private(set) var foregroundReady: Bool = false
-    /// Non-sensitive account-level counts of staged AutoFill inbox files awaiting host import.
+
     var pendingAutoFillStatus: PendingAutoFillHandoffStatus {
         syncModel?.pendingAutoFillStatus ?? PendingAutoFillHandoffStatus()
     }
-    var isAutoFillStatusIndeterminate: Bool {
-        syncModel?.isAutoFillStatusIndeterminate ?? false
-    }
-    /// True when background handoff drain or post-import sync was deferred (e.g. locked, expired, or offline).
-    private(set) var hasDeferredBackgroundHandoffs: Bool = false
 
     var pendingAutoFillSaveCount: Int {
         syncModel?.pendingAutoFillSaveCount ?? 0
     }
 
-    /// Truthful, non-sensitive next-action prompt for pending AutoFill saves (safe while locked).
     var pendingAutoFillPromptMessage: String? {
-        guard let sessionModel else { return nil }
-        return syncModel?.pendingAutoFillPromptMessage(phase: sessionModel.phase)
+        let count = pendingAutoFillSaveCount
+        guard count > 0 else { return nil }
+        return String(localized: "Unlock to upload \(count) staged AutoFill item(s) to Vaultwarden.")
     }
 
     // MARK: - Private Lifecycle State
@@ -61,14 +54,9 @@ final class IOSCompositionRoot {
     @ObservationIgnored private let logger = Logger(subsystem: "dev.moooyo.openvault", category: "IOSCompositionRoot")
     let clipboard = IOSClipboard()
 
-    @ObservationIgnored private var isDatabaseSuspended: Bool = false
-    /// Per-window scene phases so multi-window iPad scenes only suspend SQLite or
-    /// raise the shared foreground gate when ALL windows leave active/foreground state.
     @ObservationIgnored private var scenePhases: [UUID: ScenePhase] = [:]
     @ObservationIgnored private var bootstrapTask: Task<Void, Never>?
     @ObservationIgnored private var lifecycleTask: Task<Void, Never>?
-    @ObservationIgnored private var phaseTransitionTask: Task<Void, Never>?
-    @ObservationIgnored private var eventSubscriptions: [VaultEventSubscription] = []
     @ObservationIgnored private var notificationObservers: [any NSObjectProtocol] = []
     @ObservationIgnored private var hasRegisteredBackgroundInboxTask: Bool = false
 
@@ -81,8 +69,8 @@ final class IOSCompositionRoot {
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    self?.handleProtectedDataWillBecomeUnavailable()
+                Task { @MainActor [weak self] in
+                    await self?.timeoutCoordinator?.handleSystemEvent(.screenLock)
                 }
             },
             NotificationCenter.default.addObserver(
@@ -107,19 +95,12 @@ final class IOSCompositionRoot {
     }
 
     isolated deinit {
-        for subscription in eventSubscriptions {
-            subscription.cancel()
-        }
-        phaseTransitionTask?.cancel()
         timeoutCoordinator?.stop()
         for observer in notificationObservers {
             NotificationCenter.default.removeObserver(observer)
         }
     }
 
-    /// Creates an isolated `IOSPlatformBridge` for an individual `WindowGroup` scene so
-    /// file importers and exporters present only in the window that initiated them, while
-    /// sharing `clipboard` ownership tracking across all scenes for lock-time cleanup.
     func makeScenePlatformBridge() -> IOSPlatformBridge {
         let bridge = IOSPlatformBridge(clipboard: clipboard)
         bridge.contentGenerationProvider = { [weak self] in
@@ -138,48 +119,38 @@ final class IOSCompositionRoot {
 
     // MARK: - Bootstrap
 
-    /// Initializes SQLite, Keychain bridge, AutoFill lease, passkey handoff queue,
-    /// `VaultContainer`, and all shared ViewModels once. Safe to call repeatedly.
     func bootstrapIfNeeded() async {
-        if container != nil {
-            return
-        }
+        if session != nil { return }
         if let existingTask = bootstrapTask {
             await existingTask.value
             return
         }
 
         let task = Task<Void, Never> { @MainActor [weak self] in
-            guard let self else { return }
-            await self.performBootstrap()
+            await self?.performBootstrap()
         }
         bootstrapTask = task
         await task.value
         bootstrapTask = nil
     }
 
-    /// Retries bootstrapping after a recoverable startup error.
     func retryBootstrap() async {
         bootstrapError = nil
         await bootstrapIfNeeded()
-        if container != nil, hasActiveScene {
+        if session != nil, hasActiveScene {
             let task = enqueuePrepareForeground()
             await task.value
         }
     }
 
-    // MARK: - Scene Phase Coordination (Multi-Window Safe)
+    // MARK: - Scene Phase Coordination
 
-    /// Tracks scene phase transitions per iPad/iOS window scene.
-    ///
-    /// When multiple windows are open side-by-side on iPad, closing or backgrounding one
-    /// window must not lock out or suspend SQLite underneath another active window.
     func updateScenePhase(_ phase: ScenePhase, for sceneID: UUID) {
         scenePhases[sceneID] = phase
 
         switch phase {
         case .active:
-            if !foregroundReady || isDatabaseSuspended || container == nil {
+            if !foregroundReady || session == nil {
                 enqueuePrepareForeground()
             }
         case .inactive:
@@ -189,7 +160,6 @@ final class IOSCompositionRoot {
         case .background:
             if !hasActiveScene {
                 foregroundReady = false
-                timeoutCoordinator?.noteEnteredInactiveOrBackground()
             }
             if !hasForegroundScene {
                 enqueueEnterBackground()
@@ -197,25 +167,20 @@ final class IOSCompositionRoot {
         @unknown default:
             if !hasActiveScene {
                 foregroundReady = false
-                timeoutCoordinator?.noteEnteredInactiveOrBackground()
             }
         }
     }
 
-    /// Removes a discarded/closed window scene from lifecycle tracking and suspends
-    /// SQLite if no foreground scenes remain.
     func removeScene(_ sceneID: UUID) {
         scenePhases.removeValue(forKey: sceneID)
         if !hasActiveScene {
             foregroundReady = false
-            timeoutCoordinator?.noteEnteredInactiveOrBackground()
         }
         if !hasForegroundScene {
             enqueueEnterBackground()
         }
     }
 
-    /// Serializes a background transition onto the lifecycle queue.
     private func enqueueEnterBackground() {
         let previous = lifecycleTask
         lifecycleTask = Task { @MainActor [weak self] in
@@ -224,7 +189,6 @@ final class IOSCompositionRoot {
         }
     }
 
-    /// Serializes a foreground transition onto the lifecycle queue.
     @discardableResult
     private func enqueuePrepareForeground() -> Task<Void, Never> {
         let previous = lifecycleTask
@@ -236,52 +200,35 @@ final class IOSCompositionRoot {
         return task
     }
 
-    /// Records the monotonic background timestamp and immediately checkpoints and closes
-    /// SQLite inside a bounded UIKit background task so iOS never terminates the process
-    /// with `0xdead10cc`.
     func handleEnterBackground() async {
-        // Guard against a window returning to foreground before this queued task ran.
-        guard !hasForegroundScene else {
-            return
-        }
-
+        guard !hasForegroundScene else { return }
         foregroundReady = false
-        timeoutCoordinator?.noteEnteredInactiveOrBackground()
+        await timeoutCoordinator?.handleSystemEvent(.background)
+        scheduleBackgroundInboxDrainIfUnlocked()
+    }
 
-        guard let container, !isDatabaseSuspended else {
+    func prepareForeground() async {
+        await bootstrapIfNeeded()
+
+        guard let sessionModel, let settingsModel else {
+            if hasActiveScene {
+                foregroundReady = true
+            }
             return
         }
 
-        let backgroundToken = BackgroundTaskToken()
-        backgroundToken.begin(name: "OpenVault.SuspendSQLite")
-        defer { backgroundToken.end() }
+        await timeoutCoordinator?.evaluateIdleTimeout()
 
-        // If Auto-Lock is set to `.immediately` on background, enforce lock/sign-out BEFORE
-        // suspending SQLite so `VaultKeyring` is wiped and any `.activeAppSession` AutoFill
-        // lease is revoked immediately instead of surviving in the background.
-        await timeoutCoordinator?.handleEnterBackground()
+        guard hasActiveScene else { return }
+        foregroundReady = true
 
-        do {
-            try await container.suspendForBackground()
-            isDatabaseSuspended = true
-            logger.notice("Suspended and closed SQLite handle for background entry.")
-        } catch {
-            logger.error(
-                "Failed to suspend SQLite on background entry: \(LogRedaction.redact(error.localizedDescription), privacy: .public)"
-            )
+        if case .unlocked(let account) = sessionModel.phase {
+            await settingsModel.loadStatus(for: account)
+            _ = await syncModel?.drainAutoFillHandoffs()
         }
-
-        await updateBackgroundHandoffScheduleAfterBackgroundEntry()
     }
 
     // MARK: - iOS Background Inbox Drain (`BGProcessingTask`)
-
-    private enum BackgroundScheduleDecision {
-        case none
-        case periodic
-        case soon(requiresNetwork: Bool)
-        case cancel
-    }
 
     private func registerBackgroundInboxDrainTaskIfNeeded() {
         guard !hasRegisteredBackgroundInboxTask else { return }
@@ -292,421 +239,57 @@ final class IOSCompositionRoot {
                 task.setTaskCompleted(success: false)
                 return
             }
-            // Install the expiration handler synchronously before hopping to MainActor so
-            // early system expiration never races task startup.
-            let handle = BackgroundTaskHandle(task: processingTask)
-            Task { @MainActor [weak self] in
-                guard let self else {
-                    handle.complete(success: false)
+            let work = Task { @MainActor [weak self] in
+                guard let self, let syncModel = self.syncModel, self.store?.isUnlocked == true else {
+                    processingTask.setTaskCompleted(success: true)
                     return
                 }
-                self.enqueueBackgroundInboxDrain(handle)
+                await self.timeoutCoordinator?.evaluateIdleTimeout()
+                guard self.store?.isUnlocked == true else {
+                    processingTask.setTaskCompleted(success: true)
+                    return
+                }
+                let drained = await syncModel.drainAutoFillHandoffs()
+                if drained > 0 {
+                    _ = await syncModel.syncIfNeeded(forceFullSync: false)
+                }
+                processingTask.setTaskCompleted(success: true)
+            }
+            processingTask.expirationHandler = {
+                work.cancel()
             }
         }
     }
 
-    private func scheduleBackgroundInboxDrainTask(
-        soon: Bool = false,
-        requiresNetwork: Bool = false
-    ) {
+    private func scheduleBackgroundInboxDrainIfUnlocked() {
+        guard store?.isUnlocked == true else {
+            BGTaskScheduler.shared.cancel(
+                taskRequestWithIdentifier: OpenVaultConstants.BackgroundTask.inboxSyncIdentifier
+            )
+            return
+        }
         let request = BGProcessingTaskRequest(
             identifier: OpenVaultConstants.BackgroundTask.inboxSyncIdentifier
         )
-        request.requiresNetworkConnectivity = requiresNetwork
+        request.requiresNetworkConnectivity = true
         request.requiresExternalPower = false
-        request.earliestBeginDate = Date(timeIntervalSinceNow: soon ? 60 : 15 * 60)
-        do {
-            try BGTaskScheduler.shared.submit(request)
-        } catch {
-            logger.warning(
-                "Failed to schedule background AutoFill inbox task: \(LogRedaction.redact(error.localizedDescription), privacy: .public)"
-            )
-        }
-    }
-
-    private func cancelScheduledBackgroundInboxDrainTask() {
-        BGTaskScheduler.shared.cancel(
-            taskRequestWithIdentifier: OpenVaultConstants.BackgroundTask.inboxSyncIdentifier
-        )
-    }
-
-    private func updateBackgroundHandoffScheduleAfterBackgroundEntry() async {
-        guard let sessionModel else {
-            cancelScheduledBackgroundInboxDrainTask()
-            return
-        }
-
-        switch sessionModel.phase {
-        case .unlocked(let account):
-            let status = await refreshPendingAutoFillStatus(for: account.id, isAccountLocked: false)
-            let hasStaged = (status == nil) || (status?.hasPendingEvents ?? false)
-            hasDeferredBackgroundHandoffs = hasStaged
-            if hasStaged {
-                scheduleBackgroundInboxDrainTask(soon: true, requiresNetwork: true)
-            } else {
-                scheduleBackgroundInboxDrainTask(soon: false, requiresNetwork: false)
-            }
-
-        case .locked(let account):
-            let status = await refreshPendingAutoFillStatus(for: account.id, isAccountLocked: true)
-            hasDeferredBackgroundHandoffs = (status == nil) || (status?.hasPendingEvents ?? false)
-            // Never wake background execution in a tight loop while VaultKeyring is locked;
-            // recovery runs immediately when the user opens and unlocks the host app.
-            cancelScheduledBackgroundInboxDrainTask()
-
-        case .signedOut, .loading:
-            hasDeferredBackgroundHandoffs = false
-            cancelScheduledBackgroundInboxDrainTask()
-        }
-    }
-
-    /// Serializes a `BGProcessingTask` onto the shared `lifecycleTask` queue so background
-    /// SQLite reopen/close can never race `handleEnterBackground()`, `prepareForeground()`,
-    /// or screen-lock enforcement.
-    private func enqueueBackgroundInboxDrain(_ handle: BackgroundTaskHandle) {
-        let previous = lifecycleTask
-        let workTask = Task { @MainActor [weak self] in
-            await previous?.value
-            guard let self else {
-                handle.complete(success: false)
-                return
-            }
-            await self.performSerializedBackgroundInboxDrain(handle)
-        }
-        handle.attachWorkTask(workTask)
-        lifecycleTask = workTask
-    }
-
-    private func performSerializedBackgroundInboxDrain(_ handle: BackgroundTaskHandle) async {
-        var succeeded = false
-        var scheduleDecision: BackgroundScheduleDecision = .none
-
-        if handle.isExpired || Task.isCancelled {
-            hasDeferredBackgroundHandoffs = true
-            scheduleDecision = .soon(requiresNetwork: false)
-        } else {
-            let result = await executeBackgroundInboxDrainBody(handle)
-            succeeded = result.succeeded
-            scheduleDecision = result.scheduleDecision
-        }
-
-        // Always await SQLite suspension BEFORE completing the background task whenever
-        // no foreground scene is present so iOS never terminates the process with 0xdead10cc.
-        if !hasForegroundScene && !isDatabaseSuspended, let container {
-            do {
-                try await container.suspendForBackground()
-                isDatabaseSuspended = true
-                logger.notice("Suspended SQLite after background AutoFill inbox drain.")
-            } catch {
-                succeeded = false
-                hasDeferredBackgroundHandoffs = true
-                scheduleDecision = .soon(requiresNetwork: false)
-                logger.error(
-                    "Failed to suspend SQLite after background inbox drain: \(LogRedaction.redact(error.localizedDescription), privacy: .public)"
-                )
-            }
-        }
-
-        switch scheduleDecision {
-        case .none:
-            break
-        case .periodic:
-            scheduleBackgroundInboxDrainTask(soon: false, requiresNetwork: false)
-        case .soon(let requiresNetwork):
-            scheduleBackgroundInboxDrainTask(soon: true, requiresNetwork: requiresNetwork)
-        case .cancel:
-            cancelScheduledBackgroundInboxDrainTask()
-        }
-
-        handle.complete(success: succeeded)
-    }
-
-    private func executeBackgroundInboxDrainBody(
-        _ handle: BackgroundTaskHandle
-    ) async -> (succeeded: Bool, scheduleDecision: BackgroundScheduleDecision) {
-        // Yield cleanly if a foreground scene returned while we were waiting in the lifecycle queue.
-        if hasForegroundScene {
-            return (true, .none)
-        }
-
-        // Cold background launch: never open SQLite or bypass locked VaultKeyring state.
-        guard let container, let sessionModel else {
-            switch await Self.stagedInboxFilePresenceInSharedGroup() {
-            case .none:
-                hasDeferredBackgroundHandoffs = false
-                return (true, .none)
-            case .present, .indeterminate:
-                hasDeferredBackgroundHandoffs = true
-                return (false, .none)
-            }
-        }
-
-        // Enforce auto-lock timeout before touching any unlocked session in the background.
-        if let timeoutCoordinator,
-           await timeoutCoordinator.evaluateBackgroundExpirationIfUnlocked() {
-            if case .unlocked = sessionModel.phase {
-                // Timeout enforcement did not leave unlocked state; do not drain.
-                hasDeferredBackgroundHandoffs = true
-                return (false, .none)
-            }
-        }
-
-        // Handle locked or signed-out state without unlocking or opening SQLite.
-        switch sessionModel.phase {
-        case .locked(let account):
-            let status = await refreshPendingAutoFillStatus(for: account.id, isAccountLocked: true)
-            if status == nil || status?.hasPendingEvents == true {
-                hasDeferredBackgroundHandoffs = true
-                return (false, .none)
-            }
-            hasDeferredBackgroundHandoffs = false
-            return (true, .none)
-
-        case .signedOut, .loading:
-            hasDeferredBackgroundHandoffs = false
-            return (true, .cancel)
-
-        case .unlocked(let account):
-            // Inspect non-sensitive inbox file counts before reopening SQLite.
-            let preStatus = await refreshPendingAutoFillStatus(for: account.id, isAccountLocked: false)
-
-            if let preStatus, !preStatus.hasPendingEvents {
-                hasDeferredBackgroundHandoffs = false
-                return (true, .periodic)
-            }
-
-            guard !handle.isExpired, !Task.isCancelled else {
-                hasDeferredBackgroundHandoffs = true
-                return (false, .soon(requiresNetwork: false))
-            }
-
-            if isDatabaseSuspended {
-                do {
-                    try await container.resumeFromBackground()
-                    isDatabaseSuspended = false
-                } catch {
-                    hasDeferredBackgroundHandoffs = true
-                    logger.error(
-                        "Failed to reopen SQLite for background inbox drain: \(LogRedaction.redact(error.localizedDescription), privacy: .public)"
-                    )
-                    return (false, .soon(requiresNetwork: false))
-                }
-            }
-
-            guard !handle.isExpired, !Task.isCancelled else {
-                hasDeferredBackgroundHandoffs = true
-                return (false, .soon(requiresNetwork: false))
-            }
-
-            let drainedCount: Int
-            do {
-                if let syncModel {
-                    drainedCount = try await syncModel.drainPasskeyHandoffs(
-                        accountID: account.id,
-                        queueSyncAfterImport: false
-                    )
-                } else {
-                    drainedCount = try await container.drainPasskeyHandoffs(accountID: account.id)
-                }
-            } catch {
-                hasDeferredBackgroundHandoffs = true
-                logger.error(
-                    "Background AutoFill handoff drain failed: \(LogRedaction.redact(error.localizedDescription), privacy: .public)"
-                )
-                return (false, .soon(requiresNetwork: false))
-            }
-
-            if drainedCount > 0 {
-                logger.notice("Drained \(drainedCount, privacy: .public) staged AutoFill handoff(s) in background.")
-            }
-
-            let postDrainStatus = await refreshPendingAutoFillStatus(for: account.id, isAccountLocked: false)
-
-            guard !handle.isExpired, !Task.isCancelled else {
-                hasDeferredBackgroundHandoffs = true
-                return (false, .soon(requiresNetwork: true))
-            }
-
-            if drainedCount > 0, let syncModel {
-                _ = await syncModel.syncIfNeeded(accountID: account.id, forceFullSync: false)
-            }
-
-            let finalStatus = await refreshPendingAutoFillStatus(for: account.id, isAccountLocked: false)
-            let stillHasStagedInbox = (finalStatus == nil) || (finalStatus?.hasPendingEvents ?? false)
-
-            if handle.isExpired || Task.isCancelled {
-                hasDeferredBackgroundHandoffs = true
-                return (false, .soon(requiresNetwork: true))
-            }
-
-            if stillHasStagedInbox {
-                hasDeferredBackgroundHandoffs = true
-                return (false, .soon(requiresNetwork: true))
-            }
-
-            hasDeferredBackgroundHandoffs = false
-            return (true, .periodic)
-        }
-    }
-
-    /// Reopens SQLite if suspended, evaluates monotonic elapsed background time against
-    /// `SettingsViewModel.autoLockPolicy` BEFORE lifting the privacy shield, and drains any
-    /// staged AutoFill passkey registrations.
-    func prepareForeground() async {
-        await bootstrapIfNeeded()
-
-        guard let container,
-              let sessionModel,
-              let settingsModel else {
-            if hasActiveScene {
-                foregroundReady = true
-            }
-            return
-        }
-
-        // 1. Reopen SQLite before any database read, lock check, or UI presentation.
-        if isDatabaseSuspended {
-            do {
-                try await container.resumeFromBackground()
-                isDatabaseSuspended = false
-                bootstrapError = nil
-                logger.notice("Reopened SQLite handle on foreground return.")
-            } catch {
-                logger.error(
-                    "Failed to reopen SQLite on foreground return: \(LogRedaction.redact(error.localizedDescription), privacy: .public)"
-                )
-                clearUnlockedViewModels()
-                await timeoutCoordinator?.evaluateBackgroundExpirationIfUnlocked()
-                bootstrapError = error.localizedDescription
-                if hasActiveScene {
-                    foregroundReady = true
-                }
-                return
-            }
-        }
-
-        // 2. Evaluate monotonic elapsed time and screen-lock events BEFORE lifting the privacy shield.
-        await timeoutCoordinator?.evaluateOnForegroundReturn()
-
-        // 3. Lift the privacy shield only if at least one scene is still active after lock evaluation.
-        guard hasActiveScene else {
-            return
-        }
-        foregroundReady = true
-
-        // 4. Drain staged AutoFill handoffs if unlocked (and queue sync), or publish non-sensitive
-        // pending-save counts if locked so the user knows to unlock to finish saving.
-        switch sessionModel.phase {
-        case .unlocked(let account):
-            await drainPasskeyHandoffsIfUnlocked(accountID: account.id, queueSyncAfterImport: true)
-        case .locked(let account):
-            _ = await refreshPendingAutoFillStatus(for: account.id, isAccountLocked: true)
-        case .signedOut, .loading:
-            hasDeferredBackgroundHandoffs = false
-        }
+        request.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
+        try? BGTaskScheduler.shared.submit(request)
     }
 
     // MARK: - Unlocked Session Housekeeping
 
-    /// Clears all decrypted/cached shared UI state across ViewModels and wipes any owned
-    /// clipboard secrets on lock, sign-out, or account switch.
     func clearUnlockedViewModels() {
         clipboard.clearIfOwned()
-        timeoutCoordinator?.clearAllDeadlines()
-        syncModel?.cancelAutoSync()
-        overviewStore?.clear()
         generatorModel?.clear()
         syncModel?.clear()
         settingsModel?.clearTransientSessionState()
-        hasDeferredBackgroundHandoffs = false
-
         HostContainerBootstrap.cleanupTemporaryStagingDirectories()
-
-        if let sessionModel, case .locked(let lockedAccount) = sessionModel.phase {
-            let lockedAccountID = lockedAccount.id
-            Task { @MainActor [weak self] in
-                _ = await self?.refreshPendingAutoFillStatus(
-                    for: lockedAccountID,
-                    isAccountLocked: true
-                )
-            }
-        }
     }
 
-    /// Refreshes non-sensitive AutoFill inbox file counts without decrypting or requiring unlock.
-    @discardableResult
-    func refreshPendingAutoFillStatus(
-        for accountID: String,
-        isAccountLocked: Bool
-    ) async -> PendingAutoFillHandoffStatus? {
-        await syncModel?.refreshPendingAutoFillHandoffs(
-            accountID: accountID,
-            isAccountLocked: isAccountLocked
-        )
-    }
-
-    /// Triggers a single best-effort vault sync whenever an unlocked session generation begins
-    /// (draining staged AutoFill handoffs before and after sync).
-    func autoSyncIfNeeded(for account: AccountInfo, generation: UUID) {
-        syncModel?.scheduleAutoSyncIfNeeded(
-            for: account,
-            generation: generation,
-            phaseProvider: { [weak self] in self?.sessionModel?.phase ?? .signedOut },
-            drainBeforeSync: true,
-            drainAfterSync: true
-        ) { [weak self] _ in
-            guard let self, let syncModel = self.syncModel else { return }
-            self.hasDeferredBackgroundHandoffs = syncModel.hasPendingAutoFillHandoffs
-        }
-    }
-
-    /// Best-effort drain of AutoFill-staged handoffs for an unlocked account, optionally queueing
-    /// a follow-up sync when items were imported.
-    func drainPasskeyHandoffsIfUnlocked(
-        accountID: String,
-        queueSyncAfterImport: Bool = true
-    ) async {
-        guard let sessionModel, let syncModel else { return }
-        let (count, failed) = await syncModel.drainAutoFillHandoffsIfUnlocked(
-            accountID: accountID,
-            phase: sessionModel.phase,
-            queueSyncAfterImport: queueSyncAfterImport
-        )
-        hasDeferredBackgroundHandoffs = failed || syncModel.hasPendingAutoFillHandoffs
-        if failed {
-            logger.error("AutoFill handoff drain failed.")
-        } else if count > 0 {
-            logger.notice("Drained \(count, privacy: .public) staged AutoFill handoff(s).")
-        }
-    }
-
-    /// Records monotonic user activity for the currently unlocked account and reschedules
-    /// the foreground auto-lock watchdog (throttled to avoid timer churn during continuous input).
     func recordUserActivity(force: Bool = false) {
-        timeoutCoordinator?.recordActivity(force: force)
-    }
-
-    private func handleProtectedDataWillBecomeUnavailable() {
-        guard let timeoutCoordinator,
-              let sessionModel,
-              let settingsModel,
-              case .unlocked = sessionModel.phase else {
-            return
-        }
-        guard settingsModel.shouldLock(for: .screenLock)
-            || settingsModel.shouldLock(for: .sleep) else {
-            return
-        }
-
-        let previous = lifecycleTask
-        lifecycleTask = Task { @MainActor [weak self] in
-            await previous?.value
-            guard self != nil else { return }
-            let token = BackgroundTaskToken()
-            token.begin(name: "OpenVault.ScreenLockTimeout")
-            defer { token.end() }
-            await timeoutCoordinator.handleDeviceProtectedDataUnavailable()
-        }
+        _ = force
+        timeoutCoordinator?.recordUserActivity()
     }
 
     // MARK: - Private Bootstrap Implementation
@@ -720,68 +303,34 @@ final class IOSCompositionRoot {
                     deviceIdentifierDefaultsKey: Self.deviceIdentifierDefaultsKey,
                     deviceType: DeviceMetadata.DeviceType.iOS,
                     deviceName: deviceName,
-                    applyCompleteFileProtection: true,
                     appGroupID: OpenVaultConstants.appGroupID,
                     sharedGroupSubdirectory: nil,
                     failWhenConfiguredAppGroupUnavailable: false
                 )
             )
 
-            self.container = bootstrapped.container
-            self.isDatabaseSuspended = false
+            let session = bootstrapped.session
+            let store = VaultStore(session: session)
+            let sessionModel = AppSessionViewModel(store: store)
+            let settingsModel = SettingsViewModel(store: store)
+            let syncModel = SyncStatusViewModel(store: store)
+            let generatorModel = GeneratorViewModel(session: session)
+            let timeout = SessionTimeoutCoordinator(store: store, settingsModel: settingsModel)
 
-            let dispatcher = VaultEventDispatcher(core: bootstrapped.container)
-            let session = AppSessionViewModel(core: bootstrapped.container, dispatcher: dispatcher)
-            let overview = VaultOverviewStore(core: bootstrapped.container, dispatcher: dispatcher)
-            let settings = SettingsViewModel(core: bootstrapped.container, dispatcher: dispatcher)
-            let sync = SyncStatusViewModel(core: bootstrapped.container, dispatcher: dispatcher)
-
-            self.eventDispatcher = dispatcher
-            self.sessionModel = session
-            self.overviewStore = overview
-            self.settingsModel = settings
-            self.generatorModel = GeneratorViewModel(core: bootstrapped.container)
-            self.syncModel = sync
-            let timeout = SessionTimeoutCoordinator(
-                sessionModel: session,
-                settingsModel: settings,
-                dispatcher: dispatcher,
-                mode: .deadlineSleep,
-                onBeforeTimeoutAction: { [weak self] in
-                    self?.clearUnlockedViewModels()
-                },
-                onDeferredSignOutRequested: { [weak self] _ in
-                    self?.isDatabaseSuspended == true
-                }
-            )
+            self.session = session
+            self.store = store
+            self.sessionModel = sessionModel
+            self.settingsModel = settingsModel
+            self.syncModel = syncModel
+            self.generatorModel = generatorModel
             self.timeoutCoordinator = timeout
+
             timeout.start()
-
-            self.eventSubscriptions = [
-                dispatcher.subscribe { [weak self] event in
-                    guard let self else { return }
-                    switch event {
-                    case .contentGenerationRotated:
-                        self.clearUnlockedViewModels()
-
-                    case .phaseChanged(let oldPhase, let newPhase):
-                        self.handleSessionPhaseChanged(from: oldPhase, to: newPhase)
-
-                    default:
-                        break
-                    }
-                }
-            ]
-
-            await session.start()
-            await settings.loadStatus(for: session.activeAccount)
-            switch session.phase {
-            case .locked(let account):
-                _ = await refreshPendingAutoFillStatus(for: account.id, isAccountLocked: true)
-            case .unlocked(let account):
-                _ = await refreshPendingAutoFillStatus(for: account.id, isAccountLocked: false)
-            case .signedOut, .loading:
-                break
+            await sessionModel.start()
+            if let active = sessionModel.activeAccount {
+                await settingsModel.loadStatus(for: active)
+            } else {
+                await settingsModel.loadFromCore()
             }
             self.bootstrapError = nil
             logger.notice("OpenVault iOS composition root initialized.")
@@ -791,120 +340,5 @@ final class IOSCompositionRoot {
             )
             self.bootstrapError = error.localizedDescription
         }
-    }
-
-    private func handleSessionPhaseChanged(from oldPhase: SessionPhase, to newPhase: SessionPhase) {
-        // Ignore same-account metadata refreshes (e.g. `lastSyncedAt` updated on sync).
-        if case (.unlocked(let oldAccount), .unlocked(let newAccount)) = (oldPhase, newPhase),
-           oldAccount.id == newAccount.id {
-            return
-        }
-
-        phaseTransitionTask?.cancel()
-        phaseTransitionTask = nil
-
-        switch newPhase {
-        case .unlocked(let account):
-            recordUserActivity(force: true)
-            if let dispatcher = eventDispatcher {
-                syncModel?.observe(accountID: account.id, via: dispatcher)
-            }
-            if let sessionModel {
-                autoSyncIfNeeded(for: account, generation: sessionModel.contentGeneration)
-            }
-            phaseTransitionTask = Task { @MainActor [weak self] in
-                await self?.settingsModel?.loadStatus(for: account)
-            }
-
-        case .locked(let account):
-            phaseTransitionTask = Task { @MainActor [weak self] in
-                _ = await self?.refreshPendingAutoFillStatus(
-                    for: account.id,
-                    isAccountLocked: true
-                )
-            }
-
-        case .signedOut, .loading:
-            break
-        }
-    }
-
-    private static func stagedInboxFilePresenceInSharedGroup() async -> HostContainerBootstrap.SharedInboxPresence {
-        await HostContainerBootstrap.stagedInboxEventPresence()
-    }
-}
-
-// MARK: - UIKit Background Task Helpers
-
-/// Thread-safe wrapper coordinating `BGProcessingTask` expiration cancellation and single-shot
-/// completion so `setTaskCompleted(success:)` is always called once after cleanup completes.
-private final class BackgroundTaskHandle: @unchecked Sendable {
-    private struct State {
-        var isExpired: Bool = false
-        var isCompleted: Bool = false
-        var workTask: Task<Void, Never>?
-    }
-
-    private let task: BGProcessingTask
-    private let state = OSAllocatedUnfairLock(initialState: State())
-
-    init(task: BGProcessingTask) {
-        self.task = task
-        task.expirationHandler = { [weak self] in
-            self?.handleExpiration()
-        }
-    }
-
-    var isExpired: Bool {
-        state.withLock { $0.isExpired }
-    }
-
-    func attachWorkTask(_ workTask: Task<Void, Never>) {
-        let shouldCancel = state.withLock { state -> Bool in
-            state.workTask = workTask
-            return state.isExpired
-        }
-        if shouldCancel {
-            workTask.cancel()
-        }
-    }
-
-    private func handleExpiration() {
-        let workToCancel = state.withLock { state -> Task<Void, Never>? in
-            state.isExpired = true
-            return state.workTask
-        }
-        workToCancel?.cancel()
-    }
-
-    func complete(success: Bool) {
-        let shouldComplete = state.withLock { state -> Bool in
-            guard !state.isCompleted else { return false }
-            state.isCompleted = true
-            state.workTask = nil
-            return true
-        }
-        guard shouldComplete else { return }
-        task.setTaskCompleted(success: success)
-    }
-}
-
-@MainActor
-private final class BackgroundTaskToken {
-    private var identifier: UIBackgroundTaskIdentifier = .invalid
-
-    func begin(name: String) {
-        identifier = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
-            Task { @MainActor in
-                self?.end()
-            }
-        }
-    }
-
-    func end() {
-        guard identifier != .invalid else { return }
-        let id = identifier
-        identifier = .invalid
-        UIApplication.shared.endBackgroundTask(id)
     }
 }

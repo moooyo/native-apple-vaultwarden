@@ -66,10 +66,10 @@ struct Phase2HomelabNetworkAndSignalRTests {
             baseConfiguration: StubURLProtocol.makeStubSessionConfiguration()
         )
         let auth = AuthMiddleware()
-        let lease = AccountSessionLease(accountID: "acct-homelab", sessionID: UUID(), generation: 1)
+        let lease = UInt64(1)
         await auth.installGrant(
             accountID: "acct-homelab",
-            lease: lease,
+            generation: lease,
             grant: AccessGrant(token: "real-bearer-token", expiresIn: 3600)
         )
 
@@ -80,26 +80,14 @@ struct Phase2HomelabNetworkAndSignalRTests {
         )
 
         // 1. GET /api/ciphers/{id}
-        let fetched = try await client.fetchCipher(id: "cipher-42", accountID: "acct-homelab", lease: lease)
+        let fetched = try await client.fetchCipher(id: "cipher-42", accountID: "acct-homelab", generation: lease)
         #expect(fetched.id == "cipher-42")
-
-        // 2. PUT /api/ciphers/{id}/collections
-        try await client.updateCipherCollections(
-            id: "cipher-42",
-            collectionIDs: ["col-a", "col-b"],
-            accountID: "acct-homelab",
-            lease: lease
-        )
 
         let recordedHeaders = capturedHeaders.withLock { $0 }
         let recordedRequests = capturedPaths.withLock { $0 }
-        #expect(recordedRequests.count == 2)
+        #expect(recordedRequests.count == 1)
         #expect(recordedRequests[0].method == "GET")
         #expect(recordedRequests[0].path == "/api/ciphers/cipher-42")
-        #expect(recordedRequests[1].method == "PUT")
-        #expect(recordedRequests[1].path == "/api/ciphers/cipher-42/collections")
-        #expect(recordedRequests[1].body.contains("col-a"))
-        #expect(recordedRequests[1].body.contains("col-b"))
 
         for headerMap in recordedHeaders {
             let folded = Dictionary(headerMap.map { ($0.key.lowercased(), $0.value) }, uniquingKeysWith: { a, _ in a })
@@ -107,8 +95,6 @@ struct Phase2HomelabNetworkAndSignalRTests {
             #expect(folded["x-homelab-proxy"] == "tailnet")
             #expect(folded["authorization"] == "Bearer real-bearer-token")
         }
-        let putFolded = Dictionary(recordedHeaders[1].map { ($0.key.lowercased(), $0.value) }, uniquingKeysWith: { a, _ in a })
-        #expect(putFolded["content-type"] == "application/json")
     }
 
     // MARK: - AuthMiddleware Caller Cancellation & Latest-Grant Return
@@ -117,10 +103,10 @@ struct Phase2HomelabNetworkAndSignalRTests {
     func authMiddlewareCallerCancellationDoesNotStallOrBreakOtherWaiters() async throws {
         let base = ContinuousClock.now
         let middleware = AuthMiddleware(now: { base.advanced(by: .seconds(95)) })
-        let lease = AccountSessionLease(accountID: "acct-cancel", sessionID: UUID(), generation: 1)
+        let lease = UInt64(1)
         await middleware.installGrant(
             accountID: "acct-cancel",
-            lease: lease,
+            generation: lease,
             grant: AccessGrant(token: "stale-tok", expiresIn: 100, now: base)
         )
 
@@ -138,7 +124,7 @@ struct Phase2HomelabNetworkAndSignalRTests {
         let caller1 = Task {
             try await middleware.validBearer(
                 accountID: "acct-cancel",
-                expectedLease: lease,
+                generation: lease,
                 refreshHandler: handler
             )
         }
@@ -147,7 +133,7 @@ struct Phase2HomelabNetworkAndSignalRTests {
         let caller2 = Task {
             try await middleware.validBearer(
                 accountID: "acct-cancel",
-                expectedLease: lease,
+                generation: lease,
                 refreshHandler: handler
             )
         }
@@ -178,10 +164,10 @@ struct Phase2HomelabNetworkAndSignalRTests {
     func authMiddlewareReturnsLatestInstalledGrantOnSameLease() async throws {
         let base = ContinuousClock.now
         let middleware = AuthMiddleware(now: { base.advanced(by: .seconds(95)) })
-        let lease = AccountSessionLease(accountID: "acct-latest", sessionID: UUID(), generation: 1)
+        let lease = UInt64(1)
         await middleware.installGrant(
             accountID: "acct-latest",
-            lease: lease,
+            generation: lease,
             grant: AccessGrant(token: "stale-tok", expiresIn: 100, now: base)
         )
 
@@ -191,7 +177,7 @@ struct Phase2HomelabNetworkAndSignalRTests {
         let waitingCaller = Task {
             try await middleware.validBearer(
                 accountID: "acct-latest",
-                expectedLease: lease,
+                generation: lease,
                 refreshHandler: { _, _ in
                     refreshStarted.continuation.yield()
                     for await _ in allowFinish.stream { break }
@@ -205,7 +191,7 @@ struct Phase2HomelabNetworkAndSignalRTests {
         // Concurrently install a newer token for the SAME lease while refresh is in flight.
         await middleware.installGrant(
             accountID: "acct-latest",
-            lease: lease,
+            generation: lease,
             grant: AccessGrant(token: "newer-installed-tok", expiresIn: 600, now: base.advanced(by: .seconds(95)))
         )
 

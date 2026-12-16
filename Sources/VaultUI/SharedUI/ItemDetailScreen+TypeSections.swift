@@ -1,15 +1,15 @@
 import SwiftUI
-import VaultCoreAPI
+import VaultCore
 import VaultPrimitives
 
 extension ItemDetailScreen {
     // MARK: - Login Sections
 
     @ViewBuilder
-    func loginSections(login: LoginDetailView, canViewPassword: Bool) -> some View {
+    func loginSections(login: PlaintextLogin) -> some View {
         let hasUsername = !(login.username?.isEmpty ?? true)
-        let hasPassword = login.hasPassword && canViewPassword
-        let hasTOTP = login.hasTOTP
+        let hasPassword = !(login.password?.isEmpty ?? true)
+        let hasTOTP = !(login.totp?.isEmpty ?? true)
         let hasPasskeys = !login.passkeys.isEmpty
         let hasURIs = !login.uris.isEmpty
         let hasCredentials = hasUsername || hasPassword || hasTOTP
@@ -95,7 +95,7 @@ extension ItemDetailScreen {
 
     @ViewBuilder
     private func loginCredentialRows(
-        login: LoginDetailView,
+        login: PlaintextLogin,
         hasUsername: Bool,
         hasPassword: Bool,
         hasTOTP: Bool
@@ -115,7 +115,7 @@ extension ItemDetailScreen {
             }
             secretRow(
                 label: Text("Password", bundle: .module),
-                placeholder: String(repeating: "•", count: max(8, min(login.passwordLength ?? 12, 24))),
+                placeholder: String(repeating: "•", count: max(8, min(login.password?.count ?? 12, 24))),
                 field: .password
             )
         }
@@ -134,7 +134,7 @@ extension ItemDetailScreen {
 
     @ViewBuilder
     private func loginLinkAndPasskeyRows(
-        login: LoginDetailView,
+        login: PlaintextLogin,
         hasURIs: Bool,
         hasPasskeys: Bool
     ) -> some View {
@@ -192,11 +192,9 @@ extension ItemDetailScreen {
         }
     }
 
-    private func passkeyRow(_ passkey: PasskeyPublicView) -> some View {
+    private func passkeyRow(_ passkey: PlaintextPasskey) -> some View {
         let fallbackLabel = passkey.userName ?? passkey.rpName ?? passkey.rpID ?? ""
-        let canDelete = (viewModel.cipher?.edit ?? false)
-            && (viewModel.cipher?.viewPassword ?? false)
-            && viewModel.cipher?.deletedDate == nil
+        let canDelete = viewModel.cipher?.deletedDate == nil
             && !(passkey.credentialID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
 
         return Group {
@@ -299,15 +297,15 @@ extension ItemDetailScreen {
 
     // MARK: - Card Section
 
-    func cardSection(card: CardDetailView, canViewPassword: Bool) -> some View {
+    func cardSection(card: PlaintextCard) -> some View {
         let holder = card.cardholderName?.isEmpty == false ? card.cardholderName : nil
         let brand = card.brand?.isEmpty == false ? card.brand : nil
-        let hasNumber = card.hasNumber
+        let hasNumber = !(card.number?.isEmpty ?? true)
         let expiration = [card.expMonth, card.expYear]
             .compactMap { $0?.isEmpty == false ? $0 : nil }
             .joined(separator: " / ")
         let hasExpiration = !expiration.isEmpty
-        let hasCode = card.hasCode && canViewPassword
+        let hasCode = !(card.code?.isEmpty ?? true)
 
         let hasAfterHolder = brand != nil || hasNumber || hasExpiration || hasCode
         let hasAfterBrand = hasNumber || hasExpiration || hasCode
@@ -353,7 +351,7 @@ extension ItemDetailScreen {
                 if hasNumber {
                     secretRow(
                         label: Text("Card Number", bundle: .module),
-                        placeholder: card.maskedNumber ?? "••••",
+                        placeholder: ItemDetailViewModel.maskedCardNumber(card.number) ?? "••••",
                         field: .cardNumber
                     )
                     if hasAfterNumber { Divider() }
@@ -383,7 +381,7 @@ extension ItemDetailScreen {
     // MARK: - Identity Sections
 
     @ViewBuilder
-    func identitySections(identity: IdentityDetailView) -> some View {
+    func identitySections(identity: PlaintextIdentity) -> some View {
         let fullName = [identity.title, identity.firstName, identity.middleName, identity.lastName]
             .compactMap { $0?.isEmpty == false ? $0 : nil }
             .joined(separator: " ")
@@ -462,20 +460,23 @@ extension ItemDetailScreen {
             }
         }
 
-        let hasIDFields = identity.hasSSN || identity.hasPassportNumber || identity.hasLicenseNumber
+        let hasSSN = !(identity.ssn?.isEmpty ?? true)
+        let hasPassport = !(identity.passportNumber?.isEmpty ?? true)
+        let hasLicense = !(identity.licenseNumber?.isEmpty ?? true)
+        let hasIDFields = hasSSN || hasPassport || hasLicense
 
         if hasIDFields {
             ConcentricRectangleCard {
                 VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
-                    if identity.hasSSN {
+                    if hasSSN {
                         secretRow(
                             label: Text("Social Security Number", bundle: .module),
                             placeholder: "•••-••-••••",
                             field: .identitySSN
                         )
                     }
-                    if identity.hasPassportNumber {
-                        if identity.hasSSN {
+                    if hasPassport {
+                        if hasSSN {
                             Divider()
                         }
                         secretRow(
@@ -484,8 +485,8 @@ extension ItemDetailScreen {
                             field: .identityPassportNumber
                         )
                     }
-                    if identity.hasLicenseNumber {
-                        if identity.hasSSN || identity.hasPassportNumber {
+                    if hasLicense {
+                        if hasSSN || hasPassport {
                             Divider()
                         }
                         secretRow(
@@ -501,7 +502,7 @@ extension ItemDetailScreen {
 
     // MARK: - SSH Key Section
 
-    func sshKeySection(sshKey: SSHKeyDetailView) -> some View {
+    func sshKeySection(sshKey: PlaintextSshKey) -> some View {
         ConcentricRectangleCard {
             VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
                 if let publicKey = sshKey.publicKey, !publicKey.isEmpty {
@@ -529,7 +530,7 @@ extension ItemDetailScreen {
                     )
                 }
 
-                if sshKey.hasPrivateKey {
+                if !(sshKey.privateKey?.isEmpty ?? true) {
                     if sshKey.publicKey?.isEmpty == false || sshKey.keyFingerprint?.isEmpty == false { Divider() }
                     secretRow(
                         label: Text("Private Key", bundle: .module),
@@ -629,7 +630,7 @@ extension ItemDetailScreen {
 
     // MARK: - Custom Fields, Attachments, History, Metadata
 
-    func customFieldsSection(fields: [FieldDetailView], canViewPassword: Bool) -> some View {
+    func customFieldsSection(fields: [PlaintextField]) -> some View {
         ConcentricRectangleCard {
             VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
                 Text("Custom Fields", bundle: .module)
@@ -637,7 +638,7 @@ extension ItemDetailScreen {
                     .foregroundStyle(.secondary)
                     .accessibilityAddTraits(.isHeader)
 
-                ForEach(Array(fields.enumerated()), id: \.element.index) { offset, field in
+                ForEach(Array(fields.enumerated()), id: \.offset) { offset, field in
                     if offset > 0 {
                         Divider()
                     }
@@ -645,8 +646,8 @@ extension ItemDetailScreen {
 
                     switch field.type {
                     case .hidden:
-                        if field.hasHiddenValue && canViewPassword {
-                            let kind = SecretFieldKind.customField(index: field.index)
+                        if !(field.value?.isEmpty ?? true) {
+                            let kind = SecretFieldKind.customField(index: offset)
                             secretRow(
                                 label: fieldName.isEmpty ? Text("Hidden Field", bundle: .module) : Text(verbatim: fieldName),
                                 placeholder: "••••••••",
@@ -662,7 +663,7 @@ extension ItemDetailScreen {
                             }
                         }
                     case .boolean:
-                        let fieldValue = field.plainValue ?? ""
+                        let fieldValue = field.value ?? ""
                         let isOn = fieldValue.lowercased() == "true"
                         LabeledContent {
                             Text(isOn ? "Yes" : "No", bundle: .module)
@@ -672,7 +673,7 @@ extension ItemDetailScreen {
                                 .foregroundStyle(.secondary)
                         }
                     case .text, .linked:
-                        let fieldValue = field.plainValue ?? ""
+                        let fieldValue = field.value ?? ""
                         CopyableFieldRow(
                             label: Text(fieldName),
                             value: fieldValue,
@@ -818,7 +819,7 @@ extension ItemDetailScreen {
         )
     }
 
-    func macItemInfoPopover(cipher: CipherDetailView) -> some View {
+    func macItemInfoPopover(cipher: PlaintextCipher) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(cipher.name)
                 .font(.system(size: 13, weight: .semibold))
@@ -833,7 +834,7 @@ extension ItemDetailScreen {
     }
 
     @ViewBuilder
-    private func itemInfoRows(cipher: CipherDetailView) -> some View {
+    private func itemInfoRows(cipher: PlaintextCipher) -> some View {
         LabeledContent {
             cipher.type.labelText
         } label: {

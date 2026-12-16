@@ -1,6 +1,6 @@
 import Foundation
 import Observation
-import VaultCoreAPI
+import VaultCore
 import VaultPrimitives
 
 /// Generator workspace mode.
@@ -61,17 +61,17 @@ public final class GeneratorViewModel {
     public private(set) var isLoadingHistory: Bool = false
     public var errorMessage: String?
 
-    @ObservationIgnored private let historyService: (any VaultToolsServicing)?
+    @ObservationIgnored private let session: VaultSession?
     @ObservationIgnored private let random: any RandomSource
     @ObservationIgnored private var lastPlusTag: String?
     @ObservationIgnored private var lastCatchAllLocalPart: String?
     @ObservationIgnored private var requestID: UInt64 = 0
 
     public init(
-        core: (any VaultToolsServicing)? = nil,
+        session: VaultSession? = nil,
         random: any RandomSource = SystemRandomSource()
     ) {
-        self.historyService = core
+        self.session = session
         self.random = random
     }
 
@@ -217,15 +217,15 @@ public final class GeneratorViewModel {
         }
     }
 
-    /// Loads encrypted generator history for `accountID`.
-    public func loadHistory(accountID: String) async {
-        guard let historyService else { return }
+    /// Loads local generator history for the active unlocked account.
+    public func loadHistory() async {
+        guard let session else { return }
         requestID &+= 1
         let currentRequestID = requestID
         isLoadingHistory = true
         errorMessage = nil
         do {
-            let loaded = try await historyService.generatorHistory(accountID: accountID)
+            let loaded = try await session.generatorHistory()
             guard currentRequestID == requestID else { return }
             history = loaded
             isLoadingHistory = false
@@ -236,22 +236,18 @@ public final class GeneratorViewModel {
         }
     }
 
-    /// Persists the current `generatedValue` (when non-empty) into encrypted generator history.
-    public func recordCurrentSecret(accountID: String) async {
+    public func recordCurrentSecret() async {
         guard !generatedValue.isEmpty else { return }
-        await recordSecret(generatedValue, accountID: accountID)
+        await recordSecret(generatedValue)
     }
 
-    /// Persists `value` into encrypted generator history and refreshes `history`.
-    public func recordSecret(_ value: String, accountID: String) async {
-        guard let historyService, !value.isEmpty else { return }
+    public func recordSecret(_ value: String) async {
+        guard let session, !value.isEmpty else { return }
         requestID &+= 1
         let currentRequestID = requestID
         errorMessage = nil
         do {
-            try await historyService.recordGeneratedSecret(accountID: accountID, value: value)
-            guard currentRequestID == requestID else { return }
-            let loaded = try await historyService.generatorHistory(accountID: accountID)
+            let loaded = try await session.recordGeneratedPassword(value)
             guard currentRequestID == requestID else { return }
             history = loaded
         } catch {
@@ -260,17 +256,16 @@ public final class GeneratorViewModel {
         }
     }
 
-    /// Clears all persisted generator history entries for `accountID`.
-    public func clearHistory(accountID: String) async {
+    public func clearHistory() async {
         requestID &+= 1
         let currentRequestID = requestID
-        guard let historyService else {
+        guard let session else {
             history = []
             return
         }
         errorMessage = nil
         do {
-            try await historyService.clearGeneratorHistory(accountID: accountID)
+            try await session.clearGeneratorHistory()
             guard currentRequestID == requestID else { return }
             history = []
         } catch {

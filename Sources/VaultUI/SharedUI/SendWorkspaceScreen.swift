@@ -1,5 +1,5 @@
 import SwiftUI
-import VaultCoreAPI
+import VaultCore
 import VaultPrimitives
 
 /// Bitwarden Send workspace supporting All/Text/File filtering, search, creation/editing
@@ -25,7 +25,7 @@ public struct SendWorkspaceScreen: View {
     @State private var availableWidth: CGFloat = 0
     @State private var isPresentingCreateSheet = false
     @State private var lastHandledCreateTrigger: Int = 0
-    @State private var editingDraft: SendEditDraft?
+    @State private var editingDraft: PlaintextSend?
     @State private var lifecycleEpoch: UInt64 = 0
     @State private var pendingDeleteSend: SendSummary?
     @State private var copiedSendID: String?
@@ -102,7 +102,6 @@ public struct SendWorkspaceScreen: View {
                             onRevealSecret: { field in
                                 Task {
                                     _ = try? await viewModel.revealSecret(
-                                        accountID: accountID,
                                         sendID: activeSend.id,
                                         field: field
                                     )
@@ -120,7 +119,6 @@ public struct SendWorkspaceScreen: View {
                             onRemovePassword: {
                                 Task {
                                     if let updated = try? await viewModel.removePassword(
-                                        accountID: accountID,
                                         sendID: activeSend.id
                                     ) {
                                         activeSplitSendID = updated.id
@@ -184,7 +182,7 @@ public struct SendWorkspaceScreen: View {
             }
         }
         .task(id: accountID) {
-            await viewModel.load(accountID: accountID)
+            await viewModel.load()
             if activeSplitSendID == nil {
                 activeSplitSendID = viewModel.filteredSends.first?.id
             }
@@ -192,7 +190,7 @@ public struct SendWorkspaceScreen: View {
         .task(id: activeInspectedSendID) {
             viewModel.hideAllSecrets()
             guard let sendID = activeInspectedSendID else { return }
-            await viewModel.loadDetail(accountID: accountID, sendID: sendID)
+            await viewModel.loadDetail(sendID: sendID)
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active {
@@ -275,7 +273,6 @@ public struct SendWorkspaceScreen: View {
                 onRevealSecret: { field in
                     Task {
                         _ = try? await viewModel.revealSecret(
-                            accountID: accountID,
                             sendID: latestSummary.id,
                             field: field
                         )
@@ -295,7 +292,6 @@ public struct SendWorkspaceScreen: View {
                 onRemovePassword: {
                     Task {
                         if let updated = try? await viewModel.removePassword(
-                            accountID: accountID,
                             sendID: latestSummary.id
                         ) {
                             selectedSend = updated
@@ -340,7 +336,7 @@ public struct SendWorkspaceScreen: View {
                 if let send = pendingDeleteSend {
                     pendingDeleteSend = nil
                     Task {
-                        _ = try? await viewModel.deleteSend(accountID: accountID, sendID: send.id)
+                        _ = try? await viewModel.deleteSend(sendID: send.id)
                     }
                 }
             } label: {
@@ -348,12 +344,7 @@ public struct SendWorkspaceScreen: View {
             }
         } message: {
             if let send = pendingDeleteSend {
-                switch send.publicationState {
-                case .publishUncertain:
-                    Text("Permanently delete \"\(send.name)\"? Upload confirmation is still pending; deleting will remove it from the server if created.", bundle: .module)
-                case .published:
-                    Text("Permanently delete \"\(send.name)\"? Once confirmed by the server, anyone with the link will lose access.", bundle: .module)
-                }
+                Text("Permanently delete \"\(send.name)\"? Anyone with the link will lose access.", bundle: .module)
             }
         }
     }
@@ -365,7 +356,6 @@ public struct SendWorkspaceScreen: View {
         let capturedAccountID = accountID
         Task {
             guard let secret = try? await viewModel.fetchSecretForCopy(
-                accountID: capturedAccountID,
                 sendID: sendID,
                 field: field
             ) else {
@@ -388,7 +378,7 @@ public struct SendWorkspaceScreen: View {
         let capturedEpoch = lifecycleEpoch
         let capturedAccountID = accountID
         Task {
-            if let draft = try? await viewModel.loadEditDraft(accountID: capturedAccountID, sendID: sendID) {
+            if let draft = try? await viewModel.loadEditDraft(sendID: sendID) {
                 guard lifecycleEpoch == capturedEpoch,
                       scenePhase == .active,
                       accountID == capturedAccountID else {
@@ -463,7 +453,7 @@ public struct SendWorkspaceScreen: View {
                     if let error = viewModel.errorMessage {
                         VStack(spacing: VaultTokens.Spacing.lg) {
                             ErrorBannerView(message: error) {
-                                Task { await viewModel.load(accountID: accountID) }
+                                Task { await viewModel.load() }
                             }
                             .frame(maxWidth: 440)
                         }
@@ -494,7 +484,7 @@ public struct SendWorkspaceScreen: View {
                         if let error = viewModel.errorMessage {
                             Section {
                                 ErrorBannerView(message: error) {
-                                    Task { await viewModel.load(accountID: accountID) }
+                                    Task { await viewModel.load() }
                                 }
                             }
                         }
@@ -559,7 +549,7 @@ public struct SendWorkspaceScreen: View {
         if let error = viewModel.errorMessage {
             Section {
                 ErrorBannerView(message: error) {
-                    Task { await viewModel.load(accountID: accountID) }
+                    Task { await viewModel.load() }
                 }
             }
         }
@@ -683,9 +673,9 @@ public struct SendWorkspaceScreen: View {
     private func sendRow(_ send: SendSummary) -> some View {
         let canShare = viewModel.canShare(send)
         let isExpired = send.expirationDate.map { $0 <= Date() } ?? false
-        let isUnavailable = isExpired || send.disabled || !send.publicationState.allowsSharing
+        let isUnavailable = isExpired || send.disabled
         let isAccessibility = dynamicTypeSize.isAccessibilitySize
-        let hasPills = send.hasPassword || send.disabled || isExpired || send.publicationState != .published
+        let hasPills = send.hasPassword || send.disabled || isExpired
         #if os(macOS)
         let isSelectedAccentRow = usesSplitLayout && activeSplitSendID == send.id && controlActiveState == .key
         #else
@@ -764,13 +754,6 @@ public struct SendWorkspaceScreen: View {
                             text: Text("Expired", bundle: .module),
                             systemImage: "clock.badge.exclamationmark",
                             tint: expiredPillTint
-                        )
-                    }
-                    if let badge = Self.publicationPill(for: send.publicationState) {
-                        StatusPillBadge(
-                            text: Text(badge.title, bundle: .module),
-                            systemImage: badge.symbol,
-                            tint: isSelectedAccentRow ? onAccent : badge.tint
                         )
                     }
                 }
@@ -895,7 +878,7 @@ public struct SendWorkspaceScreen: View {
             if send.hasPassword {
                 Button {
                     Task {
-                        _ = try? await viewModel.removePassword(accountID: accountID, sendID: send.id)
+                        _ = try? await viewModel.removePassword(sendID: send.id)
                     }
                 } label: {
                     Label {
@@ -917,17 +900,6 @@ public struct SendWorkspaceScreen: View {
                     Image(systemName: "trash")
                 }
             }
-        }
-    }
-
-    private static func publicationPill(
-        for state: SendPublicationState
-    ) -> (title: LocalizedStringKey, symbol: String, tint: Color)? {
-        switch state {
-        case .published:
-            return nil
-        case .publishUncertain:
-            return ("Unconfirmed", "exclamationmark.icloud", VaultTokens.Colors.fair)
         }
     }
 }

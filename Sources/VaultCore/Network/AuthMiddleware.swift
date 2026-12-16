@@ -7,7 +7,6 @@ public struct AccessGrant: Sendable, Equatable {
     public let expiresAt: ContinuousClock.Instant
     public let renewAt: ContinuousClock.Instant
 
-    /// Initializes an `AccessGrant` with explicit expiration and renewal instants.
     public init(
         token: String,
         expiresAt: ContinuousClock.Instant,
@@ -18,8 +17,6 @@ public struct AccessGrant: Sendable, Equatable {
         self.renewAt = renewAt
     }
 
-    /// Initializes an `AccessGrant` from a token lifetime in seconds, computing a proactive
-    /// renewal margin of `min(30s, lifetime / 10)`.
     public init(
         token: String,
         expiresIn: TimeInterval,
@@ -32,12 +29,10 @@ public struct AccessGrant: Sendable, Equatable {
         self.renewAt = now.advanced(by: .seconds(max(0, lifetime - margin)))
     }
 
-    /// Returns `true` when the grant has reached or passed its expiration instant.
     public func isExpired(at now: ContinuousClock.Instant = .now) -> Bool {
         now >= expiresAt
     }
 
-    /// Returns `true` when the grant has reached or passed its proactive renewal instant.
     public func needsRenewal(at now: ContinuousClock.Instant = .now) -> Bool {
         now >= renewAt
     }
@@ -46,13 +41,11 @@ public struct AccessGrant: Sendable, Equatable {
 /// Async closure invoked by `AuthMiddleware` to obtain a fresh `AccessGrant` for an account.
 public typealias TokenRefreshHandler = @Sendable (
     _ accountID: String,
-    _ lease: AccountSessionLease
+    _ generation: UInt64
 ) async throws -> AccessGrant
 
-/// Multi-account authentication middleware providing:
-/// - ABA session-lease fencing across logout/re-login boundaries,
-/// - Single-flight proactive token refresh coalescing concurrent callers, and
-/// - Centralized authenticated execution with single-flight 401 retry.
+/// Authentication middleware providing generation fencing across lock/switch/logout boundaries,
+/// single-flight proactive token refresh coalescing concurrent callers, and single-flight 401 retry.
 public actor AuthMiddleware {
     private struct InFlightRefresh {
         let id: UUID
@@ -61,7 +54,7 @@ public actor AuthMiddleware {
     }
 
     private struct AccountAuthState {
-        var lease: AccountSessionLease
+        var generation: UInt64
         var grant: AccessGrant?
         var inFlightRefresh: InFlightRefresh?
     }
@@ -85,19 +78,15 @@ public actor AuthMiddleware {
         }
     }
 
-    /// Registers a session lease for `accountID` without an initial access grant,
-    /// allowing the next authenticated call to fetch a grant via the refresh handler.
-    ///
-    /// Idempotent when `accountID` already holds a matching lease so an active grant
-    /// or single-flight refresh is never clobbered or orphaned.
-    public func registerLease(accountID: String, lease: AccountSessionLease) {
-        guard lease.accountID == accountID else { return }
+    /// Registers a session generation for `accountID` without an initial grant.
+    /// Idempotent when `accountID` already holds the same generation.
+    public func registerSession(accountID: String, generation: UInt64) {
         if let existing = grants[accountID] {
-            if existing.lease.matches(lease) {
+            if existing.generation == generation {
                 return
             }
             let oldInFlight = existing.inFlightRefresh
-            grants[accountID] = AccountAuthState(lease: lease, grant: nil, inFlightRefresh: nil)
+            grants[accountID] = AccountAuthState(generation: generation, grant: nil, inFlightRefresh: nil)
             if let oldInFlight {
                 oldInFlight.task.cancel()
                 for continuation in oldInFlight.waiters.values {
@@ -106,25 +95,21 @@ public actor AuthMiddleware {
             }
             return
         }
-        grants[accountID] = AccountAuthState(lease: lease, grant: nil, inFlightRefresh: nil)
+        grants[accountID] = AccountAuthState(generation: generation, grant: nil, inFlightRefresh: nil)
     }
 
-    /// Installs an access grant bound to a specific account session lease.
-    ///
-    /// If a single-flight refresh is in flight for the same lease, waiters receive the newly
-    /// installed grant; if the lease rotated, stale waiters fail with `.accessTokenUnavailable`.
+    /// Installs an access grant bound to `generation`.
     public func installGrant(
         accountID: String,
-        lease: AccountSessionLease,
+        generation: UInt64,
         grant: AccessGrant
     ) {
-        guard lease.accountID == accountID else { return }
         let existing = grants[accountID]
-        let sameLease = existing?.lease.matches(lease) ?? false
+        let sameGeneration = existing?.generation == generation
         let oldInFlight = existing?.inFlightRefresh
 
         grants[accountID] = AccountAuthState(
-            lease: lease,
+            generation: generation,
             grant: grant,
             inFlightRefresh: nil
         )
@@ -132,7 +117,7 @@ public actor AuthMiddleware {
         if let oldInFlight {
             oldInFlight.task.cancel()
             for continuation in oldInFlight.waiters.values {
-                if sameLease {
+                if sameGeneration {
                     continuation.resume(returning: grant)
                 } else {
                     continuation.resume(throwing: NetworkingError.accessTokenUnavailable)
@@ -141,7 +126,6 @@ public actor AuthMiddleware {
         }
     }
 
-    /// Revokes the active grant and cancels any in-flight refresh for `accountID`.
     public func revoke(accountID: String) {
         if let existing = grants.removeValue(forKey: accountID),
            let active = existing.inFlightRefresh {
@@ -152,7 +136,6 @@ public actor AuthMiddleware {
         }
     }
 
-    /// Revokes all active grants and cancels every in-flight refresh across all accounts.
     public func revokeAll() {
         let existing = grants
         grants.removeAll()
@@ -166,28 +149,19 @@ public actor AuthMiddleware {
         }
     }
 
-    /// Returns the currently registered session lease for `accountID`, if any.
-    public func currentLease(accountID: String) -> AccountSessionLease? {
-        grants[accountID]?.lease
+    public func currentGeneration(accountID: String) -> UInt64? {
+        grants[accountID]?.generation
     }
 
-    /// Returns a valid bearer token for `accountID`, performing a single-flight proactive
-    /// refresh if the grant is missing, past `renewAt`, or `forceRefresh` is `true`.
-    ///
-    /// Enforces ABA session-lease matching both before and after any async refresh suspension
-    /// so a revoked or rotated session can never install a stale token, and propagates caller
-    /// cancellation immediately without stalling on an in-flight network refresh.
     public func validBearer(
         accountID: String,
-        expectedLease: AccountSessionLease,
+        generation: UInt64,
         forceRefresh: Bool = false,
         refreshHandler: @escaping TokenRefreshHandler
     ) async throws -> String {
         try Task.checkCancellation()
 
-        guard expectedLease.accountID == accountID,
-              var state = grants[accountID],
-              state.lease.matches(expectedLease) else {
+        guard var state = grants[accountID], state.generation == generation else {
             throw NetworkingError.accessTokenUnavailable
         }
 
@@ -205,18 +179,18 @@ public actor AuthMiddleware {
             let newID = UUID()
             let task = Task<Void, Never> { [weak self] in
                 do {
-                    let grant = try await refreshHandler(accountID, expectedLease)
+                    let grant = try await refreshHandler(accountID, generation)
                     await self?.completeRefresh(
                         accountID: accountID,
                         refreshID: newID,
-                        expectedLease: expectedLease,
+                        expectedGeneration: generation,
                         result: .success(grant)
                     )
                 } catch {
                     await self?.completeRefresh(
                         accountID: accountID,
                         refreshID: newID,
-                        expectedLease: expectedLease,
+                        expectedGeneration: generation,
                         result: .failure(error)
                     )
                 }
@@ -234,7 +208,7 @@ public actor AuthMiddleware {
                 self.attachWaiter(
                     accountID: accountID,
                     refreshID: refreshID,
-                    expectedLease: expectedLease,
+                    expectedGeneration: generation,
                     waiterID: waiterID,
                     continuation: continuation
                 )
@@ -249,20 +223,16 @@ public actor AuthMiddleware {
             }
         }
 
-        // Post-await ABA lease check: reject stale refresh if account was revoked or rotated,
-        // and prefer any newer grant concurrently installed for the same lease.
-        guard let current = grants[accountID],
-              current.lease.matches(expectedLease) else {
+        guard let current = grants[accountID], current.generation == generation else {
             throw NetworkingError.accessTokenUnavailable
         }
-
         return current.grant?.token ?? refreshedGrant.token
     }
 
     private func attachWaiter(
         accountID: String,
         refreshID: UUID,
-        expectedLease: AccountSessionLease,
+        expectedGeneration: UInt64,
         waiterID: UUID,
         continuation: CheckedContinuation<AccessGrant, Error>
     ) {
@@ -272,8 +242,7 @@ public actor AuthMiddleware {
             return
         }
 
-        guard var current = grants[accountID],
-              current.lease.matches(expectedLease) else {
+        guard var current = grants[accountID], current.generation == expectedGeneration else {
             continuation.resume(throwing: NetworkingError.accessTokenUnavailable)
             return
         }
@@ -307,20 +276,17 @@ public actor AuthMiddleware {
             return
         }
 
-        // Keep `active.task` running even when the last waiter cancels: Vaultwarden rotates
-        // single-use refresh tokens on the server, so cancelling an in-flight refresh mid-flight
-        // can discard the rotated token before persistence and permanently brick the session.
-        // Only explicit `revoke`/`revokeAll` or lease rotation cancels `active.task`.
+        // Keep `active.task` running even when the last waiter cancels so rotated single-use
+        // Vaultwarden refresh tokens are persisted cleanly instead of bricking the session.
         current.inFlightRefresh = active
         grants[accountID] = current
-
         continuation.resume(throwing: CancellationError())
     }
 
     private func completeRefresh(
         accountID: String,
         refreshID: UUID,
-        expectedLease: AccountSessionLease,
+        expectedGeneration: UInt64,
         result: Result<AccessGrant, Error>
     ) {
         guard var current = grants[accountID],
@@ -333,7 +299,7 @@ public actor AuthMiddleware {
 
         switch result {
         case .success(let refreshedGrant):
-            guard current.lease.matches(expectedLease) else {
+            guard current.generation == expectedGeneration else {
                 grants[accountID] = current
                 for continuation in active.waiters.values {
                     continuation.resume(throwing: NetworkingError.accessTokenUnavailable)
@@ -355,21 +321,16 @@ public actor AuthMiddleware {
         }
     }
 
-    /// Executes an authenticated operation with automatic proactive bearer refresh and
-    /// optional single-flight 401 retry.
-    ///
-    /// Non-idempotent requests (such as cipher creation) pass `allowRetryOn401: false`
-    /// while still benefiting from pre-flight proactive refresh.
     public func executeAuthenticated<T: Sendable>(
         accountID: String,
-        expectedLease: AccountSessionLease,
+        generation: UInt64,
         allowRetryOn401: Bool = true,
         refreshHandler: @escaping TokenRefreshHandler,
         operation: @Sendable (_ bearerToken: String) async throws -> T
     ) async throws -> T {
         let bearer = try await validBearer(
             accountID: accountID,
-            expectedLease: expectedLease,
+            generation: generation,
             forceRefresh: false,
             refreshHandler: refreshHandler
         )
@@ -381,14 +342,10 @@ public actor AuthMiddleware {
                 throw error
             }
 
-            // Re-verify lease before attempting 401 recovery.
-            guard let state = grants[accountID],
-                  state.lease.matches(expectedLease) else {
+            guard let state = grants[accountID], state.generation == generation else {
                 throw NetworkingError.accessTokenUnavailable
             }
 
-            // If a sibling concurrent request already refreshed to a newer valid token,
-            // reuse it without triggering a redundant second refresh.
             let nextBearer: String
             let now = nowProvider()
             if let currentGrant = state.grant,
@@ -398,7 +355,7 @@ public actor AuthMiddleware {
             } else {
                 nextBearer = try await validBearer(
                     accountID: accountID,
-                    expectedLease: expectedLease,
+                    generation: generation,
                     forceRefresh: true,
                     refreshHandler: refreshHandler
                 )

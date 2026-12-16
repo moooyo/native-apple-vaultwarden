@@ -1,0 +1,460 @@
+import Foundation
+import VaultAutoFillEngine
+import VaultPrimitives
+
+/// Configuration for `VaultSession`.
+public struct VaultSessionConfiguration: Sendable {
+    public let deviceMetadata: DeviceMetadata
+    public let sshAgentSocketPath: String
+    public let allowLoopbackHTTPPort: Int?
+    public let maximumSendFileBytes: Int
+    public let urlSessionConfiguration: URLSessionConfiguration?
+    public let enableAutomaticBackgroundSync: Bool
+
+    public init(
+        deviceMetadata: DeviceMetadata = DeviceMetadata(
+            type: DeviceMetadata.DeviceType.macOSDesktop,
+            identifier: UUID().uuidString.lowercased(),
+            name: "OpenVault"
+        ),
+        sshAgentSocketPath: String = Self.defaultSSHAgentSocketPath(),
+        allowLoopbackHTTPPort: Int? = nil,
+        maximumSendFileBytes: Int = 100 * 1_024 * 1_024,
+        urlSessionConfiguration: URLSessionConfiguration? = nil,
+        enableAutomaticBackgroundSync: Bool = true
+    ) {
+        self.deviceMetadata = deviceMetadata
+        self.sshAgentSocketPath = sshAgentSocketPath
+        self.allowLoopbackHTTPPort = allowLoopbackHTTPPort
+        self.maximumSendFileBytes = maximumSendFileBytes
+        self.urlSessionConfiguration = urlSessionConfiguration
+        self.enableAutomaticBackgroundSync = enableAutomaticBackgroundSync
+    }
+
+    public static func defaultSSHAgentSocketPath() -> String {
+        let appSupport = (try? FileManager.default.url(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: false
+        )) ?? FileManager.default.temporaryDirectory
+        return appSupport
+            .appendingPathComponent("OpenVault", isDirectory: true)
+            .appendingPathComponent("ssh-agent.sock", isDirectory: false)
+            .path
+    }
+}
+
+/// Single-active personal vault domain actor.
+///
+/// Architectural invariants:
+/// - Multi-account storage (`accounts.json` + per-account `vault-cache.json` & `local-state.json`),
+///   strictly **single-active unlocked session** in memory at any moment.
+/// - Switching accounts or locking atomically increments `generation`, erases `UserKey` from
+///   `VaultKeyring`, clears all in-memory summaries/search docs/Send caches, and cancels any
+///   in-flight background sync or token refresh.
+/// - Zero SQLite3, zero `AccountSessionLease` ABA matrices, zero organization/collection RBAC.
+public actor VaultSession {
+    public let fileStore: VaultFileStore
+    public let keyring: VaultKeyring
+    public let keychain: KeychainBridge
+    public let sessionTokenStore: any SessionTokenStoring
+    public let autoFillAccessState: AutoFillAccessStateStore?
+    public let snapshotStore: AutoFillSnapshotStore?
+    public let eventInbox: AutoFillEventInbox?
+    public let identityPublisher: any CredentialIdentityPublishing
+    public let configuration: VaultSessionConfiguration
+
+    let computePool = NonCooperativeWorkerPool.shared
+    let authMiddleware = AuthMiddleware()
+    let syncService: VaultSyncService
+    let sshController: SSHAgentController
+
+    // Single-active session state
+    var activeAccountID: String?
+    var unlockedAccountID: String?
+    var generation: UInt64 = 0
+
+    // In-memory decrypted projections for the currently unlocked account ONLY
+    var cachedSummaries: [CipherSummary] = []
+    var cachedSearchDocs: [String: SearchDocumentCipher] = [:]
+    var cachedFolders: [FolderSummary] = []
+    var cachedRecentUse: [String: Date] = [:]
+    var cachedSends: [String: SendResponse] = [:]
+    var lastSyncErrorMessage: String?
+
+    private var apiClients: [String: BitwardenAPIClient] = [:]
+    private var eventContinuations: [UUID: AsyncStream<VaultEvent>.Continuation] = [:]
+    private var backgroundSyncTask: Task<Void, Never>?
+
+    public init(
+        fileStore: VaultFileStore,
+        keyring: VaultKeyring = VaultKeyring(),
+        keychain: KeychainBridge,
+        sessionTokenStore: any SessionTokenStoring,
+        autoFillAccessState: AutoFillAccessStateStore? = nil,
+        snapshotStore: AutoFillSnapshotStore? = nil,
+        eventInbox: AutoFillEventInbox? = nil,
+        identityPublisher: any CredentialIdentityPublishing = NoopCredentialIdentityPublisher(),
+        sshApprovalPrompter: any SSHApprovalPrompter = DenyAllSSHApprovalPrompter(),
+        configuration: VaultSessionConfiguration = VaultSessionConfiguration()
+    ) {
+        self.fileStore = fileStore
+        self.keyring = keyring
+        self.keychain = keychain
+        self.sessionTokenStore = sessionTokenStore
+        self.autoFillAccessState = autoFillAccessState
+        self.snapshotStore = snapshotStore
+        self.eventInbox = eventInbox
+        self.identityPublisher = identityPublisher
+        self.configuration = configuration
+        self.syncService = VaultSyncService(fileStore: fileStore)
+        self.sshController = SSHAgentController(
+            fileStore: fileStore,
+            keyring: keyring,
+            prompter: sshApprovalPrompter,
+            socketPath: configuration.sshAgentSocketPath
+        )
+    }
+
+    deinit {
+        backgroundSyncTask?.cancel()
+        for client in apiClients.values {
+            client.invalidateAndCancel()
+        }
+        for continuation in eventContinuations.values {
+            continuation.finish()
+        }
+    }
+
+    // MARK: - Event Stream
+
+    public func events() -> AsyncStream<VaultEvent> {
+        let id = UUID()
+        let (stream, continuation) = AsyncStream<VaultEvent>.makeStream()
+        eventContinuations[id] = continuation
+        continuation.onTermination = { [weak self] _ in
+            Task { [weak self] in
+                await self?.removeEventSubscriber(id: id)
+            }
+        }
+        return stream
+    }
+
+    private func removeEventSubscriber(id: UUID) {
+        eventContinuations.removeValue(forKey: id)
+    }
+
+    func emit(_ event: VaultEvent) {
+        for continuation in eventContinuations.values {
+            continuation.yield(event)
+        }
+    }
+
+    // MARK: - Active Account & Session Inspection
+
+    public func loadInitialState() async throws -> [AccountInfo] {
+        activeAccountID = try await fileStore.activeAccountID()
+        return try await accounts()
+    }
+
+    public func currentActiveAccountID() async -> String? {
+        if let activeAccountID {
+            return activeAccountID
+        }
+        let persisted = try? await fileStore.activeAccountID()
+        activeAccountID = persisted
+        return persisted
+    }
+
+    public func isUnlocked(accountID: String? = nil) -> Bool {
+        guard let unlocked = unlockedAccountID else { return false }
+        if let accountID {
+            return unlocked == accountID
+        }
+        return true
+    }
+
+    public func accounts() async throws -> [AccountInfo] {
+        let stored = try await fileStore.accounts()
+        let currentActive = try await fileStore.activeAccountID()
+        if activeAccountID == nil {
+            activeAccountID = currentActive
+        }
+        var results: [AccountInfo] = []
+        results.reserveCapacity(stored.count)
+        for account in stored {
+            results.append(await buildAccountInfo(for: account, activeID: currentActive))
+        }
+        return results
+    }
+
+    public func activeAccount() async throws -> AccountInfo? {
+        guard let id = await currentActiveAccountID(),
+              let stored = try await fileStore.account(id: id) else {
+            return nil
+        }
+        return await buildAccountInfo(for: stored, activeID: id)
+    }
+
+    /// Switches the active account. Enforces single-active session semantics by locking any
+    /// previously unlocked account first.
+    @discardableResult
+    public func switchActiveAccount(to accountID: String) async throws -> AccountInfo {
+        guard let target = try await fileStore.account(id: accountID) else {
+            throw VaultCoreError.accountNotFound
+        }
+        if unlockedAccountID != nil && unlockedAccountID != accountID {
+            await lockAll()
+        }
+        try await fileStore.setActiveAccount(id: accountID)
+        activeAccountID = accountID
+        emit(.sessionChanged)
+        return await buildAccountInfo(for: target, activeID: accountID)
+    }
+
+    // MARK: - Policy (`preferences.json`)
+
+    public func policy() async -> CorePolicySnapshot {
+        (try? await fileStore.loadPolicy()) ?? CorePolicySnapshot()
+    }
+
+    @discardableResult
+    public func updatePolicy(_ patch: CorePolicyPatch) async throws -> CorePolicySnapshot {
+        var current = await policy()
+        if let v = patch.autoLockMinutes { current.autoLockMinutes = max(0, v) }
+        if let v = patch.lockOnSleep { current.lockOnSleep = v }
+        if let v = patch.lockOnScreenLock { current.lockOnScreenLock = v }
+        if let v = patch.clipboardClearSeconds { current.clipboardClearSeconds = max(0, v) }
+        if let v = patch.appearanceMode { current.appearanceMode = v }
+        if let v = patch.syncIntervalSeconds { current.syncIntervalSeconds = max(30, v) }
+        if let v = patch.sshAgentEnabled { current.sshAgentEnabled = v }
+        if let v = patch.sshApprovalPolicy { current.sshApprovalPolicy = v }
+
+        try await fileStore.savePolicy(current)
+        emit(.policyChanged(current))
+        if unlockedAccountID != nil {
+            restartBackgroundSyncLoop()
+        }
+        return current
+    }
+
+    // MARK: - SSH Agent Control
+
+    public func sshAgentStatus() async -> SSHAgentStatus {
+        let currentPolicy = await policy()
+        return await sshController.status(approvalPolicy: currentPolicy.sshApprovalPolicy)
+    }
+
+    @discardableResult
+    public func setSSHAgentEnabled(_ enabled: Bool) async throws -> SSHAgentStatus {
+        let updatedPolicy = try await updatePolicy(CorePolicyPatch(sshAgentEnabled: enabled))
+        let status = try await sshController.applyEnabled(
+            enabled,
+            approvalPolicy: updatedPolicy.sshApprovalPolicy,
+            onEphemeralRelock: { [weak self] _ in
+                await self?.lockAll()
+            }
+        )
+        emit(.sshAgentChanged(status))
+        return status
+    }
+
+    public func clearSSHApprovals() async {
+        await sshController.clearApprovals()
+        let status = await sshAgentStatus()
+        emit(.sshAgentChanged(status))
+    }
+
+    public func restoreSSHAgentIfPersisted() async {
+        let currentPolicy = await policy()
+        guard currentPolicy.sshAgentEnabled else { return }
+        if let status = try? await sshController.applyEnabled(
+            true,
+            approvalPolicy: currentPolicy.sshApprovalPolicy,
+            onEphemeralRelock: { [weak self] _ in
+                await self?.lockAll()
+            }
+        ) {
+            emit(.sshAgentChanged(status))
+        }
+    }
+
+    public func stopSSHAgentForTeardown() async {
+        await sshController.stopForTeardown()
+    }
+
+    // MARK: - Internal Helpers
+
+    func requireUnlockedAccount() async throws -> (account: StoredAccount, generation: UInt64) {
+        guard let accountID = unlockedAccountID,
+              await keyring.isUnlocked(accountID: accountID),
+              let account = try await fileStore.account(id: accountID) else {
+            throw VaultCoreError.locked
+        }
+        return (account, generation)
+    }
+
+    func requireGeneration(_ expected: UInt64, accountID: String) throws {
+        guard generation == expected, unlockedAccountID == accountID else {
+            throw VaultCoreError.locked
+        }
+    }
+
+    func clearInMemoryVaultState() {
+        cachedSummaries.removeAll(keepingCapacity: false)
+        cachedSearchDocs.removeAll(keepingCapacity: false)
+        cachedFolders.removeAll(keepingCapacity: false)
+        cachedRecentUse.removeAll(keepingCapacity: false)
+        cachedSends.removeAll(keepingCapacity: false)
+        lastSyncErrorMessage = nil
+    }
+
+    func rebuildInMemoryIndex(accountID: String, expectedGeneration: UInt64) async throws {
+        let cache = try await fileStore.loadVaultCache(accountID: accountID)
+        let localState = try await fileStore.loadLocalState(accountID: accountID)
+        let records = cache.ciphers.values
+            .filter { $0.organizationId == nil }
+            .compactMap { try? CipherRecordInput(accountID: accountID, response: $0) }
+
+        let summaries = try await keyring.decryptSummaries(
+            accountID: accountID,
+            records: records,
+            onMissingKey: .placeholder()
+        )
+        let searchDocs = try await keyring.decryptSearchDocuments(
+            accountID: accountID,
+            records: records
+        )
+        let folderInputs = cache.folders.values.map {
+            (id: $0.id, encName: Optional($0.name), revisionDate: $0.revisionDate)
+        }
+        let rawFolders = try await keyring.decryptFolderNames(
+            accountID: accountID,
+            folders: folderInputs
+        )
+
+        var countsByFolder: [String: Int] = [:]
+        for summary in summaries where summary.isActive {
+            if let folderID = summary.folderID {
+                countsByFolder[folderID, default: 0] += 1
+            }
+        }
+        let folders = rawFolders
+            .map {
+                FolderSummary(
+                    id: $0.id,
+                    accountID: $0.accountID,
+                    name: $0.name,
+                    itemCount: countsByFolder[$0.id] ?? 0,
+                    revisionDate: $0.revisionDate
+                )
+            }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+
+        try requireGeneration(expectedGeneration, accountID: accountID)
+        self.cachedSummaries = summaries
+        self.cachedSearchDocs = searchDocs
+        self.cachedFolders = folders
+        self.cachedRecentUse = localState.recentUse
+    }
+
+    func apiClient(for account: StoredAccount) async throws -> BitwardenAPIClient {
+        if let existing = apiClients[account.id] {
+            return existing
+        }
+        let secrets = try? await sessionTokenStore.homelabSecrets(accountID: account.id)
+        guard let baseURL = URL(string: account.serverURL) else {
+            throw VaultCoreError.invalidInput("Stored server URL is invalid.")
+        }
+        let environment = try ServerEnvironment(
+            baseURL: baseURL,
+            identityURL: account.identityURL.flatMap(URL.init(string:)),
+            apiURL: account.apiURL.flatMap(URL.init(string:)),
+            allowLoopbackHTTPPort: configuration.allowLoopbackHTTPPort,
+            customHeaders: secrets?.customHeaders ?? [:]
+        )
+        let transport = HTTPTransport(
+            environment: environment,
+            baseConfiguration: configuration.urlSessionConfiguration
+        )
+        let client = BitwardenAPIClient(
+            environment: environment,
+            transport: transport,
+            authMiddleware: authMiddleware,
+            refreshHandler: { [weak self] accountID, gen in
+                guard let self else { throw NetworkingError.accessTokenUnavailable }
+                return try await self.refreshAccessToken(accountID: accountID, generation: gen)
+            }
+        )
+        apiClients[account.id] = client
+        return client
+    }
+
+    func invalidateAPIClient(accountID: String) {
+        if let existing = apiClients.removeValue(forKey: accountID) {
+            existing.invalidateAndCancel()
+        }
+    }
+
+    func buildAccountInfo(for account: StoredAccount, activeID: String?) async -> AccountInfo {
+        let secrets = try? await sessionTokenStore.homelabSecrets(accountID: account.id)
+        let localState = (try? await fileStore.loadLocalState(accountID: account.id)) ?? AccountLocalState()
+        let cache = try? await fileStore.loadVaultCache(accountID: account.id)
+        let autoFillKeyAvailable = await keychain.isBiometricUnlockEnabled(accountID: account.id)
+        let keyringUnlocked = await keyring.isUnlocked(accountID: account.id)
+        let isAccountUnlocked = (unlockedAccountID == account.id) && keyringUnlocked
+
+        return AccountInfo(
+            id: account.id,
+            email: account.email,
+            name: account.name,
+            serverURL: account.serverURL,
+            identityURL: account.identityURL,
+            apiURL: account.apiURL,
+            customHeaderNames: secrets?.customHeaders.keys.sorted() ?? [],
+            isActive: account.id == activeID,
+            isUnlocked: isAccountUnlocked,
+            biometricUnlockEnabled: account.biometricUnlockEnabled,
+            kdfConfig: account.kdfConfig,
+            autoFillAccessMode: localState.autoFillAccessMode,
+            autoFillKeyAvailable: autoFillKeyAvailable,
+            sessionStatus: account.sessionStatus,
+            lastSyncDate: cache?.syncState.lastSyncDate
+        )
+    }
+
+    func restartBackgroundSyncLoop() {
+        backgroundSyncTask?.cancel()
+        backgroundSyncTask = nil
+        guard configuration.enableAutomaticBackgroundSync,
+              let accountID = unlockedAccountID else {
+            return
+        }
+        let expectedGen = generation
+        backgroundSyncTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                let interval = await self.policy().syncIntervalSeconds
+                do {
+                    try await Task.sleep(for: .seconds(max(30, interval)))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                let stillSame = await self.isActiveGeneration(expectedGen, accountID: accountID)
+                guard stillSame else { return }
+                _ = try? await self.sync(forceFullSync: false)
+            }
+        }
+    }
+
+    func stopBackgroundSyncLoop() {
+        backgroundSyncTask?.cancel()
+        backgroundSyncTask = nil
+    }
+
+    private func isActiveGeneration(_ expected: UInt64, accountID: String) -> Bool {
+        generation == expected && unlockedAccountID == accountID
+    }
+}

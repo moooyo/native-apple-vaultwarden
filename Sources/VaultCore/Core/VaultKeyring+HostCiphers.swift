@@ -55,8 +55,6 @@ public struct SearchDocumentCipher: Sendable, Equatable {
     public let name: String
     public let notes: String?
     public let folderID: String?
-    public let organizationID: String?
-    public let collectionIDs: [String]
     public let favorite: Bool
     public let reprompt: Int
     public let hasTOTP: Bool
@@ -89,8 +87,6 @@ public struct SearchDocumentCipher: Sendable, Equatable {
         name: String,
         notes: String? = nil,
         folderID: String? = nil,
-        organizationID: String? = nil,
-        collectionIDs: [String] = [],
         favorite: Bool = false,
         reprompt: Int = 0,
         hasTOTP: Bool = false,
@@ -122,8 +118,6 @@ public struct SearchDocumentCipher: Sendable, Equatable {
         self.name = name
         self.notes = notes
         self.folderID = folderID
-        self.organizationID = organizationID
-        self.collectionIDs = collectionIDs
         self.favorite = favorite
         self.reprompt = reprompt
         self.hasTOTP = hasTOTP
@@ -220,7 +214,6 @@ public struct LoginIdentityProjection: Sendable, Equatable {
 extension VaultKeyring {
     private struct SummaryKeySnapshot: Sendable {
         let userKey: SymmetricCryptoKey
-        let organizationKeys: [String: SymmetricCryptoKey]
         let generation: UInt64
     }
 
@@ -239,7 +232,6 @@ extension VaultKeyring {
 
         let snapshot = SummaryKeySnapshot(
             userKey: context.userKey,
-            organizationKeys: context.organizationKeys,
             generation: context.generation
         )
 
@@ -324,30 +316,8 @@ extension VaultKeyring {
                 nil
             }
 
-            let collectionIDs = payload?.collectionIds ?? []
             let hasAttachments = !(payload?.attachments?.isEmpty ?? true)
-
-            let baseKey: SymmetricCryptoKey
-            if let orgID = record.organizationID {
-                guard let orgKey = snapshot.organizationKeys[orgID] else {
-                    switch onMissingKey {
-                    case .placeholder(let placeholderName):
-                        summaries.append(Self.makePlaceholderSummary(
-                            record: record, name: placeholderName,
-                            collectionIDs: collectionIDs, hasAttachments: hasAttachments
-                        ))
-                        continue
-                    case .skip:
-                        continue
-                    case .fail:
-                        throw VaultKeyringError.organizationKeyUnavailable(orgID)
-                    }
-                }
-                baseKey = orgKey
-            } else {
-                baseKey = snapshot.userKey
-            }
-
+            let baseKey = snapshot.userKey
             if baseKey.isErased { throw VaultKeyringError.locked }
 
             let itemKey: SymmetricCryptoKey?
@@ -361,7 +331,7 @@ extension VaultKeyring {
                     case .placeholder(let placeholderName):
                         summaries.append(Self.makePlaceholderSummary(
                             record: record, name: placeholderName,
-                            collectionIDs: collectionIDs, hasAttachments: hasAttachments
+                            hasAttachments: hasAttachments
                         ))
                         continue
                     case .skip:
@@ -387,7 +357,7 @@ extension VaultKeyring {
                 case .placeholder(let placeholderName):
                     summaries.append(Self.makePlaceholderSummary(
                         record: record, name: placeholderName,
-                        collectionIDs: collectionIDs, hasAttachments: hasAttachments
+                        hasAttachments: hasAttachments
                     ))
                     continue
                 case .skip:
@@ -458,8 +428,6 @@ extension VaultKeyring {
                     name: name,
                     subtitle: subtitle,
                     folderID: record.folderID,
-                    organizationID: record.organizationID,
-                    collectionIDs: collectionIDs,
                     favorite: record.favorite,
                     reprompt: record.reprompt,
                     hasTOTP: hasTOTP,
@@ -498,7 +466,7 @@ extension VaultKeyring {
         guard let encTOTP = payload.login?.totp else { return nil }
 
         let context = try requireContext(for: accountID)
-        let baseKey = try resolveBaseKey(in: context, organizationID: record.organizationID)
+        let baseKey = context.userKey
         let itemKey = try record.encCipherKey.map { try Self.unwrapSymmetricKey($0, using: baseKey) }
         defer { itemKey?.erase() }
         return try Self.decryptText(encTOTP, using: itemKey ?? baseKey)
@@ -510,19 +478,15 @@ extension VaultKeyring {
         record: CipherRecordInput
     ) throws -> SearchDocumentCipher {
         let context = try requireContext(for: accountID)
-        let baseKey = try resolveBaseKey(in: context, organizationID: record.organizationID)
         return try Self.decryptSingleSearchDocument(
             record: record,
-            baseKey: baseKey,
+            baseKey: context.userKey,
             decoder: BitwardenJSON.decoder()
         )
     }
 
     /// Decrypts ONLY strictly allowlisted non-secret search documents for a batch of cipher records
     /// in a single actor hop, using bounded concurrent chunking for large batches.
-    ///
-    /// Individual unreadable records or records whose organization key is unavailable are omitted
-    /// from the returned dictionary instead of aborting the batch (best-effort indexing semantics).
     public func decryptSearchDocuments(
         accountID: String,
         records: [CipherRecordInput]
@@ -554,16 +518,7 @@ extension VaultKeyring {
             if snapshot.userKey.isErased { throw VaultKeyringError.locked }
 
             let record = records[index]
-            let baseKey: SymmetricCryptoKey
-            if let orgID = record.organizationID {
-                guard let orgKey = snapshot.organizationKeys[orgID] else {
-                    continue
-                }
-                baseKey = orgKey
-            } else {
-                baseKey = snapshot.userKey
-            }
-
+            let baseKey = snapshot.userKey
             if baseKey.isErased { throw VaultKeyringError.locked }
 
             do {
@@ -717,8 +672,6 @@ extension VaultKeyring {
             name: name,
             notes: notes,
             folderID: record.folderID,
-            organizationID: record.organizationID,
-            collectionIDs: payload.collectionIds ?? [],
             favorite: record.favorite,
             reprompt: record.reprompt,
             hasTOTP: hasTOTP,
@@ -771,38 +724,8 @@ extension VaultKeyring {
         return summaries
     }
 
-    /// Decrypts a batch of organization collection names in a single actor hop.
-    /// Individual unreadable collections or collections whose organization key is unavailable
-    /// are omitted from the returned dictionary.
-    public func decryptCollectionNames(
-        accountID: String,
-        items: [(id: String, organizationID: String, encName: String?)]
-    ) async throws -> [String: String] {
-        let context = try requireContext(for: accountID)
-        var names: [String: String] = [:]
-        names.reserveCapacity(items.count)
-
-        for item in items {
-            if context.userKey.isErased { throw VaultKeyringError.locked }
-            guard let rawEncName = item.encName,
-                  let encName = try? EncString(parsing: rawEncName),
-                  let orgKey = context.organizationKeys[item.organizationID] else {
-                continue
-            }
-            if orgKey.isErased { throw VaultKeyringError.locked }
-            do {
-                names[item.id] = try Self.decryptText(encName, using: orgKey)
-            } catch VaultKeyringError.locked {
-                throw VaultKeyringError.locked
-            } catch {
-                continue
-            }
-        }
-        return names
-    }
-
-    /// Encrypts a full `PlaintextCipher` using an existing per-item key, a fresh per-item key,
-    /// or the account/organization key directly.
+    /// Encrypts a full personal `PlaintextCipher` using an existing per-item key, a fresh per-item key,
+    /// or the account's `UserKey` directly.
     public func encryptCipher(
         accountID: String,
         plaintext: PlaintextCipher,
@@ -810,40 +733,14 @@ extension VaultKeyring {
         existingEncCipherKey: EncString? = nil,
         existingAttachments: [AttachmentModel]? = nil
     ) throws -> EncryptedCipherResult {
-        try encryptCipher(
-            accountID: accountID,
-            plaintext: plaintext,
-            generatePerItemKey: generatePerItemKey,
-            existingEncCipherKey: existingEncCipherKey,
-            existingAttachments: existingAttachments,
-            sourceOrganizationID: plaintext.organizationID
-        )
-    }
-
-    /// Encrypts a full `PlaintextCipher` with explicit cross-vault `sourceOrganizationID` re-keying.
-    public func encryptCipher(
-        accountID: String,
-        plaintext: PlaintextCipher,
-        generatePerItemKey: Bool = true,
-        existingEncCipherKey: EncString? = nil,
-        existingAttachments: [AttachmentModel]? = nil,
-        sourceOrganizationID: String?
-    ) throws -> EncryptedCipherResult {
         let context = try requireContext(for: accountID)
-        let baseKey = try resolveBaseKey(in: context, organizationID: plaintext.organizationID)
+        let baseKey = context.userKey
 
         let itemKey: SymmetricCryptoKey?
         let encCipherKey: EncString?
         if let existingEncCipherKey {
-            if sourceOrganizationID != plaintext.organizationID {
-                let sourceBaseKey = try resolveBaseKey(in: context, organizationID: sourceOrganizationID)
-                let unwrapped = try Self.unwrapSymmetricKey(existingEncCipherKey, using: sourceBaseKey)
-                itemKey = unwrapped
-                encCipherKey = try Self.wrapSymmetricKey(unwrapped, using: baseKey)
-            } else {
-                itemKey = try Self.unwrapSymmetricKey(existingEncCipherKey, using: baseKey)
-                encCipherKey = existingEncCipherKey
-            }
+            itemKey = try Self.unwrapSymmetricKey(existingEncCipherKey, using: baseKey)
+            encCipherKey = existingEncCipherKey
         } else if generatePerItemKey && (existingAttachments?.isEmpty ?? true) {
             let generated: SymmetricCryptoKey
             do {
@@ -967,7 +864,6 @@ extension VaultKeyring {
             sshKey: encSshKey,
             fields: encFields,
             attachments: existingAttachments?.isEmpty == false ? existingAttachments : nil,
-            collectionIds: plaintext.collectionIDs.isEmpty ? nil : plaintext.collectionIDs,
             passwordHistory: encHistory
         )
 
@@ -1014,7 +910,6 @@ extension VaultKeyring {
     nonisolated private static func makePlaceholderSummary(
         record: CipherRecordInput,
         name: String,
-        collectionIDs: [String],
         hasAttachments: Bool
     ) -> CipherSummary {
         CipherSummary(
@@ -1024,8 +919,6 @@ extension VaultKeyring {
             name: name,
             subtitle: nil,
             folderID: record.folderID,
-            organizationID: record.organizationID,
-            collectionIDs: collectionIDs,
             favorite: record.favorite,
             reprompt: record.reprompt,
             hasTOTP: false,
@@ -1133,13 +1026,7 @@ extension VaultKeyring {
                 continue
             }
 
-            let baseKey: SymmetricCryptoKey
-            if let orgID = record.organizationID {
-                guard let orgKey = snapshot.organizationKeys[orgID] else { continue }
-                baseKey = orgKey
-            } else {
-                baseKey = snapshot.userKey
-            }
+            let baseKey = snapshot.userKey
             if baseKey.isErased { throw VaultKeyringError.locked }
 
             let itemKey: SymmetricCryptoKey?

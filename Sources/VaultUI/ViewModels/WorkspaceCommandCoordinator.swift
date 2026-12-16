@@ -1,43 +1,35 @@
 import Foundation
 import Observation
-import VaultCoreAPI
+import VaultCore
 import VaultPrimitives
 
-// MARK: - Unified Reprompt Action, Folder Dialog, Destructive Confirmation & New Item Defaults
-
-/// Unified master-password reprompt action covering all protected item operations across
-/// macOS and iOS/iPadOS host shells.
+/// Unified master-password reprompt action covering protected item operations across macOS & iOS.
 public enum WorkspaceRepromptAction: Identifiable, Sendable, Equatable {
     case copySecret(
         id: UUID = UUID(),
-        accountID: String,
         cipherID: String,
         field: SecretFieldKind,
-        context: String,
         toastMessage: String
     )
     case editCipher(
         id: UUID = UUID(),
-        accountID: String,
         cipherID: String
     )
     case cloneCipher(
         id: UUID = UUID(),
-        accountID: String,
         cipherID: String
     )
 
     public var id: UUID {
         switch self {
-        case .copySecret(let id, _, _, _, _, _),
-             .editCipher(let id, _, _),
-             .cloneCipher(let id, _, _):
+        case .copySecret(let id, _, _, _),
+             .editCipher(let id, _),
+             .cloneCipher(let id, _):
             return id
         }
     }
 }
 
-/// Folder management dialog state shared across macOS & iOS/iPadOS workspaces.
 public enum WorkspaceFolderDialog: Identifiable, Sendable, Equatable {
     case create
     case rename(FolderSummary)
@@ -45,17 +37,13 @@ public enum WorkspaceFolderDialog: Identifiable, Sendable, Equatable {
 
     public var id: String {
         switch self {
-        case .create:
-            return "create"
-        case .rename(let folder):
-            return "rename:\(folder.id)"
-        case .delete(let folder):
-            return "delete:\(folder.id)"
+        case .create: return "create"
+        case .rename(let folder): return "rename:\(folder.id)"
+        case .delete(let folder): return "delete:\(folder.id)"
         }
     }
 }
 
-/// Destructive trash/delete confirmation state shared across macOS & iOS/iPadOS workspaces.
 public enum WorkspaceDestructiveConfirmation: Identifiable, Sendable, Equatable {
     case emptyTrash
     case permanentlyDeleteCipher(id: String)
@@ -63,515 +51,206 @@ public enum WorkspaceDestructiveConfirmation: Identifiable, Sendable, Equatable 
 
     public var id: String {
         switch self {
-        case .emptyTrash:
-            return "emptyTrash"
-        case .permanentlyDeleteCipher(let cipherID):
-            return "delete:\(cipherID)"
-        case .bulkPermanentlyDelete(let ids):
-            return "bulkDelete:\(ids.sorted().joined(separator: ","))"
+        case .emptyTrash: return "emptyTrash"
+        case .permanentlyDeleteCipher(let id): return "delete:\(id)"
+        case .bulkPermanentlyDelete(let ids): return "bulkDelete:\(ids.sorted().joined(separator: ","))"
         }
     }
 }
 
-/// Resolved defaults for creating a new vault item given the active workspace filter/navigation state.
+/// Resolved defaults for creating a new personal vault item from the active filter state.
 public struct NewItemDefaults: Sendable, Equatable {
     public let type: CipherType
     public let folderID: String?
-    public let organizationID: String?
-    public let collectionIDs: [String]
+    public let favorite: Bool
 
-    public init(
-        type: CipherType = .login,
-        folderID: String? = nil,
-        organizationID: String? = nil,
-        collectionIDs: [String] = []
-    ) {
+    public init(type: CipherType = .login, folderID: String? = nil, favorite: Bool = false) {
         self.type = type
         self.folderID = folderID
-        self.organizationID = organizationID
-        self.collectionIDs = collectionIDs
+        self.favorite = favorite
     }
 
     @MainActor
     public static func resolve(
         from vaultListModel: VaultListViewModel,
-        overview: VaultOverviewStore? = nil,
         preferredType: CipherType? = nil
     ) -> NewItemDefaults {
-        let collections = overview?.collections.isEmpty == false
-            ? (overview?.collections ?? vaultListModel.collections)
-            : vaultListModel.collections
-        return resolve(
-            typeFilter: vaultListModel.typeFilter,
-            folderFilter: vaultListModel.folderFilter,
-            organizationFilter: vaultListModel.organizationFilter,
-            collectionFilter: vaultListModel.collectionFilter,
-            collections: collections,
-            preferredType: preferredType
-        )
-    }
-
-    public static func resolve(
-        typeFilter: CipherType? = nil,
-        folderFilter: String? = nil,
-        organizationFilter: String? = nil,
-        collectionFilter: String? = nil,
-        collections: [CollectionSummary] = [],
-        preferredType: CipherType? = nil
-    ) -> NewItemDefaults {
-        if let collectionID = collectionFilter {
-            if let collection = collections.first(where: { $0.id == collectionID }), !collection.readOnly {
-                return NewItemDefaults(
-                    type: preferredType ?? .login,
-                    folderID: nil,
-                    organizationID: collection.organizationID,
-                    collectionIDs: [collection.id]
-                )
-            }
-            return NewItemDefaults(type: preferredType ?? .login)
-        }
-
-        if let organizationID = organizationFilter {
-            let writable = collections.first(where: { $0.organizationID == organizationID && !$0.readOnly })
-            return NewItemDefaults(
-                type: preferredType ?? .login,
-                folderID: nil,
-                organizationID: organizationID,
-                collectionIDs: writable.map { [$0.id] } ?? []
-            )
-        }
-
-        if let folderID = folderFilter {
-            return NewItemDefaults(
-                type: preferredType ?? .login,
-                folderID: folderID
-            )
-        }
-
-        return NewItemDefaults(
-            type: preferredType ?? typeFilter ?? .login
+        NewItemDefaults(
+            type: preferredType ?? vaultListModel.typeFilter ?? .login,
+            folderID: vaultListModel.folderFilter,
+            favorite: vaultListModel.onlyFavorites
         )
     }
 }
 
-// MARK: - Shared Workspace Command Coordinator
-
-/// Unified cross-platform command coordinator owned by macOS (`MacAppState`) and iOS/iPadOS
-/// (`IOSUnlockedWorkspace`) host shells.
-///
-/// Centralizes:
-/// - `⌘L` lock semantics (clear owned clipboard + platform hook + `lockAll()`).
-/// - Manual sync semantics (drain AutoFill handoffs BEFORE `sync`, then standardized toast).
-/// - Unified master-password reprompt flow (`WorkspaceRepromptAction`).
-/// - Shared folder create/rename/delete dialogs and empty-trash / permanent-delete confirmations.
+/// Coordinates cross-screen dialogs, reprompt checks, folder CRUD, and destructive confirmations.
 @MainActor
 @Observable
 public final class WorkspaceCommandCoordinator {
-    public let core: any VaultCoreServicing
-    public let sessionModel: AppSessionViewModel
-    public let settingsModel: SettingsViewModel
-    public let syncModel: SyncStatusViewModel
-    public let vaultListModel: VaultListViewModel
-    public let toastCoordinator: VaultToastCoordinator
-    public let platformBridge: any PlatformBridge
+    public let store: VaultStore
+    public var session: VaultSession { store.session }
 
     public var pendingRepromptAction: WorkspaceRepromptAction?
     public var activeFolderDialog: WorkspaceFolderDialog?
     public var folderDialogName: String = ""
     public var destructiveConfirmation: WorkspaceDestructiveConfirmation?
+    public var toastMessage: String?
+    public var errorMessage: String?
 
-    // MARK: - Platform Hooks
+    @ObservationIgnored public var onCopySecret: ((_ value: String, _ toastMessage: String) -> Void)?
+    @ObservationIgnored public var onOpenEditDraft: ((_ draft: PlaintextCipher) -> Void)?
+    @ObservationIgnored public var onItemCloned: ((_ summary: CipherSummary) -> Void)?
+    @ObservationIgnored public var onItemsMutated: (() async -> Void)?
 
-    @ObservationIgnored public var localeProvider: (@MainActor () -> Locale?)?
-    @ObservationIgnored public var onEditDraftLoaded: (@MainActor (_ draft: CipherEditDraft, _ repromptPassword: String?) -> Void)?
-    @ObservationIgnored public var onCipherCloned: (@MainActor (CipherSummary) -> Void)?
-    @ObservationIgnored public var onSecretCopied: (@MainActor () -> Void)?
-    @ObservationIgnored public var onFolderDeleted: (@MainActor (_ folderID: String) -> Void)?
-    @ObservationIgnored public var onCipherPermanentlyDeleted: (@MainActor (_ cipherIDs: Set<String>) -> Void)?
-    @ObservationIgnored public var onTrashEmptied: (@MainActor () -> Void)?
-
-    public init(
-        core: any VaultCoreServicing,
-        sessionModel: AppSessionViewModel,
-        settingsModel: SettingsViewModel,
-        syncModel: SyncStatusViewModel,
-        vaultListModel: VaultListViewModel,
-        toastCoordinator: VaultToastCoordinator,
-        platformBridge: any PlatformBridge
-    ) {
-        self.core = core
-        self.sessionModel = sessionModel
-        self.settingsModel = settingsModel
-        self.syncModel = syncModel
-        self.vaultListModel = vaultListModel
-        self.toastCoordinator = toastCoordinator
-        self.platformBridge = platformBridge
+    public init(store: VaultStore) {
+        self.store = store
     }
 
-    // MARK: - Unified Lock & Sync Commands
-
-    /// Unified `⌘L` vault lock: clears owned clipboard, runs optional platform hook (e.g. macOS
-    /// `makeFirstResponder(nil)`), and calls `sessionModel.lockAll()`.
-    public func lockVault(beforeLock: (@MainActor () -> Void)? = nil) async {
-        platformBridge.clearClipboardIfOwned()
-        beforeLock?()
-        await sessionModel.lockAll()
-    }
-
-    /// Unified manual sync (`⌘R` / toolbar): drains staged AutoFill handoffs BEFORE syncing and
-    /// surfaces standardized `"Synced"` / `"Sync needs attention"` feedback.
-    public func syncVault(accountID: String, forceFullSync: Bool = false) async {
-        do {
-            _ = try? await syncModel.drainPasskeyHandoffs(
-                accountID: accountID,
-                queueSyncAfterImport: false
-            )
-            _ = try await syncModel.sync(accountID: accountID, forceFullSync: forceFullSync)
-            if syncModel.statusReport.needsAttention {
-                showToast(localized("Sync needs attention"))
-            } else {
-                showToast(localized("Synced"))
-            }
-        } catch {
-            showToast(error.localizedDescription)
-        }
-    }
-
-    // MARK: - Copy, Edit & Clone with Unified Reprompt
-
-    private func isSessionActive(accountID: String, generation: UUID) -> Bool {
-        guard sessionModel.contentGeneration == generation,
-              case .unlocked(let current) = sessionModel.phase,
-              current.id == accountID else {
-            return false
-        }
-        return true
-    }
-
-    public func copyUsername(
-        accountID: String,
-        cipherID: String,
-        context: String = "command.username"
-    ) async {
-        let generation = sessionModel.contentGeneration
-        guard isSessionActive(accountID: accountID, generation: generation) else { return }
-        if let detail = try? await core.cipherDetail(accountID: accountID, cipherID: cipherID),
-           let username = detail.login?.username,
-           !username.isEmpty {
-            guard isSessionActive(accountID: accountID, generation: generation) else { return }
-            platformBridge.copySecret(username, lifetime: settingsModel.clipboardLifetime.timeInterval)
-            try? await core.recordUse(accountID: accountID, cipherID: cipherID, context: context)
-            guard isSessionActive(accountID: accountID, generation: generation) else { return }
-            onSecretCopied?()
-            showToast(localized("Copied username"))
-        }
-    }
-
-    public func copyTOTP(
-        accountID: String,
-        cipherID: String,
-        context: String = "command.totp"
-    ) async {
-        let generation = sessionModel.contentGeneration
-        guard isSessionActive(accountID: accountID, generation: generation) else { return }
-        do {
-            let snapshot = try await core.totpCode(accountID: accountID, cipherID: cipherID, at: Date())
-            guard isSessionActive(accountID: accountID, generation: generation) else { return }
-            platformBridge.copySecret(snapshot.code, lifetime: settingsModel.clipboardLifetime.timeInterval)
-            try? await core.recordUse(accountID: accountID, cipherID: cipherID, context: context)
-            guard isSessionActive(accountID: accountID, generation: generation) else { return }
-            onSecretCopied?()
-            showToast(localized("Copied verification code"))
-        } catch {
-            guard isSessionActive(accountID: accountID, generation: generation) else { return }
-            showToast(error.localizedDescription)
-        }
-    }
-
-    public func requestCopySecret(
-        accountID: String,
-        cipherID: String,
-        reprompt: Int,
-        field: SecretFieldKind,
-        context: String,
-        toastMessage: String
-    ) {
-        if reprompt != 0 {
-            pendingRepromptAction = .copySecret(
-                accountID: accountID,
-                cipherID: cipherID,
-                field: field,
-                context: context,
-                toastMessage: toastMessage
-            )
-            return
-        }
-        let generation = sessionModel.contentGeneration
-        Task { @MainActor in
-            guard isSessionActive(accountID: accountID, generation: generation) else { return }
-            do {
-                let secret = try await core.revealSecret(
-                    accountID: accountID,
-                    cipherID: cipherID,
-                    field: field
-                )
-                guard isSessionActive(accountID: accountID, generation: generation) else { return }
-                platformBridge.copySecret(secret, lifetime: settingsModel.clipboardLifetime.timeInterval)
-                try? await core.recordUse(accountID: accountID, cipherID: cipherID, context: context)
-                guard isSessionActive(accountID: accountID, generation: generation) else { return }
-                onSecretCopied?()
-                showToast(toastMessage)
-            } catch {
-                guard isSessionActive(accountID: accountID, generation: generation) else { return }
-                showToast(error.localizedDescription)
-            }
-        }
-    }
-
-    public func requestEditCipher(
-        accountID: String,
-        summary: CipherSummary,
-        canEdit: Bool = true
-    ) {
-        guard !summary.isTrashed, canEdit else { return }
-        if summary.reprompt != 0 {
-            pendingRepromptAction = .editCipher(accountID: accountID, cipherID: summary.id)
-            return
-        }
-        let generation = sessionModel.contentGeneration
-        Task { @MainActor in
-            guard isSessionActive(accountID: accountID, generation: generation) else { return }
-            do {
-                let detail = try await core.cipherDetail(accountID: accountID, cipherID: summary.id)
-                guard isSessionActive(accountID: accountID, generation: generation) else { return }
-                guard detail.edit, detail.deletedDate == nil else { return }
-                let draft = try await core.cipherEditDraft(
-                    accountID: accountID,
-                    cipherID: summary.id,
-                    repromptPassword: nil
-                )
-                guard isSessionActive(accountID: accountID, generation: generation) else { return }
-                onEditDraftLoaded?(draft, nil)
-            } catch {
-                guard isSessionActive(accountID: accountID, generation: generation) else { return }
-                showToast(error.localizedDescription)
-            }
-        }
-    }
-
-    public func requestCloneCipher(
-        accountID: String,
-        summary: CipherSummary,
-        canViewPassword: Bool = true
-    ) {
-        guard !summary.isTrashed, canViewPassword else { return }
-        if summary.reprompt != 0 {
-            pendingRepromptAction = .cloneCipher(accountID: accountID, cipherID: summary.id)
-            return
-        }
-        let generation = sessionModel.contentGeneration
-        Task { @MainActor in
-            guard isSessionActive(accountID: accountID, generation: generation) else { return }
-            await performClone(accountID: accountID, cipherID: summary.id, repromptPassword: nil)
-        }
-    }
-
-    public func performClone(
-        accountID: String,
-        cipherID: String,
-        repromptPassword: String?
-    ) async {
-        let generation = sessionModel.contentGeneration
-        guard isSessionActive(accountID: accountID, generation: generation) else { return }
-        do {
-            let cloned = try await vaultListModel.cloneCipher(
-                accountID: accountID,
-                cipherID: cipherID,
-                repromptPassword: repromptPassword
-            )
-            guard isSessionActive(accountID: accountID, generation: generation) else { return }
-            onCipherCloned?(cloned)
-            showToast(localized("Cloned \"\(cloned.name)\""))
-        } catch {
-            guard isSessionActive(accountID: accountID, generation: generation) else { return }
-            showToast(error.localizedDescription)
-        }
-    }
-
-    /// Executes `action` with the master password supplied by `RepromptPasswordSheet`.
-    /// Clears `pendingRepromptAction` on success; rethrows on verification failure so the sheet remains open.
-    public func performPendingRepromptAction(
-        _ action: WorkspaceRepromptAction,
-        password: String
-    ) async throws {
-        let generation = sessionModel.contentGeneration
-        switch action {
-        case .copySecret(_, let accountID, let cipherID, let field, let context, let toastMessage):
-            guard isSessionActive(accountID: accountID, generation: generation) else { return }
-            let secret = try await core.revealSecret(
-                accountID: accountID,
-                cipherID: cipherID,
-                field: field,
-                repromptPassword: password
-            )
-            guard isSessionActive(accountID: accountID, generation: generation) else { return }
-            platformBridge.copySecret(secret, lifetime: settingsModel.clipboardLifetime.timeInterval)
-            try? await core.recordUse(accountID: accountID, cipherID: cipherID, context: context)
-            guard isSessionActive(accountID: accountID, generation: generation) else { return }
-            pendingRepromptAction = nil
-            onSecretCopied?()
-            showToast(toastMessage)
-
-        case .editCipher(_, let accountID, let cipherID):
-            guard isSessionActive(accountID: accountID, generation: generation) else { return }
-            let draft = try await core.cipherEditDraft(
-                accountID: accountID,
-                cipherID: cipherID,
-                repromptPassword: password
-            )
-            guard isSessionActive(accountID: accountID, generation: generation) else { return }
-            pendingRepromptAction = nil
-            onEditDraftLoaded?(draft, draft.reprompt != 0 ? password : nil)
-
-        case .cloneCipher(_, let accountID, let cipherID):
-            guard isSessionActive(accountID: accountID, generation: generation) else { return }
-            let cloned = try await vaultListModel.cloneCipher(
-                accountID: accountID,
-                cipherID: cipherID,
-                repromptPassword: password
-            )
-            guard isSessionActive(accountID: accountID, generation: generation) else { return }
-            pendingRepromptAction = nil
-            onCipherCloned?(cloned)
-            showToast(localized("Cloned \"\(cloned.name)\""))
-        }
-    }
-
-    // MARK: - Folder Dialog Actions
-
-    public func presentCreateFolder() {
+    public func beginCreateFolder() {
         folderDialogName = ""
         activeFolderDialog = .create
     }
 
-    public func presentRenameFolder(_ folder: FolderSummary) {
+    public func beginRenameFolder(_ folder: FolderSummary) {
         folderDialogName = folder.name
         activeFolderDialog = .rename(folder)
     }
 
-    public func requestDeleteFolder(_ folder: FolderSummary, accountID: String) {
-        if folder.itemCount == 0 {
-            Task { @MainActor in
-                await performDeleteFolder(accountID: accountID, folder: folder)
+    public func beginDeleteFolder(_ folder: FolderSummary) {
+        activeFolderDialog = .delete(folder)
+    }
+
+    public func performPendingRepromptAction(
+        _ action: WorkspaceRepromptAction,
+        password: String
+    ) async throws {
+        let valid = try await session.verifyMasterPassword(password)
+        guard valid else {
+            throw VaultCoreError.invalidMasterPassword
+        }
+        switch action {
+        case .copySecret(_, let cipherID, let field, let toast):
+            let detail = try await session.cipherDetail(id: cipherID, repromptPassword: password)
+            if let secret = Self.extractSecret(field, from: detail), !secret.isEmpty {
+                onCopySecret?(secret, toast)
             }
-        } else {
-            activeFolderDialog = .delete(folder)
+        case .editCipher(_, let cipherID):
+            let detail = try await session.cipherDetail(id: cipherID, repromptPassword: password)
+            onOpenEditDraft?(detail)
+        case .cloneCipher(_, let cipherID):
+            let cloned = try await session.cloneCipher(id: cipherID, repromptPassword: password)
+            await store.refreshVaultProjections()
+            onItemCloned?(cloned)
+            await onItemsMutated?()
         }
+        pendingRepromptAction = nil
     }
 
-    public func confirmCreateFolder(accountID: String) async {
-        let name = folderDialogName.trimmingCharacters(in: .whitespacesAndNewlines)
-        folderDialogName = ""
-        activeFolderDialog = nil
-        guard !name.isEmpty else { return }
+    public func confirmCreateFolder(accountID: String = "") async {
+        _ = accountID
+        let trimmed = folderDialogName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
         do {
-            _ = try await vaultListModel.createFolder(accountID: accountID, name: name)
+            _ = try await session.createFolder(name: trimmed)
+            activeFolderDialog = nil
+            folderDialogName = ""
+            await store.refreshVaultProjections()
+            await onItemsMutated?()
         } catch {
-            showToast(error.localizedDescription)
+            errorMessage = VaultCoreError.map(error).localizedDescription
         }
     }
 
-    public func confirmRenameFolder(accountID: String, folder: FolderSummary) async {
-        let updatedName = folderDialogName.trimmingCharacters(in: .whitespacesAndNewlines)
-        folderDialogName = ""
-        activeFolderDialog = nil
-        guard !updatedName.isEmpty else { return }
+    public func confirmRenameFolder(accountID: String = "", folder: FolderSummary) async {
+        _ = accountID
+        let trimmed = folderDialogName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
         do {
-            _ = try await vaultListModel.renameFolder(
-                accountID: accountID,
-                folderID: folder.id,
-                name: updatedName
-            )
+            _ = try await session.renameFolder(id: folder.id, name: trimmed)
+            activeFolderDialog = nil
+            folderDialogName = ""
+            await store.refreshVaultProjections()
+            await onItemsMutated?()
         } catch {
-            showToast(error.localizedDescription)
+            errorMessage = VaultCoreError.map(error).localizedDescription
         }
     }
 
-    public func performDeleteFolder(accountID: String, folder: FolderSummary) async {
-        activeFolderDialog = nil
+    public func performDeleteFolder(accountID: String = "", folder: FolderSummary) async {
+        _ = accountID
         do {
-            try await vaultListModel.deleteFolder(accountID: accountID, folderID: folder.id)
-            onFolderDeleted?(folder.id)
+            try await session.deleteFolder(id: folder.id)
+            activeFolderDialog = nil
+            await store.refreshVaultProjections()
+            await onItemsMutated?()
         } catch {
-            showToast(error.localizedDescription)
+            errorMessage = VaultCoreError.map(error).localizedDescription
         }
     }
 
-    // MARK: - Destructive Confirmation Actions
-
-    public func requestEmptyTrash() {
-        destructiveConfirmation = .emptyTrash
-    }
-
-    public func requestPermanentDelete(cipherID: String) {
-        destructiveConfirmation = .permanentlyDeleteCipher(id: cipherID)
-    }
-
-    public func requestBulkPermanentDelete(cipherIDs: Set<String>) {
-        guard !cipherIDs.isEmpty else { return }
-        destructiveConfirmation = .bulkPermanentlyDelete(ids: cipherIDs)
-    }
-
-    public func confirmEmptyTrash(accountID: String) async {
-        destructiveConfirmation = nil
+    public func confirmEmptyTrash(accountID: String = "") async {
+        _ = accountID
+        let trashed = store.allSummaries.filter(\.isTrashed)
         do {
-            _ = try await vaultListModel.emptyTrash(accountID: accountID)
-            onTrashEmptied?()
-            showToast(localized("Trash emptied"))
+            for item in trashed {
+                try await session.deleteCipherPermanently(id: item.id)
+            }
+            destructiveConfirmation = nil
+            await store.refreshVaultProjections()
+            await onItemsMutated?()
         } catch {
-            showToast(error.localizedDescription)
+            errorMessage = VaultCoreError.map(error).localizedDescription
         }
     }
 
-    public func confirmPermanentDelete(accountID: String, cipherID: String) async {
-        destructiveConfirmation = nil
+    public func confirmPermanentDelete(accountID: String = "", cipherID: String) async {
+        _ = accountID
         do {
-            try await vaultListModel.permanentlyDeleteCipher(accountID: accountID, cipherID: cipherID)
-            onCipherPermanentlyDeleted?([cipherID])
-            showToast(localized("Deleted permanently"))
+            try await session.deleteCipherPermanently(id: cipherID)
+            destructiveConfirmation = nil
+            await store.refreshVaultProjections()
+            await onItemsMutated?()
         } catch {
-            showToast(error.localizedDescription)
+            errorMessage = VaultCoreError.map(error).localizedDescription
         }
     }
 
-    public func confirmBulkPermanentDelete(accountID: String, cipherIDs: Set<String>) async {
-        destructiveConfirmation = nil
-        let result = await vaultListModel.bulkPermanentlyDelete(accountID: accountID, cipherIDs: cipherIDs)
-        onCipherPermanentlyDeleted?(cipherIDs)
-        showToast(
-            VaultFeedbackFormatter.bulkToast(
-                action: .deletedPermanently,
-                result: result,
-                locale: localeProvider?()
-            )
-        )
+    public func confirmBulkPermanentDelete(accountID: String = "", cipherIDs: Set<String>) async {
+        _ = accountID
+        do {
+            for id in cipherIDs {
+                try await session.deleteCipherPermanently(id: id)
+            }
+            destructiveConfirmation = nil
+            await store.refreshVaultProjections()
+            await onItemsMutated?()
+        } catch {
+            errorMessage = VaultCoreError.map(error).localizedDescription
+        }
     }
 
-    // MARK: - Helpers
-
-    public func showToast(_ message: String) {
-        vaultListModel.dismissUndoBanner()
-        toastCoordinator.show(message: message, duration: VaultMotion.resultToastDuration)
-    }
-
-    public func clearTransientState() {
+    public func clear() {
         pendingRepromptAction = nil
         activeFolderDialog = nil
         folderDialogName = ""
         destructiveConfirmation = nil
+        toastMessage = nil
+        errorMessage = nil
     }
 
-    private func localized(_ key: String.LocalizationValue) -> String {
-        VaultFeedbackFormatter.localized(key, locale: localeProvider?())
+    private static func extractSecret(_ field: SecretFieldKind, from cipher: PlaintextCipher) -> String? {
+        switch field {
+        case .password: return cipher.login?.password
+        case .totp: return cipher.login?.totp
+        case .cardNumber: return cipher.card?.number
+        case .cardCode: return cipher.card?.code
+        case .identitySSN: return cipher.identity?.ssn
+        case .identityPassportNumber: return cipher.identity?.passportNumber
+        case .identityLicenseNumber: return cipher.identity?.licenseNumber
+        case .sshPrivateKey: return cipher.sshKey?.privateKey
+        case .notes: return cipher.notes
+        case .customField(let idx): return cipher.fields.indices.contains(idx) ? cipher.fields[idx].value : nil
+        case .passwordHistory(let idx): return cipher.passwordHistory.indices.contains(idx) ? cipher.passwordHistory[idx].password : nil
+        }
     }
 }

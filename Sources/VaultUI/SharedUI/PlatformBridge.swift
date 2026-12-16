@@ -1,6 +1,6 @@
 import Foundation
 import SwiftUI
-import VaultCoreAPI
+import VaultCore
 import VaultPrimitives
 
 /// Platform-specific capabilities injected by thin L4 app shells (`OpenVault-macOS` and

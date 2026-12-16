@@ -8,7 +8,7 @@ extension VaultKeyring {
         record: CipherRecordInput
     ) throws -> PlaintextCipher {
         let context = try requireContext(for: accountID)
-        let baseKey = try resolveBaseKey(in: context, organizationID: record.organizationID)
+        let baseKey = context.userKey
         let itemKey = try record.encCipherKey.map { try Self.unwrapSymmetricKey($0, using: baseKey) }
         defer { itemKey?.erase() }
         let effectiveKey = itemKey ?? baseKey
@@ -140,12 +140,8 @@ extension VaultKeyring {
             name: name,
             notes: notes,
             folderID: record.folderID,
-            organizationID: record.organizationID,
-            collectionIDs: payload.collectionIds ?? [],
             favorite: record.favorite,
             reprompt: record.reprompt,
-            edit: record.edit,
-            viewPassword: record.viewPassword,
             usesPerItemKey: record.encCipherKey != nil,
             login: plaintextLogin,
             card: plaintextCard,

@@ -2,7 +2,6 @@ import AppKit
 import Observation
 import SwiftUI
 import VaultCore
-import VaultCoreAPI
 import VaultUI
 import VaultPrimitives
 
@@ -1057,9 +1056,9 @@ private struct SSHApprovalPanelView: View {
             } catch let coreError as VaultCoreError {
                 guard !Task.isCancelled else { return }
                 switch coreError {
-                case .biometricCanceled:
+                case .biometricCancelled:
                     phase = .waiting
-                case .biometricFallbackToPassword, .biometricUnavailable:
+                case .biometricUnavailable:
                     phase = .waiting
                     revealPasswordInput()
                 default:

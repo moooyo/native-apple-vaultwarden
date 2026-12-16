@@ -21,14 +21,14 @@ struct BitwardenAPIClientTests {
         accountID: String = "acct-1",
         token: String = "tok-initial",
         refreshHandler: TokenRefreshHandler? = nil
-    ) async throws -> (BitwardenAPIClient, AccountSessionLease) {
+    ) async throws -> (BitwardenAPIClient, UInt64) {
         let env = try ServerEnvironment(baseURL: URL(string: "https://\(host)")!)
         let transport = HTTPTransport(baseConfiguration: StubURLProtocol.makeStubSessionConfiguration())
         let auth = AuthMiddleware()
-        let lease = AccountSessionLease(accountID: accountID, sessionID: UUID(), generation: 1)
+        let lease = UInt64(1)
         await auth.installGrant(
             accountID: accountID,
-            lease: lease,
+            generation: lease,
             grant: AccessGrant(token: token, expiresIn: 3600)
         )
         let client = BitwardenAPIClient(
@@ -224,16 +224,16 @@ struct BitwardenAPIClientTests {
             AccessGrant(token: "tok-after-401", expiresIn: 3600)
         }
 
-        let rev = try await client.revisionDate(accountID: "acct-1", lease: lease)
+        let rev = try await client.revisionDate(accountID: "acct-1", generation: lease)
         #expect(rev.rawMilliseconds == 1_733_702_400_000)
 
-        let syncResp = try await client.sync(accountID: "acct-1", lease: lease)
+        let syncResp = try await client.sync(accountID: "acct-1", generation: lease)
         #expect(syncResp.profile.id == "u1")
         #expect(syncResp.ciphers.count == 1)
         #expect(syncResp.ciphers[0].id == "c1")
         #expect(syncCallCount.withLock { $0 } == 2)
 
-        let prof = try await client.profile(accountID: "acct-1", lease: lease)
+        let prof = try await client.profile(accountID: "acct-1", generation: lease)
         #expect(prof.email == "user@example.com")
         #expect(prof.name == "Alice")
     }
@@ -290,41 +290,34 @@ struct BitwardenAPIClientTests {
         }
         let req = CipherRequest(type: .login, name: encName)
 
-        let created = try await client.createCipher(req, accountID: "acct-1", lease: lease)
+        let created = try await client.createCipher(req, accountID: "acct-1", generation: lease)
         #expect(created.id == "c-42")
 
         // Timeout during createCipher -> .cipherCreateUnconfirmed
         createMode.withLock { $0 = "timeout" }
         await #expect(throws: NetworkingError.cipherCreateUnconfirmed) {
-            _ = try await client.createCipher(req, accountID: "acct-1", lease: lease)
+            _ = try await client.createCipher(req, accountID: "acct-1", generation: lease)
         }
 
         // 401 during createCipher does NOT double-POST (allowRetryOn401: false)
         postAttempts.withLock { $0 = 0 }
         createMode.withLock { $0 = "401" }
         await #expect(throws: NetworkingError.unauthorized(message: "Unauthorized")) {
-            _ = try await client.createCipher(req, accountID: "acct-1", lease: lease)
+            _ = try await client.createCipher(req, accountID: "acct-1", generation: lease)
         }
         #expect(postAttempts.withLock { $0 } == 1)
 
-        // Collections create, update, soft-delete, restore, archive, unarchive, delete
-        let colCreated = try await client.createCipherWithCollections(
-            CipherCreateWithCollectionsRequest(cipher: req, collectionIds: ["col-1"]),
-            accountID: "acct-1",
-            lease: lease
-        )
-        #expect(colCreated.id == "c-42")
-
-        _ = try await client.updateCipher(id: "c-42", request: req, accountID: "acct-1", lease: lease)
-        try await client.softDeleteCipher(id: "c-42", accountID: "acct-1", lease: lease)
-        _ = try await client.restoreCipher(id: "c-42", accountID: "acct-1", lease: lease)
-        _ = try await client.archiveCipher(id: "c-42", accountID: "acct-1", lease: lease)
-        _ = try await client.unarchiveCipher(id: "c-42", accountID: "acct-1", lease: lease)
-        try await client.deleteCipher(id: "c-42", accountID: "acct-1", lease: lease)
+        // Update, soft-delete, restore, archive, unarchive, delete
+        _ = try await client.updateCipher(id: "c-42", request: req, accountID: "acct-1", generation: lease)
+        try await client.softDeleteCipher(id: "c-42", accountID: "acct-1", generation: lease)
+        _ = try await client.restoreCipher(id: "c-42", accountID: "acct-1", generation: lease)
+        _ = try await client.archiveCipher(id: "c-42", accountID: "acct-1", generation: lease)
+        _ = try await client.unarchiveCipher(id: "c-42", accountID: "acct-1", generation: lease)
+        try await client.deleteCipher(id: "c-42", accountID: "acct-1", generation: lease)
 
         // Path traversal rejected before transport
         await #expect(throws: NetworkingError.invalidPathComponent("../admin")) {
-            try await client.deleteCipher(id: "../admin", accountID: "acct-1", lease: lease)
+            try await client.deleteCipher(id: "../admin", accountID: "acct-1", generation: lease)
         }
     }
 
@@ -398,25 +391,25 @@ struct BitwardenAPIClientTests {
         let (client, lease) = try await makeClient(host: host)
 
         // Folders + paginationUnsupported
-        let folderList = try await client.folders(accountID: "acct-1", lease: lease)
+        let folderList = try await client.folders(accountID: "acct-1", generation: lease)
         #expect(folderList.count == 1)
         #expect(folderList[0].id == "f-1")
 
         folderReturnPaginated.withLock { $0 = true }
         await #expect(throws: NetworkingError.paginationUnsupported) {
-            _ = try await client.folders(accountID: "acct-1", lease: lease)
+            _ = try await client.folders(accountID: "acct-1", generation: lease)
         }
 
-        _ = try await client.createFolder(FolderRequest(name: enc), accountID: "acct-1", lease: lease)
-        _ = try await client.updateFolder(id: "f-1", request: FolderRequest(name: enc), accountID: "acct-1", lease: lease)
-        try await client.deleteFolder(id: "f-1", accountID: "acct-1", lease: lease)
+        _ = try await client.createFolder(FolderRequest(name: enc), accountID: "acct-1", generation: lease)
+        _ = try await client.updateFolder(id: "f-1", request: FolderRequest(name: enc), accountID: "acct-1", generation: lease)
+        try await client.deleteFolder(id: "f-1", accountID: "acct-1", generation: lease)
 
         // Sends
-        let sendList = try await client.sends(accountID: "acct-1", lease: lease)
+        let sendList = try await client.sends(accountID: "acct-1", generation: lease)
         #expect(sendList.count == 1)
         let sendReq = SendRequest(type: .text, key: enc, name: enc, deletionDate: Date())
-        _ = try await client.createTextSend(sendReq, accountID: "acct-1", lease: lease)
-        let fileSendResp = try await client.createFileSend(sendReq, accountID: "acct-1", lease: lease)
+        _ = try await client.createTextSend(sendReq, accountID: "acct-1", generation: lease)
+        let fileSendResp = try await client.createFileSend(sendReq, accountID: "acct-1", generation: lease)
         #expect(fileSendResp.sendResponse.id == "s-1")
 
         // Create temp file for streaming upload tests
@@ -432,7 +425,7 @@ struct BitwardenAPIClientTests {
             fileURL: tempFile,
             uploadType: .direct,
             accountID: "acct-1",
-            lease: lease
+            generation: lease
         )
 
         // Azure upload does NOT leak Bearer token and sets x-ms-blob-type: BlockBlob
@@ -443,21 +436,21 @@ struct BitwardenAPIClientTests {
             uploadURL: URL(string: "https://\(azureHost)/blob/file-1?sig=abc")!,
             uploadType: .azure,
             accountID: "acct-1",
-            lease: lease
+            generation: lease
         )
         #expect(azureAuthHeader.withLock { $0 } == nil)
         #expect(azureBlobType.withLock { $0 } == "BlockBlob")
 
-        _ = try await client.updateSend(id: "s-1", request: sendReq, accountID: "acct-1", lease: lease)
-        _ = try await client.removeSendPassword(id: "s-1", accountID: "acct-1", lease: lease)
-        try await client.deleteSend(id: "s-1", accountID: "acct-1", lease: lease)
+        _ = try await client.updateSend(id: "s-1", request: sendReq, accountID: "acct-1", generation: lease)
+        _ = try await client.removeSendPassword(id: "s-1", accountID: "acct-1", generation: lease)
+        try await client.deleteSend(id: "s-1", accountID: "acct-1", generation: lease)
 
         // Attachments
         let attCreate = try await client.createAttachment(
             cipherID: "c-1",
             request: AttachmentUploadRequest(key: enc, fileName: enc, fileSize: payloadBytes.count),
             accountID: "acct-1",
-            lease: lease
+            generation: lease
         )
         #expect(attCreate.attachmentId == "att-1")
 
@@ -467,7 +460,7 @@ struct BitwardenAPIClientTests {
             fileURL: tempFile,
             uploadType: .direct,
             accountID: "acct-1",
-            lease: lease
+            generation: lease
         )
 
         let bodies = uploadedMultipartBodies.withLock { $0 }
@@ -482,12 +475,12 @@ struct BitwardenAPIClientTests {
             cipherID: "c-1",
             attachmentID: "att-1",
             accountID: "acct-1",
-            lease: lease
+            generation: lease
         )
         #expect(dlInfo.id == "att-1")
         #expect(dlInfo.size == "42")
 
-        try await client.deleteAttachment(cipherID: "c-1", attachmentID: "att-1", accountID: "acct-1", lease: lease)
+        try await client.deleteAttachment(cipherID: "c-1", attachmentID: "att-1", accountID: "acct-1", generation: lease)
     }
 
     @Test("429 Retry-After header parsing")
@@ -555,7 +548,7 @@ struct BitwardenAPIClientTests {
                 uploadURL: metadataURL,
                 uploadType: .azure,
                 accountID: "acct-1",
-                lease: lease
+                generation: lease
             )
         }
         await #expect(throws: NetworkingError.invalidServerURL) {
@@ -566,7 +559,7 @@ struct BitwardenAPIClientTests {
                 uploadURL: metadataURL,
                 uploadType: .azure,
                 accountID: "acct-1",
-                lease: lease
+                generation: lease
             )
         }
     }
@@ -600,20 +593,20 @@ struct BitwardenAPIClientTests {
         let fileSendReq = SendRequest(type: .file, key: enc, name: enc, deletionDate: Date(timeIntervalSinceNow: 3600))
 
         await #expect(throws: NetworkingError.unauthorized(message: "Token rejected")) {
-            _ = try await client.createFolder(FolderRequest(name: enc), accountID: "acct-1", lease: lease)
+            _ = try await client.createFolder(FolderRequest(name: enc), accountID: "acct-1", generation: lease)
         }
         await #expect(throws: NetworkingError.unauthorized(message: "Token rejected")) {
-            _ = try await client.createTextSend(textSendReq, accountID: "acct-1", lease: lease)
+            _ = try await client.createTextSend(textSendReq, accountID: "acct-1", generation: lease)
         }
         await #expect(throws: NetworkingError.unauthorized(message: "Token rejected")) {
-            _ = try await client.createFileSend(fileSendReq, accountID: "acct-1", lease: lease)
+            _ = try await client.createFileSend(fileSendReq, accountID: "acct-1", generation: lease)
         }
         await #expect(throws: NetworkingError.unauthorized(message: "Token rejected")) {
             _ = try await client.createAttachment(
                 cipherID: "c-1",
                 request: AttachmentUploadRequest(key: enc, fileName: enc, fileSize: 17),
                 accountID: "acct-1",
-                lease: lease
+                generation: lease
             )
         }
         await #expect(throws: NetworkingError.unauthorized(message: "Token rejected")) {
@@ -623,7 +616,7 @@ struct BitwardenAPIClientTests {
                 fileURL: tempFile,
                 uploadType: .direct,
                 accountID: "acct-1",
-                lease: lease
+                generation: lease
             )
         }
 
@@ -679,20 +672,20 @@ struct BitwardenAPIClientTests {
         let (client, lease) = try await makeClient(host: host)
 
         // Idempotent GET with Retry-After: 0 retries once and succeeds.
-        let rev = try await client.revisionDate(accountID: "acct-1", lease: lease)
+        let rev = try await client.revisionDate(accountID: "acct-1", generation: lease)
         #expect(rev.rawMilliseconds == 1_733_702_400_000)
         #expect(revAttempts.withLock { $0 } == 2)
 
         // Idempotent GET with Retry-After: 30 (> 5s cap) fails immediately with 1 attempt.
         await #expect(throws: NetworkingError.httpStatus(429, message: "Too long", retryAfter: 30)) {
-            _ = try await client.profile(accountID: "acct-1", lease: lease)
+            _ = try await client.profile(accountID: "acct-1", generation: lease)
         }
         #expect(profileAttempts.withLock { $0 } == 1)
 
         // Non-idempotent POST never retries even when Retry-After is 0.
         let enc = makeEncString("Folder")
         await #expect(throws: NetworkingError.httpStatus(429, message: "Write limited", retryAfter: 0)) {
-            _ = try await client.createFolder(FolderRequest(name: enc), accountID: "acct-1", lease: lease)
+            _ = try await client.createFolder(FolderRequest(name: enc), accountID: "acct-1", generation: lease)
         }
         #expect(folderPostAttempts.withLock { $0 } == 1)
     }

@@ -1,5 +1,5 @@
 import SwiftUI
-import VaultCoreAPI
+import VaultCore
 import VaultPrimitives
 
 /// Modal master-password confirmation sheet for ciphers protected by `reprompt != 0`.

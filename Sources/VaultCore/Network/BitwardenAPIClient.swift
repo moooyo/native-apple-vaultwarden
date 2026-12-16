@@ -60,7 +60,7 @@ public final class BitwardenAPIClient: Sendable {
         method: String,
         body: Data? = nil,
         accountID: String,
-        lease: AccountSessionLease,
+        generation: UInt64,
         isCipherCreate: Bool = false,
         allowRetryOn401: Bool = true,
         allowRetryOn429: Bool = false
@@ -70,7 +70,7 @@ public final class BitwardenAPIClient: Sendable {
             let handler = self.currentRefreshHandler()
             return try await self.authMiddleware.executeAuthenticated(
                 accountID: accountID,
-                expectedLease: lease,
+                generation: generation,
                 allowRetryOn401: allowRetryOn401,
                 refreshHandler: handler
             ) { bearer in
@@ -92,14 +92,14 @@ public final class BitwardenAPIClient: Sendable {
     func performAuthenticatedList<Element: Decodable & Sendable>(
         url: URL,
         accountID: String,
-        lease: AccountSessionLease,
+        generation: UInt64,
         allowRetryOn429: Bool = true
     ) async throws -> [Element] {
         let envelope: ListResponse<Element> = try await performAuthenticatedJSON(
             url: url,
             method: "GET",
             accountID: accountID,
-            lease: lease,
+            generation: generation,
             allowRetryOn429: allowRetryOn429
         )
         if let token = envelope.continuationToken, !token.isEmpty {
@@ -113,14 +113,14 @@ public final class BitwardenAPIClient: Sendable {
         method: String,
         body: Data? = nil,
         accountID: String,
-        lease: AccountSessionLease,
+        generation: UInt64,
         allowRetryOn401: Bool = true
     ) async throws {
         let transport = self.transport
         let handler = self.currentRefreshHandler()
         _ = try await authMiddleware.executeAuthenticated(
             accountID: accountID,
-            expectedLease: lease,
+            generation: generation,
             allowRetryOn401: allowRetryOn401,
             refreshHandler: handler
         ) { bearer in
@@ -141,7 +141,7 @@ public final class BitwardenAPIClient: Sendable {
         fileURL: URL,
         fileName: String = "data",
         accountID: String,
-        lease: AccountSessionLease,
+        generation: UInt64,
         allowRetryOn401: Bool = false
     ) async throws {
         let boundary = "OpenVault-\(UUID().uuidString)"
@@ -158,7 +158,7 @@ public final class BitwardenAPIClient: Sendable {
         let handler = self.currentRefreshHandler()
         _ = try await authMiddleware.executeAuthenticated(
             accountID: accountID,
-            expectedLease: lease,
+            generation: generation,
             allowRetryOn401: allowRetryOn401,
             refreshHandler: handler
         ) { bearer in

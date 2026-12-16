@@ -162,44 +162,6 @@ public struct DeviceMetadata: Codable, Sendable, Equatable, Hashable {
     }
 }
 
-/// Session incarnation lease used for ABA fencing across auth refresh retries
-/// and lock-free AutoFill extension validation.
-public struct AccountSessionLease: Codable, Sendable, Equatable, Hashable {
-    public let accountID: String
-    public let sessionID: UUID
-    public let generation: UInt64
-    public let issuedAt: Date
-
-    public init(
-        accountID: String,
-        sessionID: UUID = UUID(),
-        generation: UInt64 = 0,
-        issuedAt: Date = Date()
-    ) {
-        self.accountID = accountID
-        self.sessionID = sessionID
-        self.generation = generation
-        self.issuedAt = issuedAt
-    }
-
-    /// Returns `true` when both leases belong to the exact same account incarnation.
-    public func matches(_ other: AccountSessionLease) -> Bool {
-        accountID == other.accountID
-            && sessionID == other.sessionID
-            && generation == other.generation
-    }
-
-    public static func == (lhs: AccountSessionLease, rhs: AccountSessionLease) -> Bool {
-        lhs.matches(rhs)
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(accountID)
-        hasher.combine(sessionID)
-        hasher.combine(generation)
-    }
-}
-
 /// Compact account-scoped `ASCredentialIdentity.recordIdentifier` codec (`ov1|<accountTag>|<cipherID>`).
 ///
 /// Uses a truncated SHA-256 account tag so raw account UUIDs are never exposed to the OS store,

@@ -1,577 +1,302 @@
 import Foundation
 import Observation
-import VaultCoreAPI
+import VaultCore
 import VaultPrimitives
 
-/// Single-item just-in-time (JIT) redacted detail ViewModel.
+/// Identifies a revealable/copyable secret field inside `ItemDetailScreen`.
+public enum SecretFieldKind: Hashable, Sendable {
+    case password
+    case totp
+    case cardNumber
+    case cardCode
+    case identitySSN
+    case identityPassportNumber
+    case identityLicenseNumber
+    case sshPrivateKey
+    case notes
+    case customField(index: Int)
+    case passwordHistory(index: Int)
+}
+
+/// Single-item JIT detail ViewModel backed directly by `PlaintextCipher`.
 ///
-/// Loads a zero-secret `CipherDetailView` on demand and fetches individual secret fields
-/// strictly upon explicit reveal or copy, purging all revealed values on backgrounding,
-/// lock, or item switch.
+/// Eliminates the `CipherDetailView` intermediate DTO and per-field reveal IPC round-trips:
+/// non-reprompt items decrypt once on selection, while reprompt items verify master password
+/// before decrypting or revealing secrets.
 @MainActor
 @Observable
 public final class ItemDetailViewModel {
-    public private(set) var accountID: String?
+    public let session: VaultSession
+
     public private(set) var cipherID: String?
-    public private(set) var cipher: CipherDetailView?
+    public private(set) var cipher: PlaintextCipher?
+    public private(set) var summaryFallback: CipherSummary?
+    public private(set) var revealedFields: Set<SecretFieldKind> = []
+    public private(set) var currentTOTP: TOTPCodeSnapshot?
     public private(set) var isLoading: Bool = false
+    public private(set) var isCloning: Bool = false
+    public private(set) var isUploadingAttachment: Bool = false
+    public private(set) var isDeletingPasskey: Bool = false
+    public private(set) var activeAttachmentID: String?
     public var errorMessage: String?
     public var statusMessage: String?
-    public private(set) var revealedFields: Set<SecretFieldKind> = []
-    public private(set) var revealedValues: [SecretFieldKind: String] = [:]
-    public private(set) var currentTOTP: TOTPCodeSnapshot?
-    public private(set) var isUploadingAttachment: Bool = false
-    public private(set) var activeAttachmentID: String?
-    public private(set) var isDeletingPasskey: Bool = false
-    public private(set) var isCloning: Bool = false
 
-    /// Whether the currently loaded cipher requires master-password reprompt verification
-    /// before revealing secrets or opening the item editor.
+    @ObservationIgnored
+    private var verifiedRepromptPassword: String?
+
     public var requiresReprompt: Bool {
-        (cipher?.reprompt ?? 0) != 0
+        (cipher?.reprompt ?? summaryFallback?.reprompt ?? 0) != 0 && verifiedRepromptPassword == nil
     }
 
-    @ObservationIgnored private let core: any VaultItemServicing
-    @ObservationIgnored private var loadRequestID: UInt64 = 0
-    @ObservationIgnored private var lastTOTPRefreshedAt: Date?
-    @ObservationIgnored private var lastTOTPRefreshedCipherID: String?
-    @ObservationIgnored private var pendingEditRepromptPassword: String?
-    @ObservationIgnored private var eventSubscription: VaultEventSubscription?
-    @ObservationIgnored private var silentRefreshTask: Task<Void, Never>?
-
-    public init(core: any VaultItemServicing) {
-        self.core = core
+    public func consumePendingEditRepromptPassword() -> String? {
+        verifiedRepromptPassword
     }
 
-    isolated deinit {
-        eventSubscription?.cancel()
-        silentRefreshTask?.cancel()
+    public init(session: VaultSession) {
+        self.session = session
     }
 
-    /// Subscribes to `dispatcher` for `accountID` so open detail panes silently refresh on
-    /// `.vaultContentInvalidated`, hide revealed secrets if `revisionDate` changed, and clear
-    /// when the cipher is deleted remotely or the session locks/signs out.
-    public func observe(accountID: String, via dispatcher: VaultEventDispatcher) {
-        eventSubscription?.cancel()
-        silentRefreshTask?.cancel()
-        silentRefreshTask = nil
-        eventSubscription = dispatcher.subscribe(accountID: accountID) { [weak self] event in
-            guard let self else { return }
-            switch event {
-            case .vaultContentInvalidated(let id, _) where id == accountID:
-                self.scheduleSilentRefresh(accountID: id)
-            case .session(.locked(let id)) where id == accountID,
-                 .session(.signedOut(let id)) where id == accountID:
-                self.clear()
-            default:
-                break
-            }
-        }
-    }
-
-    /// Cancels the active `VaultEventDispatcher` subscription and any in-flight silent refresh.
-    public func stopObserving() {
-        eventSubscription?.cancel()
-        eventSubscription = nil
-        silentRefreshTask?.cancel()
-        silentRefreshTask = nil
-    }
-
-    private func scheduleSilentRefresh(accountID: String) {
-        guard self.accountID == accountID, let activeCipherID = self.cipherID else { return }
-        silentRefreshTask?.cancel()
-        silentRefreshTask = Task { @MainActor [weak self] in
-            await self?.performSilentRefresh(accountID: accountID, cipherID: activeCipherID)
-        }
-    }
-
-    private func performSilentRefresh(accountID: String, cipherID: String) async {
-        let capturedRequestID = loadRequestID
-        let previousRevisionDate = cipher?.revisionDate
-
-        do {
-            let detail = try await core.cipherDetail(accountID: accountID, cipherID: cipherID)
-            guard !Task.isCancelled,
-                  capturedRequestID == loadRequestID,
-                  self.accountID == accountID,
-                  self.cipherID == cipherID else {
-                return
-            }
-
-            let revisionChanged = detail.revisionDate != previousRevisionDate
-            if revisionChanged {
-                hideAllSecrets()
-            }
-
-            let hasTOTP = detail.type == .login && (detail.login?.hasTOTP ?? false)
-            if hasTOTP {
-                if revisionChanged || currentTOTP == nil {
-                    let now = Date()
-                    let totpSnapshot = try? await core.totpCode(accountID: accountID, cipherID: cipherID, at: now)
-                    guard !Task.isCancelled,
-                          capturedRequestID == loadRequestID,
-                          self.accountID == accountID,
-                          self.cipherID == cipherID else {
-                        return
-                    }
-                    self.currentTOTP = totpSnapshot
-                    self.lastTOTPRefreshedAt = totpSnapshot != nil ? now : nil
-                    self.lastTOTPRefreshedCipherID = totpSnapshot != nil ? cipherID : nil
-                }
-            } else if currentTOTP != nil {
-                self.currentTOTP = nil
-                self.lastTOTPRefreshedAt = nil
-                self.lastTOTPRefreshedCipherID = nil
-            }
-
-            if self.cipher != detail {
-                self.cipher = detail
-            }
-        } catch {
-            if error is CancellationError || Task.isCancelled {
-                return
-            }
-            guard capturedRequestID == loadRequestID,
-                  self.accountID == accountID,
-                  self.cipherID == cipherID else {
-                return
-            }
-            // Cipher was deleted remotely or vault locked — purge the stale detail immediately.
-            clear()
-        }
-    }
-
-    /// Loads a single redacted `CipherDetailView` JIT, immediately hiding any previously revealed secrets.
-    @discardableResult
-    public func load(
-        accountID: String,
-        cipherID: String,
-        at date: Date = Date()
-    ) async -> CipherDetailView? {
-        silentRefreshTask?.cancel()
-        silentRefreshTask = nil
-        hideAllSecrets()
-        loadRequestID &+= 1
-        let currentRequestID = loadRequestID
-
-        let isAccountSwitch = self.accountID != nil && self.accountID != accountID
-        self.accountID = accountID
-        self.cipherID = cipherID
-        if isAccountSwitch {
+    public func load(cipherID: String, repromptPassword: String? = nil) async {
+        let switchedItem = (self.cipherID != cipherID)
+        if switchedItem {
+            self.cipherID = cipherID
             self.cipher = nil
+            self.revealedFields.removeAll()
             self.currentTOTP = nil
-            self.lastTOTPRefreshedAt = nil
-            self.lastTOTPRefreshedCipherID = nil
+            self.verifiedRepromptPassword = nil
+            self.errorMessage = nil
+            self.statusMessage = nil
         }
-        self.isLoading = true
-        self.errorMessage = nil
-        self.statusMessage = nil
-        self.isUploadingAttachment = false
-        self.activeAttachmentID = nil
-        self.isDeletingPasskey = false
-        self.isCloning = false
+
+        isLoading = true
+        defer { isLoading = false }
+
+        let effectivePassword = repromptPassword ?? verifiedRepromptPassword
+        let summaries = (try? await session.allSummaries()) ?? []
+        summaryFallback = summaries.first { $0.id == cipherID }
 
         do {
-            let detail = try await core.cipherDetail(accountID: accountID, cipherID: cipherID)
-            guard currentRequestID == loadRequestID else { return nil }
-
-            let hasTOTP = detail.type == .login && (detail.login?.hasTOTP ?? false)
-
-            let totpSnapshot: TOTPCodeSnapshot?
-            if hasTOTP {
-                totpSnapshot = try? await core.totpCode(accountID: accountID, cipherID: cipherID, at: date)
-                guard currentRequestID == loadRequestID else { return nil }
-            } else {
-                totpSnapshot = nil
+            let detail = try await session.cipherDetail(id: cipherID, repromptPassword: effectivePassword)
+            guard self.cipherID == cipherID else { return }
+            if let repromptPassword, !repromptPassword.isEmpty {
+                verifiedRepromptPassword = repromptPassword
             }
-
             self.cipher = detail
-            self.currentTOTP = totpSnapshot
-            self.lastTOTPRefreshedAt = totpSnapshot != nil ? date : nil
-            self.lastTOTPRefreshedCipherID = totpSnapshot != nil ? cipherID : nil
-            self.isLoading = false
-            return detail
+            self.errorMessage = nil
+            await refreshTOTPIfNeeded()
+        } catch VaultCoreError.repromptRequired {
+            guard self.cipherID == cipherID else { return }
+            self.cipher = nil
+            self.errorMessage = nil
         } catch {
-            guard currentRequestID == loadRequestID else { return nil }
-            if self.cipher?.id != cipherID {
-                self.cipher = nil
-                self.currentTOTP = nil
-                self.lastTOTPRefreshedAt = nil
-                self.lastTOTPRefreshedCipherID = nil
-            }
-            self.isLoading = false
-            self.errorMessage = error.localizedDescription
-            return nil
+            guard self.cipherID == cipherID else { return }
+            self.errorMessage = VaultCoreError.map(error).localizedDescription
         }
     }
 
-    /// Returns whether `field` is currently marked revealed in the detail view.
+    public func clear() {
+        cipherID = nil
+        cipher = nil
+        summaryFallback = nil
+        revealedFields.removeAll()
+        currentTOTP = nil
+        verifiedRepromptPassword = nil
+        errorMessage = nil
+        statusMessage = nil
+    }
+
+    public var revealedValues: [SecretFieldKind: String] {
+        var result: [SecretFieldKind: String] = [:]
+        for field in revealedFields {
+            if let value = secretValue(for: field) {
+                result[field] = value
+            }
+        }
+        return result
+    }
+
     public func isRevealed(_ field: SecretFieldKind) -> Bool {
         revealedFields.contains(field)
     }
 
-    /// Toggles the revealed state for `field`. Hiding discards any cached revealed value.
+    public func secretValue(for field: SecretFieldKind) -> String? {
+        guard let cipher else { return nil }
+        switch field {
+        case .password:
+            return cipher.login?.password
+        case .totp:
+            return currentTOTP?.code ?? cipher.login?.totp
+        case .cardNumber:
+            return cipher.card?.number
+        case .cardCode:
+            return cipher.card?.code
+        case .identitySSN:
+            return cipher.identity?.ssn
+        case .identityPassportNumber:
+            return cipher.identity?.passportNumber
+        case .identityLicenseNumber:
+            return cipher.identity?.licenseNumber
+        case .sshPrivateKey:
+            return cipher.sshKey?.privateKey
+        case .notes:
+            return cipher.notes
+        case .customField(let index):
+            guard cipher.fields.indices.contains(index) else { return nil }
+            return cipher.fields[index].value
+        case .passwordHistory(let index):
+            guard cipher.passwordHistory.indices.contains(index) else { return nil }
+            return cipher.passwordHistory[index].password
+        }
+    }
+
+    public func revealSecret(_ field: SecretFieldKind, repromptPassword: String? = nil) async throws -> String? {
+        if let repromptPassword, !repromptPassword.isEmpty {
+            let valid = try await session.verifyMasterPassword(repromptPassword)
+            guard valid else { throw VaultCoreError.invalidMasterPassword }
+            verifiedRepromptPassword = repromptPassword
+            if cipher == nil, let cipherID {
+                await load(cipherID: cipherID, repromptPassword: repromptPassword)
+            }
+        }
+        revealedFields.insert(field)
+        return secretValue(for: field)
+    }
+
     public func toggleReveal(_ field: SecretFieldKind) {
         if revealedFields.contains(field) {
-            hideSecret(field)
+            revealedFields.remove(field)
         } else {
             revealedFields.insert(field)
         }
     }
 
-    /// Explicitly hides a single secret field and purges its cached revealed plaintext,
-    /// invalidating any in-flight asynchronous reveal for the same field.
     public func hideSecret(_ field: SecretFieldKind) {
-        fieldHideGenerations[field, default: 0] &+= 1
         revealedFields.remove(field)
-        revealedValues.removeValue(forKey: field)
     }
 
-    /// Hides all currently revealed fields and purges cached revealed values.
-    /// Call on app backgrounding, lock, and item switches.
     public func hideAllSecrets() {
-        hideAllGeneration &+= 1
-        fieldHideGenerations.removeAll()
         revealedFields.removeAll()
-        revealedValues.removeAll()
-        pendingEditRepromptPassword = nil
     }
 
-    @ObservationIgnored private var hideAllGeneration: UInt64 = 0
-    @ObservationIgnored private var fieldHideGenerations: [SecretFieldKind: UInt64] = [:]
-
-    /// Fetches a single secret field JIT via `core.revealSecret(...)`, marking it revealed.
-    /// Throws `VaultCoreError.locked` if the view model was cleared, hidden, or switched while in flight.
-    @discardableResult
-    public func revealSecret(
-        _ field: SecretFieldKind,
-        repromptPassword: String? = nil
-    ) async throws -> String {
-        guard let accountID, let cipherID else {
-            let error = VaultCoreError.invalidInput("No cipher is currently loaded.")
-            errorMessage = error.localizedDescription
-            throw error
-        }
-
-        let currentRequestID = loadRequestID
-        let capturedHideAll = hideAllGeneration
-        let capturedFieldHide = fieldHideGenerations[field, default: 0]
-        errorMessage = nil
-
-        do {
-            let secret = try await core.revealSecret(
-                accountID: accountID,
-                cipherID: cipherID,
-                field: field,
-                repromptPassword: repromptPassword
-            )
-            guard currentRequestID == loadRequestID,
-                  capturedHideAll == hideAllGeneration,
-                  capturedFieldHide == fieldHideGenerations[field, default: 0] else {
-                throw VaultCoreError.locked
+    public func fetchSecretForCopy(_ field: SecretFieldKind, repromptPassword: String? = nil) async throws -> String? {
+        if let repromptPassword, !repromptPassword.isEmpty {
+            let valid = try await session.verifyMasterPassword(repromptPassword)
+            guard valid else { throw VaultCoreError.invalidMasterPassword }
+            verifiedRepromptPassword = repromptPassword
+            if cipher == nil, let cipherID {
+                await load(cipherID: cipherID, repromptPassword: repromptPassword)
             }
-            revealedFields.insert(field)
-            revealedValues[field] = secret
-            return secret
-        } catch {
-            if currentRequestID == loadRequestID,
-               capturedHideAll == hideAllGeneration,
-               capturedFieldHide == fieldHideGenerations[field, default: 0] {
-                errorMessage = error.localizedDescription
-            }
-            throw error
         }
+        return secretValue(for: field)
     }
 
-    /// Fetches a single secret field JIT for clipboard copy without storing it in `revealedValues`.
-    public func fetchSecretForCopy(
-        _ field: SecretFieldKind,
-        repromptPassword: String? = nil
-    ) async throws -> String {
-        if let cached = revealedValues[field] {
-            return cached
+    public func loadEditDraft(repromptPassword: String? = nil) async throws -> PlaintextCipher {
+        guard let cipherID else { throw VaultCoreError.itemNotFound }
+        let password = repromptPassword ?? verifiedRepromptPassword
+        let detail = try await session.cipherDetail(id: cipherID, repromptPassword: password)
+        if let repromptPassword, !repromptPassword.isEmpty {
+            verifiedRepromptPassword = repromptPassword
         }
-        guard let accountID, let cipherID else {
-            throw VaultCoreError.invalidInput("No cipher is currently loaded.")
-        }
-        let currentRequestID = loadRequestID
-        let secret = try await core.revealSecret(
-            accountID: accountID,
-            cipherID: cipherID,
-            field: field,
-            repromptPassword: repromptPassword
-        )
-        guard currentRequestID == loadRequestID else {
-            throw VaultCoreError.locked
-        }
-        return secret
+        self.cipher = detail
+        return detail
     }
 
-    /// Fetches an editable `CipherEditDraft` JIT when the user explicitly initiates editing.
-    public func loadEditDraft(repromptPassword: String? = nil) async throws -> CipherEditDraft {
-        guard let accountID, let cipherID else {
-            throw VaultCoreError.invalidInput("No cipher is currently loaded.")
-        }
-        let currentRequestID = loadRequestID
-        let draft = try await core.cipherEditDraft(
-            accountID: accountID,
-            cipherID: cipherID,
-            repromptPassword: repromptPassword
-        )
-        guard currentRequestID == loadRequestID else {
-            throw VaultCoreError.locked
-        }
-        pendingEditRepromptPassword = draft.reprompt != 0 ? repromptPassword : nil
-        return draft
-    }
-
-    /// Consumes and clears the verified reprompt password captured when opening the edit draft.
-    public func consumePendingEditRepromptPassword() -> String? {
-        defer { pendingEditRepromptPassword = nil }
-        return pendingEditRepromptPassword
-    }
-
-    /// Refreshes the live TOTP snapshot for the currently loaded login cipher at `date`.
-    public func refreshTOTP(at date: Date = Date()) async {
-        guard let accountID,
-              let cipherID,
-              let cipher,
-              cipher.type == .login,
-              cipher.login?.hasTOTP == true else {
-            currentTOTP = nil
-            lastTOTPRefreshedAt = nil
-            lastTOTPRefreshedCipherID = nil
-            return
-        }
-
-        let currentRequestID = loadRequestID
-        do {
-            let snapshot = try await core.totpCode(accountID: accountID, cipherID: cipherID, at: date)
-            guard currentRequestID == loadRequestID else { return }
-            currentTOTP = snapshot
-            lastTOTPRefreshedAt = date
-            lastTOTPRefreshedCipherID = cipherID
-        } catch {
-            guard currentRequestID == loadRequestID else { return }
-            currentTOTP = nil
-            lastTOTPRefreshedAt = nil
-            lastTOTPRefreshedCipherID = nil
-        }
-    }
-
-    /// Refreshes the live TOTP snapshot only if none is cached for the active cipher or the
-    /// RFC 6238 time step boundary has changed since the last refresh.
     public func refreshTOTPIfNeeded(at date: Date = Date()) async {
         guard let cipherID,
-              let cipher,
-              cipher.type == .login,
-              cipher.login?.hasTOTP == true else {
+              cipher?.type == .login,
+              !(cipher?.login?.totp?.isEmpty ?? true) else {
+            currentTOTP = nil
             return
         }
-
-        if let currentTOTP,
-           lastTOTPRefreshedCipherID == cipherID,
-           let lastTOTPRefreshedAt {
-            let period = Int64(max(1, currentTOTP.period))
-            let lastStep = Int64(floor(lastTOTPRefreshedAt.timeIntervalSince1970)) / period
-            let currentStep = Int64(floor(date.timeIntervalSince1970)) / period
-            if currentStep == lastStep {
-                return
-            }
-        }
-
-        await refreshTOTP(at: date)
+        currentTOTP = try? await session.totpCode(cipherID: cipherID, at: date)
     }
 
-    /// Best-effort audit/recency usage recording when the user copies or uses a field.
-    public func recordUse(context: String = "detail") async {
-        guard let accountID, let cipherID else { return }
-        try? await core.recordUse(accountID: accountID, cipherID: cipherID, context: context)
+    public func recordUse() async {
+        guard let cipherID else { return }
+        await session.recordItemUse(id: cipherID)
     }
 
-    // MARK: - Attachments
-
-    /// Encrypts and uploads a local file as an attachment to the currently loaded cipher,
-    /// refreshing `cipher` with the updated redacted detail view.
     @discardableResult
+    public func cloneCurrentCipher(repromptPassword: String? = nil) async throws -> CipherSummary {
+        guard let cipherID else { throw VaultCoreError.itemNotFound }
+        isCloning = true
+        defer { isCloning = false }
+        let cloned = try await session.cloneCipher(
+            id: cipherID,
+            repromptPassword: repromptPassword ?? verifiedRepromptPassword
+        )
+        statusMessage = "Item cloned."
+        return cloned
+    }
+
     public func uploadAttachment(
         fileURL: URL,
         fileName: String? = nil,
         repromptPassword: String? = nil
-    ) async throws -> CipherDetailView {
-        guard let accountID, let cipherID else {
-            throw VaultCoreError.invalidInput("No cipher is currently loaded.")
-        }
-        let currentRequestID = loadRequestID
+    ) async throws {
+        guard let cipherID else { throw VaultCoreError.itemNotFound }
         isUploadingAttachment = true
-        errorMessage = nil
-        statusMessage = nil
-        defer {
-            if currentRequestID == loadRequestID {
-                isUploadingAttachment = false
-            }
-        }
-
-        do {
-            let updated = try await core.uploadAttachment(
-                accountID: accountID,
-                cipherID: cipherID,
-                fileURL: fileURL,
-                fileName: fileName,
-                repromptPassword: repromptPassword
-            )
-            guard currentRequestID == loadRequestID else {
-                throw VaultCoreError.locked
-            }
-            self.cipher = updated
-            return updated
-        } catch {
-            if currentRequestID == loadRequestID {
-                errorMessage = error.localizedDescription
-            }
-            throw error
-        }
+        defer { isUploadingAttachment = false }
+        cipher = try await session.uploadAttachment(
+            cipherID: cipherID,
+            fileURL: fileURL,
+            fileName: fileName,
+            repromptPassword: repromptPassword ?? verifiedRepromptPassword
+        )
+        statusMessage = "Attachment uploaded."
     }
 
-    /// Downloads and decrypts an attachment belonging to the currently loaded cipher.
     public func downloadAttachment(
         id attachmentID: String,
         repromptPassword: String? = nil
     ) async throws -> DownloadedAttachment {
-        guard let accountID, let cipherID else {
-            throw VaultCoreError.invalidInput("No cipher is currently loaded.")
-        }
-        let currentRequestID = loadRequestID
+        guard let cipherID else { throw VaultCoreError.itemNotFound }
         activeAttachmentID = attachmentID
-        errorMessage = nil
-        defer {
-            if currentRequestID == loadRequestID, activeAttachmentID == attachmentID {
-                activeAttachmentID = nil
-            }
-        }
-
-        let downloaded = try await core.downloadAttachment(
-            accountID: accountID,
+        defer { activeAttachmentID = nil }
+        return try await session.downloadAttachment(
             cipherID: cipherID,
             attachmentID: attachmentID,
-            repromptPassword: repromptPassword
+            repromptPassword: repromptPassword ?? verifiedRepromptPassword
         )
-        guard currentRequestID == loadRequestID else {
-            throw VaultCoreError.locked
-        }
-        return downloaded
     }
 
-    /// Deletes an attachment from the currently loaded cipher and refreshes `cipher`.
-    @discardableResult
     public func deleteAttachment(
         id attachmentID: String,
         repromptPassword: String? = nil
-    ) async throws -> CipherDetailView {
-        guard let accountID, let cipherID else {
-            throw VaultCoreError.invalidInput("No cipher is currently loaded.")
-        }
-        let currentRequestID = loadRequestID
+    ) async throws {
+        guard let cipherID else { throw VaultCoreError.itemNotFound }
         activeAttachmentID = attachmentID
-        errorMessage = nil
-        defer {
-            if currentRequestID == loadRequestID, activeAttachmentID == attachmentID {
-                activeAttachmentID = nil
-            }
-        }
-
-        let updated = try await core.deleteAttachment(
-            accountID: accountID,
+        defer { activeAttachmentID = nil }
+        cipher = try await session.deleteAttachment(
             cipherID: cipherID,
             attachmentID: attachmentID,
-            repromptPassword: repromptPassword
+            repromptPassword: repromptPassword ?? verifiedRepromptPassword
         )
-        guard currentRequestID == loadRequestID else {
-            throw VaultCoreError.locked
-        }
-        self.cipher = updated
-        return updated
+        statusMessage = "Attachment deleted."
     }
 
-    // MARK: - Passkey Deletion & Clone
-
-    /// Removes a single passkey (`credentialID`) from the currently loaded login cipher.
-    @discardableResult
     public func deletePasskey(
         credentialID: String,
         repromptPassword: String? = nil
-    ) async throws -> CipherDetailView {
-        guard let accountID, let cipherID else {
-            throw VaultCoreError.invalidInput("No cipher is currently loaded.")
-        }
-        let currentRequestID = loadRequestID
+    ) async throws {
+        guard let cipherID else { throw VaultCoreError.itemNotFound }
         isDeletingPasskey = true
-        errorMessage = nil
-        defer {
-            if currentRequestID == loadRequestID {
-                isDeletingPasskey = false
-            }
-        }
-
-        let updated = try await core.deletePasskey(
-            accountID: accountID,
+        defer { isDeletingPasskey = false }
+        cipher = try await session.deletePasskey(
             cipherID: cipherID,
             credentialID: credentialID,
-            repromptPassword: repromptPassword
+            repromptPassword: repromptPassword ?? verifiedRepromptPassword
         )
-        guard currentRequestID == loadRequestID else {
-            throw VaultCoreError.locked
-        }
-        self.cipher = updated
-        return updated
+        statusMessage = "Passkey removed."
     }
 
-    /// Creates a personal duplicate of the currently loaded cipher.
-    @discardableResult
-    public func cloneCurrentCipher(
-        repromptPassword: String? = nil
-    ) async throws -> CipherSummary {
-        guard let accountID, let cipherID else {
-            throw VaultCoreError.invalidInput("No cipher is currently loaded.")
+    /// Masks a card number as `•••• 1234` for unrevealed display.
+    public static func maskedCardNumber(_ number: String?) -> String? {
+        guard let number, !number.isEmpty else { return nil }
+        let digits = number.filter(\.isNumber)
+        if digits.count >= 4 {
+            return "•••• \(digits.suffix(4))"
         }
-        let currentRequestID = loadRequestID
-        isCloning = true
-        errorMessage = nil
-        defer {
-            if currentRequestID == loadRequestID {
-                isCloning = false
-            }
-        }
-
-        let cloned = try await core.cloneCipher(
-            accountID: accountID,
-            cipherID: cipherID,
-            repromptPassword: repromptPassword
-        )
-        guard currentRequestID == loadRequestID else {
-            throw VaultCoreError.locked
-        }
-        return cloned
-    }
-
-    /// Purges the loaded cipher, TOTP snapshot, and all revealed secrets.
-    public func clear() {
-        silentRefreshTask?.cancel()
-        silentRefreshTask = nil
-        loadRequestID &+= 1
-        hideAllSecrets()
-        accountID = nil
-        cipherID = nil
-        cipher = nil
-        currentTOTP = nil
-        lastTOTPRefreshedAt = nil
-        lastTOTPRefreshedCipherID = nil
-        isLoading = false
-        isUploadingAttachment = false
-        activeAttachmentID = nil
-        isDeletingPasskey = false
-        isCloning = false
-        errorMessage = nil
-        statusMessage = nil
+        return "••••"
     }
 }

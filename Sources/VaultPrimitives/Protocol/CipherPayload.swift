@@ -13,7 +13,6 @@ public struct CipherPayload: Codable, Sendable, Equatable {
     public var sshKey: SshKeyModel?
     public var fields: [FieldModel]?
     public var attachments: [AttachmentModel]?
-    public var collectionIds: [String]?
     public var passwordHistory: [PasswordHistoryModel]?
 
     public init(
@@ -24,7 +23,6 @@ public struct CipherPayload: Codable, Sendable, Equatable {
         sshKey: SshKeyModel? = nil,
         fields: [FieldModel]? = nil,
         attachments: [AttachmentModel]? = nil,
-        collectionIds: [String]? = nil,
         passwordHistory: [PasswordHistoryModel]? = nil
     ) {
         self.login = login
@@ -34,7 +32,6 @@ public struct CipherPayload: Codable, Sendable, Equatable {
         self.sshKey = sshKey
         self.fields = fields
         self.attachments = attachments
-        self.collectionIds = collectionIds
         self.passwordHistory = passwordHistory
     }
 
@@ -46,7 +43,6 @@ public struct CipherPayload: Codable, Sendable, Equatable {
         self.sshKey = response.sshKey
         self.fields = response.fields
         self.attachments = response.attachments
-        self.collectionIds = response.collectionIds
         self.passwordHistory = response.passwordHistory
     }
 

@@ -27,11 +27,8 @@ struct VaultKeyringCipherAndBatchTests {
             accountID: accountID,
             type: plaintext.type,
             folderID: plaintext.folderID,
-            organizationID: plaintext.organizationID,
             favorite: plaintext.favorite,
             reprompt: plaintext.reprompt,
-            edit: plaintext.edit,
-            viewPassword: plaintext.viewPassword,
             revisionDate: revisionDate,
             creationDate: plaintext.creationDate,
             deletedDate: plaintext.deletedDate,
@@ -60,11 +57,8 @@ struct VaultKeyringCipherAndBatchTests {
             name: "GitHub",
             notes: "Work account notes",
             folderID: "folder-dev",
-            collectionIDs: ["col-1"],
             favorite: true,
             reprompt: 1,
-            edit: true,
-            viewPassword: true,
             usesPerItemKey: true,
             login: PlaintextLogin(
                 username: "octocat",
@@ -257,8 +251,7 @@ struct VaultKeyringCipherAndBatchTests {
                     size: "1024",
                     sizeName: "1 KB"
                 ),
-            ],
-            collectionIds: ["col-a"]
+            ]
         )
         let loginRec = CipherRecordInput(
             id: "rec-login",
@@ -376,7 +369,6 @@ struct VaultKeyringCipherAndBatchTests {
         #expect(summaries[0].hasTOTP == true)
         #expect(summaries[0].hasPasskey == true)
         #expect(summaries[0].hasAttachments == true)
-        #expect(summaries[0].collectionIDs == ["col-a"])
 
         // Card summary assertions
         #expect(summaries[1].name == "Personal Visa")
@@ -398,67 +390,6 @@ struct VaultKeyringCipherAndBatchTests {
         }
         await #expect(throws: VaultKeyringError.decryptionFailed) {
             _ = try await keyring.decryptDetail(accountID: "acct-1", record: sshRec)
-        }
-    }
-
-    // MARK: - Missing Organization Key Handling in Batch Summaries
-
-    @Test("decryptSummaries handles missing organization keys per MissingKeyStrategy")
-    func decryptSummariesMissingOrgKeyStrategies() async throws {
-        let (keyring, userKey) = try await Self.makeUnlockedKeyring()
-        let missingOrgKey = try SymmetricCryptoKey.random()
-        defer {
-            userKey.erase()
-            missingOrgKey.erase()
-        }
-
-        let now = Date(timeIntervalSince1970: 1_700_000_000)
-        let personalRec = CipherRecordInput(
-            id: "personal-1",
-            accountID: "acct-1",
-            type: .login,
-            revisionDate: now,
-            encName: try SymmetricCrypto.encrypt("Personal Login", using: userKey)
-        )
-        let missingOrgRec = CipherRecordInput(
-            id: "org-item-1",
-            accountID: "acct-1",
-            type: .login,
-            organizationID: "org-missing",
-            revisionDate: now,
-            encName: try SymmetricCrypto.encrypt("Secret Org Item", using: missingOrgKey),
-            encBlob: try CipherPayload(collectionIds: ["col-org"]).encodedJSON()
-        )
-
-        // Strategy 1: placeholder (default)
-        let withPlaceholder = try await keyring.decryptSummaries(
-            accountID: "acct-1",
-            records: [personalRec, missingOrgRec],
-            onMissingKey: .placeholder(name: "[Locked Org]")
-        )
-        #expect(withPlaceholder.count == 2)
-        #expect(withPlaceholder[0].name == "Personal Login")
-        #expect(withPlaceholder[1].id == "org-item-1")
-        #expect(withPlaceholder[1].name == "[Locked Org]")
-        #expect(withPlaceholder[1].organizationID == "org-missing")
-        #expect(withPlaceholder[1].collectionIDs == ["col-org"])
-
-        // Strategy 2: skip
-        let skipped = try await keyring.decryptSummaries(
-            accountID: "acct-1",
-            records: [personalRec, missingOrgRec],
-            onMissingKey: .skip
-        )
-        #expect(skipped.count == 1)
-        #expect(skipped[0].id == "personal-1")
-
-        // Strategy 3: fail
-        await #expect(throws: VaultKeyringError.organizationKeyUnavailable("org-missing")) {
-            _ = try await keyring.decryptSummaries(
-                accountID: "acct-1",
-                records: [personalRec, missingOrgRec],
-                onMissingKey: .fail
-            )
         }
     }
 
@@ -610,86 +541,6 @@ struct VaultKeyringCipherAndBatchTests {
         ])
     }
 
-    // MARK: - Organization Cipher End-to-End (RSA Unwrap -> Encrypt -> Summary -> Detail -> Blind Index)
-
-    @Test("Organization cipher encryptCipher, decryptSummaries, decryptDetail, and computeCipherBlindIndexes work end-to-end")
-    func organizationCipherEndToEnd() async throws {
-        let (keyring, userKey) = try await Self.makeUnlockedKeyring(accountID: "acct-org")
-        let rsaPair = try RSACrypto.generateKeyPair()
-        let orgKey = try SymmetricCryptoKey.random()
-        defer {
-            userKey.erase()
-            orgKey.erase()
-        }
-
-        var pkcs8 = rsaPair.privateKeyPKCS8.withUnsafeBytes { Data($0) }
-        defer { pkcs8.withUnsafeMutableBytes(SecureBytes.erase) }
-        let protectedPriv = try SymmetricCrypto.encrypt(pkcs8, using: userKey)
-        let encOrgKey = try RSACrypto.encrypt(
-            try orgKey.withLiveCombinedBytes { Data($0) },
-            publicKeySPKI: rsaPair.publicKeySPKI,
-            type: .rsa2048_OaepSha1_B64
-        )
-        try await keyring.installOrganizationKeys(
-            accountID: "acct-org",
-            protectedPrivateKey: protectedPriv,
-            protectedOrgKeys: ["org-shared": encOrgKey]
-        )
-
-        let now = Date(timeIntervalSince1970: 1_700_000_000)
-        let plain = PlaintextCipher(
-            id: "org-login-1",
-            type: .login,
-            name: "Shared AWS Console",
-            notes: "Team root break-glass",
-            organizationID: "org-shared",
-            collectionIDs: ["col-infra"],
-            usesPerItemKey: true,
-            login: PlaintextLogin(
-                username: "devops@company.com",
-                password: "shared-org-password",
-                totp: "JBSWY3DPEHPK3PXP",
-                uris: [PlaintextUri(uri: "https://console.aws.amazon.com/iam")]
-            ),
-            revisionDate: now
-        )
-
-        let encrypted = try await keyring.encryptCipher(
-            accountID: "acct-org",
-            plaintext: plain,
-            generatePerItemKey: true
-        )
-
-        let response = CipherResponse(
-            id: "org-login-1",
-            organizationId: "org-shared",
-            type: .login,
-            name: encrypted.encName,
-            notes: encrypted.encNotes,
-            login: encrypted.payload.login,
-            collectionIds: encrypted.payload.collectionIds,
-            key: encrypted.encCipherKey,
-            revisionDate: now
-        )
-        let record = try CipherRecordInput(accountID: "acct-org", response: response)
-
-        let summaries = try await keyring.decryptSummaries(
-            accountID: "acct-org",
-            records: [record],
-            onMissingKey: .fail
-        )
-        #expect(summaries.count == 1)
-        #expect(summaries[0].name == "Shared AWS Console")
-        #expect(summaries[0].subtitle == "devops@company.com")
-        #expect(summaries[0].domains == ["console.aws.amazon.com"])
-        #expect(summaries[0].hasTOTP == true)
-        #expect(summaries[0].organizationID == "org-shared")
-        #expect(summaries[0].collectionIDs == ["col-infra"])
-
-        let detail = try await keyring.decryptDetail(accountID: "acct-org", record: record)
-        #expect(detail == plain)
-    }
-
     @Test("encryptCipher reuses existingEncCipherKey and preserves attachments without orphaning them")
     func encryptCipherPreservesExistingKeyAndAttachments() async throws {
         let (keyring, userKey) = try await Self.makeUnlockedKeyring(accountID: "acct-att")
@@ -771,41 +622,14 @@ struct VaultKeyringCipherAndBatchTests {
 
     // MARK: - Concurrent Batch Summary Decryption & Lock Race Safety
 
-    @Test("Concurrent decryptSummaries preserves exact order across >= 1,000 mixed org, per-item key, and missing-key records")
-    func concurrentDecryptSummariesOrderMultiOrgAndMissingKeyStrategies() async throws {
+    @Test("Concurrent decryptSummaries preserves exact order across >= 1,000 mixed personal & per-item key records")
+    func concurrentDecryptSummariesOrderPersonalAndPerItemKey() async throws {
         let (keyring, userKey) = try await Self.makeUnlockedKeyring(accountID: "acct-concurrent")
-        let orgKeyA = try SymmetricCryptoKey.random()
-        let orgKeyB = try SymmetricCryptoKey.random()
-        let missingOrgKey = try SymmetricCryptoKey.random()
         let wrongKey = try SymmetricCryptoKey.random()
         defer {
             userKey.erase()
-            orgKeyA.erase()
-            orgKeyB.erase()
-            missingOrgKey.erase()
             wrongKey.erase()
         }
-
-        // Install RSA private key + 2 organization keys ("org-a" and "org-b"), leaving "org-missing" uninstalled.
-        let keyPair = try RSACrypto.generateKeyPair()
-        var pkcs8 = keyPair.privateKeyPKCS8.withUnsafeBytes { Data($0) }
-        defer { pkcs8.withUnsafeMutableBytes(SecureBytes.erase) }
-        let protectedPrivKey = try SymmetricCrypto.encrypt(pkcs8, using: userKey)
-        let encOrgA = try RSACrypto.encrypt(
-            try orgKeyA.withLiveCombinedBytes { Data($0) },
-            publicKeySPKI: keyPair.publicKeySPKI,
-            type: .rsa2048_OaepSha256_B64
-        )
-        let encOrgB = try RSACrypto.encrypt(
-            try orgKeyB.withLiveCombinedBytes { Data($0) },
-            publicKeySPKI: keyPair.publicKeySPKI,
-            type: .rsa2048_OaepSha1_B64
-        )
-        try await keyring.installOrganizationKeys(
-            accountID: "acct-concurrent",
-            protectedPrivateKey: protectedPrivKey,
-            protectedOrgKeys: ["org-a": encOrgA, "org-b": encOrgB]
-        )
 
         let now = Date(timeIntervalSince1970: 1_700_000_000)
         let poisonedSecret = try SymmetricCrypto.encrypt("NEVER-DECRYPT-SECRET", using: wrongKey)
@@ -815,30 +639,13 @@ struct VaultKeyringCipherAndBatchTests {
         records.reserveCapacity(totalRecords)
 
         for i in 0..<totalRecords {
-            let orgID: String?
-            let baseKey: SymmetricCryptoKey
-            switch i % 10 {
-            case 0, 1, 2:
-                orgID = nil
-                baseKey = userKey
-            case 3, 4, 5:
-                orgID = "org-a"
-                baseKey = orgKeyA
-            case 6, 7, 8:
-                orgID = "org-b"
-                baseKey = orgKeyB
-            default:
-                orgID = "org-missing"
-                baseKey = missingOrgKey
-            }
-
             let usePerItemKey = (i % 2 == 0)
             let itemKey: SymmetricCryptoKey? = usePerItemKey ? try SymmetricCryptoKey.random() : nil
             defer { itemKey?.erase() }
             let encCipherKey: EncString? = try itemKey.map { key in
-                try SymmetricCrypto.encrypt(try key.withLiveCombinedBytes { Data($0) }, using: baseKey)
+                try SymmetricCrypto.encrypt(try key.withLiveCombinedBytes { Data($0) }, using: userKey)
             }
-            let effectiveKey = itemKey ?? baseKey
+            let effectiveKey = itemKey ?? userKey
 
             let payload = CipherPayload(
                 login: LoginModel(
@@ -850,8 +657,7 @@ struct VaultKeyringCipherAndBatchTests {
                             uri: try SymmetricCrypto.encrypt("https://s\(i).example.org/login", using: effectiveKey)
                         ),
                     ]
-                ),
-                collectionIds: orgID.map { ["col-\($0)"] } ?? []
+                )
             )
 
             records.append(
@@ -859,7 +665,6 @@ struct VaultKeyringCipherAndBatchTests {
                     id: "rec-\(i)",
                     accountID: "acct-concurrent",
                     type: .login,
-                    organizationID: orgID,
                     favorite: i % 7 == 0,
                     revisionDate: now,
                     encName: try SymmetricCrypto.encrypt("Item-\(i)", using: effectiveKey),
@@ -870,48 +675,19 @@ struct VaultKeyringCipherAndBatchTests {
             )
         }
 
-        // 1. Placeholder strategy: exact count and exact input order preserved.
-        let withPlaceholders = try await keyring.decryptSummaries(
+        let summaries = try await keyring.decryptSummaries(
             accountID: "acct-concurrent",
             records: records,
-            onMissingKey: .placeholder(name: "[Missing Org]")
+            onMissingKey: .fail
         )
-        #expect(withPlaceholders.count == totalRecords)
+        #expect(summaries.count == totalRecords)
         for i in 0..<totalRecords {
-            let summary = withPlaceholders[i]
+            let summary = summaries[i]
             #expect(summary.id == "rec-\(i)")
-            if i % 10 == 9 {
-                #expect(summary.name == "[Missing Org]")
-                #expect(summary.organizationID == "org-missing")
-                #expect(summary.collectionIDs == ["col-org-missing"])
-            } else {
-                #expect(summary.name == "Item-\(i)")
-                #expect(summary.subtitle == "u\(i)@example.com")
-                #expect(summary.domains == ["s\(i).example.org"])
-                #expect(summary.hasTOTP == (i % 5 == 0))
-            }
-        }
-
-        // 2. Skip strategy: omits only missing-org records while preserving exact relative order.
-        let skipped = try await keyring.decryptSummaries(
-            accountID: "acct-concurrent",
-            records: records,
-            onMissingKey: .skip
-        )
-        let expectedIndices = (0..<totalRecords).filter { $0 % 10 != 9 }
-        #expect(skipped.count == expectedIndices.count)
-        for (pos, expectedIndex) in expectedIndices.enumerated() {
-            #expect(skipped[pos].id == "rec-\(expectedIndex)")
-            #expect(skipped[pos].name == "Item-\(expectedIndex)")
-        }
-
-        // 3. Fail strategy: throws organizationKeyUnavailable("org-missing").
-        await #expect(throws: VaultKeyringError.organizationKeyUnavailable("org-missing")) {
-            _ = try await keyring.decryptSummaries(
-                accountID: "acct-concurrent",
-                records: records,
-                onMissingKey: .fail
-            )
+            #expect(summary.name == "Item-\(i)")
+            #expect(summary.subtitle == "u\(i)@example.com")
+            #expect(summary.domains == ["s\(i).example.org"])
+            #expect(summary.hasTOTP == (i % 5 == 0))
         }
     }
 

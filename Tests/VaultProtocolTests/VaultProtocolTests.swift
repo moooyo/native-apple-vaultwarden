@@ -296,7 +296,6 @@ struct CipherPayloadTests {
             sshKey: SshKeyModel(publicKey: encPub),
             fields: [],
             attachments: [],
-            collectionIds: [],
             passwordHistory: []
         )
 
@@ -310,7 +309,6 @@ struct CipherPayloadTests {
             sshKey: SshKeyModel(publicKey: encPub),
             fields: nil,
             attachments: nil,
-            collectionIds: nil,
             passwordHistory: nil
         )
 
@@ -329,8 +327,7 @@ struct CipherPayloadTests {
         let encName = try sampleEnc("item")
         let encUser = try sampleEnc("alice")
         let payload = CipherPayload(
-            login: LoginModel(username: encUser, uris: []),
-            collectionIds: ["c-2", "c-1"]
+            login: LoginModel(username: encUser, uris: [])
         )
 
         let revision = Date(timeIntervalSince1970: 1_773_584_551.25)
@@ -346,12 +343,6 @@ struct CipherPayloadTests {
         let requestJSON = String(decoding: requestData, as: UTF8.self)
         #expect(requestJSON.contains("\"lastKnownRevisionDate\""))
         #expect(requestJSON.contains("\"folderId\":\"f-1\""))
-
-        let wrapped = CipherCreateWithCollectionsRequest(cipher: request, collectionIds: ["c-1"])
-        let wrappedData = try BitwardenJSON.encoder().encode(wrapped)
-        let wrappedDecoded = try BitwardenJSON.decoder().decode(CipherCreateWithCollectionsRequest.self, from: wrappedData)
-        #expect(wrappedDecoded.collectionIds == ["c-1"])
-        #expect(wrappedDecoded.cipher.name == encName)
     }
 }
 
@@ -454,17 +445,9 @@ struct SyncModelsTests {
 
         let sync = try BitwardenJSON.decoder().decode(SyncResponse.self, from: Data(json.utf8))
         #expect(sync.profile.id == "user-1")
-        #expect(sync.profile.organizations.count == 1)
-        #expect(sync.profile.organizations[0].key == encOrgKey)
-        #expect(sync.profile.organizations[0].status == 2)
-        #expect(sync.profile.organizations[0].enabled == true)
 
         #expect(sync.folders.count == 1)
         #expect(sync.droppedFolderErrors.isEmpty)
-
-        #expect(sync.collections.count == 1)
-        #expect(sync.collections[0].hidePasswords == true)
-        #expect(sync.droppedCollectionErrors.isEmpty)
 
         // One good cipher decoded, one malformed cipher captured without aborting sync.
         #expect(sync.ciphers.count == 1)
@@ -641,16 +624,10 @@ struct AppConstantsAndSecurityTests {
         #expect(redacted.contains("lead=<redacted>"))
     }
 
-    @Test("Constants, AutoLockPolicy, AccountSessionLease, CipherSummary, and PlaintextCipher round-trip")
+    @Test("Constants, AutoLockPolicy, CipherSummary, and PlaintextCipher round-trip")
     func constantsAndDomainModels() throws {
         #expect(OpenVaultConstants.appGroupID == "group.dev.moooyo.openvault")
         #expect(OpenVaultConstants.keychainService == "dev.moooyo.openvault")
-
-        let lease1 = AccountSessionLease(accountID: "a1", generation: 1)
-        let lease2 = AccountSessionLease(accountID: "a1", sessionID: lease1.sessionID, generation: 1)
-        let lease3 = AccountSessionLease(accountID: "a1", sessionID: lease1.sessionID, generation: 2)
-        #expect(lease1.matches(lease2))
-        #expect(!lease1.matches(lease3))
 
         let policies: [AutoLockPolicy] = [
             .immediately, .minutes(5), .onSystemIdle(15), .onSleep, .onScreenLock, .onRestart, .never,
@@ -665,7 +642,6 @@ struct AppConstantsAndSecurityTests {
             type: .login,
             name: "GitHub",
             subtitle: "alice",
-            collectionIDs: ["col-1"],
             favorite: true,
             hasTOTP: true,
             hasPasskey: true,

@@ -1,5 +1,5 @@
 import SwiftUI
-import VaultCoreAPI
+import VaultCore
 import VaultPrimitives
 
 /// Unified cross-platform Settings screen displaying account & KDF details, multi-account
@@ -114,17 +114,15 @@ public struct SettingsScreen: View {
         }
         #endif
         .navigationTitle(Text("Settings", bundle: .module))
-        .task(id: "\(account.id)::\(sessionModel.phase.isUnlocked)") {
+        .task(id: "\(account.id)::\(sessionModel.isUnlocked)") {
             await settingsModel.loadStatus(for: account)
-            await syncModel.loadStatus(accountID: account.id)
-            if case .unlocked(let unlockedAccount) = sessionModel.phase, unlockedAccount.id == account.id {
-                // Unlocked account status is hydrated above.
-            } else {
+            await syncModel.loadStatus()
+            if !sessionModel.isUnlocked || sessionModel.activeAccount?.id != account.id {
                 settingsModel.clearTransientSessionState()
                 showHomelabNetworkSheet = false
             }
         }
-        .onChange(of: sessionModel.contentGeneration) { _, _ in
+        .onChange(of: sessionModel.store.vaultRevision) { _, _ in
             showHomelabNetworkSheet = false
         }
         .sheet(isPresented: $showHomelabNetworkSheet) {
@@ -159,7 +157,7 @@ public struct SettingsScreen: View {
 
     private func compactSettingsForm(settingsModel: SettingsViewModel) -> some View {
         Form {
-            if let error = settingsModel.errorMessage ?? sessionModel.lastError {
+            if let error = settingsModel.errorMessage ?? sessionModel.errorMessage {
                 Section {
                     ErrorBannerView(message: error)
                 }
@@ -277,7 +275,7 @@ public struct SettingsScreen: View {
                     .formStyle(.grouped)
                 case .account:
                     Form {
-                        if let error = settingsModel.errorMessage ?? sessionModel.lastError {
+                        if let error = settingsModel.errorMessage ?? sessionModel.errorMessage {
                             Section {
                                 ErrorBannerView(message: error)
                             }
@@ -357,7 +355,7 @@ public struct SettingsScreen: View {
                 switch selectedPadCategory ?? .account {
                 case .account:
                     Form {
-                        if let error = settingsModel.errorMessage ?? sessionModel.lastError {
+                        if let error = settingsModel.errorMessage ?? sessionModel.errorMessage {
                             Section { ErrorBannerView(message: error) }
                         }
                         accountSection

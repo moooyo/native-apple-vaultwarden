@@ -1,0 +1,571 @@
+import Foundation
+import os
+import Testing
+import VaultAutoFillEngine
+import VaultPrimitives
+@testable import VaultCore
+
+// MARK: - In-Memory Test Infrastructure (Zero Protocol Mocks)
+
+private final class TestKeychainStore: KeychainItemStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [String: Data] = [:]
+
+    private func key(_ accessGroup: String, _ account: String) -> String { "\(accessGroup)::\(account)" }
+
+    func set(_ data: Data, account: String, accessGroup: String, biometryGated: Bool) throws {
+        lock.withLock { storage[key(accessGroup, account)] = data }
+    }
+
+    func add(_ data: Data, account: String, accessGroup: String, biometryGated: Bool) throws {
+        try lock.withLock {
+            let k = key(accessGroup, account)
+            if storage[k] != nil { throw SecurityBridgeError.duplicate }
+            storage[k] = data
+        }
+    }
+
+    func get(account: String, accessGroup: String) async throws -> Data? {
+        lock.withLock { storage[key(accessGroup, account)] }
+    }
+
+    func remove(account: String, accessGroup: String) throws {
+        lock.withLock { _ = storage.removeValue(forKey: key(accessGroup, account)) }
+    }
+
+    func listAccounts(prefix: String, accessGroup: String) throws -> [String] {
+        let p = "\(accessGroup)::\(prefix)"
+        let groupPrefix = "\(accessGroup)::"
+        return lock.withLock {
+            storage.keys.filter { $0.hasPrefix(p) }.map { String($0.dropFirst(groupPrefix.count)) }
+        }
+    }
+}
+
+final class SessionStubURLProtocol: URLProtocol, @unchecked Sendable {
+    typealias Handler = @Sendable (URLRequest, Data) -> (Int, Data)
+    private static let handlers = OSAllocatedUnfairLock<[String: Handler]>(initialState: [:])
+
+    static func register(host: String, handler: @escaping Handler) {
+        handlers.withLock { $0[host] = handler }
+    }
+
+    static func unregister(host: String) {
+        handlers.withLock { _ = $0.removeValue(forKey: host) }
+    }
+
+    static func makeConfig() -> URLSessionConfiguration {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [SessionStubURLProtocol.self]
+        return config
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url, let host = url.host,
+              let handler = Self.handlers.withLock({ $0[host] }) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotFindHost))
+            return
+        }
+        var body = request.httpBody ?? Data()
+        if body.isEmpty, let stream = request.httpBodyStream {
+            stream.open()
+            var buf = [UInt8](repeating: 0, count: 4096)
+            while stream.hasBytesAvailable {
+                let n = stream.read(&buf, maxLength: buf.count)
+                if n > 0 { body.append(contentsOf: buf[0..<n]) } else { break }
+            }
+            stream.close()
+        }
+        let (status, data) = handler(request, body)
+        let response = HTTPURLResponse(
+            url: url,
+            statusCode: status,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": "application/json"]
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+// MARK: - Stateful Mock Vaultwarden Server
+
+private final class FakeVaultwardenServer: @unchecked Sendable {
+    let host: String
+    let email: String
+    let password: String
+    let accountID: String
+    let userKey: SymmetricCryptoKey
+    let protectedUserKey: EncString
+    let kdfIterations = 10_000
+
+    private let lock = NSLock()
+    private var ciphers: [String: CipherResponse] = [:]
+    private var folders: [String: FolderResponse] = [:]
+    private var sends: [String: SendResponse] = [:]
+    private var revisionCounter = 1
+    var requireTwoFactor = false
+
+    init(email: String, password: String, accountID: String) throws {
+        self.host = "vw-\(UUID().uuidString.prefix(8)).example.test"
+        self.email = email
+        self.password = password
+        self.accountID = accountID
+        self.userKey = try SymmetricCryptoKey.random()
+
+        var masterKey = try KDF.deriveMasterKey(
+            password: password,
+            email: email,
+            parameters: .pbkdf2(iterations: kdfIterations)
+        )
+        defer { masterKey.erase() }
+        let stretched = KeyStretch.stretchMasterKey(masterKey)
+        defer { stretched.erase() }
+        self.protectedUserKey = try SymmetricCrypto.encrypt(
+            try userKey.withLiveCombinedBytes { Data($0) },
+            using: stretched
+        )
+    }
+
+    deinit {
+        userKey.erase()
+        SessionStubURLProtocol.unregister(host: host)
+    }
+
+    func register() {
+        SessionStubURLProtocol.register(host: host) { [self] request, body in
+            self.handle(request: request, body: body)
+        }
+    }
+
+    func seedCipher(_ cipher: CipherResponse) {
+        lock.withLock {
+            ciphers[cipher.id] = cipher
+            revisionCounter += 1
+        }
+    }
+
+    private func handle(request: URLRequest, body: Data) -> (Int, Data) {
+        let method = request.httpMethod ?? "GET"
+        let path = request.url?.path ?? ""
+        let encoder = BitwardenJSON.encoder()
+        let decoder = BitwardenJSON.decoder()
+        let now = Date()
+
+        switch (method, path) {
+        case ("POST", "/identity/accounts/prelogin"):
+            return (200, Data(#"{"Kdf":0,"KdfIterations":\#(kdfIterations)}"#.utf8))
+
+        case ("POST", "/identity/connect/token"):
+            let bodyStr = String(decoding: body, as: UTF8.self)
+            if requireTwoFactor && !bodyStr.contains("twoFactorToken=123456") && !bodyStr.contains("grant_type=refresh_token") {
+                return (
+                    400,
+                    Data(#"{"error":"invalid_grant","error_description":"Two factor required.","TwoFactorProviders":["0"]}"#.utf8)
+                )
+            }
+            let payload: [String: Any] = [
+                "access_token": "tok-\(accountID)",
+                "refresh_token": "rt-\(accountID)",
+                "expires_in": 3600,
+                "token_type": "Bearer",
+                "Key": protectedUserKey.stringValue,
+                "Kdf": 0,
+                "KdfIterations": kdfIterations
+            ]
+            let data = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data()
+            return (200, data)
+
+        case ("GET", "/api/accounts/profile"):
+            let profile = """
+            {"Id":"\(accountID)","Email":"\(email)","Name":"Test User","Key":"\(protectedUserKey.stringValue)","SecurityStamp":"stamp-1"}
+            """
+            return (200, Data(profile.utf8))
+
+        case ("GET", "/api/accounts/revision-date"):
+            let rev = lock.withLock { revisionCounter }
+            let iso = BitwardenJSON.formatISO8601Date(Date(timeIntervalSince1970: 1_770_000_000 + Double(rev)))
+            return (200, Data("\"\(iso)\"".utf8))
+
+        case ("GET", "/api/sync"):
+            let (allCiphers, allFolders, allSends) = lock.withLock {
+                (Array(ciphers.values), Array(folders.values), Array(sends.values))
+            }
+            let encCiphers = (try? encoder.encode(allCiphers)).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
+            let encFolders = (try? encoder.encode(allFolders)).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
+            let encSends = (try? encoder.encode(allSends)).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
+            let json = """
+            {
+                "Profile": {"Id":"\(accountID)","Email":"\(email)","Name":"Test User","Key":"\(protectedUserKey.stringValue)","SecurityStamp":"stamp-1"},
+                "Folders": \(encFolders),
+                "Ciphers": \(encCiphers),
+                "Sends": \(encSends)
+            }
+            """
+            return (200, Data(json.utf8))
+
+        case ("POST", "/api/ciphers"):
+            guard let req = try? decoder.decode(CipherRequest.self, from: body) else { return (400, Data()) }
+            let created = CipherResponse(
+                id: "c-\(UUID().uuidString.prefix(8))",
+                folderId: req.folderId,
+                type: req.type,
+                name: req.name,
+                notes: req.notes,
+                favorite: req.favorite,
+                reprompt: req.reprompt,
+                login: req.login,
+                card: req.card,
+                identity: req.identity,
+                secureNote: req.secureNote,
+                sshKey: req.sshKey,
+                fields: req.fields,
+                passwordHistory: req.passwordHistory,
+                key: req.key,
+                revisionDate: now,
+                creationDate: now
+            )
+            lock.withLock {
+                ciphers[created.id] = created
+                revisionCounter += 1
+            }
+            return (200, (try? encoder.encode(created)) ?? Data())
+
+        case ("PUT", let p) where p.hasPrefix("/api/ciphers/") && p.hasSuffix("/archive"):
+            let id = String(p.dropFirst("/api/ciphers/".count).dropLast("/archive".count))
+            guard let updated = lock.withLock({ () -> CipherResponse? in
+                guard let old = ciphers[id] else { return nil }
+                let next = CipherResponse(
+                    id: old.id, folderId: old.folderId, type: old.type, name: old.name, notes: old.notes,
+                    favorite: old.favorite, reprompt: old.reprompt, login: old.login, card: old.card,
+                    identity: old.identity, secureNote: old.secureNote, sshKey: old.sshKey, fields: old.fields,
+                    passwordHistory: old.passwordHistory, key: old.key, revisionDate: now, creationDate: old.creationDate,
+                    deletedDate: old.deletedDate, archivedDate: now
+                )
+                ciphers[id] = next
+                return next
+            }) else { return (404, Data()) }
+            return (200, (try? encoder.encode(updated)) ?? Data())
+
+        case ("PUT", let p) where p.hasPrefix("/api/ciphers/") && p.hasSuffix("/unarchive"):
+            let id = String(p.dropFirst("/api/ciphers/".count).dropLast("/unarchive".count))
+            guard let updated = lock.withLock({ () -> CipherResponse? in
+                guard let old = ciphers[id] else { return nil }
+                let next = CipherResponse(
+                    id: old.id, folderId: old.folderId, type: old.type, name: old.name, notes: old.notes,
+                    favorite: old.favorite, reprompt: old.reprompt, login: old.login, card: old.card,
+                    identity: old.identity, secureNote: old.secureNote, sshKey: old.sshKey, fields: old.fields,
+                    passwordHistory: old.passwordHistory, key: old.key, revisionDate: now, creationDate: old.creationDate,
+                    deletedDate: old.deletedDate, archivedDate: nil
+                )
+                ciphers[id] = next
+                return next
+            }) else { return (404, Data()) }
+            return (200, (try? encoder.encode(updated)) ?? Data())
+
+        case ("PUT", let p) where p.hasPrefix("/api/ciphers/") && p.hasSuffix("/delete"):
+            let id = String(p.dropFirst("/api/ciphers/".count).dropLast("/delete".count))
+            lock.withLock {
+                if let old = ciphers[id] {
+                    ciphers[id] = CipherResponse(
+                        id: old.id, folderId: old.folderId, type: old.type, name: old.name, notes: old.notes,
+                        favorite: old.favorite, reprompt: old.reprompt, login: old.login, card: old.card,
+                        identity: old.identity, secureNote: old.secureNote, sshKey: old.sshKey, fields: old.fields,
+                        passwordHistory: old.passwordHistory, key: old.key, revisionDate: now, creationDate: old.creationDate,
+                        deletedDate: now, archivedDate: old.archivedDate
+                    )
+                }
+            }
+            return (200, Data())
+
+        case ("PUT", let p) where p.hasPrefix("/api/ciphers/") && p.hasSuffix("/restore"):
+            let id = String(p.dropFirst("/api/ciphers/".count).dropLast("/restore".count))
+            guard let updated = lock.withLock({ () -> CipherResponse? in
+                guard let old = ciphers[id] else { return nil }
+                let next = CipherResponse(
+                    id: old.id, folderId: old.folderId, type: old.type, name: old.name, notes: old.notes,
+                    favorite: old.favorite, reprompt: old.reprompt, login: old.login, card: old.card,
+                    identity: old.identity, secureNote: old.secureNote, sshKey: old.sshKey, fields: old.fields,
+                    passwordHistory: old.passwordHistory, key: old.key, revisionDate: now, creationDate: old.creationDate,
+                    deletedDate: nil, archivedDate: old.archivedDate
+                )
+                ciphers[id] = next
+                return next
+            }) else { return (404, Data()) }
+            return (200, (try? encoder.encode(updated)) ?? Data())
+
+        case ("PUT", let p) where p.hasPrefix("/api/ciphers/"):
+            let id = String(p.dropFirst("/api/ciphers/".count))
+            guard let req = try? decoder.decode(CipherRequest.self, from: body) else { return (400, Data()) }
+            let updated = CipherResponse(
+                id: id, folderId: req.folderId, type: req.type, name: req.name, notes: req.notes,
+                favorite: req.favorite, reprompt: req.reprompt, login: req.login, card: req.card,
+                identity: req.identity, secureNote: req.secureNote, sshKey: req.sshKey, fields: req.fields,
+                passwordHistory: req.passwordHistory, key: req.key, revisionDate: now, creationDate: now
+            )
+            lock.withLock { ciphers[id] = updated }
+            return (200, (try? encoder.encode(updated)) ?? Data())
+
+        case ("DELETE", let p) where p.hasPrefix("/api/ciphers/"):
+            let id = String(p.dropFirst("/api/ciphers/".count))
+            lock.withLock { _ = ciphers.removeValue(forKey: id) }
+            return (200, Data())
+
+        case ("POST", "/api/folders"):
+            guard let req = try? decoder.decode(FolderRequest.self, from: body) else { return (400, Data()) }
+            let created = FolderResponse(id: "f-\(UUID().uuidString.prefix(8))", name: req.name, revisionDate: now)
+            lock.withLock { folders[created.id] = created }
+            return (200, (try? encoder.encode(created)) ?? Data())
+
+        case ("PUT", let p) where p.hasPrefix("/api/folders/"):
+            let id = String(p.dropFirst("/api/folders/".count))
+            guard let req = try? decoder.decode(FolderRequest.self, from: body) else { return (400, Data()) }
+            let updated = FolderResponse(id: id, name: req.name, revisionDate: now)
+            lock.withLock { folders[id] = updated }
+            return (200, (try? encoder.encode(updated)) ?? Data())
+
+        case ("DELETE", let p) where p.hasPrefix("/api/folders/"):
+            let id = String(p.dropFirst("/api/folders/".count))
+            lock.withLock { _ = folders.removeValue(forKey: id) }
+            return (200, Data())
+
+        case ("GET", "/api/sends"):
+            let list = lock.withLock { Array(sends.values) }
+            let dataList = (try? encoder.encode(list)).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
+            return (200, Data(#"{"data":\#(dataList)}"#.utf8))
+
+        case ("POST", "/api/sends"):
+            guard let req = try? decoder.decode(SendRequest.self, from: body) else { return (400, Data()) }
+            let created = SendResponse(
+                id: "s-\(UUID().uuidString.prefix(8))",
+                accessId: "acc-\(UUID().uuidString.prefix(6))",
+                type: req.type,
+                key: req.key,
+                name: req.name,
+                notes: req.notes,
+                text: req.text,
+                password: req.password,
+                maxAccessCount: req.maxAccessCount,
+                accessCount: 0,
+                disabled: req.disabled,
+                hideEmail: req.hideEmail,
+                revision: RevisionTimestamp(date: now),
+                expirationDate: req.expirationDate,
+                deletionDate: req.deletionDate
+            )
+            lock.withLock { sends[created.id] = created }
+            return (200, (try? encoder.encode(created)) ?? Data())
+
+        case ("DELETE", let p) where p.hasPrefix("/api/sends/"):
+            let id = String(p.dropFirst("/api/sends/".count))
+            lock.withLock { _ = sends.removeValue(forKey: id) }
+            return (200, Data())
+
+        default:
+            return (404, Data())
+        }
+    }
+}
+
+// MARK: - VaultSession End-to-End Tests
+
+@Suite("VaultSession Single-Active End-to-End")
+struct VaultSessionTests {
+    private func makeSession(rootDir: URL) throws -> VaultSession {
+        let store = try VaultFileStore(rootDirectory: rootDir)
+        let privateKC = InMemoryKeychainItemStore()
+        let sharedKC = InMemoryKeychainItemStore()
+        let se = InMemorySecureEnclaveKeyStore()
+        let privateKeychain = KeychainBridge(
+            configuration: .dataProtection(accessGroup: "test.private", service: "dev.openvault.test.private"),
+            itemStore: privateKC,
+            secureEnclave: se
+        )
+        let sharedKeychain = KeychainBridge(
+            configuration: .dataProtection(accessGroup: "test.shared", service: "dev.openvault.test.shared"),
+            itemStore: sharedKC,
+            secureEnclave: se
+        )
+        let tokenStore = KeychainSessionTokenStore(keychain: privateKeychain)
+        let accessState = AutoFillAccessStateStore(keychain: sharedKeychain)
+        let snapshotStore = AutoFillSnapshotStore(directoryURL: rootDir.appendingPathComponent("snapshots", isDirectory: true))
+        let inbox = AutoFillEventInbox(keychain: sharedKeychain)
+        return VaultSession(
+            fileStore: store,
+            keyring: VaultKeyring(),
+            keychain: sharedKeychain,
+            sessionTokenStore: tokenStore,
+            autoFillAccessState: accessState,
+            snapshotStore: snapshotStore,
+            eventInbox: inbox,
+            identityPublisher: NoopCredentialIdentityPublisher(),
+            configuration: VaultSessionConfiguration(
+                urlSessionConfiguration: SessionStubURLProtocol.makeConfig(),
+                enableAutomaticBackgroundSync: false
+            )
+        )
+    }
+
+    @Test("Sign-in with 2FA, personal CRUD, in-memory search & sort, TOTP, folders, sends, and lock/unlock")
+    func fullPersonalLifecycle() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ov-session-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let server = try FakeVaultwardenServer(email: "alice@example.com", password: "correct-horse-battery", accountID: "acct-alice")
+        server.requireTwoFactor = true
+        server.register()
+
+        let session = try makeSession(rootDir: root)
+
+        // 1. Sign-in without 2FA triggers challenge
+        let step1 = try await session.signIn(
+            serverURL: "https://\(server.host)",
+            email: server.email,
+            masterPassword: server.password
+        )
+        guard case .twoFactorRequired(let challenge) = step1 else {
+            Issue.record("Expected twoFactorRequired challenge")
+            return
+        }
+        #expect(challenge.providers.contains(.authenticator))
+
+        // 2. Complete sign-in with 2FA code
+        let step2 = try await session.signIn(
+            serverURL: "https://\(server.host)",
+            email: server.email,
+            masterPassword: server.password,
+            twoFactor: TwoFactorLoginRequest(provider: .authenticator, token: "123456", remember: false)
+        )
+        guard case .authenticated(let account) = step2 else {
+            Issue.record("Expected authenticated outcome")
+            return
+        }
+        #expect(account.id == "acct-alice")
+        #expect(account.isUnlocked == true)
+
+        // 3. Folder CRUD
+        let folder = try await session.createFolder(name: "Engineering")
+        #expect(folder.name == "Engineering")
+        let renamedFolder = try await session.renameFolder(id: folder.id, name: "Infra")
+        #expect(renamedFolder.name == "Infra")
+
+        // 4. Create login with TOTP + search + TOTP generation + clone + archive + trash + restore
+        let created = try await session.createCipher(
+            PlaintextCipher(
+                type: .login,
+                name: "GitHub Enterprise",
+                notes: "Primary developer portal",
+                folderID: renamedFolder.id,
+                favorite: true,
+                login: PlaintextLogin(
+                    username: "octocat",
+                    password: "s3cr3t-password",
+                    totp: "JBSWY3DPEHPK3PXP",
+                    uris: [PlaintextUri(uri: "https://github.com/login")]
+                )
+            )
+        )
+        #expect(created.name == "GitHub Enterprise")
+        #expect(created.hasTOTP == true)
+        #expect(created.favorite == true)
+
+        // Search directly in memory
+        let hits = try await session.queryCiphers(
+            filter: VaultFilter(scope: .active, folderID: renamedFolder.id, searchQuery: "octocat")
+        )
+        #expect(hits.map(\.id) == [created.id])
+
+        // TOTP snapshot
+        let totp = try await session.totpCode(cipherID: created.id)
+        #expect(totp?.code.count == 6)
+
+        // Detail decryption returns PlaintextCipher directly
+        let detail = try await session.cipherDetail(id: created.id)
+        #expect(detail.login?.password == "s3cr3t-password")
+
+        // Archive -> Unarchive -> Soft delete -> Restore -> Permanent delete
+        _ = try await session.archiveCipher(id: created.id)
+        #expect(try await session.queryCiphers(filter: VaultFilter(scope: .archived)).count == 1)
+        _ = try await session.unarchiveCipher(id: created.id)
+        try await session.softDeleteCipher(id: created.id)
+        #expect(try await session.queryCiphers(filter: VaultFilter(scope: .trashed)).count == 1)
+        _ = try await session.restoreCipher(id: created.id)
+
+        // Text Send creation & deletion
+        let createdSend = try await session.createSend(
+            draft: SendDraftInput(
+                type: .text,
+                name: "Temp API Key",
+                notes: "Expires tomorrow",
+                text: "sk-test-1234",
+                textHidden: true,
+                maxAccessCount: 3,
+                deletionDate: Date().addingTimeInterval(86_400),
+                hideEmail: true,
+                disabled: false
+            )
+        )
+        #expect(createdSend.name == "Temp API Key")
+        let sends = try await session.listSends()
+        #expect(sends.count == 1)
+        try await session.deleteSend(id: createdSend.id)
+        #expect(try await session.listSends().isEmpty)
+
+        // 5. Lock wipes VaultKeyring and rejects vault queries; unlock restores access
+        await session.lockAll()
+        await #expect(throws: VaultCoreError.locked) {
+            _ = try await session.allSummaries()
+        }
+        let unlockedAgain = try await session.unlockWithPassword(server.password, accountID: server.accountID)
+        #expect(unlockedAgain.isUnlocked == true)
+        #expect(try await session.allSummaries().count == 1)
+
+        // Cleanup cipher & folder
+        try await session.deleteCipherPermanently(id: created.id)
+        try await session.deleteFolder(id: renamedFolder.id)
+        #expect(try await session.allSummaries().isEmpty)
+        #expect(try await session.folders().isEmpty)
+    }
+
+    @Test("Multi-account storage enforces strict single-active unlock: switching locks previous account first")
+    func multiAccountSingleActiveInvariant() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ov-multi-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let serverA = try FakeVaultwardenServer(email: "a@example.com", password: "password-a", accountID: "acct-a")
+        let serverB = try FakeVaultwardenServer(email: "b@example.com", password: "password-b", accountID: "acct-b")
+        serverA.register()
+        serverB.register()
+
+        let session = try makeSession(rootDir: root)
+
+        _ = try await session.signIn(serverURL: "https://\(serverA.host)", email: serverA.email, masterPassword: serverA.password)
+        #expect(await session.keyring.isUnlocked(accountID: "acct-a") == true)
+
+        // Signing into second account automatically locks acct-a (single-active invariant)
+        _ = try await session.signIn(serverURL: "https://\(serverB.host)", email: serverB.email, masterPassword: serverB.password)
+        #expect(await session.keyring.isUnlocked(accountID: "acct-a") == false)
+        #expect(await session.keyring.isUnlocked(accountID: "acct-b") == true)
+
+        // Switching back to acct-a locks acct-b and marks acct-a active (locked until unlocked)
+        let switched = try await session.switchActiveAccount(to: "acct-a")
+        #expect(switched.id == "acct-a")
+        #expect(switched.isActive == true)
+        #expect(switched.isUnlocked == false)
+        #expect(await session.keyring.unlockedAccountIDs().isEmpty)
+
+        // Unlocking acct-a keeps acct-b locked
+        _ = try await session.unlockWithPassword(serverA.password, accountID: "acct-a")
+        #expect(await session.keyring.unlockedAccountIDs() == ["acct-a"])
+    }
+}

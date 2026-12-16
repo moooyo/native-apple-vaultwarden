@@ -1,5 +1,5 @@
 import SwiftUI
-import VaultCoreAPI
+import VaultCore
 import VaultPrimitives
 
 /// Single-page sign-in screen aligned with the 2026-12-09 handoff (§5.1, §6.1, §7.1):

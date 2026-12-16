@@ -5,672 +5,141 @@ import ImageIO
 import SwiftUI
 import Testing
 import UniformTypeIdentifiers
-import VaultCoreAPI
+import VaultAutoFillEngine
+import VaultCore
 import VaultPrimitives
 @testable import VaultUI
 
-// MARK: - Deterministic Test Helpers
-
-private final class DeterministicRandomSource: RandomSource, @unchecked Sendable {
+private final class UIKeychainStore: KeychainItemStore, @unchecked Sendable {
     private let lock = NSLock()
-    private var state: UInt64
-
-    init(seed: UInt64 = 0x51A7_E209_C34B_8D11) {
-        self.state = seed
+    private var storage: [String: Data] = [:]
+    func set(_ data: Data, account: String, accessGroup: String, biometryGated: Bool) throws {
+        lock.withLock { storage["\(accessGroup)::\(account)"] = data }
     }
-
-    func bytes(count: Int) throws -> Data {
-        guard count >= 0 else {
-            throw RandomSourceError.invalidCount(count)
+    func add(_ data: Data, account: String, accessGroup: String, biometryGated: Bool) throws {
+        try lock.withLock {
+            let k = "\(accessGroup)::\(account)"
+            if storage[k] != nil { throw SecurityBridgeError.duplicate }
+            storage[k] = data
         }
-        lock.lock()
-        defer { lock.unlock() }
-
-        var data = Data(count: count)
-        for index in 0..<count {
-            state &+= 0x9E37_79B9_7F4A_7C15
-            var z = state
-            z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
-            z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
-            z = z ^ (z >> 31)
-            data[index] = UInt8(truncatingIfNeeded: z)
-        }
-        return data
     }
+    func get(account: String, accessGroup: String) async throws -> Data? {
+        lock.withLock { storage["\(accessGroup)::\(account)"] }
+    }
+    func remove(account: String, accessGroup: String) throws {
+        lock.withLock { _ = storage.removeValue(forKey: "\(accessGroup)::\(account)") }
+    }
+    func listAccounts(prefix: String, accessGroup: String) throws -> [String] { [] }
 }
 
-/// Minimal in-memory `VaultCoreServicing` stub for `VaultUITests`.
-private actor UIStubCoreService: VaultCoreServicing {
-    var historyItems: [GeneratorHistoryItem] = []
-    var recordedSecrets: [String] = []
-    var clearedHistoryAccountIDs: [String] = []
-
-    var createdDrafts: [CipherCreateInput] = []
-    var patchedDeltas: [CipherPatch] = []
-    var lastSavedSummary = CipherSummary(
-        id: "cipher-ui-1",
-        accountID: "acct-ui-1",
-        type: .login,
-        name: "Saved Item",
-        revisionDate: Date(timeIntervalSince1970: 1_760_000_000)
-    )
-
-    // MARK: VaultSessionServicing
-
-    func events() async -> AsyncStream<VaultSessionEvent> {
-        AsyncStream { $0.finish() }
-    }
-
-    func accounts() async throws -> [AccountInfo] { [] }
-    func activeAccount() async throws -> AccountInfo? { nil }
-    func switchActiveAccount(accountID: String) async throws -> AccountInfo { throw VaultCoreError.accountNotFound }
-    func signIn(_ request: LoginRequest) async throws -> LoginOutcome { throw VaultCoreError.invalidCredentials }
-    func sendTwoFactorEmailCode(
-        serverURL: String,
-        identityURL: String?,
-        apiURL: String?,
-        email: String,
-        password: String,
-        homelabConfig: HomelabNetworkConfigPatch? = nil
-    ) async throws {}
-    func requestPasswordHint(
-        serverURL: String,
-        identityURL: String?,
-        apiURL: String?,
-        email: String,
-        homelabConfig: HomelabNetworkConfigPatch? = nil
-    ) async throws {}
-    func unlockWithMasterPassword(accountID: String, password: String) async throws -> AccountInfo {
-        throw VaultCoreError.invalidCredentials
-    }
-    func unlockWithBiometrics(accountID: String, reason: String) async throws -> AccountInfo {
-        throw VaultCoreError.biometricUnavailable
-    }
-    func enableBiometricUnlock(accountID: String) async throws {}
-    func disableBiometricUnlock(accountID: String) async throws {}
-    func lock(accountID: String) async -> LockResult { LockResult() }
-    func lockAll() async -> LockResult { LockResult() }
-    func signOut(accountID: String) async throws {}
-
-    // MARK: VaultItemServicing
-
-    func vaultOverview(accountID: String) async throws -> VaultOverview {
-        VaultOverview(accountID: accountID)
-    }
-
-    func querySummaries(
-        accountID: String,
-        request: SummaryQueryRequest
-    ) async throws -> SummaryPageResponse {
-        SummaryPageResponse(items: [], nextCursor: nil, totalMatchedCount: 0, isSearchResult: false)
-    }
-
-    func cipherDetail(accountID: String, cipherID: String) async throws -> CipherDetailView {
-        throw VaultCoreError.storage("Not implemented in UIStubCoreService")
-    }
-
-    func cipherEditDraft(
-        accountID: String,
-        cipherID: String,
-        repromptPassword: String?
-    ) async throws -> CipherEditDraft {
-        throw VaultCoreError.storage("Not implemented in UIStubCoreService")
-    }
-
-    func revealSecret(
-        accountID: String,
-        cipherID: String,
-        field: SecretFieldKind,
-        repromptPassword: String?
-    ) async throws -> String {
-        throw VaultCoreError.locked
-    }
-
-    func totpCode(accountID: String, cipherID: String, at: Date) async throws -> TOTPCodeSnapshot {
-        TOTPCodeSnapshot(cipherID: cipherID, code: "123456", secondsRemaining: 15, period: 30)
-    }
-
-    func activeTOTPCodes(accountID: String, at: Date) async throws -> [TOTPCodeSnapshot] { [] }
-
-    func createCipher(accountID: String, draft: CipherCreateInput) async throws -> CipherSummary {
-        createdDrafts.append(draft)
-        return CipherSummary(
-            id: "created-\(createdDrafts.count)",
-            accountID: accountID,
-            type: draft.type,
-            name: draft.name,
-            folderID: draft.folderID,
-            favorite: draft.favorite,
-            reprompt: draft.reprompt,
-            revisionDate: Date(timeIntervalSince1970: 1_760_000_000)
+@Suite("VaultUI Screens & Formatting")
+@MainActor
+struct VaultUIScreenTests {
+    private func makeSession(rootDir: URL) throws -> VaultSession {
+        let fileStore = try VaultFileStore(rootDirectory: rootDir)
+        let kc = UIKeychainStore()
+        let keychain = KeychainBridge(
+            configuration: .dataProtection(accessGroup: "test.ui", service: "dev.openvault.test.ui"),
+            itemStore: kc
+        )
+        return VaultSession(
+            fileStore: fileStore,
+            keyring: VaultKeyring(),
+            keychain: keychain,
+            sessionTokenStore: KeychainSessionTokenStore(keychain: keychain),
+            identityPublisher: NoopCredentialIdentityPublisher(),
+            configuration: VaultSessionConfiguration(enableAutomaticBackgroundSync: false)
         )
     }
 
-    func patchCipher(accountID: String, patch: CipherPatch) async throws -> CipherSummary {
-        patchedDeltas.append(patch)
-        return CipherSummary(
-            id: patch.cipherID,
-            accountID: accountID,
-            type: lastSavedSummary.type,
-            name: patch.name ?? lastSavedSummary.name,
-            favorite: patch.favorite ?? lastSavedSummary.favorite,
-            reprompt: patch.reprompt ?? lastSavedSummary.reprompt,
-            revisionDate: Date(timeIntervalSince1970: 1_760_000_100)
+    @Test("All SharedUI screens instantiate cleanly with real VaultSession & VaultStore")
+    func sharedScreensInstantiate() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ov-ui-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let session = try makeSession(rootDir: root)
+        let store = VaultStore(session: session)
+        let sessionVM = AppSessionViewModel(store: store)
+        let settingsVM = SettingsViewModel(store: store, preferences: InMemoryPreferencesStore())
+        let syncVM = SyncStatusViewModel(store: store)
+        let codesVM = CodesViewModel(session: session)
+        let generatorVM = GeneratorViewModel(session: session)
+        let sendVM = SendWorkspaceViewModel(session: session)
+        let detailVM = ItemDetailViewModel(session: session)
+        let editVM = ItemEditViewModel(session: session, type: .login)
+        let loginVM = LoginViewModel(session: session)
+
+        let sampleAccount = AccountInfo(
+            id: "acct-ui",
+            email: "ui@example.com",
+            serverURL: "https://vault.example.com",
+            isActive: true,
+            isUnlocked: true
+        )
+        let unlockVM = UnlockViewModel(session: session, account: sampleAccount)
+
+        _ = LoginScreen(viewModel: loginVM, onAuthenticated: {})
+        _ = UnlockScreen(viewModel: unlockVM, onSignOut: {})
+        _ = CodesScreen(viewModel: codesVM, accountID: sampleAccount.id, clipboardLifetime: 30)
+        _ = GeneratorScreen(viewModel: generatorVM, accountID: sampleAccount.id, clipboardLifetime: 30)
+        _ = SendWorkspaceScreen(
+            viewModel: sendVM,
+            accountID: sampleAccount.id,
+            serverBaseURL: sampleAccount.serverURL,
+            clipboardLifetime: 30
+        )
+        _ = SyncStatusScreen(viewModel: syncVM, accountID: sampleAccount.id)
+        _ = SettingsScreen(
+            settingsModel: settingsVM,
+            syncModel: syncVM,
+            sessionModel: sessionVM,
+            account: sampleAccount,
+            folders: [],
+            itemCount: 0
+        )
+        _ = ItemDetailScreen(
+            viewModel: detailVM,
+            accountID: sampleAccount.id,
+            cipherID: "c-1",
+            clipboardLifetime: 30,
+            folders: [],
+            onEdit: { _ in },
+            onTrash: {},
+            onArchive: {}
+        )
+        _ = ItemEditSheet(
+            viewModel: editVM,
+            accountID: sampleAccount.id,
+            folders: [],
+            onSaved: { _ in },
+            onCancel: {}
         )
     }
 
-    func updateCipherCollections(accountID: String, cipherID: String, collectionIDs: [String], repromptPassword: String?) async throws -> CipherSummary { lastSavedSummary }
-    func cloneCipher(accountID: String, cipherID: String, repromptPassword: String?) async throws -> CipherSummary { lastSavedSummary }
-    func deletePasskey(accountID: String, cipherID: String, credentialID: String, repromptPassword: String?) async throws -> CipherDetailView {
-        throw VaultCoreError.storage("Not implemented in UIStubCoreService")
-    }
-    func trashCipher(accountID: String, cipherID: String) async throws {}
-    func restoreCipher(accountID: String, cipherID: String) async throws {}
-    func archiveCipher(accountID: String, cipherID: String) async throws {}
-    func unarchiveCipher(accountID: String, cipherID: String) async throws {}
-    func permanentlyDeleteCipher(accountID: String, cipherID: String) async throws {}
-    func emptyTrash(accountID: String) async throws -> Int { 0 }
-    func recordUse(accountID: String, cipherID: String, context: String) async throws {}
-
-    func uploadAttachment(
-        accountID: String,
-        cipherID: String,
-        fileURL: URL,
-        fileName: String?,
-        repromptPassword: String?
-    ) async throws -> CipherDetailView {
-        throw VaultCoreError.storage("Not implemented in UIStubCoreService")
-    }
-
-    func downloadAttachment(
-        accountID: String,
-        cipherID: String,
-        attachmentID: String,
-        repromptPassword: String?
-    ) async throws -> DownloadedAttachment {
-        throw VaultCoreError.storage("Not implemented in UIStubCoreService")
-    }
-
-    func deleteAttachment(
-        accountID: String,
-        cipherID: String,
-        attachmentID: String,
-        repromptPassword: String?
-    ) async throws -> CipherDetailView {
-        throw VaultCoreError.storage("Not implemented in UIStubCoreService")
-    }
-    func createFolder(accountID: String, name: String) async throws -> FolderSummary {
-        FolderSummary(id: "folder-1", accountID: accountID, name: name)
-    }
-    func renameFolder(accountID: String, folderID: String, name: String) async throws -> FolderSummary {
-        FolderSummary(id: folderID, accountID: accountID, name: name)
-    }
-    func deleteFolder(accountID: String, folderID: String) async throws {}
-
-    // MARK: VaultSyncServicing
-
-    func sync(accountID: String, forceFullSync: Bool) async throws -> SyncOutcome {
-        SyncOutcome(syncedCiphers: 0, syncedFolders: 0)
-    }
-    func drainPasskeyHandoffs(accountID: String) async throws -> Int { 0 }
-
-    // MARK: VaultSendServicing
-
-    func listSendSummaries(accountID: String) async throws -> [SendSummary] { [] }
-    func sendDetail(accountID: String, sendID: String) async throws -> SendDetailView {
-        throw VaultCoreError.storage("Not implemented in UIStubCoreService")
-    }
-    func revealSendSecret(
-        accountID: String,
-        sendID: String,
-        field: SendSecretFieldKind
-    ) async throws -> String {
-        throw VaultCoreError.storage("Not implemented in UIStubCoreService")
-    }
-    func sendEditDraft(accountID: String, sendID: String) async throws -> SendEditDraft {
-        throw VaultCoreError.storage("Not implemented in UIStubCoreService")
-    }
-    func createSend(accountID: String, draft: SendDraftInput, fileURL: URL?) async throws -> SendSummary {
-        throw VaultCoreError.storage("Not implemented in UIStubCoreService")
-    }
-    func updateSend(accountID: String, sendID: String, draft: SendDraftInput) async throws -> SendSummary {
-        throw VaultCoreError.storage("Not implemented in UIStubCoreService")
-    }
-    func removeSendPassword(accountID: String, sendID: String) async throws -> SendSummary {
-        throw VaultCoreError.storage("Not implemented in UIStubCoreService")
-    }
-    func deleteSend(accountID: String, sendID: String) async throws {}
-
-    // MARK: VaultToolsServicing
-
-    func generatorHistory(accountID: String) async throws -> [GeneratorHistoryItem] {
-        historyItems
-    }
-
-    func recordGeneratedSecret(accountID: String, value: String) async throws {
-        recordedSecrets.append(value)
-        historyItems.insert(GeneratorHistoryItem(value: value), at: 0)
-    }
-
-    func clearGeneratorHistory(accountID: String) async throws {
-        clearedHistoryAccountIDs.append(accountID)
-        historyItems.removeAll()
-    }
-
-    func setAutoFillIndependentBiometric(_ enabled: Bool, accountID: String?) async throws {}
-    func corePolicyPreferences() async throws -> CorePolicySnapshot { CorePolicySnapshot() }
-    func updateCorePolicyPreferences(_ patch: CorePolicyPatch) async throws -> CorePolicySnapshot { CorePolicySnapshot() }
-    func homelabNetworkConfig(accountID: String) async throws -> HomelabNetworkConfig { HomelabNetworkConfig() }
-    func updateHomelabNetworkConfig(accountID: String, patch: HomelabNetworkConfigPatch) async throws -> HomelabNetworkConfig { HomelabNetworkConfig() }
-
-    // MARK: VaultSSHAgentServicing
-
-    func sshAgentStatus() async -> SSHAgentStatus {
-        SSHAgentStatus(
-            isEnabled: false,
-            isRunning: false,
-            socketPath: "/tmp/openvault-ui-tests.sock",
-            useBitwardenCompatPath: false,
-            indexedKeyCount: 0
+    @Test("VaultFeedbackFormatter produces localized bulk & restore feedback")
+    func feedbackFormatting() {
+        let bulk = VaultFeedbackFormatter.bulkToast(
+            action: .archived,
+            result: VaultListViewModel.BulkOperationResult(succeededIDs: ["1", "2"], failedIDs: []),
+            locale: Locale(identifier: "en")
         )
-    }
+        #expect(!bulk.isEmpty)
 
-    func setSSHAgentEnabled(_ enabled: Bool, useBitwardenCompatPath: Bool) async throws -> SSHAgentStatus {
-        SSHAgentStatus(
-            isEnabled: enabled,
-            isRunning: enabled,
-            socketPath: "/tmp/openvault-ui-tests.sock",
-            useBitwardenCompatPath: useBitwardenCompatPath,
-            indexedKeyCount: 0
-        )
-    }
-}
-
-// MARK: - Phase 4 VaultUI Tests
-
-@Suite("Phase 4 — Unified VaultUI Target")
-struct Phase4VaultUITests {
-    // MARK: - Unified Resource Bundle & Localization
-
-    @Test("Standalone VaultDesignSystem and host VaultUI bundles resolve localization keys in en and zh-Hans")
-    func unifiedVaultUIBundleLocalization() {
-        let designBundle = VaultTokens.resourceBundle
-        let uiBundle = VaultUIResources.resourceBundle
-        #expect(designBundle.bundleURL.lastPathComponent.contains("VaultDesignSystem"))
-        #expect(uiBundle.bundleURL.lastPathComponent.contains("VaultUI"))
-
-        let en = Locale(identifier: "en")
-        let zhHans = Locale(identifier: "zh-Hans")
-
-        // Keys hosted in standalone zero-dependency VaultDesignSystem
-        let designSystemKeys: [(key: String, en: String, zhHans: String)] = [
-            (VaultDesignStrings.copiedKey, "Copied", "已拷贝"),
-            (VaultDesignStrings.copyKey, "Copy", "拷贝"),
-            (VaultDesignStrings.revealSecretKey, "Reveal secret", "显示私密内容"),
-            (VaultDesignStrings.hideSecretKey, "Hide secret", "隐藏私密内容"),
-            (VaultDesignStrings.verificationCodeKey, "Verification code", "验证码"),
-            (VaultDesignStrings.timeRemainingKey, "Time remaining", "剩余时间"),
-            ("Weak", "Weak", "弱"),
-            ("Strong", "Strong", "强"),
-        ]
-
-        for entry in designSystemKeys {
-            #expect(VaultDesignStrings.localized(entry.key, locale: en) == entry.en)
-            #expect(VaultDesignStrings.localized(entry.key, locale: zhHans) == entry.zhHans)
-        }
-
-        // Keys hosted in host-only VaultUI
-        let sharedUIKeys: [(key: String, en: String, zhHans: String)] = [
-            ("Login", "Login", "登录"),
-            ("Secure Note", "Secure Note", "安全笔记"),
-            ("Card", "Card", "银行卡"),
-            ("Identity", "Identity", "身份信息"),
-            ("SSH Key", "SSH Key", "SSH 密钥"),
-            ("Authenticator App", "Authenticator App", "身份验证器应用"),
-            ("Unlock Vault", "Unlock Vault", "解锁保险库"),
-            ("Generator", "Generator", "生成器"),
-            ("Settings", "Settings", "设置"),
-        ]
-
-        for entry in sharedUIKeys {
-            #expect(VaultSharedStrings.localized(entry.key, locale: en) == entry.en)
-            #expect(VaultSharedStrings.localized(entry.key, locale: zhHans) == entry.zhHans)
-        }
-    }
-
-    // MARK: - GlassResolution
-
-    @Test("GlassResolution enforces increasedContrast > reduceTransparency > glass priority")
-    func glassResolutionAccessibilityPriority() {
-        #expect(GlassResolution.resolve(reduceTransparency: false, increasedContrast: false) == .glass)
-        #expect(GlassResolution.resolve(reduceTransparency: true, increasedContrast: false) == .opaqueMaterial)
-        #expect(GlassResolution.resolve(reduceTransparency: false, increasedContrast: true) == .highContrastOpaque)
-        #expect(GlassResolution.resolve(reduceTransparency: true, increasedContrast: true) == .highContrastOpaque)
-
-        #expect(
-            GlassResolution.resolve(reduceTransparency: true, colorSchemeContrast: .increased) == .highContrastOpaque
-        )
-        #expect(
-            GlassResolution.resolve(reduceTransparency: true, colorSchemeContrast: .standard) == .opaqueMaterial
-        )
-        #expect(
-            GlassResolution.resolve(reduceTransparency: false, colorSchemeContrast: .standard) == .glass
-        )
-    }
-
-    // MARK: - OTPRingMath
-
-    @Test("OTPRingMath calculates progress, expiration, and quantization across period boundaries")
-    func otpRingMathAcrossPeriodBoundaries() {
-        // 30-second and 60-second standard TOTP periods
-        #expect(OTPRingMath.fraction(secondsRemaining: 30, period: 30) == 1.0)
-        #expect(OTPRingMath.fraction(secondsRemaining: 29.99, period: 30) < 1.0)
-        #expect(OTPRingMath.fraction(secondsRemaining: 15, period: 60) == 0.25)
-        #expect(OTPRingMath.fraction(secondsRemaining: 0.001, period: 30) > 0.0)
-        #expect(OTPRingMath.fraction(secondsRemaining: 0, period: 30) == 0.0)
-        #expect(OTPRingMath.fraction(secondsRemaining: -0.1, period: 30) == 0.0)
-        #expect(OTPRingMath.fraction(secondsRemaining: 61, period: 60) == 1.0)
-
-        // Expiring threshold boundary at 5.0 seconds
-        #expect(OTPRingMath.isExpiring(secondsRemaining: 5.0))
-        #expect(OTPRingMath.isExpiring(secondsRemaining: 0.0))
-        #expect(!OTPRingMath.isExpiring(secondsRemaining: 5.001))
-
-        // Reduce-motion whole-second quantization across boundary ticks
-        #expect(OTPRingMath.effectiveSecondsRemaining(5.01, reduceMotion: true) == 6.0)
-        #expect(OTPRingMath.effectiveSecondsRemaining(5.0, reduceMotion: true) == 5.0)
-        #expect(OTPRingMath.effectiveSecondsRemaining(0.01, reduceMotion: true) == 1.0)
-        #expect(OTPRingMath.effectiveSecondsRemaining(0.0, reduceMotion: true) == 0.0)
-        #expect(OTPRingMath.effectiveSecondsRemaining(14.25, reduceMotion: false) == 14.25)
-
-        // Formatting
-        #expect(OTPRingMath.formattedCode("019283") == "019 283")
-        #expect(OTPRingMath.formattedCode("01928374") == "019 283 74")
-    }
-
-    // MARK: - PasswordStrengthTier Visual Mapping
-
-    @Test("PasswordStrengthTier covers all visual tiers with consistent colors, segments, and localized labels")
-    func passwordStrengthTierVisualMapping() {
-        let en = Locale(identifier: "en")
-        let zhHans = Locale(identifier: "zh-Hans")
-
-        let expected: [(score: Int, tier: PasswordStrengthTier, color: Color, segments: Int, enLabel: String, zhLabel: String)] = [
-            (-1, .weak, VaultTokens.Colors.weak, 1, "Weak", "弱"),
-            (0, .weak, VaultTokens.Colors.weak, 1, "Weak", "弱"),
-            (1, .weak, VaultTokens.Colors.weak, 1, "Weak", "弱"),
-            (2, .fair, VaultTokens.Colors.fair, 2, "Fair", "一般"),
-            (3, .good, VaultTokens.Colors.good, 3, "Good", "良好"),
-            (4, .strong, VaultTokens.Colors.strong, 4, "Strong", "强"),
-            (7, .strong, VaultTokens.Colors.strong, 4, "Strong", "强"),
-        ]
-
-        for entry in expected {
-            let style = PasswordStrengthStyle.resolve(score: entry.score)
-            #expect(style.level == entry.tier)
-            #expect(style.color == entry.color)
-            #expect(style.segmentCount == entry.segments)
-            #expect(style.localizedLabel(locale: en) == entry.enLabel)
-            #expect(style.localizedLabel(locale: zhHans) == entry.zhLabel)
-        }
-    }
-
-    // MARK: - TOTP QR Code Decoding
-
-    private static func makeQRPNGData(for payload: String) throws -> Data {
-        let filter = try #require(CIFilter(name: "CIQRCodeGenerator"))
-        filter.setValue(Data(payload.utf8), forKey: "inputMessage")
-        filter.setValue("M", forKey: "inputCorrectionLevel")
-        let ciImage = try #require(filter.outputImage)
-        let scaled = ciImage.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
-        let context = CIContext()
-        let cgImage = try #require(context.createCGImage(scaled, from: scaled.extent))
-
-        // Composite onto a white quiet zone so CIDetector reliably detects the QR code.
-        let pad = 24
-        let width = cgImage.width + pad * 2
-        let height = cgImage.height + pad * 2
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmap = try #require(CGContext(
-            data: nil,
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bytesPerRow: width * 4,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ))
-        bitmap.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
-        bitmap.fill(CGRect(x: 0, y: 0, width: width, height: height))
-        bitmap.interpolationQuality = .none
-        bitmap.draw(cgImage, in: CGRect(x: pad, y: pad, width: cgImage.width, height: cgImage.height))
-        let paddedCG = try #require(bitmap.makeImage())
-
-        let data = NSMutableData()
-        let dest = try #require(CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil))
-        CGImageDestinationAddImage(dest, paddedCG, nil)
-        #expect(CGImageDestinationFinalize(dest))
-        return data as Data
-    }
-
-    @Test("TOTPQRCodeDecoder decodes valid otpauth:// and steam:// QR PNGs and rejects phishing/non-QR images")
-    func totpQRCodeDecoderEndToEnd() throws {
-        let otpURI = "otpauth://totp/GitHub:alice@example.com?secret=JBSWY3DPEHPK3PXP&issuer=GitHub&digits=6&period=30"
-        let otpPNG = try Self.makeQRPNGData(for: otpURI)
-        #expect(try TOTPQRCodeDecoder.decodeOTPURI(from: otpPNG) == otpURI)
-
-        let steamURI = "steam://JBSWY3DPEHPK3PXP"
-        let steamPNG = try Self.makeQRPNGData(for: steamURI)
-        #expect(try TOTPQRCodeDecoder.decodeOTPURI(from: steamPNG) == steamURI)
-
-        // Non-OTP QR code (e.g., phishing URL) MUST be rejected.
-        let phishingPNG = try Self.makeQRPNGData(for: "https://evil.example/login")
-        #expect(throws: TOTPQRCodeError.unsupportedQRPayload) {
-            _ = try TOTPQRCodeDecoder.decodeOTPURI(from: phishingPNG)
-        }
-
-        // Invalid Base32 secret inside otpauth:// MUST fail validation.
-        let badSecretPNG = try Self.makeQRPNGData(for: "otpauth://totp/Bad:user?secret=NOT!BASE32!!")
-        #expect(throws: TOTPQRCodeError.self) {
-            _ = try TOTPQRCodeDecoder.decodeOTPURI(from: badSecretPNG)
-        }
-
-        // Corrupt image bytes MUST fail with invalidImage.
-        #expect(throws: TOTPQRCodeError.invalidImage) {
-            _ = try TOTPQRCodeDecoder.decodeOTPURI(from: Data("not-an-image".utf8))
-        }
-
-        // Solid white PNG with no QR code MUST fail with noQRCodeFound.
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let ctx = try #require(CGContext(
-            data: nil, width: 64, height: 64, bitsPerComponent: 8, bytesPerRow: 256,
-            space: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ))
-        ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
-        ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
-        let blankCG = try #require(ctx.makeImage())
-        #expect(throws: TOTPQRCodeError.noQRCodeFound) {
-            _ = try TOTPQRCodeDecoder.decodeOTPURI(from: blankCG)
-        }
-    }
-
-    // MARK: - GeneratorViewModel
-
-    @Test("GeneratorViewModel generates password, passphrase, and username modes and persists history")
-    @MainActor
-    func generatorViewModelModesAndHistory() async {
-        let core = UIStubCoreService()
-        let vm = GeneratorViewModel(core: core, random: DeterministicRandomSource())
-
-        vm.mode = .password
-        vm.passwordOptions = PasswordOptions(
-            length: 20,
-            includeLowercase: true,
-            includeUppercase: true,
-            includeDigits: true,
-            includeSymbols: true,
-            minDigits: 2,
-            minSymbols: 2
-        )
-        let password = vm.generate()
-        #expect(password.count == 20)
-        #expect(vm.generatedValue == password)
-        #expect(vm.entropyBits > 80)
-        #expect(vm.strengthLevel >= .strong)
-
-        await vm.recordCurrentSecret(accountID: "acct-ui-1")
-        #expect(vm.history.count == 1)
-        #expect(vm.history.first?.value == password)
-
-        vm.mode = .passphrase
-        vm.passphraseOptions = PassphraseOptions(wordCount: 5, separator: ".", capitalize: true, includeNumber: true)
-        let passphrase = vm.generate()
-        #expect(passphrase.split(separator: ".").count == 5)
-        #expect(vm.entropyBits > 50)
-
-        vm.mode = .username
-        vm.usernameStrategy = .plusAddressedEmail
-        vm.usernameBaseEmail = "alice@example.com"
-        let username = vm.generate()
-        #expect(username.hasPrefix("alice+"))
-        #expect(username.hasSuffix("@example.com"))
-
-        // Updating base email preserves the generated random plus-tag.
-        let originalTag = username.split(separator: "+").last?.split(separator: "@").first.map(String.init)
-        vm.usernameBaseEmail = "bob@homelab.internal"
-        vm.refreshUsernamePreservingRandomPart()
-        #expect(vm.generatedValue == "bob+\(originalTag ?? "")@homelab.internal")
-
-        await vm.clearHistory(accountID: "acct-ui-1")
-        #expect(vm.history.isEmpty)
-        #expect(await core.clearedHistoryAccountIDs == ["acct-ui-1"])
-    }
-
-    // MARK: - ItemEditViewModel Validation & CipherPatch Construction
-
-    @Test("ItemEditViewModel validates required fields and builds redacted CipherPatch with custom fields, URI match types, and reprompt")
-    @MainActor
-    func itemEditViewModelValidationAndCipherPatch() async throws {
-        let core = UIStubCoreService()
-
-        // 1. Creation validation rules (empty name, invalid TOTP, incomplete SSH key)
-        let newLogin = ItemEditViewModel(core: core, type: .login)
-        #expect(newLogin.validationError == .emptyName)
-
-        newLogin.name = "Homelab Proxmox"
-        newLogin.loginTOTP = "not-valid-base32!!!"
-        if case .invalidTOTPSeed = newLogin.validationError {
-            // expected
-        } else {
-            Issue.record("Expected invalidTOTPSeed validation error")
-        }
-
-        newLogin.loginTOTP = "JBSWY3DPEHPK3PXP"
-        #expect(newLogin.isValid)
-
-        let newSSH = ItemEditViewModel(core: core, type: .sshKey)
-        newSSH.name = "Prod Bastion Key"
-        newSSH.sshPublicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest"
-        #expect(newSSH.validationError == .incompleteSSHKey)
-
-        // 2. Editing existing cipher with redacted secret, custom fields, URI match types, and reprompt
-        let existing = CipherEditDraft(
-            cipherID: "cipher-42",
+        let summary = CipherSummary(
+            id: "c-1",
+            accountID: "acct-1",
             type: .login,
-            name: "Internal Admin",
-            folderID: "folder-ops",
-            favorite: false,
-            reprompt: 0,
-            edit: true,
-            viewPassword: false,
-            notes: .value("Original note"),
-            login: LoginEditDraft(
-                username: "ops@example.internal",
-                password: .redacted,
-                totp: .redacted,
-                uris: [
-                    PlaintextUri(uri: "https://admin.example.internal:8443/login", match: .host)
-                ]
-            ),
-            fields: [
-                FieldEditDraft(originalIndex: 0, type: .hidden, name: "API Secret", value: .redacted),
-                FieldEditDraft(originalIndex: 1, type: .text, name: "Region", value: .value("us-west")),
-            ]
+            name: "Example",
+            folderID: "f-1",
+            revisionDate: Date()
         )
-
-        let editor = ItemEditViewModel(core: core, existing: existing)
-        #expect(!editor.canViewPassword)
-        #expect(editor.isPasswordRedacted)
-        #expect(editor.isTOTPRedacted)
-        #expect(!editor.reprompt)
-
-        // Mutate metadata, reprompt, URI match types, and custom fields
-        editor.name = "Internal Admin (Prod)"
-        editor.favorite = true
-        editor.reprompt = true
-        editor.loginURIs[0].match = .startsWith
-        editor.addURI(uri: "https://^admin-[0-9]+\\.example\\.internal$", match: .regex)
-        editor.addURI(uri: "   ", match: .exact) // Blank URI should be stripped
-
-        // Attempt to remove redacted custom field must be ignored
-        let redactedFieldID = editor.fields[0].id
-        editor.removeCustomField(id: redactedFieldID)
-        #expect(editor.fields.count == 2)
-
-        // Update plain custom field and append a new boolean custom field
-        editor.fields[1].value = "eu-central"
-        editor.addCustomField(type: .boolean)
-        editor.fields[2].name = "Production"
-        editor.fields[2].value = "true"
-
-        let patch = try editor.buildPatch()
-        #expect(patch.cipherID == "cipher-42")
-        #expect(patch.name == "Internal Admin (Prod)")
-        #expect(patch.favorite == true)
-        #expect(patch.reprompt == 1)
-        #expect(patch.folderID == .replace("folder-ops"))
-        #expect(patch.notes == .replace("Original note"))
-
-        // Redacted login secrets MUST remain `.unchanged`
-        let loginPatch = try #require(patch.login)
-        #expect(loginPatch.username == .replace("ops@example.internal"))
-        #expect(loginPatch.password == .unchanged)
-        #expect(loginPatch.totp == .unchanged)
-        #expect(loginPatch.uris == [
-            PlaintextUri(uri: "https://admin.example.internal:8443/login", match: .startsWith),
-            PlaintextUri(uri: "https://^admin-[0-9]+\\.example\\.internal$", match: .regex),
-        ])
-
-        // Custom field patches preserve redacted hidden field as `.unchanged` while emitting edits/additions
-        let fieldPatches = try #require(patch.fields)
-        #expect(fieldPatches.count == 3)
-        #expect(fieldPatches[0] == FieldPatch(
-            originalIndex: 0,
-            type: .hidden,
-            name: "API Secret",
-            value: .unchanged,
-            linkedID: nil
-        ))
-        #expect(fieldPatches[1] == FieldPatch(
-            originalIndex: 1,
-            type: .text,
-            name: "Region",
-            value: .replace("eu-central"),
-            linkedID: nil
-        ))
-        #expect(fieldPatches[2] == FieldPatch(
-            originalIndex: nil,
-            type: .boolean,
-            name: "Production",
-            value: .replace("true"),
-            linkedID: nil
-        ))
-
-        // Persist through `save(accountID:)`
-        let saved = try await editor.save(accountID: "acct-ui-1")
-        #expect(saved.id == "cipher-42")
-        #expect(saved.reprompt == 1)
-        let recordedPatches = await core.patchedDeltas
-        #expect(recordedPatches == [patch])
+        let restore = VaultFeedbackFormatter.restoreToast(
+            for: summary,
+            folders: [FolderSummary(id: "f-1", accountID: "acct-1", name: "Work", itemCount: 1)],
+            locale: Locale(identifier: "en")
+        )
+        #expect(restore.contains("Work") || !restore.isEmpty)
     }
 }

@@ -1,7 +1,7 @@
 import Foundation
 
-/// Lightweight, UI-safe projection of a vault cipher for list rendering, search,
-/// filtering, and badges.
+/// Lightweight, UI-safe projection of a personal vault cipher for list rendering,
+/// search, filtering, and badges.
 ///
 /// By architectural invariant, `CipherSummary` NEVER holds secret material
 /// (passwords, notes, CVVs, SSNs, TOTP seeds, passkey private keys, or SSH private keys).
@@ -12,8 +12,6 @@ public struct CipherSummary: Identifiable, Codable, Sendable, Equatable, Hashabl
     public let name: String
     public let subtitle: String?
     public package(set) var folderID: String?
-    public let organizationID: String?
-    public let collectionIDs: [String]
     public let favorite: Bool
     public let reprompt: Int
     public let hasTOTP: Bool
@@ -36,8 +34,6 @@ public struct CipherSummary: Identifiable, Codable, Sendable, Equatable, Hashabl
         name: String,
         subtitle: String? = nil,
         folderID: String? = nil,
-        organizationID: String? = nil,
-        collectionIDs: [String] = [],
         favorite: Bool = false,
         reprompt: Int = 0,
         hasTOTP: Bool = false,
@@ -55,8 +51,6 @@ public struct CipherSummary: Identifiable, Codable, Sendable, Equatable, Hashabl
         self.name = name
         self.subtitle = subtitle
         self.folderID = folderID
-        self.organizationID = organizationID
-        self.collectionIDs = collectionIDs
         self.favorite = favorite
         self.reprompt = reprompt
         self.hasTOTP = hasTOTP
@@ -90,55 +84,6 @@ public struct FolderSummary: Identifiable, Codable, Sendable, Equatable, Hashabl
         self.name = name
         self.itemCount = itemCount
         self.revisionDate = revisionDate
-    }
-}
-
-/// Lightweight UI-safe projection of an organization membership.
-public struct OrganizationSummary: Identifiable, Codable, Sendable, Equatable, Hashable {
-    public let id: String
-    public let accountID: String
-    public let name: String
-    public let enabled: Bool
-    public let status: Int
-
-    public init(
-        id: String,
-        accountID: String,
-        name: String,
-        enabled: Bool = true,
-        status: Int = 2
-    ) {
-        self.id = id
-        self.accountID = accountID
-        self.name = name
-        self.enabled = enabled
-        self.status = status
-    }
-}
-
-/// Lightweight UI-safe projection of an organization collection.
-public struct CollectionSummary: Identifiable, Codable, Sendable, Equatable, Hashable {
-    public let id: String
-    public let accountID: String
-    public let organizationID: String
-    public let name: String
-    public let readOnly: Bool
-    public let hidePasswords: Bool
-
-    public init(
-        id: String,
-        accountID: String,
-        organizationID: String,
-        name: String,
-        readOnly: Bool = false,
-        hidePasswords: Bool = false
-    ) {
-        self.id = id
-        self.accountID = accountID
-        self.organizationID = organizationID
-        self.name = name
-        self.readOnly = readOnly
-        self.hidePasswords = hidePasswords
     }
 }
 

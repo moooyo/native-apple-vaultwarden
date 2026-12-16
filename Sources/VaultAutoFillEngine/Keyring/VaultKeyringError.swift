@@ -8,10 +8,6 @@ public enum VaultKeyringError: Error, Equatable, Sendable {
     case unlockFailed
     /// Supplied or decrypted user key material is invalid (wrong length or zeroed).
     case invalidUserKey
-    /// The symmetric key for the requested organization has not been installed.
-    case organizationKeyUnavailable(String)
-    /// The account's RSA private key has not been installed.
-    case privateKeyUnavailable
     /// Decryption or MAC verification failed.
     case decryptionFailed
     /// Encryption failed.

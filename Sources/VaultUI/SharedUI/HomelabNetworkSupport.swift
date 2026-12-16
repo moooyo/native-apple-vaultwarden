@@ -1,5 +1,5 @@
 import Foundation
-import VaultCoreAPI
+import VaultCore
 
 // MARK: - Validation Errors
 

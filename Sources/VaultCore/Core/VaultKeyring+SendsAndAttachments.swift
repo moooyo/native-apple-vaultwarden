@@ -251,11 +251,10 @@ extension VaultKeyring {
     public func prepareAttachmentUpload(
         accountID: String,
         fileName: String,
-        encCipherKey: EncString? = nil,
-        organizationID: String? = nil
+        encCipherKey: EncString? = nil
     ) throws -> PreparedAttachmentUpload {
         let context = try requireContext(for: accountID)
-        let baseKey = try resolveBaseKey(in: context, organizationID: organizationID)
+        let baseKey = context.userKey
         let itemKey = try encCipherKey.map { try Self.unwrapSymmetricKey($0, using: baseKey) }
         defer { itemKey?.erase() }
         let effectiveKey = itemKey ?? baseKey
@@ -285,11 +284,10 @@ extension VaultKeyring {
         accountID: String,
         encAttachmentKey: EncString?,
         encFileName: EncString?,
-        encCipherKey: EncString? = nil,
-        organizationID: String? = nil
+        encCipherKey: EncString? = nil
     ) throws -> ResolvedAttachmentDecryption {
         let context = try requireContext(for: accountID)
-        let baseKey = try resolveBaseKey(in: context, organizationID: organizationID)
+        let baseKey = context.userKey
         let itemKey = try encCipherKey.map { try Self.unwrapSymmetricKey($0, using: baseKey) }
         defer { itemKey?.erase() }
         let effectiveKey = itemKey ?? baseKey
