@@ -271,4 +271,73 @@ struct VaultSQLiteStoreTests {
         }
         #expect(try Data(contentsOf: store.databaseURL) == corruptPayload)
     }
+
+    @Test("bindBlob handles empty Data() without SQLITE_CONSTRAINT_NOTNULL and completeOutboxMutation remaps queued entity IDs")
+    func emptyBlobBindingAndAtomicOutboxIDRemap() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ov-sqlite-hardening-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = try VaultSQLiteStore(rootDirectory: root)
+        defer { Task { await store.closeConnection() } }
+
+        // 1. Empty Data() blob must bind as zero-length BLOB (not SQLITE_NULL) against NOT NULL column
+        let emptyDelete = OutboxMutation(
+            mutationID: "m-empty-del",
+            accountID: "acct-1",
+            entityType: .cipher,
+            entityID: "c-1",
+            operation: .softDelete,
+            encPayload: Data()
+        )
+        try await store.enqueueOutboxMutation(emptyDelete)
+        let fetchedEmpty = try await store.pendingOutboxMutations(accountID: "acct-1", entityType: .cipher)
+        #expect(fetchedEmpty.count == 1)
+        #expect(fetchedEmpty[0].encPayload == Data())
+        try await store.completeOutboxMutation(mutationID: "m-empty-del", committedCipher: nil, accountID: "acct-1")
+
+        // 2. Completing a temporary `.create` remaps subsequent `.update` outbox rows referencing tempID -> serverID
+        let tempID = "offline-temp-42"
+        let serverID = "server-uuid-42"
+        let encName = try EncString(
+            parsing: "2.AAAAAAAAAAAAAAAAAAAAAA==|AAAAAAAAAAAAAAAAAAAAAA==|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        )
+        let tempCipher = CipherResponse(id: tempID, type: .login, name: encName, revisionDate: Date(timeIntervalSince1970: 100))
+        let serverCipher = CipherResponse(id: serverID, type: .login, name: encName, revisionDate: Date(timeIntervalSince1970: 200))
+
+        try await store.upsertCipher(tempCipher, accountID: "acct-1")
+        try await store.enqueueOutboxMutation(
+            OutboxMutation(
+                mutationID: "m-create",
+                accountID: "acct-1",
+                entityType: .cipher,
+                entityID: tempID,
+                operation: .create,
+                encPayload: Data("create-payload".utf8)
+            )
+        )
+        try await store.enqueueOutboxMutation(
+            OutboxMutation(
+                mutationID: "m-update",
+                accountID: "acct-1",
+                entityType: .cipher,
+                entityID: tempID,
+                operation: .update,
+                encPayload: Data("update-payload".utf8)
+            )
+        )
+
+        try await store.completeOutboxMutation(
+            mutationID: "m-create",
+            committedCipher: serverCipher,
+            replacedTemporaryCipherID: tempID,
+            accountID: "acct-1"
+        )
+
+        let remaining = try await store.pendingOutboxMutations(accountID: "acct-1", entityType: .cipher)
+        #expect(remaining.count == 1)
+        #expect(remaining[0].mutationID == "m-update")
+        #expect(remaining[0].entityID == serverID)
+    }
 }

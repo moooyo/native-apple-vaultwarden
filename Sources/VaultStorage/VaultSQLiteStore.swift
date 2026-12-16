@@ -937,6 +937,20 @@ public actor VaultSQLiteStore {
                 bindText(delTempIdx, index: 1, value: accountID)
                 bindText(delTempIdx, index: 2, value: tempID)
                 try stepDone(handle, stmt: delTempIdx, context: "completeOutbox.deleteTempDisplayIndex")
+
+                if let realID = committedCipher?.id {
+                    let remap = try prepare(handle, sql: """
+                        UPDATE outbox_mutations
+                        SET entity_id = ?1
+                        WHERE account_id = ?2 AND entity_id = ?3 AND mutation_id != ?4;
+                        """)
+                    defer { sqlite3_finalize(remap) }
+                    bindText(remap, index: 1, value: realID)
+                    bindText(remap, index: 2, value: accountID)
+                    bindText(remap, index: 3, value: tempID)
+                    bindText(remap, index: 4, value: mutationID)
+                    try stepDone(handle, stmt: remap, context: "completeOutbox.remapTempEntityID")
+                }
             }
             if let committedCipher {
                 try insertOrReplaceCipher(handle, cipher: committedCipher, accountID: accountID, encoder: encoder)
@@ -1409,7 +1423,7 @@ public actor VaultSQLiteStore {
 
     private func bindBlob(_ stmt: OpaquePointer, index: Int32, value: Data) {
         if value.isEmpty {
-            sqlite3_bind_blob(stmt, index, nil, 0, sqliteTransient)
+            sqlite3_bind_zeroblob(stmt, index, 0)
         } else {
             _ = value.withUnsafeBytes { raw in
                 sqlite3_bind_blob(stmt, index, raw.baseAddress, Int32(raw.count), sqliteTransient)

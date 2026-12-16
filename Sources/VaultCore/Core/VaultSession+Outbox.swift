@@ -114,20 +114,28 @@ extension VaultSession {
     /// so neither device's changes are silently overwritten or lost.
     @discardableResult
     public func drainOutbox() async throws -> Int {
+        try await drainOutboxWithMappings().drained
+    }
+
+    /// Drains queued offline cipher mutations FIFO, returning both the count drained and any
+    /// temporary `offline-<uuid>` -> authoritative server cipher ID mappings for downstream handoffs.
+    func drainOutboxWithMappings() async throws -> (drained: Int, remappedIDs: [String: String]) {
         let (account, expectedGen) = try await requireUnlockedAccount()
         let pending = try await fileStore.pendingOutboxMutations(accountID: account.id, entityType: .cipher)
-        guard !pending.isEmpty else { return 0 }
+        guard !pending.isEmpty else { return (0, [:]) }
 
         let client = try await apiClient(for: account)
         var drained = 0
+        var remappedIDs: [String: String] = [:]
+        var latestRevisions: [String: RevisionTimestamp] = [:]
         suppressDerivedProjectionRefresh = true
         defer { suppressDerivedProjectionRefresh = false }
 
-        for mutation in pending {
+        outboxLoop: for mutation in pending {
             try requireGeneration(expectedGen, accountID: account.id)
             guard mutation.entityType == .cipher else { continue }
 
-            let request: CipherRequest
+            var request: CipherRequest
             do {
                 request = try await openOutboxRequest(CipherRequest.self, sealed: mutation.encPayload, accountID: account.id)
             } catch {
@@ -147,21 +155,29 @@ extension VaultSession {
                         accountID: account.id
                     )
                     try requireGeneration(expectedGen, accountID: account.id)
+                    remappedIDs[mutation.entityID] = created.id
+                    latestRevisions[created.id] = created.revision
                     removeIncrementalCipher(id: mutation.entityID)
                     _ = try await applyIncrementalCipher(created, accountID: account.id, expectedGeneration: expectedGen)
                     drained += 1
                 } catch let netError as NetworkingError where netError == .offline || netError == .cancelled {
                     try? await fileStore.recordOutboxAttempt(mutationID: mutation.mutationID, error: netError.localizedDescription)
-                    break
+                    break outboxLoop
                 } catch {
                     try? await fileStore.recordOutboxAttempt(mutationID: mutation.mutationID, error: error.localizedDescription)
-                    break
+                    break outboxLoop
                 }
 
             case .update:
+                let resolvedEntityID = remappedIDs[mutation.entityID] ?? mutation.entityID
+                // Chain sequential offline updates to the server revision returned by the preceding
+                // drained mutation for this same cipher so self-updates never cause false conflict copies.
+                if let chainedRev = latestRevisions[resolvedEntityID] {
+                    request.lastKnownRevision = chainedRev
+                }
                 do {
                     let updated = try await client.updateCipher(
-                        id: mutation.entityID,
+                        id: resolvedEntityID,
                         request: request,
                         accountID: account.id,
                         generation: expectedGen
@@ -173,14 +189,27 @@ extension VaultSession {
                         accountID: account.id
                     )
                     try requireGeneration(expectedGen, accountID: account.id)
+                    latestRevisions[resolvedEntityID] = updated.revision
                     _ = try await applyIncrementalCipher(updated, accountID: account.id, expectedGeneration: expectedGen)
                     drained += 1
                 } catch {
                     let mapped = VaultCoreError.map(error)
                     if case .conflict = mapped {
                         // Preserve both remote truth and user's offline changes as a conflict copy.
+                        let resolvedMutation = OutboxMutation(
+                            mutationID: mutation.mutationID,
+                            accountID: mutation.accountID,
+                            entityType: mutation.entityType,
+                            entityID: resolvedEntityID,
+                            operation: mutation.operation,
+                            openedRevision: mutation.openedRevision,
+                            encPayload: mutation.encPayload,
+                            createdAt: mutation.createdAt,
+                            attempts: mutation.attempts,
+                            lastError: mutation.lastError
+                        )
                         let preserved = try await resolveUpdateConflictWithCopy(
-                            mutation: mutation,
+                            mutation: resolvedMutation,
                             offlineRequest: request,
                             accountID: account.id,
                             expectedGeneration: expectedGen,
@@ -192,8 +221,8 @@ extension VaultSession {
                         }
                     }
                     try? await fileStore.recordOutboxAttempt(mutationID: mutation.mutationID, error: mapped.localizedDescription)
-                    if case .offline = mapped { break }
-                    if case .cancelled = mapped { break }
+                    if case .offline = mapped { break outboxLoop }
+                    if case .cancelled = mapped { break outboxLoop }
                 }
 
             case .softDelete, .permanentDelete, .restore:
@@ -206,7 +235,7 @@ extension VaultSession {
             emit(.vaultChanged(accountID: account.id))
             await refreshDerivedProjections(accountID: account.id, expectedGeneration: expectedGen)
         }
-        return drained
+        return (drained, remappedIDs)
     }
 
     private func resolveUpdateConflictWithCopy(

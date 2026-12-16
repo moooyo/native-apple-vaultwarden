@@ -826,4 +826,105 @@ struct VaultSessionTests {
         await session.handlePushEvent(.logOut, accountID: server.accountID, expectedGeneration: gen)
         #expect(await session.isUnlocked() == false)
     }
+
+    @Test("Review hardening: offline Outbox halts loop on offline, chains sequential offline updates without false conflict copy, and maps offline passkey IDs for signCount drain")
+    func outboxHaltChainedUpdatesAndOfflinePasskeySignCount() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ov-session-hardening-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let server = try FakeVaultwardenServer(email: "hardening@example.com", password: "correct-horse-battery", accountID: "acct-hard")
+        server.register()
+
+        let session = try makeSession(rootDir: root)
+        _ = try await session.signIn(
+            serverURL: "https://\(server.host)",
+            email: server.email,
+            masterPassword: server.password
+        )
+        let baseSummary = try await session.createCipher(PlaintextCipher(type: .login, name: "Multi-Edit Login"))
+        var edit1 = try await session.cipherDetail(id: baseSummary.id)
+
+        // 1. Go offline and queue TWO sequential edits to the SAME cipher + ONE offline passkey cipher
+        server.simulateOffline = true
+        edit1.name = "Multi-Edit v2"
+        _ = try await session.updateCipher(edit1)
+        var edit2 = try await session.cipherDetail(id: baseSummary.id)
+        edit2.name = "Multi-Edit v3"
+        _ = try await session.updateCipher(edit2)
+
+        let credRawID = Data("cred-offline-pk-1".utf8)
+        let credID = Base64URL.encode(credRawID)
+        let offlinePasskey = try await session.createCipher(
+            PlaintextCipher(
+                type: .login,
+                name: "Offline Passkey Login",
+                login: PlaintextLogin(
+                    username: "alice",
+                    passkeys: [
+                        PlaintextPasskey(
+                            credentialID: credID,
+                            keyType: "public-key",
+                            keyAlgorithm: "ECDSA",
+                            keyCurve: "P-256",
+                            keyValue: "mock-pkcs8-key",
+                            rpID: "example.com",
+                            rpName: "Example",
+                            userHandle: "dXNlci0x",
+                            userName: "alice",
+                            userDisplayName: "Alice",
+                            counter: "1",
+                            discoverable: "true",
+                            creationDate: Date()
+                        )
+                    ]
+                )
+            )
+        )
+        #expect(offlinePasskey.id.hasPrefix("offline-"))
+
+        // Queue a StagedPasskeySignCount targeting the temporary `offline-<uuid>` cipher ID
+        try await session.eventStore.append(
+            .passkeySignCount(
+                StagedPasskeySignCount(
+                    accountID: server.accountID,
+                    cipherID: offlinePasskey.id,
+                    credentialID: credRawID,
+                    signCount: 7
+                )
+            )
+        )
+
+        // 2. Calling drainOutbox() while still offline MUST break out of the outer loop on mutation #1
+        // so mutations #2 and #3 remain at attempts == 0
+        let offlineDrained = try await session.drainOutbox()
+        #expect(offlineDrained == 0)
+        let pendingWhileOffline = try await session.fileStore.pendingOutboxMutations(
+            accountID: server.accountID,
+            entityType: .cipher
+        )
+        #expect(pendingWhileOffline.count == 3)
+        #expect(pendingWhileOffline[0].attempts == 1)
+        #expect(pendingWhileOffline[1].attempts == 0)
+        #expect(pendingWhileOffline[2].attempts == 0)
+
+        // 3. Reconnect with strict 409 stale-revision checking enabled and run drainAutoFillInbox()
+        server.rejectStaleUpdateWith409 = true
+        server.simulateOffline = false
+        let totalDrained = try await session.drainAutoFillInbox()
+        #expect(totalDrained >= 3)
+        #expect(await session.pendingOutboxCount() == 0)
+
+        // Sequential self-updates MUST NOT have created a false `(Conflict Copy)`!
+        let allAfter = try await session.allSummaries()
+        #expect(!allAfter.contains { $0.name.contains("Conflict Copy") })
+        #expect(allAfter.contains { $0.name == "Multi-Edit v3" })
+
+        // Offline passkey now has real server ID AND preserved signCount == 7 from StagedPasskeySignCount!
+        let syncedPasskeySummary = try #require(allAfter.first { $0.name == "Offline Passkey Login" })
+        #expect(!syncedPasskeySummary.id.hasPrefix("offline-"))
+        let syncedPasskeyDetail = try await session.cipherDetail(id: syncedPasskeySummary.id)
+        #expect(syncedPasskeyDetail.login?.passkeys.first?.counter == "7")
+    }
 }

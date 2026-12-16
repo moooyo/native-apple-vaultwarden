@@ -31,7 +31,9 @@ final class OpenVaultSSHAgentDaemon {
 
         let runner = DaemonRunner()
         runner.start()
-        app.run()
+        withExtendedLifetime(runner) {
+            app.run()
+        }
     }
 }
 

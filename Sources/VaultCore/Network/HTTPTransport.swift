@@ -119,16 +119,66 @@ class DirectHTTPDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable 
                 return false
             }
             let matched = chain.contains { cert in
-                guard let key = SecCertificateCopyKey(cert),
-                      let keyData = SecKeyCopyExternalRepresentation(key, nil) as Data? else {
+                let certDER = SecCertificateCopyData(cert) as Data
+                guard let spkiDER = Self.extractSPKIData(from: certDER) else {
                     return false
                 }
-                let digest = Data(SHA256.hash(data: keyData))
+                let digest = Data(SHA256.hash(data: spkiDER))
                 return config.pinnedSPKISHA256Hashes.contains(digest)
             }
             guard matched else { return false }
         }
         return true
+    }
+
+    /// Extracts the canonical ASN.1 DER `SubjectPublicKeyInfo` TLV directly from a DER-encoded
+    /// X.509 certificate (`Certificate -> tbsCertificate -> [version] serial signature issuer validity subject spki`)
+    /// so `SHA256(spkiDER)` matches standard RFC 7469 / `openssl x509 -pubkey` SPKI pins across RSA, ECDSA, and Ed25519.
+    package static func extractSPKIData(from certificateDER: Data) -> Data? {
+        let bytes = Array(certificateDER)
+
+        func readTLV(at offset: Int) -> (tag: UInt8, valueStart: Int, nextOffset: Int)? {
+            guard offset < bytes.count else { return nil }
+            let tag = bytes[offset]
+            var pos = offset + 1
+            guard pos < bytes.count else { return nil }
+            let firstLen = bytes[pos]
+            pos += 1
+            let length: Int
+            if (firstLen & 0x80) == 0 {
+                length = Int(firstLen)
+            } else {
+                let lenCount = Int(firstLen & 0x7F)
+                guard lenCount >= 1, lenCount <= 4, pos + lenCount <= bytes.count else { return nil }
+                var acc = 0
+                for _ in 0..<lenCount {
+                    acc = (acc << 8) | Int(bytes[pos])
+                    pos += 1
+                }
+                length = acc
+            }
+            guard length >= 0, pos + length <= bytes.count else { return nil }
+            return (tag, pos, pos + length)
+        }
+
+        // Outer Certificate SEQUENCE
+        guard let certSeq = readTLV(at: 0), certSeq.tag == 0x30 else { return nil }
+        // First child: tbsCertificate SEQUENCE
+        guard let tbs = readTLV(at: certSeq.valueStart), tbs.tag == 0x30 else { return nil }
+
+        var cursor = tbs.valueStart
+        // Optional explicit [0] version tag (0xA0)
+        if let first = readTLV(at: cursor), first.tag == 0xA0 {
+            cursor = first.nextOffset
+        }
+        // Skip 5 fixed TBSCertificate fields: serialNumber, signature, issuer, validity, subject
+        for _ in 0..<5 {
+            guard let field = readTLV(at: cursor) else { return nil }
+            cursor = field.nextOffset
+        }
+        // Next field is SubjectPublicKeyInfo SEQUENCE (0x30)
+        guard let spki = readTLV(at: cursor), spki.tag == 0x30 else { return nil }
+        return Data(bytes[cursor..<spki.nextOffset])
     }
 }
 
@@ -482,10 +532,13 @@ public final class HTTPTransport: Sendable {
         return response
     }
 
-    /// Creates a `URLSessionWebSocketTask` sharing this transport's ephemeral configuration and custom headers.
+    /// Creates a `URLSessionWebSocketTask` sharing this transport's ephemeral configuration,
+    /// custom headers, redirect-blocking delegate, and Homelab TLS configuration.
     public func webSocketTask(with url: URL) throws -> URLSessionWebSocketTask {
         let (sanitized, _) = try prepareRequest(URLRequest(url: url), applyCustomHeaders: true)
-        return session.webSocketTask(with: sanitized)
+        let task = session.webSocketTask(with: sanitized)
+        task.delegate = DirectHTTPDelegate(tlsConfiguration: tlsConfiguration)
+        return task
     }
 
     // MARK: - Helpers

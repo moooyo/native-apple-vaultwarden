@@ -95,8 +95,8 @@ extension VaultSession {
             return try await active.value
         }
         let task = Task<Int, Error> {
-            let cipherDrained = (try? await self.drainOutbox()) ?? 0
-            let eventDrained = try await self.performDrainAutoFillInbox()
+            let (cipherDrained, remappedIDs) = (try? await self.drainOutboxWithMappings()) ?? (0, [:])
+            let eventDrained = try await self.performDrainAutoFillInbox(remappedCipherIDs: remappedIDs)
             return cipherDrained + eventDrained
         }
         inFlightInboxDrain = task
@@ -108,7 +108,7 @@ extension VaultSession {
         return try await task.value
     }
 
-    private func performDrainAutoFillInbox() async throws -> Int {
+    private func performDrainAutoFillInbox(remappedCipherIDs: [String: String] = [:]) async throws -> Int {
         let (account, expectedGen) = try await requireUnlockedAccount()
         let inbox = eventStore
 
@@ -123,7 +123,7 @@ extension VaultSession {
             ((try? await fileStore.loadLocalState(accountID: account.id)) ?? AccountLocalState())
                 .passkeyImportReceipts.keys
         )
-        var stagedPasskeyCipherIDs: [String: String] = [:]
+        var stagedPasskeyCipherIDs: [String: String] = remappedCipherIDs
         var drainedCount = 0
         suppressDerivedProjectionRefresh = true
         defer { suppressDerivedProjectionRefresh = false }

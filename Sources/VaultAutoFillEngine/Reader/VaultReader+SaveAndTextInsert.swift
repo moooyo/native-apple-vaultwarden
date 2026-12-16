@@ -167,7 +167,7 @@ extension VaultReader {
             let optimistic = Self.makeOptimisticCipherResponse(
                 id: existingCipher.id,
                 request: request,
-                revisionDate: now,
+                revisionDate: existingCipher.revisionDate,
                 creationDate: existingCipher.creationDate,
                 attachments: existingCipher.attachments
             )
