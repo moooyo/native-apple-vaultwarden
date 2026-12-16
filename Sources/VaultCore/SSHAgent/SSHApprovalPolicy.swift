@@ -17,7 +17,6 @@ public struct SSHApprovalRequest: Sendable {
     public let publicKeyFingerprint: String
     public let peer: SSHPeerIdentity
     public let verifiedHostKeyFingerprint: String?
-    public let verifiedHostName: String?
     public let isVaultLocked: Bool
     public let deadline: ContinuousClock.Instant
 
@@ -29,7 +28,6 @@ public struct SSHApprovalRequest: Sendable {
         publicKeyFingerprint: String,
         peer: SSHPeerIdentity,
         verifiedHostKeyFingerprint: String? = nil,
-        verifiedHostName: String? = nil,
         isVaultLocked: Bool,
         deadline: ContinuousClock.Instant
     ) {
@@ -40,7 +38,6 @@ public struct SSHApprovalRequest: Sendable {
         self.publicKeyFingerprint = publicKeyFingerprint
         self.peer = peer
         self.verifiedHostKeyFingerprint = verifiedHostKeyFingerprint
-        self.verifiedHostName = verifiedHostName
         self.isVaultLocked = isVaultLocked
         self.deadline = deadline
     }

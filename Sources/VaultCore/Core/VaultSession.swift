@@ -242,6 +242,12 @@ public actor VaultSession {
             if let v = patch.sshApprovalPolicy { current.sshApprovalPolicy = v }
         }
 
+        if let newSSHPolicy = patch.sshApprovalPolicy {
+            await sshController.updateApprovalPolicy(newSSHPolicy)
+            let updatedStatus = await sshController.status(approvalPolicy: current.sshApprovalPolicy)
+            emit(.sshAgentChanged(updatedStatus))
+        }
+
         emit(.policyChanged(current))
         if unlockedAccountID != nil {
             restartBackgroundSyncLoop()

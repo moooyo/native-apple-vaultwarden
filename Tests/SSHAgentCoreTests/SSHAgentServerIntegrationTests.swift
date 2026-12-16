@@ -437,4 +437,76 @@ struct SSHAgentServerIntegrationTests {
             #expect(reply == Data([SSHAgentMessageType.failure]))
         }
     }
+
+    @Test("SSHApprovalPolicyPreference.askEveryTime enforces re-prompt and clears cached approvals on downgrade")
+    func approvalPolicyEnforcementAndCacheDowngrade() async throws {
+        let ctx = try await TestVaultContext.make()
+        defer { ctx.cleanup() }
+
+        let edFixture = try SSHTestKeyFixtures.generateEd25519(comment: "policy@host")
+        try await ctx.insertSSHKeyCipher(id: "cipher-policy", name: "Policy Key", fixture: edFixture)
+
+        let hostFixture = try SSHTestKeyFixtures.generateEd25519(comment: "server-host")
+        let hostKey = try SSHSigningKey.parse(privateKeyPEM: hostFixture.openSSHPEM)
+        let sessionID = Data((0..<32).map { UInt8($0) })
+        let hostSig = try hostKey.sign(data: sessionID)
+
+        let prompter = MockPrompter(decision: .approved(duration: .untilLock))
+        let peer = makeSignedPeer()
+        let server = SSHAgentServer(
+            configuration: SSHAgentConfiguration(socketPath: ctx.socketPath),
+            fileStore: ctx.fileStore,
+            keyring: ctx.keyring,
+            prompter: prompter,
+            approvalPolicy: .untilVaultLocks,
+            accountIDProvider: { ctx.accountID },
+            peerResolver: { _ in peer }
+        )
+        try await server.start()
+        defer { Task { await server.stop() } }
+
+        let client = try POSIXAgentClient(socketPath: ctx.socketPath)
+        defer { client.close() }
+
+        // Bind session so caching is eligible under `.untilVaultLocks`.
+        var bindPayload = SSHWireWriter()
+        bindPayload.writeUInt8(SSHAgentMessageType.extensionRequest)
+        bindPayload.writeString(SSHAgentProtocol.sessionBindExtensionName)
+        bindPayload.writeString(hostFixture.publicKeyBlob)
+        bindPayload.writeString(sessionID)
+        bindPayload.writeString(hostSig)
+        bindPayload.writeUInt8(0)
+        #expect(try client.roundTrip(bindPayload.data) == Data([SSHAgentMessageType.success]))
+
+        var userAuth = SSHWireWriter()
+        userAuth.writeString(sessionID)
+        userAuth.writeUInt8(50)
+        userAuth.writeString("alice")
+        userAuth.writeString("ssh-connection")
+        userAuth.writeString("publickey")
+        userAuth.writeUInt8(1)
+        userAuth.writeString(SSHKeyAlgorithm.ed25519.rawValue)
+        userAuth.writeString(edFixture.publicKeyBlob)
+
+        var signReq = SSHWireWriter()
+        signReq.writeUInt8(SSHAgentMessageType.signRequest)
+        signReq.writeString(edFixture.publicKeyBlob)
+        signReq.writeString(userAuth.data)
+        signReq.writeUInt32(0)
+
+        // First sign prompts and caches; second sign hits cache.
+        #expect(try client.roundTrip(signReq.data).first == SSHAgentMessageType.signResponse)
+        #expect(try client.roundTrip(signReq.data).first == SSHAgentMessageType.signResponse)
+        #expect(prompter.recordedRequests.count == 1)
+        #expect(await server.approvalCache.activeCount() == 1)
+
+        // Downgrading policy to `.askEveryTime` clears cache and forces prompt on every subsequent sign.
+        await server.setApprovalPolicy(.askEveryTime)
+        #expect(await server.approvalCache.activeCount() == 0)
+
+        #expect(try client.roundTrip(signReq.data).first == SSHAgentMessageType.signResponse)
+        #expect(try client.roundTrip(signReq.data).first == SSHAgentMessageType.signResponse)
+        #expect(prompter.recordedRequests.count == 3)
+        #expect(await server.approvalCache.activeCount() == 0)
+    }
 }

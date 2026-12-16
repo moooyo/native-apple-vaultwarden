@@ -9,7 +9,6 @@ public enum SSHAgentError: Error, Sendable, Equatable, LocalizedError {
     case unsupportedKeyAlgorithm(String)
     case invalidPublicKey
     case invalidPrivateKey
-    case invalidRSAKeyParameters
     case rsaKeySizeOutOfRange(Int)
 
     // Signing & verification
@@ -35,8 +34,6 @@ public enum SSHAgentError: Error, Sendable, Equatable, LocalizedError {
     case socketInUse
     case socketBindFailed(Int32)
     case socketIOFailed(Int32)
-    case symlinkCreationFailed(Int32)
-    case symlinkOwnershipMismatch
     case serverAlreadyRunning
     case serverStopped
 
@@ -59,8 +56,6 @@ public enum SSHAgentError: Error, Sendable, Equatable, LocalizedError {
             return "Invalid SSH public key"
         case .invalidPrivateKey:
             return "Invalid SSH private key"
-        case .invalidRSAKeyParameters:
-            return "RSA private key failed algebraic CRT validation"
         case .rsaKeySizeOutOfRange(let bits):
             return "RSA key size \(bits) bits is outside the supported 1024–8192 bit range"
         case .unsupportedSignatureFlags(let flags):
@@ -99,10 +94,6 @@ public enum SSHAgentError: Error, Sendable, Equatable, LocalizedError {
             return "Failed to bind Unix domain socket (errno \(code))"
         case .socketIOFailed(let code):
             return "Unix domain socket I/O failed (errno \(code))"
-        case .symlinkCreationFailed(let code):
-            return "Failed to create compatibility symlink (errno \(code))"
-        case .symlinkOwnershipMismatch:
-            return "Compatibility symlink path failed ownership verification"
         case .serverAlreadyRunning:
             return "SSH agent server is already running"
         case .serverStopped:

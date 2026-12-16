@@ -73,7 +73,6 @@ final class MacAppState {
     let store: VaultStore
     let clipboard: MacClipboard
     let platformBridge: MacPlatformBridge
-    let sshApprovalPresenter: MacSSHApprovalPresenter
 
     let loginModel: LoginViewModel
     let vaultListModel: VaultListViewModel
@@ -112,20 +111,10 @@ final class MacAppState {
     var infoCommandTrigger: Int = 0
     var createSendTrigger: Int = 0
 
-    init(
-        compositionRoot: MacCompositionRoot,
-        sshPresenter: MacSSHApprovalPresenter
-    ) {
+    init(compositionRoot: MacCompositionRoot) {
         let clipboard = MacClipboard()
         let session = compositionRoot.session
         let store = VaultStore(session: session)
-
-        sshPresenter.onUnlockWithMasterPassword = { accountID, password in
-            _ = try await session.unlockWithPassword(password, accountID: accountID)
-        }
-        sshPresenter.onUnlockWithBiometrics = { accountID, reason in
-            _ = try await session.unlockWithBiometrics(accountID: accountID, reason: reason)
-        }
 
         let bridge = MacPlatformBridge(clipboard: clipboard)
         let settingsModel = SettingsViewModel(store: store)
@@ -138,7 +127,6 @@ final class MacAppState {
         self.store = store
         self.clipboard = clipboard
         self.platformBridge = bridge
-        self.sshApprovalPresenter = sshPresenter
         self.loginModel = LoginViewModel(session: session)
         self.vaultListModel = vaultListModel
         self.itemDetailModel = ItemDetailViewModel(store: store)
@@ -180,7 +168,6 @@ final class MacAppState {
             }
         }
 
-        sshPresenter.localeProvider = { [weak self] in self?.localeOverride }
         bridge.localeProvider = { [weak self] in self?.localeOverride }
         bridge.contentGenerationProvider = { [weak self] in
             self?.store.contentGeneration ?? UUID()
@@ -264,7 +251,6 @@ final class MacAppState {
         NSApp.keyWindow?.makeFirstResponder(nil)
         clipboard.clearIfOwned()
         platformBridge.cancelActiveFilePanel()
-        sshApprovalPresenter.cancelAll()
         globalHotKeyManager.unregister()
         inboxWatcher.stop()
 
