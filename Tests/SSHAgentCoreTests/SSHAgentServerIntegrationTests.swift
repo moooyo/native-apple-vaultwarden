@@ -377,7 +377,7 @@ struct SSHAgentServerIntegrationTests {
             decision: .approved(duration: .once),
             onPrompt: { req in
                 #expect(req.isVaultLocked == true)
-                try? await ctx.keyring.unlock(accountID: ctx.accountID, userKey: ctx.userKey)
+                _ = try? await ctx.keyring.unlock(accountID: ctx.accountID, userKey: ctx.userKey)
             }
         )
         let peer = makeSignedPeer()

@@ -2,7 +2,7 @@ import Foundation
 import Testing
 import VaultPrimitives
 
-@Suite("Phase 0 Crypto Parallelism, Key Erasure Equality, and BlindIndexKey Throwing Tests")
+@Suite("Crypto Parallelism and Key Erasure Equality")
 struct Phase0CryptoAndCodecTests {
     @Test("Concurrent multi-task SymmetricCrypto.decrypt and encrypt under contention preserve exact plaintext")
     func concurrentSymmetricCryptoUnderContention() async throws {

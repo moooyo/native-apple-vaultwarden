@@ -371,7 +371,7 @@ final class IOSPlatformBridge: PlatformBridge {
     }
 
     /// Copies a security-scoped document picker URL into an app-private temporary directory
-    /// with `FileProtectionType.complete` so `VaultContainer.createSend` can safely stream it.
+    /// with `FileProtectionType.complete` so `VaultSession.createSend` can safely stream it.
     private static func stageSecurityScopedSendFile(from sourceURL: URL) throws -> URL {
         let accessed = sourceURL.startAccessingSecurityScopedResource()
         defer {

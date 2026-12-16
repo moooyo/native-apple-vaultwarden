@@ -26,15 +26,6 @@ struct VaultKeyringLifecycleTests {
         return (userKey, protected)
     }
 
-    private static func encryptPrivateKey(
-        _ pair: borrowing RSAKeyPair,
-        using userKey: SymmetricCryptoKey
-    ) throws -> EncString {
-        var pkcs8 = pair.privateKeyPKCS8.withUnsafeBytes { Data($0) }
-        defer { pkcs8.withUnsafeMutableBytes(SecureBytes.erase) }
-        return try SymmetricCrypto.encrypt(pkcs8, using: userKey)
-    }
-
     // MARK: - Password Unlock (PBKDF2 & Argon2id)
 
     @Test("Unlock with PBKDF2-SHA256 succeeds and rejects wrong password")

@@ -37,7 +37,7 @@ public enum HomelabNetworkValidationError: Error, Equatable, Sendable, Localized
 
 // MARK: - Homelab Network Validation
 
-/// Client-side validators matching `VaultCore`'s `ServerEnvironment` and `VaultContainer` rules
+/// Client-side validators matching `VaultCore`'s `ServerEnvironment` and `VaultSession` rules
 /// so custom endpoint or HTTP header mistakes surface immediately inside the configuration sheet.
 public enum HomelabNetworkValidation: Sendable {
     private static let reservedHeaderNames: Set<String> = [
