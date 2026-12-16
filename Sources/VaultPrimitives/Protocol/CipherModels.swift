@@ -107,11 +107,6 @@ public struct CipherResponse: Codable, Sendable, Equatable {
         case archivedDate
     }
 
-    // These additional keys are server metadata or redundant representations,
-    // not mutable fields in CipherRequest. Unknown content stays readable only.
-    private static let knownResponseKeys = Set(CodingKeys.allCases.map { $0.rawValue.lowercased() })
-        .union(["object", "organizationusetotp", "permissions", "data", "localdata"])
-
     public init(from decoder: any Decoder) throws {
         let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
         self.id = try container.decode(String.self, forKey: CodingKeys.id)
@@ -122,11 +117,9 @@ public struct CipherResponse: Codable, Sendable, Equatable {
         self.notes = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.notes)
         self.favorite = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.favorite) ?? false
         self.reprompt = try container.decodeIfPresent(Int.self, forKey: CodingKeys.reprompt) ?? 0
-        let editable = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.edit)
+        self.edit = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.edit)
         self.viewPassword = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.viewPassword)
         self.login = try container.decodeIfPresent(LoginModel.self, forKey: CodingKeys.login)
-        let unsupported = try container.hasValuesOutside(Self.knownResponseKeys)
-        self.edit = unsupported || login?.hasUnsupportedFields == true ? false : editable
         self.card = try container.decodeIfPresent(CardModel.self, forKey: CodingKeys.card)
         self.identity = try container.decodeIfPresent(IdentityModel.self, forKey: CodingKeys.identity)
         self.secureNote = try container.decodeIfPresent(SecureNoteModel.self, forKey: CodingKeys.secureNote)
@@ -151,9 +144,6 @@ public struct LoginModel: Codable, Sendable, Equatable {
     public var uris: [LoginUriModel]?
     public var fido2Credentials: [Fido2CredentialModel]?
     public var passwordRevisionDate: Date?
-    fileprivate private(set) var hasUnsupportedFields = false
-    private static let knownKeys = Set(CodingKeys.allCases.map { $0.rawValue.lowercased() })
-        .union(["uri", "object"])
 
     public init(
         username: EncString? = nil,
@@ -182,7 +172,6 @@ public struct LoginModel: Codable, Sendable, Equatable {
 
     public init(from decoder: any Decoder) throws {
         let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
-        self.hasUnsupportedFields = try container.hasValuesOutside(Self.knownKeys)
         self.username = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.username)
         self.password = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.password)
         self.totp = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.totp)

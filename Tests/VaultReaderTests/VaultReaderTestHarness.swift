@@ -240,8 +240,8 @@ struct VaultReaderTestFixture {
         let passkey = PlaintextPasskey(
             credentialID: Base64URL.encode(credentialID),
             keyType: "public-key",
-            keyAlgorithm: algorithm == .es256 ? "ES256" : (algorithm == .edDSA ? "EdDSA" : "RS256"),
-            keyCurve: algorithm == .es256 ? "P-256" : (algorithm == .edDSA ? "Ed25519" : nil),
+            keyAlgorithm: algorithm == .es256 ? "ES256" : "EdDSA",
+            keyCurve: algorithm == .es256 ? "P-256" : "Ed25519",
             keyValue: Base64URL.encode(key.pkcs8Representation),
             rpID: rpID,
             rpName: rpName,

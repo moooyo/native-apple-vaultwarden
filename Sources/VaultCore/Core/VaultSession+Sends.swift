@@ -154,7 +154,7 @@ extension VaultSession {
 
             let contentKey = encrypted.contentKey
             let maxBytes = configuration.maximumSendFileBytes
-            let encryptedSize: Int = try await computePool.run {
+            let encryptedSize: Int = try await computePool.run { context in
                 let input = try FileHandle(forReadingFrom: sourceURL)
                 defer { try? input.close() }
                 FileManager.default.createFile(
@@ -164,11 +164,12 @@ extension VaultSession {
                 )
                 let output = try FileHandle(forWritingTo: tempURL)
                 defer { try? output.close() }
-                return try SendCryptography.writeEncryptedFile(
+                return try SendFileCrypto.writeEncryptedFile(
                     from: input,
                     to: output,
                     using: contentKey,
-                    maximumBytes: maxBytes
+                    maximumBytes: maxBytes,
+                    checkCancellation: { try context.checkCancellation() }
                 )
             }
 

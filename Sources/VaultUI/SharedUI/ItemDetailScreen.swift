@@ -529,7 +529,7 @@ public struct ItemDetailScreen: View {
                         HStack {
                             Image(systemName: "doc.fill").foregroundStyle(.secondary)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(att.fileName ?? att.id).font(VaultTokens.Typography.body).lineLimit(1)
+                                Text(att.fileName.isEmpty ? att.id : att.fileName).font(VaultTokens.Typography.body).lineLimit(1)
                                 if let sizeName = att.sizeName {
                                     Text(sizeName).font(VaultTokens.Typography.caption).foregroundStyle(.secondary)
                                 }

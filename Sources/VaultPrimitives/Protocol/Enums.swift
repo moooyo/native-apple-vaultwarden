@@ -38,12 +38,6 @@ public enum SendType: Int, Codable, Sendable, Equatable, Hashable, CaseIterable 
     case file = 1
 }
 
-/// Bitwarden key derivation function identifier.
-public enum KdfType: Int, Codable, Sendable, Equatable, Hashable, CaseIterable {
-    case pbkdf2 = 0
-    case argon2id = 1
-}
-
 /// Bitwarden two-factor authentication provider identifier.
 public enum TwoFactorProvider: Int, Codable, Sendable, Equatable, Hashable, CaseIterable {
     case authenticator = 0
@@ -54,21 +48,6 @@ public enum TwoFactorProvider: Int, Codable, Sendable, Equatable, Hashable, Case
     case remember = 5
     case organizationDuo = 6
     case webAuthn = 7
-}
-
-/// Bitwarden emergency access permission level.
-public enum EmergencyAccessType: Int, Codable, Sendable, Equatable, Hashable, CaseIterable {
-    case view = 0
-    case takeover = 1
-}
-
-/// Bitwarden emergency access lifecycle status.
-public enum EmergencyAccessStatus: Int, Codable, Sendable, Equatable, Hashable, CaseIterable {
-    case invited = 0
-    case accepted = 1
-    case confirmed = 2
-    case recoveryInitiated = 3
-    case recoveryApproved = 4
 }
 
 /// File upload transport selected by the server for attachments and file Sends.

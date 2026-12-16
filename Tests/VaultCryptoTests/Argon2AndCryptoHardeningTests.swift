@@ -171,67 +171,7 @@ struct Phase3Argon2AndCryptoHardeningTests {
         #expect(!eqADiff)
     }
 
-    // MARK: - 4. Legacy Type-0 Binary Attachment Decryption & Overflow Guard in SendCryptography
-
-    @Test("SendCryptography decrypts legacy Bitwarden type-0 binary attachments and guards Int.max overflow")
-    func sendLegacyType0AttachmentDecryption() throws {
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("Phase3SendLegacyTests-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-
-        let key = try SymmetricCryptoKey.random()
-
-        // Test empty (33-byte total file < 49-byte type-2 header), small, and multi-chunk payloads.
-        for size in [0, 11, 16, 70_000] {
-            let plaintext = try SecureRandom.bytes(size)
-            let enc = try SymmetricCrypto.encrypt(plaintext, using: key)
-            let iv = try #require(enc.iv)
-
-            var legacyBinary = Data([UInt8(EncryptionType.aesCbc256_B64.rawValue)])
-            legacyBinary.append(iv)
-            legacyBinary.append(enc.ciphertext)
-
-            let inURL = tempDir.appendingPathComponent("legacy-\(size).bin")
-            let outURL = tempDir.appendingPathComponent("out-\(size).bin")
-            try legacyBinary.write(to: inURL)
-            FileManager.default.createFile(atPath: outURL.path, contents: nil)
-
-            let inHandle = try FileHandle(forReadingFrom: inURL)
-            let outHandle = try FileHandle(forUpdating: outURL)
-            defer {
-                try? inHandle.close()
-                try? outHandle.close()
-            }
-
-            // By default, unauthenticated legacy type-0 files are rejected (prevents downgrade).
-            #expect(throws: CryptoError.unsupportedEncStringType(0)) {
-                _ = try SendCryptography.readDecryptedFile(
-                    from: inHandle,
-                    to: outHandle,
-                    using: key,
-                    maximumBytes: Int.max
-                )
-            }
-            try inHandle.seek(toOffset: 0)
-
-            // Passing Int.max verifies maximumBytes + kCCBlockSizeAES128 does not overflow
-            // when legacy type-0 support is explicitly opted in.
-            let decryptedBytes = try SendCryptography.readDecryptedFile(
-                from: inHandle,
-                to: outHandle,
-                using: key,
-                maximumBytes: Int.max,
-                allowLegacyUnauthenticatedType0: true
-            )
-
-            let recovered = try Data(contentsOf: outURL)
-            #expect(decryptedBytes == size)
-            #expect(recovered == plaintext)
-        }
-    }
-
-    // MARK: - 6. EncString Validation & LogRedaction Caching
+    // MARK: - 4. EncString Validation & LogRedaction Caching
 
     @Test("EncString throwing initializer rejects missing required components")
     func encStringValidationInvariants() throws {

@@ -50,11 +50,6 @@ int ov_argon2id_hash_raw_ext(
     size_t hashlen
 );
 
-/*
- * Securely zeros a memory region without compiler dead-store elimination.
- */
-void ov_secure_zero(void *ptr, size_t len);
-
 #ifdef __cplusplus
 }
 #endif

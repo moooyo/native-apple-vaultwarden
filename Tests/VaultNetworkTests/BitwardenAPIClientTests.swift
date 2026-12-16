@@ -113,7 +113,7 @@ struct BitwardenAPIClientTests {
         #expect(cfg.featureStates?["ssh-agent"] == true)
 
         let prelogin = try await client.prelogin(email: "User@Example.com")
-        #expect(prelogin.kdfType == .argon2id)
+        #expect(prelogin.kdfParameters == .argon2id(iterations: 3, memoryMiB: 64, parallelism: 4))
         #expect(prelogin.kdfIterations == 3)
         #expect(prelogin.kdfMemory == 64)
         #expect(prelogin.kdfParallelism == 4)

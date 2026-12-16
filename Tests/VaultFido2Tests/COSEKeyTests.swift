@@ -9,9 +9,8 @@ struct COSEKeyTests {
     func algorithmValues() throws {
         #expect(COSEAlgorithm.es256.rawValue == -7)
         #expect(COSEAlgorithm.edDSA.rawValue == -8)
-        #expect(COSEAlgorithm.rs256.rawValue == -257)
-        #expect(COSEAlgorithm.supportedSigningAlgorithms == [.es256, .edDSA, .rs256])
-        #expect(COSEAlgorithm.allCases == [.es256, .edDSA, .rs256])
+        #expect(COSEAlgorithm.supportedSigningAlgorithms == [.es256, .edDSA])
+        #expect(COSEAlgorithm.allCases == [.es256, .edDSA])
 
         let encoded = try JSONEncoder().encode(COSEAlgorithm.allCases)
         let decoded = try JSONDecoder().decode([COSEAlgorithm].self, from: encoded)
@@ -61,34 +60,6 @@ struct COSEKeyTests {
         #expect(decoded == coseKey)
     }
 
-    @Test("RS256 COSE key encodes kty=3, alg=-257, n, e without leading zeros")
-    func rs256COSEKey() throws {
-        let key = try CredentialKey.generate(algorithm: .rs256)
-        let coseKey = key.cosePublicKey
-        #expect(coseKey.algorithm == .rs256)
-
-        let encoded = try coseKey.encoded()
-        let cbor = try CBOR.decode(encoded, strictCanonical: true)
-        #expect(cbor[1] == .int(3))
-        #expect(cbor[3] == .int(-257))
-        let n = try #require(cbor[-1]?.bytesValue)
-        let e = try #require(cbor[-2]?.bytesValue)
-        #expect(n.count == 256) // 2048-bit modulus
-        #expect(n.first != 0)
-        #expect(e == Data([0x01, 0x00, 0x01])) // 65537
-        #expect(cbor.mapValue?.count == 4)
-
-        let decoded = try COSEKey.decode(encoded, strictCanonical: true)
-        #expect(decoded == coseKey)
-
-        // Leading zero bytes are normalized out when using factory.
-        let normalized = try COSEKey.rs256(
-            modulus: Data([0x00, 0x00]) + n,
-            exponent: Data([0x00, 0x01, 0x00, 0x01])
-        )
-        #expect(normalized == coseKey)
-    }
-
     @Test("Rejects invalid COSE key inputs and malformed maps")
     func invalidCOSEKeysRejected() {
         // Bad X9.63 length and prefix.
@@ -108,20 +79,7 @@ struct COSEKeyTests {
             _ = try COSEKey.edDSA(rawPublicKey: Data(repeating: 0x01, count: 31))
         }
 
-        // Empty or zero RSA parameters.
-        #expect(throws: Fido2Error.invalidKey) {
-            _ = try COSEKey.rs256(modulus: Data([0x00, 0x00]), exponent: Data([0x01, 0x00, 0x01]))
-        }
-        #expect(throws: Fido2Error.invalidKey) {
-            _ = try COSEKey.rs256(modulus: Data([0xAB]), exponent: Data())
-        }
-
-        // Leading zero directly in enum associated value rejected on encode.
-        #expect(throws: Fido2Error.invalidKey) {
-            _ = try COSEKey.rs256(n: Data([0x00, 0x80]), e: Data([0x01, 0x00, 0x01])).encoded()
-        }
-
-        // Malformed CBOR maps (wrong curve, unsupported alg, missing y).
+        // Malformed CBOR maps (wrong curve, unsupported RS256 alg).
         let wrongCurve = CBOR.map([
             .int(1): .int(2),
             .int(3): .int(-7),
@@ -133,66 +91,14 @@ struct COSEKeyTests {
             _ = try COSEKey(cbor: wrongCurve)
         }
 
-        let leadingZeroRSA = CBOR.map([
+        let unsupportedRSA = CBOR.map([
             .int(1): .int(3),
             .int(3): .int(-257),
-            .int(-1): .bytes(Data([0x00, 0xAA])),
+            .int(-1): .bytes(Data([0x80]) + Data(repeating: 0xAA, count: 255)),
             .int(-2): .bytes(Data([0x01, 0x00, 0x01])),
         ])
         #expect(throws: Fido2Error.invalidKey) {
-            _ = try COSEKey(cbor: leadingZeroRSA)
-        }
-    }
-
-    @Test("Rejects weak <2048-bit RSA moduli and invalid public exponents in COSEKey")
-    func weakRSAAndInvalidExponentRejected() throws {
-        let validModulus = Data([0x80]) + Data(repeating: 0xAA, count: 255) // 256 bytes (2048-bit)
-        let weak1024Modulus = Data([0x80]) + Data(repeating: 0xAA, count: 127) // 128 bytes (1024-bit)
-        let weak2040Modulus = Data([0x80]) + Data(repeating: 0xAA, count: 254) // 255 bytes
-        let e65537 = Data([0x01, 0x00, 0x01])
-
-        // 1024-bit and 2040-bit moduli rejected in both CBOR decode and factory.
-        for weakModulus in [weak1024Modulus, weak2040Modulus] {
-            let map = CBOR.map([
-                .int(1): .int(3),
-                .int(3): .int(-257),
-                .int(-1): .bytes(weakModulus),
-                .int(-2): .bytes(e65537),
-            ])
-            #expect(throws: Fido2Error.invalidKey) {
-                _ = try COSEKey(cbor: map)
-            }
-            #expect(throws: Fido2Error.invalidKey) {
-                _ = try COSEKey.rs256(modulus: weakModulus, exponent: e65537)
-            }
-        }
-
-        // Invalid public exponents (1, 2, even 65536) rejected.
-        for badExponent in [Data([0x01]), Data([0x02]), Data([0x01, 0x00, 0x00])] {
-            let map = CBOR.map([
-                .int(1): .int(3),
-                .int(3): .int(-257),
-                .int(-1): .bytes(validModulus),
-                .int(-2): .bytes(badExponent),
-            ])
-            #expect(throws: Fido2Error.invalidKey) {
-                _ = try COSEKey(cbor: map)
-            }
-            #expect(throws: Fido2Error.invalidKey) {
-                _ = try COSEKey.rs256(modulus: validModulus, exponent: badExponent)
-            }
-        }
-
-        // Valid 2048-bit modulus with odd exponent >= 3 (e = 3 and e = 65537) accepted.
-        for validExponent in [Data([0x03]), e65537] {
-            let map = CBOR.map([
-                .int(1): .int(3),
-                .int(3): .int(-257),
-                .int(-1): .bytes(validModulus),
-                .int(-2): .bytes(validExponent),
-            ])
-            let decoded = try COSEKey(cbor: map)
-            #expect(decoded == .rs256(n: validModulus, e: validExponent))
+            _ = try COSEKey(cbor: unsupportedRSA)
         }
     }
 }

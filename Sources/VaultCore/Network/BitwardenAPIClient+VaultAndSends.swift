@@ -444,7 +444,7 @@ extension BitwardenAPIClient {
         attachmentID: String,
         accountID: String,
         generation: UInt64
-    ) async throws -> AttachmentDownloadInfo {
+    ) async throws -> AttachmentModel {
         let url = try environment.apiURL(pathComponents: ["ciphers", cipherID, "attachment", attachmentID])
         return try await performAuthenticatedJSON(
             url: url,

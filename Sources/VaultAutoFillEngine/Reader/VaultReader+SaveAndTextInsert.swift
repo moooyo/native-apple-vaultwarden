@@ -65,7 +65,7 @@ public struct EquivalentDomainMatcher: Sendable, Equatable {
     }
 
     private static func normalizeKey(_ raw: String) -> String? {
-        if let norm = BlindIndex.normalizeURI(raw) {
+        if let norm = DomainNormalizer.normalizeURI(raw) {
             return norm.registrableDomain
         }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -91,8 +91,8 @@ extension VaultReader {
             throw VaultReaderError.invalidCredentialMaterial
         }
 
-        let normalizedHost = BlindIndex.normalizeDomain(trimmedService)?.host ?? trimmedService
-        let normalizedTarget = BlindIndex.normalizeDomain(trimmedService)
+        let normalizedHost = DomainNormalizer.normalizeDomain(trimmedService)?.host ?? trimmedService
+        let normalizedTarget = DomainNormalizer.normalizeDomain(trimmedService)
         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveTitle = trimmedTitle.isEmpty ? normalizedHost : trimmedTitle
         let trimmedUsername = username.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -104,7 +104,7 @@ extension VaultReader {
             let uris = detail.login?.uris ?? []
             let matchesDomain = uris.contains { uri in
                 guard uri.match != .never,
-                      let candidate = BlindIndex.normalizeDomain(uri.uri) else {
+                      let candidate = DomainNormalizer.normalizeDomain(uri.uri) else {
                     return false
                 }
                 if let normalizedTarget {
@@ -270,7 +270,7 @@ extension VaultReader {
         for staged in confirmed.reversed() {
             let backingID = staged.targetCipherID ?? staged.id
             guard emittedPasswordIDs.insert(backingID).inserted else { continue }
-            let host = BlindIndex.normalizeDomain(staged.serviceIdentifier)?.host ?? staged.serviceIdentifier
+            let host = DomainNormalizer.normalizeDomain(staged.serviceIdentifier)?.host ?? staged.serviceIdentifier
             let displayTitle = staged.title.isEmpty ? host : staged.title
             if let loweredQuery {
                 let matches = displayTitle.lowercased().contains(loweredQuery)
@@ -313,8 +313,8 @@ extension VaultReader {
         for staged in (await loadConfirmedPasswordSaves(accountID: accountID)).reversed() {
             guard staged.id == cipherOrEntryID || staged.targetCipherID == cipherOrEntryID else { continue }
             if let serviceIdentifier {
-                let stagedHost = BlindIndex.normalizeDomain(staged.serviceIdentifier)?.host ?? staged.serviceIdentifier.lowercased()
-                let queryHost = BlindIndex.normalizeDomain(serviceIdentifier)?.host ?? serviceIdentifier.lowercased()
+                let stagedHost = DomainNormalizer.normalizeDomain(staged.serviceIdentifier)?.host ?? staged.serviceIdentifier.lowercased()
+                let queryHost = DomainNormalizer.normalizeDomain(serviceIdentifier)?.host ?? serviceIdentifier.lowercased()
                 guard stagedHost == queryHost else { continue }
             }
             if let user, !user.isEmpty {
@@ -457,7 +457,7 @@ extension VaultReader {
     // MARK: - Pure Static Helpers (FIDO2, URI Matching & Sorting)
 
     static func negotiateAlgorithm(from supportedAlgorithms: [COSEAlgorithm]) -> COSEAlgorithm? {
-        supportedAlgorithms.first { [.es256, .edDSA, .rs256].contains($0) }
+        supportedAlgorithms.first { COSEAlgorithm.supportedSigningAlgorithms.contains($0) }
     }
 
     static func signPasskeyAssertion(

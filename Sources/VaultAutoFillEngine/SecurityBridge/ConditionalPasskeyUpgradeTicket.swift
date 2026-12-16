@@ -73,9 +73,9 @@ public actor ConditionalPasskeyUpgradeTicketStore {
               !cipherID.isEmpty,
               !trimmedUser.isEmpty,
               lifetime > 0,
-              let normalized = BlindIndex.normalizeDomain(domain),
-              let rpID = BlindIndex.normalizeRPID(normalized.host),
-              let registrable = BlindIndex.normalizeRPID(normalized.registrableDomain) else {
+              let normalized = DomainNormalizer.normalizeDomain(domain),
+              let rpID = DomainNormalizer.normalizeRPID(normalized.host),
+              let registrable = DomainNormalizer.normalizeRPID(normalized.registrableDomain) else {
             throw SecurityBridgeError.invalidHandoffEnvelope
         }
 
@@ -101,7 +101,7 @@ public actor ConditionalPasskeyUpgradeTicketStore {
         excludedCredentialIDs: [Data]
     ) async -> ConditionalPasskeyTicketConsumption {
         guard !accountID.isEmpty,
-              let normalizedRP = BlindIndex.normalizeRPID(rpID) else {
+              let normalizedRP = DomainNormalizer.normalizeRPID(rpID) else {
             return .rejected
         }
         let trimmedUser = userName.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -57,7 +57,7 @@ final class AutoFillPasskeyCoordinator {
                 )
                 guard !Task.isCancelled else { return }
 
-                let normalizedRPID = BlindIndex.normalizeRPID(identity.relyingPartyIdentifier)
+                let normalizedRPID = DomainNormalizer.normalizeRPID(identity.relyingPartyIdentifier)
                     ?? identity.relyingPartyIdentifier
                 await AutoFillDirectFillCoordinator.publishSavedPasskeyIdentityBestEffort(
                     relyingParty: normalizedRPID,
@@ -88,7 +88,7 @@ final class AutoFillPasskeyCoordinator {
         guard OpenVaultConstants.Preference.isConditionalPasskeyUpgradeEnabled(),
               registrationRequest.userVerificationPreference != .required,
               let identity = registrationRequest.credentialIdentity as? ASPasskeyCredentialIdentity,
-              let normalizedRPID = BlindIndex.normalizeRPID(identity.relyingPartyIdentifier),
+              let normalizedRPID = DomainNormalizer.normalizeRPID(identity.relyingPartyIdentifier),
               registrationRequest.clientDataHash.count == 32,
               !identity.userName.isEmpty,
               !identity.userHandle.isEmpty else {
@@ -195,7 +195,7 @@ final class AutoFillPasskeyCoordinator {
             }
 
             do {
-                let supportedByAuthenticator: Set<COSEAlgorithm> = [.es256, .edDSA, .rs256]
+                let supportedByAuthenticator = Set(COSEAlgorithm.supportedSigningAlgorithms)
                 let requestedAlgorithms = input.supportedAlgorithmRawValues
                     .compactMap { COSEAlgorithm(rawValue: $0) }
                     .filter { supportedByAuthenticator.contains($0) }

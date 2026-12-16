@@ -37,10 +37,12 @@ public struct AccountInfo: Identifiable, Codable, Sendable, Equatable, Hashable 
 
     public var biometricEnabled: Bool { biometricUnlockEnabled }
     public var lastSyncedAt: Date? { lastSyncDate }
-    public var kdfType: KdfType { KdfType(rawValue: kdfConfig.kdfType) ?? .pbkdf2 }
     public var kdfIterations: Int { kdfConfig.iterations }
     public var isKdfBelowRecommendation: Bool {
-        kdfType == .pbkdf2 && KDF.isPBKDF2BelowRecommendation(iterations: kdfIterations)
+        if case .pbkdf2(let iterations) = kdfConfig {
+            return KDF.isPBKDF2BelowRecommendation(iterations: iterations)
+        }
+        return false
     }
 
     public init(

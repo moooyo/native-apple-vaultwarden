@@ -17,7 +17,7 @@ public struct NormalizedDomain: Sendable, Equatable, Hashable {
 }
 
 /// Domain, URI, and WebAuthn RP ID normalization helpers.
-public enum BlindIndex {
+public enum DomainNormalizer {
     /// Extracts a normalized lowercase ASCII/Punycode host and registrable domain (eTLD+1)
     /// from a URL or hostname using `PublicSuffixList`.
     ///

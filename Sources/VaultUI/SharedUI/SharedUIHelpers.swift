@@ -217,8 +217,13 @@ extension AutoLockPolicy {
     }
 }
 
-extension KdfType {
-    var displayName: String { self == .pbkdf2 ? "PBKDF2-SHA256" : "Argon2id" }
+extension KdfParameters {
+    var displayName: String {
+        switch self {
+        case .pbkdf2: return "PBKDF2-SHA256"
+        case .argon2id: return "Argon2id"
+        }
+    }
 }
 
 // MARK: - Banners & Badges

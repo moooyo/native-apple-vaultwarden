@@ -1,24 +1,18 @@
-#define __STDC_WANT_LIB_EXT1__ 1
-
 #include "ov_argon2.h"
 #include "argon2.h"
 
 #include <limits.h>
 #include <stdint.h>
 #include <string.h>
+#include <unistd.h>
 
-void ov_secure_zero(void *ptr, size_t len) {
-    if (ptr == NULL || len == 0) {
-        return;
+static uint32_t ov_capped_threads(uint32_t parallelism) {
+    long online = sysconf(_SC_NPROCESSORS_ONLN);
+    if (online <= 1) {
+        return 1;
     }
-#if defined(__APPLE__)
-    (void)memset_s(ptr, len, 0, len);
-#else
-    volatile unsigned char *p = (volatile unsigned char *)ptr;
-    while (len-- > 0) {
-        *p++ = 0;
-    }
-#endif
+    uint32_t cores = online > (long)UINT32_MAX ? UINT32_MAX : (uint32_t)online;
+    return parallelism < cores ? parallelism : cores;
 }
 
 int ov_argon2id_hash_raw_ext(
@@ -71,7 +65,7 @@ int ov_argon2id_hash_raw_ext(
     ctx.t_cost = t_cost;
     ctx.m_cost = m_cost_kib;
     ctx.lanes = parallelism;
-    ctx.threads = parallelism;
+    ctx.threads = ov_capped_threads(parallelism);
     ctx.version = ARGON2_VERSION_13;
     /* Upstream `FLAG_clear_internal_memory = 1` always wipes working memory before free;
      * caller owns and erases pwd/secret buffers. */

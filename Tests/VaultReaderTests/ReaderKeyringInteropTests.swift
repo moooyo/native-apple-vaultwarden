@@ -231,9 +231,9 @@ struct Phase3ProtocolAndKeyringInteropTests {
     @Test("VaultReader URI matching enforces .host port parity, .startsWith non-delimiter prefixes, strict .exact, and EquivalentDomainMatcher")
     func vaultReaderURIMatchingAndEquivalentDomains() throws {
         // 1. `.host`: schemeless "example.com" must NOT match explicit non-default port ":8443".
-        let hostEntry = [VaultReader.DecryptedURIMetadata(rawURI: "example.com", normalized: BlindIndex.normalizeDomain("example.com"), match: .host)]
-        let qPort = try #require(BlindIndex.normalizeDomain("https://example.com:8443/login"))
-        let qDefault = try #require(BlindIndex.normalizeDomain("https://example.com/login"))
+        let hostEntry = [VaultReader.DecryptedURIMetadata(rawURI: "example.com", normalized: DomainNormalizer.normalizeDomain("example.com"), match: .host)]
+        let qPort = try #require(DomainNormalizer.normalizeDomain("https://example.com:8443/login"))
+        let qDefault = try #require(DomainNormalizer.normalizeDomain("https://example.com/login"))
         #expect(VaultReader.bestMatchingURI(in: hostEntry, queryRaw: "https://example.com:8443/login", queryNormalized: qPort) == nil)
         #expect(VaultReader.bestMatchingURI(in: hostEntry, queryRaw: "https://example.com/login", queryNormalized: qDefault) != nil)
 
@@ -241,12 +241,12 @@ struct Phase3ProtocolAndKeyringInteropTests {
         let startsEntries = [
             VaultReader.DecryptedURIMetadata(
                 rawURI: "https://example.com/login?tenant=",
-                normalized: BlindIndex.normalizeDomain("https://example.com/login?tenant="),
+                normalized: DomainNormalizer.normalizeDomain("https://example.com/login?tenant="),
                 match: .startsWith
             ),
             VaultReader.DecryptedURIMetadata(
                 rawURI: "https://example.com/app-",
-                normalized: BlindIndex.normalizeDomain("https://example.com/app-"),
+                normalized: DomainNormalizer.normalizeDomain("https://example.com/app-"),
                 match: .startsWith
             ),
         ]
@@ -255,14 +255,14 @@ struct Phase3ProtocolAndKeyringInteropTests {
         #expect(VaultReader.bestMatchingURI(in: startsEntries, queryRaw: "https://example.com/other", queryNormalized: qDefault) == nil)
 
         // 3. `.exact`: schemeless "example.com" must NOT synthesize "https://" to match "https://example.com".
-        let schemelessExact = [VaultReader.DecryptedURIMetadata(rawURI: "example.com", normalized: BlindIndex.normalizeDomain("example.com"), match: .exact)]
+        let schemelessExact = [VaultReader.DecryptedURIMetadata(rawURI: "example.com", normalized: DomainNormalizer.normalizeDomain("example.com"), match: .exact)]
         #expect(VaultReader.bestMatchingURI(in: schemelessExact, queryRaw: "https://example.com", queryNormalized: qDefault) == nil)
 
         // 4. `.regex`: case-insensitive LinearRegex matching.
         let regexEntries = [
             VaultReader.DecryptedURIMetadata(rawURI: #"^https://[a-z]+\.example\.com/SSO$"#, normalized: nil, match: .regex),
         ]
-        let qSub = try #require(BlindIndex.normalizeDomain("https://portal.example.com/sso"))
+        let qSub = try #require(DomainNormalizer.normalizeDomain("https://portal.example.com/sso"))
         #expect(VaultReader.bestMatchingURI(in: regexEntries, queryRaw: "https://PORTAL.example.com/sso", queryNormalized: qSub) != nil)
 
         // 5. EquivalentDomainMatcher (`apple.com` <-> `icloud.com`, ignoring excluded global groups).
@@ -279,8 +279,8 @@ struct Phase3ProtocolAndKeyringInteropTests {
         #expect(matcher.areEquivalent("corp.example", "sso-corp.example") == true)
         #expect(matcher.areEquivalent("blocked-a.com", "blocked-b.com") == false)
 
-        let appleEntry = [VaultReader.DecryptedURIMetadata(rawURI: "https://apple.com", normalized: BlindIndex.normalizeDomain("https://apple.com"), match: .domain)]
-        let icloudNorm = try #require(BlindIndex.normalizeDomain("https://www.icloud.com"))
+        let appleEntry = [VaultReader.DecryptedURIMetadata(rawURI: "https://apple.com", normalized: DomainNormalizer.normalizeDomain("https://apple.com"), match: .domain)]
+        let icloudNorm = try #require(DomainNormalizer.normalizeDomain("https://www.icloud.com"))
         let eqMatch = VaultReader.bestMatchingURI(
             in: appleEntry,
             queryRaw: "https://www.icloud.com",

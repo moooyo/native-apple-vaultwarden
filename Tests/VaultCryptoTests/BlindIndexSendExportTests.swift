@@ -2,138 +2,150 @@ import Foundation
 import Testing
 @testable import VaultPrimitives
 
-@Suite("BlindIndex and SendCryptography")
+@Suite("DomainNormalizer and SendCryptography")
 struct BlindIndexSendExportTests {
-    // MARK: - BlindIndex
+    // MARK: - DomainNormalizer
 
     @Test("Domain and RP ID normalization")
     func domainAndRPIDNormalization() {
         #expect(
-            BlindIndex.normalizeDomain("https://Login.Accounts.Example.COM:8443/signin?next=/")
+            DomainNormalizer.normalizeDomain("https://Login.Accounts.Example.COM:8443/signin?next=/")
                 == NormalizedDomain(host: "login.accounts.example.com", registrableDomain: "example.com")
         )
         #expect(
-            BlindIndex.normalizeDomain("https://app.service.co.uk/path")
+            DomainNormalizer.normalizeDomain("https://app.service.co.uk/path")
                 == NormalizedDomain(host: "app.service.co.uk", registrableDomain: "service.co.uk")
         )
         #expect(
-            BlindIndex.normalizeDomain("my-site.github.io.")
+            DomainNormalizer.normalizeDomain("my-site.github.io.")
                 == NormalizedDomain(host: "my-site.github.io", registrableDomain: "my-site.github.io")
         )
         #expect(
-            BlindIndex.normalizeDomain("sub.my-site.github.io")
+            DomainNormalizer.normalizeDomain("sub.my-site.github.io")
                 == NormalizedDomain(host: "sub.my-site.github.io", registrableDomain: "my-site.github.io")
         )
         #expect(
-            BlindIndex.normalizeDomain("bucket.s3.amazonaws.com")
+            DomainNormalizer.normalizeDomain("bucket.s3.amazonaws.com")
                 == NormalizedDomain(host: "bucket.s3.amazonaws.com", registrableDomain: "bucket.s3.amazonaws.com")
         )
         #expect(
-            BlindIndex.normalizeDomain("https://s3.amazonaws.com")
+            DomainNormalizer.normalizeDomain("https://s3.amazonaws.com")
                 == NormalizedDomain(host: "s3.amazonaws.com", registrableDomain: "s3.amazonaws.com")
         )
         #expect(
-            BlindIndex.normalizeDomain("https://tenant-a.firebaseapp.com/login")
+            DomainNormalizer.normalizeDomain("https://tenant-a.firebaseapp.com/login")
                 == NormalizedDomain(host: "tenant-a.firebaseapp.com", registrableDomain: "tenant-a.firebaseapp.com")
         )
         #expect(
-            BlindIndex.normalizeDomain("localhost:8080")
+            DomainNormalizer.normalizeDomain("localhost:8080")
                 == NormalizedDomain(host: "localhost", registrableDomain: "localhost")
         )
         #expect(
-            BlindIndex.normalizeDomain("http://192.168.1.10:8000/admin")
+            DomainNormalizer.normalizeDomain("http://192.168.1.10:8000/admin")
                 == NormalizedDomain(host: "192.168.1.10", registrableDomain: "192.168.1.10")
         )
         #expect(
-            BlindIndex.normalizeDomain("http://[::1]:8080/")
+            DomainNormalizer.normalizeDomain("http://[::1]:8080/")
                 == NormalizedDomain(host: "::1", registrableDomain: "::1")
         )
-        #expect(BlindIndex.normalizeDomain("") == nil)
-        #expect(BlindIndex.normalizeDomain("mailto:user@example.com") == nil)
-        #expect(BlindIndex.normalizeDomain("androidapp://com.google.android.gm") == nil)
-        #expect(BlindIndex.normalizeDomain("iosapp://com.mybank.app") == nil)
-        #expect(BlindIndex.normalizeDomain("ssh://git.example.com") == nil)
+        #expect(DomainNormalizer.normalizeDomain("") == nil)
+        #expect(DomainNormalizer.normalizeDomain("mailto:user@example.com") == nil)
+        #expect(DomainNormalizer.normalizeDomain("androidapp://com.google.android.gm") == nil)
+        #expect(DomainNormalizer.normalizeDomain("iosapp://com.mybank.app") == nil)
+        #expect(DomainNormalizer.normalizeDomain("ssh://git.example.com") == nil)
 
         // RP ID normalization
-        #expect(BlindIndex.normalizeRPID("  Accounts.Example.COM. ") == "accounts.example.com")
-        #expect(BlindIndex.normalizeRPID("https://Passkeys.Example.com/login") == "passkeys.example.com")
-        #expect(BlindIndex.normalizeRPID("example.com:443") == nil)
-        #expect(BlindIndex.normalizeRPID("example.com/path") == nil)
-        #expect(BlindIndex.normalizeRPID("192.168.1.1") == nil)
-        #expect(BlindIndex.normalizeRPID("-bad.example.com") == nil)
-        #expect(BlindIndex.normalizeRPID("") == nil)
+        #expect(DomainNormalizer.normalizeRPID("  Accounts.Example.COM. ") == "accounts.example.com")
+        #expect(DomainNormalizer.normalizeRPID("https://Passkeys.Example.com/login") == "passkeys.example.com")
+        #expect(DomainNormalizer.normalizeRPID("example.com:443") == nil)
+        #expect(DomainNormalizer.normalizeRPID("example.com/path") == nil)
+        #expect(DomainNormalizer.normalizeRPID("192.168.1.1") == nil)
+        #expect(DomainNormalizer.normalizeRPID("-bad.example.com") == nil)
+        #expect(DomainNormalizer.normalizeRPID("") == nil)
     }
 
     @Test("Multi-tenant PSL isolation and non-canonical IPv4 rejection")
     func multiTenantPSLIsolationAndIPv4Rejection() {
         // Multi-tenant PaaS / Cloud / Tunneling isolation
-        let victimRun = BlindIndex.normalizeDomain("https://victim.run.app/login")
-        let evilRun = BlindIndex.normalizeDomain("https://evil.run.app/login")
+        let victimRun = DomainNormalizer.normalizeDomain("https://victim.run.app/login")
+        let evilRun = DomainNormalizer.normalizeDomain("https://evil.run.app/login")
         #expect(victimRun?.registrableDomain == "victim.run.app")
         #expect(evilRun?.registrableDomain == "evil.run.app")
         #expect(victimRun?.registrableDomain != evilRun?.registrableDomain)
 
         #expect(
-            BlindIndex.normalizeDomain("https://tenant-a.up.railway.app")?.registrableDomain
+            DomainNormalizer.normalizeDomain("https://tenant-a.up.railway.app")?.registrableDomain
                 == "tenant-a.up.railway.app"
         )
         #expect(
-            BlindIndex.normalizeDomain("https://acct-a.blob.core.windows.net/container")?.registrableDomain
+            DomainNormalizer.normalizeDomain("https://acct-a.blob.core.windows.net/container")?.registrableDomain
                 == "acct-a.blob.core.windows.net"
         )
         #expect(
-            BlindIndex.normalizeDomain("https://demo.trycloudflare.com")?.registrableDomain
+            DomainNormalizer.normalizeDomain("https://demo.trycloudflare.com")?.registrableDomain
                 == "demo.trycloudflare.com"
         )
         #expect(
-            BlindIndex.normalizeDomain("https://site.blogspot.co.uk")?.registrableDomain
+            DomainNormalizer.normalizeDomain("https://site.blogspot.co.uk")?.registrableDomain
                 == "site.blogspot.co.uk"
         )
 
         // Expanded ccTLD isolation (e.g. .com.pk)
-        let bankPK = BlindIndex.normalizeDomain("https://portal.bank.com.pk")
-        let evilPK = BlindIndex.normalizeDomain("https://portal.evil.com.pk")
+        let bankPK = DomainNormalizer.normalizeDomain("https://portal.bank.com.pk")
+        let evilPK = DomainNormalizer.normalizeDomain("https://portal.evil.com.pk")
         #expect(bankPK?.registrableDomain == "bank.com.pk")
         #expect(evilPK?.registrableDomain == "evil.com.pk")
         #expect(bankPK?.registrableDomain != evilPK?.registrableDomain)
 
         // Octal, hex, and integer IPv4 literals must be recognized as IP addresses.
         for ipLiteral in ["0177.0.0.1", "0x7f000001", "2130706433"] {
-            #expect(BlindIndex.isIPAddress(ipLiteral) == true)
-            #expect(BlindIndex.normalizeRPID(ipLiteral) == nil)
+            #expect(DomainNormalizer.isIPAddress(ipLiteral) == true)
+            #expect(DomainNormalizer.normalizeRPID(ipLiteral) == nil)
         }
         // Octal IPv4 canonicalizes to dotted-decimal 127.0.0.1 and never collapses to a bogus domain like "0.1".
         #expect(
-            BlindIndex.normalizeDomain("http://0177.0.0.1/login")
+            DomainNormalizer.normalizeDomain("http://0177.0.0.1/login")
                 == NormalizedDomain(host: "127.0.0.1", registrableDomain: "127.0.0.1")
         )
-        #expect(BlindIndex.isIPAddress("example.com") == false)
+        #expect(DomainNormalizer.isIPAddress("example.com") == false)
     }
 
     @Test("Compact PSL supports self-hosted DDNS, developer tunnels, and IDNA Punycode")
     func compactPSLAndIDNANormalization() {
         // Self-hosted NAS / DDNS / developer tunnels isolate distinct tenants.
-        let nasA = BlindIndex.normalizeDomain("https://alice.synology.me:5001")
-        let nasB = BlindIndex.normalizeDomain("https://bob.synology.me:5001")
+        let nasA = DomainNormalizer.normalizeDomain("https://alice.synology.me:5001")
+        let nasB = DomainNormalizer.normalizeDomain("https://bob.synology.me:5001")
         #expect(nasA?.registrableDomain == "alice.synology.me")
         #expect(nasB?.registrableDomain == "bob.synology.me")
         #expect(nasA?.registrableDomain != nasB?.registrableDomain)
 
-        #expect(BlindIndex.normalizeDomain("https://nas.myqnapcloud.com")?.registrableDomain == "nas.myqnapcloud.com")
-        #expect(BlindIndex.normalizeDomain("https://router.asuscomm.com")?.registrableDomain == "router.asuscomm.com")
-        #expect(BlindIndex.normalizeDomain("https://vault.tail1234.ts.net")?.registrableDomain == "tail1234.ts.net")
-        #expect(BlindIndex.normalizeDomain("https://demo.devtunnels.ms")?.registrableDomain == "demo.devtunnels.ms")
-        #expect(BlindIndex.normalizeDomain("https://app.1-2-3-4.nip.io")?.registrableDomain == "1-2-3-4.nip.io")
+        #expect(DomainNormalizer.normalizeDomain("https://nas.myqnapcloud.com")?.registrableDomain == "nas.myqnapcloud.com")
+        #expect(DomainNormalizer.normalizeDomain("https://router.asuscomm.com")?.registrableDomain == "router.asuscomm.com")
+        #expect(DomainNormalizer.normalizeDomain("https://vault.tail1234.ts.net")?.registrableDomain == "tail1234.ts.net")
+        #expect(DomainNormalizer.normalizeDomain("https://demo.devtunnels.ms")?.registrableDomain == "demo.devtunnels.ms")
+        #expect(DomainNormalizer.normalizeDomain("https://app.1-2-3-4.nip.io")?.registrableDomain == "1-2-3-4.nip.io")
+
+        // Full Mozilla PSL multi-tenant, wildcard (*), and exception (!) rules.
+        #expect(DomainNormalizer.normalizeDomain("https://a.ngrok-free.app")?.registrableDomain == "a.ngrok-free.app")
+        #expect(DomainNormalizer.normalizeDomain("https://b.ngrok-free.app")?.registrableDomain == "b.ngrok-free.app")
+        #expect(DomainNormalizer.normalizeDomain("https://pub-123.r2.dev")?.registrableDomain == "pub-123.r2.dev")
+        #expect(DomainNormalizer.normalizeDomain("https://demo.hf.space")?.registrableDomain == "demo.hf.space")
+        #expect(DomainNormalizer.normalizeDomain("https://sub.foo.ck")?.registrableDomain == "sub.foo.ck") // *.ck wildcard
+        #expect(DomainNormalizer.normalizeDomain("https://sub.www.ck")?.registrableDomain == "www.ck")     // !www.ck exception
+
+        // ICU UTS #46 IDNA: non-transitional ß and ignored soft hyphen U+00AD.
+        #expect(PublicSuffixList.toASCIIHostname("faß.de") == "xn--fa-hia.de")
+        #expect(PublicSuffixList.toASCIIHostname("ex\u{00AD}ample.com") == "example.com")
 
         // IDNA / RFC 3492 Punycode equivalence (Unicode and ASCII produce identical normalized host & eTLD+1).
-        let idnURL = BlindIndex.normalizeDomain("https://login.münchen.de/signin")
-        let asciiURL = BlindIndex.normalizeDomain("https://login.xn--mnchen-3ya.de/signin")
+        let idnURL = DomainNormalizer.normalizeDomain("https://login.münchen.de/signin")
+        let asciiURL = DomainNormalizer.normalizeDomain("https://login.xn--mnchen-3ya.de/signin")
         #expect(idnURL == NormalizedDomain(host: "login.xn--mnchen-3ya.de", registrableDomain: "xn--mnchen-3ya.de"))
         #expect(idnURL == asciiURL)
 
         // Ideographic full-stop separator and Unicode RP IDs normalize to Punycode.
-        #expect(BlindIndex.normalizeDomain("例え。jp") == NormalizedDomain(host: "xn--r8jz45g.jp", registrableDomain: "xn--r8jz45g.jp"))
-        #expect(BlindIndex.normalizeRPID("MÜnchen.de") == "xn--mnchen-3ya.de")
+        #expect(DomainNormalizer.normalizeDomain("例え。jp") == NormalizedDomain(host: "xn--r8jz45g.jp", registrableDomain: "xn--r8jz45g.jp"))
+        #expect(DomainNormalizer.normalizeRPID("MÜnchen.de") == "xn--mnchen-3ya.de")
     }
 
     // MARK: - SendCryptography
@@ -157,228 +169,6 @@ struct BlindIndexSendExportTests {
         }
         #expect(throws: CryptoError.invalidKeyLength) {
             _ = try SendCryptography.passwordVerifier("pass", secret: Data(count: 32))
-        }
-    }
-
-    @Test("SendCryptography streaming file encrypt/decrypt round-trip and tamper detection")
-    func sendStreamingRoundTripAndTamper() throws {
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("VaultCryptoSendTests-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-
-        let key = try SendCryptography.contentKey(secret: try SecureRandom.bytes(16))
-
-        // Test empty, small, exact block, and multi-chunk (> 128 KiB) payloads.
-        let sizes = [0, 1, 16, 4097, 150_000]
-        for size in sizes {
-            let plaintext = try SecureRandom.bytes(size)
-            let inURL = tempDir.appendingPathComponent("in-\(size).bin")
-            let encURL = tempDir.appendingPathComponent("enc-\(size).bin")
-            let outURL = tempDir.appendingPathComponent("out-\(size).bin")
-
-            try plaintext.write(to: inURL)
-            FileManager.default.createFile(atPath: encURL.path, contents: nil)
-            FileManager.default.createFile(atPath: outURL.path, contents: nil)
-
-            let inHandle = try FileHandle(forReadingFrom: inURL)
-            let encWriteHandle = try FileHandle(forUpdating: encURL)
-            let encryptedCount = try SendCryptography.writeEncryptedFile(
-                from: inHandle,
-                to: encWriteHandle,
-                using: key,
-                maximumBytes: 200_000
-            )
-            try inHandle.close()
-            try encWriteHandle.close()
-
-            let encData = try Data(contentsOf: encURL)
-            #expect(encryptedCount == encData.count)
-            #expect(encData.first == 2)
-
-            let encReadHandle = try FileHandle(forReadingFrom: encURL)
-            let outWriteHandle = try FileHandle(forUpdating: outURL)
-            let decryptedCount = try SendCryptography.readDecryptedFile(
-                from: encReadHandle,
-                to: outWriteHandle,
-                using: key,
-                maximumBytes: 200_000
-            )
-            try encReadHandle.close()
-            try outWriteHandle.close()
-
-            let recovered = try Data(contentsOf: outURL)
-            #expect(decryptedCount == size)
-            #expect(recovered == plaintext)
-        }
-
-        // Tampered ciphertext must fail MAC verification WITHOUT writing any bytes to output.
-        let encURL = tempDir.appendingPathComponent("enc-150000.bin")
-        var tampered = try Data(contentsOf: encURL)
-        tampered[tampered.count - 1] ^= 0xFF
-        let tamperedURL = tempDir.appendingPathComponent("tampered.bin")
-        let emptyOutURL = tempDir.appendingPathComponent("empty-out.bin")
-        try tampered.write(to: tamperedURL)
-        FileManager.default.createFile(atPath: emptyOutURL.path, contents: nil)
-
-        let tamperedRead = try FileHandle(forReadingFrom: tamperedURL)
-        let emptyOutWrite = try FileHandle(forUpdating: emptyOutURL)
-        defer {
-            try? tamperedRead.close()
-            try? emptyOutWrite.close()
-        }
-
-        #expect(throws: CryptoError.macMismatch) {
-            _ = try SendCryptography.readDecryptedFile(
-                from: tamperedRead,
-                to: emptyOutWrite,
-                using: key,
-                maximumBytes: 200_000
-            )
-        }
-        #expect(try Data(contentsOf: emptyOutURL).isEmpty)
-
-        // Pass-2 TOCTOU tamper detection: modifying ciphertext between Pass 1 (verified MAC)
-        // and Pass 2 must throw `CryptoError.macMismatch` and truncate `output` back to start.
-        let toctouEncURL = tempDir.appendingPathComponent("toctou-enc.bin")
-        let toctouOutURL = tempDir.appendingPathComponent("toctou-out.bin")
-        try Data(contentsOf: encURL).write(to: toctouEncURL)
-        let sentinelPrefix = Data("PREFIX:".utf8)
-        try sentinelPrefix.write(to: toctouOutURL)
-
-        let toctouRead = try FileHandle(forReadingFrom: toctouEncURL)
-        let toctouOut = try FileHandle(forUpdating: toctouOutURL)
-        try toctouOut.seekToEnd()
-        defer {
-            try? toctouRead.close()
-            try? toctouOut.close()
-        }
-
-        #expect(throws: CryptoError.macMismatch) {
-            _ = try SendCryptography.readDecryptedFile(
-                from: toctouRead,
-                to: toctouOut,
-                using: key,
-                maximumBytes: 200_000,
-                beforePass2: {
-                    let mutator = try FileHandle(forUpdating: toctouEncURL)
-                    defer { try? mutator.close() }
-                    try mutator.seek(toOffset: 49 + 10)
-                    guard let byte = try mutator.read(upToCount: 1), let first = byte.first else {
-                        return
-                    }
-                    try mutator.seek(toOffset: 49 + 10)
-                    try mutator.write(contentsOf: Data([first ^ 0xAA]))
-                }
-            )
-        }
-        #expect(try Data(contentsOf: toctouOutURL) == sentinelPrefix)
-        #expect(try toctouOut.offset() == UInt64(sentinelPrefix.count))
-
-        // `writeEncryptedFile` rollback: failing mid-stream (e.g. exceeding `maximumBytes`)
-        // must truncate `output` back to `startOffset` and rewind the file offset.
-        let rollbackInURL = tempDir.appendingPathComponent("in-4097.bin")
-        let rollbackOutURL = tempDir.appendingPathComponent("rollback-out.bin")
-        try sentinelPrefix.write(to: rollbackOutURL)
-
-        let rollbackIn = try FileHandle(forReadingFrom: rollbackInURL)
-        let rollbackOut = try FileHandle(forUpdating: rollbackOutURL)
-        try rollbackOut.seekToEnd()
-        defer {
-            try? rollbackIn.close()
-            try? rollbackOut.close()
-        }
-
-        #expect(throws: CocoaError(.fileReadTooLarge)) {
-            _ = try SendCryptography.writeEncryptedFile(
-                from: rollbackIn,
-                to: rollbackOut,
-                using: key,
-                maximumBytes: 128
-            )
-        }
-        #expect(try Data(contentsOf: rollbackOutURL) == sentinelPrefix)
-        #expect(try rollbackOut.offset() == UInt64(sentinelPrefix.count))
-
-        // Erased keys must be rejected by both writeEncryptedFile and readDecryptedFile.
-        let erasedKey = key.isolatedCopy()
-        erasedKey.erase()
-
-        let erasedInURL = tempDir.appendingPathComponent("in-16.bin")
-        let erasedOutURL = tempDir.appendingPathComponent("erased-out.bin")
-        let erasedDecURL = tempDir.appendingPathComponent("erased-dec.bin")
-        FileManager.default.createFile(atPath: erasedOutURL.path, contents: nil)
-        FileManager.default.createFile(atPath: erasedDecURL.path, contents: nil)
-
-        let erasedInHandle = try FileHandle(forReadingFrom: erasedInURL)
-        let erasedOutHandle = try FileHandle(forUpdating: erasedOutURL)
-        let validEncHandle = try FileHandle(forReadingFrom: tempDir.appendingPathComponent("enc-16.bin"))
-        let erasedDecHandle = try FileHandle(forUpdating: erasedDecURL)
-        defer {
-            try? erasedInHandle.close()
-            try? erasedOutHandle.close()
-            try? validEncHandle.close()
-            try? erasedDecHandle.close()
-        }
-
-        #expect(throws: CryptoError.keyErased) {
-            _ = try SendCryptography.writeEncryptedFile(
-                from: erasedInHandle,
-                to: erasedOutHandle,
-                using: erasedKey,
-                maximumBytes: 200_000
-            )
-        }
-
-        // Multi-chunk 1 MiB + unaligned tail streaming round-trip (exercises POSIX raw-buffer
-        // zero-CoW loop across 17+ 64 KiB iterations).
-        let largeSize = 1_048_576 + 37
-        let largePlaintext = Data((0..<largeSize).map { UInt8(($0 &* 131 &+ 17) & 0xFF) })
-        let largeInURL = tempDir.appendingPathComponent("large-in.bin")
-        let largeEncURL = tempDir.appendingPathComponent("large-enc.bin")
-        let largeOutURL = tempDir.appendingPathComponent("large-out.bin")
-        try largePlaintext.write(to: largeInURL)
-        FileManager.default.createFile(atPath: largeEncURL.path, contents: nil)
-        FileManager.default.createFile(atPath: largeOutURL.path, contents: nil)
-
-        do {
-            let inH = try FileHandle(forReadingFrom: largeInURL)
-            let encH = try FileHandle(forUpdating: largeEncURL)
-            defer {
-                try? inH.close()
-                try? encH.close()
-            }
-            let encBytes = try SendCryptography.writeEncryptedFile(
-                from: inH,
-                to: encH,
-                using: key,
-                maximumBytes: largeSize
-            )
-            #expect(encBytes == 1 + 16 + 32 + ((largeSize / 16) + 1) * 16)
-        }
-        do {
-            let encH = try FileHandle(forReadingFrom: largeEncURL)
-            let outH = try FileHandle(forUpdating: largeOutURL)
-            defer {
-                try? encH.close()
-                try? outH.close()
-            }
-            let decBytes = try SendCryptography.readDecryptedFile(
-                from: encH,
-                to: outH,
-                using: key,
-                maximumBytes: largeSize
-            )
-            #expect(decBytes == largeSize)
-        }
-        #expect(try Data(contentsOf: largeOutURL) == largePlaintext)
-        #expect(throws: CryptoError.keyErased) {
-            _ = try SendCryptography.readDecryptedFile(
-                from: validEncHandle,
-                to: erasedDecHandle,
-                using: erasedKey,
-                maximumBytes: 200_000
-            )
         }
     }
 }

@@ -171,7 +171,7 @@ final class AutoFillSaveAndTextInsertCoordinator {
                     await host.cancelRequest(withCode: .failed)
                     return
                 }
-                let normalizedHost = BlindIndex.normalizeDomain(input.serviceID)?.host ?? input.serviceID
+                let normalizedHost = DomainNormalizer.normalizeDomain(input.serviceID)?.host ?? input.serviceID
                 let trimmedTitle = input.rawTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let entry = StagedPasswordSave(
                     accountID: activeState.accountID,
@@ -200,7 +200,7 @@ final class AutoFillSaveAndTextInsertCoordinator {
         for savePasswordRequest: ASSavePasswordRequest
     ) {
         let serviceID = savePasswordRequest.serviceIdentifier.identifier
-        let normalizedHost = BlindIndex.normalizeDomain(serviceID)?.host ?? serviceID
+        let normalizedHost = DomainNormalizer.normalizeDomain(serviceID)?.host ?? serviceID
         let initialTitle = savePasswordRequest.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? normalizedHost
         let initialUser = savePasswordRequest.credential.user
         let password = savePasswordRequest.credential.password

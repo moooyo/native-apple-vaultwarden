@@ -23,10 +23,10 @@ extension VaultReader {
         for raw in domains {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty, seenRaw.insert(trimmed).inserted,
-                  let normalized = BlindIndex.normalizeDomain(trimmed) else {
+                  let normalized = DomainNormalizer.normalizeDomain(trimmed) else {
                 continue
             }
-            normalizedQueries.append((trimmed, normalized, BlindIndex.normalizeRPID(normalized.host)))
+            normalizedQueries.append((trimmed, normalized, DomainNormalizer.normalizeRPID(normalized.host)))
         }
         if domains.isEmpty {
             return try await searchCandidates(query: "", kind: kind)
@@ -187,7 +187,7 @@ extension VaultReader {
         if kind == nil || kind == .password {
             var emittedPasswordIDs = Set(ranked.filter { $0.candidate.kind == .password }.map(\.candidate.cipherID))
             for staged in pending.confirmedPasswordSaves.reversed() {
-                guard let stagedNorm = BlindIndex.normalizeDomain(staged.serviceIdentifier) else { continue }
+                guard let stagedNorm = DomainNormalizer.normalizeDomain(staged.serviceIdentifier) else { continue }
                 let backingID = staged.targetCipherID ?? staged.id
                 guard emittedPasswordIDs.insert(backingID).inserted else { continue }
 
@@ -235,7 +235,7 @@ extension VaultReader {
         if kind == nil || kind == .passkey {
             let queriedRPIDs = Set(normalizedQueries.compactMap(\.rpID))
             for staged in pending.passkeyRegistrations.reversed() {
-                guard let stagedRP = BlindIndex.normalizeRPID(staged.rpId),
+                guard let stagedRP = DomainNormalizer.normalizeRPID(staged.rpId),
                       queriedRPIDs.contains(stagedRP) else {
                     continue
                 }
@@ -410,7 +410,7 @@ extension VaultReader {
         if kind == nil || kind == .passkey {
             let pending = (try? await cachedPendingInboxSnapshot(accountID: accountID)) ?? AutoFillInboxSnapshot()
             for staged in pending.passkeyRegistrations.reversed() {
-                guard let stagedRP = BlindIndex.normalizeRPID(staged.rpId) else { continue }
+                guard let stagedRP = DomainNormalizer.normalizeRPID(staged.rpId) else { continue }
                 let title = staged.rpName ?? stagedRP
                 if let loweredQuery {
                     let matches = title.lowercased().contains(loweredQuery)
@@ -716,11 +716,11 @@ extension VaultReader {
         let userMatches = user.isEmpty || user == (login.username ?? "") || user == effective || user == detail.name
         guard userMatches else { return false }
 
-        guard let normalized = BlindIndex.normalizeDomain(serviceIdentifier) else {
+        guard let normalized = DomainNormalizer.normalizeDomain(serviceIdentifier) else {
             return true
         }
         let uris = login.uris.map {
-            DecryptedURIMetadata(rawURI: $0.uri, normalized: BlindIndex.normalizeDomain($0.uri), match: $0.match)
+            DecryptedURIMetadata(rawURI: $0.uri, normalized: DomainNormalizer.normalizeDomain($0.uri), match: $0.match)
         }
         return bestMatchingURI(
             in: uris,

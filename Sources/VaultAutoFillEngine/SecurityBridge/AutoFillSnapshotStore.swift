@@ -667,7 +667,7 @@ public actor AutoFillSnapshotStore {
             for uri in login.uris {
                 let raw = uri.uri.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !raw.isEmpty else { continue }
-                let normalized = BlindIndex.normalizeDomain(raw)
+                let normalized = DomainNormalizer.normalizeDomain(raw)
                 uris.append(
                     AutoFillDisplayURI(
                         rawURI: raw,
@@ -683,7 +683,7 @@ public actor AutoFillSnapshotStore {
 
             for pk in login.passkeys {
                 guard let rawRP = pk.rpID,
-                      let rpID = BlindIndex.normalizeRPID(rawRP),
+                      let rpID = DomainNormalizer.normalizeRPID(rawRP),
                       let credID = pk.credentialID.flatMap(Self.decodeCredentialIDBytes),
                       !credID.isEmpty else {
                     continue
