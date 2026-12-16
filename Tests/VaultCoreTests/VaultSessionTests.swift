@@ -484,21 +484,13 @@ struct VaultSessionTests {
         _ = try await session.signIn(serverURL: "https://\(serverA.host)", email: serverA.email, masterPassword: serverA.password)
         #expect(await session.keyring.isUnlocked(accountID: "acct-a") == true)
 
-        // Signing into second account automatically locks acct-a (single-active invariant)
+        // Signing into a different personal account replaces and purges the prior account.
         _ = try await session.signIn(serverURL: "https://\(serverB.host)", email: serverB.email, masterPassword: serverB.password)
         #expect(await session.keyring.isUnlocked(accountID: "acct-a") == false)
         #expect(await session.keyring.isUnlocked(accountID: "acct-b") == true)
-
-        // Switching back to acct-a locks acct-b and marks acct-a active (locked until unlocked)
-        let switched = try await session.switchActiveAccount(to: "acct-a")
-        #expect(switched.id == "acct-a")
-        #expect(switched.isActive == true)
-        #expect(switched.isUnlocked == false)
-        #expect(await session.keyring.unlockedAccountIDs().isEmpty)
-
-        // Unlocking acct-a keeps acct-b locked
-        _ = try await session.unlockWithPassword(serverA.password, accountID: "acct-a")
-        #expect(await session.keyring.unlockedAccountIDs() == ["acct-a"])
+        #expect(await session.keyring.unlockedAccountIDs() == ["acct-b"])
+        let remainingAccounts = try await session.accounts()
+        #expect(remainingAccounts.map(\.id) == ["acct-b"])
     }
 
     @Test("Generator history is encrypted at rest in openvault.sqlite3 and decrypts while unlocked")

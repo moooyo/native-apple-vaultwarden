@@ -68,7 +68,6 @@ final class MacAppState {
     let loginModel: LoginViewModel
     let vaultListModel: VaultListViewModel
     let itemDetailModel: ItemDetailViewModel
-    let codesModel: CodesViewModel
     let generatorModel: GeneratorViewModel
     let settingsModel: SettingsViewModel
     let timeoutCoordinator: SessionTimeoutCoordinator
@@ -86,7 +85,6 @@ final class MacAppState {
     var sidebarSelection: MacSidebarDestination? = .allItems
     var isSearchPresented = false
     var activeEditModel: ItemEditViewModel?
-    var isPresentingAddAccountSheet = false
     var editCommandTrigger = 0
     var infoCommandTrigger = 0
 
@@ -124,7 +122,6 @@ final class MacAppState {
         self.loginModel = LoginViewModel(session: session)
         self.vaultListModel = vaultListModel
         self.itemDetailModel = ItemDetailViewModel(store: store)
-        self.codesModel = CodesViewModel(store: store)
         self.generatorModel = GeneratorViewModel(session: session)
         self.settingsModel = settingsModel
         self.timeoutCoordinator = SessionTimeoutCoordinator(
@@ -233,7 +230,6 @@ final class MacAppState {
         cachedUnlockModel = nil
         activeEditModel?.clear()
         activeEditModel = nil
-        isPresentingAddAccountSheet = false
         isSearchPresented = false
         commandCoordinator.clear()
         toastCoordinator.dismiss()
@@ -241,7 +237,6 @@ final class MacAppState {
         vaultListModel.searchQuery = ""
         vaultListModel.clear()
         itemDetailModel.clear()
-        codesModel.clear()
         generatorModel.clear()
         store.clearSyncFeedback()
         settingsModel.clearTransientSessionState()
@@ -254,11 +249,6 @@ final class MacAppState {
                 sidebarSelection = .allItems
             }
             lastActiveAccountID = account.id
-            OpenVaultIntentsBridge.shared.registerOpenItemHandler { [weak self] cipherID in
-                guard let self else { return }
-                self.sidebarSelection = .allItems
-                self.vaultListModel.selectedCipherID = cipherID
-            }
             globalHotKeyManager.registerLockVaultHotKey { [weak self] in
                 guard let self, self.store.phase.isUnlocked else { return }
                 self.lockVault()
@@ -332,7 +322,7 @@ final class MacAppState {
         case .trash:
             vaultListModel.scope = .trashed
         case .codes:
-            clearSelectionForWorkspace(); await codesModel.load()
+            clearSelectionForWorkspace()
         case .generator:
             clearSelectionForWorkspace(); await generatorModel.loadHistory()
         case .sync:

@@ -15,12 +15,10 @@ public struct SettingsScreen: View {
     private let onCreateFolder: ((String) async -> Void)?
     private let onRenameFolder: ((String, String) async -> Void)?
     private let onDeleteFolder: ((String) async -> Void)?
-    private let onAddAccount: (() -> Void)?
     private let onLockVault: (() -> Void)?
 
     @State private var showSignOutConfirmation = false
     @State private var showHomelabNetworkSheet = false
-    @State private var isSwitchingAccount = false
     @State private var copiedSocketPath = false
     @State private var newFolderName = ""
     @State private var isCreatingFolder = false
@@ -37,7 +35,6 @@ public struct SettingsScreen: View {
         onCreateFolder: ((String) async -> Void)? = nil,
         onRenameFolder: ((String, String) async -> Void)? = nil,
         onDeleteFolder: ((String) async -> Void)? = nil,
-        onAddAccount: (() -> Void)? = nil,
         onLockVault: (() -> Void)? = nil
     ) {
         self.settingsModel = settingsModel
@@ -48,7 +45,6 @@ public struct SettingsScreen: View {
         self.onCreateFolder = onCreateFolder
         self.onRenameFolder = onRenameFolder
         self.onDeleteFolder = onDeleteFolder
-        self.onAddAccount = onAddAccount
         self.onLockVault = onLockVault
     }
 
@@ -140,27 +136,6 @@ public struct SettingsScreen: View {
 
             Button { showHomelabNetworkSheet = true } label: {
                 Label { Text("Homelab Networking", bundle: .module) } icon: { Image(systemName: "network.badge.shield.half.filled") }
-            }
-
-            if store.accounts.count > 1 {
-                ForEach(store.accounts.filter { $0.id != account.id }) { other in
-                    Button {
-                        isSwitchingAccount = true
-                        Task {
-                            await store.switchAccount(to: other.id)
-                            isSwitchingAccount = false
-                        }
-                    } label: {
-                        Label(other.email, systemImage: "person.crop.circle")
-                    }
-                    .disabled(isSwitchingAccount)
-                }
-            }
-
-            if let onAddAccount {
-                Button(action: onAddAccount) {
-                    Label { Text("Add Account", bundle: .module) } icon: { Image(systemName: "person.badge.plus") }
-                }
             }
         } header: { Text("Account", bundle: .module) }
     }

@@ -169,15 +169,8 @@ for forbidden_host_file in (
     if (repo / forbidden_host_file).exists():
         fail(f"{forbidden_host_file}: removed or host-only file must not exist in VaultAutoFillEngine")
 
-intents_file = repo / "Sources/VaultUI/Intents/OpenVaultAppIntents.swift"
-if intents_file.exists():
-    intents_code = "\n".join(
-        line for line in intents_file.read_text(encoding="utf-8").splitlines()
-        if not line.lstrip().startswith("//")
-    )
-    for forbidden_secret_prop in ("var password", "var totp", "var privateKey", "var cardNumber", "var cvv"):
-        if forbidden_secret_prop in intents_code:
-            fail(f"Sources/VaultUI/Intents/OpenVaultAppIntents.swift: Spotlight/AppIntents entity must never expose '{forbidden_secret_prop}'")
+if (repo / "Sources/VaultUI/Intents/OpenVaultAppIntents.swift").exists():
+    fail("Sources/VaultUI/Intents/OpenVaultAppIntents.swift: removed AppIntents/Spotlight bridge must not exist")
 
 vds_match = re.search(r'\.target\(\s*name:\s*"VaultDesignSystem".*?\n        \),', package_swift, re.S)
 if not vds_match:

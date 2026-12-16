@@ -189,23 +189,7 @@ public actor VaultSession {
         return await buildAccountInfo(for: stored, activeID: id)
     }
 
-    /// Switches the active account. Enforces single-active session semantics by locking any
-    /// previously unlocked account first.
-    @discardableResult
-    public func switchActiveAccount(to accountID: String) async throws -> AccountInfo {
-        guard let target = try await fileStore.account(id: accountID) else {
-            throw VaultCoreError.accountNotFound
-        }
-        if unlockedAccountID != nil && unlockedAccountID != accountID {
-            await lockAll()
-        }
-        try await fileStore.setActiveAccount(id: accountID)
-        activeAccountID = accountID
-        emit(.sessionChanged)
-        return await buildAccountInfo(for: target, activeID: accountID)
-    }
-
-    // MARK: - Policy (`preferences.json`)
+    // MARK: - Policy (`preferences`)
 
     public func policy() async -> CorePolicySnapshot {
         (try? await fileStore.loadPolicy()) ?? CorePolicySnapshot()

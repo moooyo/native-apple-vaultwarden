@@ -346,7 +346,6 @@ private struct MacRootSceneView: View {
 
 private struct MacSettingsHostView: View {
     @Bindable var appState: MacAppState
-    @State private var addAccountLoginModel: LoginViewModel?
 
     var body: some View {
         Group {
@@ -360,42 +359,9 @@ private struct MacSettingsHostView: View {
                     onCreateFolder: { name in _ = try? await appState.vaultListModel.createFolder(name: name) },
                     onRenameFolder: { id, name in _ = try? await appState.vaultListModel.renameFolder(id: id, name: name) },
                     onDeleteFolder: { id in await appState.deleteFolder(folderID: id) },
-                    onAddAccount: {
-                        addAccountLoginModel = LoginViewModel(session: appState.session)
-                        appState.isPresentingAddAccountSheet = true
-                    },
                     onLockVault: { appState.lockVault() }
                 )
                 .frame(width: 620, height: 520)
-                .sheet(
-                    isPresented: $appState.isPresentingAddAccountSheet,
-                    onDismiss: {
-                        addAccountLoginModel?.reset()
-                        addAccountLoginModel = nil
-                    }
-                ) {
-                    if let loginModel = addAccountLoginModel {
-                        VStack(spacing: 0) {
-                            HStack {
-                                Spacer()
-                                Button("Cancel") { appState.isPresentingAddAccountSheet = false }
-                                    .keyboardShortcut(.cancelAction)
-                            }
-                            .padding(.top, 12)
-                            .padding(.horizontal, 16)
-
-                            LoginScreen(
-                                viewModel: loginModel,
-                                onAuthenticated: {
-                                    appState.isPresentingAddAccountSheet = false
-                                    Task { await appState.store.refreshAll() }
-                                }
-                            )
-                        }
-                        .frame(width: 560, height: 540)
-                        .macScreenCaptureProtected()
-                    }
-                }
             } else {
                 signedOutSettingsForm
                     .frame(width: 560, height: 320)
