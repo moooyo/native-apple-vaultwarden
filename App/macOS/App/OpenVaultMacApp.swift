@@ -1,8 +1,8 @@
 import AppKit
 import SwiftUI
 import VaultCore
-import VaultUI
 import VaultPrimitives
+import VaultUI
 
 // MARK: - App Delegate
 
@@ -15,8 +15,7 @@ final class OpenVaultAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         _ = sender
-        // Stay resident in the menu bar so the in-process SSH agent and quick menu bar
-        // access continue operating after the main window is closed.
+        // Stay resident in the menu bar so the in-process SSH agent and menu bar quick access continue working.
         return false
     }
 
@@ -42,7 +41,7 @@ final class OpenVaultAppDelegate: NSObject, NSApplicationDelegate {
 final class MacBootstrapController {
     var appState: MacAppState?
     var bootstrapError: String?
-    @ObservationIgnored private var isBootstrapping: Bool = false
+    @ObservationIgnored private var isBootstrapping = false
 
     func bootstrapIfNeeded(appDelegate: OpenVaultAppDelegate) async {
         guard appState == nil, !isBootstrapping else { return }
@@ -50,8 +49,7 @@ final class MacBootstrapController {
         defer { isBootstrapping = false }
 
         do {
-            let sshPrompter = MacInProcessSSHPrompter()
-            let root = try await MacCompositionRoot.bootstrap(sshPrompter: sshPrompter)
+            let root = try await MacCompositionRoot.bootstrap(sshPrompter: MacInProcessSSHPrompter())
             let state = MacAppState(compositionRoot: root)
             self.appState = state
             self.bootstrapError = nil
@@ -84,11 +82,22 @@ struct OpenVaultMacApp: App {
                         .environment(\.platformBridge, appState.platformBridge)
                         .optionalLocale(appState.localeOverride)
                 } else if let error = bootstrap.bootstrapError {
-                    MacBootstrapErrorView(message: error) {
-                        Task {
-                            await bootstrap.bootstrapIfNeeded(appDelegate: appDelegate)
+                    VStack(spacing: VaultTokens.Spacing.lg) {
+                        OpenVaultAppIconTile(size: 64)
+                        VStack(spacing: VaultTokens.Spacing.sm) {
+                            Text("Unable to Open Vault Storage").font(.title2.weight(.semibold))
+                            Text(error)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                                .frame(maxWidth: 420)
                         }
+                        Button("Retry") {
+                            Task { await bootstrap.bootstrapIfNeeded(appDelegate: appDelegate) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
                     }
+                    .padding(VaultTokens.Spacing.xl)
                     .frame(minWidth: 560, minHeight: 420)
                 } else {
                     VStack(spacing: VaultTokens.Spacing.md) {
@@ -98,9 +107,7 @@ struct OpenVaultMacApp: App {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
-            .task {
-                await bootstrap.bootstrapIfNeeded(appDelegate: appDelegate)
-            }
+            .task { await bootstrap.bootstrapIfNeeded(appDelegate: appDelegate) }
         }
         .defaultSize(width: 1280, height: 800)
         .commands {
@@ -117,30 +124,22 @@ struct OpenVaultMacApp: App {
             }
         }
 
-        MenuBarExtra(
-            "OpenVault",
-            image: "OpenVaultMenuBar",
-            isInserted: menuBarBinding
-        ) {
+        MenuBarExtra("OpenVault", image: "OpenVaultMenuBar", isInserted: menuBarBinding) {
             if let appState = bootstrap.appState {
                 MacMenuBarPopoverView(appState: appState)
                     .environment(\.platformBridge, appState.platformBridge)
                     .optionalLocale(appState.localeOverride)
             } else {
-                VStack(spacing: VaultTokens.Spacing.sm) {
-                    ProgressView("Starting OpenVault…")
-                }
-                .padding(VaultTokens.Spacing.lg)
-                .task {
-                    await bootstrap.bootstrapIfNeeded(appDelegate: appDelegate)
-                }
+                ProgressView("Starting OpenVault…")
+                    .padding(VaultTokens.Spacing.lg)
+                    .task { await bootstrap.bootstrapIfNeeded(appDelegate: appDelegate) }
             }
         }
         .menuBarExtraStyle(.window)
     }
 }
 
-// MARK: - Complete Menu Commands (§7.13)
+// MARK: - Menu Commands
 
 private struct OpenVaultCommands: Commands {
     @Environment(\.openWindow) private var openWindow
@@ -152,54 +151,54 @@ private struct OpenVaultCommands: Commands {
     }
 
     var body: some Commands {
+        let isUnlocked = appState.store.phase.isUnlocked
+
         CommandGroup(replacing: .newItem) {
             Button("New Item") {
                 revealMainWindow()
                 appState.beginCreatingNewItem()
             }
             .keyboardShortcut("n", modifiers: .command)
-            .disabled(!appState.store.phase.isUnlocked)
+            .disabled(!isUnlocked)
 
             Button("New Folder") {
                 revealMainWindow()
                 appState.commandCoordinator.beginCreateFolder()
             }
             .keyboardShortcut("n", modifiers: [.shift, .command])
-            .disabled(!appState.store.phase.isUnlocked)
+            .disabled(!isUnlocked)
 
             Button("New Send") {
                 revealMainWindow()
                 appState.sidebarSelection = .send
                 appState.createSendTrigger &+= 1
             }
-            .disabled(!appState.store.phase.isUnlocked)
+            .disabled(!isUnlocked)
         }
 
         CommandMenu("Vault") {
-            Button("Sync Vault") {
-                appState.triggerSync()
-            }
-            .keyboardShortcut("r", modifiers: .command)
-            .disabled(!appState.store.phase.isUnlocked)
+            Button("Sync Vault") { appState.triggerSync() }
+                .keyboardShortcut("r", modifiers: .command)
+                .disabled(!isUnlocked)
 
             Button("Search Vault") {
                 revealMainWindow()
                 appState.focusSearch()
             }
             .keyboardShortcut("k", modifiers: .command)
-            .disabled(!appState.store.phase.isUnlocked)
+            .disabled(!isUnlocked)
 
             Button("Sync Status") {
                 revealMainWindow()
                 appState.sidebarSelection = .sync
             }
-            .disabled(!appState.store.phase.isUnlocked)
+            .disabled(!isUnlocked)
 
             Divider()
 
             let selected = appState.selectedSummary
             let isTrashSelection = appState.sidebarSelection == .trash || selected?.isTrashed == true
-            let hasActiveSelection = appState.store.phase.isUnlocked && selected != nil && !isTrashSelection
+            let hasActiveSelection = isUnlocked && selected != nil && !isTrashSelection
 
             Button("Edit") {
                 revealMainWindow()
@@ -208,134 +207,93 @@ private struct OpenVaultCommands: Commands {
             .keyboardShortcut("e", modifiers: .command)
             .disabled(!hasActiveSelection)
 
-            Button(selected?.favorite == true ? "Unpin" : "Pin") {
-                appState.toggleSelectedFavorite()
-            }
-            .disabled(!hasActiveSelection)
+            Button(selected?.favorite == true ? "Unpin" : "Pin") { appState.toggleSelectedFavorite() }
+                .disabled(!hasActiveSelection)
 
             Button("Item Info") {
                 revealMainWindow()
                 appState.infoCommandTrigger &+= 1
             }
             .keyboardShortcut("i", modifiers: .command)
-            .disabled(!appState.store.phase.isUnlocked || appState.vaultListModel.selectedCipherID == nil)
+            .disabled(!isUnlocked || appState.vaultListModel.selectedCipherID == nil)
 
             Divider()
 
-            Button("Copy Username") {
-                appState.copySelectedUsername()
-            }
-            .keyboardShortcut("u", modifiers: [.shift, .command])
-            .disabled(!hasActiveSelection || selected?.type != .login || (selected?.subtitle?.isEmpty ?? true))
+            Button("Copy Username") { appState.copySelectedUsername() }
+                .keyboardShortcut("u", modifiers: [.shift, .command])
+                .disabled(!hasActiveSelection || selected?.type != .login || (selected?.subtitle?.isEmpty ?? true))
 
-            Button("Copy Password") {
-                appState.copySelectedPassword()
-            }
-            .keyboardShortcut("c", modifiers: [.shift, .command])
-            .disabled(!hasActiveSelection || selected?.type != .login)
+            Button("Copy Password") { appState.copySelectedPassword() }
+                .keyboardShortcut("c", modifiers: [.shift, .command])
+                .disabled(!hasActiveSelection || selected?.type != .login)
 
-            Button("Copy Verification Code") {
-                appState.copySelectedTOTP()
-            }
-            .keyboardShortcut("c", modifiers: [.option, .command])
-            .disabled(!hasActiveSelection || selected?.hasTOTP != true)
+            Button("Copy Verification Code") { appState.copySelectedTOTP() }
+                .keyboardShortcut("c", modifiers: [.option, .command])
+                .disabled(!hasActiveSelection || selected?.hasTOTP != true)
 
             Button("Generate & Copy Password") {
                 guard case .unlocked(let account) = appState.store.phase else { return }
                 appState.generateAndCopyPassword(accountID: account.id, showToast: true)
             }
             .keyboardShortcut("g", modifiers: [.option, .command])
-            .disabled(!appState.store.phase.isUnlocked)
+            .disabled(!isUnlocked)
 
             Divider()
 
-            Button(selected?.isArchived == true ? "Unarchive" : "Archive") {
-                appState.archiveSelectedItem()
-            }
-            .disabled(!hasActiveSelection)
+            Button(selected?.isArchived == true ? "Unarchive" : "Archive") { appState.archiveSelectedItem() }
+                .disabled(!hasActiveSelection)
 
-            Button("Move to Trash", role: .destructive) {
-                appState.trashSelectedItem()
-            }
-            .disabled(!hasActiveSelection)
+            Button("Move to Trash", role: .destructive) { appState.trashSelectedItem() }
+                .disabled(!hasActiveSelection)
 
             Divider()
 
-            Button("Lock Vault") {
-                appState.lockVault()
-            }
-            .keyboardShortcut("l", modifiers: .command)
-            .disabled(!appState.store.phase.isUnlocked)
+            Button("Lock Vault") { appState.lockVault() }
+                .keyboardShortcut("l", modifiers: .command)
+                .disabled(!isUnlocked)
         }
     }
 }
 
-// MARK: - Root Scene Switching (Interruptible Frosted Transition §3.5)
+// MARK: - Root Scene Switching
 
 private struct MacRootSceneView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
-    @Environment(\.controlActiveState) private var controlActiveState
     @Bindable var appState: MacAppState
 
-    @State private var displayedPhase: SessionPhase?
-    @State private var unlockDelayTask: Task<Void, Never>?
-    @State private var isFrostingForLock: Bool = false
-    @State private var workspaceRenderID: Int = 0
-    @State private var animateWorkspaceEntrance: Bool = true
-
-    private var activePhase: SessionPhase {
-        displayedPhase ?? appState.store.phase
-    }
-
-    private var windowChromeMode: MacRootWindowChromeMode {
-        switch activePhase {
-        case .loading:
-            return .loading
-        case .signedOut:
-            return .compactLogin
-        case .locked, .unlocked:
-            return .mainWorkspace
+    private var windowMode: MacWindowChromeMode {
+        switch appState.store.phase {
+        case .loading: .loading
+        case .signedOut: .compactLogin
+        case .locked, .unlocked: .workspace
         }
     }
 
     var body: some View {
         ZStack {
-            switch activePhase {
+            switch appState.store.phase {
             case .loading:
                 VStack(spacing: VaultTokens.Spacing.md) {
                     OpenVaultAppIconTile(size: 64)
                     ProgressView("Loading OpenVault…")
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .transition(.opacity)
 
             case .signedOut:
                 LoginScreen(
                     viewModel: appState.loginModel,
-                    onAuthenticated: {
-                        Task {
-                            await appState.store.refreshAll()
-                        }
-                    }
+                    onAuthenticated: { Task { await appState.store.refreshAll() } }
                 )
                 .frame(width: 560, height: 500)
-                .transition(.opacity)
 
             case .locked(let account):
                 VaultSkeletonBackdrop()
                     .zIndex(1)
-                    .transition(.opacity)
 
                 UnlockScreen(
                     viewModel: appState.unlockViewModel(for: account),
                     showsFrostedBackdrop: false,
-                    onSignOut: {
-                        Task {
-                            await appState.store.signOut(accountID: account.id)
-                        }
-                    }
+                    onSignOut: { Task { await appState.store.signOut(accountID: account.id) } }
                 )
                 .safeAreaInset(edge: .bottom) {
                     if let message = appState.pendingAutoFillPromptMessage {
@@ -350,301 +308,28 @@ private struct MacRootSceneView: View {
                 .transition(VaultMotion.macLockOverlayTransition(reduceMotion: reduceMotion))
 
             case .unlocked(let account):
-                ZStack {
-                    MacMainWorkspaceView(
-                        appState: appState,
-                        account: account,
-                        isFrostingForLock: isFrostingForLock,
-                        animateEntrance: animateWorkspaceEntrance
-                    )
-                    .id(workspaceRenderID)
-                    .accessibilityHidden(isFrostingForLock)
-
-                    if isFrostingForLock {
-                        VaultSkeletonBackdrop()
-                            .transition(.opacity)
-                    }
-                }
-                .zIndex(1)
-                .transition(.opacity)
+                MacMainWorkspaceView(appState: appState, account: account)
+                    .zIndex(1)
             }
         }
-        .background(
-            MacRootWindowChromeController(mode: windowChromeMode)
-                .allowsHitTesting(false)
-        )
-        .onAppear {
-            if displayedPhase == nil {
-                displayedPhase = appState.store.phase
-            }
-        }
+        .animation(VaultMotion.macFrost(isLocked: !appState.store.phase.isUnlocked, reduceMotion: reduceMotion), value: appState.store.phase.isUnlocked)
+        .background(MacWindowChromeConfigurator(mode: windowMode).allowsHitTesting(false))
         .onChange(of: appState.store.contentGeneration) { _, _ in
             appState.handleContentGenerationChanged()
         }
         .onChange(of: appState.store.phase) { oldPhase, newPhase in
-            // Metadata-only refresh (e.g. `lastSyncedAt` updated on sync) for the same unlocked
-            // account must not tear down the workspace or re-run `handlePhaseChanged()`.
             if case (.unlocked(let oldAccount), .unlocked(let newAccount)) = (oldPhase, newPhase),
                oldAccount.id == newAccount.id {
-                if displayedPhase == nil || displayedPhase?.isUnlocked == true {
-                    displayedPhase = newPhase
-                }
                 return
             }
-
-            Task {
-                await appState.handlePhaseChanged()
-            }
-
-            unlockDelayTask?.cancel()
-            let animateTransition = (controlActiveState == .key)
-            switch (oldPhase, newPhase) {
-            case (.locked, .unlocked):
-                isFrostingForLock = false
-                workspaceRenderID &+= 1
-                animateWorkspaceEntrance = animateTransition && !reduceMotion
-                if reduceMotion || !animateTransition {
-                    displayedPhase = newPhase
-                } else {
-                    // Hold 0.14s so the lock badge shackle swings open before frosted content reveals (§3.5).
-                    unlockDelayTask = Task { @MainActor in
-                        try? await Task.sleep(for: VaultMotion.unlockExitDelay)
-                        guard !Task.isCancelled else { return }
-                        withAnimation(VaultMotion.macFrost(isLocked: false, reduceMotion: reduceMotion)) {
-                            displayedPhase = appState.store.phase
-                        }
-                    }
-                }
-            case (.unlocked, .locked):
-                // If ⌘L arrived mid-unlock-beat while lock screen is still displayed, stay locked immediately (§3.5).
-                if case .locked = displayedPhase {
-                    isFrostingForLock = false
-                    displayedPhase = newPhase
-                } else if reduceMotion || !animateTransition {
-                    // Background auto-lock swaps directly without animation (§3.5).
-                    isFrostingForLock = false
-                    displayedPhase = newPhase
-                } else {
-                    // Foreground lock: frost workspace blur 0 -> 12 and swap to skeleton within 0.16s before fading in UnlockScreen (§3.5).
-                    withAnimation(VaultMotion.macFrost(isLocked: true, reduceMotion: reduceMotion)) {
-                        isFrostingForLock = true
-                    }
-                    unlockDelayTask = Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(160))
-                        guard !Task.isCancelled else { return }
-                        withAnimation(VaultMotion.macFrost(isLocked: true, reduceMotion: reduceMotion)) {
-                            displayedPhase = newPhase
-                        }
-                        isFrostingForLock = false
-                    }
-                }
-            default:
-                isFrostingForLock = false
-                if newPhase.isUnlocked {
-                    workspaceRenderID &+= 1
-                    animateWorkspaceEntrance = animateTransition && !reduceMotion
-                }
-                if animateTransition {
-                    withAnimation(VaultMotion.macFrost(isLocked: !newPhase.isUnlocked, reduceMotion: reduceMotion)) {
-                        displayedPhase = newPhase
-                    }
-                } else {
-                    displayedPhase = newPhase
-                }
-            }
+            Task { await appState.handlePhaseChanged() }
         }
     }
 }
 
-// MARK: - In-Process Bootstrap Error View
+// MARK: - Settings Host
 
-private struct MacBootstrapErrorView: View {
-    let message: String
-    let onRetry: () -> Void
-
-    var body: some View {
-        VStack(spacing: VaultTokens.Spacing.lg) {
-            OpenVaultAppIconTile(size: 64)
-
-            VStack(spacing: VaultTokens.Spacing.sm) {
-                Text("Unable to Open Vault Storage")
-                    .font(.title2.weight(.semibold))
-                    .foregroundStyle(.primary)
-
-                Text(message)
-                    .font(.body)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 420)
-            }
-
-            Button("Retry") {
-                onRetry()
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-        }
-        .padding(VaultTokens.Spacing.xl)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
-// MARK: - Window Chrome Controllers (§7.1 Compact Login 560×500 & §7.11 Settings)
-
-private enum MacRootWindowChromeMode: Equatable {
-    case loading
-    case compactLogin
-    case mainWorkspace
-}
-
-private struct MacRootWindowChromeController: NSViewRepresentable {
-    let mode: MacRootWindowChromeMode
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator()
-    }
-
-    func makeNSView(context: Context) -> WindowAttachObserverView {
-        let view = WindowAttachObserverView()
-        let coordinator = context.coordinator
-        view.onWindowAttached = { [weak coordinator] window in
-            window.sharingType = .none
-            coordinator?.apply(mode: coordinator?.pendingMode ?? .loading, to: window, allowAnimation: false)
-        }
-        coordinator.pendingMode = mode
-        return view
-    }
-
-    func updateNSView(_ nsView: WindowAttachObserverView, context: Context) {
-        context.coordinator.pendingMode = mode
-        if let window = nsView.window {
-            window.sharingType = .none
-            context.coordinator.apply(mode: mode, to: window, allowAnimation: true)
-        }
-    }
-
-    @MainActor
-    final class Coordinator {
-        private static let loginContentSize = NSSize(width: 560, height: 500)
-        private static let defaultWorkspaceContentSize = NSSize(width: 1280, height: 800)
-        private static let minWorkspaceSize = NSSize(width: 720, height: 540)
-
-        var pendingMode: MacRootWindowChromeMode = .loading
-        private var appliedMode: MacRootWindowChromeMode?
-        private weak var configuredWindow: NSWindow?
-        private var savedWorkspaceFrame: NSRect?
-
-        func apply(mode: MacRootWindowChromeMode, to window: NSWindow, allowAnimation: Bool) {
-            guard mode != .loading else { return }
-            guard appliedMode != mode || configuredWindow !== window else { return }
-
-            let previousMode = configuredWindow === window ? appliedMode : nil
-            let shouldAnimate = allowAnimation && previousMode != nil
-
-            if previousMode == .mainWorkspace && mode == .compactLogin {
-                savedWorkspaceFrame = window.frame
-            }
-
-            appliedMode = mode
-            configuredWindow = window
-
-            switch mode {
-            case .loading:
-                break
-
-            case .compactLogin:
-                window.title = "OpenVault"
-                window.titleVisibility = .hidden
-                window.titlebarAppearsTransparent = true
-                window.styleMask.insert(.fullSizeContentView)
-                window.styleMask.remove(.resizable)
-                window.isMovableByWindowBackground = true
-                window.standardWindowButton(.zoomButton)?.isEnabled = false
-
-                let targetRect = window.frameRect(
-                    forContentRect: NSRect(origin: .zero, size: Self.loginContentSize)
-                )
-                let positioned = Self.centeredFrame(
-                    size: targetRect.size,
-                    around: previousMode != nil ? window.frame : nil,
-                    on: window.screen ?? NSScreen.main
-                )
-                window.minSize = targetRect.size
-                window.maxSize = targetRect.size
-                window.setFrame(positioned, display: true, animate: shouldAnimate)
-
-            case .mainWorkspace:
-                window.title = "OpenVault"
-                window.titleVisibility = .visible
-                window.titlebarAppearsTransparent = false
-                window.styleMask.insert(.resizable)
-                window.isMovableByWindowBackground = false
-                window.standardWindowButton(.zoomButton)?.isEnabled = true
-                window.minSize = Self.minWorkspaceSize
-                window.maxSize = NSSize(
-                    width: CGFloat.greatestFiniteMagnitude,
-                    height: CGFloat.greatestFiniteMagnitude
-                )
-
-                // Only resize when transitioning out of compact login (or when currently smaller than min workspace).
-                if previousMode == .compactLogin
-                    || window.frame.width < Self.minWorkspaceSize.width
-                    || window.frame.height < Self.minWorkspaceSize.height {
-                    let targetFrame: NSRect
-                    if let saved = savedWorkspaceFrame {
-                        targetFrame = Self.clampedFrame(saved, to: window.screen ?? NSScreen.main)
-                    } else {
-                        let contentRect = window.frameRect(
-                            forContentRect: NSRect(origin: .zero, size: Self.defaultWorkspaceContentSize)
-                        )
-                        targetFrame = Self.centeredFrame(
-                            size: contentRect.size,
-                            around: previousMode != nil ? window.frame : nil,
-                            on: window.screen ?? NSScreen.main
-                        )
-                    }
-                    window.setFrame(targetFrame, display: true, animate: shouldAnimate)
-                }
-            }
-        }
-
-        private static func centeredFrame(
-            size: NSSize,
-            around referenceFrame: NSRect?,
-            on screen: NSScreen?
-        ) -> NSRect {
-            let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-            let clampedSize = NSSize(
-                width: min(size.width, visible.width),
-                height: min(size.height, visible.height)
-            )
-            let centerX = referenceFrame?.midX ?? visible.midX
-            let centerY = referenceFrame?.midY ?? visible.midY
-            let raw = NSRect(
-                x: round(centerX - clampedSize.width / 2),
-                y: round(centerY - clampedSize.height / 2),
-                width: clampedSize.width,
-                height: clampedSize.height
-            )
-            return clampedFrame(raw, to: screen)
-        }
-
-        private static func clampedFrame(_ frame: NSRect, to screen: NSScreen?) -> NSRect {
-            guard let visible = screen?.visibleFrame else { return frame }
-            var adjusted = frame
-            adjusted.size.width = min(adjusted.size.width, visible.width)
-            adjusted.size.height = min(adjusted.size.height, visible.height)
-            adjusted.origin.x = min(max(adjusted.origin.x, visible.minX), visible.maxX - adjusted.size.width)
-            adjusted.origin.y = min(max(adjusted.origin.y, visible.minY), visible.maxY - adjusted.size.height)
-            return adjusted
-        }
-    }
-}
-
-/// Hosts the canonical shared `SettingsScreen` inside the macOS `Settings` scene,
-/// with a minimal signed-out fallback and an Add Account sheet for multi-account sign-in.
 private struct MacSettingsHostView: View {
-    @Environment(\.openWindow) private var openWindow
     @Bindable var appState: MacAppState
     @State private var addAccountLoginModel: LoginViewModel?
 
@@ -658,22 +343,14 @@ private struct MacSettingsHostView: View {
                     account: account,
                     folders: appState.vaultListModel.folders,
                     itemCount: appState.vaultListModel.activeCount,
-                    onCreateFolder: { name in
-                        _ = try? await appState.vaultListModel.createFolder(name: name)
-                    },
-                    onRenameFolder: { id, name in
-                        _ = try? await appState.vaultListModel.renameFolder(id: id, name: name)
-                    },
-                    onDeleteFolder: { id in
-                        await appState.deleteFolder(folderID: id)
-                    },
+                    onCreateFolder: { name in _ = try? await appState.vaultListModel.createFolder(name: name) },
+                    onRenameFolder: { id, name in _ = try? await appState.vaultListModel.renameFolder(id: id, name: name) },
+                    onDeleteFolder: { id in await appState.deleteFolder(folderID: id) },
                     onAddAccount: {
                         addAccountLoginModel = LoginViewModel(session: appState.session)
                         appState.isPresentingAddAccountSheet = true
                     },
-                    onLockVault: {
-                        appState.lockVault()
-                    }
+                    onLockVault: { appState.lockVault() }
                 )
                 .frame(width: 620, height: 520)
                 .sheet(
@@ -687,10 +364,8 @@ private struct MacSettingsHostView: View {
                         VStack(spacing: 0) {
                             HStack {
                                 Spacer()
-                                Button("Cancel") {
-                                    appState.isPresentingAddAccountSheet = false
-                                }
-                                .keyboardShortcut(.cancelAction)
+                                Button("Cancel") { appState.isPresentingAddAccountSheet = false }
+                                    .keyboardShortcut(.cancelAction)
                             }
                             .padding(.top, 12)
                             .padding(.horizontal, 16)
@@ -699,9 +374,7 @@ private struct MacSettingsHostView: View {
                                 viewModel: loginModel,
                                 onAuthenticated: {
                                     appState.isPresentingAddAccountSheet = false
-                                    Task {
-                                        await appState.store.refreshAll()
-                                    }
+                                    Task { await appState.store.refreshAll() }
                                 }
                             )
                         }
@@ -714,31 +387,19 @@ private struct MacSettingsHostView: View {
                     .frame(width: 560, height: 320)
             }
         }
-        .background(
-            MacSettingsWindowConfigurator()
-                .allowsHitTesting(false)
-        )
+        .background(MacWindowChromeConfigurator(mode: .settings).allowsHitTesting(false))
     }
 
     private var signedOutSettingsForm: some View {
         @Bindable var settings = appState.settingsModel
         return Form {
             Section {
-                TextField(
-                    "Identity URL",
-                    text: $settings.customIdentityURL,
-                    prompt: Text("Identity URL (Optional)")
-                )
-                .textContentType(.URL)
-                .autocorrectionDisabled()
-
-                TextField(
-                    "API URL",
-                    text: $settings.customAPIURL,
-                    prompt: Text("API URL (Optional)")
-                )
-                .textContentType(.URL)
-                .autocorrectionDisabled()
+                TextField("Identity URL", text: $settings.customIdentityURL, prompt: Text("Identity URL (Optional)"))
+                    .textContentType(.URL)
+                    .autocorrectionDisabled()
+                TextField("API URL", text: $settings.customAPIURL, prompt: Text("API URL (Optional)"))
+                    .textContentType(.URL)
+                    .autocorrectionDisabled()
             } header: {
                 Text("Custom Server Endpoints")
             } footer: {
@@ -757,37 +418,92 @@ private struct MacSettingsHostView: View {
     }
 }
 
-/// Disables minimize and zoom buttons on the macOS Settings window per §1.1 #13 & §7.11.
-struct MacSettingsWindowConfigurator: NSViewRepresentable {
-    func makeNSView(context: Context) -> WindowAttachObserverView {
-        let view = WindowAttachObserverView()
-        view.onWindowAttached = { window in
-            Self.configure(window)
+// MARK: - Window Chrome Configurator
+
+private enum MacWindowChromeMode: Equatable {
+    case loading
+    case compactLogin
+    case workspace
+    case settings
+}
+
+private struct MacWindowChromeConfigurator: NSViewRepresentable {
+    let mode: MacWindowChromeMode
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> WindowObserverNSView {
+        let view = WindowObserverNSView()
+        let coordinator = context.coordinator
+        coordinator.pendingMode = mode
+        view.onWindowAttached = { [weak coordinator] window in
+            coordinator?.apply(mode: coordinator?.pendingMode ?? .loading, to: window)
         }
         return view
     }
 
-    func updateNSView(_ nsView: WindowAttachObserverView, context: Context) {
+    func updateNSView(_ nsView: WindowObserverNSView, context: Context) {
+        context.coordinator.pendingMode = mode
         if let window = nsView.window {
-            Self.configure(window)
+            context.coordinator.apply(mode: mode, to: window)
         }
     }
 
     @MainActor
-    private static func configure(_ window: NSWindow) {
-        window.sharingType = .none
-        window.styleMask.remove(.resizable)
-        window.standardWindowButton(.miniaturizeButton)?.isEnabled = false
-        window.standardWindowButton(.zoomButton)?.isEnabled = false
+    final class Coordinator {
+        var pendingMode: MacWindowChromeMode = .loading
+        private var appliedMode: MacWindowChromeMode?
+        private weak var configuredWindow: NSWindow?
+
+        func apply(mode: MacWindowChromeMode, to window: NSWindow) {
+            window.sharingType = .none
+            guard mode != .loading, appliedMode != mode || configuredWindow !== window else { return }
+            let previous = configuredWindow === window ? appliedMode : nil
+            appliedMode = mode
+            configuredWindow = window
+
+            switch mode {
+            case .loading:
+                break
+            case .settings:
+                window.styleMask.remove(.resizable)
+                window.standardWindowButton(.miniaturizeButton)?.isEnabled = false
+                window.standardWindowButton(.zoomButton)?.isEnabled = false
+            case .compactLogin:
+                window.title = "OpenVault"
+                window.titleVisibility = .hidden
+                window.titlebarAppearsTransparent = true
+                window.styleMask.insert(.fullSizeContentView)
+                window.styleMask.remove(.resizable)
+                window.isMovableByWindowBackground = true
+                window.standardWindowButton(.zoomButton)?.isEnabled = false
+                let size = window.frameRect(forContentRect: NSRect(x: 0, y: 0, width: 560, height: 500)).size
+                window.minSize = size
+                window.maxSize = size
+                window.setContentSize(NSSize(width: 560, height: 500))
+                if previous == nil { window.center() }
+            case .workspace:
+                window.title = "OpenVault"
+                window.titleVisibility = .visible
+                window.titlebarAppearsTransparent = false
+                window.styleMask.insert(.resizable)
+                window.isMovableByWindowBackground = false
+                window.standardWindowButton(.zoomButton)?.isEnabled = true
+                window.minSize = NSSize(width: 720, height: 540)
+                window.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+                if previous == .compactLogin || window.frame.width < 720 || window.frame.height < 540 {
+                    window.setContentSize(NSSize(width: 1280, height: 800))
+                    window.center()
+                }
+            }
+        }
     }
 }
 
-final class WindowAttachObserverView: NSView {
+private final class WindowObserverNSView: NSView {
     var onWindowAttached: (@MainActor (NSWindow) -> Void)?
-
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        guard let window else { return }
-        onWindowAttached?(window)
+        if let window { onWindowAttached?(window) }
     }
 }
