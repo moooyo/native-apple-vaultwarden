@@ -50,14 +50,11 @@ OPENVAULT_DEVELOPMENT_TEAM=<YOUR_TEAM_ID> xcodegen generate
 ### Export Verified macOS & iOS Builds
 
 ```sh
-# macOS local signed build + security boundary check + install into /Applications
-./Scripts/export-macos.sh --team <YOUR_TEAM_ID> --install
+# macOS signed build + security boundary check + install into /Applications
+./Scripts/export-macos.sh --install
 
-# macOS Developer ID archive, export, notarization, and stapling
-./Scripts/export-macos.sh --developer-id --team <YOUR_TEAM_ID> --notarize-profile <PROFILE>
-
-# iOS / iPadOS signed device build or simulator build
-./Scripts/build-ios.sh --destination device --team <YOUR_TEAM_ID> --install
+# iOS / iPadOS signed device build + install onto connected iPhone/iPad
+./Scripts/build-ios.sh --destination device --install
 ./Scripts/build-ios.sh --destination simulator
 ```
 
