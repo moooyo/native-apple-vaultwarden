@@ -454,7 +454,8 @@ extension VaultSession {
         emit(.sessionChanged)
         emit(.vaultChanged(accountID: account.id))
 
-        // Best-effort drain any queued AutoFill events on unlock.
+        // Best-effort drain any queued offline outbox mutations & AutoFill events on unlock.
+        _ = try? await drainOutbox()
         _ = try? await drainAutoFillInbox()
     }
 

@@ -14,6 +14,9 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
     /// (for example, Cloudflare Access or homelab reverse-proxy headers). Never overrides
     /// `Authorization` or `Content-Type`.
     public let customHeaders: [String: String]
+    /// Explicitly whitelisted homelab external storage hosts (e.g. `s3.home.lan`, `minio.local`)
+    /// allowed for cross-origin attachment/Send transfers despite private/LAN TLDs.
+    public let allowedExternalHosts: Set<String>
 
     /// Initializes a single-origin Vaultwarden / self-hosted Bitwarden environment.
     ///
@@ -23,14 +26,16 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
     public init(
         baseURL: URL,
         allowLoopbackHTTPPort: Int? = nil,
-        customHeaders: [String: String] = [:]
+        customHeaders: [String: String] = [:],
+        allowedExternalHosts: Set<String> = []
     ) throws {
         try self.init(
             baseURL: baseURL,
             identityURL: nil,
             apiURL: nil,
             allowLoopbackHTTPPort: allowLoopbackHTTPPort,
-            customHeaders: customHeaders
+            customHeaders: customHeaders,
+            allowedExternalHosts: allowedExternalHosts
         )
     }
 
@@ -42,7 +47,8 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
         identityURL: URL?,
         apiURL: URL?,
         allowLoopbackHTTPPort: Int? = nil,
-        customHeaders: [String: String] = [:]
+        customHeaders: [String: String] = [:],
+        allowedExternalHosts: Set<String> = []
     ) throws {
         if let port = allowLoopbackHTTPPort, !(1...65535).contains(port) {
             throw NetworkingError.invalidServerURL
@@ -78,6 +84,10 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
         self.apiBaseURL = normalizedAPI
         self.allowLoopbackHTTPPort = allowLoopbackHTTPPort
         self.customHeaders = Self.sanitizeCustomHeaders(customHeaders)
+        self.allowedExternalHosts = Set(
+            allowedExternalHosts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+        )
     }
 
     // MARK: - Custom Header Helpers
@@ -176,6 +186,27 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
         )
     }
 
+    /// Builds the Vaultwarden / Bitwarden SignalR WebSocket push URL
+    /// (`wss://<baseURL>/notifications/hub?access_token=<token>`).
+    public func notificationsWebSocketURL(accessToken: String) throws -> URL {
+        guard !accessToken.isEmpty else {
+            throw NetworkingError.accessTokenUnavailable
+        }
+        let httpURL = try Self.appendValidatedComponents(
+            ["notifications", "hub"],
+            queryItems: [URLQueryItem(name: "access_token", value: accessToken)],
+            to: baseURL
+        )
+        guard var components = URLComponents(url: httpURL, resolvingAgainstBaseURL: false) else {
+            throw NetworkingError.invalidServerURL
+        }
+        components.scheme = (components.scheme?.lowercased() == "http") ? "ws" : "wss"
+        guard let wsURL = components.url else {
+            throw NetworkingError.invalidServerURL
+        }
+        return wsURL
+    }
+
     /// Validates an external URL (for example, a server-issued Azure Blob upload or download URL)
     /// against this environment's transport security policy and SSRF host restrictions.
     public func validateExternalURL(_ url: URL) throws -> URL {
@@ -196,7 +227,10 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
             port: components.port,
             allowLoopbackHTTPPort: allowLoopbackHTTPPort
         )
-        try Self.validateExternalHost(host)
+        let normalizedHost = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        if !allowedExternalHosts.contains(normalizedHost) {
+            try Self.validateExternalHost(host)
+        }
         return url
     }
 
@@ -237,7 +271,8 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
 
         let sameOrigin = Self.matchesOrigin(components, base: baseURL)
             || Self.matchesOrigin(components, base: apiBaseURL)
-        if !sameOrigin {
+        let normalizedHost = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        if !sameOrigin && !allowedExternalHosts.contains(normalizedHost) {
             try Self.validateExternalHost(host)
         }
         return (resolved, sameOrigin)

@@ -46,6 +46,10 @@ final class SessionStubURLProtocol: URLProtocol, @unchecked Sendable {
             stream.close()
         }
         let (status, data) = handler(request, body)
+        if status == URLError.Code.notConnectedToInternet.rawValue {
+            client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+            return
+        }
         let response = HTTPURLResponse(
             url: url,
             statusCode: status,
@@ -77,6 +81,8 @@ private final class FakeVaultwardenServer: @unchecked Sendable {
     private var sends: [String: SendResponse] = [:]
     private var revisionCounter = 1
     var requireTwoFactor = false
+    var simulateOffline = false
+    var rejectStaleUpdateWith409 = false
 
     init(email: String, password: String, accountID: String) throws {
         self.host = "vw-\(UUID().uuidString.prefix(8)).example.test"
@@ -118,6 +124,9 @@ private final class FakeVaultwardenServer: @unchecked Sendable {
     }
 
     private func handle(request: URLRequest, body: Data) -> (Int, Data) {
+        if lock.withLock({ simulateOffline }) {
+            return (URLError.Code.notConnectedToInternet.rawValue, Data())
+        }
         let method = request.httpMethod ?? "GET"
         let path = request.url?.path ?? ""
         let encoder = BitwardenJSON.encoder()
@@ -266,9 +275,22 @@ private final class FakeVaultwardenServer: @unchecked Sendable {
             }) else { return (404, Data()) }
             return (200, (try? encoder.encode(updated)) ?? Data())
 
+        case ("GET", let p) where p.hasPrefix("/api/ciphers/"):
+            let id = String(p.dropFirst("/api/ciphers/".count))
+            guard let found = lock.withLock({ ciphers[id] }) else { return (404, Data()) }
+            return (200, (try? encoder.encode(found)) ?? Data())
+
         case ("PUT", let p) where p.hasPrefix("/api/ciphers/"):
             let id = String(p.dropFirst("/api/ciphers/".count))
             guard let req = try? decoder.decode(CipherRequest.self, from: body) else { return (400, Data()) }
+            if lock.withLock({
+                if rejectStaleUpdateWith409, let existing = ciphers[id], let known = req.lastKnownRevision {
+                    return known.compare(to: existing.revision) != .orderedSame
+                }
+                return false
+            }) {
+                return (409, Data(#"{"message":"Cipher was updated on another device."}"#.utf8))
+            }
             let updated = CipherResponse(
                 id: id, folderId: req.folderId, type: req.type, name: req.name, notes: req.notes,
                 favorite: req.favorite, reprompt: req.reprompt, login: req.login, card: req.card,
@@ -751,5 +773,70 @@ struct VaultSessionTests {
         let pending = await session.pendingHandoffStatus()
         #expect(pending.passwordSaves == 0)
         #expect(pending.totalPendingCount == 0)
+    }
+
+    @Test("Phase 3: offline create/update queues atomically in Outbox, drains online, preserves conflict copy on 409, and handles SignalR push")
+    func phase3OfflineOutboxConflictCopyAndPush() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ov-session-phase3-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let server = try FakeVaultwardenServer(email: "phase3@example.com", password: "correct-horse-battery", accountID: "acct-p3")
+        server.register()
+
+        let session = try makeSession(rootDir: root)
+        _ = try await session.signIn(
+            serverURL: "https://\(server.host)",
+            email: server.email,
+            masterPassword: server.password
+        )
+        let baseSummary = try await session.createCipher(PlaintextCipher(type: .login, name: "Shared Item"))
+        var openedAtR1 = try await session.cipherDetail(id: baseSummary.id)
+
+        // 1. Go offline and create a new cipher + edit an existing cipher
+        server.simulateOffline = true
+        let offlineCreated = try await session.createCipher(PlaintextCipher(type: .login, name: "Offline Created"))
+        #expect(offlineCreated.id.hasPrefix("offline-"))
+        #expect(await session.pendingOutboxCount() == 1)
+
+        openedAtR1.name = "My Offline Edit"
+        let offlineEdited = try await session.updateCipher(openedAtR1)
+        #expect(offlineEdited.name == "My Offline Edit")
+        #expect(await session.pendingOutboxCount() == 2)
+
+        // 2. While offline, another device advances `baseSummary.id` on the server to R2
+        let encRemoteName = try SymmetricCrypto.encrypt(Data("Remote Device Edit".utf8), using: server.userKey)
+        let remoteR2 = CipherResponse(
+            id: baseSummary.id,
+            type: .login,
+            name: encRemoteName,
+            revisionDate: Date().addingTimeInterval(60)
+        )
+        server.seedCipher(remoteR2)
+        server.rejectStaleUpdateWith409 = true
+
+        // 3. Reconnect and drain Outbox -> offline create gets real server ID, stale update becomes Conflict Copy!
+        server.simulateOffline = false
+        let drained = try await session.drainOutbox()
+        #expect(drained == 2)
+        #expect(await session.pendingOutboxCount() == 0)
+
+        let summaries = try await session.allSummaries()
+        let names = Set(summaries.map(\.name))
+        #expect(names.contains("Offline Created"))
+        #expect(names.contains("Remote Device Edit"))
+        #expect(names.contains("My Offline Edit (Conflict Copy)"))
+        #expect(!summaries.contains { $0.id.hasPrefix("offline-") })
+
+        // 4. SignalR push events apply delete immediately and lock on .logOut
+        let gen = await session.generation
+        let createdRealID = try #require(summaries.first { $0.name == "Offline Created" }?.id)
+        await session.handlePushEvent(.syncCipherDelete(cipherID: createdRealID), accountID: server.accountID, expectedGeneration: gen)
+        let afterPushDelete = try await session.allSummaries()
+        #expect(!afterPushDelete.contains { $0.id == createdRealID })
+
+        await session.handlePushEvent(.logOut, accountID: server.accountID, expectedGeneration: gen)
+        #expect(await session.isUnlocked() == false)
     }
 }

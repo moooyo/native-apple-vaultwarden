@@ -8,6 +8,9 @@ extension VaultSession {
     @discardableResult
     public func sync(forceFullSync: Bool = false) async throws -> SyncOutcome {
         let (account, expectedGen) = try await requireUnlockedAccount()
+        // Drain any offline outbox mutations BEFORE full sync overwrites local rows.
+        _ = try? await drainOutbox()
+        try requireGeneration(expectedGen, accountID: account.id)
         let client = try await apiClient(for: account)
 
         let outcome: SyncOutcome
@@ -89,6 +92,22 @@ extension VaultSession {
     /// updates, password saves, and password updates) for the active unlocked account.
     @discardableResult
     public func drainAutoFillInbox() async throws -> Int {
+        if let active = inFlightInboxDrain {
+            return try await active.value
+        }
+        let task = Task<Int, Error> {
+            try await self.performDrainAutoFillInbox()
+        }
+        inFlightInboxDrain = task
+        defer {
+            if inFlightInboxDrain == task {
+                inFlightInboxDrain = nil
+            }
+        }
+        return try await task.value
+    }
+
+    private func performDrainAutoFillInbox() async throws -> Int {
         let (account, expectedGen) = try await requireUnlockedAccount()
         guard let inbox = eventInbox else { return 0 }
 

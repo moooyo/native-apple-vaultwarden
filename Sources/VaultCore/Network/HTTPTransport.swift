@@ -1,10 +1,43 @@
+import CryptoKit
 import Foundation
 import os
+import Security
+
+/// Optional homelab TLS settings for self-hosted Vaultwarden deployments (custom Root CA anchors,
+/// optional leaf/chain SPKI SHA-256 pinning, and mTLS client certificates).
+public struct HomelabTLSConfiguration: Sendable {
+    public let additionalAnchorCertificatesDER: [Data]
+    public let pinnedSPKISHA256Hashes: Set<Data>
+    public let clientCredentialProvider: (@Sendable () -> URLCredential?)?
+
+    public static let `default` = HomelabTLSConfiguration()
+
+    public init(
+        additionalAnchorCertificatesDER: [Data] = [],
+        pinnedSPKISHA256Hashes: Set<Data> = [],
+        clientCredentialProvider: (@Sendable () -> URLCredential?)? = nil
+    ) {
+        self.additionalAnchorCertificatesDER = additionalAnchorCertificatesDER
+        self.pinnedSPKISHA256Hashes = pinnedSPKISHA256Hashes
+        self.clientCredentialProvider = clientCredentialProvider
+    }
+
+    var hasCustomServerTrust: Bool {
+        !additionalAnchorCertificatesDER.isEmpty || !pinnedSPKISHA256Hashes.isEmpty
+    }
+}
 
 /// Per-request `URLSessionTaskDelegate` / `URLSessionDataDelegate` that blocks all HTTP redirects,
-/// disables response caching, and cancels non-server-trust authentication challenges.
-final class DirectHTTPDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+/// disables response caching, enforces optional homelab CA / SPKI / mTLS TLS policies, and cancels
+/// all other authentication challenges (Basic/Digest/NTLM).
+class DirectHTTPDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let redirectBlocked = OSAllocatedUnfairLock<Bool>(initialState: false)
+    let tlsConfiguration: HomelabTLSConfiguration
+
+    init(tlsConfiguration: HomelabTLSConfiguration = .default) {
+        self.tlsConfiguration = tlsConfiguration
+        super.init()
+    }
 
     var didBlockRedirect: Bool {
         redirectBlocked.withLock { $0 }
@@ -27,11 +60,32 @@ final class DirectHTTPDelegate: NSObject, URLSessionDataDelegate, @unchecked Sen
         didReceive challenge: URLAuthenticationChallenge,
         completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
     ) {
-        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust {
-            completionHandler(.performDefaultHandling, nil)
-        } else {
-            completionHandler(.cancelAuthenticationChallenge, nil)
+        let method = challenge.protectionSpace.authenticationMethod
+        if method == NSURLAuthenticationMethodServerTrust {
+            guard tlsConfiguration.hasCustomServerTrust else {
+                completionHandler(.performDefaultHandling, nil)
+                return
+            }
+            guard let serverTrust = challenge.protectionSpace.serverTrust else {
+                completionHandler(.cancelAuthenticationChallenge, nil)
+                return
+            }
+            if Self.evaluateCustomTrust(serverTrust, config: tlsConfiguration) {
+                completionHandler(.useCredential, URLCredential(trust: serverTrust))
+            } else {
+                completionHandler(.cancelAuthenticationChallenge, nil)
+            }
+            return
         }
+
+        if method == NSURLAuthenticationMethodClientCertificate,
+           let provider = tlsConfiguration.clientCredentialProvider,
+           let credential = provider() {
+            completionHandler(.useCredential, credential)
+            return
+        }
+
+        completionHandler(.cancelAuthenticationChallenge, nil)
     }
 
     func urlSession(
@@ -42,19 +96,222 @@ final class DirectHTTPDelegate: NSObject, URLSessionDataDelegate, @unchecked Sen
     ) {
         completionHandler(nil)
     }
+
+    private static func evaluateCustomTrust(_ trust: SecTrust, config: HomelabTLSConfiguration) -> Bool {
+        if !config.additionalAnchorCertificatesDER.isEmpty {
+            let anchors = config.additionalAnchorCertificatesDER.compactMap {
+                SecCertificateCreateWithData(nil, $0 as CFData)
+            }
+            guard anchors.count == config.additionalAnchorCertificatesDER.count else {
+                return false
+            }
+            guard SecTrustSetAnchorCertificates(trust, anchors as CFArray) == errSecSuccess,
+                  SecTrustSetAnchorCertificatesOnly(trust, false) == errSecSuccess else {
+                return false
+            }
+        }
+        var trustError: CFError?
+        guard SecTrustEvaluateWithError(trust, &trustError) else {
+            return false
+        }
+        if !config.pinnedSPKISHA256Hashes.isEmpty {
+            guard let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate], !chain.isEmpty else {
+                return false
+            }
+            let matched = chain.contains { cert in
+                guard let key = SecCertificateCopyKey(cert),
+                      let keyData = SecKeyCopyExternalRepresentation(key, nil) as Data? else {
+                    return false
+                }
+                let digest = Data(SHA256.hash(data: keyData))
+                return config.pinnedSPKISHA256Hashes.contains(digest)
+            }
+            guard matched else { return false }
+        }
+        return true
+    }
+}
+
+/// Chunked streaming `URLSessionDataDelegate` delivering OS-sized multi-KB `Data` chunks directly
+/// into memory or a `FileHandle` without per-byte `AsyncSequence` overhead.
+private final class ChunkedStreamDelegate: DirectHTTPDelegate, @unchecked Sendable {
+    enum Sink {
+        case memory(Data)
+        case file(FileHandle)
+    }
+
+    private struct State {
+        var sink: Sink
+        var response: HTTPURLResponse?
+        var totalBytes: Int = 0
+        var expectedBytes: Int64?
+        var terminalError: Error?
+        var continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>?
+        var completed: Bool = false
+    }
+
+    private let expectedURL: URL
+    private let limit: Int
+    private let isCipherCreate: Bool
+    private let onProgress: (@Sendable (Int64, Int64?) -> Void)?
+    private let state: OSAllocatedUnfairLock<State>
+
+    init(
+        expectedURL: URL,
+        limit: Int,
+        isCipherCreate: Bool,
+        sink: Sink,
+        tlsConfiguration: HomelabTLSConfiguration,
+        onProgress: (@Sendable (Int64, Int64?) -> Void)?
+    ) {
+        self.expectedURL = expectedURL
+        self.limit = limit
+        self.isCipherCreate = isCipherCreate
+        self.onProgress = onProgress
+        self.state = OSAllocatedUnfairLock(initialState: State(sink: sink))
+        super.init(tlsConfiguration: tlsConfiguration)
+    }
+
+    func attachContinuation(_ continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>) {
+        let immediate: Result<(Data, HTTPURLResponse), Error>? = state.withLock { st in
+            if st.completed {
+                if let err = st.terminalError {
+                    return .failure(err)
+                }
+                if let http = st.response {
+                    let data = (try? extractMemoryData(&st)) ?? Data()
+                    return .success((data, http))
+                }
+                return .failure(NetworkingError.transport(code: -1, description: "Stream completed without response."))
+            }
+            st.continuation = continuation
+            return nil
+        }
+        if let immediate {
+            continuation.resume(with: immediate)
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+    ) {
+        do {
+            let http = try HTTPTransport.validateResponse(response, expectedURL: expectedURL, delegate: self)
+            if http.expectedContentLength > 0 && Int64(limit) < http.expectedContentLength {
+                state.withLock { st in
+                    st.terminalError = HTTPTransport.responseTooLargeError
+                }
+                completionHandler(.cancel)
+                return
+            }
+            state.withLock { st in
+                st.response = http
+                st.expectedBytes = http.expectedContentLength > 0 ? http.expectedContentLength : nil
+                if case .memory(var buf) = st.sink, http.expectedContentLength > 0 {
+                    buf.reserveCapacity(min(Int(http.expectedContentLength), min(limit, 1024 * 1024)))
+                    st.sink = .memory(buf)
+                }
+            }
+            completionHandler(.allow)
+        } catch {
+            state.withLock { st in
+                st.terminalError = error
+            }
+            completionHandler(.cancel)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard !data.isEmpty else { return }
+        let progressSnapshot: (Int64, Int64?)? = state.withLock { st in
+            if st.terminalError != nil { return nil }
+            let (nextTotal, overflow) = st.totalBytes.addingReportingOverflow(data.count)
+            if overflow || nextTotal > limit {
+                st.terminalError = HTTPTransport.responseTooLargeError
+                dataTask.cancel()
+                return nil
+            }
+            st.totalBytes = nextTotal
+            switch st.sink {
+            case .memory(var buf):
+                buf.append(data)
+                st.sink = .memory(buf)
+            case .file(let handle):
+                do {
+                    try handle.write(contentsOf: data)
+                } catch {
+                    st.terminalError = NetworkingError.transport(
+                        code: -1,
+                        description: "Failed writing download chunk: \(error.localizedDescription)"
+                    )
+                    dataTask.cancel()
+                    return nil
+                }
+            }
+            return (Int64(st.totalBytes), st.expectedBytes)
+        }
+        if let progressSnapshot, let onProgress {
+            onProgress(progressSnapshot.0, progressSnapshot.1)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+        let outcome: (CheckedContinuation<(Data, HTTPURLResponse), Error>?, Result<(Data, HTTPURLResponse), Error>) =
+            state.withLock { st in
+                st.completed = true
+                let cont = st.continuation
+                st.continuation = nil
+
+                if let existingError = st.terminalError {
+                    return (cont, .failure(existingError))
+                }
+                if let error {
+                    let mapped = HTTPTransport.mapTransportError(error, isCipherCreate: isCipherCreate, delegate: self)
+                    st.terminalError = mapped
+                    return (cont, .failure(mapped))
+                }
+                if didBlockRedirect {
+                    st.terminalError = NetworkingError.redirectBlocked
+                    return (cont, .failure(NetworkingError.redirectBlocked))
+                }
+                guard let http = st.response else {
+                    let err = NetworkingError.transport(code: -1, description: "Missing HTTP response.")
+                    st.terminalError = err
+                    return (cont, .failure(err))
+                }
+                let data = (try? extractMemoryData(&st)) ?? Data()
+                return (cont, .success((data, http)))
+            }
+        outcome.0?.resume(with: outcome.1)
+    }
+
+    private func extractMemoryData(_ st: inout State) throws -> Data {
+        switch st.sink {
+        case .memory(let data):
+            st.sink = .memory(Data())
+            return data
+        case .file:
+            return Data()
+        }
+    }
 }
 
 /// Hardened ephemeral `URLSession` wrapper enforcing zero cookies, zero HTTP cache,
-/// strict redirect blocking, response size caps, and origin-scoped custom headers.
+/// strict redirect blocking, chunked response size caps, origin-scoped custom headers,
+/// and optional homelab TLS (custom CA, SPKI pins, mTLS).
 public final class HTTPTransport: Sendable {
     public static let defaultMaximumResponseBytes = 50 * 1024 * 1024
     public static let defaultUploadMaximumResponseBytes = 4 * 1024 * 1024
-    private static let responseTooLargeError = NetworkingError.transport(
+    static let responseTooLargeError = NetworkingError.transport(
         code: -1,
         description: "Response exceeded maximum allowed size."
     )
 
     public let customHeaders: [String: String]
+    public let tlsConfiguration: HomelabTLSConfiguration
     private let session: URLSession
     private let invalidated = OSAllocatedUnfairLock<Bool>(initialState: false)
 
@@ -64,18 +321,25 @@ public final class HTTPTransport: Sendable {
 
     public init(
         customHeaders: [String: String] = [:],
-        baseConfiguration: URLSessionConfiguration? = nil
+        baseConfiguration: URLSessionConfiguration? = nil,
+        tlsConfiguration: HomelabTLSConfiguration = .default
     ) {
         self.customHeaders = ServerEnvironment.sanitizeCustomHeaders(customHeaders)
+        self.tlsConfiguration = tlsConfiguration
         let config = Self.makeEphemeralConfiguration(basedOn: baseConfiguration)
         self.session = URLSession(configuration: config)
     }
 
     public convenience init(
         environment: ServerEnvironment,
-        baseConfiguration: URLSessionConfiguration? = nil
+        baseConfiguration: URLSessionConfiguration? = nil,
+        tlsConfiguration: HomelabTLSConfiguration = .default
     ) {
-        self.init(customHeaders: environment.customHeaders, baseConfiguration: baseConfiguration)
+        self.init(
+            customHeaders: environment.customHeaders,
+            baseConfiguration: baseConfiguration,
+            tlsConfiguration: tlsConfiguration
+        )
     }
 
     deinit {
@@ -110,7 +374,7 @@ public final class HTTPTransport: Sendable {
         return config
     }
 
-    // MARK: - Requests
+    // MARK: - Chunked Streaming Requests
 
     public func perform(
         _ request: URLRequest,
@@ -118,30 +382,30 @@ public final class HTTPTransport: Sendable {
         maximumResponseBytes: Int = HTTPTransport.defaultMaximumResponseBytes
     ) async throws -> (Data, HTTPURLResponse) {
         let (sanitized, expectedURL) = try prepareRequest(request, applyCustomHeaders: true)
-        let delegate = DirectHTTPDelegate()
         let limit = max(0, maximumResponseBytes)
+        let delegate = ChunkedStreamDelegate(
+            expectedURL: expectedURL,
+            limit: limit,
+            isCipherCreate: isCipherCreate,
+            sink: .memory(Data()),
+            tlsConfiguration: tlsConfiguration,
+            onProgress: nil
+        )
+        let task = session.dataTask(with: sanitized)
+        task.delegate = delegate
 
-        do {
-            let (bytes, response) = try await session.bytes(for: sanitized, delegate: delegate)
-            let http = try Self.validateResponse(response, expectedURL: expectedURL, delegate: delegate)
-            if http.expectedContentLength > 0 && Int64(limit) < http.expectedContentLength {
-                throw Self.responseTooLargeError
-            }
-            var data = Data()
-            if http.expectedContentLength > 0 {
-                data.reserveCapacity(min(Int(http.expectedContentLength), min(limit, 1024 * 1024)))
-            }
-            for try await byte in bytes {
-                if data.count >= limit {
-                    throw Self.responseTooLargeError
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if invalidated.withLock({ $0 }) {
+                    task.cancel()
+                    continuation.resume(throwing: NetworkingError.cancelled)
+                    return
                 }
-                data.append(byte)
+                delegate.attachContinuation(continuation)
+                task.resume()
             }
-            return (data, http)
-        } catch let netError as NetworkingError {
-            throw netError
-        } catch {
-            throw Self.mapTransportError(error, isCipherCreate: isCipherCreate, delegate: delegate)
+        } onCancel: {
+            task.cancel()
         }
     }
 
@@ -152,7 +416,7 @@ public final class HTTPTransport: Sendable {
         maximumResponseBytes: Int = HTTPTransport.defaultUploadMaximumResponseBytes
     ) async throws -> (Data, HTTPURLResponse) {
         let (sanitized, expectedURL) = try prepareRequest(request, applyCustomHeaders: applyCustomHeaders)
-        let delegate = DirectHTTPDelegate()
+        let delegate = DirectHTTPDelegate(tlsConfiguration: tlsConfiguration)
         let limit = max(0, maximumResponseBytes)
 
         do {
@@ -173,10 +437,10 @@ public final class HTTPTransport: Sendable {
         _ request: URLRequest,
         destinationURL: URL,
         applyCustomHeaders: Bool = true,
-        maximumResponseBytes: Int
+        maximumResponseBytes: Int,
+        onProgress: (@Sendable (Int64, Int64?) -> Void)? = nil
     ) async throws -> HTTPURLResponse {
         let (sanitized, expectedURL) = try prepareRequest(request, applyCustomHeaders: applyCustomHeaders)
-        let delegate = DirectHTTPDelegate()
         let limit = max(0, maximumResponseBytes)
 
         let output: FileHandle
@@ -184,39 +448,44 @@ public final class HTTPTransport: Sendable {
             output = try FileHandle(forWritingTo: destinationURL)
             try output.truncate(atOffset: 0)
         } catch {
-            throw NetworkingError.transport(code: -1, description: "Unable to open download destination: \(error.localizedDescription)")
+            throw NetworkingError.transport(
+                code: -1,
+                description: "Unable to open download destination: \(error.localizedDescription)"
+            )
         }
         defer { try? output.close() }
 
-        do {
-            let (bytes, response) = try await session.bytes(for: sanitized, delegate: delegate)
-            let http = try Self.validateResponse(response, expectedURL: expectedURL, delegate: delegate)
-            if http.expectedContentLength > 0 && Int64(limit) < http.expectedContentLength {
-                throw Self.responseTooLargeError
-            }
-            var total = 0
-            var chunk = Data()
-            chunk.reserveCapacity(64 * 1024)
-            for try await byte in bytes {
-                total += 1
-                if total > limit {
-                    throw Self.responseTooLargeError
+        let delegate = ChunkedStreamDelegate(
+            expectedURL: expectedURL,
+            limit: limit,
+            isCipherCreate: false,
+            sink: .file(output),
+            tlsConfiguration: tlsConfiguration,
+            onProgress: onProgress
+        )
+        let task = session.dataTask(with: sanitized)
+        task.delegate = delegate
+
+        let (_, response): (Data, HTTPURLResponse) = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>) in
+                if invalidated.withLock({ $0 }) {
+                    task.cancel()
+                    continuation.resume(throwing: NetworkingError.cancelled)
+                    return
                 }
-                chunk.append(byte)
-                if chunk.count >= 64 * 1024 {
-                    try output.write(contentsOf: chunk)
-                    chunk.removeAll(keepingCapacity: true)
-                }
+                delegate.attachContinuation(continuation)
+                task.resume()
             }
-            if !chunk.isEmpty {
-                try output.write(contentsOf: chunk)
-            }
-            return http
-        } catch let netError as NetworkingError {
-            throw netError
-        } catch {
-            throw Self.mapTransportError(error, isCipherCreate: false, delegate: delegate)
+        } onCancel: {
+            task.cancel()
         }
+        return response
+    }
+
+    /// Creates a `URLSessionWebSocketTask` sharing this transport's ephemeral configuration and custom headers.
+    public func webSocketTask(with url: URL) throws -> URLSessionWebSocketTask {
+        let (sanitized, _) = try prepareRequest(URLRequest(url: url), applyCustomHeaders: true)
+        return session.webSocketTask(with: sanitized)
     }
 
     // MARK: - Helpers
@@ -240,7 +509,7 @@ public final class HTTPTransport: Sendable {
         return (sanitized, expectedURL)
     }
 
-    private static func validateResponse(
+    static func validateResponse(
         _ response: URLResponse,
         expectedURL: URL,
         delegate: DirectHTTPDelegate
@@ -251,19 +520,37 @@ public final class HTTPTransport: Sendable {
         guard let http = response as? HTTPURLResponse else {
             throw NetworkingError.transport(code: -1, description: "Non-HTTP response received.")
         }
-        if (300...399).contains(http.statusCode) || http.url != expectedURL {
+        if (300...399).contains(http.statusCode) || !urlsMatchIgnoringDefaultPort(http.url, expectedURL) {
             throw NetworkingError.redirectBlocked
         }
         return http
     }
 
-    private static func mapTransportError(
+    private static func urlsMatchIgnoringDefaultPort(_ actual: URL?, _ expected: URL) -> Bool {
+        guard let actual else { return false }
+        if actual == expected { return true }
+        guard let a = URLComponents(url: actual, resolvingAgainstBaseURL: true),
+              let b = URLComponents(url: expected, resolvingAgainstBaseURL: true) else {
+            return false
+        }
+        let aScheme = a.scheme?.lowercased()
+        let bScheme = b.scheme?.lowercased()
+        let defaultPort = aScheme == "https" ? 443 : (aScheme == "http" ? 80 : nil)
+        return aScheme == bScheme
+            && a.host?.lowercased() == b.host?.lowercased()
+            && (a.port ?? defaultPort) == (b.port ?? defaultPort)
+            && a.percentEncodedPath == b.percentEncodedPath
+            && a.percentEncodedQuery == b.percentEncodedQuery
+    }
+
+    static func mapTransportError(
         _ error: Error,
         isCipherCreate: Bool,
         delegate: DirectHTTPDelegate
     ) -> NetworkingError {
         if delegate.didBlockRedirect { return .redirectBlocked }
         if error is CancellationError { return .cancelled }
+        if let netError = error as? NetworkingError { return netError }
         if let urlError = error as? URLError {
             if urlError.code == .cancelled { return .cancelled }
             switch urlError.code {
