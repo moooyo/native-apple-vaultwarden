@@ -89,44 +89,53 @@ public actor VaultKeyring {
             maximumArgon2MemoryKiB,
             overrideMemoryCapKiB ?? maximumArgon2MemoryKiB
         )
-        let masterKey: SecretBox
-        do {
-            masterKey = try KDF.deriveMasterKey(
-                password: password,
-                email: email,
-                parameters: parameters,
-                maximumMemoryKiB: effectiveCapKiB
-            )
-        } catch {
-            throw VaultKeyringError.unlockFailed
-        }
+        let userKey: SymmetricCryptoKey = try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let masterKey: SecretBox
+                    do {
+                        masterKey = try KDF.deriveMasterKey(
+                            password: password,
+                            email: email,
+                            parameters: parameters,
+                            maximumMemoryKiB: effectiveCapKiB
+                        )
+                    } catch {
+                        throw VaultKeyringError.unlockFailed
+                    }
 
-        let stretchedKey = KeyStretch.stretchMasterKey(masterKey)
-        defer { stretchedKey.erase() }
+                    let stretchedKey = KeyStretch.stretchMasterKey(masterKey)
+                    defer { stretchedKey.erase() }
 
-        var userKeyData: Data
-        do {
-            userKeyData = try SymmetricCrypto.decrypt(protectedUserKey, using: stretchedKey)
-        } catch let cryptoError as CryptoError {
-            switch cryptoError {
-            case .unsupportedEncStringType(let raw):
-                throw VaultKeyringError.unsupportedEncryptionType(raw)
-            default:
-                throw VaultKeyringError.unlockFailed
+                    var userKeyData: Data
+                    do {
+                        userKeyData = try SymmetricCrypto.decrypt(protectedUserKey, using: stretchedKey)
+                    } catch let cryptoError as CryptoError {
+                        switch cryptoError {
+                        case .unsupportedEncStringType(let raw):
+                            throw VaultKeyringError.unsupportedEncryptionType(raw)
+                        default:
+                            throw VaultKeyringError.unlockFailed
+                        }
+                    } catch {
+                        throw VaultKeyringError.unlockFailed
+                    }
+                    defer { userKeyData.withUnsafeMutableBytes(SecureBytes.erase) }
+
+                    guard userKeyData.count == 64 else {
+                        throw VaultKeyringError.invalidUserKey
+                    }
+                    let derived: SymmetricCryptoKey
+                    do {
+                        derived = try SymmetricCryptoKey(combined: userKeyData)
+                    } catch {
+                        throw VaultKeyringError.invalidUserKey
+                    }
+                    continuation.resume(returning: derived)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
             }
-        } catch {
-            throw VaultKeyringError.unlockFailed
-        }
-        defer { userKeyData.withUnsafeMutableBytes(SecureBytes.erase) }
-
-        guard userKeyData.count == 64 else {
-            throw VaultKeyringError.invalidUserKey
-        }
-        let userKey: SymmetricCryptoKey
-        do {
-            userKey = try SymmetricCryptoKey(combined: userKeyData)
-        } catch {
-            throw VaultKeyringError.invalidUserKey
         }
 
         return await installContext(accountID: accountID, ownedUserKey: userKey)

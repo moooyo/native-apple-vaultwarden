@@ -262,6 +262,9 @@ struct BitwardenAPIClientTests {
                 case "timeout":
                     return .error(URLError(.timedOut))
                 case "401":
+                    if request.value(forHTTPHeaderField: "Authorization") == "Bearer tok-refreshed" {
+                        return .response(statusCode: 200, body: Data(cipherJSON.utf8))
+                    }
                     return .response(statusCode: 401, body: Data(#"{"message":"Unauthorized"}"#.utf8))
                 default:
                     return .response(statusCode: 200, body: Data(cipherJSON.utf8))
@@ -299,13 +302,12 @@ struct BitwardenAPIClientTests {
             _ = try await client.createCipher(req, accountID: "acct-1", generation: lease)
         }
 
-        // 401 during createCipher does NOT double-POST (allowRetryOn401: false)
+        // 401 during createCipher refreshes the expired access token once and retries cleanly
         postAttempts.withLock { $0 = 0 }
         createMode.withLock { $0 = "401" }
-        await #expect(throws: NetworkingError.unauthorized(message: "Unauthorized")) {
-            _ = try await client.createCipher(req, accountID: "acct-1", generation: lease)
-        }
-        #expect(postAttempts.withLock { $0 } == 1)
+        let retried = try await client.createCipher(req, accountID: "acct-1", generation: lease)
+        #expect(retried.id == "c-42")
+        #expect(postAttempts.withLock { $0 } == 2)
 
         // Update, soft-delete, restore, archive, unarchive, delete
         _ = try await client.updateCipher(id: "c-42", request: req, accountID: "acct-1", generation: lease)
@@ -564,8 +566,8 @@ struct BitwardenAPIClientTests {
         }
     }
 
-    @Test("Non-idempotent POST/mutation endpoints never retry on HTTP 401")
-    func nonIdempotentMutationsDoNotRetryOn401() async throws {
+    @Test("POST create/upload endpoints refresh once on HTTP 401 and stop if retry still returns 401")
+    func postMutationsRetryOnceOn401() async throws {
         let host = TestFixtures.uniqueHost()
         defer { StubURLProtocol.unregister(host: host) }
 
@@ -585,7 +587,7 @@ struct BitwardenAPIClientTests {
 
         let enc = makeEncString("secret")
         let tempFile = FileManager.default.temporaryDirectory
-            .appendingPathComponent("no-retry-401-\(UUID().uuidString).bin")
+            .appendingPathComponent("retry-401-\(UUID().uuidString).bin")
         try Data("encrypted-payload".utf8).write(to: tempFile)
         defer { try? FileManager.default.removeItem(at: tempFile) }
 
@@ -621,12 +623,12 @@ struct BitwardenAPIClientTests {
         }
 
         let recorded = attempts.withLock { $0 }
-        #expect(recorded["POST /api/folders"] == 1)
-        #expect(recorded["POST /api/sends"] == 1)
-        #expect(recorded["POST /api/sends/file/v2"] == 1)
-        #expect(recorded["POST /api/ciphers/c-1/attachment/v2"] == 1)
-        #expect(recorded["POST /api/ciphers/c-1/attachment/att-1"] == 1)
-        #expect(refreshCalls.withLock { $0 } == 0)
+        #expect(recorded["POST /api/folders"] == 2)
+        #expect(recorded["POST /api/sends"] == 2)
+        #expect(recorded["POST /api/sends/file/v2"] == 2)
+        #expect(recorded["POST /api/ciphers/c-1/attachment/v2"] == 2)
+        #expect(recorded["POST /api/ciphers/c-1/attachment/att-1"] == 2)
+        #expect(refreshCalls.withLock { $0 } >= 5)
     }
 
     @Test("Bounded 429 Retry-After retries idempotent GET once when delay <= 5s and never retries POST or large delays")

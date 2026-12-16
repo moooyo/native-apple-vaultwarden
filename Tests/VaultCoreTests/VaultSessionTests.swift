@@ -639,4 +639,60 @@ struct VaultSessionTests {
         #expect(localState.autoFillSnapshotPublishedAt != nil)
         #expect(localState.passkeyImportReceipts[staged.id] != nil)
     }
+
+    @Test("Unlock recovers from corrupt vault-cache.json, updateSend refuses missing key rotation, and signOut clears conditional tickets")
+    func auditBugRegressions() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ov-session-bugs-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let server = try FakeVaultwardenServer(email: "bugfix@example.com", password: "correct-horse-battery", accountID: "acct-bugfix")
+        server.register()
+
+        let session = try makeSession(rootDir: root)
+        _ = try await session.signIn(
+            serverURL: "https://\(server.host)",
+            email: server.email,
+            masterPassword: server.password
+        )
+        _ = try await session.createCipher(PlaintextCipher(type: .login, name: "Recovered Item"))
+
+        // 1. Corrupt vault-cache.json on disk, lock, and verify unlock succeeds instead of bricking
+        await session.lockAll()
+        let tag = CredentialRecordIdentifier.accountTag(for: server.accountID)
+        let cacheURL = root
+            .appendingPathComponent("accounts", isDirectory: true)
+            .appendingPathComponent(tag, isDirectory: true)
+            .appendingPathComponent("vault-cache.json")
+        try Data("not-valid-json{{{".utf8).write(to: cacheURL, options: .atomic)
+
+        let unlocked = try await session.unlockWithPassword(server.password)
+        #expect(unlocked.isUnlocked == true)
+        _ = try await session.sync(forceFullSync: true)
+        let syncedSummaries = try await session.allSummaries()
+        #expect(syncedSummaries.contains { $0.name == "Recovered Item" })
+
+        // 2. updateSend with unknown ID throws itemNotFound instead of silently rotating Send key
+        await #expect(throws: VaultCoreError.itemNotFound) {
+            _ = try await session.updateSend(
+                id: "missing-send-id",
+                draft: SendDraftInput(type: .text, name: "Updated", text: "hello")
+            )
+        }
+
+        // 3. signOut clears ConditionalPasskeyUpgradeTicketStore
+        let sharedKeychain = await session.keychain
+        let ticketStore = ConditionalPasskeyUpgradeTicketStore(keychain: sharedKeychain)
+        _ = try await ticketStore.issue(
+            accountID: server.accountID,
+            cipherID: "cipher-1",
+            domain: "example.com",
+            username: "alice",
+            existingCredentialIDs: []
+        )
+        try await session.signOut(accountID: server.accountID)
+        let ticketBytes = try await sharedKeychain.getSecret(account: ConditionalPasskeyUpgradeTicketStore.ticketKey)
+        #expect(ticketBytes == nil)
+    }
 }

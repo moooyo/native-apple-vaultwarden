@@ -394,8 +394,10 @@ extension VaultSession {
         let localState = (try? await fileStore.loadLocalState(accountID: accountID)) ?? AccountLocalState()
         let cache = (try? await fileStore.loadVaultCache(accountID: accountID)) ?? VaultCache()
 
-        // 1. Refresh SSH public key cache while unlocked.
+        // 1. Refresh SSH public key cache while unlocked (macOS only).
+        #if os(macOS)
         await sshController.refreshPublicIdentities(accountID: accountID)
+        #endif
 
         let activeCiphers = cache.ciphers.values.filter {
             $0.organizationId == nil && $0.deletedDate == nil && $0.archivedDate == nil

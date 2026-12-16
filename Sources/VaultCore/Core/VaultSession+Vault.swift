@@ -197,9 +197,27 @@ extension VaultSession {
             throw VaultCoreError.itemNotFound
         }
         try await requireRepromptIfNeeded(reprompt: response.reprompt, password: repromptPassword)
-        let record = try CipherRecordInput(accountID: account.id, response: response)
+        return try await decryptCipherDetailVerified(response: response, accountID: account.id)
+    }
+
+    private func decryptCipherDetailVerified(
+        id: String,
+        accountID: String
+    ) async throws -> PlaintextCipher {
+        let cache = try await fileStore.loadVaultCache(accountID: accountID)
+        guard let response = cache.ciphers[id] else {
+            throw VaultCoreError.itemNotFound
+        }
+        return try await decryptCipherDetailVerified(response: response, accountID: accountID)
+    }
+
+    private func decryptCipherDetailVerified(
+        response: CipherResponse,
+        accountID: String
+    ) async throws -> PlaintextCipher {
+        let record = try CipherRecordInput(accountID: accountID, response: response)
         do {
-            return try await keyring.decryptDetail(accountID: account.id, record: record)
+            return try await keyring.decryptDetail(accountID: accountID, record: record)
         } catch {
             throw VaultCoreError.map(error)
         }
@@ -515,7 +533,15 @@ extension VaultSession {
         credentialID: String,
         repromptPassword: String? = nil
     ) async throws -> PlaintextCipher {
-        var detail = try await cipherDetail(id: cipherID, repromptPassword: repromptPassword)
+        let (account, expectedGen) = try await requireUnlockedAccount()
+        let cache = try await fileStore.loadVaultCache(accountID: account.id)
+        guard let existing = cache.ciphers[cipherID] else {
+            throw VaultCoreError.itemNotFound
+        }
+        try await requireRepromptIfNeeded(reprompt: existing.reprompt, password: repromptPassword)
+        try requireGeneration(expectedGen, accountID: account.id)
+
+        var detail = try await decryptCipherDetailVerified(response: existing, accountID: account.id)
         guard var login = detail.login else {
             throw VaultCoreError.itemNotFound
         }
@@ -529,8 +555,13 @@ extension VaultSession {
             throw VaultCoreError.itemNotFound
         }
         detail.login = login
-        _ = try await updateCipher(detail, repromptPassword: repromptPassword)
-        return try await cipherDetail(id: cipherID, repromptPassword: repromptPassword)
+        _ = try await updateCipherWithoutReprompt(
+            detail,
+            existing: existing,
+            account: account,
+            expectedGeneration: expectedGen
+        )
+        return try await decryptCipherDetailVerified(id: cipherID, accountID: account.id)
     }
 
     public func recordItemUse(id: String) async {
@@ -741,7 +772,7 @@ extension VaultSession {
             throw VaultCoreError.map(error)
         }
 
-        return try await cipherDetail(id: cipherID, repromptPassword: repromptPassword)
+        return try await decryptCipherDetailVerified(id: cipherID, accountID: account.id)
     }
 
     public func downloadAttachment(
@@ -856,7 +887,7 @@ extension VaultSession {
             throw VaultCoreError.map(error)
         }
 
-        return try await cipherDetail(id: cipherID, repromptPassword: repromptPassword)
+        return try await decryptCipherDetailVerified(id: cipherID, accountID: account.id)
     }
 
     // MARK: - Password Generator History
