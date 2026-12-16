@@ -1,4 +1,6 @@
-# OpenVault V6 Architecture Blueprint (Personal-First)
+# OpenVault V6 Architecture Blueprint (Personal-First) — Delivered
+
+> **Status (2026-12-17):** Phases 0 through 6 are complete and merged on `main`. See [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) for the live architecture overview.
 
 This document defines the target **V6** architecture for OpenVault — a native Swift 6.2 personal Vaultwarden / Bitwarden-compatible client for **macOS 26.0**, **iOS 26.0**, and **iPadOS 26.0** with **zero third-party SwiftPM dependencies**.
 

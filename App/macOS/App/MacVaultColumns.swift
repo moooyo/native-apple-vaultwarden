@@ -95,7 +95,7 @@ struct MacVaultListColumnView: View {
     private func listEmptyOverlay(vaultListModel: VaultListViewModel) -> some View {
         if vaultListModel.isLoading && vaultListModel.items.isEmpty {
             ProgressView("Loading items…")
-        } else if appState.syncModel.isSyncing && vaultListModel.items.isEmpty {
+        } else if appState.store.isSyncing && vaultListModel.items.isEmpty {
             ProgressView("Syncing vault…")
         } else if let error = vaultListModel.errorMessage, vaultListModel.items.isEmpty {
             ErrorBannerView(message: error) { Task { await vaultListModel.reload() } }
@@ -233,7 +233,7 @@ struct MacVaultDetailColumnView: View {
         case .generator:
             GeneratorScreen(viewModel: appState.generatorModel, accountID: account.id, clipboardLifetime: lifetime)
         case .sync:
-            SyncStatusScreen(viewModel: appState.syncModel, accountID: account.id)
+            SyncStatusScreen(store: appState.store, accountID: account.id)
         default:
             if appState.vaultListModel.selectedCipherIDs.count > 1 {
                 MacBulkSelectionDetailView(appState: appState, selectedIDs: appState.vaultListModel.selectedCipherIDs)

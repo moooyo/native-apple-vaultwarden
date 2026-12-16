@@ -158,18 +158,19 @@ private struct MacSidebarColumnView: View {
                 Label("Generator", systemImage: "wand.and.stars")
                     .tag(MacSidebarDestination.generator)
 
-                let syncReport = appState.syncModel.statusReport
+                let syncReport = appState.store.syncStatus
+                let badgeTotal = syncReport.pendingHandoffs.totalPendingCount + appState.store.pendingOutboxCount
                 Label {
                     Text("Sync Status")
                 } icon: {
-                    Image(systemName: syncReport.needsAttention ? "exclamationmark.triangle.fill" : "arrow.triangle.2.circlepath")
+                    Image(systemName: (syncReport.needsAttention || appState.store.pendingOutboxCount > 0) ? "exclamationmark.triangle.fill" : "arrow.triangle.2.circlepath")
                         .foregroundStyle(
                             syncReport.lastError != nil
                                 ? VaultTokens.Colors.weak
-                                : (syncReport.needsAttention ? VaultTokens.Colors.expiring : Color.secondary)
+                                : ((syncReport.needsAttention || appState.store.pendingOutboxCount > 0) ? VaultTokens.Colors.expiring : Color.secondary)
                         )
                 }
-                .badge(syncReport.pendingHandoffs.totalPendingCount)
+                .badge(badgeTotal)
                 .tag(MacSidebarDestination.sync)
             }
 

@@ -73,7 +73,6 @@ final class MacAppState {
     let codesModel: CodesViewModel
     let generatorModel: GeneratorViewModel
     let sendModel: SendWorkspaceViewModel
-    let syncModel: SyncStatusViewModel
     let settingsModel: SettingsViewModel
     let timeoutCoordinator: SessionTimeoutCoordinator
     let activityAdapter: MacSystemActivityAdapter
@@ -97,12 +96,12 @@ final class MacAppState {
 
     var archivedCount: Int { store.archivedCount }
     var trashedCount: Int { store.trashedCount }
-    var pendingAutoFillSaveCount: Int { syncModel.pendingAutoFillSaveCount }
+    var pendingAutoFillSaveCount: Int { store.pendingAutoFillSaveCount }
     var localeOverride: Locale? { settingsModel.language.localeOverride }
     var clipboardLifetime: TimeInterval? { settingsModel.clipboardLifetime.timeInterval }
 
     var pendingAutoFillPromptMessage: String? {
-        let count = syncModel.pendingAutoFillSaveCount
+        let count = store.pendingAutoFillSaveCount
         guard count > 0 else { return nil }
         return localized("Unlock to upload \(count) staged AutoFill item(s) to Vaultwarden.")
     }
@@ -119,7 +118,6 @@ final class MacAppState {
         let bridge = MacPlatformBridge(clipboard: clipboard)
         let settingsModel = SettingsViewModel(store: store)
         let vaultListModel = VaultListViewModel(store: store)
-        let syncModel = SyncStatusViewModel(store: store)
         let commandCoordinator = WorkspaceCommandCoordinator(store: store)
 
         self.compositionRoot = compositionRoot
@@ -133,7 +131,6 @@ final class MacAppState {
         self.codesModel = CodesViewModel(store: store)
         self.generatorModel = GeneratorViewModel(session: session)
         self.sendModel = SendWorkspaceViewModel(session: session)
-        self.syncModel = syncModel
         self.settingsModel = settingsModel
         self.timeoutCoordinator = SessionTimeoutCoordinator(
             store: store,
@@ -252,7 +249,7 @@ final class MacAppState {
         codesModel.clear()
         generatorModel.clear()
         sendModel.clear()
-        syncModel.clear()
+        store.clearSyncFeedback()
         settingsModel.clearTransientSessionState()
     }
 
@@ -263,19 +260,24 @@ final class MacAppState {
                 sidebarSelection = .allItems
             }
             lastActiveAccountID = account.id
+            OpenVaultIntentsBridge.shared.registerOpenItemHandler { [weak self] cipherID in
+                guard let self else { return }
+                self.sidebarSelection = .allItems
+                self.vaultListModel.selectedCipherID = cipherID
+            }
             globalHotKeyManager.registerLockVaultHotKey { [weak self] in
                 guard let self, self.store.phase.isUnlocked else { return }
                 self.lockVault()
             }
             await settingsModel.loadStatus(for: account)
-            _ = await syncModel.drainAutoFillHandoffs()
+            _ = await store.drainAutoFillHandoffs()
             guard case .unlocked(let current) = store.phase, current.id == account.id else { return }
             await applySidebarSelection(sidebarSelection ?? .allItems, accountID: account.id)
             inboxWatcher.watch(accountID: account.id) { [weak self] _ in
                 await self?.drainAutoFillHandoffsOnForeground()
             }
             if account.lastSyncedAt == nil {
-                _ = await syncModel.syncIfNeeded(forceFullSync: false)
+                _ = await store.syncIfNeeded(forceFullSync: false)
             }
 
         case .locked(let account):
@@ -302,7 +304,7 @@ final class MacAppState {
 
     private func drainAutoFillHandoffsOnForeground() async {
         guard case .unlocked = store.phase else { return }
-        let drained = await syncModel.drainAutoFillHandoffs()
+        let drained = await store.drainAutoFillHandoffs()
         guard drained > 0 else { return }
         showResultToast(localized("Uploaded \(drained) AutoFill item(s) to Vaultwarden."))
     }
@@ -342,7 +344,7 @@ final class MacAppState {
         case .generator:
             clearSelectionForWorkspace(); await generatorModel.loadHistory()
         case .sync:
-            clearSelectionForWorkspace(); await syncModel.loadStatus()
+            clearSelectionForWorkspace(); await store.refreshAll()
         }
     }
 
@@ -560,7 +562,7 @@ final class MacAppState {
     func triggerSync() {
         guard store.phase.isUnlocked else { return }
         runAction {
-            _ = try await self.syncModel.sync(forceFullSync: false)
+            _ = try await self.store.sync(forceFullSync: false)
             self.showResultToast(self.localized("Vault synced"))
         }
     }

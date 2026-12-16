@@ -31,7 +31,6 @@ struct IOSVaultTab: View {
     let account: AccountInfo
     let settingsModel: SettingsViewModel
     @Bindable var vaultListModel: VaultListViewModel
-    let syncModel: SyncStatusViewModel
     let commandCoordinator: WorkspaceCommandCoordinator
     var forcedTitleKey: LocalizedStringKey? = nil
     var forcedVerbatimTitle: String? = nil
@@ -340,7 +339,7 @@ struct IOSVaultTab: View {
         }
         .refreshable {
             onActivity()
-            _ = try? await syncModel.sync(forceFullSync: false)
+            _ = try? await store.sync(forceFullSync: false)
         }
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
@@ -375,7 +374,7 @@ struct IOSVaultTab: View {
                         Button {
                             Task {
                                 do {
-                                    _ = try await syncModel.sync(forceFullSync: false)
+                                    _ = try await store.sync(forceFullSync: false)
                                     toastCoordinator?.show(message: IOSLocalized.text("Vault synced", locale: locale))
                                 } catch {
                                     toastCoordinator?.show(message: VaultCoreError.map(error).localizedDescription)
@@ -464,7 +463,7 @@ struct IOSVaultTab: View {
         }
 
         Section {
-            if (vaultListModel.isLoading || syncModel.isSyncing) && vaultListModel.items.isEmpty {
+            if (vaultListModel.isLoading || store.isSyncing) && vaultListModel.items.isEmpty {
                 ProgressView().frame(maxWidth: .infinity)
             } else if vaultListModel.items.isEmpty {
                 ContentUnavailableView(

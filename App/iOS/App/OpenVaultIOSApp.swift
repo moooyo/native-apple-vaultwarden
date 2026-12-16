@@ -197,16 +197,14 @@ private struct IOSRootView: View {
         } else if let session = root.session,
                   let store = root.store,
                   let settingsModel = root.settingsModel,
-                  let generatorModel = root.generatorModel,
-                  let syncModel = root.syncModel {
+                  let generatorModel = root.generatorModel {
             IOSSessionRouterView(
                 root: root,
                 session: session,
                 store: store,
                 scenePlatformBridge: platformBridge,
                 settingsModel: settingsModel,
-                generatorModel: generatorModel,
-                syncModel: syncModel
+                generatorModel: generatorModel
             )
         } else {
             loadingView
@@ -232,7 +230,6 @@ private struct IOSSessionRouterView: View {
     let scenePlatformBridge: IOSPlatformBridge
     let settingsModel: SettingsViewModel
     let generatorModel: GeneratorViewModel
-    let syncModel: SyncStatusViewModel
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -292,8 +289,7 @@ private struct IOSSessionRouterView: View {
                     platformBridge: scenePlatformBridge,
                     account: account,
                     settingsModel: settingsModel,
-                    generatorModel: generatorModel,
-                    syncModel: syncModel
+                    generatorModel: generatorModel
                 )
                 .id(store.contentGeneration)
                 .zIndex(1)
@@ -312,9 +308,9 @@ private struct IOSSessionRouterView: View {
                 root.recordUserActivity(force: true)
                 Task {
                     await settingsModel.loadStatus(for: unlockedAccount)
-                    _ = await syncModel.drainAutoFillHandoffs()
+                    _ = await store.drainAutoFillHandoffs()
                     if unlockedAccount.lastSyncedAt == nil {
-                        _ = await syncModel.syncIfNeeded(forceFullSync: false)
+                        _ = await store.syncIfNeeded(forceFullSync: false)
                     }
                 }
             case .loading:

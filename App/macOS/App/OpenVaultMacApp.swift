@@ -360,7 +360,6 @@ private struct MacSettingsHostView: View {
             if let account = appState.store.activeAccount {
                 SettingsScreen(
                     settingsModel: appState.settingsModel,
-                    syncModel: appState.syncModel,
                     store: appState.store,
                     account: account,
                     folders: appState.vaultListModel.folders,
