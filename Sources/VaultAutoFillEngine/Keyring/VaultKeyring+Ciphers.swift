@@ -14,14 +14,10 @@ extension VaultKeyring {
         let effectiveKey = itemKey ?? baseKey
 
         let payload: CipherPayload
-        if let blob = record.encBlob, !blob.isEmpty {
-            do {
-                payload = try CipherPayload.decode(from: blob)
-            } catch {
-                throw VaultKeyringError.decryptionFailed
-            }
-        } else {
-            payload = CipherPayload()
+        do {
+            payload = try record.resolvedPayload() ?? CipherPayload()
+        } catch {
+            throw VaultKeyringError.decryptionFailed
         }
 
         let name = try Self.decryptText(record.encName, using: effectiveKey)

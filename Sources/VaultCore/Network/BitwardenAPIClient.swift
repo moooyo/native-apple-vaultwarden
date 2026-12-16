@@ -461,208 +461,67 @@ public final class BitwardenAPIClient: Sendable {
         return Data(encoded.utf8)
     }
 
-    /// Stages a multipart upload body off Swift's cooperative thread pool inside a dedicated
-    /// `<tmp>/openvault-multipart-staging/` directory using `O_CREAT | O_EXCL | O_NOFOLLOW | O_WRONLY`
-    /// (`0o600`, `FileProtectionType.complete` on iOS, and `isExcludedFromBackup = true`).
+    /// Stages a multipart upload body off Swift's cooperative thread pool inside `<tmp>/openvault-multipart-staging/`.
     static func writeMultipartTempFile(
         from fileURL: URL,
         boundary: String,
         fileName: String = "data"
     ) async throws -> URL {
-        let stagedBox = OSAllocatedUnfairLock<URL?>(initialState: nil)
         do {
-            let url = try await NonCooperativeWorkerPool.shared.run { context in
-                let stagedURL = try Self.writeMultipartTempFileSync(
-                    from: fileURL,
-                    boundary: boundary,
-                    fileName: fileName,
-                    isCancelled: { context.isCancelled }
+            return try await NonCooperativeWorkerPool.shared.run { context in
+                let fm = FileManager.default
+                let stagingDir = fm.temporaryDirectory
+                    .appendingPathComponent("openvault-multipart-staging", isDirectory: true)
+                try fm.createDirectory(
+                    at: stagingDir,
+                    withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: NSNumber(value: Int16(0o700))]
                 )
-                if context.isCancelled {
-                    try? FileManager.default.removeItem(at: stagedURL)
-                    throw NetworkingError.cancelled
+
+                let tempURL = stagingDir.appendingPathComponent("openvault-upload-\(UUID().uuidString).multipart")
+                var committed = false
+                defer { if !committed { try? fm.removeItem(at: tempURL) } }
+
+                var attrs: [FileAttributeKey: Any] = [.posixPermissions: NSNumber(value: Int16(0o600))]
+                #if os(iOS)
+                attrs[.protectionKey] = FileProtectionType.complete
+                #endif
+                guard fm.createFile(atPath: tempURL.path, contents: nil, attributes: attrs) else {
+                    throw NetworkingError.encodingFailed("Unable to create temporary multipart upload file.")
                 }
-                stagedBox.withLock { $0 = stagedURL }
-                return stagedURL
+                var mutableURL = tempURL
+                var res = URLResourceValues()
+                res.isExcludedFromBackup = true
+                try? mutableURL.setResourceValues(res)
+
+                let input = try FileHandle(forReadingFrom: fileURL)
+                defer { try? input.close() }
+                let output = try FileHandle(forWritingTo: tempURL)
+                defer { try? output.close() }
+
+                let safeFileName = fileName
+                    .replacingOccurrences(of: "\\", with: "\\\\")
+                    .replacingOccurrences(of: "\"", with: "\\\"")
+                    .replacingOccurrences(of: "\r", with: "")
+                    .replacingOccurrences(of: "\n", with: "")
+                let header = "--\(boundary)\r\nContent-Disposition: form-data; name=\"data\"; filename=\"\(safeFileName)\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+                try output.write(contentsOf: Data(header.utf8))
+
+                while let chunk = try input.read(upToCount: 64 * 1024), !chunk.isEmpty {
+                    if context.isCancelled { throw NetworkingError.cancelled }
+                    try output.write(contentsOf: chunk)
+                }
+
+                try output.write(contentsOf: Data("\r\n--\(boundary)--\r\n".utf8))
+                committed = true
+                return tempURL
             }
-            stagedBox.withLock { $0 = nil }
-            return url
         } catch is CancellationError {
-            if let leakedURL = stagedBox.withLock({ let u = $0; $0 = nil; return u }) {
-                try? FileManager.default.removeItem(at: leakedURL)
-            }
             throw NetworkingError.cancelled
-        }
-    }
-
-    private static func writeMultipartTempFileSync(
-        from fileURL: URL,
-        boundary: String,
-        fileName: String,
-        isCancelled: () -> Bool
-    ) throws -> URL {
-        if isCancelled() {
-            throw NetworkingError.cancelled
-        }
-
-        let fm = FileManager.default
-        let stagingDir = fm.temporaryDirectory
-            .appendingPathComponent("openvault-multipart-staging", isDirectory: true)
-            .standardizedFileURL
-        try prepareStagingDirectory(stagingDir)
-
-        let tempURL = stagingDir
-            .appendingPathComponent("openvault-upload-\(UUID().uuidString).multipart")
-            .standardizedFileURL
-
-        var committed = false
-        defer {
-            if !committed {
-                try? fm.removeItem(at: tempURL)
-            }
-        }
-
-        let outFD = Darwin.open(
-            tempURL.path,
-            O_CREAT | O_EXCL | O_NOFOLLOW | O_WRONLY,
-            mode_t(0o600)
-        )
-        guard outFD >= 0 else {
-            throw NetworkingError.encodingFailed("Unable to create temporary multipart upload file (errno \(errno)).")
-        }
-        var outClosed = false
-        defer {
-            if !outClosed {
-                _ = Darwin.close(outFD)
-            }
-        }
-        guard Darwin.fchmod(outFD, mode_t(0o600)) == 0 else {
-            throw NetworkingError.encodingFailed("Unable to set permissions on temporary multipart file (errno \(errno)).")
-        }
-        applyStagingFileAttributes(at: tempURL)
-
-        let inFD = Darwin.open(fileURL.path, O_RDONLY)
-        guard inFD >= 0 else {
-            throw NetworkingError.encodingFailed("Unable to open upload source file (errno \(errno)).")
-        }
-        defer { _ = Darwin.close(inFD) }
-
-        let safeFileName = sanitizeMultipartFileName(fileName)
-        let header = "--\(boundary)\r\nContent-Disposition: form-data; name=\"data\"; filename=\"\(safeFileName)\"\r\nContent-Type: application/octet-stream\r\n\r\n"
-        try writeAll(Data(header.utf8), toFD: outFD, isCancelled: isCancelled)
-
-        let chunkSize = 64 * 1024
-        let rawBuffer = UnsafeMutableRawBufferPointer.allocate(
-            byteCount: chunkSize,
-            alignment: MemoryLayout<UInt64>.alignment
-        )
-        defer { rawBuffer.deallocate() }
-
-        guard let base = rawBuffer.baseAddress else {
-            throw NetworkingError.encodingFailed("Failed to allocate multipart staging buffer.")
-        }
-
-        while true {
-            if isCancelled() {
-                throw NetworkingError.cancelled
-            }
-            let bytesRead = Darwin.read(inFD, base, chunkSize)
-            if bytesRead < 0 {
-                if errno == EINTR { continue }
-                throw NetworkingError.encodingFailed("Failed reading upload source file (errno \(errno)).")
-            }
-            if bytesRead == 0 {
-                break
-            }
-            try writeAll(
-                UnsafeRawBufferPointer(start: base, count: bytesRead),
-                toFD: outFD,
-                isCancelled: isCancelled
-            )
-        }
-
-        let footer = "\r\n--\(boundary)--\r\n"
-        try writeAll(Data(footer.utf8), toFD: outFD, isCancelled: isCancelled)
-
-        guard Darwin.close(outFD) == 0 else {
-            outClosed = true
-            throw NetworkingError.encodingFailed("Failed closing temporary multipart file (errno \(errno)).")
-        }
-        outClosed = true
-
-        committed = true
-        return tempURL
-    }
-
-    private static func sanitizeMultipartFileName(_ fileName: String) -> String {
-        fileName
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-            .replacingOccurrences(of: "\r", with: "")
-            .replacingOccurrences(of: "\n", with: "")
-    }
-
-    private static func prepareStagingDirectory(_ directoryURL: URL) throws {
-        let fm = FileManager.default
-        if !fm.fileExists(atPath: directoryURL.path) {
-            var attrs: [FileAttributeKey: Any] = [.posixPermissions: NSNumber(value: Int16(0o700))]
-            #if os(iOS)
-            attrs[.protectionKey] = FileProtectionType.complete
-            #endif
-            do {
-                try fm.createDirectory(at: directoryURL, withIntermediateDirectories: true, attributes: attrs)
-            } catch {
-                throw NetworkingError.encodingFailed("Unable to create multipart staging directory: \(error.localizedDescription)")
-            }
-        }
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        var mutableURL = directoryURL
-        try? mutableURL.setResourceValues(values)
-    }
-
-    private static func applyStagingFileAttributes(at url: URL) {
-        var attrs: [FileAttributeKey: Any] = [.posixPermissions: NSNumber(value: Int16(0o600))]
-        #if os(iOS)
-        attrs[.protectionKey] = FileProtectionType.complete
-        #endif
-        try? FileManager.default.setAttributes(attrs, ofItemAtPath: url.path)
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        var mutableURL = url
-        try? mutableURL.setResourceValues(values)
-    }
-
-    private static func writeAll(
-        _ data: Data,
-        toFD fd: Int32,
-        isCancelled: () -> Bool
-    ) throws {
-        try data.withUnsafeBytes { raw in
-            try writeAll(raw, toFD: fd, isCancelled: isCancelled)
-        }
-    }
-
-    private static func writeAll(
-        _ buffer: UnsafeRawBufferPointer,
-        toFD fd: Int32,
-        isCancelled: () -> Bool
-    ) throws {
-        guard let base = buffer.baseAddress, !buffer.isEmpty else { return }
-        var offset = 0
-        while offset < buffer.count {
-            if isCancelled() {
-                throw NetworkingError.cancelled
-            }
-            let written = Darwin.write(fd, base.advanced(by: offset), buffer.count - offset)
-            if written < 0 {
-                if errno == EINTR { continue }
-                throw NetworkingError.encodingFailed("Failed writing temporary multipart upload file (errno \(errno)).")
-            }
-            guard written > 0 else {
-                throw NetworkingError.encodingFailed("Unexpected zero-byte write to temporary multipart upload file.")
-            }
-            offset += written
+        } catch let netError as NetworkingError {
+            throw netError
+        } catch {
+            throw NetworkingError.encodingFailed("Failed staging multipart upload file: \(error.localizedDescription)")
         }
     }
 }

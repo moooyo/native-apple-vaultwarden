@@ -67,18 +67,16 @@ public actor VaultSyncService {
                     let formatted = BitwardenJSON.formatISO8601Date(remoteDate)
                     remoteRevisionString = formatted
                     if formatted == localRevision {
-                        // Mutate atomically against the latest cache so concurrent local mutations
-                        // committed while `revisionDate` was in flight are never overwritten.
-                        let counts = try await fileStore.mutateVaultCache(accountID: account.id) { cache in
-                            cache.syncState.lastSyncDate = now
-                            return (cache.ciphers.count, cache.folders.count)
+                        // Record lastSyncDate in lightweight accounts.json without rewriting multi-MB vault-cache.json.
+                        _ = try? await fileStore.mutateAccount(id: account.id) { stored in
+                            stored.lastSyncDate = now
                         }
                         return SyncOutcome(
                             accountID: account.id,
                             skippedUnchanged: true,
                             fullSyncPerformed: false,
-                            cipherCount: counts.0,
-                            folderCount: counts.1,
+                            cipherCount: existingCache.ciphers.count,
+                            folderCount: existingCache.folders.count,
                             syncedAt: now
                         )
                     }
@@ -162,6 +160,9 @@ public actor VaultSyncService {
             equivalentDomains: equivalentDomains
         )
         try await fileStore.saveVaultCache(newCache, accountID: account.id)
+        _ = try? await fileStore.mutateAccount(id: account.id) { stored in
+            stored.lastSyncDate = now
+        }
 
         return SyncOutcome(
             accountID: account.id,

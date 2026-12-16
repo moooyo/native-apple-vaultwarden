@@ -103,6 +103,8 @@ extension VaultSession {
         )
         var stagedPasskeyCipherIDs: [String: String] = [:]
         var drainedCount = 0
+        suppressDerivedProjectionRefresh = true
+        defer { suppressDerivedProjectionRefresh = false }
 
         // 1. Passkey registrations
         for registration in snapshot.passkeyRegistrations {
@@ -280,109 +282,81 @@ extension VaultSession {
         }
 
         // 4. Relying-party credential updates (`ASCredentialUpdater`)
+        func mutateActivePasskeys(_ transform: (inout [PlaintextPasskey]) -> Bool) async -> Bool {
+            var hadFailure = false
+            for summary in cachedSummaries where summary.isActive && summary.type == .login && summary.hasPasskey {
+                guard var detail = try? await cipherDetail(id: summary.id),
+                      detail.reprompt == 0,
+                      var login = detail.login,
+                      transform(&login.passkeys) else {
+                    continue
+                }
+                detail.login = login
+                do {
+                    _ = try await updateCipher(detail)
+                } catch {
+                    hadFailure = true
+                }
+            }
+            return !hadFailure
+        }
+
         for update in snapshot.credentialUpdates {
             try requireGeneration(expectedGen, accountID: account.id)
+            let succeeded: Bool
             switch update.event {
             case .passkeyUserNameUpdated(let rpID, let userHandle, let newName, _):
-                let expectedHandleB64 = userHandle.base64EncodedString()
-                let expectedHandleB64URL = Base64URL.encode(userHandle)
-                let matchingSummaries = cachedSummaries.filter { $0.isActive && $0.type == .login && $0.hasPasskey }
-                var hadFailure = false
-                for summary in matchingSummaries {
-                    guard var detail = try? await cipherDetail(id: summary.id),
-                          detail.reprompt == 0,
-                          var login = detail.login else { continue }
+                let expectedB64 = userHandle.base64EncodedString()
+                let expectedB64URL = Base64URL.encode(userHandle)
+                succeeded = await mutateActivePasskeys { passkeys in
                     var changed = false
-                    for idx in login.passkeys.indices {
-                        if login.passkeys[idx].rpID?.lowercased() == rpID.lowercased(),
-                           let h = login.passkeys[idx].userHandle,
-                           (h == expectedHandleB64 || h == expectedHandleB64URL) {
-                            login.passkeys[idx].userName = newName
+                    for idx in passkeys.indices where passkeys[idx].rpID?.lowercased() == rpID.lowercased() {
+                        if let h = passkeys[idx].userHandle, h == expectedB64 || h == expectedB64URL {
+                            passkeys[idx].userName = newName
                             changed = true
                         }
                     }
-                    if changed {
-                        detail.login = login
-                        do {
-                            _ = try await updateCipher(detail)
-                        } catch {
-                            hadFailure = true
-                        }
-                    }
+                    return changed
                 }
-                if !hadFailure {
-                    try? await inbox.acknowledge(id: update.id, accountID: account.id)
-                    drainedCount += 1
-                }
-
             case .unknownPasskey(let rpID, let credentialID, _):
                 let canonical = Base64URL.encode(credentialID)
-                let matchingSummaries = cachedSummaries.filter { $0.isActive && $0.type == .login && $0.hasPasskey }
-                var hadFailure = false
-                for summary in matchingSummaries {
-                    guard var detail = try? await cipherDetail(id: summary.id),
-                          detail.reprompt == 0,
-                          var login = detail.login else { continue }
-                    let before = login.passkeys.count
-                    login.passkeys.removeAll { pk in
-                        pk.rpID?.lowercased() == rpID.lowercased()
-                            && pk.credentialID.flatMap(VaultKeyring.canonicalCredentialID) == canonical
+                succeeded = await mutateActivePasskeys { passkeys in
+                    let before = passkeys.count
+                    passkeys.removeAll {
+                        $0.rpID?.lowercased() == rpID.lowercased()
+                            && $0.credentialID.flatMap(VaultKeyring.canonicalCredentialID) == canonical
                     }
-                    if login.passkeys.count < before {
-                        detail.login = login
-                        do {
-                            _ = try await updateCipher(detail)
-                        } catch {
-                            hadFailure = true
-                        }
-                    }
+                    return passkeys.count < before
                 }
-                if !hadFailure {
-                    try? await inbox.acknowledge(id: update.id, accountID: account.id)
-                    drainedCount += 1
-                }
-
             case .allAcceptedPasskeys(let rpID, let userHandle, let acceptedIDs, _):
                 let acceptedSet = Set(acceptedIDs.map(Base64URL.encode))
-                let expectedHandleB64 = userHandle.base64EncodedString()
-                let expectedHandleB64URL = Base64URL.encode(userHandle)
-                let matchingSummaries = cachedSummaries.filter { $0.isActive && $0.type == .login && $0.hasPasskey }
-                var hadFailure = false
-                for summary in matchingSummaries {
-                    guard var detail = try? await cipherDetail(id: summary.id),
-                          detail.reprompt == 0,
-                          var login = detail.login else { continue }
-                    let before = login.passkeys.count
-                    login.passkeys.removeAll { pk in
+                let expectedB64 = userHandle.base64EncodedString()
+                let expectedB64URL = Base64URL.encode(userHandle)
+                succeeded = await mutateActivePasskeys { passkeys in
+                    let before = passkeys.count
+                    passkeys.removeAll { pk in
                         guard pk.rpID?.lowercased() == rpID.lowercased(),
-                              let h = pk.userHandle,
-                              (h == expectedHandleB64 || h == expectedHandleB64URL),
+                              let h = pk.userHandle, h == expectedB64 || h == expectedB64URL,
                               let cid = pk.credentialID.flatMap(VaultKeyring.canonicalCredentialID) else {
                             return false
                         }
                         return !acceptedSet.contains(cid)
                     }
-                    if login.passkeys.count < before {
-                        detail.login = login
-                        do {
-                            _ = try await updateCipher(detail)
-                        } catch {
-                            hadFailure = true
-                        }
-                    }
+                    return passkeys.count < before
                 }
-                if !hadFailure {
-                    try? await inbox.acknowledge(id: update.id, accountID: account.id)
-                    drainedCount += 1
-                }
-
             case .unusedPassword:
-                // Advisory only — never auto-delete user passwords.
+                succeeded = true
+            }
+            if succeeded {
                 try? await inbox.acknowledge(id: update.id, accountID: account.id)
                 drainedCount += 1
             }
         }
 
+        suppressDerivedProjectionRefresh = false
+        if drainedCount > 0 {
+            await refreshDerivedProjections(accountID: account.id, expectedGeneration: expectedGen)
+        }
         return drainedCount
     }
 

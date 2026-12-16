@@ -49,6 +49,7 @@ public struct StoredAccount: Identifiable, Codable, Sendable, Equatable {
     public var sessionID: UUID
     public var sessionStatus: AccountSessionStatus
     public var createdAt: Date
+    public var lastSyncDate: Date?
 
     public var kdfConfig: KdfParameters {
         KdfParameters.fromWire(
@@ -75,7 +76,8 @@ public struct StoredAccount: Identifiable, Codable, Sendable, Equatable {
         biometricUnlockEnabled: Bool = false,
         sessionID: UUID = UUID(),
         sessionStatus: AccountSessionStatus = .active,
-        createdAt: Date = Date()
+        createdAt: Date = Date(),
+        lastSyncDate: Date? = nil
     ) {
         self.id = id
         self.email = email
@@ -93,6 +95,7 @@ public struct StoredAccount: Identifiable, Codable, Sendable, Equatable {
         self.sessionID = sessionID
         self.sessionStatus = sessionStatus
         self.createdAt = createdAt
+        self.lastSyncDate = lastSyncDate
     }
 }
 

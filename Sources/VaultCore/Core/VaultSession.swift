@@ -79,6 +79,7 @@ public actor VaultSession {
     var cachedSends: [String: SendResponse] = [:]
     var projectionRevision: UInt64 = 0
     var lastSyncErrorMessage: String?
+    var suppressDerivedProjectionRefresh: Bool = false
 
     private var apiClients: [String: BitwardenAPIClient] = [:]
     private var eventContinuations: [UUID: AsyncStream<VaultEvent>.Continuation] = [:]
@@ -330,7 +331,7 @@ public actor VaultSession {
         let localState = (try? await fileStore.loadLocalState(accountID: accountID)) ?? AccountLocalState()
         let records = cache.ciphers.values
             .filter { $0.organizationId == nil }
-            .compactMap { try? CipherRecordInput(accountID: accountID, response: $0) }
+            .map { CipherRecordInput(accountID: accountID, response: $0) }
 
         let projections = try await keyring.decryptVaultProjections(
             accountID: accountID,
@@ -374,6 +375,80 @@ public actor VaultSession {
         self.projectionRevision &+= 1
     }
 
+    /// Incrementally decrypts and updates a single personal cipher in the in-memory projections
+    /// without re-decrypting the entire vault.
+    func applyIncrementalCipher(
+        _ response: CipherResponse,
+        accountID: String,
+        expectedGeneration: UInt64
+    ) async throws -> CipherSummary {
+        let record = CipherRecordInput(accountID: accountID, response: response)
+        let projections = try await keyring.decryptVaultProjections(
+            accountID: accountID,
+            records: [record],
+            scope: .all,
+            onMissingKey: .placeholder()
+        )
+        try requireGeneration(expectedGeneration, accountID: accountID)
+        guard let summary = projections.summaries.first else {
+            throw VaultCoreError.itemNotFound
+        }
+
+        if let idx = cachedSummaries.firstIndex(where: { $0.id == response.id }) {
+            cachedSummaries[idx] = summary
+        } else {
+            cachedSummaries.append(summary)
+        }
+        if let doc = projections.searchDocuments[response.id] {
+            cachedSearchDocs[response.id] = doc
+        } else {
+            cachedSearchDocs.removeValue(forKey: response.id)
+        }
+        cachedIdentityProjections.removeAll { $0.cipherID == response.id }
+        if let proj = projections.identityProjections.first {
+            cachedIdentityProjections.append(proj)
+        }
+        if let display = projections.autoFillDisplayInputs[response.id] {
+            cachedAutoFillDisplays[response.id] = display
+        } else {
+            cachedAutoFillDisplays.removeValue(forKey: response.id)
+        }
+        recomputeFolderCounts()
+        projectionRevision &+= 1
+        return summary
+    }
+
+    /// Incrementally removes a permanently deleted cipher from in-memory projections.
+    func removeIncrementalCipher(id: String) {
+        cachedSummaries.removeAll { $0.id == id }
+        cachedSearchDocs.removeValue(forKey: id)
+        cachedIdentityProjections.removeAll { $0.cipherID == id }
+        cachedAutoFillDisplays.removeValue(forKey: id)
+        recomputeFolderCounts()
+        projectionRevision &+= 1
+    }
+
+    /// Recomputes `FolderSummary.itemCount` across `cachedFolders` in memory (zero crypto).
+    func recomputeFolderCounts() {
+        var countsByFolder: [String: Int] = [:]
+        for summary in cachedSummaries where summary.isActive {
+            if let folderID = summary.folderID {
+                countsByFolder[folderID, default: 0] += 1
+            }
+        }
+        cachedFolders = cachedFolders
+            .map {
+                FolderSummary(
+                    id: $0.id,
+                    accountID: $0.accountID,
+                    name: $0.name,
+                    itemCount: countsByFolder[$0.id] ?? 0,
+                    revisionDate: $0.revisionDate
+                )
+            }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
     func apiClient(for account: StoredAccount) async throws -> BitwardenAPIClient {
         if let existing = apiClients[account.id] {
             return existing
@@ -415,10 +490,17 @@ public actor VaultSession {
     func buildAccountInfo(for account: StoredAccount, activeID: String?) async -> AccountInfo {
         let secrets = try? await sessionTokenStore.homelabSecrets(accountID: account.id)
         let localState = (try? await fileStore.loadLocalState(accountID: account.id)) ?? AccountLocalState()
-        let cache = try? await fileStore.loadVaultCache(accountID: account.id)
         let autoFillKeyAvailable = await keychain.isBiometricUnlockEnabled(accountID: account.id)
         let keyringUnlocked = await keyring.isUnlocked(accountID: account.id)
         let isAccountUnlocked = (unlockedAccountID == account.id) && keyringUnlocked
+        let lastSync: Date?
+        if let persisted = account.lastSyncDate {
+            lastSync = persisted
+        } else if isAccountUnlocked {
+            lastSync = (try? await fileStore.loadVaultCache(accountID: account.id))?.syncState.lastSyncDate
+        } else {
+            lastSync = nil
+        }
 
         return AccountInfo(
             id: account.id,
@@ -435,7 +517,7 @@ public actor VaultSession {
             autoFillAccessMode: localState.autoFillAccessMode,
             autoFillKeyAvailable: autoFillKeyAvailable,
             sessionStatus: account.sessionStatus,
-            lastSyncDate: cache?.syncState.lastSyncDate
+            lastSyncDate: lastSync
         )
     }
 
