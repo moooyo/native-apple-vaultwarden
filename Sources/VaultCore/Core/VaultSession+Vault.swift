@@ -287,6 +287,10 @@ extension VaultSession {
         guard let existing = cache.ciphers[id] else {
             throw VaultCoreError.itemNotFound
         }
+        if let openedRevision = plaintext.revision,
+           openedRevision.compare(to: existing.revision) != .orderedSame {
+            throw VaultCoreError.conflict("Item was modified on another device. Sync and try again.")
+        }
         try await requireRepromptIfNeeded(reprompt: existing.reprompt, password: repromptPassword)
 
         // Append previous login password to password history if changed.
@@ -326,7 +330,7 @@ extension VaultSession {
             reprompt: effectivePlaintext.reprompt,
             key: encrypted.encCipherKey,
             payload: encrypted.payload,
-            lastKnownRevision: existing.revision,
+            lastKnownRevision: plaintext.revision ?? existing.revision,
             encryptedFor: account.id
         )
 
@@ -356,6 +360,7 @@ extension VaultSession {
         detail.name = "\(detail.name) - Clone"
         detail.attachments = []
         detail.login?.passkeys = []
+        detail.revision = nil
         detail.revisionDate = nil
         detail.creationDate = nil
         detail.deletedDate = nil

@@ -15,6 +15,7 @@ struct OpenVaultIOSApp: App {
         WindowGroup("OpenVault", id: "main") {
             IOSRootView(root: root)
                 .optionalLocale(root.settingsModel?.language.localeOverride)
+                .preferredColorScheme(root.settingsModel?.appearance.preferredColorScheme)
         }
         .commands {
             OpenVaultIOSCommands()

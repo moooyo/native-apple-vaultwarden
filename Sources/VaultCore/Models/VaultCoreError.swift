@@ -134,6 +134,9 @@ public enum VaultCoreError: Error, LocalizedError, Sendable, Equatable {
                 if lower.contains("invalid_username_or_password") || lower.contains("username or password is incorrect") {
                     return .invalidCredentials
                 }
+                if code == 400 && (lower.contains("outdated") || lower.contains("lastknownrevisiondate")) {
+                    return .conflict(message.isEmpty ? "Item was modified on another device. Sync and try again." : message)
+                }
             }
             if code == 404 {
                 return .itemNotFound

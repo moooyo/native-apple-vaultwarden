@@ -380,22 +380,29 @@ public actor VaultKeyring {
         }
     }
 
+    /// Decodes a passkey `credentialId` (UUID, Base64URL, or standard Base64) into raw bytes.
+    ///
+    /// UUID must be checked before Base64URL because every 36-character hyphenated UUID is also
+    /// syntactically valid unpadded Base64URL (length divisible by 4, charset `[0-9a-fA-F-]`).
+    public static func decodeCredentialIDBytes(_ raw: String) -> Data? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.count == 36, trimmed.contains("-"), let uuid = UUID(uuidString: trimmed) {
+            return withUnsafeBytes(of: uuid.uuid) { Data($0) }
+        }
+        if let b64url = Base64URL.decode(trimmed), !b64url.isEmpty {
+            return b64url
+        }
+        if let b64 = Data(base64Encoded: trimmed), !b64.isEmpty {
+            return b64
+        }
+        return nil
+    }
+
     /// Canonicalizes a passkey `credentialId` (UUID, standard Base64, or Base64URL) into
     /// unpadded Base64URL over its canonical raw bytes.
     public static func canonicalCredentialID(_ raw: String) -> String? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        let decodedBytes: Data?
-        if trimmed.count == 36, trimmed.contains("-"), let uuid = UUID(uuidString: trimmed) {
-            decodedBytes = withUnsafeBytes(of: uuid.uuid) { Data($0) }
-        } else if let b64url = Base64URL.decode(trimmed) {
-            decodedBytes = b64url
-        } else if let b64 = Data(base64Encoded: trimmed) {
-            decodedBytes = b64
-        } else {
-            decodedBytes = nil
-        }
-        guard let bytes = decodedBytes, !bytes.isEmpty else { return nil }
+        guard let bytes = decodeCredentialIDBytes(raw) else { return nil }
         return Base64URL.encode(bytes)
     }
 }

@@ -13,6 +13,7 @@ public struct CipherRecordInput: Sendable, Equatable {
     public let folderID: String?
     public let favorite: Bool
     public let reprompt: Int
+    public let revision: RevisionTimestamp?
     public let revisionDate: Date
     public let creationDate: Date?
     public let deletedDate: Date?
@@ -30,6 +31,7 @@ public struct CipherRecordInput: Sendable, Equatable {
         folderID: String? = nil,
         favorite: Bool = false,
         reprompt: Int = 0,
+        revision: RevisionTimestamp? = nil,
         revisionDate: Date,
         creationDate: Date? = nil,
         deletedDate: Date? = nil,
@@ -46,6 +48,7 @@ public struct CipherRecordInput: Sendable, Equatable {
         self.folderID = folderID
         self.favorite = favorite
         self.reprompt = reprompt
+        self.revision = revision
         self.revisionDate = revisionDate
         self.creationDate = creationDate
         self.deletedDate = deletedDate
@@ -66,6 +69,7 @@ public struct CipherRecordInput: Sendable, Equatable {
             folderID: response.folderId,
             favorite: response.favorite,
             reprompt: response.reprompt,
+            revision: response.revision,
             revisionDate: response.revisionDate,
             creationDate: response.creationDate,
             deletedDate: response.deletedDate,

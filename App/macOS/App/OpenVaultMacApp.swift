@@ -12,6 +12,8 @@ final class OpenVaultAppDelegate: NSObject, NSApplicationDelegate {
     weak var activityAdapter: MacSystemActivityAdapter?
     weak var globalHotKeyManager: MacGlobalHotKeyManager?
     var compositionRoot: MacCompositionRoot?
+    private var isTerminatingAsync = false
+    private var hasCompletedTerminationShutdown = false
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         _ = sender
@@ -19,18 +21,35 @@ final class OpenVaultAppDelegate: NSObject, NSApplicationDelegate {
         return false
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !hasCompletedTerminationShutdown, let compositionRoot else {
+            return .terminateNow
+        }
+        guard !isTerminatingAsync else {
+            return .terminateLater
+        }
+        isTerminatingAsync = true
+        Task { @MainActor [weak self] in
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    await compositionRoot.shutdownForTermination()
+                }
+                group.addTask {
+                    try? await Task.sleep(for: .milliseconds(1500))
+                }
+                _ = await group.next()
+                group.cancelAll()
+            }
+            self?.hasCompletedTerminationShutdown = true
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         clipboard?.clearIfOwned()
         activityAdapter?.stop()
         globalHotKeyManager?.unregister()
-
-        guard let compositionRoot else { return }
-        let semaphore = DispatchSemaphore(value: 0)
-        Task.detached(priority: .userInitiated) {
-            await compositionRoot.shutdownForTermination()
-            semaphore.signal()
-        }
-        _ = semaphore.wait(timeout: .now() + .milliseconds(800))
     }
 }
 
@@ -81,6 +100,7 @@ struct OpenVaultMacApp: App {
                     MacRootSceneView(appState: appState)
                         .environment(\.platformBridge, appState.platformBridge)
                         .optionalLocale(appState.localeOverride)
+                        .preferredColorScheme(appState.settingsModel.appearance.preferredColorScheme)
                 } else if let error = bootstrap.bootstrapError {
                     VStack(spacing: VaultTokens.Spacing.lg) {
                         OpenVaultAppIconTile(size: 64)
@@ -121,6 +141,7 @@ struct OpenVaultMacApp: App {
                 MacSettingsHostView(appState: appState)
                     .environment(\.platformBridge, appState.platformBridge)
                     .optionalLocale(appState.localeOverride)
+                    .preferredColorScheme(appState.settingsModel.appearance.preferredColorScheme)
             }
         }
 
@@ -129,6 +150,7 @@ struct OpenVaultMacApp: App {
                 MacMenuBarPopoverView(appState: appState)
                     .environment(\.platformBridge, appState.platformBridge)
                     .optionalLocale(appState.localeOverride)
+                    .preferredColorScheme(appState.settingsModel.appearance.preferredColorScheme)
             } else {
                 ProgressView("Starting OpenVault…")
                     .padding(VaultTokens.Spacing.lg)

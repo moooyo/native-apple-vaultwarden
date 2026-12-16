@@ -147,6 +147,7 @@ extension VaultKeyring {
             fields: plaintextFields,
             attachments: plaintextAttachments,
             passwordHistory: plaintextHistory,
+            revision: record.revision,
             revisionDate: record.revisionDate,
             creationDate: record.creationDate,
             deletedDate: record.deletedDate,

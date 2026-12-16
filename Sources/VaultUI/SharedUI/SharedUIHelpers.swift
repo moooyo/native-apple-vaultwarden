@@ -474,6 +474,16 @@ private struct VaultUndoBannerToastModifier: ViewModifier {
     }
 }
 
+public extension AppAppearance {
+    var preferredColorScheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+}
+
 public extension View {
     func optionalLocale(_ locale: Locale?) -> some View {
         modifier(OptionalLocaleModifier(locale: locale))

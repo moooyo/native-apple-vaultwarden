@@ -695,4 +695,72 @@ struct VaultSessionTests {
         let ticketBytes = try await sharedKeychain.getSecret(account: ConditionalPasskeyUpgradeTicketStore.ticketKey)
         #expect(ticketBytes == nil)
     }
+
+    @Test("Phase 0 regressions: stale-UI updateCipher detects revision conflict, HTTP 400 outdated maps to conflict, and draft password saves do not trigger pending banner")
+    func phase0ConflictAndDraftRegressions() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ov-session-phase0-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let server = try FakeVaultwardenServer(email: "phase0@example.com", password: "correct-horse-battery", accountID: "acct-phase0")
+        server.register()
+
+        let session = try makeSession(rootDir: root)
+        _ = try await session.signIn(
+            serverURL: "https://\(server.host)",
+            email: server.email,
+            masterPassword: server.password
+        )
+        let created = try await session.createCipher(PlaintextCipher(type: .login, name: "Original Name"))
+
+        // Open editor snapshot at revision R1
+        var staleDraft = try await session.cipherDetail(id: created.id)
+        #expect(staleDraft.revision != nil)
+
+        // Simulate another edit advancing the cipher to revision R2
+        var newer = staleDraft
+        newer.name = "Remote Edit Name"
+        _ = try await session.updateCipher(newer)
+
+        // Saving the stale draft from R1 must fail with .conflict rather than clobbering R2
+        staleDraft.name = "Stale Overwrite Attempt"
+        do {
+            _ = try await session.updateCipher(staleDraft)
+            Issue.record("Expected VaultCoreError.conflict for stale revision update")
+        } catch let error as VaultCoreError {
+            guard case .conflict = error else {
+                Issue.record("Expected .conflict, got \(error)")
+                return
+            }
+        }
+
+        // HTTP 400 outdated-revision server error must map to .conflict
+        let mapped400 = VaultCoreError.mapNetworkingError(
+            .httpStatus(400, message: "The client cipher is outdated (lastKnownRevisionDate mismatch).", retryAfter: nil)
+        )
+        guard case .conflict = mapped400 else {
+            Issue.record("Expected HTTP 400 outdated cipher error to map to .conflict, got \(mapped400)")
+            return
+        }
+
+        // Unconfirmed .draft password saves must NOT inflate pendingHandoffStatus()
+        guard let inbox = await session.eventInbox else {
+            Issue.record("Expected configured eventInbox")
+            return
+        }
+        let draftSave = StagedPasswordSave(
+            accountID: server.accountID,
+            sessionID: "draft-sess-1",
+            state: .draft,
+            title: "Draft Only",
+            serviceIdentifier: "draft.example",
+            username: "alice",
+            password: "DraftPassword!1"
+        )
+        try await inbox.append(.passwordSaved(draftSave))
+        let pending = await session.pendingHandoffStatus()
+        #expect(pending.passwordSaves == 0)
+        #expect(pending.totalPendingCount == 0)
+    }
 }

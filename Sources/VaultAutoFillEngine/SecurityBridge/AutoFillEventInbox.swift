@@ -330,7 +330,7 @@ public actor AutoFillEventInbox {
         let now = Date()
 
         try withAccountLock(accountID: event.accountID) {
-            var events = readEventsLocked(accountID: event.accountID, key: key, deleteIfCorrupt: true)
+            var events = try readEventsLocked(accountID: event.accountID, key: key, quarantineIfCorrupt: true)
             Self.pruneExpiredDrafts(&events, now: now)
 
             switch event {
@@ -392,7 +392,7 @@ public actor AutoFillEventInbox {
         guard !accountID.isEmpty else { return 0 }
         guard let key = try await loadExistingInboxKey() else { return 0 }
         return try withAccountLock(accountID: accountID) {
-            readEventsLocked(accountID: accountID, key: key, deleteIfCorrupt: false).count
+            try readEventsLocked(accountID: accountID, key: key, quarantineIfCorrupt: false).count
         }
     }
 
@@ -433,7 +433,7 @@ public actor AutoFillEventInbox {
         guard let key = try? await loadExistingInboxKey() else { return }
         let removeSet = Set(ids)
         _ = try? withAccountLock(accountID: accountID) {
-            var events = readEventsLocked(accountID: accountID, key: key, deleteIfCorrupt: true)
+            var events = try readEventsLocked(accountID: accountID, key: key, quarantineIfCorrupt: true)
             let before = events.count
             events.removeAll { removeSet.contains($0.id) }
             if events.count != before {
@@ -463,7 +463,7 @@ public actor AutoFillEventInbox {
 
         let now = Date()
         let events: [AutoFillInboxEvent] = try withAccountLock(accountID: accountID) {
-            var loaded = readEventsLocked(accountID: accountID, key: key, deleteIfCorrupt: allowMutations)
+            var loaded = try readEventsLocked(accountID: accountID, key: key, quarantineIfCorrupt: allowMutations)
             if allowMutations {
                 let before = loaded.count
                 Self.pruneExpiredDrafts(&loaded, now: now)
@@ -579,21 +579,30 @@ public actor AutoFillEventInbox {
     private func readEventsLocked(
         accountID: String,
         key: SymmetricKey,
-        deleteIfCorrupt: Bool
-    ) -> [AutoFillInboxEvent] {
+        quarantineIfCorrupt: Bool
+    ) throws -> [AutoFillInboxEvent] {
         let fileURL = Self.inboxFileURL(in: directoryURL, accountID: accountID)
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
             return []
         }
-        guard let raw = try? Data(contentsOf: fileURL),
-              raw.count >= Self.fileMagic.count + 28,
+        let raw: Data
+        do {
+            raw = try Data(contentsOf: fileURL)
+        } catch {
+            // Never destroy queued passkeys/passwords on transient filesystem or file-protection errors.
+            throw SecurityBridgeError.storageUnavailable
+        }
+        guard raw.count >= Self.fileMagic.count + 28,
               raw.prefix(Self.fileMagic.count) == Self.fileMagic,
               let box = try? AES.GCM.SealedBox(combined: raw.dropFirst(Self.fileMagic.count)),
               let plaintext = try? AES.GCM.open(box, using: key, authenticating: Self.makeAAD(accountID: accountID)),
               let payload = try? JSONDecoder().decode(InboxFilePayload.self, from: plaintext),
               payload.accountID == accountID else {
-            if deleteIfCorrupt {
-                try? FileManager.default.removeItem(at: fileURL)
+            if quarantineIfCorrupt {
+                let suffix = "\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(8))"
+                let quarantineURL = fileURL.deletingLastPathComponent()
+                    .appendingPathComponent("\(fileURL.lastPathComponent).corrupt-\(suffix)", isDirectory: false)
+                try? FileManager.default.moveItem(at: fileURL, to: quarantineURL)
             }
             return []
         }
