@@ -1,9 +1,12 @@
 import SwiftUI
+import VaultBase
 import VaultCore
-import VaultPrimitives
 
 /// Unified cross-platform just-in-time (JIT) single-item detail screen covering all 5 Bitwarden
 /// cipher types, live TOTP, passkeys, custom fields, attachments, and master-password reprompt.
+///
+/// All reprompt prompts funnel through `viewModel.store.runWithRepromptIfNeeded` so there is
+/// only a single reprompt sheet across the entire workspace.
 public struct ItemDetailScreen: View {
     @Environment(\.platformBridge) private var platformBridge
     @Environment(\.scenePhase) private var scenePhase
@@ -13,7 +16,6 @@ public struct ItemDetailScreen: View {
     @Environment(\.vaultToastCoordinator) private var toastCoordinator
 
     private let viewModel: ItemDetailViewModel
-    private let accountID: String
     private let cipherID: String
     private let clipboardLifetime: TimeInterval?
     private let folders: [FolderSummary]
@@ -27,43 +29,19 @@ public struct ItemDetailScreen: View {
     private let onToggleFavorite: (() -> Void)?
     private let onRestore: (() -> Void)?
     private let onDeletePermanently: (() -> Void)?
-    private let onCloned: ((CipherSummary) -> Void)?
+    private let onCloned: ((String) -> Void)?
     private let onPasskeyDeleted: (() -> Void)?
-
-    private enum PendingRepromptAction: Identifiable {
-        case unlockDetail, edit, cloneCipher
-        case reveal(SecretFieldKind), copy(SecretFieldKind)
-        case uploadAttachment(URL), downloadAttachment(PlaintextAttachment), deleteAttachment(PlaintextAttachment)
-        case deletePasskey(PlaintextPasskey)
-
-        var id: String {
-            switch self {
-            case .unlockDetail: "unlock"
-            case .edit: "edit"
-            case .cloneCipher: "clone"
-            case .reveal(let f): "reveal-\(f)"
-            case .copy(let f): "copy-\(f)"
-            case .uploadAttachment(let u): "up-\(u.absoluteString)"
-            case .downloadAttachment(let a): "dl-\(a.id)"
-            case .deleteAttachment(let a): "del-att-\(a.id)"
-            case .deletePasskey(let p): "del-pk-\(p.credentialID ?? "x")"
-            }
-        }
-    }
 
     @State private var showPasswordHistory = false
     @State private var showItemInfoPopover = false
-    @State private var isLoadingEditDraft = false
-    @State private var pendingRepromptAction: PendingRepromptAction?
-    @State private var stagedAttachmentUploadURL: URL?
+    @State private var isCloning = false
     @State private var attachmentPendingDeletion: PlaintextAttachment?
     @State private var passkeyPendingDeletion: PlaintextPasskey?
-    @State private var hoverRevealTasks: [SecretFieldKind: Task<Void, Never>] = [:]
     @State private var totpCopied = false
+    @State private var totpCopyTrigger = 0
 
     public init(
         viewModel: ItemDetailViewModel,
-        accountID: String,
         cipherID: String,
         clipboardLifetime: TimeInterval?,
         folders: [FolderSummary] = [],
@@ -77,11 +55,10 @@ public struct ItemDetailScreen: View {
         onToggleFavorite: (() -> Void)? = nil,
         onRestore: (() -> Void)? = nil,
         onDeletePermanently: (() -> Void)? = nil,
-        onCloned: ((CipherSummary) -> Void)? = nil,
+        onCloned: ((String) -> Void)? = nil,
         onPasskeyDeleted: (() -> Void)? = nil
     ) {
         self.viewModel = viewModel
-        self.accountID = accountID
         self.cipherID = cipherID
         self.clipboardLifetime = clipboardLifetime
         self.folders = folders
@@ -119,7 +96,7 @@ public struct ItemDetailScreen: View {
         .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
         .environment(\.vaultDetailResetToken, "\(cipherID):\(contextResetToken)")
         .toolbar { detailToolbar }
-        .task(id: "\(accountID):\(cipherID):\(reloadToken)") {
+        .task(id: "\(cipherID):\(reloadToken)") {
             clearTransientState()
             await viewModel.load(cipherID: cipherID)
             while !Task.isCancelled {
@@ -137,14 +114,14 @@ public struct ItemDetailScreen: View {
         }
         .onChange(of: editCommandTrigger) { _, _ in beginEditingFlow() }
         .onChange(of: infoCommandTrigger) { _, _ in showItemInfoPopover.toggle() }
-        .onChange(of: scenePhase) { _, phase in if phase != .active { viewModel.hideAllSecrets() } }
-        .onDisappear { clearTransientState() }
-        .sheet(item: $pendingRepromptAction) { action in
-            RepromptPasswordSheet(
-                onVerify: { pw in try await performRepromptAction(action, password: pw) },
-                onCancel: { clearPendingRepromptAction() }
-            )
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active {
+                viewModel.clearSecretsOnBackground()
+            } else if viewModel.cipher == nil && !viewModel.isLoading {
+                Task { await viewModel.load(cipherID: cipherID) }
+            }
         }
+        .onDisappear { clearTransientState() }
         .confirmationDialog(
             Text("Delete Attachment?", bundle: .module),
             isPresented: Binding(get: { attachmentPendingDeletion != nil }, set: { if !$0 { attachmentPendingDeletion = nil } }),
@@ -250,7 +227,18 @@ public struct ItemDetailScreen: View {
         } description: {
             Text("Confirm your master password to view this protected item.", bundle: .module)
         } actions: {
-            Button { pendingRepromptAction = .unlockDetail } label: {
+            Button {
+                let targetID = cipherID
+                viewModel.store.runWithRepromptIfNeeded(
+                    reprompt: 1,
+                    reason: VaultSharedStrings.localized("Confirm your master password to view this protected item.", locale: locale)
+                ) { pw in
+                    await viewModel.load(cipherID: targetID, repromptPassword: pw)
+                    if viewModel.cipher == nil {
+                        throw VaultCoreError.invalidCredentials
+                    }
+                }
+            } label: {
                 Text("Unlock Item", bundle: .module)
             }
             .buttonStyle(.borderedProminent)
@@ -561,10 +549,16 @@ public struct ItemDetailScreen: View {
             isRevealed: viewModel.isRevealed(field),
             requiresReprompt: viewModel.requiresReprompt,
             monospaced: true,
-            onCopyAsync: { await copySecretFieldAsync(field) },
-            onToggleReveal: { toggleReveal(field) },
-            onBeginHoverReveal: { beginHoverReveal(field) },
-            onEndHoverReveal: { endHoverReveal(field) }
+            onCopy: { copySecret(value) },
+            onToggleReveal: { viewModel.toggleReveal(field) },
+            onBeginHoverReveal: {
+                guard !viewModel.requiresReprompt else { return }
+                viewModel.reveal(field)
+            },
+            onEndHoverReveal: {
+                guard !viewModel.requiresReprompt else { return }
+                viewModel.hideSecret(field)
+            }
         )
     }
 
@@ -578,25 +572,23 @@ public struct ItemDetailScreen: View {
                     Text("Verification Code", bundle: .module)
                         .font(VaultTokens.Typography.caption)
                         .foregroundStyle(.secondary)
-                    Text(OTPRingMath.formattedCode(snapshot.code))
+                    Text(OTPRingMath.formattedCode(snapshot.code ?? "------"))
                         .font(VaultTokens.Typography.monospacedCode)
                         .monospacedDigit()
                         .foregroundStyle(OTPRingMath.isExpiring(secondsRemaining: remaining) ? .orange : .primary)
                 }
                 Spacer()
-                InlineCopyBadge(isPresented: $totpCopied, trigger: 0)
+                InlineCopyBadge(isPresented: $totpCopied, trigger: totpCopyTrigger)
                 OTPRingCountdown(secondsRemaining: remaining, period: period, size: 24)
             }
             .padding(.vertical, 6)
             .padding(.horizontal, 8)
             .contentShape(Rectangle())
             .onTapGesture {
-                copySecret(snapshot.code)
+                guard let code = snapshot.code else { return }
+                copySecret(code)
+                totpCopyTrigger &+= 1
                 totpCopied = true
-                Task {
-                    try? await Task.sleep(for: VaultMotion.copyBadgeDuration)
-                    totpCopied = false
-                }
             }
         }
     }
@@ -671,125 +663,48 @@ public struct ItemDetailScreen: View {
     // MARK: - Actions
 
     private func beginEditingFlow() {
-        guard !isLoadingEditDraft else { return }
-        if viewModel.requiresReprompt { pendingRepromptAction = .edit; return }
-        isLoadingEditDraft = true
+        if let cipher = viewModel.cipher {
+            onEdit(cipher)
+            return
+        }
         let targetID = cipherID
-        Task {
-            defer { isLoadingEditDraft = false }
-            do {
-                let draft = try await viewModel.loadEditDraft()
-                if viewModel.cipherID == targetID { onEdit(draft) }
-            } catch { showToast(error.localizedDescription) }
-        }
-    }
-
-    private func toggleReveal(_ field: SecretFieldKind) {
-        if viewModel.isRevealed(field) {
-            viewModel.toggleReveal(field)
-        } else if viewModel.requiresReprompt {
-            pendingRepromptAction = .reveal(field)
-        } else {
-            Task {
-                do { _ = try await viewModel.revealSecret(field) }
-                catch { showToast(error.localizedDescription) }
+        viewModel.store.runWithRepromptIfNeeded(
+            reprompt: viewModel.requiresReprompt ? 1 : 0,
+            reason: VaultSharedStrings.localized("Confirm your master password to edit this protected item.", locale: locale)
+        ) { pw in
+            await viewModel.load(cipherID: targetID, repromptPassword: pw)
+            if let loaded = viewModel.cipher, viewModel.cipherID == targetID {
+                onEdit(loaded)
             }
         }
-    }
-
-    private func beginHoverReveal(_ field: SecretFieldKind) {
-        guard !viewModel.requiresReprompt, !viewModel.isRevealed(field) else { return }
-        hoverRevealTasks[field]?.cancel()
-        hoverRevealTasks[field] = Task {
-            defer { hoverRevealTasks.removeValue(forKey: field) }
-            guard !Task.isCancelled else { return }
-            _ = try? await viewModel.revealSecret(field)
-        }
-    }
-
-    private func endHoverReveal(_ field: SecretFieldKind) {
-        guard !viewModel.requiresReprompt else { return }
-        hoverRevealTasks.removeValue(forKey: field)?.cancel()
-        viewModel.hideSecret(field)
-    }
-
-    private func copySecretFieldAsync(_ field: SecretFieldKind) async -> Bool {
-        if let cached = viewModel.revealedValues[field] { copySecret(cached); return true }
-        if viewModel.requiresReprompt { pendingRepromptAction = .copy(field); return false }
-        do {
-            guard let val = try await viewModel.fetchSecretForCopy(field), !val.isEmpty else { return false }
-            copySecret(val)
-            return true
-        } catch {
-            showToast(error.localizedDescription)
-            return false
-        }
-    }
-
-    private func performRepromptAction(_ action: PendingRepromptAction, password: String) async throws {
-        let targetID = cipherID
-        switch action {
-        case .unlockDetail:
-            await viewModel.load(cipherID: targetID, repromptPassword: password)
-            guard viewModel.cipher != nil else { throw VaultCoreError.invalidMasterPassword }
-        case .reveal(let f):
-            _ = try await viewModel.revealSecret(f, repromptPassword: password)
-        case .copy(let f):
-            if let v = try await viewModel.fetchSecretForCopy(f, repromptPassword: password), !v.isEmpty {
-                copySecret(v)
-                showToast(VaultSharedStrings.localized("Copied", locale: locale))
-            }
-        case .edit:
-            let draft = try await viewModel.loadEditDraft(repromptPassword: password)
-            if viewModel.cipherID == targetID { onEdit(draft) }
-        case .uploadAttachment(let url):
-            try await viewModel.uploadAttachment(fileURL: url, fileName: url.lastPathComponent, repromptPassword: password)
-            stagedAttachmentUploadURL = nil
-            platformBridge.cleanupStagedAttachmentFile(at: url)
-            showToast(VaultSharedStrings.localized("Attachment added", locale: locale))
-        case .downloadAttachment(let att):
-            let dl = try await viewModel.downloadAttachment(id: att.id, repromptPassword: password)
-            if try await platformBridge.saveExportFile(dl.data, suggestedName: dl.fileName) {
-                showToast(VaultSharedStrings.localized("Attachment saved", locale: locale))
-            }
-        case .deleteAttachment(let att):
-            try await viewModel.deleteAttachment(id: att.id, repromptPassword: password)
-            showToast(VaultSharedStrings.localized("Attachment deleted", locale: locale))
-        case .cloneCipher:
-            let cloned = try await viewModel.cloneCurrentCipher(repromptPassword: password)
-            showToast(VaultSharedStrings.localized("Item cloned", locale: locale))
-            onCloned?(cloned)
-        case .deletePasskey(let pk):
-            if let cid = pk.credentialID {
-                try await viewModel.deletePasskey(credentialID: cid, repromptPassword: password)
-                showToast(VaultSharedStrings.localized("Passkey removed", locale: locale))
-                onPasskeyDeleted?()
-            }
-        }
-        pendingRepromptAction = nil
     }
 
     private func beginCloneCipher() {
-        guard !viewModel.isCloning else { return }
-        if viewModel.requiresReprompt { pendingRepromptAction = .cloneCipher; return }
+        guard !isCloning else { return }
+        isCloning = true
         Task {
+            defer { isCloning = false }
             do {
                 let cloned = try await viewModel.cloneCurrentCipher()
                 showToast(VaultSharedStrings.localized("Item cloned", locale: locale))
-                onCloned?(cloned)
-            } catch { showToast(error.localizedDescription) }
+                if let clonedID = cloned.id {
+                    onCloned?(clonedID)
+                }
+            } catch {
+                showToast(error.localizedDescription)
+            }
         }
     }
 
     private func beginDeletePasskey(_ pk: PlaintextPasskey) {
         guard !viewModel.isDeletingPasskey, let cid = pk.credentialID, !cid.isEmpty else { return }
-        if viewModel.requiresReprompt { pendingRepromptAction = .deletePasskey(pk); return }
         Task {
             do {
                 try await viewModel.deletePasskey(credentialID: cid)
-                showToast(VaultSharedStrings.localized("Passkey removed", locale: locale))
                 onPasskeyDeleted?()
-            } catch { showToast(error.localizedDescription) }
+            } catch {
+                showToast(error.localizedDescription)
+            }
         }
     }
 
@@ -798,54 +713,40 @@ public struct ItemDetailScreen: View {
         Task {
             do {
                 guard let url = try await platformBridge.pickAttachmentFileURL() else { return }
-                if viewModel.requiresReprompt {
-                    stagedAttachmentUploadURL = url
-                    pendingRepromptAction = .uploadAttachment(url)
-                    return
-                }
                 defer { platformBridge.cleanupStagedAttachmentFile(at: url) }
                 try await viewModel.uploadAttachment(fileURL: url, fileName: url.lastPathComponent)
-                showToast(VaultSharedStrings.localized("Attachment added", locale: locale))
-            } catch { showToast(error.localizedDescription) }
+            } catch {
+                showToast(error.localizedDescription)
+            }
         }
     }
 
     private func beginDownloadAttachment(_ att: PlaintextAttachment) {
         guard viewModel.activeAttachmentID == nil else { return }
-        if viewModel.requiresReprompt { pendingRepromptAction = .downloadAttachment(att); return }
         Task {
             do {
                 let dl = try await viewModel.downloadAttachment(id: att.id)
                 if try await platformBridge.saveExportFile(dl.data, suggestedName: dl.fileName) {
                     showToast(VaultSharedStrings.localized("Attachment saved", locale: locale))
                 }
-            } catch { showToast(error.localizedDescription) }
+            } catch {
+                showToast(error.localizedDescription)
+            }
         }
     }
 
     private func beginDeleteAttachment(_ att: PlaintextAttachment) {
         guard viewModel.activeAttachmentID == nil else { return }
-        if viewModel.requiresReprompt { pendingRepromptAction = .deleteAttachment(att); return }
         Task {
             do {
                 try await viewModel.deleteAttachment(id: att.id)
-                showToast(VaultSharedStrings.localized("Attachment deleted", locale: locale))
-            } catch { showToast(error.localizedDescription) }
+            } catch {
+                showToast(error.localizedDescription)
+            }
         }
-    }
-
-    private func clearPendingRepromptAction() {
-        if let url = stagedAttachmentUploadURL {
-            stagedAttachmentUploadURL = nil
-            platformBridge.cleanupStagedAttachmentFile(at: url)
-        }
-        pendingRepromptAction = nil
     }
 
     private func clearTransientState() {
-        for task in hoverRevealTasks.values { task.cancel() }
-        hoverRevealTasks.removeAll()
-        clearPendingRepromptAction()
         showPasswordHistory = false
         showItemInfoPopover = false
     }
@@ -856,7 +757,10 @@ public struct ItemDetailScreen: View {
     }
 
     private func showToast(_ message: String) {
-        toastCoordinator?.show(message: message, duration: VaultMotion.resultToastDuration)
+        (toastCoordinator ?? viewModel.store.toastCoordinator).show(
+            message: message,
+            duration: VaultMotion.resultToastDuration
+        )
     }
 
     private func normalizedURL(from raw: String) -> URL? {

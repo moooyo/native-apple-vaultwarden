@@ -1,8 +1,8 @@
 import SwiftUI
 import UIKit
 import UIKit.UIGestureRecognizerSubclass
+import VaultBase
 import VaultCore
-import VaultPrimitives
 import VaultUI
 
 // MARK: - App Entry Point
@@ -14,8 +14,8 @@ struct OpenVaultIOSApp: App {
     var body: some Scene {
         WindowGroup("OpenVault", id: "main") {
             IOSRootView(root: root)
-                .optionalLocale(root.settingsModel?.language.localeOverride)
-                .preferredColorScheme(root.settingsModel?.appearance.preferredColorScheme)
+                .optionalLocale(root.store?.optionalLocaleOverride)
+                .preferredColorScheme(root.store?.colorSchemeOverride)
         }
         .commands {
             OpenVaultIOSCommands()
@@ -153,16 +153,16 @@ private struct IOSRootView: View {
             .accessibilityHidden(showPrivacyShield)
             .background(IOSWindowPrivacyShieldOverlay(isVisible: showPrivacyShield).allowsHitTesting(false))
             .background(IOSWindowActivityObserver { root.recordUserActivity() }.allowsHitTesting(false))
-        .environment(\.platformBridge, platformBridge)
-        .onAppear { screenCaptureMonitor.refresh() }
-        .onChange(of: scenePhase, initial: true) { _, newPhase in
-            if newPhase == .active { screenCaptureMonitor.refresh() }
-            root.updateScenePhase(newPhase, for: sceneID)
-        }
-        .onDisappear {
-            platformBridge.cancelPendingDocumentOperations()
-            root.removeScene(sceneID)
-        }
+            .environment(\.platformBridge, platformBridge)
+            .onAppear { screenCaptureMonitor.refresh() }
+            .onChange(of: scenePhase, initial: true) { _, newPhase in
+                if newPhase == .active { screenCaptureMonitor.refresh() }
+                root.updateScenePhase(newPhase, for: sceneID)
+            }
+            .onDisappear {
+                platformBridge.cancelPendingDocumentOperations()
+                root.removeScene(sceneID)
+            }
     }
 
     @ViewBuilder
@@ -185,17 +185,17 @@ private struct IOSRootView: View {
             .padding(VaultTokens.Spacing.xl)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
-        } else if let session = root.session,
+        } else if let engine = root.engine,
                   let store = root.store,
-                  let settingsModel = root.settingsModel,
-                  let generatorModel = root.generatorModel {
+                  let generatorModel = root.generatorModel,
+                  let loginModel = root.loginModel {
             IOSSessionRouterView(
                 root: root,
-                session: session,
+                engine: engine,
                 store: store,
                 scenePlatformBridge: platformBridge,
-                settingsModel: settingsModel,
-                generatorModel: generatorModel
+                generatorModel: generatorModel,
+                loginModel: loginModel
             )
         } else {
             loadingView
@@ -216,11 +216,11 @@ private struct IOSRootView: View {
 
 private struct IOSSessionRouterView: View {
     let root: IOSCompositionRoot
-    let session: VaultSession
+    let engine: VaultEngine
     let store: VaultStore
     let scenePlatformBridge: IOSPlatformBridge
-    let settingsModel: SettingsViewModel
     let generatorModel: GeneratorViewModel
+    let loginModel: LoginViewModel
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -229,18 +229,10 @@ private struct IOSSessionRouterView: View {
     var body: some View {
         ZStack {
             switch store.phase {
-            case .loading:
-                VStack(spacing: VaultTokens.Spacing.lg) {
-                    OpenVaultAppIconTile(size: 72)
-                    ProgressView().accessibilityLabel("Loading OpenVault")
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
-
             case .signedOut:
                 ZStack {
                     VaultTokens.Colors.groupedBackground.ignoresSafeArea()
-                    IOSLoginHostView(session: session) {
+                    LoginScreen(viewModel: loginModel) {
                         root.recordUserActivity()
                         Task { await store.refreshAll() }
                     }
@@ -254,14 +246,14 @@ private struct IOSSessionRouterView: View {
                 }
 
             case .locked(let account):
-                IOSUnlockHostView(
-                    session: session,
+                UnlockScreen(
+                    store: store,
                     account: account,
                     isBiometricAutoTriggerPaused: !root.foregroundReady,
-                    onSignOut: { Task { await store.signOut(accountID: account.id) } }
+                    onSignOut: { Task { await store.signOut() } }
                 )
                 .safeAreaInset(edge: .bottom) {
-                    if let message = root.pendingAutoFillPromptMessage {
+                    if let message = root.pendingHeadlessPromptMessage {
                         Label(message, systemImage: "tray.and.arrow.down")
                             .font(.callout)
                             .multilineTextAlignment(.center)
@@ -275,18 +267,17 @@ private struct IOSSessionRouterView: View {
             case .unlocked(let account):
                 IOSUnlockedWorkspace(
                     root: root,
-                    session: session,
+                    engine: engine,
                     store: store,
                     platformBridge: scenePlatformBridge,
                     account: account,
-                    settingsModel: settingsModel,
                     generatorModel: generatorModel
                 )
                 .id(store.contentGeneration)
                 .zIndex(1)
             }
         }
-        .animation(VaultMotion.unlockExit(reduceMotion: reduceMotion), value: store.phase.isUnlocked)
+        .animation(VaultMotion.unlockExit(reduceMotion: reduceMotion), value: store.isUnlocked)
         .onChange(of: store.phase) { oldPhase, newPhase in
             if case (.unlocked(let oldAccount), .unlocked(let newAccount)) = (oldPhase, newPhase),
                oldAccount.id == newAccount.id {
@@ -298,14 +289,11 @@ private struct IOSSessionRouterView: View {
             case .unlocked(let unlockedAccount):
                 root.recordUserActivity(force: true)
                 Task {
-                    await settingsModel.loadStatus(for: unlockedAccount)
-                    _ = await store.drainAutoFillHandoffs()
-                    if unlockedAccount.lastSyncedAt == nil {
-                        _ = await store.syncIfNeeded(forceFullSync: false)
+                    _ = await store.drainHeadlessEvents()
+                    if unlockedAccount.lastSyncDate == nil {
+                        _ = await store.sync(forceFullSync: false)
                     }
                 }
-            case .loading:
-                break
             }
         }
         .onChange(of: store.contentGeneration) { _, _ in
@@ -315,12 +303,12 @@ private struct IOSSessionRouterView: View {
     }
 
     private var signedOutSettingsSheet: some View {
-        @Bindable var settings = settingsModel
+        @Bindable var login = loginModel
         return NavigationStack {
             Form {
                 CustomServerEndpointsSection(
-                    identityURL: $settings.customIdentityURL,
-                    apiURL: $settings.customAPIURL
+                    identityURL: $login.customIdentityURL,
+                    apiURL: $login.customAPIURL
                 )
             }
             .formStyle(.grouped)
@@ -335,49 +323,8 @@ private struct IOSSessionRouterView: View {
     }
 }
 
-private struct IOSLoginHostView: View {
-    @State private var viewModel: LoginViewModel
-    let onAuthenticated: () -> Void
-
-    init(session: VaultSession, onAuthenticated: @escaping () -> Void) {
-        _viewModel = State(initialValue: LoginViewModel(session: session))
-        self.onAuthenticated = onAuthenticated
-    }
-
-    var body: some View {
-        LoginScreen(viewModel: viewModel, onAuthenticated: onAuthenticated)
-    }
-}
-
-private struct IOSUnlockHostView: View {
-    @State private var viewModel: UnlockViewModel
-    let isBiometricAutoTriggerPaused: Bool
-    let onSignOut: () -> Void
-
-    init(
-        session: VaultSession,
-        account: AccountInfo,
-        isBiometricAutoTriggerPaused: Bool = false,
-        onSignOut: @escaping () -> Void
-    ) {
-        _viewModel = State(initialValue: UnlockViewModel(session: session, account: account))
-        self.isBiometricAutoTriggerPaused = isBiometricAutoTriggerPaused
-        self.onSignOut = onSignOut
-    }
-
-    var body: some View {
-        UnlockScreen(
-            viewModel: viewModel,
-            isBiometricAutoTriggerPaused: isBiometricAutoTriggerPaused,
-            onSignOut: onSignOut
-        )
-    }
-}
-
 // MARK: - Non-Interfering Window Touch & Key Activity Monitor
 
-/// Installs a non-interfering `UITapGestureRecognizer` subclass on the hosting `UIWindow` so
-/// touches and external keyboard presses anywhere in the window reset the foreground auto-lock timer.
 private struct IOSWindowActivityObserver: UIViewRepresentable {
     let onActivity: @MainActor () -> Void
 
@@ -440,21 +387,22 @@ private struct IOSWindowActivityObserver: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(onActivity: onActivity) }
 
     func makeUIView(context: Context) -> WindowAnchorView {
-        let view = WindowAnchorView()
-        view.backgroundColor = .clear
+        let view = WindowAnchorView(frame: .zero)
         view.isUserInteractionEnabled = false
-        view.onWindowChanged = { [weak coordinator = context.coordinator] in coordinator?.attach(to: $0) }
+        view.backgroundColor = .clear
+        let coordinator = context.coordinator
+        view.onWindowChanged = { [weak coordinator] window in
+            MainActor.assumeIsolated { coordinator?.attach(to: window) }
+        }
         return view
     }
 
     func updateUIView(_ uiView: WindowAnchorView, context: Context) {
         context.coordinator.onActivity = onActivity
-        uiView.onWindowChanged = { [weak coordinator = context.coordinator] in coordinator?.attach(to: $0) }
         context.coordinator.attach(to: uiView.window)
     }
 
     static func dismantleUIView(_ uiView: WindowAnchorView, coordinator: Coordinator) {
-        uiView.onWindowChanged = nil
         coordinator.detach()
     }
 }

@@ -1,6 +1,6 @@
 import SwiftUI
+import VaultBase
 import VaultCore
-import VaultPrimitives
 import VaultUI
 
 // MARK: - Detail & Editor Host Wrappers
@@ -20,7 +20,6 @@ struct IOSDismissibleDetailWrapper<Content: View>: View {
 
 struct IOSItemDetailHost: View {
     @State private var viewModel: ItemDetailViewModel
-    let accountID: String
     let cipherID: String
     let clipboardLifetime: TimeInterval?
     let folders: [FolderSummary]
@@ -32,14 +31,11 @@ struct IOSItemDetailHost: View {
     let onToggleFavorite: (() -> Void)?
     let onRestore: (() -> Void)?
     let onDeletePermanently: (() -> Void)?
-    let onCloned: ((CipherSummary) -> Void)?
+    let onCloned: ((String) -> Void)?
     let onPasskeyDeleted: (() -> Void)?
-
-    @Environment(\.scenePhase) private var scenePhase
 
     init(
         store: VaultStore,
-        accountID: String,
         cipherID: String,
         clipboardLifetime: TimeInterval?,
         folders: [FolderSummary],
@@ -51,11 +47,10 @@ struct IOSItemDetailHost: View {
         onToggleFavorite: (() -> Void)?,
         onRestore: (() -> Void)? = nil,
         onDeletePermanently: (() -> Void)? = nil,
-        onCloned: ((CipherSummary) -> Void)? = nil,
+        onCloned: ((String) -> Void)? = nil,
         onPasskeyDeleted: (() -> Void)? = nil
     ) {
         _viewModel = State(initialValue: ItemDetailViewModel(store: store))
-        self.accountID = accountID
         self.cipherID = cipherID
         self.clipboardLifetime = clipboardLifetime
         self.folders = folders
@@ -74,13 +69,12 @@ struct IOSItemDetailHost: View {
     var body: some View {
         ItemDetailScreen(
             viewModel: viewModel,
-            accountID: accountID,
             cipherID: cipherID,
             clipboardLifetime: clipboardLifetime,
             folders: folders,
             reloadToken: reloadToken,
             editCommandTrigger: editCommandTrigger,
-            onEdit: { onEdit($0, viewModel.consumePendingEditRepromptPassword()) },
+            onEdit: { onEdit($0, viewModel.currentVerifiedRepromptPassword()) },
             onTrash: onTrash,
             onArchive: onArchive,
             onToggleFavorite: onToggleFavorite,
@@ -89,34 +83,28 @@ struct IOSItemDetailHost: View {
             onCloned: onCloned,
             onPasskeyDeleted: onPasskeyDeleted
         )
-        .onChange(of: scenePhase) { _, newPhase in
-            if newPhase != .active { viewModel.hideAllSecrets() }
-        }
     }
 }
 
 struct IOSItemEditHost: View {
     @State private var viewModel: ItemEditViewModel
-    let accountID: String
     let folders: [FolderSummary]
-    let onSaved: (CipherSummary) -> Void
+    let onSaved: (PlaintextCipher) -> Void
     let onCancel: () -> Void
 
     init(
-        session: VaultSession,
-        accountID: String,
+        store: VaultStore,
         folders: [FolderSummary],
         presentation: IOSEditPresentation,
-        onSaved: @escaping (CipherSummary) -> Void,
+        onSaved: @escaping (PlaintextCipher) -> Void,
         onCancel: @escaping () -> Void
     ) {
         switch presentation {
         case .create(let type, let folderID):
-            _viewModel = State(initialValue: ItemEditViewModel(session: session, type: type, folderID: folderID))
+            _viewModel = State(initialValue: ItemEditViewModel(store: store, type: type, folderID: folderID))
         case .edit(let cipher, let repromptPassword):
-            _viewModel = State(initialValue: ItemEditViewModel(session: session, existing: cipher, repromptPassword: repromptPassword))
+            _viewModel = State(initialValue: ItemEditViewModel(store: store, existing: cipher, repromptPassword: repromptPassword))
         }
-        self.accountID = accountID
         self.folders = folders
         self.onSaved = onSaved
         self.onCancel = onCancel
@@ -125,11 +113,10 @@ struct IOSItemEditHost: View {
     var body: some View {
         ItemEditSheet(
             viewModel: viewModel,
-            accountID: accountID,
             folders: folders,
-            onSaved: { summary in
+            onSaved: { saved in
                 viewModel.clear()
-                onSaved(summary)
+                onSaved(saved)
             },
             onCancel: {
                 viewModel.clear()
@@ -140,42 +127,23 @@ struct IOSItemEditHost: View {
     }
 }
 
-// MARK: - Shared Row Actions & Password Copy Helper
+// MARK: - Shared Row Actions & Settings Gear Button
 
-@MainActor
-enum IOSVaultRowHelper {
-    static func copyPassword(
-        summary: CipherSummary,
-        session: VaultSession,
-        platformBridge: any PlatformBridge,
-        clipboardLifetime: TimeInterval?,
-        commandCoordinator: WorkspaceCommandCoordinator,
-        toastCoordinator: VaultToastCoordinator?,
-        locale: Locale
-    ) {
-        let toast = IOSLocalized.text("Copied password", locale: locale)
-        if summary.reprompt != 0 {
-            commandCoordinator.pendingRepromptAction = .copySecret(
-                cipherID: summary.id,
-                field: .password,
-                toastMessage: toast
-            )
-            return
+struct IOSSettingsGearButton: View {
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "gearshape")
         }
-        Task {
-            if let detail = try? await session.cipherDetail(id: summary.id),
-               let password = detail.login?.password, !password.isEmpty {
-                platformBridge.copySecret(password, lifetime: clipboardLifetime)
-                await session.recordItemUse(id: summary.id)
-                toastCoordinator?.show(message: toast)
-            }
-        }
+        .accessibilityLabel("Settings")
+        .accessibilityIdentifier("settings-gear-button")
     }
 }
 
 extension View {
     func iosVaultRowActions(
-        summary: CipherSummary,
+        item: VaultItemIndex,
         enabled: Bool = true,
         onCopyPassword: @escaping () -> Void,
         onTrash: @escaping () -> Void,
@@ -183,7 +151,7 @@ extension View {
     ) -> some View {
         self
             .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                if enabled, summary.type == .login {
+                if enabled, item.type == .login {
                     Button(action: onCopyPassword) {
                         Label("Copy Password", systemImage: "key.fill")
                     }
@@ -203,7 +171,7 @@ extension View {
             }
             .contextMenu {
                 if enabled {
-                    if summary.type == .login {
+                    if item.type == .login {
                         Button(action: onCopyPassword) {
                             Label("Copy Password", systemImage: "key.fill")
                         }
@@ -222,7 +190,10 @@ extension View {
 // MARK: - Type Filter Strip (Native OS 26 Liquid Glass Pills)
 
 struct IOSTypeFilterStrip: View {
-    let vaultListModel: VaultListViewModel
+    let store: VaultStore
+    @Binding var typeFilter: CipherType?
+    @Binding var onlyFavorites: Bool
+    var onResetFolder: (() -> Void)? = nil
     let onChipChanged: () -> Void
 
     private static let filterTypes: [CipherType] = [.login, .card, .identity, .secureNote, .sshKey]
@@ -233,56 +204,36 @@ struct IOSTypeFilterStrip: View {
                 HStack(spacing: VaultTokens.Spacing.sm) {
                     chip(
                         title: "All",
-                        count: vaultListModel.activeCount,
+                        count: store.activeCount(),
                         systemImage: "square.grid.2x2.fill",
-                        isSelected: vaultListModel.typeFilter == nil
-                            && !vaultListModel.onlyFavorites
-                            && !vaultListModel.onlyWithTOTP
-                            && vaultListModel.folderFilter == nil
-                            && !vaultListModel.unfiledOnly
+                        isSelected: typeFilter == nil && !onlyFavorites && store.folderFilter == .all
                     ) {
-                        vaultListModel.typeFilter = nil
-                        vaultListModel.folderFilter = nil
-                        vaultListModel.unfiledOnly = false
-                        vaultListModel.onlyFavorites = false
-                        vaultListModel.onlyWithTOTP = false
+                        typeFilter = nil
+                        onlyFavorites = false
+                        onResetFolder?()
                         onChipChanged()
                     }
 
                     chip(
                         title: "Pinned",
-                        count: vaultListModel.favoritesCount,
+                        count: store.activeCount(favoritesOnly: true),
                         systemImage: "star.fill",
-                        isSelected: vaultListModel.onlyFavorites
+                        isSelected: onlyFavorites
                     ) {
-                        vaultListModel.typeFilter = nil
-                        vaultListModel.onlyFavorites.toggle()
-                        vaultListModel.onlyWithTOTP = false
-                        onChipChanged()
-                    }
-
-                    chip(
-                        title: "Codes",
-                        count: vaultListModel.totpCount,
-                        systemImage: "timer",
-                        isSelected: vaultListModel.onlyWithTOTP
-                    ) {
-                        vaultListModel.typeFilter = nil
-                        vaultListModel.onlyFavorites = false
-                        vaultListModel.onlyWithTOTP.toggle()
+                        typeFilter = nil
+                        onlyFavorites.toggle()
                         onChipChanged()
                     }
 
                     ForEach(Self.filterTypes, id: \.self) { cipherType in
                         chip(
                             title: cipherType.pluralLocalizationKey,
-                            count: vaultListModel.count(for: cipherType),
+                            count: store.activeCount(for: cipherType),
                             systemImage: cipherType.symbolName,
-                            isSelected: vaultListModel.typeFilter == cipherType
+                            isSelected: typeFilter == cipherType
                         ) {
-                            vaultListModel.typeFilter = (vaultListModel.typeFilter == cipherType) ? nil : cipherType
-                            vaultListModel.onlyFavorites = false
-                            vaultListModel.onlyWithTOTP = false
+                            typeFilter = (typeFilter == cipherType) ? nil : cipherType
+                            onlyFavorites = false
                             onChipChanged()
                         }
                     }
@@ -318,11 +269,13 @@ struct IOSTypeFilterStrip: View {
         if isSelected {
             Button(action: action) { label }
                 .buttonStyle(.glassProminent)
+                .buttonBorderShape(.capsule)
                 .controlSize(.small)
                 .accessibilityAddTraits(.isSelected)
         } else {
             Button(action: action) { label }
                 .buttonStyle(.glass)
+                .buttonBorderShape(.capsule)
                 .controlSize(.small)
         }
     }

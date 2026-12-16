@@ -1,7 +1,7 @@
 import Foundation
 import Observation
+import VaultBase
 import VaultCore
-import VaultPrimitives
 
 /// Generator workspace mode.
 public enum GeneratorMode: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
@@ -61,17 +61,17 @@ public final class GeneratorViewModel {
     public private(set) var isLoadingHistory: Bool = false
     public var errorMessage: String?
 
-    @ObservationIgnored private let session: VaultSession?
+    @ObservationIgnored private let engine: VaultEngine?
     @ObservationIgnored private let random: any RandomSource
     @ObservationIgnored private var lastPlusTag: String?
     @ObservationIgnored private var lastCatchAllLocalPart: String?
     @ObservationIgnored private var requestID: UInt64 = 0
 
     public init(
-        session: VaultSession? = nil,
+        engine: VaultEngine? = nil,
         random: any RandomSource = SystemRandomSource()
     ) {
-        self.session = session
+        self.engine = engine
         self.random = random
     }
 
@@ -217,15 +217,14 @@ public final class GeneratorViewModel {
         }
     }
 
-    /// Loads local generator history for the active unlocked account.
     public func loadHistory() async {
-        guard let session else { return }
+        guard let engine else { return }
         requestID &+= 1
         let currentRequestID = requestID
         isLoadingHistory = true
         errorMessage = nil
         do {
-            let loaded = try await session.generatorHistory()
+            let loaded = try await engine.generatorHistory()
             guard currentRequestID == requestID else { return }
             history = loaded
             isLoadingHistory = false
@@ -242,12 +241,12 @@ public final class GeneratorViewModel {
     }
 
     public func recordSecret(_ value: String) async {
-        guard let session, !value.isEmpty else { return }
+        guard let engine, !value.isEmpty else { return }
         requestID &+= 1
         let currentRequestID = requestID
         errorMessage = nil
         do {
-            let loaded = try await session.recordGeneratedPassword(value)
+            let loaded = try await engine.recordGeneratedPassword(value)
             guard currentRequestID == requestID else { return }
             history = loaded
         } catch {
@@ -259,13 +258,13 @@ public final class GeneratorViewModel {
     public func clearHistory() async {
         requestID &+= 1
         let currentRequestID = requestID
-        guard let session else {
+        guard let engine else {
             history = []
             return
         }
         errorMessage = nil
         do {
-            try await session.clearGeneratorHistory()
+            try await engine.clearGeneratorHistory()
             guard currentRequestID == requestID else { return }
             history = []
         } catch {

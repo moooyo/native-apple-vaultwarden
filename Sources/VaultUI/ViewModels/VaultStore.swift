@@ -1,371 +1,734 @@
 import Foundation
 import Observation
+import SwiftUI
+import VaultBase
 import VaultCore
-import VaultPrimitives
 
-/// Feedback surfaced after manually draining staged AutoFill handoff events.
-public enum AutoFillHandoffFeedback: Sendable, Equatable {
-    case imported(count: Int)
-    case nonePending
-    case failed(String)
-}
+// MARK: - Vault Filter, Sort & Alert Models
 
-/// High-level UI lifecycle phase derived from `VaultStore`.
-public enum SessionPhase: Equatable, Sendable {
-    case loading
-    case signedOut
-    case locked(AccountInfo)
-    case unlocked(AccountInfo)
+public enum VaultSortOrder: String, Sendable, Equatable, Hashable, CaseIterable, Identifiable {
+    case nameAscending
+    case nameDescending
+    case modifiedDescending
+    case createdDescending
 
-    public var isUnlocked: Bool {
-        if case .unlocked = self { return true }
-        return false
-    }
+    public var id: String { rawValue }
 
-    public var account: AccountInfo? {
+    public var titleKey: LocalizedStringKey {
         switch self {
-        case .locked(let account), .unlocked(let account):
-            return account
-        case .loading, .signedOut:
-            return nil
+        case .nameAscending: return "Name (A–Z)"
+        case .nameDescending: return "Name (Z–A)"
+        case .modifiedDescending: return "Recently Modified"
+        case .createdDescending: return "Recently Created"
         }
     }
 }
 
-/// Central `@MainActor @Observable` state store backed directly by the single-active `VaultSession`.
+public enum VaultFolderFilter: Hashable, Sendable {
+    case all
+    case unfiled
+    case folder(String)
+}
+
+public struct PendingReprompt: Identifiable, @unchecked Sendable {
+    public let id = UUID()
+    public let reason: String
+    public let action: @MainActor (String) async throws -> Void
+
+    public init(reason: String, action: @escaping @MainActor (String) async throws -> Void) {
+        self.reason = reason
+        self.action = action
+    }
+}
+
+public enum VaultWorkspaceDialog: Identifiable, Equatable {
+    case createFolder
+    case renameFolder(FolderSummary)
+    case deleteFolder(FolderSummary)
+    case permanentDelete(VaultItemIndex)
+    case bulkPermanentDelete([VaultItemIndex])
+    case emptyTrash(count: Int)
+
+    public var id: String {
+        switch self {
+        case .createFolder: return "createFolder"
+        case .renameFolder(let f): return "renameFolder-\(f.id)"
+        case .deleteFolder(let f): return "deleteFolder-\(f.id)"
+        case .permanentDelete(let item): return "permDel-\(item.id)"
+        case .bulkPermanentDelete(let items): return "bulkDel-\(items.count)"
+        case .emptyTrash(let c): return "emptyTrash-\(c)"
+        }
+    }
+}
+
+// MARK: - True Store-First Single Source of Truth
+
+/// Authoritative `@MainActor @Observable` store for OpenVault V9.
 ///
-/// Single event-driven source of truth for accounts, lifecycle phase, unlock state, policy,
-/// personal vault summaries, folders, synchronous in-memory search/filter projections,
-/// sync diagnostics, and macOS SSH agent status.
+/// Owns session phase, vault projections, search/filter/sort/selection, ALL vault & folder CRUD,
+/// settings/policy, unified Copy+Toast, unified Error reporting, and the single Master Password
+/// Reprompt pipeline across macOS and iOS.
 @MainActor
 @Observable
 public final class VaultStore {
-    public let session: VaultSession
+    public enum Phase: Equatable, Sendable {
+        case signedOut
+        case locked(AccountInfo)
+        case unlocked(AccountInfo)
+    }
 
-    public private(set) var activeAccount: AccountInfo?
+    public let engine: VaultEngine
+    public let toastCoordinator = VaultToastCoordinator()
+
+    // MARK: - Session & Policy State
+
+    public private(set) var phase: Phase = .signedOut
+    public private(set) var contentGeneration: UInt64 = 0
     public private(set) var policy: CorePolicySnapshot = CorePolicySnapshot()
-    public private(set) var allSummaries: [CipherSummary] = []
-    public private(set) var folders: [FolderSummary] = []
+    public private(set) var syncStatus: SyncStatus = SyncStatus()
     public private(set) var sshAgentStatus: SSHAgentStatus = SSHAgentStatus()
-    public private(set) var syncStatus: SyncStatusReport = SyncStatusReport(accountID: "")
-    public private(set) var pendingOutboxCount: Int = 0
-    public private(set) var isBootstrapping: Bool = false
+    public private(set) var biometricAvailable: Bool = false
     public private(set) var isSyncing: Bool = false
-    public private(set) var isDrainingAutoFill: Bool = false
-    public private(set) var lastSyncOutcome: SyncOutcome?
-    public private(set) var lastHandoffOutcome: AutoFillHandoffFeedback?
-    public var syncErrorMessage: String?
+    public private(set) var isMutating: Bool = false
+    public var localeOverride: String {
+        didSet {
+            OpenVaultConstants.Preference.defaults.set(localeOverride, forKey: OpenVaultConstants.Preference.localeOverride)
+        }
+    }
+
+    // MARK: - Vault Projections
+
+    public private(set) var allItems: [VaultItemIndex] = []
+    public private(set) var folders: [FolderSummary] = []
     public private(set) var vaultRevision: UInt64 = 0
-    public private(set) var contentGeneration: UUID = UUID()
+
+    // MARK: - Unified Filter, Sort & Single-Invariant Selection
+
+    public var scope: VaultScope = .active
+    public var typeFilter: CipherType? = nil
+    public var folderFilter: VaultFolderFilter = .all
+    public var favoritesOnly: Bool = false
+    public var searchQuery: String = ""
+    public var sortOrder: VaultSortOrder = .nameAscending
+
+    /// Single source of truth for selection (eliminates single vs multi-select drift).
+    public var selectedCipherIDs: Set<String> = []
+    public var selectedCipherID: String? {
+        get { selectedCipherIDs.count == 1 ? selectedCipherIDs.first : nil }
+        set {
+            if let id = newValue {
+                selectedCipherIDs = [id]
+            } else {
+                selectedCipherIDs.removeAll()
+            }
+        }
+    }
+
+    // MARK: - Unified Dialogs, Reprompt & Error Presentation
+
+    public var activeDialog: VaultWorkspaceDialog?
+    public var folderNameDraft: String = ""
+    public var pendingReprompt: PendingReprompt?
     public var errorMessage: String?
 
-    public var pendingAutoFillStatus: PendingAutoFillHandoffStatus { syncStatus.pendingHandoffs }
-    public var hasPendingAutoFillHandoffs: Bool { pendingAutoFillStatus.hasPendingEvents }
-    public var pendingAutoFillSaveCount: Int { pendingAutoFillStatus.totalPendingCount }
+    @ObservationIgnored private var eventTask: Task<Void, Never>?
+    @ObservationIgnored private var eventsSuspendedForBackground = false
 
-    @ObservationIgnored
-    private var searchDocuments: [String: SearchDocumentCipher] = [:]
-    @ObservationIgnored
-    private var recentUse: [String: Date] = [:]
-    @ObservationIgnored
-    private var lastProjectionRevision: UInt64?
-    @ObservationIgnored
-    private var eventTask: Task<Void, Never>?
-    @ObservationIgnored
-    private var lastUnlockedAccountID: String?
-
-    public var phase: SessionPhase {
-        if isBootstrapping && activeAccount == nil {
-            return .loading
-        }
-        guard let account = activeAccount else {
-            return .signedOut
-        }
-        return account.isUnlocked ? .unlocked(account) : .locked(account)
+    public init(engine: VaultEngine) {
+        self.engine = engine
+        self.localeOverride = OpenVaultConstants.Preference.defaults.string(
+            forKey: OpenVaultConstants.Preference.localeOverride
+        ) ?? ""
     }
 
-    public var isUnlocked: Bool {
-        activeAccount?.isUnlocked == true
-    }
-
-    public var hasAccount: Bool {
-        activeAccount != nil
-    }
-
-    public var activeAccountID: String? {
-        activeAccount?.id
-    }
-
-    // MARK: - Derived Personal Vault Counts & Synchronous In-Memory Queries
-
-    public var activeSummaries: [CipherSummary] {
-        allSummaries.filter(\.isActive)
-    }
-
-    public var activeCount: Int {
-        allSummaries.reduce(0) { $0 + ($1.isActive ? 1 : 0) }
-    }
-
-    public var favoritesCount: Int {
-        allSummaries.reduce(0) { $0 + (($1.isActive && $1.favorite) ? 1 : 0) }
-    }
-
-    public var totpCount: Int {
-        allSummaries.reduce(0) { $0 + (($1.isActive && $1.hasTOTP) ? 1 : 0) }
-    }
-
-    public var passkeysCount: Int {
-        allSummaries.reduce(0) { $0 + (($1.isActive && $1.hasPasskey) ? 1 : 0) }
-    }
-
-    public var archivedCount: Int {
-        allSummaries.reduce(0) { $0 + ($1.isArchived ? 1 : 0) }
-    }
-
-    public var trashedCount: Int {
-        allSummaries.reduce(0) { $0 + ($1.isTrashed ? 1 : 0) }
-    }
-
-    public var unfiledCount: Int {
-        allSummaries.reduce(0) { $0 + (($1.isActive && $1.folderID == nil) ? 1 : 0) }
-    }
-
-    public var recentActiveSummaries: [CipherSummary] {
-        activeSummaries.sorted { $0.revisionDate > $1.revisionDate }
-    }
-
-    public func count(for type: CipherType) -> Int {
-        allSummaries.reduce(0) { $0 + (($1.isActive && $1.type == type) ? 1 : 0) }
-    }
-
-    public func summary(for id: String) -> CipherSummary? {
-        allSummaries.first { $0.id == id }
-    }
-
-    /// Synchronously filters, scores, and sorts the unlocked vault in memory on `@MainActor`.
-    public func queryCiphers(
-        filter: VaultFilter = VaultFilter(),
-        sort: VaultSortOrder = .nameAscending
-    ) -> [CipherSummary] {
-        guard isUnlocked else { return [] }
-        return VaultSession.filterAndSort(
-            summaries: allSummaries,
-            searchDocs: searchDocuments,
-            recentUse: recentUse,
-            filter: filter,
-            sort: sort
-        )
-    }
-
-    public init(session: VaultSession) {
-        self.session = session
-    }
-
-    deinit {
+    isolated deinit {
         eventTask?.cancel()
     }
 
-    // MARK: - Lifecycle
+    // MARK: - Computed Helpers
 
-    public func startObserving() {
-        guard eventTask == nil else { return }
+    public var isUnlocked: Bool {
+        if case .unlocked = phase { return true }
+        return false
+    }
+
+    public var activeAccount: AccountInfo? {
+        switch phase {
+        case .signedOut: return nil
+        case .locked(let acct), .unlocked(let acct): return acct
+        }
+    }
+
+    public var effectiveLocale: Locale {
+        localeOverride.isEmpty ? .autoupdatingCurrent : Locale(identifier: localeOverride)
+    }
+
+    public var optionalLocaleOverride: Locale? {
+        localeOverride.isEmpty ? nil : Locale(identifier: localeOverride)
+    }
+
+    public var clipboardLifetime: TimeInterval? {
+        policy.clipboardClearSeconds > 0 ? TimeInterval(policy.clipboardClearSeconds) : nil
+    }
+
+    public var colorSchemeOverride: ColorScheme? {
+        switch policy.appearanceMode {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+
+    public func clearSelection() {
+        selectedCipherIDs.removeAll()
+    }
+
+    public func resetFilters() {
+        scope = .active
+        typeFilter = nil
+        folderFilter = .all
+        favoritesOnly = false
+        searchQuery = ""
+    }
+
+    public func item(for id: String) -> VaultItemIndex? {
+        allItems.first { $0.id == id }
+    }
+
+    public func filteredItems(
+        scope overrideScope: VaultScope? = nil,
+        typeFilter overrideType: CipherType?? = nil,
+        folderFilter overrideFolder: VaultFolderFilter? = nil,
+        favoritesOnly overrideFavorites: Bool? = nil,
+        searchQuery overrideQuery: String? = nil,
+        sortOrder overrideSort: VaultSortOrder? = nil
+    ) -> [VaultItemIndex] {
+        let effectiveScope = overrideScope ?? scope
+        let effectiveType = overrideType ?? typeFilter
+        let effectiveFolder = overrideFolder ?? folderFilter
+        let effectiveFavorites = overrideFavorites ?? favoritesOnly
+        let effectiveQuery = (overrideQuery ?? searchQuery).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let effectiveSort = overrideSort ?? sortOrder
+        let tokens = effectiveQuery.isEmpty ? [] : effectiveQuery.split(whereSeparator: \.isWhitespace).map(String.init)
+
+        let matched = allItems.filter { item in
+            switch effectiveScope {
+            case .active: guard item.isActive else { return false }
+            case .archived: guard item.isArchived else { return false }
+            case .trashed: guard item.isTrashed else { return false }
+            case .all: break
+            }
+            if let effectiveType, item.type != effectiveType { return false }
+            if effectiveFavorites && !item.favorite { return false }
+            switch effectiveFolder {
+            case .all: break
+            case .unfiled: guard item.folderID == nil else { return false }
+            case .folder(let fid): guard item.folderID == fid else { return false }
+            }
+            if !tokens.isEmpty {
+                for tok in tokens {
+                    if !item.searchTerms.contains(where: { $0.contains(tok) }) {
+                        return false
+                    }
+                }
+            }
+            return true
+        }
+
+        return matched.sorted { a, b in
+            switch effectiveSort {
+            case .nameAscending:
+                return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+            case .nameDescending:
+                return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedDescending
+            case .modifiedDescending:
+                return a.revisionDate > b.revisionDate
+            case .createdDescending:
+                return (a.creationDate ?? a.revisionDate) > (b.creationDate ?? b.revisionDate)
+            }
+        }
+    }
+
+    public func activeCount(for type: CipherType? = nil, favoritesOnly: Bool = false) -> Int {
+        allItems.count { item in
+            item.isActive
+                && (type == nil || item.type == type)
+                && (!favoritesOnly || item.favorite)
+        }
+    }
+
+    public var trashedCount: Int { allItems.count(where: \.isTrashed) }
+    public var archivedCount: Int { allItems.count(where: \.isArchived) }
+    public var unfiledCount: Int { allItems.count { $0.isActive && $0.folderID == nil } }
+    public var totpItemCount: Int { allItems.count { $0.isActive && $0.type == .login && $0.hasValidTOTP } }
+
+    // MARK: - Lifecycle & Background Event Suspension (iOS 0xdead10cc Safe)
+
+    public func bootstrap() async {
+        eventsSuspendedForBackground = false
+        await refreshAll()
+        startEventStreamIfNeeded()
+    }
+
+    /// Suspends async event observation before iOS background SQLite close so `.sessionChanged`
+    /// can never asynchronously re-open the shared App Group database after suspension begins.
+    public func suspendForBackground() {
+        eventsSuspendedForBackground = true
+        eventTask?.cancel()
+        eventTask = nil
+    }
+
+    public func resumeFromBackground() async {
+        eventsSuspendedForBackground = false
+        await refreshAll()
+        startEventStreamIfNeeded()
+    }
+
+    private func startEventStreamIfNeeded() {
+        guard eventTask == nil, !eventsSuspendedForBackground else { return }
         eventTask = Task { [weak self] in
             guard let self else { return }
-            let stream = await self.session.events()
+            let stream = await self.engine.events()
             for await event in stream {
-                guard !Task.isCancelled else { break }
+                guard !Task.isCancelled, !self.eventsSuspendedForBackground else { break }
                 await self.handleEvent(event)
             }
         }
     }
 
-    public func stopObserving() {
-        eventTask?.cancel()
-        eventTask = nil
-    }
-
-    public func bootstrap() async {
-        isBootstrapping = true
-        defer { isBootstrapping = false }
-        startObserving()
-        await refreshAll()
+    private func handleEvent(_ event: VaultEvent) async {
+        guard !eventsSuspendedForBackground else { return }
+        switch event {
+        case .sessionChanged:
+            await refreshAll()
+        case .vaultChanged:
+            await refreshProjections()
+        case .policyChanged(let updated):
+            policy = updated
+            sshAgentStatus = await engine.sshAgentStatus()
+        case .syncCompleted:
+            syncStatus = await engine.syncStatus()
+            isSyncing = syncStatus.isSyncing
+        }
     }
 
     public func refreshAll() async {
-        do {
-            let loaded = try await session.loadInitialState()
-            activeAccount = loaded.first(where: \.isActive) ?? loaded.first
-            reconcileContentGeneration()
-            policy = await session.policy()
-            sshAgentStatus = await session.sshAgentStatus()
-            syncStatus = await session.syncStatus()
-            pendingOutboxCount = await session.pendingOutboxCount()
-            await refreshVaultProjections()
-            errorMessage = nil
-        } catch {
-            errorMessage = VaultCoreError.map(error).localizedDescription
+        let wasUnlocked = isUnlocked
+        policy = await engine.policy()
+        let acct = await engine.accountInfo()
+        let unlocked = await engine.isUnlocked
+        biometricAvailable = await engine.isBiometricUnlockAvailable()
+        syncStatus = await engine.syncStatus()
+        isSyncing = syncStatus.isSyncing
+        sshAgentStatus = await engine.sshAgentStatus()
+
+        let nextPhase: Phase
+        if let acct {
+            nextPhase = unlocked ? .unlocked(acct) : .locked(acct)
+        } else {
+            nextPhase = .signedOut
+        }
+        phase = nextPhase
+
+        if unlocked {
+            await refreshProjections()
+        } else {
+            allItems = []
+            folders = []
+            selectedCipherIDs.removeAll()
+            pendingReprompt = nil
+            activeDialog = nil
+        }
+
+        if wasUnlocked != unlocked {
+            contentGeneration &+= 1
         }
     }
 
-    public func refreshVaultProjections() async {
-        guard isUnlocked else {
-            clearVaultProjections()
-            return
-        }
-        do {
-            let snapshot = try await session.projectionSnapshot()
-            if lastProjectionRevision == snapshot.revision {
-                return
-            }
-            lastProjectionRevision = snapshot.revision
-            searchDocuments = snapshot.searchDocuments
-            recentUse = snapshot.recentUse
-            allSummaries = snapshot.summaries
-            folders = snapshot.folders
-            vaultRevision &+= 1
-        } catch {
-            clearVaultProjections()
-        }
+    public func refreshProjections() async {
+        let snap = await engine.snapshot()
+        guard snap.revision != vaultRevision || allItems.count != snap.items.count else { return }
+        vaultRevision = snap.revision
+        allItems = snap.items
+        folders = snap.folders
+        let liveIDs = Set(snap.items.map(\.id))
+        selectedCipherIDs = selectedCipherIDs.intersection(liveIDs)
     }
 
-    /// Optimistically applies a policy patch in memory before asynchronous disk persistence completes.
-    public func applyOptimisticPolicyPatch(_ patch: CorePolicyPatch) {
-        var updated = policy
-        if let v = patch.autoLockPolicy {
-            updated.autoLockPolicy = v
-            updated.autoLockMinutes = CorePolicySnapshot.minutes(for: v)
-        } else if let v = patch.autoLockMinutes {
-            let clamped = max(0, v)
-            updated.autoLockMinutes = clamped
-            updated.autoLockPolicy = clamped == 0 ? .never : .minutes(clamped)
-        }
-        if let v = patch.lockOnSleep { updated.lockOnSleep = v }
-        if let v = patch.lockOnScreenLock { updated.lockOnScreenLock = v }
-        if let v = patch.clipboardClearSeconds { updated.clipboardClearSeconds = max(0, v) }
-        if let v = patch.appearanceMode { updated.appearanceMode = v }
-        if let v = patch.syncIntervalSeconds { updated.syncIntervalSeconds = max(30, v) }
-        if let v = patch.sshAgentEnabled { updated.sshAgentEnabled = v }
-        if let v = patch.sshApprovalPolicy { updated.sshApprovalPolicy = v }
-        policy = updated
-    }
+    // MARK: - Auth Actions
 
-    // MARK: - Actions
-
-    public func lock() async {
-        await session.lockAll()
+    public func unlockWithPassword(_ password: String) async throws {
+        _ = try await engine.unlockWithPassword(password)
         await refreshAll()
     }
 
-    public func signOut(accountID: String) async {
-        do {
-            try await session.signOut(accountID: accountID)
-            await refreshAll()
-        } catch {
-            errorMessage = VaultCoreError.map(error).localizedDescription
-        }
+    public func unlockWithBiometrics(reason: String = String(localized: "Unlock OpenVault")) async throws {
+        _ = try await engine.unlockWithBiometrics(reason: reason)
+        await refreshAll()
+    }
+
+    public func lock() async {
+        await engine.lock()
+        await refreshAll()
+    }
+
+    public func signOut() async {
+        await engine.signOut()
+        await refreshAll()
     }
 
     @discardableResult
-    public func sync(forceFullSync: Bool = false) async throws -> SyncOutcome {
+    public func sync(forceFullSync: Bool = false) async -> SyncOutcome? {
+        guard isUnlocked else { return nil }
         isSyncing = true
         defer { isSyncing = false }
         do {
-            let outcome = try await session.sync(forceFullSync: forceFullSync)
-            lastSyncOutcome = outcome
-            syncErrorMessage = nil
+            let outcome = try await engine.sync(forceFullSync: forceFullSync)
             await refreshAll()
             return outcome
+        } catch let err as VaultCoreError where err == .cancelled {
+            return nil
         } catch {
-            let mapped = VaultCoreError.map(error)
-            syncErrorMessage = mapped.localizedDescription
-            throw mapped
+            errorMessage = VaultFeedbackFormatter.message(for: error)
+            syncStatus = await engine.syncStatus()
+            return nil
         }
     }
 
-    @discardableResult
-    public func syncIfNeeded(forceFullSync: Bool = false) async -> SyncOutcome? {
-        guard !isSyncing, isUnlocked else { return nil }
-        return try? await sync(forceFullSync: forceFullSync)
+    // MARK: - Single Unified Master Password Reprompt Pipeline
+
+    /// Runs `operation` immediately when `reprompt == 0`; otherwise presents the single unified
+    /// `RepromptPasswordSheet` and verifies the master password before executing.
+    public func runWithRepromptIfNeeded(
+        reprompt: Int,
+        reason: String,
+        operation: @escaping @MainActor (String?) async throws -> Void
+    ) {
+        if reprompt == 0 {
+            Task {
+                do {
+                    try await operation(nil)
+                } catch {
+                    self.errorMessage = VaultFeedbackFormatter.message(for: error)
+                }
+            }
+        } else {
+            pendingReprompt = PendingReprompt(reason: reason) { password in
+                try await operation(password)
+            }
+        }
+    }
+
+    /// Called by `RepromptPasswordSheet` to verify the password BEFORE dismissing the sheet.
+    public func confirmReprompt(password: String) async throws {
+        guard let pending = pendingReprompt else { return }
+        let ok = try await engine.verifyMasterPassword(password)
+        guard ok else {
+            throw VaultCoreError.invalidCredentials
+        }
+        try await pending.action(password)
+        pendingReprompt = nil
+    }
+
+    // MARK: - Unified Copy + Toast + Recent Use
+
+    public func copyPlaintext(
+        _ value: String,
+        label: String,
+        cipherID: String? = nil,
+        isSensitive: Bool = true,
+        platform: any PlatformBridge
+    ) {
+        guard !value.isEmpty else { return }
+        if isSensitive {
+            let clearSec = policy.clipboardClearSeconds
+            platform.copySecret(value, lifetime: clearSec > 0 ? TimeInterval(clearSec) : nil)
+        } else {
+            platform.copyPlaintext(value)
+        }
+        if let cipherID {
+            Task { await engine.recordItemUse(cipherID: cipherID) }
+        }
+        toastCoordinator.show(message: String(localized: "Copied \(label)"))
+    }
+
+    public func copyUsername(for item: VaultItemIndex, platform: any PlatformBridge) {
+        guard let user = item.username, !user.isEmpty else { return }
+        copyPlaintext(user, label: String(localized: "Username"), cipherID: item.id, isSensitive: false, platform: platform)
+    }
+
+    public func copyPassword(for item: VaultItemIndex, platform: any PlatformBridge) {
+        runWithRepromptIfNeeded(reprompt: item.reprompt, reason: String(localized: "Confirm master password to copy password")) { pw in
+            let detail = try await self.engine.cipherDetail(id: item.id, repromptPassword: pw)
+            guard let pass = detail.login?.password, !pass.isEmpty else { return }
+            self.copyPlaintext(pass, label: String(localized: "Password"), cipherID: item.id, isSensitive: true, platform: platform)
+        }
+    }
+
+    public func copyTOTP(for item: VaultItemIndex, platform: any PlatformBridge) {
+        runWithRepromptIfNeeded(reprompt: item.reprompt, reason: String(localized: "Confirm master password to copy verification code")) { pw in
+            guard let snap = try await self.engine.totpCode(cipherID: item.id, repromptPassword: pw),
+                  let code = snap.code else { return }
+            self.copyPlaintext(code, label: String(localized: "Verification Code"), cipherID: item.id, isSensitive: true, platform: platform)
+        }
+    }
+
+    // MARK: - Unified Vault & Folder CRUD (Zero Duplication, Never Silently Swallows Errors!)
+
+    public func toggleFavorite(id: String) async {
+        await performMutation {
+            _ = try await self.engine.toggleFavorite(id: id)
+        }
+    }
+
+    public func softDelete(item: VaultItemIndex) {
+        runWithRepromptIfNeeded(reprompt: item.reprompt, reason: String(localized: "Confirm master password to move item to Trash")) { pw in
+            try await self.engine.softDeleteCipher(id: item.id, repromptPassword: pw)
+            await self.refreshProjections()
+            self.toastCoordinator.show(
+                message: String(localized: "Moved to Trash"),
+                undoTitle: String(localized: "Undo"),
+                onUndo: {
+                    Task { @MainActor in
+                        await self.restore(id: item.id)
+                    }
+                }
+            )
+        }
+    }
+
+    public func restore(id: String) async {
+        await performMutation(toast: String(localized: "Item restored")) {
+            try await self.engine.restoreCipher(id: id)
+        }
+    }
+
+    public func archive(id: String) async {
+        await performMutation(toast: String(localized: "Archived")) {
+            try await self.engine.archiveCipher(id: id)
+        }
+    }
+
+    public func unarchive(id: String) async {
+        await performMutation(toast: String(localized: "Unarchived")) {
+            try await self.engine.unarchiveCipher(id: id)
+        }
+    }
+
+    public func clone(item: VaultItemIndex, onCloned: (@MainActor (String) -> Void)? = nil) {
+        runWithRepromptIfNeeded(reprompt: item.reprompt, reason: String(localized: "Confirm master password to clone item")) { pw in
+            let cloned = try await self.engine.cloneCipher(id: item.id, repromptPassword: pw)
+            await self.refreshProjections()
+            if let newID = cloned.id {
+                self.selectedCipherID = newID
+                onCloned?(newID)
+            }
+            self.toastCoordinator.show(message: String(localized: "Item cloned"))
+        }
+    }
+
+    public func confirmPermanentDelete(_ item: VaultItemIndex) {
+        activeDialog = nil
+        runWithRepromptIfNeeded(reprompt: item.reprompt, reason: String(localized: "Confirm master password to permanently delete item")) { pw in
+            try await self.engine.deleteCipherPermanently(id: item.id, repromptPassword: pw)
+            await self.refreshProjections()
+            self.toastCoordinator.show(message: String(localized: "Deleted permanently"))
+        }
+    }
+
+    public func confirmBulkPermanentDelete(_ items: [VaultItemIndex]) {
+        activeDialog = nil
+        let needsReprompt = items.contains { $0.reprompt != 0 } ? 1 : 0
+        runWithRepromptIfNeeded(reprompt: needsReprompt, reason: String(localized: "Confirm master password to permanently delete selected items")) { pw in
+            for item in items {
+                try await self.engine.deleteCipherPermanently(id: item.id, repromptPassword: pw)
+            }
+            self.selectedCipherIDs.removeAll()
+            await self.refreshProjections()
+            self.toastCoordinator.show(message: String(localized: "Deleted \(items.count) items"))
+        }
+    }
+
+    public func confirmEmptyTrash() {
+        activeDialog = nil
+        let trashed = allItems.filter(\.isTrashed)
+        guard !trashed.isEmpty else { return }
+        confirmBulkPermanentDelete(trashed)
+    }
+
+    public func refreshSyncStatus() async {
+        syncStatus = await engine.syncStatus()
+        isSyncing = syncStatus.isSyncing
     }
 
     @discardableResult
-    public func drainAutoFillHandoffs() async -> Int {
-        guard !isDrainingAutoFill, isUnlocked else { return 0 }
-        isDrainingAutoFill = true
-        defer { isDrainingAutoFill = false }
-        do {
-            let count = try await session.drainAutoFillInbox()
-            lastHandoffOutcome = count > 0 ? .imported(count: count) : .nonePending
-            if count > 0 {
-                await refreshAll()
-            } else {
-                syncStatus = await session.syncStatus()
-                pendingOutboxCount = await session.pendingOutboxCount()
-            }
-            return count
-        } catch {
-            let mapped = VaultCoreError.map(error)
-            lastHandoffOutcome = .failed(mapped.localizedDescription)
+    public func drainHeadlessEvents() async -> Int {
+        guard isUnlocked else {
+            await refreshSyncStatus()
             return 0
         }
+        let drained = (try? await engine.drainHeadlessEvents()) ?? 0
+        await refreshProjections()
+        await refreshSyncStatus()
+        return drained
     }
 
-    /// Lightweight lock-screen status refresh so pending AutoFill banners stay accurate while locked.
-    public func refreshPendingAutoFillStatus() async {
-        syncStatus = await session.syncStatus()
-        pendingOutboxCount = await session.pendingOutboxCount()
-    }
+    // MARK: - Bulk Mutations
 
-    public func clearSyncFeedback() {
-        lastSyncOutcome = nil
-        lastHandoffOutcome = nil
-        syncErrorMessage = nil
-    }
-
-    private func clearVaultProjections() {
-        let hadData = !allSummaries.isEmpty || !folders.isEmpty || lastProjectionRevision != nil
-        lastProjectionRevision = nil
-        searchDocuments = [:]
-        recentUse = [:]
-        allSummaries = []
-        folders = []
-        if hadData {
-            vaultRevision &+= 1
+    public func bulkMove(ids: Set<String>, toFolderID: String?) async {
+        let targets = Array(ids)
+        guard !targets.isEmpty else { return }
+        await performMutation(toast: String(localized: "Moved \(targets.count) items")) {
+            for id in targets {
+                _ = try await self.engine.moveCipher(id: id, toFolderID: toFolderID)
+            }
+            self.selectedCipherIDs.removeAll()
         }
     }
 
-    private func handleEvent(_ event: VaultEvent) async {
-        switch event {
-        case .sessionChanged:
-            let loaded = (try? await session.accounts()) ?? []
-            activeAccount = loaded.first(where: \.isActive) ?? loaded.first
-            reconcileContentGeneration()
-            await refreshVaultProjections()
-            syncStatus = await session.syncStatus()
-            pendingOutboxCount = await session.pendingOutboxCount()
-        case .vaultChanged:
-            await refreshVaultProjections()
-            syncStatus = await session.syncStatus()
-            pendingOutboxCount = await session.pendingOutboxCount()
-        case .syncCompleted:
-            let loaded = (try? await session.accounts()) ?? []
-            activeAccount = loaded.first(where: \.isActive) ?? loaded.first
-            reconcileContentGeneration()
-            await refreshVaultProjections()
-            syncStatus = await session.syncStatus()
-            pendingOutboxCount = await session.pendingOutboxCount()
-        case .policyChanged(let updated):
-            policy = updated
-        case .sshAgentChanged(let status):
-            sshAgentStatus = status
+    public func bulkArchive(ids: Set<String>, archived: Bool) async {
+        let targets = Array(ids)
+        guard !targets.isEmpty else { return }
+        let msg = archived ? String(localized: "Archived \(targets.count) items") : String(localized: "Unarchived \(targets.count) items")
+        await performMutation(toast: msg) {
+            for id in targets {
+                if archived {
+                    try await self.engine.archiveCipher(id: id)
+                } else {
+                    try await self.engine.unarchiveCipher(id: id)
+                }
+            }
+            self.selectedCipherIDs.removeAll()
         }
     }
 
-    private func reconcileContentGeneration() {
-        let currentUnlocked = isUnlocked ? activeAccount?.id : nil
-        if lastUnlockedAccountID != currentUnlocked {
-            lastUnlockedAccountID = currentUnlocked
-            contentGeneration = UUID()
+    public func bulkTrash(ids: Set<String>) async {
+        let items = ids.compactMap { item(for: $0) }
+        guard !items.isEmpty else { return }
+        let needsReprompt = items.contains { $0.reprompt != 0 } ? 1 : 0
+        runWithRepromptIfNeeded(reprompt: needsReprompt, reason: String(localized: "Confirm master password to move selected items to Trash")) { pw in
+            for item in items {
+                try await self.engine.softDeleteCipher(id: item.id, repromptPassword: pw)
+            }
+            self.selectedCipherIDs.removeAll()
+            await self.refreshProjections()
+            self.toastCoordinator.show(message: String(localized: "Moved \(items.count) items to Trash"))
+        }
+    }
+
+    public func bulkRestore(ids: Set<String>) async {
+        let targets = Array(ids)
+        guard !targets.isEmpty else { return }
+        await performMutation(toast: String(localized: "Restored \(targets.count) items")) {
+            for id in targets {
+                try await self.engine.restoreCipher(id: id)
+            }
+            self.selectedCipherIDs.removeAll()
+        }
+    }
+
+    // MARK: - Folder Dialogs & CRUD
+
+    public func beginCreateFolder() {
+        folderNameDraft = ""
+        activeDialog = .createFolder
+    }
+
+    public func beginRenameFolder(_ folder: FolderSummary) {
+        folderNameDraft = folder.name
+        activeDialog = .renameFolder(folder)
+    }
+
+    public func beginDeleteFolder(_ folder: FolderSummary) {
+        activeDialog = .deleteFolder(folder)
+    }
+
+    public func confirmCreateFolder() async {
+        let name = folderNameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        activeDialog = nil
+        await performMutation(toast: String(localized: "Folder created")) {
+            _ = try await self.engine.createFolder(name: name)
+        }
+    }
+
+    public func confirmRenameFolder(_ folder: FolderSummary) async {
+        let name = folderNameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        activeDialog = nil
+        await performMutation(toast: String(localized: "Folder renamed")) {
+            _ = try await self.engine.renameFolder(id: folder.id, name: name)
+        }
+    }
+
+    public func confirmDeleteFolder(_ folder: FolderSummary, onDeleted: (@MainActor () -> Void)? = nil) async {
+        activeDialog = nil
+        await performMutation(toast: String(localized: "Folder deleted")) {
+            try await self.engine.deleteFolder(id: folder.id)
+            if case .folder(let current) = self.folderFilter, current == folder.id {
+                self.folderFilter = .all
+            }
+            onDeleted?()
+        }
+    }
+
+    // MARK: - Settings & Policy Updates
+
+    public func updatePolicy(_ transform: @Sendable (inout CorePolicySnapshot) -> Void) async {
+        do {
+            policy = try await engine.updatePolicy(transform)
+        } catch {
+            errorMessage = VaultFeedbackFormatter.message(for: error)
+        }
+    }
+
+    public func setBiometricUnlock(_ enabled: Bool) async {
+        do {
+            if enabled {
+                try await engine.enableBiometricUnlock()
+            } else {
+                await engine.disableBiometricUnlock()
+            }
+            await refreshAll()
+        } catch {
+            errorMessage = VaultFeedbackFormatter.message(for: error)
+        }
+    }
+
+    public func setSSHAgentEnabled(_ enabled: Bool) async {
+        do {
+            sshAgentStatus = try await engine.setSSHAgentEnabled(enabled)
+            policy = await engine.policy()
+        } catch {
+            errorMessage = VaultFeedbackFormatter.message(for: error)
+            sshAgentStatus = await engine.sshAgentStatus()
+        }
+    }
+
+    public func setSSHApprovalPolicy(_ preference: SSHApprovalPolicyPreference) async {
+        do {
+            try await engine.updateSSHApprovalPolicy(preference)
+            policy = await engine.policy()
+            sshAgentStatus = await engine.sshAgentStatus()
+        } catch {
+            errorMessage = VaultFeedbackFormatter.message(for: error)
+        }
+    }
+
+    private func performMutation(
+        toast: String? = nil,
+        _ work: @escaping @MainActor () async throws -> Void
+    ) async {
+        isMutating = true
+        defer { isMutating = false }
+        do {
+            try await work()
+            await refreshProjections()
+            if let toast {
+                toastCoordinator.show(message: toast)
+            }
+        } catch {
+            errorMessage = VaultFeedbackFormatter.message(for: error)
         }
     }
 }

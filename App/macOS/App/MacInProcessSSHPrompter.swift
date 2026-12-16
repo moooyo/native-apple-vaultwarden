@@ -1,25 +1,26 @@
 import Foundation
 import os
+import VaultBase
 import VaultCore
 import VaultSSHAgent
 
 /// Headless macOS in-process `SSHApprovalPrompter` backed by system `LAContext`
 /// (Touch ID / Apple Watch / macOS login password in clamshell mode).
 final class MacInProcessSSHPrompter: SSHApprovalPrompter, Sendable {
-    private let sessionProviderLock = OSAllocatedUnfairLock<(@Sendable () -> VaultSession?)?>(initialState: nil)
+    private let engineProviderLock = OSAllocatedUnfairLock<(@Sendable () -> VaultEngine?)?>(initialState: nil)
 
     init() {}
 
-    func attach(session: VaultSession) {
-        sessionProviderLock.withLock { $0 = { [weak session] in session } }
+    func attach(engine: VaultEngine) {
+        engineProviderLock.withLock { $0 = { [weak engine] in engine } }
     }
 
     func requestApproval(_ request: SSHApprovalRequest) async -> SSHApprovalDecision {
-        guard let session = sessionProviderLock.withLock({ $0 })?() else {
+        guard let engine = engineProviderLock.withLock({ $0 })?() else {
             return .denied
         }
 
-        let policy = await session.policy().sshApprovalPolicy
+        let policy = await engine.policy().sshApprovalPolicy
         let desiredDuration = Self.duration(for: policy)
         let reason = request.localizedPromptReason
 
@@ -28,19 +29,14 @@ final class MacInProcessSSHPrompter: SSHApprovalPrompter, Sendable {
             return verified ? .approved(duration: desiredDuration) : .denied
         }
 
-        let accounts = (try? await session.accounts()) ?? []
-        let targetAccount = accounts.first(where: { $0.id == request.accountID })
-        guard targetAccount?.biometricEnabled == true else {
+        guard let account = await engine.accountInfo(), account.biometricUnlockEnabled else {
             return .denied
         }
 
         // Locked vault: unwrap a single-use UserKey directly via Keychain biometrics without
-        // unlocking the host VaultSession, GUI, full-vault projections, or background sync.
+        // unlocking the host VaultEngine, GUI, full-vault projections, or background sync.
         do {
-            let ephemeralUserKey = try await session.keychain.unlockWithBiometrics(
-                reason: reason,
-                accountID: request.accountID
-            )
+            let ephemeralUserKey = try await engine.keychain.unlockWithBiometrics(reason: reason)
             if Task.isCancelled {
                 ephemeralUserKey.erase()
                 return .denied

@@ -1,9 +1,6 @@
 import CryptoKit
 import Foundation
-#if canImport(Security)
-import Security
-#endif
-import VaultPrimitives
+import VaultBase
 
 // MARK: - Errors
 
@@ -240,12 +237,7 @@ public enum SSHKeyEncoding {
     }
 }
 
-// MARK: - OpenSSH Signing Key (Ed25519 + ECDSA P-256/P-384/P-521 + RSA)
-
-public enum SSHAgentSignFlags {
-    public static let rsaSHA256: UInt32 = 0x02
-    public static let rsaSHA512: UInt32 = 0x04
-}
+// MARK: - Pure CryptoKit OpenSSH Signing Key (Ed25519 + ECDSA P-256/P-384/P-521)
 
 public struct SSHSigningKey: ~Copyable, @unchecked Sendable {
     private enum Storage {
@@ -253,9 +245,6 @@ public struct SSHSigningKey: ~Copyable, @unchecked Sendable {
         case p256(P256.Signing.PrivateKey)
         case p384(P384.Signing.PrivateKey)
         case p521(P521.Signing.PrivateKey)
-        #if canImport(Security)
-        case rsa(SecKey)
-        #endif
     }
 
     private let storage: Storage
@@ -266,75 +255,14 @@ public struct SSHSigningKey: ~Copyable, @unchecked Sendable {
         self.publicKey = publicKey
     }
 
-    /// Parses an unencrypted OpenSSH private key (`openssh-key-v1`).
+    /// Parses an unencrypted OpenSSH private key (`openssh-key-v1`) for Ed25519 or ECDSA.
     public static func parse(privateKeyPEM: String) throws -> SSHSigningKey {
-        if privateKeyPEM.contains("BEGIN ENCRYPTED PRIVATE KEY") {
+        if privateKeyPEM.contains("BEGIN ENCRYPTED PRIVATE KEY") || privateKeyPEM.contains("Proc-Type: 4,ENCRYPTED") {
             throw SSHAgentError.encryptedPrivateKeyNotSupported
         }
         var raw = try SSHKeyEncoding.extractPEMBlock(privateKeyPEM, expectedLabel: "OPENSSH PRIVATE KEY")
         defer { raw.withUnsafeMutableBytes(SecureBytes.erase) }
         return try parseDecodedOpenSSHKey(&raw)
-    }
-
-    /// Parses an OpenSSH private key directly from UTF-8 PEM bytes in a `SecretBox` without
-    /// ever allocating an immutable, unerasable Swift `String`.
-    public static func parse(privateKeyPEMBytes: SecretBox) throws -> SSHSigningKey {
-        var raw = try privateKeyPEMBytes.withLiveBytes { buf -> Data in
-            try Self.extractPEMBlockFromUTF8Bytes(buf, expectedLabel: "OPENSSH PRIVATE KEY")
-        }
-        defer { raw.withUnsafeMutableBytes(SecureBytes.erase) }
-        return try parseDecodedOpenSSHKey(&raw)
-    }
-
-    private static func extractPEMBlockFromUTF8Bytes(
-        _ utf8: UnsafeRawBufferPointer,
-        expectedLabel: String
-    ) throws -> Data {
-        let encryptedMarker = Array("BEGIN ENCRYPTED PRIVATE KEY".utf8)
-        let beginMarker = Array("-----BEGIN \(expectedLabel)-----".utf8)
-        let endMarker = Array("-----END \(expectedLabel)-----".utf8)
-
-        var bytes = Array(utf8)
-        defer { bytes.withUnsafeMutableBytes(SecureBytes.erase) }
-
-        if Self.firstIndex(of: encryptedMarker, in: bytes, from: 0) != nil {
-            throw SSHAgentError.encryptedPrivateKeyNotSupported
-        }
-        guard let beginIdx = Self.firstIndex(of: beginMarker, in: bytes, from: 0) else {
-            throw SSHAgentError.unsupportedKeyFormat("Expected -----BEGIN \(expectedLabel)-----")
-        }
-        let bodyStart = beginIdx + beginMarker.count
-        guard let endIdx = Self.firstIndex(of: endMarker, in: bytes, from: bodyStart) else {
-            throw SSHAgentError.unsupportedKeyFormat("Expected -----END \(expectedLabel)-----")
-        }
-
-        var b64: [UInt8] = []
-        b64.reserveCapacity(endIdx - bodyStart)
-        defer { b64.withUnsafeMutableBytes(SecureBytes.erase) }
-        for idx in bodyStart..<endIdx {
-            let b = bytes[idx]
-            if b != 0x20 && b != 0x09 && b != 0x0A && b != 0x0D {
-                b64.append(b)
-            }
-        }
-        guard !b64.isEmpty, let decoded = Base64Codec.decodeStandard(b64.span) else {
-            throw SSHAgentError.malformedKey("Invalid base64 in PEM body")
-        }
-        return decoded
-    }
-
-    private static func firstIndex(of needle: [UInt8], in haystack: [UInt8], from start: Int) -> Int? {
-        guard !needle.isEmpty, start + needle.count <= haystack.count else { return nil }
-        let limit = haystack.count - needle.count
-        for i in start...limit {
-            var matched = true
-            for j in 0..<needle.count where haystack[i + j] != needle[j] {
-                matched = false
-                break
-            }
-            if matched { return i }
-        }
-        return nil
     }
 
     private static func parseDecodedOpenSSHKey(_ raw: inout Data) throws -> SSHSigningKey {
@@ -447,61 +375,6 @@ public struct SSHSigningKey: ~Copyable, @unchecked Sendable {
             w.writeLengthPrefixed(derivedPoint)
             derivedPubBlob = w.data
 
-        #if canImport(Security)
-        case "ssh-rsa":
-            // OpenSSH private key order: n, e, d, iqmp (q^-1 mod p), p, q.
-            let n = try priv.readMPIntUnsignedBytes(maxLength: 2048)
-            let e = try priv.readMPIntUnsignedBytes(maxLength: 64)
-            var d = try priv.readMPIntUnsignedBytes(maxLength: 2048)
-            var iqmp = try priv.readMPIntUnsignedBytes(maxLength: 2048)
-            var p = try priv.readMPIntUnsignedBytes(maxLength: 2048)
-            var q = try priv.readMPIntUnsignedBytes(maxLength: 2048)
-            defer {
-                d.withUnsafeMutableBytes(SecureBytes.erase)
-                iqmp.withUnsafeMutableBytes(SecureBytes.erase)
-                p.withUnsafeMutableBytes(SecureBytes.erase)
-                q.withUnsafeMutableBytes(SecureBytes.erase)
-            }
-
-            guard n.count >= 128, !e.isEmpty, !d.isEmpty, !p.isEmpty, !q.isEmpty else {
-                throw SSHAgentError.malformedKey("Invalid RSA key parameters")
-            }
-
-            var pMinus1 = Self.bigIntSubtractOne(p)
-            var qMinus1 = Self.bigIntSubtractOne(q)
-            var dP = Self.bigIntMod(dividend: d, divisor: pMinus1)
-            var dQ = Self.bigIntMod(dividend: d, divisor: qMinus1)
-            defer {
-                pMinus1.withUnsafeMutableBytes(SecureBytes.erase)
-                qMinus1.withUnsafeMutableBytes(SecureBytes.erase)
-                dP.withUnsafeMutableBytes(SecureBytes.erase)
-                dQ.withUnsafeMutableBytes(SecureBytes.erase)
-            }
-
-            var pkcs1DER = Self.encodePKCS1RSAPrivateKey(
-                n: n, e: e, d: d, p: p, q: q, dP: dP, dQ: dQ, qInv: iqmp
-            )
-            defer { pkcs1DER.withUnsafeMutableBytes(SecureBytes.erase) }
-
-            let attrs: [String: Any] = [
-                kSecAttrKeyType as String: kSecAttrKeyTypeRSA,
-                kSecAttrKeyClass as String: kSecAttrKeyClassPrivate,
-            ]
-            var cfErr: Unmanaged<CFError>?
-            guard let secKey = SecKeyCreateWithData(pkcs1DER as CFData, attrs as CFDictionary, &cfErr) else {
-                cfErr?.release()
-                throw SSHAgentError.malformedKey("SecKey rejected RSA private key")
-            }
-
-            // OpenSSH public key wire format for ssh-rsa: "ssh-rsa", e, n.
-            var w = SSHWireWriter()
-            w.writeString("ssh-rsa")
-            w.writeMPIntUnsigned(e)
-            w.writeMPIntUnsigned(n)
-            derivedPubBlob = w.data
-            storage = .rsa(secKey)
-        #endif
-
         default:
             throw SSHAgentError.unsupportedKeyFormat(keyType)
         }
@@ -521,8 +394,9 @@ public struct SSHSigningKey: ~Copyable, @unchecked Sendable {
         )
     }
 
-    /// Signs `payload` and returns an RFC 4253 / RFC 8332 OpenSSH wire-encoded signature blob.
+    /// Signs `payload` and returns an RFC 4253 OpenSSH wire-encoded signature blob (Ed25519 / ECDSA).
     public borrowing func sign(_ payload: Data, flags: UInt32 = 0) throws -> Data {
+        _ = flags
         var outer = SSHWireWriter()
         switch storage {
         case .ed25519(let key):
@@ -541,27 +415,6 @@ public struct SSHSigningKey: ~Copyable, @unchecked Sendable {
             let raw = try key.signature(for: payload).rawRepresentation
             outer.writeString("ecdsa-sha2-nistp521")
             outer.writeLengthPrefixed(Self.encodeECDSASig(raw, half: 66))
-        #if canImport(Security)
-        case .rsa(let secKey):
-            let (sigType, algorithm): (String, SecKeyAlgorithm)
-            if (flags & SSHAgentSignFlags.rsaSHA512) != 0 {
-                sigType = "rsa-sha2-512"
-                algorithm = .rsaSignatureMessagePKCS1v15SHA512
-            } else if (flags & SSHAgentSignFlags.rsaSHA256) != 0 {
-                sigType = "rsa-sha2-256"
-                algorithm = .rsaSignatureMessagePKCS1v15SHA256
-            } else {
-                sigType = "ssh-rsa"
-                algorithm = .rsaSignatureMessagePKCS1v15SHA1
-            }
-            var cfErr: Unmanaged<CFError>?
-            guard let sig = SecKeyCreateSignature(secKey, algorithm, payload as CFData, &cfErr) as Data? else {
-                cfErr?.release()
-                throw SSHAgentError.signingFailed("RSA signature failed for \(sigType)")
-            }
-            outer.writeString(sigType)
-            outer.writeLengthPrefixed(sig)
-        #endif
         }
         return outer.data
     }
@@ -577,202 +430,42 @@ public struct SSHSigningKey: ~Copyable, @unchecked Sendable {
         var sigReader = SSHWireReader(data: signatureBlob)
         let sigType = try sigReader.readString()
         let sigBytes = try sigReader.readLengthPrefixedData()
+        guard sigReader.isAtEnd else { return false }
 
         switch pubType {
         case "ssh-ed25519":
             guard sigType == pubType else { return false }
             let rawPub = try pubReader.readLengthPrefixedData()
+            guard pubReader.isAtEnd else { return false }
             let key = try Curve25519.Signing.PublicKey(rawRepresentation: rawPub)
             return key.isValidSignature(sigBytes, for: payload)
         case "ecdsa-sha2-nistp256":
             guard sigType == pubType else { return false }
-            _ = try pubReader.readString()
+            let curve = try pubReader.readString()
             let point = try pubReader.readLengthPrefixedData()
+            guard curve == "nistp256", pubReader.isAtEnd else { return false }
             let key = try P256.Signing.PublicKey(x963Representation: point)
             let sig = try P256.Signing.ECDSASignature(rawRepresentation: decodeECDSASig(sigBytes, half: 32))
             return key.isValidSignature(sig, for: payload)
         case "ecdsa-sha2-nistp384":
             guard sigType == pubType else { return false }
-            _ = try pubReader.readString()
+            let curve = try pubReader.readString()
             let point = try pubReader.readLengthPrefixedData()
+            guard curve == "nistp384", pubReader.isAtEnd else { return false }
             let key = try P384.Signing.PublicKey(x963Representation: point)
             let sig = try P384.Signing.ECDSASignature(rawRepresentation: decodeECDSASig(sigBytes, half: 48))
             return key.isValidSignature(sig, for: payload)
         case "ecdsa-sha2-nistp521":
             guard sigType == pubType else { return false }
-            _ = try pubReader.readString()
+            let curve = try pubReader.readString()
             let point = try pubReader.readLengthPrefixedData()
+            guard curve == "nistp521", pubReader.isAtEnd else { return false }
             let key = try P521.Signing.PublicKey(x963Representation: point)
             let sig = try P521.Signing.ECDSASignature(rawRepresentation: decodeECDSASig(sigBytes, half: 66))
             return key.isValidSignature(sig, for: payload)
-        #if canImport(Security)
-        case "ssh-rsa":
-            let algorithm: SecKeyAlgorithm
-            switch sigType {
-            case "rsa-sha2-512": algorithm = .rsaSignatureMessagePKCS1v15SHA512
-            case "rsa-sha2-256": algorithm = .rsaSignatureMessagePKCS1v15SHA256
-            case "ssh-rsa": algorithm = .rsaSignatureMessagePKCS1v15SHA1
-            default: return false
-            }
-            let e = try pubReader.readMPIntUnsignedBytes(maxLength: 64)
-            let n = try pubReader.readMPIntUnsignedBytes(maxLength: 2048)
-            let pkcs1Pub = encodePKCS1RSAPublicKey(n: n, e: e)
-            let attrs: [String: Any] = [
-                kSecAttrKeyType as String: kSecAttrKeyTypeRSA,
-                kSecAttrKeyClass as String: kSecAttrKeyClassPublic,
-            ]
-            var cfErr: Unmanaged<CFError>?
-            guard let pubKey = SecKeyCreateWithData(pkcs1Pub as CFData, attrs as CFDictionary, &cfErr) else {
-                cfErr?.release()
-                return false
-            }
-            var verifyErr: Unmanaged<CFError>?
-            let valid = SecKeyVerifySignature(pubKey, algorithm, payload as CFData, sigBytes as CFData, &verifyErr)
-            verifyErr?.release()
-            return valid
-        #endif
         default:
             return false
         }
-    }
-
-    // MARK: - Minimal PKCS#1 RSA DER & BigInt Helpers
-
-    private static func derLength(_ count: Int) -> Data {
-        if count < 0x80 {
-            return Data([UInt8(count)])
-        }
-        var lenBytes: [UInt8] = []
-        var value = count
-        while value > 0 {
-            lenBytes.insert(UInt8(value & 0xFF), at: 0)
-            value >>= 8
-        }
-        var out = Data([0x80 | UInt8(lenBytes.count)])
-        out.append(contentsOf: lenBytes)
-        return out
-    }
-
-    private static func derUnsignedInteger(_ raw: Data) -> Data {
-        var trimmed = raw
-        while trimmed.first == 0x00 && trimmed.count > 1 {
-            trimmed.removeFirst()
-        }
-        var body = Data()
-        if trimmed.isEmpty {
-            body.append(0x00)
-        } else {
-            if (trimmed[trimmed.startIndex] & 0x80) != 0 {
-                body.append(0x00)
-            }
-            body.append(trimmed)
-        }
-        var out = Data([0x02])
-        out.append(derLength(body.count))
-        out.append(body)
-        return out
-    }
-
-    private static func derSequence(_ elements: [Data]) -> Data {
-        var body = Data()
-        for el in elements { body.append(el) }
-        var out = Data([0x30])
-        out.append(derLength(body.count))
-        out.append(body)
-        return out
-    }
-
-    private static func encodePKCS1RSAPrivateKey(
-        n: Data, e: Data, d: Data, p: Data, q: Data, dP: Data, dQ: Data, qInv: Data
-    ) -> Data {
-        derSequence([
-            derUnsignedInteger(Data([0x00])), // version = 0
-            derUnsignedInteger(n),
-            derUnsignedInteger(e),
-            derUnsignedInteger(d),
-            derUnsignedInteger(p),
-            derUnsignedInteger(q),
-            derUnsignedInteger(dP),
-            derUnsignedInteger(dQ),
-            derUnsignedInteger(qInv),
-        ])
-    }
-
-    private static func encodePKCS1RSAPublicKey(n: Data, e: Data) -> Data {
-        derSequence([derUnsignedInteger(n), derUnsignedInteger(e)])
-    }
-
-    /// Constant-time fixed-width `value - 1` for unsigned big-endian integers, erasing scratch bytes.
-    private static func bigIntSubtractOne(_ value: Data) -> Data {
-        var bytes = Array(value)
-        defer { bytes.withUnsafeMutableBytes(SecureBytes.erase) }
-        guard !bytes.isEmpty else { return Data([0]) }
-
-        var borrow: UInt16 = 1
-        for i in stride(from: bytes.count - 1, through: 0, by: -1) {
-            let diff = Int16(bytes[i]) - Int16(borrow)
-            let underflow: UInt8 = diff < 0 ? 1 : 0
-            bytes[i] = UInt8(truncatingIfNeeded: diff)
-            borrow = UInt16(underflow)
-        }
-        return Data(bytes)
-    }
-
-    /// Constant-time fixed-width `dividend mod divisor` for unsigned big-endian integers.
-    ///
-    /// Executes identical memory accesses and arithmetic for every bit of `dividend` (no data-dependent
-    /// branches, array inserts, or shifts) and wipes all temporary secret buffers before returning.
-    private static func bigIntMod(dividend: Data, divisor: Data) -> Data {
-        var mod = Array(divisor)
-        defer { mod.withUnsafeMutableBytes(SecureBytes.erase) }
-        while mod.first == 0 && mod.count > 1 { mod.removeFirst() }
-        guard !(mod.count == 1 && mod[0] == 0) else { return Data([0]) }
-
-        let width = mod.count + 1
-        var alignedMod = [UInt8](repeating: 0, count: width)
-        defer { alignedMod.withUnsafeMutableBytes(SecureBytes.erase) }
-        for i in 0..<mod.count {
-            alignedMod[i + 1] = mod[i]
-        }
-
-        var rem = [UInt8](repeating: 0, count: width)
-        var candidate = [UInt8](repeating: 0, count: width)
-        defer {
-            rem.withUnsafeMutableBytes(SecureBytes.erase)
-            candidate.withUnsafeMutableBytes(SecureBytes.erase)
-        }
-
-        for byte in dividend {
-            for bit in (0..<8).reversed() {
-                // Fixed-width shift left: rem = (rem << 1) | nextBit
-                var carry: UInt8 = (byte >> bit) & 1
-                for idx in stride(from: width - 1, through: 0, by: -1) {
-                    let nextCarry = (rem[idx] & 0x80) >> 7
-                    rem[idx] = (rem[idx] << 1) | carry
-                    carry = nextCarry
-                }
-
-                // Fixed-width trial subtraction: candidate = rem - alignedMod
-                var borrow: UInt8 = 0
-                for idx in stride(from: width - 1, through: 0, by: -1) {
-                    let lhs = Int16(rem[idx])
-                    let rhs = Int16(alignedMod[idx]) + Int16(borrow)
-                    let diff = lhs - rhs
-                    candidate[idx] = UInt8(truncatingIfNeeded: diff)
-                    borrow = diff < 0 ? 1 : 0
-                }
-
-                // Branchless select: keep `rem` when borrow == 1 (mask 0xFF), take `candidate` when borrow == 0 (mask 0x00).
-                let keepRemMask: UInt8 = 0 &- borrow
-                let takeCandMask: UInt8 = ~keepRemMask
-                for idx in 0..<width {
-                    rem[idx] = (rem[idx] & keepRemMask) | (candidate[idx] & takeCandMask)
-                }
-            }
-        }
-
-        // Return fixed-width `mod.count` bytes (the top overflow byte is guaranteed 0).
-        return Data(rem.dropFirst())
     }
 
     private static func encodeECDSASig(_ raw: Data, half: Int) -> Data {
@@ -786,8 +479,8 @@ public struct SSHSigningKey: ~Copyable, @unchecked Sendable {
         var r = SSHWireReader(data: blob)
         let rBytes = try r.readMPIntUnsignedBytes()
         let sBytes = try r.readMPIntUnsignedBytes()
-        guard rBytes.count <= half, sBytes.count <= half else {
-            throw SSHAgentError.malformedWireFrame("ECDSA signature component overflow")
+        guard r.isAtEnd, rBytes.count <= half, sBytes.count <= half else {
+            throw SSHAgentError.malformedWireFrame("Invalid ECDSA signature blob")
         }
         var out = Data(repeating: 0, count: half - rBytes.count)
         out.append(rBytes)
@@ -962,13 +655,10 @@ public struct SSHSignContext: Sendable, Equatable, Hashable {
            (try? r.readString(maxLength: 256)) != nil,
            (try? r.readLengthPrefixedData(maxLength: 16 * 1024)) != nil {
             var hostFP = sessionBindings.first(where: { $0.sessionIdentifier == sessionID })?.hostKeyFingerprint
-                ?? lastBinding?.hostKeyFingerprint
             if method == "publickey-hostbound-v00@openssh.com",
                let hostKeyBlob = try? r.readLengthPrefixedData(maxLength: 16 * 1024),
                !hostKeyBlob.isEmpty {
                 let candidateFP = SSHPublicKey(keyType: "", wireBlob: hostKeyBlob).sha256Fingerprint
-                // Only trust an embedded hostKeyBlob when no session-bind exists yet OR it matches
-                // a cryptographically verified session binding for this connection.
                 if sessionBindings.isEmpty || sessionBindings.contains(where: { $0.hostKeyFingerprint == candidateFP }) {
                     hostFP = candidateFP
                 }

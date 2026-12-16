@@ -1,6 +1,6 @@
 import SwiftUI
+import VaultBase
 import VaultCore
-import VaultPrimitives
 
 /// Modal master-password confirmation sheet for ciphers protected by `reprompt != 0`.
 public struct RepromptPasswordSheet: View {

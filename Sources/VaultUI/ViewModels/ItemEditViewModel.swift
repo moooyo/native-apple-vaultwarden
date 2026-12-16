@@ -1,7 +1,7 @@
 import Foundation
 import Observation
+import VaultBase
 import VaultCore
-import VaultPrimitives
 
 /// Mutable URI row used inside `ItemEditSheet`.
 public struct EditableLoginURI: Identifiable, Sendable, Equatable, Hashable {
@@ -63,7 +63,8 @@ public final class ItemEditViewModel {
         }
     }
 
-    public let session: VaultSession
+    public let store: VaultStore
+    public var engine: VaultEngine { store.engine }
     public let isEditing: Bool
 
     /// Mutable domain model bound directly by `ItemEditSheet`.
@@ -192,14 +193,13 @@ public final class ItemEditViewModel {
         validationError == nil
     }
 
-    /// Initializes an editor for creating a new personal cipher.
     public init(
-        session: VaultSession,
+        store: VaultStore,
         type: CipherType = .login,
         folderID: String? = nil,
         favorite: Bool = false
     ) {
-        self.session = session
+        self.store = store
         self.isEditing = false
         let initial = PlaintextCipher(
             body: .defaultBody(for: type),
@@ -213,13 +213,12 @@ public final class ItemEditViewModel {
         self.initialSnapshot = Self.normalize(initial, uris: [], fields: [])
     }
 
-    /// Initializes an editor for modifying an existing `PlaintextCipher`.
     public init(
-        session: VaultSession,
+        store: VaultStore,
         existing: PlaintextCipher,
         repromptPassword: String? = nil
     ) {
-        self.session = session
+        self.store = store
         self.isEditing = true
         self.repromptPassword = repromptPassword
         var loaded = existing
@@ -284,7 +283,7 @@ public final class ItemEditViewModel {
     }
 
     @discardableResult
-    public func save() async throws -> CipherSummary {
+    public func save() async throws -> PlaintextCipher {
         if let validationError {
             errorMessage = validationError.localizedDescription
             throw validationError
@@ -296,11 +295,14 @@ public final class ItemEditViewModel {
 
         let payload = materializedCipher()
         do {
-            if isEditing {
-                return try await session.updateCipher(payload, repromptPassword: repromptPassword)
+            let result: PlaintextCipher
+            if isEditing, let id = payload.id {
+                result = try await engine.updateCipher(id: id, draft: payload, repromptPassword: repromptPassword)
             } else {
-                return try await session.createCipher(payload)
+                result = try await engine.createCipher(payload)
             }
+            await store.refreshProjections()
+            return result
         } catch {
             let mapped = VaultCoreError.map(error)
             errorMessage = mapped.localizedDescription

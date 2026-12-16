@@ -1,14 +1,11 @@
 @preconcurrency import AuthenticationServices
 import Foundation
 import os
-import VaultPrimitives
-import VaultAutoFillEngine
+import VaultBase
+import VaultCore
 
-/// Coordinates non-UI relying-party credential update reports (`SupportsCredentialUpdate`).
-///
-/// Routes each report strictly to the owning account(s) (never broadcasting cross-account
-/// metadata across sibling signed-in accounts), binds every inbox write to the target lease
-/// and `expectedSessionID`, and enforces a bounded 2500ms timeout around the OS activity token.
+/// Coordinates headless Safari relying-party credential update reports (`SupportsCredentialUpdate`)
+/// using an isolated GRDB handle + minimal write-only X25519 `HeadlessEventQueue`.
 @MainActor
 final class AutoFillCredentialUpdateCoordinator {
     private static let writeTimeout: Duration = .milliseconds(2500)
@@ -24,12 +21,12 @@ final class AutoFillCredentialUpdateCoordinator {
         userHandle: Data,
         newName: String
     ) {
-        enqueueCredentialUpdateReport(
-            .passkeyUserNameUpdated(
+        enqueue(
+            .userDetailsUpdated(
                 rpID: relyingParty,
-                userHandle: userHandle,
-                newName: newName,
-                reportedAt: Date()
+                userHandleBase64: userHandle.base64EncodedString(),
+                userName: newName,
+                displayName: newName
             )
         )
     }
@@ -38,11 +35,10 @@ final class AutoFillCredentialUpdateCoordinator {
         forRelyingParty relyingParty: String,
         credentialID: Data
     ) {
-        enqueueCredentialUpdateReport(
-            .unknownPasskey(
+        enqueue(
+            .unknownCredential(
                 rpID: relyingParty,
-                credentialID: credentialID,
-                reportedAt: Date()
+                credentialIDBase64URL: Base64URL.encode(credentialID)
             )
         )
     }
@@ -52,39 +48,28 @@ final class AutoFillCredentialUpdateCoordinator {
         userHandle: Data,
         acceptedCredentialIDs: [Data]
     ) {
-        enqueueCredentialUpdateReport(
-            .allAcceptedPasskeys(
+        enqueue(
+            .allAcceptedCredentials(
                 rpID: relyingParty,
-                userHandle: userHandle,
-                acceptedCredentialIDs: acceptedCredentialIDs,
-                reportedAt: Date()
+                userHandleBase64: userHandle.base64EncodedString(),
+                acceptedCredentialIDsBase64URL: acceptedCredentialIDs.map(Base64URL.encode)
             )
         )
     }
 
     func reportUnusedPasswordCredential(
-        forDomain domain: String,
-        userName: String
+        forDomain _: String,
+        userName _: String
     ) {
-        enqueueCredentialUpdateReport(
-            .unusedPassword(
-                domain: domain,
-                userName: userName,
-                reportedAt: Date()
-            )
-        )
+        // Unused password hints are intentionally non-destructive in OpenVault.
     }
 
-    private func enqueueCredentialUpdateReport(_ event: AutoFillCredentialUpdateEvent) {
-        // `report*` callbacks are synchronous void hooks with no `extensionContext.complete*`
-        // counterpart, and the OS may deallocate the view controller immediately after return.
-        // Run against an isolated SQLite handle that is deterministically closed on finish OR
-        // OS expiry so we neither disrupt an active interactive Picker nor trigger `0xdead10cc`.
+    private func enqueue(_ report: HeadlessCredentialUpdate) {
         let env = host.environment
         let timeout = Self.writeTimeout
 
         #if os(iOS)
-        let isolatedStoreHolder = OSAllocatedUnfairLock<VaultSQLiteStore?>(initialState: nil)
+        let isolatedDBHolder = OSAllocatedUnfairLock<VaultDatabase?>(initialState: nil)
         let taskHolder = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
         let semaphore = DispatchSemaphore(value: 0)
         ProcessInfo.processInfo.performExpiringActivity(
@@ -92,10 +77,10 @@ final class AutoFillCredentialUpdateCoordinator {
         ) { expired in
             if expired {
                 taskHolder.withLock { $0?.cancel() }
-                if let store = isolatedStoreHolder.withLock({ $0 }) {
+                if let db = isolatedDBHolder.withLock({ $0 }) {
                     let closeDone = DispatchSemaphore(value: 0)
                     Task.detached(priority: .userInitiated) {
-                        await store.closeConnection()
+                        await db.closeConnection()
                         closeDone.signal()
                     }
                     _ = closeDone.wait(timeout: .now() + .milliseconds(400))
@@ -108,11 +93,7 @@ final class AutoFillCredentialUpdateCoordinator {
                 defer { semaphore.signal() }
                 await withTaskGroup(of: Void.self) { group in
                     group.addTask(priority: .userInitiated) {
-                        await Self.writeCredentialUpdateReport(
-                            event: event,
-                            environment: env,
-                            storeHolder: isolatedStoreHolder
-                        )
+                        await Self.writeReport(report, environment: env, dbHolder: isolatedDBHolder)
                     }
                     group.addTask(priority: .utility) {
                         try? await Task.sleep(for: timeout)
@@ -120,8 +101,8 @@ final class AutoFillCredentialUpdateCoordinator {
                     _ = await group.next()
                     group.cancelAll()
                 }
-                if let store = isolatedStoreHolder.withLock({ $0 }) {
-                    await store.closeConnection()
+                if let db = isolatedDBHolder.withLock({ $0 }) {
+                    await db.closeConnection()
                 }
             }
             taskHolder.withLock { $0 = workTask }
@@ -129,64 +110,42 @@ final class AutoFillCredentialUpdateCoordinator {
             workTask.cancel()
         }
         #else
-        let isolatedStoreHolder = OSAllocatedUnfairLock<VaultSQLiteStore?>(initialState: nil)
+        let isolatedDBHolder = OSAllocatedUnfairLock<VaultDatabase?>(initialState: nil)
         Task.detached(priority: .userInitiated) {
             let token = ProcessInfo.processInfo.beginActivity(
                 options: .userInitiated,
                 reason: "Enqueue OpenVault AutoFill credential update report"
             )
-            var activityEnded = false
-            let endActivityOnce = {
-                if !activityEnded {
-                    activityEnded = true
-                    ProcessInfo.processInfo.endActivity(token)
-                }
-            }
-            defer { endActivityOnce() }
+            defer { ProcessInfo.processInfo.endActivity(token) }
 
             await withTaskGroup(of: Void.self) { group in
                 group.addTask(priority: .userInitiated) {
-                    await Self.writeCredentialUpdateReport(
-                        event: event,
-                        environment: env,
-                        storeHolder: isolatedStoreHolder
-                    )
+                    await Self.writeReport(report, environment: env, dbHolder: isolatedDBHolder)
                 }
                 group.addTask(priority: .utility) {
                     try? await Task.sleep(for: timeout)
                 }
                 _ = await group.next()
                 group.cancelAll()
-                if let store = isolatedStoreHolder.withLock({ $0 }) {
-                    await store.closeConnection()
-                }
-                endActivityOnce()
+            }
+            if let db = isolatedDBHolder.withLock({ $0 }) {
+                await db.closeConnection()
             }
         }
         #endif
     }
 
-    private nonisolated static func writeCredentialUpdateReport(
-        event: AutoFillCredentialUpdateEvent,
+    private nonisolated static func writeReport(
+        _ report: HeadlessCredentialUpdate,
         environment: AutoFillExtensionEnvironment,
-        storeHolder: OSAllocatedUnfairLock<VaultSQLiteStore?>
+        dbHolder: OSAllocatedUnfairLock<VaultDatabase?>
     ) async {
         guard !Task.isCancelled else { return }
-        guard let (isolatedStore, eventStore) = try? await environment.makeIsolatedEventStore() else {
+        guard let (isolatedDB, queue) = try? await environment.makeIsolatedHeadlessQueue() else {
             return
         }
-        storeHolder.withLock { $0 = isolatedStore }
-        defer {
-            Task.detached(priority: .userInitiated) {
-                await isolatedStore.closeConnection()
-            }
-        }
-        guard let activeAccountID = (try? await isolatedStore.activeAccountID()) ?? nil,
-              !Task.isCancelled else {
-            return
-        }
-        let staged = StagedCredentialUpdate(accountID: activeAccountID, event: event)
-        try? await eventStore.append(.credentialUpdated(staged))
-        await isolatedStore.closeConnection()
+        dbHolder.withLock { $0 = isolatedDB }
+        _ = try? await queue.enqueue(.credentialUpdate(report))
+        await isolatedDB.closeConnection()
     }
 }

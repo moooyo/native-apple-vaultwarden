@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import Testing
-@testable import VaultPrimitives
+@testable import VaultBase
 
 private func hexString(_ box: borrowing SecretBox) -> String {
     box.withUnsafeBytes { bytes in
@@ -255,5 +255,40 @@ struct Phase3Argon2AndCryptoHardeningTests {
         let restored = try SymmetricCryptoKey(combined: unwrappedBox)
         defer { restored.erase() }
         #expect(restored == innerKey)
+    }
+
+    @Test("Erased SecretBox throws keyErased instead of deriving from zero bytes")
+    func erasedSecretBoxThrowsOnKDFAndStretch() throws {
+        let mk = try KDF.deriveMasterKey(
+            password: "Password123!",
+            email: "user@example.com",
+            parameters: .pbkdf2(iterations: 5_000)
+        )
+        mk.erase()
+
+        #expect(throws: CryptoError.keyErased) {
+            _ = try KeyStretch.stretchMasterKey(mk)
+        }
+        #expect(throws: CryptoError.keyErased) {
+            _ = try KDF.masterPasswordHash(masterKey: mk, password: "Password123!")
+        }
+        #expect(throws: CryptoError.keyErased) {
+            _ = try PBKDF2.deriveSHA256(password: mk, salt: Data("salt".utf8), iterations: 1, keyLength: 32)
+        }
+    }
+
+    @Test("PublicSuffixList and PassphraseGenerator caches evict and reload cleanly")
+    func cacheEvictionReloads() throws {
+        #expect(DomainNormalizer.normalizeDomain("https://app.service.co.uk")?.registrableDomain == "service.co.uk")
+        PublicSuffixList.evictCache()
+        #expect(DomainNormalizer.normalizeDomain("https://app.service.co.uk")?.registrableDomain == "service.co.uk")
+        #expect(PublicSuffixList.toASCIIHostname("bad/host.com") == nil)
+        #expect(PublicSuffixList.toASCIIHostname("-leading.com") == nil)
+
+        let first = try PassphraseGenerator.wordlist()
+        #expect(first.count == 7_776)
+        PassphraseGenerator.evictCache()
+        let second = try PassphraseGenerator.wordlist()
+        #expect(second.count == 7_776)
     }
 }

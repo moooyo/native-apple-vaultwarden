@@ -1,7 +1,7 @@
 import Foundation
 import Testing
-import VaultTestSupport
-@testable import VaultPrimitives
+import VaultBaseTestSupport
+@testable import VaultBase
 
 @Suite("CBOR Deterministic Codec")
 struct CBORTests {

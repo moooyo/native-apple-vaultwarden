@@ -142,6 +142,9 @@ fi
 command -v xcodegen >/dev/null 2>&1 || { echo "xcodegen not found on PATH" >&2; exit 1; }
 command -v xcodebuild >/dev/null 2>&1 || { echo "xcodebuild not found" >&2; exit 1; }
 
+echo "==> Verifying V9 security boundaries..."
+./Scripts/verify-security-boundaries.sh
+
 if [[ "$SKIP_TESTS" -eq 0 ]]; then
   echo "==> Running SwiftPM test gate..."
   swift test

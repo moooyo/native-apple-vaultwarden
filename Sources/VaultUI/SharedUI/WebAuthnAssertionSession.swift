@@ -1,7 +1,7 @@
 import AuthenticationServices
 import Foundation
+import VaultBase
 import VaultCore
-import VaultPrimitives
 
 /// Shared `ASAuthorizationController` session handling WebAuthn security-key 2FA assertions
 /// across macOS and iOS/iPadOS.

@@ -1,10 +1,8 @@
 #if os(macOS)
 import Darwin
 import Foundation
-import os
-import VaultAutoFillEngine
+import VaultBase
 import VaultCore
-import VaultPrimitives
 
 public struct SSHAgentConfiguration: Sendable, Equatable {
     public let socketPath: String
@@ -22,26 +20,15 @@ public struct SSHAgentConfiguration: Sendable, Equatable {
     }
 }
 
-/// Lightweight in-process macOS Unix-domain OpenSSH agent server.
-///
-/// - Accepts connections via a single `DispatchSourceRead` on the listening socket and serves
-///   each accepted client (capped at `maxConcurrentConnections`, default 16) with simple blocking
-///   `read`/`write` on a concurrent `DispatchQueue` with `SO_RCVTIMEO`/`SO_SNDTIMEO`.
-/// - Guarantees FD safety: `unregisterConnection` removes the FD from `activeClientFDs` BEFORE
-///   `Darwin.close(fd)` runs, so `stop()`'s `Darwin.shutdown(fd, SHUT_RDWR)` can never hit a
-///   kernel-recycled descriptor.
-/// - Supports `REQUEST_IDENTITIES`, `SIGN_REQUEST` (Ed25519, ECDSA, RSA `rsa-sha2-256`/`512`),
-///   and `SSH_AGENTC_EXTENSION` (`session-bind@openssh.com`) with destination-aware approval
-///   prompts, enforced 30-second approval deadlines, and isolated single-use ephemeral keyrings
-///   when signing while the vault is locked.
+/// Lightweight in-process macOS Unix-domain OpenSSH agent server (pure CryptoKit Ed25519 + ECDSA).
 public actor SSHAgentServer {
     private static let maxSessionBindingsPerConnection = 16
 
     public let configuration: SSHAgentConfiguration
     public let approvalCache: SSHApprovalCache
 
-    private let fileStore: VaultSQLiteStore
-    private let keyring: VaultKeyring
+    private let database: VaultDatabase
+    private let engine: VaultEngine
     private let prompter: any SSHApprovalPrompter
 
     private var approvalPolicy: SSHApprovalPolicyPreference
@@ -57,23 +44,22 @@ public actor SSHAgentServer {
     private var promptInFlight = false
     private var promptWaiters: [CheckedContinuation<Void, Never>] = []
 
-    // In-memory public-key cache invalidated on SQLite revision bump or explicit refresh.
-    private var cachedIdentities: (accountID: String, revision: String?, records: [SSHPublicIdentityRecord])?
+    private var cachedIdentities: (revision: String?, unlocked: Bool, records: [SSHPublicIdentityRecord])?
 
     public var isRunning: Bool { listenFD >= 0 }
     public var activeConnectionCount: Int { activeConnections.count }
 
     public init(
         configuration: SSHAgentConfiguration,
-        fileStore: VaultSQLiteStore,
-        keyring: VaultKeyring,
+        database: VaultDatabase,
+        engine: VaultEngine,
         prompter: any SSHApprovalPrompter,
         approvalPolicy: SSHApprovalPolicyPreference = .cache15Minutes,
         approvalCache: SSHApprovalCache = SSHApprovalCache()
     ) {
         self.configuration = configuration
-        self.fileStore = fileStore
-        self.keyring = keyring
+        self.database = database
+        self.engine = engine
         self.prompter = prompter
         self.approvalPolicy = approvalPolicy
         self.approvalCache = approvalCache
@@ -93,7 +79,6 @@ public actor SSHAgentServer {
     public func start() async throws {
         guard listenFD < 0 else { return }
 
-        await approvalCache.subscribe(to: keyring)
         let (fd, identity) = try createListeningSocket(at: configuration.socketPath)
         listenFD = fd
         boundSocketIdentity = identity
@@ -109,14 +94,11 @@ public actor SSHAgentServer {
                         Darwin.accept(fd, $0, &addrLen)
                     }
                 }
-                if clientFD < 0 {
-                    if errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR { break }
-                    break
-                }
+                if clientFD < 0 { break }
+
                 var one: Int32 = 1
                 _ = setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
                 _ = fcntl(clientFD, F_SETFD, FD_CLOEXEC)
-                // On macOS/BSD, accepted sockets inherit O_NONBLOCK from listenFD; clear it for blocking I/O.
                 let clientFlags = fcntl(clientFD, F_GETFL, 0)
                 if clientFlags >= 0 && (clientFlags & O_NONBLOCK) != 0 {
                     _ = fcntl(clientFD, F_SETFL, clientFlags & ~O_NONBLOCK)
@@ -127,19 +109,20 @@ public actor SSHAgentServer {
                 _ = setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &rcvTimeout, socklen_t(MemoryLayout<timeval>.size))
                 _ = setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &sndTimeout, socklen_t(MemoryLayout<timeval>.size))
 
-                // Inspect peer identity synchronously at accept() time to eliminate PID-reuse TOCTOU.
                 guard let peer = try? SSHPeerIdentity.inspect(socketFD: clientFD) else {
                     Darwin.close(clientFD)
                     continue
                 }
                 Task { [weak self] in
-                    await self?.acceptConnection(clientFD, peer: peer)
+                    guard let self else {
+                        Darwin.close(clientFD)
+                        return
+                    }
+                    await self.acceptConnection(clientFD, peer: peer)
                 }
             }
         }
-        source.setCancelHandler {
-            Darwin.close(fd)
-        }
+        source.setCancelHandler { Darwin.close(fd) }
         acceptSource = source
         source.resume()
     }
@@ -150,7 +133,6 @@ public actor SSHAgentServer {
         listenFD = -1
         source?.cancel()
 
-        // Wake all blocking client reads immediately before cancelling tasks.
         let fdsToWake = Array(activeClientFDs.values)
         activeClientFDs.removeAll()
         for fd in fdsToWake {
@@ -160,15 +142,10 @@ public actor SSHAgentServer {
         let tasks = Array(connectionTasks.values)
         connectionTasks.removeAll()
         activeConnections.removeAll()
-        for task in tasks {
-            task.cancel()
-        }
-        for task in tasks {
-            await task.value
-        }
+        for task in tasks { task.cancel() }
+        for task in tasks { await task.value }
 
         cachedIdentities = nil
-        await approvalCache.stopObserving()
         await approvalCache.clearAll()
         unlinkSocketIfOwned(at: configuration.socketPath, expectedIdentity: boundSocketIdentity)
         boundSocketIdentity = nil
@@ -176,20 +153,23 @@ public actor SSHAgentServer {
 
     // MARK: - Public Identity Indexing & Cache
 
-    public func refreshUnlockedIdentities(accountID: String) async {
-        let indexed = await Self.indexUnlockedIdentities(accountID: accountID, fileStore: fileStore, keyring: keyring)
-        let rev = (try? await fileStore.loadSyncMetadata(accountID: accountID).syncState.lastRevisionDate) ?? nil
-        cachedIdentities = (accountID, rev, indexed)
+    public func refreshUnlockedIdentities() async {
+        let indexed = await Self.indexUnlockedIdentities(database: database, engine: engine)
+        let rev = (try? await database.loadAccount()?.lastRevisionDate) ?? nil
+        cachedIdentities = (rev, true, indexed)
     }
 
     @discardableResult
     public static func indexUnlockedIdentities(
-        accountID: String,
-        fileStore: VaultSQLiteStore,
-        keyring: VaultKeyring
+        database: VaultDatabase,
+        engine: VaultEngine
     ) async -> [SSHPublicIdentityRecord] {
-        guard await keyring.isUnlocked(accountID: accountID),
-              let sshCiphers = try? await fileStore.ciphers(accountID: accountID, type: .sshKey) else {
+        guard let userKey = try? await engine.copyUnlockedUserKeyForSSHAgent() else {
+            return []
+        }
+        defer { userKey.erase() }
+
+        guard let sshCiphers = try? await database.ciphers(ofType: .sshKey) else {
             return []
         }
 
@@ -198,9 +178,10 @@ public actor SSHAgentServer {
             && cipher.deletedDate == nil
             && cipher.archivedDate == nil
         {
-            guard let detail = try? await keyring.decryptDetail(accountID: accountID, cipher: cipher),
+            guard let detail = try? VaultCrypto.decryptCipher(cipher, using: userKey),
                   let pubLine = detail.sshKey?.publicKey,
-                  let parsed = try? SSHKeyEncoding.parseAuthorizedPublicKey(pubLine) else {
+                  let parsed = try? SSHKeyEncoding.parseAuthorizedPublicKey(pubLine),
+                  Self.isSupportedKeyType(parsed.keyType) else {
                 continue
             }
             let itemName = detail.name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -214,31 +195,37 @@ public actor SSHAgentServer {
             )
         }
         indexed.sort { $0.itemName.localizedCaseInsensitiveCompare($1.itemName) == .orderedAscending }
-        _ = try? await fileStore.mutateLocalState(accountID: accountID) { state in
-            state.sshPublicIdentities = indexed
-        }
-        return indexed
+        let snapshot = indexed
+        _ = try? await database.mutateLocalState { $0.sshPublicIdentities = snapshot }
+        return snapshot
     }
 
-    private func loadCachedIdentities(accountID: String, isUnlocked: Bool) async -> [SSHPublicIdentityRecord] {
-        let rev = (try? await fileStore.loadSyncMetadata(accountID: accountID).syncState.lastRevisionDate) ?? nil
+    private static func isSupportedKeyType(_ type: String) -> Bool {
+        type == "ssh-ed25519"
+            || type == "ecdsa-sha2-nistp256"
+            || type == "ecdsa-sha2-nistp384"
+            || type == "ecdsa-sha2-nistp521"
+    }
+
+    private func loadCachedIdentities(isUnlocked: Bool) async -> [SSHPublicIdentityRecord] {
+        let rev = (try? await database.loadAccount()?.lastRevisionDate) ?? nil
         if let cached = cachedIdentities,
-           cached.accountID == accountID,
-           cached.revision == rev {
+           cached.revision == rev,
+           cached.unlocked == isUnlocked {
             return cached.records
         }
 
         let records: [SSHPublicIdentityRecord]
         if isUnlocked {
-            records = await Self.indexUnlockedIdentities(accountID: accountID, fileStore: fileStore, keyring: keyring)
+            records = await Self.indexUnlockedIdentities(database: database, engine: engine)
         } else {
-            records = (try? await fileStore.loadLocalState(accountID: accountID).sshPublicIdentities) ?? []
+            records = (try? await database.loadLocalState().sshPublicIdentities) ?? []
         }
-        cachedIdentities = (accountID, rev, records)
+        cachedIdentities = (rev, isUnlocked, records)
         return records
     }
 
-    // MARK: - Blocking Connection Lifecycle (Dedicated I/O Queue, Safe FD Ownership)
+    // MARK: - Blocking Connection Lifecycle
 
     private func acceptConnection(_ fd: Int32, peer: SSHPeerIdentity) {
         guard listenFD >= 0, activeConnections.count < configuration.maxConcurrentConnections else {
@@ -252,7 +239,6 @@ public actor SSHAgentServer {
         let queue = ioQueue
         let task = Task { [weak self] in
             await self?.serveConnection(fd: fd, peer: peer, queue: queue)
-            // Unregister FD on actor BEFORE closing so stop() can never shutdown a recycled FD.
             await self?.unregisterConnection(connID)
             Darwin.close(fd)
         }
@@ -279,10 +265,12 @@ public actor SSHAgentServer {
                 switch req {
                 case .extensionRequest(let name, let contents):
                     if name == "session-bind@openssh.com" {
+                        // OpenSSH PROTOCOL.agent monotonicity: forwarding binds (isForwarding == true)
+                        // may be chained and terminated by a single non-forwarding authentication bind
+                        // (isForwarding == false). Once a non-forwarding bind is present, reject all further binds.
                         if sessionBindings.count < Self.maxSessionBindingsPerConnection,
-                           let binding = try? SSHSessionBinding.parseAndVerify(contents: contents),
-                           // OpenSSH monotonicity: once forwarded, reject any subsequent non-forwarding bind.
-                           !(sessionBindings.contains(where: \.isForwarding) && !binding.isForwarding) {
+                           !sessionBindings.contains(where: { !$0.isForwarding }),
+                           let binding = try? SSHSessionBinding.parseAndVerify(contents: contents) {
                             sessionBindings.append(binding)
                             response = .success
                         } else {
@@ -315,13 +303,8 @@ public actor SSHAgentServer {
                         guard let base = raw.baseAddress else { return -2 }
                         return Darwin.read(fd, base.advanced(by: total), count - total)
                     }
-                    if n > 0 {
-                        total += n
-                        continue
-                    }
-                    if n < 0 && errno == EINTR {
-                        continue
-                    }
+                    if n > 0 { total += n; continue }
+                    if n < 0 && errno == EINTR { continue }
                     continuation.resume(returning: nil)
                     return
                 }
@@ -341,13 +324,8 @@ public actor SSHAgentServer {
                         guard let base = raw.baseAddress else { return -2 }
                         return Darwin.write(fd, base.advanced(by: total), count - total)
                     }
-                    if n > 0 {
-                        total += n
-                        continue
-                    }
-                    if n < 0 && errno == EINTR {
-                        continue
-                    }
+                    if n > 0 { total += n; continue }
+                    if n < 0 && errno == EINTR { continue }
                     continuation.resume(returning: false)
                     return
                 }
@@ -365,7 +343,14 @@ public actor SSHAgentServer {
     ) async -> SSHAgentResponse {
         switch request {
         case .requestIdentities:
-            return await handleRequestIdentities()
+            let unlocked = await engine.isUnlocked
+            let records = await loadCachedIdentities(isUnlocked: unlocked)
+            let identities: [SSHAgentIdentity] = records.compactMap { rec in
+                guard let blob = Data(base64Encoded: rec.publicKeyBlobBase64) else { return nil }
+                return SSHAgentIdentity(keyBlob: blob, comment: rec.itemName)
+            }
+            return .identitiesAnswer(identities)
+
         case .signRequest(let keyBlob, let data, let flags):
             return await handleSignRequest(
                 keyBlob: keyBlob,
@@ -374,24 +359,13 @@ public actor SSHAgentServer {
                 peer: peer,
                 sessionBindings: sessionBindings
             )
+
         case .extensionRequest:
             return .extensionFailure
+
         case .unsupported:
             return .failure
         }
-    }
-
-    private func handleRequestIdentities() async -> SSHAgentResponse {
-        guard let accountID = try? await fileStore.activeAccountID() else {
-            return .identitiesAnswer([])
-        }
-        let unlocked = await keyring.isUnlocked(accountID: accountID)
-        let records = await loadCachedIdentities(accountID: accountID, isUnlocked: unlocked)
-        let identities: [SSHAgentIdentity] = records.compactMap { rec in
-            guard let blob = Data(base64Encoded: rec.publicKeyBlobBase64) else { return nil }
-            return SSHAgentIdentity(keyBlob: blob, comment: rec.itemName)
-        }
-        return .identitiesAnswer(identities)
     }
 
     private func handleSignRequest(
@@ -401,11 +375,8 @@ public actor SSHAgentServer {
         peer: SSHPeerIdentity,
         sessionBindings: [SSHSessionBinding]
     ) async -> SSHAgentResponse {
-        guard let accountID = try? await fileStore.activeAccountID() else {
-            return .failure
-        }
-        let wasLocked = !(await keyring.isUnlocked(accountID: accountID))
-        let records = await loadCachedIdentities(accountID: accountID, isUnlocked: !wasLocked)
+        let wasLocked = !(await engine.isUnlocked)
+        let records = await loadCachedIdentities(isUnlocked: !wasLocked)
 
         let targetB64 = keyBlob.base64EncodedString()
         guard let matched = records.first(where: { $0.publicKeyBlobBase64 == targetB64 }) else {
@@ -419,7 +390,6 @@ public actor SSHAgentServer {
         let cachedApproval: Bool
         if !wasLocked && approvalPolicy != .askEveryTime {
             cachedApproval = await approvalCache.isApproved(
-                accountID: accountID,
                 cipherID: matched.cipherID,
                 peer: peer,
                 destinationKey: destinationKey
@@ -428,16 +398,15 @@ public actor SSHAgentServer {
             cachedApproval = false
         }
 
-        let approved: Bool
         var ephemeralUserKey: SymmetricCryptoKey?
         defer { ephemeralUserKey?.erase() }
 
+        let approved: Bool
         if cachedApproval {
             approved = true
         } else {
             let decision = await requestApprovalSerializedWithDeadline(
                 SSHApprovalRequest(
-                    accountID: accountID,
                     cipherID: matched.cipherID,
                     itemName: matched.itemName,
                     publicKeyFingerprint: fingerprint,
@@ -454,18 +423,13 @@ public actor SSHAgentServer {
                 approved = true
                 ephemeralUserKey = key
             case .approved(let requestedDuration):
-                // When the vault started locked, signing requires an isolated ephemeral key so
-                // we never rely on or forcibly relock the user's shared GUI keyring.
                 if wasLocked {
                     approved = false
                 } else {
                     approved = true
                     let effective = clampDuration(requestedDuration, to: approvalPolicy)
-                    // Re-verify the vault is still unlocked after the prompt await so a concurrent
-                    // lock cannot leave a stale approval entry behind.
-                    if effective != .once, await keyring.isUnlocked(accountID: accountID) {
+                    if effective != .once, await engine.isUnlocked {
                         await approvalCache.recordApproval(
-                            accountID: accountID,
                             cipherID: matched.cipherID,
                             peer: peer,
                             destinationKey: destinationKey,
@@ -476,53 +440,34 @@ public actor SSHAgentServer {
             }
         }
 
-        guard approved else {
+        guard approved else { return .failure }
+
+        let signingKey: SymmetricCryptoKey
+        if let ephemeralUserKey {
+            signingKey = ephemeralUserKey
+        } else if let copy = try? await engine.copyUnlockedUserKeyForSSHAgent() {
+            ephemeralUserKey = copy // ensures defer wipes the copy
+            signingKey = copy
+        } else {
             return .failure
         }
 
-        let signingKeyring: VaultKeyring
-        let ownsEphemeralKeyring: Bool
-        if let ephemeralUserKey {
-            let tempKeyring = VaultKeyring()
-            guard (try? await tempKeyring.unlock(accountID: accountID, userKey: ephemeralUserKey)) != nil else {
-                await tempKeyring.lockAll()
-                return .failure
-            }
-            signingKeyring = tempKeyring
-            ownsEphemeralKeyring = true
-        } else {
-            signingKeyring = keyring
-            ownsEphemeralKeyring = false
+        guard let cipher = try? await database.cipher(id: matched.cipherID),
+              cipher.organizationId == nil,
+              cipher.type == .sshKey,
+              cipher.deletedDate == nil,
+              cipher.archivedDate == nil,
+              let detail = try? VaultCrypto.decryptCipher(cipher, using: signingKey),
+              let pem = detail.sshKey?.privateKey,
+              let parsedKey = try? SSHSigningKey.parse(privateKeyPEM: pem),
+              parsedKey.publicKey.wireBlob == keyBlob,
+              let signature = try? parsedKey.sign(data, flags: flags) else {
+            return .failure
         }
-
-        let response: SSHAgentResponse
-        if await signingKeyring.isUnlocked(accountID: accountID),
-           let cipher = try? await fileStore.cipher(accountID: accountID, id: matched.cipherID),
-           cipher.organizationId == nil,
-           cipher.type == .sshKey,
-           cipher.deletedDate == nil,
-           cipher.archivedDate == nil,
-           let detail = try? await signingKeyring.decryptDetail(accountID: accountID, cipher: cipher),
-           let pem = detail.sshKey?.privateKey,
-           let signingKey = try? SSHSigningKey.parse(privateKeyPEM: pem),
-           signingKey.publicKey.wireBlob == keyBlob,
-           let signature = try? signingKey.sign(data, flags: flags) {
-            response = .signResponse(signature: signature)
-        } else {
-            response = .failure
-        }
-
-        if ownsEphemeralKeyring {
-            await signingKeyring.lockAll()
-            await fileStore.closeConnection()
-        }
-        return response
+        return .signResponse(signature: signature)
     }
 
-    private func clampDuration(
-        _ requested: SSHApprovalDuration,
-        to policy: SSHApprovalPolicyPreference
-    ) -> SSHApprovalDuration {
+    private func clampDuration(_ requested: SSHApprovalDuration, to policy: SSHApprovalPolicyPreference) -> SSHApprovalDuration {
         switch policy {
         case .askEveryTime:
             return .once
@@ -537,43 +482,36 @@ public actor SSHAgentServer {
         }
     }
 
-    /// Serializes concurrent biometric prompts AND enforces `configuration.approvalTimeout` (default 30s)
-    /// so a hung or dismissed dialog never deadlocks the agent.
     private func requestApprovalSerializedWithDeadline(_ request: SSHApprovalRequest) async -> SSHApprovalDecision {
         while promptInFlight {
             await withCheckedContinuation { continuation in
                 promptWaiters.append(continuation)
             }
+            if Task.isCancelled { return .denied }
         }
+        guard !Task.isCancelled else { return .denied }
+        let remaining = ContinuousClock.now.duration(to: request.deadline)
+        guard remaining > .zero else { return .denied }
+
         promptInFlight = true
         defer {
             promptInFlight = false
             if !promptWaiters.isEmpty {
-                let next = promptWaiters.removeFirst()
-                next.resume()
+                promptWaiters.removeFirst().resume()
             }
         }
 
         let prompter = self.prompter
-        let timeout = configuration.approvalTimeout
         return await withTaskGroup(of: SSHApprovalDecision.self) { group in
+            group.addTask { await prompter.requestApproval(request) }
             group.addTask {
-                await prompter.requestApproval(request)
-            }
-            group.addTask {
-                do {
-                    try await Task.sleep(for: timeout)
-                } catch {
-                    return .denied
-                }
+                do { try await Task.sleep(for: remaining) } catch { return .denied }
                 return .denied
             }
             let first = await group.next() ?? .denied
             group.cancelAll()
             while let trailing = await group.next() {
-                if case .approvedWithEphemeralKey(let lateKey) = trailing {
-                    lateKey.erase()
-                }
+                trailing.eraseEphemeralKeyIfNeeded()
             }
             return first
         }
@@ -613,14 +551,10 @@ public actor SSHAgentServer {
         }
         _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
         let flags = fcntl(fd, F_GETFL, 0)
-        if flags >= 0 {
-            _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
-        }
+        if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
 
         withUnsafeMutableBytes(of: &addr.sun_path) { raw in
-            for (i, byte) in pathUTF8.enumerated() {
-                raw[i] = byte
-            }
+            for (i, byte) in pathUTF8.enumerated() { raw[i] = byte }
             raw[pathUTF8.count] = 0
         }
 

@@ -1,52 +1,41 @@
-import BackgroundTasks
 import Foundation
 import Observation
 import os
 import SwiftUI
 import UIKit
-import VaultAutoFillEngine
+import VaultBase
 import VaultCore
-import VaultPrimitives
 import VaultUI
 
-/// Signed-only composition root for the iOS/iPadOS application shell.
+/// Store-First iOS/iPadOS composition root.
 ///
-/// Composes `HostContainerBootstrap` (`VaultSQLiteStore` + `VaultSession`), `VaultStore`,
-/// and shared ViewModels. Explicitly closes the shared App Group SQLite handle on background
-/// entry and `BGProcessingTask` completion to guarantee zero `0xdead10cc` terminations.
+/// Guarantees zero iOS `0xdead10cc` terminations by stopping the timeout watchdog, pausing
+/// `VaultEngine` background loops, suspending `VaultStore` event consumption, waiting for any
+/// `.immediately` lock to settle, and closing the shared App Group GRDB handle inside an
+/// expiration-guarded `UIApplication.beginBackgroundTask` on both `.background` and
+/// `protectedDataWillBecomeUnavailableNotification`.
 @MainActor
 @Observable
 final class IOSCompositionRoot {
     private static let deviceIdentifierDefaultsKey = "dev.moooyo.openvault.ios.device-identifier"
 
-    // MARK: - Observable State
-
-    private(set) var session: VaultSession?
+    private(set) var database: VaultDatabase?
+    private(set) var engine: VaultEngine?
     private(set) var store: VaultStore?
     private(set) var timeoutCoordinator: SessionTimeoutCoordinator?
-    private(set) var settingsModel: SettingsViewModel?
     private(set) var generatorModel: GeneratorViewModel?
+    private(set) var loginModel: LoginViewModel?
 
     private(set) var bootstrapError: String?
     /// Remains `false` while no app scene is active or while monotonic auto-lock evaluation
     /// is still running on foreground return.
     private(set) var foregroundReady: Bool = false
 
-    var pendingAutoFillStatus: PendingAutoFillHandoffStatus {
-        store?.pendingAutoFillStatus ?? PendingAutoFillHandoffStatus()
-    }
-
-    var pendingAutoFillSaveCount: Int {
-        store?.pendingAutoFillSaveCount ?? 0
-    }
-
-    var pendingAutoFillPromptMessage: String? {
-        let count = pendingAutoFillSaveCount
+    var pendingHeadlessPromptMessage: String? {
+        let count = store?.syncStatus.pendingHeadlessEvents ?? 0
         guard count > 0 else { return nil }
-        return String(localized: "Unlock to upload \(count) staged AutoFill item(s) to Vaultwarden.")
+        return String(localized: "Unlock to upload \(count) staged Safari AutoFill update(s) to Vaultwarden.")
     }
-
-    // MARK: - Private Lifecycle State
 
     @ObservationIgnored private let logger = Logger(subsystem: "dev.moooyo.openvault", category: "IOSCompositionRoot")
     let clipboard = IOSClipboard()
@@ -55,11 +44,8 @@ final class IOSCompositionRoot {
     @ObservationIgnored private var bootstrapTask: Task<Void, Never>?
     @ObservationIgnored private var lifecycleTask: Task<Void, Never>?
     @ObservationIgnored private var notificationObservers: [any NSObjectProtocol] = []
-    @ObservationIgnored private var hasRegisteredBackgroundInboxTask: Bool = false
 
     init() {
-        HostContainerBootstrap.cleanupTemporaryStagingDirectories()
-        registerBackgroundInboxDrainTaskIfNeeded()
         notificationObservers = [
             NotificationCenter.default.addObserver(
                 forName: UIApplication.protectedDataWillBecomeUnavailableNotification,
@@ -67,7 +53,7 @@ final class IOSCompositionRoot {
                 queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    await self?.timeoutCoordinator?.handleSystemEvent(.screenLock)
+                    await self?.handleProtectedDataUnavailable()
                 }
             },
             NotificationCenter.default.addObserver(
@@ -75,18 +61,14 @@ final class IOSCompositionRoot {
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    self?.recordUserActivity()
-                }
+                MainActor.assumeIsolated { self?.recordUserActivity() }
             },
             NotificationCenter.default.addObserver(
                 forName: UITextView.textDidChangeNotification,
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    self?.recordUserActivity()
-                }
+                MainActor.assumeIsolated { self?.recordUserActivity() }
             },
         ]
     }
@@ -101,7 +83,7 @@ final class IOSCompositionRoot {
     func makeScenePlatformBridge() -> IOSPlatformBridge {
         let bridge = IOSPlatformBridge(clipboard: clipboard)
         bridge.contentGenerationProvider = { [weak self] in
-            self?.store?.contentGeneration ?? UUID()
+            self?.store?.contentGeneration ?? 0
         }
         return bridge
     }
@@ -117,7 +99,7 @@ final class IOSCompositionRoot {
     // MARK: - Bootstrap
 
     func bootstrapIfNeeded() async {
-        if session != nil { return }
+        if engine != nil { return }
         if let existingTask = bootstrapTask {
             await existingTask.value
             return
@@ -134,7 +116,7 @@ final class IOSCompositionRoot {
     func retryBootstrap() async {
         bootstrapError = nil
         await bootstrapIfNeeded()
-        if session != nil, hasActiveScene {
+        if engine != nil, hasActiveScene {
             let task = enqueuePrepareForeground()
             await task.value
         }
@@ -147,7 +129,7 @@ final class IOSCompositionRoot {
 
         switch phase {
         case .active:
-            if !foregroundReady || session == nil {
+            if !foregroundReady || engine == nil {
                 enqueuePrepareForeground()
             }
         case .inactive:
@@ -197,88 +179,74 @@ final class IOSCompositionRoot {
         return task
     }
 
+    private func handleProtectedDataUnavailable() async {
+        foregroundReady = false
+        await withBackgroundTask(name: "OpenVault.ProtectedDataLock") {
+            self.timeoutCoordinator?.stop()
+            await self.engine?.pauseBackgroundWork()
+            await self.timeoutCoordinator?.handleSystemEvent(.screenLock)
+            self.store?.suspendForBackground()
+            await self.database?.closeConnection()
+        }
+    }
+
     func handleEnterBackground() async {
         guard !hasForegroundScene else { return }
         foregroundReady = false
-        let bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "OpenVault.SQLiteBackgroundClose")
-        defer {
-            if bgTaskID != .invalid {
-                UIApplication.shared.endBackgroundTask(bgTaskID)
-            }
+        await withBackgroundTask(name: "OpenVault.SQLiteBackgroundClose") {
+            // Stop every timer/stream BEFORE closing SQLite so nothing can reopen the file handle
+            // while iOS suspends the process (`0xdead10cc` prevention).
+            self.timeoutCoordinator?.stop()
+            await self.engine?.pauseBackgroundWork()
+            await self.timeoutCoordinator?.handleSystemEvent(.background)
+            self.store?.suspendForBackground()
+            await self.database?.closeConnection()
         }
-        await timeoutCoordinator?.handleSystemEvent(.background)
-        scheduleBackgroundInboxDrainIfUnlocked()
-        // Close the shared App Group SQLite handle before suspension to prevent iOS `0xdead10cc`.
-        await session?.fileStore.closeConnection()
     }
 
     func prepareForeground() async {
         await bootstrapIfNeeded()
 
-        guard let store, let settingsModel else {
+        guard let store, let engine else {
             if hasActiveScene {
                 foregroundReady = true
             }
             return
         }
 
+        await store.resumeFromBackground()
+        timeoutCoordinator?.start()
         await timeoutCoordinator?.evaluateIdleTimeout()
 
         guard hasActiveScene else { return }
         foregroundReady = true
 
-        if case .unlocked(let account) = store.phase {
-            await settingsModel.loadStatus(for: account)
-            _ = await store.drainAutoFillHandoffs()
+        if store.isUnlocked {
+            await engine.resumeBackgroundWork()
+            _ = await store.drainHeadlessEvents()
         } else if case .locked = store.phase {
-            await store.refreshPendingAutoFillStatus()
+            await store.refreshSyncStatus()
         }
     }
 
-    // MARK: - iOS Background Inbox Drain (`BGProcessingTask`)
-
-    private func registerBackgroundInboxDrainTaskIfNeeded() {
-        guard !hasRegisteredBackgroundInboxTask else { return }
-        hasRegisteredBackgroundInboxTask = true
-        let identifier = OpenVaultConstants.BackgroundTask.inboxSyncIdentifier
-        BGTaskScheduler.shared.register(forTaskWithIdentifier: identifier, using: nil) { [weak self] task in
-            guard let processingTask = task as? BGProcessingTask else {
-                task.setTaskCompleted(success: false)
-                return
-            }
-            let work = Task { @MainActor [weak self] in
-                if let self, let store = self.store, store.isUnlocked {
-                    await self.timeoutCoordinator?.evaluateIdleTimeout()
-                    if store.isUnlocked {
-                        let drained = await store.drainAutoFillHandoffs()
-                        if drained > 0 {
-                            _ = await store.syncIfNeeded(forceFullSync: false)
-                        }
-                    }
-                }
-                await self?.session?.fileStore.closeConnection()
-                processingTask.setTaskCompleted(success: true)
-            }
-            processingTask.expirationHandler = {
-                work.cancel()
+    private func withBackgroundTask(
+        name: String,
+        operation: @MainActor () async -> Void
+    ) async {
+        var bgTaskID: UIBackgroundTaskIdentifier = .invalid
+        bgTaskID = UIApplication.shared.beginBackgroundTask(withName: name) {
+            if bgTaskID != .invalid {
+                UIApplication.shared.endBackgroundTask(bgTaskID)
+                bgTaskID = .invalid
             }
         }
-    }
-
-    private func scheduleBackgroundInboxDrainIfUnlocked() {
-        guard store?.isUnlocked == true else {
-            BGTaskScheduler.shared.cancel(
-                taskRequestWithIdentifier: OpenVaultConstants.BackgroundTask.inboxSyncIdentifier
-            )
-            return
+        defer {
+            if bgTaskID != .invalid {
+                UIApplication.shared.endBackgroundTask(bgTaskID)
+                bgTaskID = .invalid
+            }
         }
-        let request = BGProcessingTaskRequest(
-            identifier: OpenVaultConstants.BackgroundTask.inboxSyncIdentifier
-        )
-        request.requiresNetworkConnectivity = true
-        request.requiresExternalPower = false
-        request.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
-        try? BGTaskScheduler.shared.submit(request)
+        await operation()
     }
 
     // MARK: - Unlocked Session Housekeeping
@@ -286,9 +254,7 @@ final class IOSCompositionRoot {
     func clearUnlockedViewModels() {
         clipboard.clearIfOwned()
         generatorModel?.clear()
-        store?.clearSyncFeedback()
-        settingsModel?.clearTransientSessionState()
-        HostContainerBootstrap.cleanupTemporaryStagingDirectories()
+        loginModel?.clearSecretsOnBackground()
     }
 
     func recordUserActivity(force: Bool = false) {
@@ -302,42 +268,36 @@ final class IOSCompositionRoot {
         do {
             let model = UIDevice.current.model.trimmingCharacters(in: .whitespacesAndNewlines)
             let deviceName = model.isEmpty ? "OpenVault iOS" : "OpenVault (\(model))"
-            let bootstrapped = try await HostContainerBootstrap.bootstrap(
-                HostContainerBootstrap.Options(
-                    deviceIdentifierDefaultsKey: Self.deviceIdentifierDefaultsKey,
-                    deviceType: DeviceMetadata.DeviceType.iOS,
-                    deviceName: deviceName,
-                    appGroupID: OpenVaultConstants.appGroupID,
-                    sharedGroupSubdirectory: nil,
-                    failWhenConfiguredAppGroupUnavailable: false
-                )
+            let device = DeviceMetadata(
+                type: DeviceMetadata.DeviceType.iOS,
+                identifier: OpenVaultConstants.persistentDeviceIdentifier(key: Self.deviceIdentifierDefaultsKey),
+                name: deviceName
+            )
+            let bootstrapped = try HostContainerBootstrap.bootstrap(
+                device: device,
+                appGroupID: OpenVaultConstants.configuredAppGroupID,
+                failWhenConfiguredAppGroupUnavailable: false
             )
 
-            let session = bootstrapped.session
-            let store = VaultStore(session: session)
-            let settingsModel = SettingsViewModel(store: store)
-            let generatorModel = GeneratorViewModel(session: session)
-            let timeout = SessionTimeoutCoordinator(store: store, settingsModel: settingsModel)
+            let engine = bootstrapped.engine
+            let store = VaultStore(engine: engine)
+            let generatorModel = GeneratorViewModel(engine: engine)
+            let loginModel = LoginViewModel(store: store)
+            let timeout = SessionTimeoutCoordinator(store: store)
 
-            self.session = session
+            self.database = bootstrapped.database
+            self.engine = engine
             self.store = store
-            self.settingsModel = settingsModel
             self.generatorModel = generatorModel
+            self.loginModel = loginModel
             self.timeoutCoordinator = timeout
 
             timeout.start()
             await store.bootstrap()
-            if let active = store.activeAccount {
-                await settingsModel.loadStatus(for: active)
-            } else {
-                await settingsModel.loadFromCore()
-            }
             self.bootstrapError = nil
-            logger.notice("OpenVault iOS composition root initialized.")
+            logger.notice("OpenVault iOS V9 composition root initialized.")
         } catch {
-            logger.error(
-                "OpenVault iOS bootstrap failed: \(LogRedaction.redact(error.localizedDescription), privacy: .public)"
-            )
+            logger.error("OpenVault iOS bootstrap failed: \(error.localizedDescription, privacy: .public)")
             self.bootstrapError = error.localizedDescription
         }
     }

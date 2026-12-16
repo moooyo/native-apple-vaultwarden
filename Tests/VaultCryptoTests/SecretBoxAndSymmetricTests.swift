@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-@testable import VaultPrimitives
+@testable import VaultBase
 
 @Suite("SecretBox, Base64URL, KeyStretch, SymmetricCrypto, and Checksum")
 struct SecretBoxAndSymmetricTests {

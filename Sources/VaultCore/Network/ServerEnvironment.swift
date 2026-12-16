@@ -129,16 +129,18 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
     }
 
     private static func isValidHeaderName(_ name: String) -> Bool {
+        // RFC 7230 §3.2.6 tchar: "!" / "#" / "$" / "%" / "&" / "'" / "*" / "+" / "-" / "." /
+        // "^" / "_" / "`" / "|" / "~" / DIGIT / ALPHA
+        guard !name.isEmpty else { return false }
         for scalar in name.unicodeScalars {
-            // RFC 7230 token characters: visible ASCII excluding delimiters and whitespace/control.
-            if scalar.value <= 0x20 || scalar.value >= 0x7F {
-                return false
-            }
+            let v = scalar.value
+            let isAlphaNum = (v >= 0x30 && v <= 0x39) || (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A)
+            if isAlphaNum { continue }
             switch scalar {
-            case ":", "\r", "\n":
-                return false
+            case "!", "#", "$", "%", "&", "'", "*", "+", "-", ".", "^", "_", "`", "|", "~":
+                continue
             default:
-                break
+                return false
             }
         }
         return true

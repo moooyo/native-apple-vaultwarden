@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-@testable import VaultPrimitives
+@testable import VaultBase
 
 @Suite("PasswordGenerator")
 struct PasswordGeneratorTests {

@@ -1,8 +1,8 @@
 @preconcurrency import AuthenticationServices
 import os
 import SwiftUI
-import VaultPrimitives
-import VaultAutoFillEngine
+import VaultBase
+import VaultCore
 
 #if canImport(UIKit)
 import UIKit
@@ -465,15 +465,15 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
 
     func cancelRequest(for error: Error) async {
         let code: ASExtensionError.Code
-        if let readerError = error as? VaultReaderError {
-            switch readerError {
-            case .userCanceled:
+        if let afError = error as? AutoFillError {
+            switch afError {
+            case .cancelled:
                 code = .userCanceled
-            case .biometricUnavailable, .biometricInvalidated, .locked:
+            case .locked, .noAccount, .repromptRequired:
                 code = .userInteractionRequired
-            case .notFound, .invalidRecordIdentifier:
+            case .itemNotFound:
                 code = .credentialIdentityNotFound
-            case .excludedCredentialExists:
+            case .excludedCredentialMatch:
                 code = .matchedExcludedCredential
             default:
                 code = .failed

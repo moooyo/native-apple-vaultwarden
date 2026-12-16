@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# OpenVault Security Boundary Guard.
+# OpenVault V9 Security Boundary Guard.
 #
 # Verifies static repository invariants:
-# - Personal direct-distribution macOS host (Hardened Runtime, unsandboxed for ~/.openvault/agent.sock)
-#   with zero temporary sandbox exceptions and zero disable-library-validation across all targets.
-# - Pure zero-network SQLite AutoFill extensions (OS sandbox blocks sockets on macOS; static module
-#   isolation enforces zero networking on both macOS and iOS).
-# - Strict host-private vs shared Keychain separation, zero third-party SwiftPM dependencies, and
-#   zero plaintext secrets persisted in SQLite.
+# - Zero temporary sandbox exceptions and zero `disable-library-validation` across all targets.
+# - macOS host (`OpenVault.app`): Hardened Runtime, unsandboxed for `~/.openvault/agent.sock`,
+#   holding strictly App Group + Data Protection Keychain sharing entitlements.
+# - macOS AutoFill (`OpenVaultAutoFill.appex`): App Sandbox enabled, `network.client = true`
+#   for direct Vaultwarden REST commits, `network.server` forbidden.
+# - Strictly 1 approved external SwiftPM dependency (`GRDB.swift` only — zero `swift-syntax`, zero `SQLCipher`).
+# - Strictly zero-I/O `VaultBase` module.
+# - Zero plaintext OAuth/biometric secrets persisted in GRDB SQLite storage.
+# - AutoFill extension never links or imports `VaultSSHAgent`.
 # Optionally inspects a built macOS `.app` bundle's live signed entitlements via `codesign`.
 #
 # Usage:
@@ -26,7 +29,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h|--help)
-      sed -n '3,14p' "$0"
+      sed -n '3,19p' "$0"
       exit 0
       ;;
     *)
@@ -38,6 +41,7 @@ done
 
 python3 -I - "$REPO_ROOT" "$APP_BUNDLE" <<'PY'
 from __future__ import annotations
+import json
 import pathlib
 import plistlib
 import re
@@ -67,45 +71,41 @@ for ent_path in sorted((repo / "Config/Entitlements").glob("*.entitlements")):
         if key == "com.apple.security.cs.disable-library-validation":
             fail(f"{ent_path.relative_to(repo)}: forbidden entitlement '{key}'")
 
-# 2. macOS host entitlements: personal direct-distribution keeping App Group +
-#    Data Protection Keychain sharing without temporary exceptions.
+# 2. macOS host entitlements: Hardened Runtime personal direct-distribution with strict allowlist.
 allowed_mac_host_entitlements = {
     "com.apple.security.application-groups",
     "keychain-access-groups",
 }
-for rel in (
-    "Config/Entitlements/OpenVault-macOS.entitlements",
-):
-    mac_ent_path = repo / rel
-    mac_ent = load_plist(mac_ent_path)
-    extra_mac = sorted(set(mac_ent.keys()) - allowed_mac_host_entitlements)
-    missing_mac = sorted(allowed_mac_host_entitlements - set(mac_ent.keys()))
-    if extra_mac:
-        fail(f"{rel}: unexpected entitlement(s): {', '.join(extra_mac)}")
-    if missing_mac:
-        fail(f"{rel}: missing required entitlement(s): {', '.join(missing_mac)}")
+mac_ent_rel = "Config/Entitlements/OpenVault-macOS.entitlements"
+mac_ent = load_plist(repo / mac_ent_rel)
+extra_mac = sorted(set(mac_ent.keys()) - allowed_mac_host_entitlements)
+missing_mac = sorted(allowed_mac_host_entitlements - set(mac_ent.keys()))
+if extra_mac:
+    fail(f"{mac_ent_rel}: unexpected entitlement(s): {', '.join(extra_mac)}")
+if missing_mac:
+    fail(f"{mac_ent_rel}: missing required entitlement(s): {', '.join(missing_mac)}")
 
-# 3. Pure zero-network AutoFill extensions:
-#    - macOS `.appex` runs inside App Sandbox without `network.client`/`network.server` (OS-enforced).
-#    - iOS `.appex` also forbids those keys and relies on static module isolation (checks #7 & #8).
-for rel in [
-    "Config/Entitlements/OpenVaultAutoFill-macOS.entitlements",
-    "Config/Entitlements/OpenVaultAutoFill-iOS.entitlements",
-]:
-    data = load_plist(repo / rel)
-    for forbidden_net in ("com.apple.security.network.client", "com.apple.security.network.server"):
-        if forbidden_net in data:
-            fail(f"{rel}: zero-network AutoFill extension must not hold '{forbidden_net}'")
+# 3. AutoFill extension entitlements:
+#    - macOS `.appex` MUST be sandboxed (`app-sandbox == true`) with `network.client == true`
+#      and MUST NOT listen as a server (`network.server`).
+#    - iOS `.appex` MUST NOT hold `network.server`.
+mac_af_rel = "Config/Entitlements/OpenVaultAutoFill-macOS.entitlements"
+mac_af = load_plist(repo / mac_af_rel)
+if mac_af.get("com.apple.security.app-sandbox") is not True:
+    fail(f"{mac_af_rel}: macOS AutoFill extension must enable com.apple.security.app-sandbox")
+if mac_af.get("com.apple.security.network.client") is not True:
+    fail(f"{mac_af_rel}: V9 macOS AutoFill extension requires com.apple.security.network.client = true")
+if "com.apple.security.network.server" in mac_af:
+    fail(f"{mac_af_rel}: AutoFill extension must not hold com.apple.security.network.server")
 
-# 4. Host macOS & iOS Info.plists must declare process-private Keychain access group & zero legacy XPC keys.
-for rel in [
-    "App/macOS/App/Info-macOS.plist",
-    "App/iOS/App/Info-iOS.plist",
-]:
+ios_af_rel = "Config/Entitlements/OpenVaultAutoFill-iOS.entitlements"
+ios_af = load_plist(repo / ios_af_rel)
+if "com.apple.security.network.server" in ios_af:
+    fail(f"{ios_af_rel}: AutoFill extension must not hold com.apple.security.network.server")
+
+# 4. Host macOS & iOS Info.plists must declare shared App Group & Keychain keys and zero legacy XPC/BGTask keys.
+for rel in ("App/macOS/App/Info-macOS.plist", "App/iOS/App/Info-iOS.plist"):
     info = load_plist(repo / rel)
-    expected = "$(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)"
-    if info.get("OpenVaultPrivateKeychainAccessGroup") != expected:
-        fail(f"{rel}: OpenVaultPrivateKeychainAccessGroup must equal '{expected}'")
     if not info.get("OpenVaultAppGroupID"):
         fail(f"{rel}: missing OpenVaultAppGroupID")
     if not info.get("OpenVaultKeychainAccessGroup"):
@@ -116,92 +116,65 @@ for rel in [
         "OpenVaultCoreSSHMachService",
         "OpenVaultCoreLaunchAgentPlist",
         "OpenVaultSSHBridgeLaunchAgentPlist",
+        "BGTaskSchedulerPermittedIdentifiers",
     ):
         if obsolete_key in info:
-            fail(f"{rel}: obsolete XPC/LaunchAgent key '{obsolete_key}' must be removed")
+            fail(f"{rel}: obsolete key '{obsolete_key}' must be removed")
 
-# 5. Zero third-party SwiftPM dependencies (no swift-syntax, no SQLCipher) and strict zero-I/O VaultPrimitives.
-project_spec = (repo / "project.yml").read_text(encoding="utf-8")
+# 5. Approved SwiftPM external dependency allowlist: strictly `grdb.swift` (zero swift-syntax, zero SQLCipher).
 package_swift = (repo / "Package.swift").read_text(encoding="utf-8")
 package_resolved_path = repo / "Package.resolved"
-package_resolved = package_resolved_path.read_text(encoding="utf-8") if package_resolved_path.exists() else ""
 if "swift-syntax" in package_swift.lower() or "swiftsyntax" in package_swift.lower():
     fail("Package.swift: must not depend on swift-syntax")
-if "swift-syntax" in package_resolved.lower() or "swiftsyntax" in package_resolved.lower():
-    fail("Package.resolved: must not pin swift-syntax")
 if "sqlcipher" in package_swift.lower():
     fail("Package.swift: must not depend on SQLCipher")
 
-for swift_file in sorted((repo / "Sources/VaultPrimitives").rglob("*.swift")):
-    text = swift_file.read_text(encoding="utf-8")
-    for forbidden_io in ("Bundle.main", "UserDefaults", "FileHandle"):
-        if forbidden_io in text:
-            fail(f"{swift_file.relative_to(repo)}: VaultPrimitives must remain strictly zero-I/O (found '{forbidden_io}')")
+if package_resolved_path.exists():
+    resolved_json = json.loads(package_resolved_path.read_text(encoding="utf-8"))
+    allowed_pins = {"grdb.swift"}
+    for pin in resolved_json.get("pins", []):
+        identity = str(pin.get("identity", "")).lower()
+        if identity not in allowed_pins:
+            fail(f"Package.resolved: unapproved external SwiftPM dependency '{identity}' (allowlist: {sorted(allowed_pins)})")
 
-# 6. VaultStorage models must never persist refresh tokens, remembered-device tokens, or biometric envelopes.
-for storage_rel in ("Sources/VaultStorage/StorageModels.swift", "Sources/VaultStorage/VaultSQLiteStore.swift"):
+# 6. VaultBase must remain strictly zero-I/O.
+vault_base_dir = repo / "Sources/VaultBase"
+if not vault_base_dir.is_dir():
+    fail("Sources/VaultBase: missing VaultBase module directory")
+else:
+    for swift_file in sorted(vault_base_dir.rglob("*.swift")):
+        text = swift_file.read_text(encoding="utf-8")
+        for forbidden_io in ("Bundle.main", "UserDefaults", "FileHandle", "URLSession"):
+            if forbidden_io in text:
+                fail(f"{swift_file.relative_to(repo)}: VaultBase must remain strictly zero-I/O (found '{forbidden_io}')")
+
+# 7. GRDB SQLite storage models must never persist refresh tokens, remembered-device tokens, or biometric envelopes.
+for storage_rel in ("Sources/VaultCore/Storage/StorageModels.swift", "Sources/VaultCore/Storage/VaultDatabase.swift"):
     storage_path = repo / storage_rel
     if not storage_path.exists():
-        fail(f"{storage_rel}: missing SQLite storage source")
+        fail(f"{storage_rel}: missing GRDB storage source")
     else:
         store_text = storage_path.read_text(encoding="utf-8")
         code_only = "\n".join(line for line in store_text.splitlines() if not line.lstrip().startswith("//"))
-        for forbidden_field in ("refreshToken", "rememberedDevice", "biometricEnvelope", "GeneratorHistoryItem"):
+        for forbidden_field in ("refreshToken", "rememberedDevice", "biometricEnvelope"):
             if re.search(rf"\b{forbidden_field}\b", code_only):
                 fail(f"{storage_rel}: must not persist '{forbidden_field}' in SQLite storage")
 
-# 7. Least-Privilege AutoFill & Zero-Dependency DesignSystem invariants:
-#    - VaultAutoFillEngine must never depend on VaultCore or SQLCipher, and must not house host-only secrets/crypto.
-#    - AutoFillExtensionBase must never link VaultCore, SQLCipher, or VaultUI.
-#    - VaultDesignSystem must remain zero-dependency.
-vr_match = re.search(r'\.target\(\s*name:\s*"VaultAutoFillEngine".*?\n        \),', package_swift, re.S)
-if not vr_match:
-    fail("Package.swift: unable to locate VaultAutoFillEngine target")
-else:
-    vr_block = vr_match.group(0)
-    for forbidden in ("VaultCore", "SQLCipher"):
-        if forbidden in vr_block:
-            fail(f"Package.swift: VaultAutoFillEngine must not depend on '{forbidden}'")
-
-for forbidden_host_file in (
-    "Sources/VaultAutoFillEngine/SecurityBridge/DatabaseKeyProvider.swift",
-    "Sources/VaultAutoFillEngine/SecurityBridge/SessionTokenStore.swift",
-    "Sources/VaultAutoFillEngine/Keyring/VaultKeyring+SendsAndAttachments.swift",
-    "Sources/VaultAutoFillEngine/SecurityBridge/AutoFillSnapshotStore.swift",
-    "Sources/VaultAutoFillEngine/SecurityBridge/AutoFillEventInbox.swift",
-    "Sources/VaultAutoFillEngine/SecurityBridge/AutoFillAccessState.swift",
-    "Sources/VaultAutoFillEngine/SecurityBridge/AutoFillDirectUploader.swift",
-):
-    if (repo / forbidden_host_file).exists():
-        fail(f"{forbidden_host_file}: removed or host-only file must not exist in VaultAutoFillEngine")
-
-if (repo / "Sources/VaultUI/Intents/OpenVaultAppIntents.swift").exists():
-    fail("Sources/VaultUI/Intents/OpenVaultAppIntents.swift: removed AppIntents/Spotlight bridge must not exist")
-
-vds_match = re.search(r'\.target\(\s*name:\s*"VaultDesignSystem".*?\n        \),', package_swift, re.S)
-if not vds_match:
-    fail("Package.swift: unable to locate VaultDesignSystem target")
-else:
-    vds_block = vds_match.group(0)
-    for forbidden in ("VaultCore", "VaultPrimitives", "VaultAutoFillEngine", "SQLCipher"):
-        if forbidden in vds_block:
-            fail(f"Package.swift: VaultDesignSystem must remain zero-dependency (found '{forbidden}')")
-
+# 8. AutoFill extension must never link or import VaultSSHAgent.
+project_spec = (repo / "project.yml").read_text(encoding="utf-8")
 af_match = re.search(r"  AutoFillExtensionBase:\n(.*?)(?=\ntargets:|\n  [A-Za-z0-9_-]+:|\Z)", project_spec, re.S)
 if not af_match:
     fail("project.yml: unable to locate AutoFillExtensionBase template")
 else:
     af_block = af_match.group(1)
-    for forbidden in ("VaultCore", "VaultSSHAgent", "SQLCipher", "VaultUI"):
+    for forbidden in ("VaultSSHAgent", "SQLCipher"):
         if re.search(rf"product:\s*{re.escape(forbidden)}\b", af_block):
             fail(f"project.yml: AutoFillExtensionBase must not depend on '{forbidden}'")
 
-# 8. AutoFill extension source files must never import VaultCore, VaultSSHAgent, or VaultUI.
 for swift_file in sorted((repo / "App/AutoFill").rglob("*.swift")):
     text = swift_file.read_text(encoding="utf-8")
-    for forbidden in ("VaultCore", "VaultSSHAgent", "VaultUI"):
-        if re.search(rf"^\s*(?:@testable\s+)?import\s+{forbidden}\b", text, re.M):
-            fail(f"{swift_file.relative_to(repo)}: AutoFill extension must not import {forbidden}")
+    if re.search(r"^\s*(?:@testable\s+)?import\s+VaultSSHAgent\b", text, re.M):
+        fail(f"{swift_file.relative_to(repo)}: AutoFill extension must not import VaultSSHAgent")
 
 # 9. Optional live signed `.app` bundle entitlement & packaging verification.
 if app_bundle is not None:
@@ -248,11 +221,13 @@ if app_bundle is not None:
         else:
             live_af_ent = extract_live_entitlements(autofill_bundle)
             if live_af_ent is not None:
+                if live_af_ent.get("com.apple.security.app-sandbox") is not True:
+                    fail(f"{autofill_bundle}: live signed AutoFill must enable com.apple.security.app-sandbox")
                 for key in live_af_ent.keys():
                     if key.startswith("com.apple.security.temporary-exception."):
                         fail(f"{autofill_bundle}: live signed AutoFill carries forbidden temporary exception '{key}'")
-                    if key in ("com.apple.security.network.client", "com.apple.security.network.server"):
-                        fail(f"{autofill_bundle}: live signed zero-network AutoFill must not hold '{key}'")
+                    if key == "com.apple.security.network.server":
+                        fail(f"{autofill_bundle}: live signed AutoFill must not hold '{key}'")
 
 if failures:
     print("Security boundary verification FAILED:", file=sys.stderr)

@@ -1,12 +1,12 @@
 import SwiftUI
+import VaultBase
 import VaultCore
-import VaultPrimitives
 
 /// Unified cross-platform sign-in screen (macOS 26 / iOS 26 / iPadOS 26).
 public struct LoginScreen: View {
     @Environment(\.platformBridge) private var platformBridge
     @Environment(\.locale) private var locale
-    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.scenePhase) private var scenePhase
 
     private let viewModel: LoginViewModel
     private let onAuthenticated: () -> Void
@@ -67,7 +67,7 @@ public struct LoginScreen: View {
             #endif
             Button {
                 let trimmed = otherServerDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty { viewModel.selectRecentServer(trimmed) }
+                if !trimmed.isEmpty { viewModel.serverURL = trimmed }
                 otherServerDraft = ""
             } label: { Text("Save", bundle: .module) }
             .disabled(otherServerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -90,6 +90,12 @@ public struct LoginScreen: View {
         }
         .sheet(isPresented: $isPresentingHomelabSheet) {
             HomelabNetworkSheet(loginViewModel: viewModel, onDismiss: { isPresentingHomelabSheet = false })
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active {
+                showPassword = false
+                viewModel.clearSecretsOnBackground()
+            }
         }
     }
 
@@ -133,7 +139,7 @@ public struct LoginScreen: View {
                             if !viewModel.recentServers.isEmpty {
                                 Menu {
                                     ForEach(viewModel.recentServers, id: \.self) { url in
-                                        Button(serverHostname(url)) { viewModel.selectRecentServer(url) }
+                                        Button(serverHostname(url)) { viewModel.serverURL = url }
                                     }
                                     Divider()
                                     Button {
@@ -212,7 +218,7 @@ public struct LoginScreen: View {
                         }
                     }
 
-                    if viewModel.homelab.hasCustomNetworkConfiguration {
+                    if viewModel.hasHomelabOverrides {
                         homelabSummaryButton(viewModel: viewModel)
                     }
                 }
@@ -351,10 +357,11 @@ public struct LoginScreen: View {
     }
 
     private func homelabSummaryButton(viewModel: LoginViewModel) -> some View {
+        let parsedHeaders = (try? HomelabNetworkValidation.validateCustomHeadersText(viewModel.customHeadersText)) ?? [:]
         let summary = HomelabNetworkSummary.summaryText(
-            identityURL: viewModel.homelab.identityURL,
-            apiURL: viewModel.homelab.apiURL,
-            config: viewModel.homelab.stagedNetworkConfig,
+            identityURL: viewModel.customIdentityURL,
+            apiURL: viewModel.customAPIURL,
+            config: HomelabNetworkConfig(customHeaders: parsedHeaders),
             locale: locale
         )
         return Button { isPresentingHomelabSheet = true } label: {
@@ -392,14 +399,14 @@ public struct LoginScreen: View {
         guard !email.isEmpty, email.contains("@") else { return }
         isPresentingPasswordHintAlert = false
         passwordHintEmailDraft = ""
-        Task { _ = await viewModel.requestPasswordHint(email: email) }
+        viewModel.email = email
+        Task { await viewModel.requestPasswordHint() }
     }
 
     private func submitLogin() {
         guard viewModel.canSubmit else { return }
         Task {
-            let outcome = await viewModel.submit()
-            if case .authenticated = outcome {
+            if await viewModel.submit() != nil {
                 authSuccessCount &+= 1
                 onAuthenticated()
             } else if viewModel.errorMessage != nil {
@@ -422,8 +429,7 @@ public struct LoginScreen: View {
             do {
                 guard let tokenJSON = try await platformBridge.performWebAuthnTwoFactorAssertion(challenge),
                       viewModel.activeWebAuthnChallenge == challenge else { return }
-                let outcome = await viewModel.submitWebAuthnAssertion(tokenJSON)
-                if case .authenticated = outcome {
+                if await viewModel.submitWebAuthnAssertion(tokenJSON) != nil {
                     authSuccessCount &+= 1
                     onAuthenticated()
                 } else if viewModel.errorMessage != nil {

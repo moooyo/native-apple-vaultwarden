@@ -1,8 +1,8 @@
 import CryptoKit
 import Foundation
 import Testing
-import VaultTestSupport
-@testable import VaultPrimitives
+import VaultBaseTestSupport
+@testable import VaultBase
 
 @Suite("COSEKey Encoding and Decoding")
 struct COSEKeyTests {

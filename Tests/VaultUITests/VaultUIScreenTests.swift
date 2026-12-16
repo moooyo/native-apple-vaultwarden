@@ -1,78 +1,55 @@
-import CoreGraphics
-import CoreImage
 import Foundation
-import ImageIO
 import SwiftUI
 import Testing
-import UniformTypeIdentifiers
-import VaultAutoFillEngine
+import VaultBase
 import VaultCore
-import VaultPrimitives
 import VaultTestSupport
 @testable import VaultUI
 
-@Suite("VaultUI Screens & Formatting")
+@Suite("VaultUI V9 Store & Screens")
 @MainActor
 struct VaultUIScreenTests {
-    private func makeSession(rootDir: URL) throws -> VaultSession {
-        let fileStore = try VaultSQLiteStore(rootDirectory: rootDir)
-        let kc = InMemoryKeychainItemStore()
-        let keychain = KeychainBridge(
+    private func makeEngine(rootDir: URL) -> VaultEngine {
+        let database = VaultDatabase(directoryURL: rootDir)
+        let keychain = KeychainStore(
             configuration: .dataProtection(accessGroup: "test.ui", service: "dev.openvault.test.ui"),
-            itemStore: kc
+            itemStore: InMemoryKeychainItemStore()
         )
-        return VaultSession(
-            fileStore: fileStore,
-            keyring: VaultKeyring(),
+        return VaultEngine(
+            database: database,
             keychain: keychain,
-            sessionTokenStore: KeychainSessionTokenStore(keychain: keychain),
-            identityPublisher: NoopCredentialIdentityPublisher(),
-            configuration: VaultSessionConfiguration(enableAutomaticBackgroundSync: false)
+            identityPublisher: NoopCredentialIdentityPublisher()
         )
     }
 
-    @Test("All SharedUI screens instantiate cleanly with real VaultSession & VaultStore")
+    @Test("All V9 SharedUI screens instantiate cleanly with VaultEngine & Store-First VaultStore")
     func sharedScreensInstantiate() throws {
         let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ov-ui-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("ov9-ui-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
 
-        let session = try makeSession(rootDir: root)
-        let store = VaultStore(session: session)
-        let suiteName = "dev.moooyo.openvault.ui-test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-        let settingsVM = SettingsViewModel(store: store, preferences: defaults)
-        let generatorVM = GeneratorViewModel(session: session)
+        let engine = makeEngine(rootDir: root)
+        let store = VaultStore(engine: engine)
+        let generatorVM = GeneratorViewModel(engine: engine)
         let detailVM = ItemDetailViewModel(store: store)
-        let editVM = ItemEditViewModel(session: session, type: .login)
-        let loginVM = LoginViewModel(session: session)
+        let editVM = ItemEditViewModel(store: store, type: .login)
+        let loginVM = LoginViewModel(store: store)
 
         let sampleAccount = AccountInfo(
             id: "acct-ui",
             email: "ui@example.com",
-            serverURL: "https://vault.example.com",
-            isActive: true,
-            isUnlocked: true
+            serverURL: "https://vault.example.com"
         )
-        let unlockVM = UnlockViewModel(session: session, account: sampleAccount)
 
         _ = LoginScreen(viewModel: loginVM, onAuthenticated: {})
-        _ = UnlockScreen(viewModel: unlockVM, onSignOut: {})
-        _ = CodesScreen(store: store, accountID: sampleAccount.id, clipboardLifetime: 30)
-        _ = GeneratorScreen(viewModel: generatorVM, accountID: sampleAccount.id, clipboardLifetime: 30)
-        _ = SyncStatusScreen(store: store, accountID: sampleAccount.id)
-        _ = SettingsScreen(
-            settingsModel: settingsVM,
-            store: store,
-            account: sampleAccount,
-            folders: [],
-            itemCount: 0
-        )
+        _ = UnlockScreen(store: store, account: sampleAccount, onSignOut: {})
+        _ = CodesScreen(store: store)
+        _ = GeneratorScreen(viewModel: generatorVM, clipboardLifetime: 30)
+        _ = SyncStatusScreen(store: store)
+        _ = SettingsScreen(store: store)
         _ = ItemDetailScreen(
             viewModel: detailVM,
-            accountID: sampleAccount.id,
             cipherID: "c-1",
             clipboardLifetime: 30,
             folders: [],
@@ -82,35 +59,51 @@ struct VaultUIScreenTests {
         )
         _ = ItemEditSheet(
             viewModel: editVM,
-            accountID: sampleAccount.id,
             folders: [],
             onSaved: { _ in },
             onCancel: {}
         )
     }
 
-    @Test("VaultFeedbackFormatter produces localized bulk & restore feedback")
-    func feedbackFormatting() {
-        let bulk = VaultFeedbackFormatter.bulkToast(
-            action: .archived,
-            result: VaultListViewModel.BulkOperationResult(succeededIDs: ["1", "2"], failedIDs: []),
-            locale: Locale(identifier: "en")
-        )
-        #expect(!bulk.isEmpty)
+    @Test("VaultFeedbackFormatter & ItemEditViewModel dirty detection work cleanly")
+    func feedbackAndEditDirtyDetection() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ov9-ui-fmt-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
 
-        let summary = CipherSummary(
+        let engine = makeEngine(rootDir: root)
+        let store = VaultStore(engine: engine)
+
+        let editVM = ItemEditViewModel(store: store, type: .login)
+        #expect(editVM.hasUnsavedChanges == false)
+        #expect(editVM.validationError == .emptyName)
+        editVM.name = "GitHub"
+        #expect(editVM.hasUnsavedChanges == true)
+        #expect(editVM.validationError == nil)
+
+        let loginVM = LoginViewModel(store: store)
+        loginVM.password = "TopSecret!"
+        loginVM.twoFactorCode = "123456"
+        loginVM.clearSecretsOnBackground()
+        #expect(loginVM.password.isEmpty)
+        #expect(loginVM.twoFactorCode.isEmpty)
+
+        let item = VaultItemIndex(
             id: "c-1",
-            accountID: "acct-1",
             type: .login,
             name: "Example",
+            subtitle: "user@example.com",
             folderID: "f-1",
-            revisionDate: Date()
+            revisionDate: Date(),
+            archivedDate: Date()
         )
-        let restore = VaultFeedbackFormatter.restoreToast(
-            for: summary,
-            folders: [FolderSummary(id: "f-1", accountID: "acct-1", name: "Work", itemCount: 1)],
+        let subtitle = VaultFeedbackFormatter.hiddenSubtitle(
+            for: item,
+            folderNamesByID: ["f-1": "Work"],
             locale: Locale(identifier: "en")
         )
-        #expect(restore.contains("Work") || !restore.isEmpty)
+        #expect(subtitle != nil)
+        #expect(subtitle?.isEmpty == false)
     }
 }
