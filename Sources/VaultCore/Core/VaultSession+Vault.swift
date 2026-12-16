@@ -133,13 +133,14 @@ extension VaultSession {
 
     public func totpCodes(at date: Date = Date()) async throws -> [TOTPCodeSnapshot] {
         let (account, _) = try await requireUnlockedAccount()
-        let cache = try await fileStore.loadVaultCache(accountID: account.id)
+        let loginCiphers = try await fileStore.ciphers(accountID: account.id, type: .login)
+        let loginsByID = Dictionary(uniqueKeysWithValues: loginCiphers.map { ($0.id, $0) })
         let totpSummaries = cachedSummaries.filter { $0.isActive && $0.type == .login && $0.hasTOTP }
 
         var snapshots: [TOTPCodeSnapshot] = []
         snapshots.reserveCapacity(totpSummaries.count)
         for summary in totpSummaries {
-            guard let response = cache.ciphers[summary.id],
+            guard let response = loginsByID[summary.id],
                   let rawSeed = try? await keyring.decryptLoginTOTP(accountID: account.id, cipher: response),
                   let config = try? TOTP.parse(rawSeed) else {
                 continue
@@ -241,12 +242,6 @@ extension VaultSession {
         let created: CipherResponse
         do {
             created = try await client.createCipher(request, accountID: account.id, generation: expectedGen)
-        } catch NetworkingError.offline {
-            return try await enqueueOfflineCipherCreate(
-                request: request,
-                accountID: account.id,
-                expectedGeneration: expectedGen
-            )
         } catch {
             throw VaultCoreError.map(error)
         }
@@ -314,14 +309,6 @@ extension VaultSession {
                 request: request,
                 accountID: account.id,
                 generation: expectedGen
-            )
-        } catch NetworkingError.offline {
-            return try await enqueueOfflineCipherUpdate(
-                id: id,
-                request: request,
-                existing: existing,
-                accountID: account.id,
-                expectedGeneration: expectedGen
             )
         } catch {
             throw VaultCoreError.map(error)
@@ -970,8 +957,8 @@ extension VaultSession {
             expectedGeneration: expectedGeneration
         )
         emit(.vaultChanged(accountID: accountID))
-        if !suppressDerivedProjectionRefresh {
-            await refreshDerivedProjections(accountID: accountID, expectedGeneration: expectedGeneration)
+        if derivedProjectionRefreshDepth == 0 {
+            await refreshSingleCipherDerivedProjection(response, accountID: accountID, expectedGeneration: expectedGeneration)
         }
         return summary
     }

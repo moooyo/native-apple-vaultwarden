@@ -156,63 +156,19 @@ public struct DenyAllSSHApprovalPrompter: SSHApprovalPrompter, Sendable {
     }
 }
 
-/// Headless macOS `SSHApprovalPrompter` used by the standalone `OpenVaultSSHAgent.app` helper.
-///
-/// Performs JIT single-cipher biometric unlock directly via `KeychainBridge` + `VaultKeyring`
-/// without waking or depending on the GUI app, and supports clamshell macOS login-password fallback.
-public final class StandaloneSSHBiometricPrompter: SSHApprovalPrompter, Sendable {
-    private let fileStore: VaultSQLiteStore
-    private let keyring: VaultKeyring
-    private let keychain: KeychainBridge
-
-    public init(
-        fileStore: VaultSQLiteStore,
-        keyring: VaultKeyring,
-        keychain: KeychainBridge
-    ) {
-        self.fileStore = fileStore
-        self.keyring = keyring
-        self.keychain = keychain
-    }
-
-    public func requestApproval(_ request: SSHApprovalRequest) async -> SSHApprovalDecision {
-        let policy = (try? await fileStore.loadPolicy().sshApprovalPolicy) ?? .cache15Minutes
-        let desiredDuration: SSHApprovalDuration = switch policy {
-        case .askEveryTime: .once
-        case .cache15Minutes: .minutes(15)
-        case .untilVaultLocks: .untilLock
-        }
-        let reason = request.localizedPromptReason
-
-        if !request.isVaultLocked {
-            let verified = await Self.evaluateDeviceOwnerPresence(reason: reason)
-            return verified ? .approved(duration: desiredDuration) : .denied
-        }
-
-        // JIT unlock solely for this single signing request without waking GUI.
-        guard await keychain.isBiometricUnlockEnabled(accountID: request.accountID) else {
-            return .denied
-        }
-        do {
-            let userKey = try await keychain.unlockWithBiometrics(reason: reason, accountID: request.accountID)
-            defer { userKey.erase() }
-            _ = try await keyring.unlock(accountID: request.accountID, userKey: userKey)
-            return .approved(duration: desiredDuration)
-        } catch {
-            return .denied
+/// Shared macOS hardware-presence authentication helper (Touch ID, Apple Watch, or
+/// macOS login-password fallback when operating in clamshell mode).
+public enum SSHDeviceOwnerAuth {
+    private final class ContextBox: @unchecked Sendable {
+        let raw: LAContext
+        init() {
+            let ctx = LAContext()
+            ctx.touchIDAuthenticationAllowableReuseDuration = 0
+            self.raw = ctx
         }
     }
 
-    /// Evaluates Touch ID, Apple Watch, or macOS login password (clamshell fallback).
-    public static func evaluateDeviceOwnerPresence(reason: String) async -> Bool {
-        final class ContextBox: @unchecked Sendable {
-            let raw: LAContext
-            init() {
-                let ctx = LAContext()
-                ctx.touchIDAuthenticationAllowableReuseDuration = 0
-                self.raw = ctx
-            }
-        }
+    public static func evaluatePresence(reason: String) async -> Bool {
         let box = ContextBox()
         var error: NSError?
         let policy: LAPolicy

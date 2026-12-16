@@ -125,8 +125,8 @@ extension VaultSession {
         )
         var stagedPasskeyCipherIDs: [String: String] = remappedCipherIDs
         var drainedCount = 0
-        suppressDerivedProjectionRefresh = true
-        defer { suppressDerivedProjectionRefresh = false }
+        derivedProjectionRefreshDepth += 1
+        defer { derivedProjectionRefreshDepth = max(0, derivedProjectionRefreshDepth - 1) }
 
         // 1. Passkey registrations
         for registration in snapshot.passkeyRegistrations {
@@ -373,7 +373,6 @@ extension VaultSession {
             }
         }
 
-        suppressDerivedProjectionRefresh = false
         if drainedCount > 0 {
             await refreshDerivedProjections(accountID: account.id, expectedGeneration: expectedGen)
         }
@@ -381,6 +380,43 @@ extension VaultSession {
     }
 
     // MARK: - Derived Projections (SQLite Sealed Display Index + OS AutoFill Identities + SSH Public Keys)
+
+    /// Incremental O(1) derived projection refresh after a single cipher mutation:
+    /// updates only the changed cipher's `display_index` row, refreshes SSH identities only when
+    /// an SSH key changed, and publishes OS AutoFill identities from in-memory projections.
+    func refreshSingleCipherDerivedProjection(
+        _ cipher: CipherResponse,
+        accountID: String,
+        expectedGeneration: UInt64
+    ) async {
+        guard generation == expectedGeneration, unlockedAccountID == accountID else { return }
+
+        #if os(macOS)
+        if cipher.type == .sshKey {
+            await sshController.refreshPublicIdentities(accountID: accountID)
+        }
+        #endif
+
+        let publishedAt = Date()
+        if (try? await AutoFillDisplayIndex.publishSingle(
+            accountID: accountID,
+            cipher: cipher,
+            store: fileStore,
+            keyring: keyring
+        )) != nil {
+            _ = try? await fileStore.mutateLocalState(accountID: accountID) { state in
+                state.autoFillIndexPublishedAt = publishedAt
+            }
+        }
+
+        guard generation == expectedGeneration, unlockedAccountID == accountID else { return }
+        let identities = SystemCredentialIdentityPublisher.buildIdentities(
+            accountID: accountID,
+            projections: cachedIdentityProjections,
+            recentUse: cachedRecentUse
+        )
+        await identityPublisher.replaceAll(identities)
+    }
 
     func refreshDerivedProjections(accountID: String, expectedGeneration: UInt64) async {
         guard generation == expectedGeneration, unlockedAccountID == accountID else { return }

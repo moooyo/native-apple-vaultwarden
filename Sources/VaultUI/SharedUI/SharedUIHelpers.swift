@@ -109,29 +109,6 @@ extension FieldType {
     var labelText: Text { Text(localizationKey, bundle: .module) }
 }
 
-extension SendFilter {
-    var localizationKey: LocalizedStringKey {
-        switch self {
-        case .all: "All"
-        case .text: "Text"
-        case .file: "File"
-        }
-    }
-    var labelText: Text { Text(localizationKey, bundle: .module) }
-}
-
-extension SendType {
-    var localizationKey: LocalizedStringKey {
-        switch self {
-        case .text: "Text"
-        case .file: "File"
-        }
-    }
-    var symbolName: String { self == .text ? "doc.text.fill" : "doc.fill" }
-    var accentColor: Color { self == .text ? .blue : .indigo }
-    var labelText: Text { Text(localizationKey, bundle: .module) }
-}
-
 extension GeneratorMode {
     var localizationKey: LocalizedStringKey {
         switch self {

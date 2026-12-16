@@ -512,38 +512,12 @@ struct ServerEnvironmentAndTransportTests {
         #expect(BitwardenAPIClient.parseRetryAfter(from: validResponse) == 2.5)
     }
 
-    @Test("SignalRProtocol parses multi-frame Vaultwarden push notifications, pings, and close frames")
-    func signalRProtocolFrameParsing() {
-        let raw = [
-            "{}",
-            #"{"type":6}"#,
-            #"{"type":1,"target":"ReceiveMessage","arguments":[{"type":0,"payload":{"id":"cipher-42"}}]}"#,
-            #"{"type":1,"target":"ReceiveMessage","arguments":[{"type":2,"payload":{"Id":"cipher-del"}}]}"#,
-            #"{"type":1,"target":"ReceiveMessage","arguments":[{"type":4}]}"#,
-            #"{"type":1,"target":"ReceiveMessage","arguments":[{"type":11}]}"#,
-            #"{"type":7,"error":"token expired"}"#,
-        ].joined(separator: "\u{1e}") + "\u{1e}"
-
-        let frames = SignalRProtocol.parseFrames(from: raw)
-        #expect(frames == [
-            .ignored,
-            .ping,
-            .push(.syncCipherUpdate(cipherID: "cipher-42")),
-            .push(.syncCipherDelete(cipherID: "cipher-del")),
-            .push(.syncVault),
-            .push(.logOut),
-            .close(error: "token expired"),
-        ])
-    }
-
-    @Test("ServerEnvironment builds SignalR WebSocket URLs and honors homelab allowedExternalHosts")
-    func homelabWebSocketURLAndExternalHostAllowlist() throws {
+    @Test("ServerEnvironment honors homelab allowedExternalHosts")
+    func homelabExternalHostAllowlist() throws {
         let env = try ServerEnvironment(
             baseURL: URL(string: "https://vault.home.lan")!,
             allowedExternalHosts: ["s3.home.lan"]
         )
-        let wsURL = try env.notificationsWebSocketURL(accessToken: "jwt-123")
-        #expect(wsURL.absoluteString == "wss://vault.home.lan/notifications/hub?access_token=jwt-123")
 
         let allowedMinio = URL(string: "https://s3.home.lan/attachments/a1")!
         #expect(try env.validateExternalURL(allowedMinio) == allowedMinio)
@@ -593,61 +567,6 @@ struct ServerEnvironmentAndTransportTests {
         )
         #expect(lastReceived.withLock { $0 } == 4096)
         #expect(try Data(contentsOf: dest).count == 4096)
-    }
-
-    @Test("HTTPTransport.webSocketTask attaches TLS/redirect delegate and extractSPKIData matches OpenSSL X.509 SPKI SHA-256")
-    func webSocketDelegateAndCanonicalSPKIExtraction() throws {
-        // 1. WebSocket task MUST carry a DirectHTTPDelegate so Homelab TLS & redirect blocking apply
-        let transport = HTTPTransport()
-        defer { transport.invalidateAndCancel() }
-        let wsTask = try transport.webSocketTask(with: URL(string: "wss://vault.example.com/notifications/hub?access_token=abc")!)
-        #expect(wsTask.delegate is DirectHTTPDelegate)
-        wsTask.cancel()
-
-        // 2. Canonical ASN.1 DER SubjectPublicKeyInfo extraction matches OpenSSL x509 -pubkey | pkey -pubin -outform der | sha256
-        #if os(macOS)
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ov-spki-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: dir) }
-
-        let keyURL = dir.appendingPathComponent("key.pem")
-        let certDERURL = dir.appendingPathComponent("cert.der")
-        let spkiDERURL = dir.appendingPathComponent("spki.der")
-
-        let gen = Process()
-        gen.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
-        gen.arguments = [
-            "req", "-x509", "-newkey", "ec",
-            "-pkeyopt", "ec_paramgen_curve:prime256v1",
-            "-nodes", "-keyout", keyURL.path,
-            "-outform", "DER", "-out", certDERURL.path,
-            "-days", "1", "-subj", "/CN=vault.home.lan"
-        ]
-        gen.standardOutput = Pipe()
-        gen.standardError = Pipe()
-        try gen.run()
-        gen.waitUntilExit()
-        #expect(gen.terminationStatus == 0)
-
-        let pub = Process()
-        pub.executableURL = URL(fileURLWithPath: "/bin/sh")
-        pub.arguments = [
-            "-c",
-            "/usr/bin/openssl x509 -inform DER -in \"\(certDERURL.path)\" -pubkey -noout | /usr/bin/openssl pkey -pubin -outform DER -out \"\(spkiDERURL.path)\""
-        ]
-        pub.standardOutput = Pipe()
-        pub.standardError = Pipe()
-        try pub.run()
-        pub.waitUntilExit()
-        #expect(pub.terminationStatus == 0)
-
-        let certDER = try Data(contentsOf: certDERURL)
-        let expectedSPKI = try Data(contentsOf: spkiDERURL)
-        let extractedSPKI = try #require(DirectHTTPDelegate.extractSPKIData(from: certDER))
-        #expect(extractedSPKI == expectedSPKI)
-        #expect(Data(SHA256.hash(data: extractedSPKI)) == Data(SHA256.hash(data: expectedSPKI)))
-        #endif
     }
 }
 

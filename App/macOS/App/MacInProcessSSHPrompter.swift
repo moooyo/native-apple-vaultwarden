@@ -1,11 +1,10 @@
 import Foundation
-import LocalAuthentication
 import os
 import VaultCore
 import VaultSSHAgent
 
-/// Headless macOS `SSHApprovalPrompter` backed directly by system `LAContext`
-/// (Touch ID / Apple Watch / macOS login password).
+/// Headless macOS in-process `SSHApprovalPrompter` backed by system `LAContext`
+/// (Touch ID / Apple Watch / macOS login password in clamshell mode).
 final class MacInProcessSSHPrompter: SSHApprovalPrompter, Sendable {
     private let sessionProviderLock = OSAllocatedUnfairLock<(@Sendable () -> VaultSession?)?>(initialState: nil)
 
@@ -22,10 +21,10 @@ final class MacInProcessSSHPrompter: SSHApprovalPrompter, Sendable {
 
         let policy = await session.policy().sshApprovalPolicy
         let desiredDuration = Self.duration(for: policy)
-        let reason = Self.localizedReason(for: request)
+        let reason = request.localizedPromptReason
 
         if !request.isVaultLocked {
-            let verified = await Self.evaluateFreshHardwarePresence(reason: reason)
+            let verified = await SSHDeviceOwnerAuth.evaluatePresence(reason: reason)
             return verified ? .approved(duration: desiredDuration) : .denied
         }
 
@@ -45,49 +44,9 @@ final class MacInProcessSSHPrompter: SSHApprovalPrompter, Sendable {
 
     static func duration(for policy: SSHApprovalPolicyPreference) -> SSHApprovalDuration {
         switch policy {
-        case .askEveryTime:
-            return .once
-        case .cache15Minutes:
-            return .minutes(15)
-        case .untilVaultLocks:
-            return .untilLock
-        }
-    }
-
-    static func localizedReason(for request: SSHApprovalRequest) -> String {
-        request.localizedPromptReason
-    }
-
-    private final class SendableLAContext: @unchecked Sendable {
-        let raw: LAContext
-        init() {
-            let ctx = LAContext()
-            ctx.touchIDAuthenticationAllowableReuseDuration = 0
-            self.raw = ctx
-        }
-    }
-
-    private static func evaluateFreshHardwarePresence(reason: String) async -> Bool {
-        let contextBox = SendableLAContext()
-
-        var error: NSError?
-        let policy: LAPolicy
-        if contextBox.raw.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) {
-            policy = .deviceOwnerAuthentication
-        } else if contextBox.raw.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error) {
-            policy = .deviceOwnerAuthenticationWithBiometrics
-        } else {
-            return false
-        }
-
-        return await withTaskCancellationHandler {
-            do {
-                return try await contextBox.raw.evaluatePolicy(policy, localizedReason: reason)
-            } catch {
-                return false
-            }
-        } onCancel: {
-            contextBox.raw.invalidate()
+        case .askEveryTime: return .once
+        case .cache15Minutes: return .minutes(15)
+        case .untilVaultLocks: return .untilLock
         }
     }
 }

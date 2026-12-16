@@ -8,7 +8,6 @@ import VaultUI
 enum IOSDestination: Hashable {
     case vault
     case codes
-    case send
     case generator
     case search
     case type(CipherType)
@@ -31,7 +30,6 @@ struct IOSUnlockedWorkspace: View {
     @State private var vaultListModel: VaultListViewModel
     @State private var searchListModel: VaultListViewModel
     @State private var codesModel: CodesViewModel
-    @State private var sendModel: SendWorkspaceViewModel
     @State private var commandCoordinator: WorkspaceCommandCoordinator
     @State private var toastCoordinator = VaultToastCoordinator()
     @State private var selectedTab: IOSDestination = .vault
@@ -41,7 +39,6 @@ struct IOSUnlockedWorkspace: View {
     @State private var isPresentingAddAccountSheet = false
     @State private var addAccountLoginModel: LoginViewModel?
     @State private var codesEditPresentation: IOSEditPresentation?
-    @State private var sendCreateTrigger = 0
     @State private var editCommandTrigger = 0
     @State private var isSearchPresented = false
     @State private var commandCopyHapticTrigger = 0
@@ -67,7 +64,6 @@ struct IOSUnlockedWorkspace: View {
         self._vaultListModel = State(initialValue: VaultListViewModel(store: store))
         self._searchListModel = State(initialValue: VaultListViewModel(store: store))
         self._codesModel = State(initialValue: CodesViewModel(store: store))
-        self._sendModel = State(initialValue: SendWorkspaceViewModel(session: session))
         self._commandCoordinator = State(initialValue: WorkspaceCommandCoordinator(store: store))
     }
 
@@ -140,23 +136,6 @@ struct IOSUnlockedWorkspace: View {
                     }
                 }
                 .vaultToastHost(coordinator: toastCoordinator, isActive: selectedTab == .codes)
-            }
-
-            Tab("Send", systemImage: "paperplane.fill", value: IOSDestination.send) {
-                NavigationStack {
-                    SendWorkspaceScreen(
-                        viewModel: sendModel,
-                        accountID: account.id,
-                        serverBaseURL: account.serverURL,
-                        clipboardLifetime: clipboardLifetime,
-                        createTrigger: sendCreateTrigger
-                    )
-                    .onDisappear { platformBridge.cleanupStagedSendFile(at: nil) }
-                    .toolbar {
-                        ToolbarItem(placement: .topBarTrailing) { IOSSettingsGearButton { isShowingSettings = true } }
-                    }
-                }
-                .vaultToastHost(coordinator: toastCoordinator, isActive: selectedTab == .send)
             }
 
             Tab("Generator", systemImage: "key.fill", value: IOSDestination.generator) {
@@ -377,11 +356,6 @@ struct IOSUnlockedWorkspace: View {
             newFolder: {
                 root.recordUserActivity()
                 commandCoordinator.beginCreateFolder()
-            },
-            newSend: {
-                root.recordUserActivity()
-                selectedTab = .send
-                sendCreateTrigger &+= 1
             },
             openSettings: {
                 root.recordUserActivity()

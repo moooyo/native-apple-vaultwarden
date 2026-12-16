@@ -152,9 +152,6 @@ private struct MacSidebarColumnView: View {
             }
 
             Section("Tools") {
-                Label("Send", systemImage: "paperplane.fill")
-                    .tag(MacSidebarDestination.send)
-
                 Label("Generator", systemImage: "wand.and.stars")
                     .tag(MacSidebarDestination.generator)
 

@@ -14,7 +14,6 @@ enum MacSidebarDestination: Hashable {
     case type(CipherType)
     case folder(String)
     case unfiled
-    case send
     case generator
     case sync
     case archive
@@ -22,7 +21,7 @@ enum MacSidebarDestination: Hashable {
 
     var isWorkspaceOnly: Bool {
         switch self {
-        case .codes, .send, .generator, .sync: true
+        case .codes, .generator, .sync: true
         default: false
         }
     }
@@ -35,7 +34,6 @@ enum MacSidebarDestination: Hashable {
         case .type(let cipherType): cipherType.pluralLocalizationKey
         case .folder: "Folder"
         case .unfiled: "Unfiled"
-        case .send: "Send"
         case .generator: "Generator"
         case .sync: "Sync Status"
         case .archive: "Archive"
@@ -72,7 +70,6 @@ final class MacAppState {
     let itemDetailModel: ItemDetailViewModel
     let codesModel: CodesViewModel
     let generatorModel: GeneratorViewModel
-    let sendModel: SendWorkspaceViewModel
     let settingsModel: SettingsViewModel
     let timeoutCoordinator: SessionTimeoutCoordinator
     let activityAdapter: MacSystemActivityAdapter
@@ -92,7 +89,6 @@ final class MacAppState {
     var isPresentingAddAccountSheet = false
     var editCommandTrigger = 0
     var infoCommandTrigger = 0
-    var createSendTrigger = 0
 
     var archivedCount: Int { store.archivedCount }
     var trashedCount: Int { store.trashedCount }
@@ -130,7 +126,6 @@ final class MacAppState {
         self.itemDetailModel = ItemDetailViewModel(store: store)
         self.codesModel = CodesViewModel(store: store)
         self.generatorModel = GeneratorViewModel(session: session)
-        self.sendModel = SendWorkspaceViewModel(session: session)
         self.settingsModel = settingsModel
         self.timeoutCoordinator = SessionTimeoutCoordinator(
             store: store,
@@ -248,7 +243,6 @@ final class MacAppState {
         itemDetailModel.clear()
         codesModel.clear()
         generatorModel.clear()
-        sendModel.clear()
         store.clearSyncFeedback()
         settingsModel.clearTransientSessionState()
     }
@@ -339,8 +333,6 @@ final class MacAppState {
             vaultListModel.scope = .trashed
         case .codes:
             clearSelectionForWorkspace(); await codesModel.load()
-        case .send:
-            clearSelectionForWorkspace(); await sendModel.load()
         case .generator:
             clearSelectionForWorkspace(); await generatorModel.loadHistory()
         case .sync:

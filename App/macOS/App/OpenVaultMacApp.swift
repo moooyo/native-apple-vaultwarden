@@ -189,13 +189,6 @@ private struct OpenVaultCommands: Commands {
             }
             .keyboardShortcut("n", modifiers: [.shift, .command])
             .disabled(!isUnlocked)
-
-            Button("New Send") {
-                revealMainWindow()
-                appState.sidebarSelection = .send
-                appState.createSendTrigger &+= 1
-            }
-            .disabled(!isUnlocked)
         }
 
         CommandMenu("Vault") {

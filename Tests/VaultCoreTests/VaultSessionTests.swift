@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import os
 import Testing
@@ -78,11 +79,12 @@ private final class FakeVaultwardenServer: @unchecked Sendable {
     private let lock = NSLock()
     private var ciphers: [String: CipherResponse] = [:]
     private var folders: [String: FolderResponse] = [:]
-    private var sends: [String: SendResponse] = [:]
     private var revisionCounter = 1
     var requireTwoFactor = false
     var simulateOffline = false
     var rejectStaleUpdateWith409 = false
+    var omitCiphersInSync = false
+    var onTokenRefresh: (@Sendable () -> Void)?
 
     init(email: String, password: String, accountID: String) throws {
         self.host = "vw-\(UUID().uuidString.prefix(8)).example.test"
@@ -139,6 +141,9 @@ private final class FakeVaultwardenServer: @unchecked Sendable {
 
         case ("POST", "/identity/connect/token"):
             let bodyStr = String(decoding: body, as: UTF8.self)
+            if bodyStr.contains("grant_type=refresh_token"), let hook = lock.withLock({ onTokenRefresh }) {
+                hook()
+            }
             if requireTwoFactor && !bodyStr.contains("twoFactorToken=123456") && !bodyStr.contains("grant_type=refresh_token") {
                 return (
                     400,
@@ -169,18 +174,16 @@ private final class FakeVaultwardenServer: @unchecked Sendable {
             return (200, Data("\"\(iso)\"".utf8))
 
         case ("GET", "/api/sync"):
-            let (allCiphers, allFolders, allSends) = lock.withLock {
-                (Array(ciphers.values), Array(folders.values), Array(sends.values))
+            let (allCiphers, allFolders, omitCiphers) = lock.withLock {
+                (Array(ciphers.values), Array(folders.values), omitCiphersInSync)
             }
             let encCiphers = (try? encoder.encode(allCiphers)).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
             let encFolders = (try? encoder.encode(allFolders)).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
-            let encSends = (try? encoder.encode(allSends)).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
+            let ciphersField = omitCiphers ? "" : ",\"Ciphers\": \(encCiphers)"
             let json = """
             {
                 "Profile": {"Id":"\(accountID)","Email":"\(email)","Name":"Test User","Key":"\(protectedUserKey.stringValue)","SecurityStamp":"stamp-1"},
-                "Folders": \(encFolders),
-                "Ciphers": \(encCiphers),
-                "Sends": \(encSends)
+                "Folders": \(encFolders)\(ciphersField)
             }
             """
             return (200, Data(json.utf8))
@@ -323,38 +326,6 @@ private final class FakeVaultwardenServer: @unchecked Sendable {
             lock.withLock { _ = folders.removeValue(forKey: id) }
             return (200, Data())
 
-        case ("GET", "/api/sends"):
-            let list = lock.withLock { Array(sends.values) }
-            let dataList = (try? encoder.encode(list)).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
-            return (200, Data(#"{"data":\#(dataList)}"#.utf8))
-
-        case ("POST", "/api/sends"):
-            guard let req = try? decoder.decode(SendRequest.self, from: body) else { return (400, Data()) }
-            let created = SendResponse(
-                id: "s-\(UUID().uuidString.prefix(8))",
-                accessId: "acc-\(UUID().uuidString.prefix(6))",
-                type: req.type,
-                key: req.key,
-                name: req.name,
-                notes: req.notes,
-                text: req.text,
-                password: req.password,
-                maxAccessCount: req.maxAccessCount,
-                accessCount: 0,
-                disabled: req.disabled,
-                hideEmail: req.hideEmail,
-                revision: RevisionTimestamp(date: now),
-                expirationDate: req.expirationDate,
-                deletionDate: req.deletionDate
-            )
-            lock.withLock { sends[created.id] = created }
-            return (200, (try? encoder.encode(created)) ?? Data())
-
-        case ("DELETE", let p) where p.hasPrefix("/api/sends/"):
-            let id = String(p.dropFirst("/api/sends/".count))
-            lock.withLock { _ = sends.removeValue(forKey: id) }
-            return (200, Data())
-
         default:
             return (404, Data())
         }
@@ -479,26 +450,6 @@ struct VaultSessionTests {
         try await session.softDeleteCipher(id: created.id)
         #expect(try await session.queryCiphers(filter: VaultFilter(scope: .trashed)).count == 1)
         _ = try await session.restoreCipher(id: created.id)
-
-        // Text Send creation & deletion
-        let createdSend = try await session.createSend(
-            draft: SendDraftInput(
-                type: .text,
-                name: "Temp API Key",
-                notes: "Expires tomorrow",
-                text: "sk-test-1234",
-                textHidden: true,
-                maxAccessCount: 3,
-                deletionDate: Date().addingTimeInterval(86_400),
-                hideEmail: true,
-                disabled: false
-            )
-        )
-        #expect(createdSend.name == "Temp API Key")
-        let sends = try await session.listSends()
-        #expect(sends.count == 1)
-        try await session.deleteSend(id: createdSend.id)
-        #expect(try await session.listSends().isEmpty)
 
         // 5. Lock wipes VaultKeyring and rejects vault queries; unlock restores access
         await session.lockAll()
@@ -673,15 +624,7 @@ struct VaultSessionTests {
         let syncedSummaries = try await session.allSummaries()
         #expect(syncedSummaries.contains { $0.name == "Recovered Item" })
 
-        // 2. updateSend with unknown ID throws itemNotFound instead of silently rotating Send key
-        await #expect(throws: VaultCoreError.itemNotFound) {
-            _ = try await session.updateSend(
-                id: "missing-send-id",
-                draft: SendDraftInput(type: .text, name: "Updated", text: "hello")
-            )
-        }
-
-        // 3. signOut clears ConditionalPasskeyUpgradeTicketStore
+        // 2. signOut clears ConditionalPasskeyUpgradeTicketStore
         let sharedKeychain = await session.keychain
         let ticketStore = ConditionalPasskeyUpgradeTicketStore(keychain: sharedKeychain)
         _ = try await ticketStore.issue(
@@ -761,14 +704,14 @@ struct VaultSessionTests {
         #expect(pending.totalPendingCount == 0)
     }
 
-    @Test("Phase 3: offline create/update queues atomically in Outbox, drains online, preserves conflict copy on 409, and handles SignalR push")
-    func phase3OfflineOutboxConflictCopyAndPush() async throws {
+    @Test("V7 Phase 3: host mutations are online-first (fail closed offline), and incremental edit updates display_index in O(1)")
+    func v7OnlineFirstAndIncrementalDisplayIndex() async throws {
         let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ov-session-phase3-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("ov-session-v7p3-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
 
-        let server = try FakeVaultwardenServer(email: "phase3@example.com", password: "correct-horse-battery", accountID: "acct-p3")
+        let server = try FakeVaultwardenServer(email: "v7p3@example.com", password: "correct-horse-battery", accountID: "acct-v7p3")
         server.register()
 
         let session = try makeSession(rootDir: root)
@@ -777,152 +720,177 @@ struct VaultSessionTests {
             email: server.email,
             masterPassword: server.password
         )
-        let baseSummary = try await session.createCipher(PlaintextCipher(name: "Shared Item"))
-        var openedAtR1 = try await session.cipherDetail(id: baseSummary.id)
-
-        // 1. Go offline and create a new cipher + edit an existing cipher
-        server.simulateOffline = true
-        let offlineCreated = try await session.createCipher(PlaintextCipher(name: "Offline Created"))
-        #expect(offlineCreated.id.hasPrefix("offline-"))
-        #expect(await session.pendingOutboxCount() == 1)
-
-        openedAtR1.name = "My Offline Edit"
-        let offlineEdited = try await session.updateCipher(openedAtR1)
-        #expect(offlineEdited.name == "My Offline Edit")
-        #expect(await session.pendingOutboxCount() == 2)
-
-        // 2. While offline, another device advances `baseSummary.id` on the server to R2
-        let encRemoteName = try SymmetricCrypto.encrypt(Data("Remote Device Edit".utf8), using: server.userKey)
-        let remoteR2 = CipherResponse(
-            id: baseSummary.id,
-            type: .login,
-            name: encRemoteName,
-            revisionDate: Date().addingTimeInterval(60)
-        )
-        server.seedCipher(remoteR2)
-        server.rejectStaleUpdateWith409 = true
-
-        // 3. Reconnect and drain Outbox -> offline create gets real server ID, stale update becomes Conflict Copy!
-        server.simulateOffline = false
-        let drained = try await session.drainOutbox()
-        #expect(drained == 2)
-        #expect(await session.pendingOutboxCount() == 0)
-
-        let summaries = try await session.allSummaries()
-        let names = Set(summaries.map(\.name))
-        #expect(names.contains("Offline Created"))
-        #expect(names.contains("Remote Device Edit"))
-        #expect(names.contains("My Offline Edit (Conflict Copy)"))
-        #expect(!summaries.contains { $0.id.hasPrefix("offline-") })
-
-        // 4. SignalR push events apply delete immediately and lock on .logOut
-        let gen = await session.generation
-        let createdRealID = try #require(summaries.first { $0.name == "Offline Created" }?.id)
-        await session.handlePushEvent(.syncCipherDelete(cipherID: createdRealID), accountID: server.accountID, expectedGeneration: gen)
-        let afterPushDelete = try await session.allSummaries()
-        #expect(!afterPushDelete.contains { $0.id == createdRealID })
-
-        await session.handlePushEvent(.logOut, accountID: server.accountID, expectedGeneration: gen)
-        #expect(await session.isUnlocked() == false)
-    }
-
-    @Test("Review hardening: offline Outbox halts loop on offline, chains sequential offline updates without false conflict copy, and maps offline passkey IDs for signCount drain")
-    func outboxHaltChainedUpdatesAndOfflinePasskeySignCount() async throws {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ov-session-hardening-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-
-        let server = try FakeVaultwardenServer(email: "hardening@example.com", password: "correct-horse-battery", accountID: "acct-hard")
-        server.register()
-
-        let session = try makeSession(rootDir: root)
-        _ = try await session.signIn(
-            serverURL: "https://\(server.host)",
-            email: server.email,
-            masterPassword: server.password
-        )
-        let baseSummary = try await session.createCipher(PlaintextCipher(name: "Multi-Edit Login"))
-        var edit1 = try await session.cipherDetail(id: baseSummary.id)
-
-        // 1. Go offline and queue TWO sequential edits to the SAME cipher + ONE offline passkey cipher
-        server.simulateOffline = true
-        edit1.name = "Multi-Edit v2"
-        _ = try await session.updateCipher(edit1)
-        var edit2 = try await session.cipherDetail(id: baseSummary.id)
-        edit2.name = "Multi-Edit v3"
-        _ = try await session.updateCipher(edit2)
-
-        let credRawID = Data("cred-offline-pk-1".utf8)
-        let credID = Base64URL.encode(credRawID)
-        let offlinePasskey = try await session.createCipher(
+        let created = try await session.createCipher(
             PlaintextCipher(
-                body: .login(PlaintextLogin(
-                    username: "alice",
-                    passkeys: [
-                        PlaintextPasskey(
-                            credentialID: credID,
-                            keyType: "public-key",
-                            keyAlgorithm: "ECDSA",
-                            keyCurve: "P-256",
-                            keyValue: "mock-pkcs8-key",
-                            rpID: "example.com",
-                            rpName: "Example",
-                            userHandle: "dXNlci0x",
-                            userName: "alice",
-                            userDisplayName: "Alice",
-                            counter: "1",
-                            discoverable: "true",
-                            creationDate: Date()
-                        )
-                    ]
-                )),
-                name: "Offline Passkey Login"
+                body: .login(PlaintextLogin(username: "alice", password: "pw1", uris: [PlaintextUri(uri: "https://example.com")])),
+                name: "Online Login"
             )
         )
-        #expect(offlinePasskey.id.hasPrefix("offline-"))
+        // Incremental publishSingle wrote display_index for the created cipher immediately.
+        let indexRow = try await session.fileStore.displayIndexRow(cipherID: created.id, accountID: server.accountID)
+        #expect(indexRow != nil)
 
-        // Queue a StagedPasskeySignCount targeting the temporary `offline-<uuid>` cipher ID
+        var detail = try await session.cipherDetail(id: created.id)
+
+        // Offline host create and update MUST fail closed with `.offline` (zero optimistic offline-* host items).
+        server.simulateOffline = true
+        await #expect(throws: VaultCoreError.offline) {
+            _ = try await session.createCipher(PlaintextCipher(name: "Offline Host Item"))
+        }
+        detail.name = "Offline Edit Attempt"
+        await #expect(throws: VaultCoreError.offline) {
+            _ = try await session.updateCipher(detail)
+        }
+        #expect(await session.pendingOutboxCount() == 0)
+        let summaries = try await session.allSummaries()
+        #expect(summaries.map(\.name) == ["Online Login"])
+
+        // Incomplete /api/sync response (missing Ciphers array) MUST fail closed and preserve local cache.
+        server.simulateOffline = false
+        server.omitCiphersInSync = true
+        await #expect(throws: Error.self) {
+            try await session.sync(forceFullSync: true)
+        }
+        let summariesAfterBadSync = try await session.allSummaries()
+        #expect(summariesAfterBadSync.map(\.name) == ["Online Login"])
+    }
+
+    @Test("V7 Phase 3: AutoFill-enqueued outbox drains single-flight and maps offline-* passkey IDs for signCount")
+    func v7AutoFillOutboxSingleFlightAndPasskeySignCount() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ov-session-v7outbox-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let server = try FakeVaultwardenServer(email: "outbox@example.com", password: "correct-horse-battery", accountID: "acct-ob")
+        server.register()
+
+        let session = try makeSession(rootDir: root)
+        _ = try await session.signIn(
+            serverURL: "https://\(server.host)",
+            email: server.email,
+            masterPassword: server.password
+        )
+
+        // Simulate an AutoFill-staged offline passkey cipher in the local outbox + StagedPasskeySignCount.
+        let offlineID = "offline-\(UUID().uuidString)"
+        let credRawID = Data("cred-af-pk-1".utf8)
+        let credID = Base64URL.encode(credRawID)
+        let encName = try SymmetricCrypto.encrypt(Data("AutoFill Passkey".utf8), using: server.userKey)
+        let encUser = try SymmetricCrypto.encrypt(Data("alice".utf8), using: server.userKey)
+        let encCredID = try SymmetricCrypto.encrypt(Data(credID.utf8), using: server.userKey)
+        let encKeyType = try SymmetricCrypto.encrypt(Data("public-key".utf8), using: server.userKey)
+        let encAlgo = try SymmetricCrypto.encrypt(Data("ECDSA".utf8), using: server.userKey)
+        let encCurve = try SymmetricCrypto.encrypt(Data("P-256".utf8), using: server.userKey)
+        let encKeyVal = try SymmetricCrypto.encrypt(Data("mock-pkcs8-key".utf8), using: server.userKey)
+        let encRPID = try SymmetricCrypto.encrypt(Data("example.com".utf8), using: server.userKey)
+        let encRPName = try SymmetricCrypto.encrypt(Data("Example".utf8), using: server.userKey)
+        let encHandle = try SymmetricCrypto.encrypt(Data("dXNlci0x".utf8), using: server.userKey)
+        let encCounter = try SymmetricCrypto.encrypt(Data("1".utf8), using: server.userKey)
+        let encDiscoverable = try SymmetricCrypto.encrypt(Data("true".utf8), using: server.userKey)
+        let req = CipherRequest(
+            type: .login,
+            name: encName,
+            login: LoginModel(
+                username: encUser,
+                fido2Credentials: [
+                    Fido2CredentialModel(
+                        credentialId: encCredID,
+                        keyType: encKeyType,
+                        keyAlgorithm: encAlgo,
+                        keyCurve: encCurve,
+                        keyValue: encKeyVal,
+                        rpId: encRPID,
+                        rpName: encRPName,
+                        userHandle: encHandle,
+                        userName: encUser,
+                        userDisplayName: encUser,
+                        counter: encCounter,
+                        discoverable: encDiscoverable,
+                        creationDate: Date()
+                    )
+                ]
+            )
+        )
+        let optimistic = CipherResponse(id: offlineID, request: req, revision: RevisionTimestamp(date: Date()))
+        try await session.fileStore.upsertCipher(optimistic, accountID: server.accountID)
+        let keyBuf = try await session.keyring.derivePurposeKey(accountID: server.accountID, info: "OpenVault.Outbox.v1")
+        defer { keyBuf.erase() }
+        let outboxKey = try keyBuf.withLiveBytes { SymmetricKey(data: $0) }
+        let sealed = try #require(
+            try AES.GCM.seal(
+                try BitwardenJSON.encoder().encode(req),
+                using: outboxKey,
+                authenticating: Data("OpenVault.Outbox.v1:\(server.accountID)".utf8)
+            ).combined
+        )
+        try await session.fileStore.enqueueOutboxMutation(
+            OutboxMutation(
+                accountID: server.accountID,
+                entityType: .cipher,
+                entityID: offlineID,
+                operation: .create,
+                encPayload: sealed
+            )
+        )
         try await session.eventStore.append(
             .passkeySignCount(
                 StagedPasskeySignCount(
                     accountID: server.accountID,
-                    cipherID: offlinePasskey.id,
+                    cipherID: offlineID,
                     credentialID: credRawID,
-                    signCount: 7
+                    signCount: 9
                 )
             )
         )
 
-        // 2. Calling drainOutbox() while still offline MUST break out of the outer loop on mutation #1
-        // so mutations #2 and #3 remain at attempts == 0
-        let offlineDrained = try await session.drainOutbox()
-        #expect(offlineDrained == 0)
-        let pendingWhileOffline = try await session.fileStore.pendingOutboxMutations(
-            accountID: server.accountID,
-            entityType: .cipher
-        )
-        #expect(pendingWhileOffline.count == 3)
-        #expect(pendingWhileOffline[0].attempts == 1)
-        #expect(pendingWhileOffline[1].attempts == 0)
-        #expect(pendingWhileOffline[2].attempts == 0)
+        // Concurrent drainAutoFillInbox() calls coalesce single-flight without duplicating the cipher
+        // and carry the offline-* -> server ID remap into StagedPasskeySignCount.
+        async let d1 = session.drainAutoFillInbox()
+        async let d2 = session.drainAutoFillInbox()
+        _ = try await (d1, d2)
 
-        // 3. Reconnect with strict 409 stale-revision checking enabled and run drainAutoFillInbox()
-        server.rejectStaleUpdateWith409 = true
-        server.simulateOffline = false
-        let totalDrained = try await session.drainAutoFillInbox()
-        #expect(totalDrained >= 3)
         #expect(await session.pendingOutboxCount() == 0)
-
-        // Sequential self-updates MUST NOT have created a false `(Conflict Copy)`!
         let allAfter = try await session.allSummaries()
-        #expect(!allAfter.contains { $0.name.contains("Conflict Copy") })
-        #expect(allAfter.contains { $0.name == "Multi-Edit v3" })
+        let passkeySummaries = allAfter.filter { $0.name == "AutoFill Passkey" }
+        #expect(passkeySummaries.count == 1)
+        let syncedID = try #require(passkeySummaries.first?.id)
+        #expect(!syncedID.hasPrefix("offline-"))
+        let detail = try await session.cipherDetail(id: syncedID)
+        #expect(detail.login?.passkeys.first?.counter == "9")
+    }
 
-        // Offline passkey now has real server ID AND preserved signCount == 7 from StagedPasskeySignCount!
-        let syncedPasskeySummary = try #require(allAfter.first { $0.name == "Offline Passkey Login" })
-        #expect(!syncedPasskeySummary.id.hasPrefix("offline-"))
-        let syncedPasskeyDetail = try await session.cipherDetail(id: syncedPasskeySummary.id)
-        #expect(syncedPasskeyDetail.login?.passkeys.first?.counter == "7")
+    @Test("V7 Phase 3: lockAll() during in-flight refreshAccessToken rejects stale tokens without leaking to Keychain")
+    func v7PostLockRefreshTokenFence() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ov-session-v7lock-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let server = try FakeVaultwardenServer(email: "lockfence@example.com", password: "correct-horse-battery", accountID: "acct-lf")
+        server.register()
+
+        let session = try makeSession(rootDir: root)
+        _ = try await session.signIn(
+            serverURL: "https://\(server.host)",
+            email: server.email,
+            masterPassword: server.password
+        )
+        let gen = await session.generation
+
+        // Lock the session right as the token refresh request hits the server.
+        let lockStarted = DispatchSemaphore(value: 0)
+        server.onTokenRefresh = {
+            Task {
+                await session.lockAll()
+                lockStarted.signal()
+            }
+            _ = lockStarted.wait(timeout: .now() + 2)
+        }
+
+        await #expect(throws: NetworkingError.accessTokenUnavailable) {
+            _ = try await session.refreshAccessToken(accountID: server.accountID, generation: gen)
+        }
+        #expect(await session.isUnlocked() == false)
     }
 }

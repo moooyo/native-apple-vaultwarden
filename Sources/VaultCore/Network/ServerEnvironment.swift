@@ -186,27 +186,6 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
         )
     }
 
-    /// Builds the Vaultwarden / Bitwarden SignalR WebSocket push URL
-    /// (`wss://<baseURL>/notifications/hub?access_token=<token>`).
-    public func notificationsWebSocketURL(accessToken: String) throws -> URL {
-        guard !accessToken.isEmpty else {
-            throw NetworkingError.accessTokenUnavailable
-        }
-        let httpURL = try Self.appendValidatedComponents(
-            ["notifications", "hub"],
-            queryItems: [URLQueryItem(name: "access_token", value: accessToken)],
-            to: baseURL
-        )
-        guard var components = URLComponents(url: httpURL, resolvingAgainstBaseURL: false) else {
-            throw NetworkingError.invalidServerURL
-        }
-        components.scheme = (components.scheme?.lowercased() == "http") ? "ws" : "wss"
-        guard let wsURL = components.url else {
-            throw NetworkingError.invalidServerURL
-        }
-        return wsURL
-    }
-
     /// Validates an external URL (for example, a server-issued Azure Blob upload or download URL)
     /// against this environment's transport security policy and SSRF host restrictions.
     public func validateExternalURL(_ url: URL) throws -> URL {

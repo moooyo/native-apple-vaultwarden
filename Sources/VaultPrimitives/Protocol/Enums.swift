@@ -32,12 +32,6 @@ public enum UriMatchType: Int, Codable, Sendable, Equatable, Hashable, CaseItera
     case never = 5
 }
 
-/// Bitwarden Send content kind.
-public enum SendType: Int, Codable, Sendable, Equatable, Hashable, CaseIterable {
-    case text = 0
-    case file = 1
-}
-
 /// Bitwarden two-factor authentication provider identifier.
 public enum TwoFactorProvider: Int, Codable, Sendable, Equatable, Hashable, CaseIterable {
     case authenticator = 0
