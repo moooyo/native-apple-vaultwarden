@@ -26,7 +26,7 @@ struct MacMenuBarPopoverView: View {
     @FocusState private var isSearchFocused: Bool
 
     private var statusPillTitle: LocalizedStringKey {
-        switch appState.sessionModel.phase {
+        switch appState.store.phase {
         case .unlocked:
             return "Unlocked"
         case .locked:
@@ -46,7 +46,7 @@ struct MacMenuBarPopoverView: View {
                 Spacer()
                 HStack(spacing: 5) {
                     Circle()
-                        .fill(appState.sessionModel.phase.isUnlocked ? VaultTokens.Colors.strong : Color.secondary)
+                        .fill(appState.store.phase.isUnlocked ? VaultTokens.Colors.strong : Color.secondary)
                         .frame(width: 6, height: 6)
                     Text(statusPillTitle)
                         .font(.system(size: 11, weight: .semibold))
@@ -57,7 +57,7 @@ struct MacMenuBarPopoverView: View {
             .padding(.top, 14)
             .padding(.bottom, 10)
 
-            switch appState.sessionModel.phase {
+            switch appState.store.phase {
             case .unlocked(let account):
                 unlockedMenuContent(account: account)
 
@@ -132,7 +132,7 @@ struct MacMenuBarPopoverView: View {
             selectedRowID = nil
             liveTOTPCodes = [:]
         }
-        .onChange(of: appState.sessionModel.contentGeneration) { _, _ in
+        .onChange(of: appState.store.contentGeneration) { _, _ in
             copiedResetTask?.cancel()
             copiedResetTask = nil
             quickQuery = ""

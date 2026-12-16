@@ -941,7 +941,7 @@ private struct VaultUndoBannerToastModifier: ViewModifier {
                 undoTitle: VaultFeedbackFormatter.localized("Undo", locale: locale),
                 onUndo: {
                     Task {
-                        try? await vaultListModel.performUndo(accountID: accountID)
+                        try? await vaultListModel.performUndo()
                         await onAfterUndo?()
                     }
                 },

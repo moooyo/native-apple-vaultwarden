@@ -52,12 +52,12 @@ public struct WorkspaceAlertsAndRepromptModifier: ViewModifier {
                         return
                     }
                     Task {
-                        await coordinator.confirmCreateFolder(accountID: accountID)
+                        await coordinator.confirmCreateFolder()
                     }
                 }
                 Button {
                     Task {
-                        await coordinator.confirmCreateFolder(accountID: accountID)
+                        await coordinator.confirmCreateFolder()
                     }
                 } label: {
                     Text("Save", bundle: .module)
@@ -98,13 +98,13 @@ public struct WorkspaceAlertsAndRepromptModifier: ViewModifier {
                         return
                     }
                     Task {
-                        await coordinator.confirmRenameFolder(accountID: accountID, folder: folder)
+                        await coordinator.confirmRenameFolder(folder: folder)
                     }
                 }
                 Button {
                     guard case .rename(let folder) = coordinator.activeFolderDialog else { return }
                     Task {
-                        await coordinator.confirmRenameFolder(accountID: accountID, folder: folder)
+                        await coordinator.confirmRenameFolder(folder: folder)
                     }
                 } label: {
                     Text("Save", bundle: .module)
@@ -140,7 +140,7 @@ public struct WorkspaceAlertsAndRepromptModifier: ViewModifier {
                 Button(role: .destructive) {
                     guard case .delete(let folder) = coordinator.activeFolderDialog else { return }
                     Task {
-                        await coordinator.performDeleteFolder(accountID: accountID, folder: folder)
+                        await coordinator.performDeleteFolder(folder: folder)
                     }
                 } label: {
                     Text("Delete Folder", bundle: .module)
@@ -174,7 +174,7 @@ public struct WorkspaceAlertsAndRepromptModifier: ViewModifier {
                 }
                 Button(role: .destructive) {
                     Task {
-                        await coordinator.confirmEmptyTrash(accountID: accountID)
+                        await coordinator.confirmEmptyTrash()
                     }
                 } label: {
                     Text("Empty Trash", bundle: .module)
@@ -209,7 +209,7 @@ public struct WorkspaceAlertsAndRepromptModifier: ViewModifier {
                         return
                     }
                     Task {
-                        await coordinator.confirmPermanentDelete(accountID: accountID, cipherID: cipherID)
+                        await coordinator.confirmPermanentDelete(cipherID: cipherID)
                     }
                 } label: {
                     Text("Delete Permanently", bundle: .module)
@@ -244,7 +244,7 @@ public struct WorkspaceAlertsAndRepromptModifier: ViewModifier {
                         return
                     }
                     Task {
-                        await coordinator.confirmBulkPermanentDelete(accountID: accountID, cipherIDs: ids)
+                        await coordinator.confirmBulkPermanentDelete(cipherIDs: ids)
                     }
                 } label: {
                     Text("Delete Permanently", bundle: .module)

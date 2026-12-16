@@ -16,17 +16,44 @@ public enum SecretFieldKind: Hashable, Sendable {
     case notes
     case customField(index: Int)
     case passwordHistory(index: Int)
+
+    /// Extracts the underlying secret value from a decrypted `PlaintextCipher`.
+    public func extract(from cipher: PlaintextCipher, liveTOTPCode: String? = nil) -> String? {
+        switch self {
+        case .password:
+            return cipher.login?.password
+        case .totp:
+            return liveTOTPCode ?? cipher.login?.totp
+        case .cardNumber:
+            return cipher.card?.number
+        case .cardCode:
+            return cipher.card?.code
+        case .identitySSN:
+            return cipher.identity?.ssn
+        case .identityPassportNumber:
+            return cipher.identity?.passportNumber
+        case .identityLicenseNumber:
+            return cipher.identity?.licenseNumber
+        case .sshPrivateKey:
+            return cipher.sshKey?.privateKey
+        case .notes:
+            return cipher.notes
+        case .customField(let index):
+            guard cipher.fields.indices.contains(index) else { return nil }
+            return cipher.fields[index].value
+        case .passwordHistory(let index):
+            guard cipher.passwordHistory.indices.contains(index) else { return nil }
+            return cipher.passwordHistory[index].password
+        }
+    }
 }
 
-/// Single-item JIT detail ViewModel backed directly by `PlaintextCipher`.
-///
-/// Eliminates the `CipherDetailView` intermediate DTO and per-field reveal IPC round-trips:
-/// non-reprompt items decrypt once on selection, while reprompt items verify master password
-/// before decrypting or revealing secrets.
+/// Single-item JIT detail ViewModel backed directly by `PlaintextCipher` and `VaultStore`.
 @MainActor
 @Observable
 public final class ItemDetailViewModel {
     public let session: VaultSession
+    @ObservationIgnored private let store: VaultStore?
 
     public private(set) var cipherID: String?
     public private(set) var cipher: PlaintextCipher?
@@ -52,7 +79,13 @@ public final class ItemDetailViewModel {
         verifiedRepromptPassword
     }
 
+    public init(store: VaultStore) {
+        self.store = store
+        self.session = store.session
+    }
+
     public init(session: VaultSession) {
+        self.store = nil
         self.session = session
     }
 
@@ -72,8 +105,12 @@ public final class ItemDetailViewModel {
         defer { isLoading = false }
 
         let effectivePassword = repromptPassword ?? verifiedRepromptPassword
-        let summaries = (try? await session.allSummaries()) ?? []
-        summaryFallback = summaries.first { $0.id == cipherID }
+        if let store {
+            summaryFallback = store.summary(for: cipherID)
+        } else {
+            let summaries = (try? await session.allSummaries()) ?? []
+            summaryFallback = summaries.first { $0.id == cipherID }
+        }
 
         do {
             let detail = try await session.cipherDetail(id: cipherID, repromptPassword: effectivePassword)
@@ -121,32 +158,7 @@ public final class ItemDetailViewModel {
 
     public func secretValue(for field: SecretFieldKind) -> String? {
         guard let cipher else { return nil }
-        switch field {
-        case .password:
-            return cipher.login?.password
-        case .totp:
-            return currentTOTP?.code ?? cipher.login?.totp
-        case .cardNumber:
-            return cipher.card?.number
-        case .cardCode:
-            return cipher.card?.code
-        case .identitySSN:
-            return cipher.identity?.ssn
-        case .identityPassportNumber:
-            return cipher.identity?.passportNumber
-        case .identityLicenseNumber:
-            return cipher.identity?.licenseNumber
-        case .sshPrivateKey:
-            return cipher.sshKey?.privateKey
-        case .notes:
-            return cipher.notes
-        case .customField(let index):
-            guard cipher.fields.indices.contains(index) else { return nil }
-            return cipher.fields[index].value
-        case .passwordHistory(let index):
-            guard cipher.passwordHistory.indices.contains(index) else { return nil }
-            return cipher.passwordHistory[index].password
-        }
+        return field.extract(from: cipher, liveTOTPCode: currentTOTP?.code)
     }
 
     public func revealSecret(_ field: SecretFieldKind, repromptPassword: String? = nil) async throws -> String? {

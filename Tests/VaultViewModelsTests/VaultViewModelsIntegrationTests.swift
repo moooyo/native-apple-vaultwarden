@@ -210,9 +210,8 @@ struct VaultViewModelsIntegrationTests {
     func endToEndViewModelFlow() async throws {
         let harness = try VMTestHarness()
         let store = VaultStore(session: harness.session)
-        let sessionVM = AppSessionViewModel(store: store)
-        await sessionVM.start()
-        #expect(sessionVM.phase == .signedOut)
+        await store.bootstrap()
+        #expect(store.phase == .signedOut)
 
         // 1. LoginViewModel signs in cleanly and wipes password field
         let loginVM = LoginViewModel(session: harness.session)
@@ -227,9 +226,9 @@ struct VaultViewModelsIntegrationTests {
         #expect(account.id == harness.accountID)
         #expect(loginVM.password.isEmpty)
 
-        await sessionVM.refresh()
-        #expect(sessionVM.phase.isUnlocked == true)
-        let genAfterSignIn = sessionVM.contentGeneration
+        await store.refreshAll()
+        #expect(store.phase.isUnlocked == true)
+        let genAfterSignIn = store.contentGeneration
 
         // 2. ItemEditViewModel edits PlaintextCipher directly with Equatable dirty detection
         let editVM = ItemEditViewModel(session: harness.session, type: .login)
@@ -247,21 +246,21 @@ struct VaultViewModelsIntegrationTests {
         #expect(savedSummary.name == "Work GitLab")
         #expect(savedSummary.hasTOTP == true)
 
-        // 3. VaultListViewModel filters in memory without pagination
+        // 3. VaultListViewModel filters synchronously in memory without reload() calls
         await store.refreshVaultProjections()
         let listVM = VaultListViewModel(store: store)
-        await listVM.reload()
         #expect(listVM.items.count == 1)
         listVM.searchQuery = "gitlab"
-        await listVM.reload()
+        #expect(listVM.items.count == 1)
+        listVM.searchQuery = "dev@company.com"
         #expect(listVM.items.count == 1)
         listVM.searchQuery = "nonexistent-xyz"
-        await listVM.reload()
         #expect(listVM.items.isEmpty)
 
-        // 4. ItemDetailViewModel loads PlaintextCipher directly and toggles local secret reveal
-        let detailVM = ItemDetailViewModel(session: harness.session)
+        // 4. ItemDetailViewModel loads PlaintextCipher directly and reads fallback summary from VaultStore
+        let detailVM = ItemDetailViewModel(store: store)
         await detailVM.load(cipherID: savedSummary.id)
+        #expect(detailVM.summaryFallback?.id == savedSummary.id)
         #expect(detailVM.cipher?.name == "Work GitLab")
         #expect(detailVM.cipher?.login?.password == "very-strong-password-123")
         #expect(detailVM.isRevealed(.password) == false)
@@ -270,25 +269,25 @@ struct VaultViewModelsIntegrationTests {
         detailVM.hideAllSecrets()
         #expect(detailVM.isRevealed(.password) == false)
 
-        // 5. CodesViewModel surfaces live TOTP entry
-        let codesVM = CodesViewModel(session: harness.session)
+        // 5. CodesViewModel surfaces live TOTP entry using VaultStore summaries
+        let codesVM = CodesViewModel(store: store)
         await codesVM.load()
         #expect(codesVM.entries.count == 1)
         #expect(codesVM.entries[0].snapshot.code.count == 6)
 
         // 6. Lock rotates contentGeneration; UnlockViewModel unlocks again
-        await sessionVM.lock()
-        #expect(sessionVM.phase.isUnlocked == false)
-        #expect(sessionVM.contentGeneration != genAfterSignIn)
+        await store.lock()
+        #expect(store.phase.isUnlocked == false)
+        #expect(store.contentGeneration != genAfterSignIn)
 
-        let lockedAccount = try #require(sessionVM.activeAccount)
+        let lockedAccount = try #require(store.activeAccount)
         let unlockVM = UnlockViewModel(session: harness.session, account: lockedAccount)
         unlockVM.password = harness.password
         let unlocked = await unlockVM.unlockWithPassword()
         #expect(unlocked?.isUnlocked == true)
         #expect(unlockVM.password.isEmpty)
-        await sessionVM.refresh()
-        #expect(sessionVM.phase.isUnlocked == true)
+        await store.refreshAll()
+        #expect(store.phase.isUnlocked == true)
     }
 
     @Test("GeneratorViewModel, SettingsViewModel, and SessionTimeoutCoordinator enforce auto-lock")
@@ -400,5 +399,49 @@ struct VaultViewModelsIntegrationTests {
         idleSeconds.withLock { $0 = 301 }
         await coordinator.evaluateIdleTimeout()
         #expect(store.isUnlocked == false)
+    }
+
+    @Test("WorkspaceCommandCoordinator forwards verified reprompt password to edit draft without double prompt")
+    func commandCoordinatorForwardsRepromptPasswordToEdit() async throws {
+        let harness = try VMTestHarness()
+        _ = try await harness.session.signIn(
+            serverURL: "https://\(harness.host)",
+            email: harness.email,
+            masterPassword: harness.password
+        )
+        let store = VaultStore(session: harness.session)
+        await store.bootstrap()
+
+        let created = try await harness.session.createCipher(
+            PlaintextCipher(
+                type: .login,
+                name: "Protected Bank",
+                reprompt: 1,
+                login: PlaintextLogin(username: "alice", password: "bank-secret")
+            )
+        )
+        await store.refreshVaultProjections()
+
+        let coordinator = WorkspaceCommandCoordinator(store: store)
+        var capturedDraft: PlaintextCipher?
+        var capturedPassword: String?
+        coordinator.onOpenEditDraft = { draft, password in
+            capturedDraft = draft
+            capturedPassword = password
+        }
+
+        try await coordinator.performPendingRepromptAction(
+            .editCipher(cipherID: created.id),
+            password: harness.password
+        )
+        #expect(capturedDraft?.id == created.id)
+        #expect(capturedPassword == harness.password)
+
+        let editVM = ItemEditViewModel(
+            session: harness.session,
+            existing: try #require(capturedDraft),
+            repromptPassword: capturedPassword
+        )
+        #expect(editVM.requiresRepromptForSave == false)
     }
 }

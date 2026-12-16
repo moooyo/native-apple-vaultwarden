@@ -16,7 +16,7 @@ public final class SyncStatusViewModel {
     public let store: VaultStore
     public var session: VaultSession { store.session }
 
-    public private(set) var isSyncing: Bool = false
+    public var isSyncing: Bool { store.isSyncing }
     public private(set) var isDrainingPasskeys: Bool = false
     public private(set) var lastOutcome: SyncOutcome?
     public private(set) var lastHandoffOutcome: AutoFillHandoffFeedback?
@@ -38,8 +38,6 @@ public final class SyncStatusViewModel {
 
     @discardableResult
     public func sync(forceFullSync: Bool = false) async throws -> SyncOutcome {
-        isSyncing = true
-        defer { isSyncing = false }
         do {
             let outcome = try await store.sync(forceFullSync: forceFullSync)
             lastOutcome = outcome

@@ -81,6 +81,7 @@ public actor VaultSession {
     var cachedFolders: [FolderSummary] = []
     var cachedRecentUse: [String: Date] = [:]
     var cachedSends: [String: SendResponse] = [:]
+    var projectionRevision: UInt64 = 0
     var lastSyncErrorMessage: String?
 
     private var apiClients: [String: BitwardenAPIClient] = [:]
@@ -314,6 +315,7 @@ public actor VaultSession {
         cachedFolders.removeAll(keepingCapacity: false)
         cachedRecentUse.removeAll(keepingCapacity: false)
         cachedSends.removeAll(keepingCapacity: false)
+        projectionRevision &+= 1
         lastSyncErrorMessage = nil
     }
 
@@ -364,6 +366,7 @@ public actor VaultSession {
         self.cachedSearchDocs = searchDocs
         self.cachedFolders = folders
         self.cachedRecentUse = localState.recentUse
+        self.projectionRevision &+= 1
     }
 
     func apiClient(for account: StoredAccount) async throws -> BitwardenAPIClient {

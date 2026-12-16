@@ -15,11 +15,12 @@ public struct TOTPEntry: Identifiable, Sendable, Equatable, Hashable {
     }
 }
 
-/// Live TOTP Codes workspace ViewModel backed directly by `VaultSession`.
+/// Live TOTP Codes workspace ViewModel reading summaries from `VaultStore` and codes from `VaultSession`.
 @MainActor
 @Observable
 public final class CodesViewModel {
     public let session: VaultSession
+    @ObservationIgnored private let store: VaultStore?
 
     public var searchQuery: String = ""
     public private(set) var entries: [TOTPEntry] = []
@@ -36,16 +37,21 @@ public final class CodesViewModel {
         }
     }
 
+    public init(store: VaultStore) {
+        self.store = store
+        self.session = store.session
+    }
+
     public init(session: VaultSession) {
+        self.store = nil
         self.session = session
     }
 
-    public func load(accountID: String = "", at date: Date = Date()) async {
-        _ = accountID
+    public func load(at date: Date = Date()) async {
         isLoading = true
         defer { isLoading = false }
         do {
-            let summaries = try await session.allSummaries()
+            let summaries = try await resolvedSummaries()
             let byID = Dictionary(uniqueKeysWithValues: summaries.map { ($0.id, $0) })
             let snapshots = try await session.totpCodes(at: date)
             entries = snapshots.compactMap { snap in
@@ -58,10 +64,9 @@ public final class CodesViewModel {
         }
     }
 
-    public func tick(accountID: String = "", at date: Date = Date()) async {
-        _ = accountID
+    public func tick(at date: Date = Date()) async {
         guard !entries.isEmpty else { return }
-        if let summaries = try? await session.allSummaries(),
+        if let summaries = try? await resolvedSummaries(),
            let snapshots = try? await session.totpCodes(at: date) {
             let byID = Dictionary(uniqueKeysWithValues: summaries.map { ($0.id, $0) })
             entries = snapshots.compactMap { snap in
@@ -82,5 +87,12 @@ public final class CodesViewModel {
     public func clear() {
         entries = []
         errorMessage = nil
+    }
+
+    private func resolvedSummaries() async throws -> [CipherSummary] {
+        if let store {
+            return store.allSummaries
+        }
+        return try await session.allSummaries()
     }
 }

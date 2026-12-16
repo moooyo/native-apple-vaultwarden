@@ -18,7 +18,7 @@ public struct SettingsScreen: View {
 
     let settingsModel: SettingsViewModel
     let syncModel: SyncStatusViewModel
-    let sessionModel: AppSessionViewModel
+    let store: VaultStore
     let account: AccountInfo
     let folders: [FolderSummary]
     let itemCount: Int?
@@ -45,7 +45,7 @@ public struct SettingsScreen: View {
     public init(
         settingsModel: SettingsViewModel,
         syncModel: SyncStatusViewModel,
-        sessionModel: AppSessionViewModel,
+        store: VaultStore,
         account: AccountInfo,
         folders: [FolderSummary],
         itemCount: Int? = nil,
@@ -57,7 +57,7 @@ public struct SettingsScreen: View {
     ) {
         self.settingsModel = settingsModel
         self.syncModel = syncModel
-        self.sessionModel = sessionModel
+        self.store = store
         self.account = account
         self.folders = folders
         self.itemCount = itemCount
@@ -114,16 +114,13 @@ public struct SettingsScreen: View {
         }
         #endif
         .navigationTitle(Text("Settings", bundle: .module))
-        .task(id: "\(account.id)::\(sessionModel.isUnlocked)") {
+        .task(id: "\(account.id)::\(store.isUnlocked)") {
             await settingsModel.loadStatus(for: account)
             await syncModel.loadStatus()
-            if !sessionModel.isUnlocked || sessionModel.activeAccount?.id != account.id {
+            if !store.isUnlocked || store.activeAccount?.id != account.id {
                 settingsModel.clearTransientSessionState()
                 showHomelabNetworkSheet = false
             }
-        }
-        .onChange(of: sessionModel.store.vaultRevision) { _, _ in
-            showHomelabNetworkSheet = false
         }
         .sheet(isPresented: $showHomelabNetworkSheet) {
             HomelabNetworkSheet(
@@ -142,7 +139,7 @@ public struct SettingsScreen: View {
             }
             Button(role: .destructive) {
                 Task {
-                    await sessionModel.signOut(accountID: account.id)
+                    await store.signOut(accountID: account.id)
                 }
             } label: {
                 Text("Sign Out", bundle: .module)
@@ -157,7 +154,7 @@ public struct SettingsScreen: View {
 
     private func compactSettingsForm(settingsModel: SettingsViewModel) -> some View {
         Form {
-            if let error = settingsModel.errorMessage ?? sessionModel.errorMessage {
+            if let error = settingsModel.errorMessage ?? store.errorMessage {
                 Section {
                     ErrorBannerView(message: error)
                 }
@@ -275,7 +272,7 @@ public struct SettingsScreen: View {
                     .formStyle(.grouped)
                 case .account:
                     Form {
-                        if let error = settingsModel.errorMessage ?? sessionModel.errorMessage {
+                        if let error = settingsModel.errorMessage ?? store.errorMessage {
                             Section {
                                 ErrorBannerView(message: error)
                             }
@@ -355,7 +352,7 @@ public struct SettingsScreen: View {
                 switch selectedPadCategory ?? .account {
                 case .account:
                     Form {
-                        if let error = settingsModel.errorMessage ?? sessionModel.errorMessage {
+                        if let error = settingsModel.errorMessage ?? store.errorMessage {
                             Section { ErrorBannerView(message: error) }
                         }
                         accountSection

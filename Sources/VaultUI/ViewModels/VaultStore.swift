@@ -3,10 +3,32 @@ import Observation
 import VaultCore
 import VaultPrimitives
 
+/// High-level UI lifecycle phase derived from `VaultStore`.
+public enum SessionPhase: Equatable, Sendable {
+    case loading
+    case signedOut
+    case locked(AccountInfo)
+    case unlocked(AccountInfo)
+
+    public var isUnlocked: Bool {
+        if case .unlocked = self { return true }
+        return false
+    }
+
+    public var account: AccountInfo? {
+        switch self {
+        case .locked(let account), .unlocked(let account):
+            return account
+        case .loading, .signedOut:
+            return nil
+        }
+    }
+}
+
 /// Central `@MainActor @Observable` state store backed directly by the single-active `VaultSession`.
 ///
-/// Replaces both `VaultEventDispatcher` and `VaultOverviewStore` with a single event-driven
-/// source of truth for accounts, unlock state, policy, personal vault summaries, folders,
+/// Single event-driven source of truth for accounts, lifecycle phase, unlock state, policy,
+/// personal vault summaries, folders, synchronous in-memory search/filter projections,
 /// sync diagnostics, and macOS SSH agent status.
 @MainActor
 @Observable
@@ -27,9 +49,25 @@ public final class VaultStore {
     public var errorMessage: String?
 
     @ObservationIgnored
+    private var searchDocuments: [String: SearchDocumentCipher] = [:]
+    @ObservationIgnored
+    private var recentUse: [String: Date] = [:]
+    @ObservationIgnored
+    private var lastProjectionRevision: UInt64?
+    @ObservationIgnored
     private var eventTask: Task<Void, Never>?
     @ObservationIgnored
     private var lastUnlockedAccountID: String?
+
+    public var phase: SessionPhase {
+        if isBootstrapping && accounts.isEmpty {
+            return .loading
+        }
+        guard let account = activeAccount else {
+            return .signedOut
+        }
+        return account.isUnlocked ? .unlocked(account) : .locked(account)
+    }
 
     public var isUnlocked: Bool {
         activeAccount?.isUnlocked == true
@@ -43,7 +81,7 @@ public final class VaultStore {
         activeAccount?.id
     }
 
-    // MARK: - Derived Personal Vault Counts (Zero-Cost In-Memory)
+    // MARK: - Derived Personal Vault Counts & Synchronous In-Memory Queries
 
     public var activeSummaries: [CipherSummary] {
         allSummaries.filter(\.isActive)
@@ -83,6 +121,25 @@ public final class VaultStore {
 
     public func count(for type: CipherType) -> Int {
         allSummaries.reduce(0) { $0 + (($1.isActive && $1.type == type) ? 1 : 0) }
+    }
+
+    public func summary(for id: String) -> CipherSummary? {
+        allSummaries.first { $0.id == id }
+    }
+
+    /// Synchronously filters, scores, and sorts the unlocked vault in memory on `@MainActor`.
+    public func queryCiphers(
+        filter: VaultFilter = VaultFilter(),
+        sort: VaultSortOrder = .nameAscending
+    ) -> [CipherSummary] {
+        guard isUnlocked else { return [] }
+        return VaultSession.filterAndSort(
+            summaries: allSummaries,
+            searchDocs: searchDocuments,
+            recentUse: recentUse,
+            filter: filter,
+            sort: sort
+        )
     }
 
     public init(session: VaultSession) {
@@ -128,7 +185,6 @@ public final class VaultStore {
             sshAgentStatus = await session.sshAgentStatus()
             syncStatus = await session.syncStatus()
             await refreshVaultProjections()
-            vaultRevision &+= 1
             errorMessage = nil
         } catch {
             errorMessage = VaultCoreError.map(error).localizedDescription
@@ -137,17 +193,44 @@ public final class VaultStore {
 
     public func refreshVaultProjections() async {
         guard isUnlocked else {
-            allSummaries = []
-            folders = []
+            clearVaultProjections()
             return
         }
         do {
-            allSummaries = try await session.allSummaries()
-            folders = try await session.folders()
+            let snapshot = try await session.projectionSnapshot()
+            if lastProjectionRevision == snapshot.revision {
+                return
+            }
+            lastProjectionRevision = snapshot.revision
+            searchDocuments = snapshot.searchDocuments
+            recentUse = snapshot.recentUse
+            allSummaries = snapshot.summaries
+            folders = snapshot.folders
+            vaultRevision &+= 1
         } catch {
-            allSummaries = []
-            folders = []
+            clearVaultProjections()
         }
+    }
+
+    /// Optimistically applies a policy patch in memory before asynchronous disk persistence completes.
+    public func applyOptimisticPolicyPatch(_ patch: CorePolicyPatch) {
+        var updated = policy
+        if let v = patch.autoLockPolicy {
+            updated.autoLockPolicy = v
+            updated.autoLockMinutes = CorePolicySnapshot.minutes(for: v)
+        } else if let v = patch.autoLockMinutes {
+            let clamped = max(0, v)
+            updated.autoLockMinutes = clamped
+            updated.autoLockPolicy = clamped == 0 ? .never : .minutes(clamped)
+        }
+        if let v = patch.lockOnSleep { updated.lockOnSleep = v }
+        if let v = patch.lockOnScreenLock { updated.lockOnScreenLock = v }
+        if let v = patch.clipboardClearSeconds { updated.clipboardClearSeconds = max(0, v) }
+        if let v = patch.appearanceMode { updated.appearanceMode = v }
+        if let v = patch.syncIntervalSeconds { updated.syncIntervalSeconds = max(30, v) }
+        if let v = patch.sshAgentEnabled { updated.sshAgentEnabled = v }
+        if let v = patch.sshApprovalPolicy { updated.sshApprovalPolicy = v }
+        policy = updated
     }
 
     // MARK: - Actions
@@ -184,6 +267,18 @@ public final class VaultStore {
         return outcome
     }
 
+    private func clearVaultProjections() {
+        let hadData = !allSummaries.isEmpty || !folders.isEmpty || lastProjectionRevision != nil
+        lastProjectionRevision = nil
+        searchDocuments = [:]
+        recentUse = [:]
+        allSummaries = []
+        folders = []
+        if hadData {
+            vaultRevision &+= 1
+        }
+    }
+
     private func handleEvent(_ event: VaultEvent) async {
         switch event {
         case .sessionChanged:
@@ -192,18 +287,15 @@ public final class VaultStore {
             reconcileContentGeneration()
             await refreshVaultProjections()
             syncStatus = await session.syncStatus()
-            vaultRevision &+= 1
         case .vaultChanged:
             await refreshVaultProjections()
             syncStatus = await session.syncStatus()
-            vaultRevision &+= 1
         case .syncCompleted:
             accounts = (try? await session.accounts()) ?? []
             activeAccount = accounts.first(where: \.isActive) ?? accounts.first
             reconcileContentGeneration()
             await refreshVaultProjections()
             syncStatus = await session.syncStatus()
-            vaultRevision &+= 1
         case .policyChanged(let updated):
             policy = updated
         case .sshAgentChanged(let status):

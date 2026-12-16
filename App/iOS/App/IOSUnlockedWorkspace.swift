@@ -23,7 +23,6 @@ struct IOSUnlockedWorkspace: View {
     let store: VaultStore
     let platformBridge: IOSPlatformBridge
     let account: AccountInfo
-    let sessionModel: AppSessionViewModel
     let settingsModel: SettingsViewModel
     let generatorModel: GeneratorViewModel
     let syncModel: SyncStatusViewModel
@@ -57,7 +56,6 @@ struct IOSUnlockedWorkspace: View {
         store: VaultStore,
         platformBridge: IOSPlatformBridge,
         account: AccountInfo,
-        sessionModel: AppSessionViewModel,
         settingsModel: SettingsViewModel,
         generatorModel: GeneratorViewModel,
         syncModel: SyncStatusViewModel
@@ -67,13 +65,12 @@ struct IOSUnlockedWorkspace: View {
         self.store = store
         self.platformBridge = platformBridge
         self.account = account
-        self.sessionModel = sessionModel
         self.settingsModel = settingsModel
         self.generatorModel = generatorModel
         self.syncModel = syncModel
         self._vaultListModel = State(initialValue: VaultListViewModel(store: store))
         self._searchListModel = State(initialValue: VaultListViewModel(store: store))
-        self._codesModel = State(initialValue: CodesViewModel(session: session))
+        self._codesModel = State(initialValue: CodesViewModel(store: store))
         self._sendModel = State(initialValue: SendWorkspaceViewModel(session: session))
         self._toastCoordinator = State(initialValue: VaultToastCoordinator())
         self._commandCoordinator = State(initialValue: WorkspaceCommandCoordinator(store: store))
@@ -86,7 +83,6 @@ struct IOSUnlockedWorkspace: View {
                     session: session,
                     store: store,
                     account: account,
-                    sessionModel: sessionModel,
                     settingsModel: settingsModel,
                     vaultListModel: vaultListModel,
                     syncModel: syncModel,
@@ -168,7 +164,6 @@ struct IOSUnlockedWorkspace: View {
                     session: session,
                     store: store,
                     account: account,
-                    sessionModel: sessionModel,
                     settingsModel: settingsModel,
                     searchModel: searchListModel,
                     vaultListModel: vaultListModel,
@@ -188,7 +183,6 @@ struct IOSUnlockedWorkspace: View {
                             session: session,
                             store: store,
                             account: account,
-                            sessionModel: sessionModel,
                             settingsModel: settingsModel,
                             vaultListModel: vaultListModel,
                             syncModel: syncModel,
@@ -215,7 +209,6 @@ struct IOSUnlockedWorkspace: View {
                             session: session,
                             store: store,
                             account: account,
-                            sessionModel: sessionModel,
                             settingsModel: settingsModel,
                             vaultListModel: vaultListModel,
                             syncModel: syncModel,
@@ -306,22 +299,15 @@ struct IOSUnlockedWorkspace: View {
                 commandCopyHapticTrigger &+= 1
                 toastCoordinator.show(message:toast)
             }
-            commandCoordinator.onOpenEditDraft = { draft in
-                codesEditPresentation = .edit(draft, repromptPassword: nil)
+            commandCoordinator.onOpenEditDraft = { draft, repromptPassword in
+                codesEditPresentation = .edit(draft, repromptPassword: repromptPassword)
             }
             commandCoordinator.onItemsMutated = {
-                await vaultListModel.reload()
                 if let selectedID = vaultListModel.selectedCipherID,
-                   !store.allSummaries.contains(where: { $0.id == selectedID }) {
+                   store.summary(for: selectedID) == nil {
                     lastPermanentlyDeletedCipherIDs = [selectedID]
                     vaultListModel.selectedCipherID = nil
                 }
-            }
-            await vaultListModel.reload()
-        }
-        .onChange(of: store.vaultRevision) { _, _ in
-            Task {
-                await vaultListModel.reload()
             }
         }
         .onChange(of: selectedTab) { _, destination in
@@ -364,7 +350,6 @@ struct IOSUnlockedWorkspace: View {
                     vaultListModel.selectedCipherID = saved.id
                     Task {
                         await store.refreshVaultProjections()
-                        await vaultListModel.reload()
                     }
                 },
                 onCancel: {
@@ -382,7 +367,7 @@ struct IOSUnlockedWorkspace: View {
                 SettingsScreen(
                     settingsModel: settingsModel,
                     syncModel: syncModel,
-                    sessionModel: sessionModel,
+                    store: store,
                     account: account,
                     folders: vaultListModel.folders,
                     itemCount: vaultListModel.activeCount,
@@ -425,7 +410,7 @@ struct IOSUnlockedWorkspace: View {
                                 isShowingSettings = false
                                 root.recordUserActivity(force: true)
                                 Task {
-                                    await sessionModel.refreshAccounts()
+                                    await store.refreshAll()
                                 }
                             }
                         )
@@ -557,7 +542,7 @@ struct IOSUnlockedWorkspace: View {
             },
             lockVault: {
                 Task {
-                    await sessionModel.lock()
+                    await store.lock()
                 }
             }
         )
@@ -571,26 +556,19 @@ struct IOSUnlockedWorkspace: View {
                 return
             }
             vaultListModel.resetFilters(keepingScope: false)
-            Task { await vaultListModel.reload() }
         case .type(let cipherType):
             vaultListModel.resetFilters(keepingScope: false)
             vaultListModel.typeFilter = cipherType
-            Task {
-                await vaultListModel.reload()
-                if let selected = vaultListModel.selectedCipherID,
-                   !vaultListModel.items.contains(where: { $0.id == selected }) {
-                    vaultListModel.selectedCipherID = vaultListModel.items.first?.id
-                }
+            if let selected = vaultListModel.selectedCipherID,
+               !vaultListModel.items.contains(where: { $0.id == selected }) {
+                vaultListModel.selectedCipherID = vaultListModel.items.first?.id
             }
         case .folder(let folderID):
             vaultListModel.resetFilters(keepingScope: false)
             vaultListModel.folderFilter = folderID
-            Task {
-                await vaultListModel.reload()
-                if let selected = vaultListModel.selectedCipherID,
-                   !vaultListModel.items.contains(where: { $0.id == selected }) {
-                    vaultListModel.selectedCipherID = vaultListModel.items.first?.id
-                }
+            if let selected = vaultListModel.selectedCipherID,
+               !vaultListModel.items.contains(where: { $0.id == selected }) {
+                vaultListModel.selectedCipherID = vaultListModel.items.first?.id
             }
         case .codes, .send, .generator, .search, .archived, .trashed:
             break

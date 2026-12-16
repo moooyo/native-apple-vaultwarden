@@ -25,7 +25,6 @@ final class IOSCompositionRoot {
     private(set) var session: VaultSession?
     private(set) var store: VaultStore?
     private(set) var timeoutCoordinator: SessionTimeoutCoordinator?
-    private(set) var sessionModel: AppSessionViewModel?
     private(set) var settingsModel: SettingsViewModel?
     private(set) var generatorModel: GeneratorViewModel?
     private(set) var syncModel: SyncStatusViewModel?
@@ -104,7 +103,7 @@ final class IOSCompositionRoot {
     func makeScenePlatformBridge() -> IOSPlatformBridge {
         let bridge = IOSPlatformBridge(clipboard: clipboard)
         bridge.contentGenerationProvider = { [weak self] in
-            self?.sessionModel?.contentGeneration ?? UUID()
+            self?.store?.contentGeneration ?? UUID()
         }
         return bridge
     }
@@ -210,7 +209,7 @@ final class IOSCompositionRoot {
     func prepareForeground() async {
         await bootstrapIfNeeded()
 
-        guard let sessionModel, let settingsModel else {
+        guard let store, let settingsModel else {
             if hasActiveScene {
                 foregroundReady = true
             }
@@ -222,7 +221,7 @@ final class IOSCompositionRoot {
         guard hasActiveScene else { return }
         foregroundReady = true
 
-        if case .unlocked(let account) = sessionModel.phase {
+        if case .unlocked(let account) = store.phase {
             await settingsModel.loadStatus(for: account)
             _ = await syncModel?.drainAutoFillHandoffs()
         }
@@ -311,7 +310,6 @@ final class IOSCompositionRoot {
 
             let session = bootstrapped.session
             let store = VaultStore(session: session)
-            let sessionModel = AppSessionViewModel(store: store)
             let settingsModel = SettingsViewModel(store: store)
             let syncModel = SyncStatusViewModel(store: store)
             let generatorModel = GeneratorViewModel(session: session)
@@ -319,15 +317,14 @@ final class IOSCompositionRoot {
 
             self.session = session
             self.store = store
-            self.sessionModel = sessionModel
             self.settingsModel = settingsModel
             self.syncModel = syncModel
             self.generatorModel = generatorModel
             self.timeoutCoordinator = timeout
 
             timeout.start()
-            await sessionModel.start()
-            if let active = sessionModel.activeAccount {
+            await store.bootstrap()
+            if let active = store.activeAccount {
                 await settingsModel.loadStatus(for: active)
             } else {
                 await settingsModel.loadFromCore()

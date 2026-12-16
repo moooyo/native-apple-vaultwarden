@@ -3,6 +3,29 @@ import Foundation
 import VaultAutoFillEngine
 import VaultPrimitives
 
+/// Single-hop snapshot of decrypted non-secret vault projections for reactive UI stores.
+public struct VaultProjectionSnapshot: Sendable {
+    public let revision: UInt64
+    public let summaries: [CipherSummary]
+    public let folders: [FolderSummary]
+    public let searchDocuments: [String: SearchDocumentCipher]
+    public let recentUse: [String: Date]
+
+    public init(
+        revision: UInt64,
+        summaries: [CipherSummary],
+        folders: [FolderSummary],
+        searchDocuments: [String: SearchDocumentCipher],
+        recentUse: [String: Date]
+    ) {
+        self.revision = revision
+        self.summaries = summaries
+        self.folders = folders
+        self.searchDocuments = searchDocuments
+        self.recentUse = recentUse
+    }
+}
+
 extension VaultSession {
     // MARK: - In-Memory Query, Filter, Search & Folders
 
@@ -13,7 +36,23 @@ extension VaultSession {
         sort: VaultSortOrder = .nameAscending
     ) async throws -> [CipherSummary] {
         _ = try await requireUnlockedAccount()
+        return Self.filterAndSort(
+            summaries: cachedSummaries,
+            searchDocs: cachedSearchDocs,
+            recentUse: cachedRecentUse,
+            filter: filter,
+            sort: sort
+        )
+    }
 
+    /// Pure in-memory filter, search scoring, and sort shared by `VaultSession` and `VaultStore`.
+    public static func filterAndSort(
+        summaries: [CipherSummary],
+        searchDocs: [String: SearchDocumentCipher] = [:],
+        recentUse: [String: Date] = [:],
+        filter: VaultFilter = VaultFilter(),
+        sort: VaultSortOrder = .nameAscending
+    ) -> [CipherSummary] {
         let queryTokens = filter.searchQuery
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
@@ -21,9 +60,9 @@ extension VaultSession {
             .map(String.init)
 
         var scored: [(summary: CipherSummary, score: Int)] = []
-        scored.reserveCapacity(cachedSummaries.count)
+        scored.reserveCapacity(summaries.count)
 
-        for summary in cachedSummaries {
+        for summary in summaries {
             // Scope filter
             switch filter.scope {
             case .active:
@@ -51,14 +90,13 @@ extension VaultSession {
             if queryTokens.isEmpty {
                 scored.append((summary, 0))
             } else {
-                let doc = cachedSearchDocs[summary.id]
+                let doc = searchDocs[summary.id]
                 if let score = Self.matchScore(summary: summary, doc: doc, tokens: queryTokens) {
                     scored.append((summary, score))
                 }
             }
         }
 
-        let recentUse = cachedRecentUse
         scored.sort { lhs, rhs in
             if !queryTokens.isEmpty && lhs.score != rhs.score {
                 return lhs.score > rhs.score
@@ -67,6 +105,18 @@ extension VaultSession {
         }
 
         return scored.map(\.summary)
+    }
+
+    /// Returns all non-secret decrypted projections in a single actor hop.
+    public func projectionSnapshot() async throws -> VaultProjectionSnapshot {
+        _ = try await requireUnlockedAccount()
+        return VaultProjectionSnapshot(
+            revision: projectionRevision,
+            summaries: cachedSummaries,
+            folders: cachedFolders,
+            searchDocuments: cachedSearchDocs,
+            recentUse: cachedRecentUse
+        )
     }
 
     public func allSummaries() async throws -> [CipherSummary] {
