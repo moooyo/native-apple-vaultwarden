@@ -60,8 +60,44 @@ public protocol AutoFillDirectUploader: Sendable {
     func updateCipher(id: String, request: CipherRequest, accountID: String) async -> CipherResponse?
 }
 
-/// Zero-dependency direct Vaultwarden uploader using an ephemeral `URLSession` with a strict
-/// 2.5-second timeout so AutoFill UI never stalls when offline or behind a slow homelab VPN.
+/// Strict delegate rejecting all HTTP 3xx redirects, non-server-trust challenges, and caching
+/// so Bearer tokens and E2EE cipher payloads can never be redirected to an unintended host.
+private final class DirectUploadSessionDelegate: NSObject, URLSessionDataDelegate, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(
+        _: URLSession,
+        task _: URLSessionTask,
+        willPerformHTTPRedirection _: HTTPURLResponse,
+        newRequest _: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+
+    func urlSession(
+        _: URLSession,
+        task _: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust else {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
+        completionHandler(.performDefaultHandling, nil)
+    }
+
+    func urlSession(
+        _: URLSession,
+        dataTask _: URLSessionDataTask,
+        willCacheResponse _: CachedURLResponse,
+        completionHandler: @escaping (CachedURLResponse?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
+/// Zero-dependency direct Vaultwarden uploader using an ephemeral, redirect-blocking `URLSession`
+/// with a strict 2.5-second timeout so AutoFill UI never stalls when offline or behind a slow VPN.
 public final class URLSessionAutoFillDirectUploader: AutoFillDirectUploader, Sendable {
     private let grantStore: AutoFillUploadGrantStore
     private let timeoutSeconds: TimeInterval
@@ -81,7 +117,7 @@ public final class URLSessionAutoFillDirectUploader: AutoFillDirectUploader, Sen
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.timeoutIntervalForRequest = timeoutSeconds
         config.timeoutIntervalForResource = timeoutSeconds
-        self.session = URLSession(configuration: config)
+        self.session = URLSession(configuration: config, delegate: DirectUploadSessionDelegate(), delegateQueue: nil)
     }
 
     deinit {
@@ -102,6 +138,20 @@ public final class URLSessionAutoFillDirectUploader: AutoFillDirectUploader, Sen
         return await send(method: "PUT", path: "ciphers/\(encodedID)", body: request, accountID: accountID)
     }
 
+    /// Validates that direct upload targets use `https://`, or `http://` strictly on loopback.
+    package static func isAllowedUploadURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(),
+              let host = url.host?.lowercased(),
+              !host.isEmpty else {
+            return false
+        }
+        if scheme == "https" { return true }
+        if scheme == "http" {
+            return host == "localhost" || host == "127.0.0.1" || host == "::1"
+        }
+        return false
+    }
+
     private func send(
         method: String,
         path: String,
@@ -110,8 +160,7 @@ public final class URLSessionAutoFillDirectUploader: AutoFillDirectUploader, Sen
     ) async -> CipherResponse? {
         guard let grant = await grantStore.loadValid(accountID: accountID) else { return nil }
         guard let url = URL(string: path, relativeTo: normalizedAPIBase(grant.apiBaseURL))?.absoluteURL,
-              let scheme = url.scheme?.lowercased(),
-              scheme == "https" || scheme == "http" else {
+              Self.isAllowedUploadURL(url) else {
             return nil
         }
         guard let encoded = try? BitwardenJSON.encoder().encode(body) else { return nil }
@@ -119,6 +168,7 @@ public final class URLSessionAutoFillDirectUploader: AutoFillDirectUploader, Sen
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeoutSeconds)
         req.httpMethod = method
         req.httpBody = encoded
+        req.httpShouldHandleCookies = false
         req.setValue("Bearer \(grant.accessToken)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
         req.setValue("application/json", forHTTPHeaderField: "Accept")

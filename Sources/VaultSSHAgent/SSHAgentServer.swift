@@ -353,6 +353,16 @@ public actor SSHAgentServer {
                 queue: DispatchQueue,
                 continuation: CheckedContinuation<Bool, Never>
             ) {
+                let alreadyCancelled: Bool = lock.withLock {
+                    if resumed { return true }
+                    self.continuation = continuation
+                    return false
+                }
+                if alreadyCancelled {
+                    continuation.resume(returning: false)
+                    return
+                }
+
                 let src: any DispatchSourceProtocol
                 if isWrite {
                     src = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: queue)
@@ -365,16 +375,15 @@ public actor SSHAgentServer {
                 src.setCancelHandler { [weak self] in
                     self?.complete(with: false)
                 }
-                let alreadyDone: Bool = lock.withLock {
-                    self.continuation = continuation
+                let cancelledDuringSetup: Bool = lock.withLock {
                     if resumed { return true }
                     self.source = src
                     return false
                 }
-                if alreadyDone {
+                // Always resume before cancelling so libdispatch never traps on dealloc of a suspended source.
+                src.resume()
+                if cancelledDuringSetup {
                     src.cancel()
-                } else {
-                    src.resume()
                 }
             }
 

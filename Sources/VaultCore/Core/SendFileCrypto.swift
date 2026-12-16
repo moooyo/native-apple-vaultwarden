@@ -232,8 +232,15 @@ public enum SendFileCrypto {
             throw CryptoError.macMismatch
         }
 
-        // Seek back to ciphertext start and stream AES-256-CBC decryption.
+        // Seek back to ciphertext start and stream AES-256-CBC decryption while recomputing
+        // Pass-2 HMAC-SHA256 over the exact decrypted ciphertext chunks to close any Pass-1->Pass-2 TOCTOU window.
         try input.seek(toOffset: ciphertextOffset)
+
+        var pass2Authenticator = try key.withLiveCombinedBytes { bytes in
+            let macBytes = UnsafeRawBufferPointer(rebasing: bytes[32...])
+            return HMAC<SHA256>(key: SymmetricKey(data: macBytes))
+        }
+        pass2Authenticator.update(data: iv)
 
         var cryptor: CCCryptorRef?
         let createStatus: CCCryptorStatus = try key.withLiveCombinedBytes { bytes in
@@ -271,6 +278,7 @@ public enum SendFileCrypto {
                 let bytesRead = try readPOSIXChunk(fd: inFD, into: inBase, maxBytes: toRead)
                 guard bytesRead > 0 else { throw CryptoError.decryptionFailed }
                 remaining -= bytesRead
+                pass2Authenticator.update(data: UnsafeRawBufferPointer(start: inBase, count: bytesRead))
 
                 var written = 0
                 let status = CCCryptorUpdate(cryptor, inBase, bytesRead, outBase, outCapacity, &written)
@@ -303,6 +311,18 @@ public enum SendFileCrypto {
             totalWritten = nextWritten
             try writeAllPOSIX(fd: outFD, from: UnsafeRawBufferPointer(start: outBase, count: finalWritten))
         }
+
+        // Verify Pass-2 HMAC over the exact bytes decrypted into `output` before committing.
+        let pass2MAC = pass2Authenticator.finalize()
+        let pass2Valid: Bool = pass2MAC.withUnsafeBytes { computedPtr in
+            expectedMAC.withUnsafeBytes { expectedPtr in
+                SecureBytes.constantTimeEqual(computedPtr, expectedPtr)
+            }
+        }
+        guard pass2Valid else {
+            throw CryptoError.macMismatch
+        }
+
         didCompleteFinalization = true
         return totalWritten
     }

@@ -411,5 +411,39 @@ struct SSHAgentServerIntegrationTests {
         #expect(timedOutResp == .failure)
         #expect(signElapsed < .seconds(2))
     }
+
+    @Test("Review hardening: rapid concurrent client connects and server stop() never traps on suspended DispatchSource")
+    func rapidConcurrentConnectAndStopCancellation() async throws {
+        let ctx = try await TestContext.make()
+        defer { ctx.cleanup() }
+
+        let key = SSHTestKeyFixtures.generateEd25519(comment: "stress")
+        try await ctx.insertSSHKey(id: "k-stress", name: "Stress", fixture: key)
+
+        for _ in 0..<8 {
+            let server = SSHAgentServer(
+                configuration: SSHAgentConfiguration(socketPath: ctx.socketPath),
+                fileStore: ctx.fileStore,
+                keyring: ctx.keyring,
+                prompter: MockPrompter(decision: .approved(duration: .untilLock)),
+                approvalPolicy: .cache15Minutes
+            )
+            try await server.start()
+
+            // Open several idle connections that sit inside non-blocking SourceWaiter reads
+            var clients: [POSIXAgentClient] = []
+            for _ in 0..<4 {
+                if let client = try? POSIXAgentClient(socketPath: ctx.socketPath) {
+                    clients.append(client)
+                }
+            }
+
+            // Immediately stop server while clients are mid-wait
+            await server.stop()
+            for client in clients {
+                client.close()
+            }
+        }
+    }
 }
 #endif
