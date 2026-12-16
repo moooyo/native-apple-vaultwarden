@@ -55,13 +55,7 @@ final class MacInProcessSSHPrompter: SSHApprovalPrompter, Sendable {
     }
 
     static func localizedReason(for request: SSHApprovalRequest) -> String {
-        let peerDescription: String
-        if let executablePath = request.peer.executablePath, !executablePath.isEmpty {
-            peerDescription = "\(request.peer.displayName) (\(executablePath))"
-        } else {
-            peerDescription = request.peer.displayName
-        }
-        return "Sign SSH request for \(peerDescription) using \"\(request.itemName)\" (\(request.publicKeyFingerprint))"
+        request.localizedPromptReason
     }
 
     private final class SendableLAContext: @unchecked Sendable {

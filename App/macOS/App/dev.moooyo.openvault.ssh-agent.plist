@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>dev.moooyo.openvault.ssh-agent</string>
+	<key>BundleProgram</key>
+	<string>Contents/Helpers/OpenVaultSSHAgent.app/Contents/MacOS/OpenVaultSSHAgent</string>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>AssociatedBundleIdentifiers</key>
+	<array>
+		<string>dev.moooyo.openvault</string>
+		<string>dev.moooyo.openvault.ssh-agent</string>
+	</array>
+</dict>
+</plist>

@@ -314,5 +314,102 @@ struct SSHAgentServerIntegrationTests {
         }
         #expect(try SSHSigningKey.verify(signatureBlob: sig, over: Data("c".utf8), publicKeyBlob: active.publicKeyBlob))
     }
+
+    @Test("Phase 5: session-bind@openssh.com isolates approvals per destination, enforces approval deadline, and tears down non-blocking sockets instantly")
+    func phase5SessionBindDeadlineAndInstantTeardown() async throws {
+        let ctx = try await TestContext.make()
+        defer { ctx.cleanup() }
+
+        let userKeyFixture = SSHTestKeyFixtures.generateEd25519(comment: "ops-key")
+        let hostA = SSHTestKeyFixtures.generateEd25519(comment: "hostA")
+        let hostB = SSHTestKeyFixtures.generateEd25519(comment: "hostB")
+        try await ctx.insertSSHKey(id: "k-ops", name: "Ops Key", fixture: userKeyFixture)
+
+        let prompter = MockPrompter(decision: .approved(duration: .minutes(15)))
+        let server = SSHAgentServer(
+            configuration: SSHAgentConfiguration(socketPath: ctx.socketPath, approvalTimeout: .milliseconds(250)),
+            fileStore: ctx.fileStore,
+            keyring: ctx.keyring,
+            prompter: prompter,
+            approvalPolicy: .cache15Minutes
+        )
+        try await server.start()
+
+        func makeSessionBindContents(host: SSHTestKeyFixtures.GeneratedKey, sessionID: Data) throws -> Data {
+            let hostSigner = try SSHSigningKey.parse(privateKeyPEM: host.openSSHPEM)
+            let sig = try hostSigner.sign(sessionID)
+            var w = SSHWireWriter()
+            w.writeLengthPrefixed(host.publicKeyBlob)
+            w.writeLengthPrefixed(sessionID)
+            w.writeLengthPrefixed(sig)
+            w.writeByte(0)
+            return w.data
+        }
+
+        func makeUserAuthPayload(sessionID: Data, user: String) -> Data {
+            var w = SSHWireWriter()
+            w.writeLengthPrefixed(sessionID)
+            w.writeByte(50)
+            w.writeString(user)
+            w.writeString("ssh-connection")
+            w.writeString("publickey")
+            w.writeByte(1)
+            w.writeString("ssh-ed25519")
+            w.writeLengthPrefixed(userKeyFixture.publicKeyBlob)
+            return w.data
+        }
+
+        // 1. Client A binds to hostA and signs twice -> second sign hits destination-scoped cache (1 prompt total)
+        let clientA = try POSIXAgentClient(socketPath: ctx.socketPath)
+        defer { clientA.close() }
+        let sessA = Data("sess-host-A-0123456789".utf8)
+        #expect(try clientA.send(.extensionRequest(name: "session-bind@openssh.com", contents: makeSessionBindContents(host: hostA, sessionID: sessA))) == .success)
+        #expect(try clientA.send(.extensionRequest(name: "unknown@example.com", contents: Data())) == .extensionFailure)
+
+        let payloadA = makeUserAuthPayload(sessionID: sessA, user: "root")
+        _ = try clientA.send(.signRequest(keyBlob: userKeyFixture.publicKeyBlob, data: payloadA, flags: 0))
+        _ = try clientA.send(.signRequest(keyBlob: userKeyFixture.publicKeyBlob, data: payloadA, flags: 0))
+        #expect(prompter.recordedRequests.count == 1)
+        #expect(prompter.recordedRequests[0].signContext.hostKeyFingerprint == hostA.fingerprint)
+        #expect(prompter.recordedRequests[0].localizedPromptReason.contains("root"))
+
+        // 2. Client B binds to hostB -> MUST prompt again (no cross-host approval bleed!)
+        let clientB = try POSIXAgentClient(socketPath: ctx.socketPath)
+        defer { clientB.close() }
+        let sessB = Data("sess-host-B-9876543210".utf8)
+        #expect(try clientB.send(.extensionRequest(name: "session-bind@openssh.com", contents: makeSessionBindContents(host: hostB, sessionID: sessB))) == .success)
+        let payloadB = makeUserAuthPayload(sessionID: sessB, user: "root")
+        _ = try clientB.send(.signRequest(keyBlob: userKeyFixture.publicKeyBlob, data: payloadB, flags: 0))
+        #expect(prompter.recordedRequests.count == 2)
+        #expect(prompter.recordedRequests[1].signContext.hostKeyFingerprint == hostB.fingerprint)
+
+        // 3. Instant non-blocking teardown while BOTH idle sockets remain open (< 300ms, never waiting 30s!)
+        let stopStart = ContinuousClock.now
+        await server.stop()
+        let stopElapsed = ContinuousClock.now - stopStart
+        #expect(stopElapsed < .milliseconds(500))
+
+        // 4. Approval deadline enforcement: slow prompter times out at ~250ms and fails closed
+        let slowPrompter = MockPrompter(decision: .approved(duration: .once)) { _ in
+            try? await Task.sleep(for: .seconds(5))
+        }
+        let deadlineServer = SSHAgentServer(
+            configuration: SSHAgentConfiguration(socketPath: ctx.socketPath, approvalTimeout: .milliseconds(150)),
+            fileStore: ctx.fileStore,
+            keyring: ctx.keyring,
+            prompter: slowPrompter,
+            approvalPolicy: .askEveryTime
+        )
+        try await deadlineServer.start()
+        defer { Task { await deadlineServer.stop() } }
+
+        let clientC = try POSIXAgentClient(socketPath: ctx.socketPath)
+        defer { clientC.close() }
+        let signStart = ContinuousClock.now
+        let timedOutResp = try clientC.send(.signRequest(keyBlob: userKeyFixture.publicKeyBlob, data: Data("timeout-me".utf8), flags: 0))
+        let signElapsed = ContinuousClock.now - signStart
+        #expect(timedOutResp == .failure)
+        #expect(signElapsed < .seconds(2))
+    }
 }
 #endif

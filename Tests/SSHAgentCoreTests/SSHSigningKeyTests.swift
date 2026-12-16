@@ -82,7 +82,7 @@ struct SSHSigningKeyTests {
     }
 
     #if os(macOS)
-    @Test("Interoperates with real OpenSSH ssh-keygen keys (Ed25519 and ECDSA P-256)")
+    @Test("Interoperates with real OpenSSH ssh-keygen keys (Ed25519, ECDSA P-256, and RSA 2048 RFC 8332 flags)")
     func openSSHKeygenInterop() throws {
         let sshKeygenPath = "/usr/bin/ssh-keygen"
         guard FileManager.default.isExecutableFile(atPath: sshKeygenPath) else { return }
@@ -92,7 +92,7 @@ struct SSHSigningKeyTests {
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        for (typeArg, bitsArg) in [("ed25519", nil as String?), ("ecdsa", "256")] {
+        for (typeArg, bitsArg) in [("ed25519", nil as String?), ("ecdsa", "256"), ("rsa", "2048")] {
             let keyFile = tempDir.appendingPathComponent("id_\(typeArg)")
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: sshKeygenPath)
@@ -110,9 +110,77 @@ struct SSHSigningKeyTests {
             #expect(signingKey.publicKey.wireBlob == parsedPub.wireBlob)
 
             let payload = Data("interop-payload-\(typeArg)".utf8)
-            let sig = try signingKey.sign(payload)
-            #expect(try SSHSigningKey.verify(signatureBlob: sig, over: payload, publicKeyBlob: parsedPub.wireBlob))
+            if typeArg == "rsa" {
+                for (flag, expectedAlg) in [
+                    (SSHAgentSignFlags.rsaSHA512, "rsa-sha2-512"),
+                    (SSHAgentSignFlags.rsaSHA256, "rsa-sha2-256"),
+                    (UInt32(0), "ssh-rsa"),
+                ] {
+                    let sig = try signingKey.sign(payload, flags: flag)
+                    var r = SSHWireReader(data: sig)
+                    #expect(try r.readString() == expectedAlg)
+                    #expect(try SSHSigningKey.verify(signatureBlob: sig, over: payload, publicKeyBlob: parsedPub.wireBlob))
+                    #expect(try SSHSigningKey.verify(signatureBlob: sig, over: Data("tampered".utf8), publicKeyBlob: parsedPub.wireBlob) == false)
+                }
+            } else {
+                let sig = try signingKey.sign(payload)
+                #expect(try SSHSigningKey.verify(signatureBlob: sig, over: payload, publicKeyBlob: parsedPub.wireBlob))
+            }
         }
     }
     #endif
+
+    @Test("Parses and verifies session-bind@openssh.com and extracts SSH_MSG_USERAUTH_REQUEST & SSHSIG destinations")
+    func sessionBindAndSignContextParsing() throws {
+        let hostFixture = SSHTestKeyFixtures.generateEd25519(comment: "host")
+        let hostKey = try SSHSigningKey.parse(privateKeyPEM: hostFixture.openSSHPEM)
+        let sessionID = Data("session-id-bytes-32-bytes-012345".utf8)
+        let hostSig = try hostKey.sign(sessionID)
+
+        var extBody = SSHWireWriter()
+        extBody.writeLengthPrefixed(hostFixture.publicKeyBlob)
+        extBody.writeLengthPrefixed(sessionID)
+        extBody.writeLengthPrefixed(hostSig)
+        extBody.writeByte(1) // isForwarding = true
+
+        let binding = try SSHSessionBinding.parseAndVerify(contents: extBody.data)
+        #expect(binding.hostKeyFingerprint == hostFixture.fingerprint)
+        #expect(binding.isForwarding == true)
+
+        // Tampered session-bind signature fails verification
+        var badBody = SSHWireWriter()
+        badBody.writeLengthPrefixed(hostFixture.publicKeyBlob)
+        badBody.writeLengthPrefixed(Data("wrong-session-id".utf8))
+        badBody.writeLengthPrefixed(hostSig)
+        badBody.writeByte(0)
+        #expect(throws: SSHAgentError.self) {
+            _ = try SSHSessionBinding.parseAndVerify(contents: badBody.data)
+        }
+
+        // RFC 4252 SSH_MSG_USERAUTH_REQUEST parsing
+        var authPayload = SSHWireWriter()
+        authPayload.writeLengthPrefixed(sessionID)
+        authPayload.writeByte(50) // SSH_MSG_USERAUTH_REQUEST
+        authPayload.writeString("deploy")
+        authPayload.writeString("ssh-connection")
+        authPayload.writeString("publickey")
+        authPayload.writeByte(1)
+        authPayload.writeString("ssh-ed25519")
+        authPayload.writeLengthPrefixed(hostFixture.publicKeyBlob)
+
+        let authCtx = SSHSignContext.parse(signData: authPayload.data, sessionBindings: [binding])
+        #expect(authCtx.purpose == .sshUserAuth(username: "deploy", service: "ssh-connection"))
+        #expect(authCtx.hostKeyFingerprint == hostFixture.fingerprint)
+        #expect(authCtx.isForwarded == true)
+        #expect(authCtx.displaySummary.contains("deploy"))
+        #expect(authCtx.displaySummary.contains("forwarded"))
+
+        // SSHSIG git commit signing payload
+        var gitSig = SSHWireWriter()
+        gitSig.writeRawBytes(Data("SSHSIG".utf8))
+        gitSig.writeString("git")
+        let gitCtx = SSHSignContext.parse(signData: gitSig.data)
+        #expect(gitCtx.purpose == .sshSig(namespace: "git"))
+        #expect(gitCtx.displaySummary.contains("git"))
+    }
 }
