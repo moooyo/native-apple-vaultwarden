@@ -157,7 +157,7 @@ final class AutoFillCredentialUpdateCoordinator {
               !Task.isCancelled else {
             return
         }
-        let inbox = await environment.makeEventInbox()
+        guard let inbox = try? await environment.makeEventInbox() else { return }
         let staged = StagedCredentialUpdate(accountID: active.accountID, event: event)
         try? await inbox.append(.credentialUpdated(staged))
     }

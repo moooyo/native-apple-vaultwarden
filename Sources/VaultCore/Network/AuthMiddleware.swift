@@ -57,6 +57,7 @@ public actor AuthMiddleware {
         var generation: UInt64
         var grant: AccessGrant?
         var inFlightRefresh: InFlightRefresh?
+        var lastCompletedRefresh: (id: UUID, result: Result<AccessGrant, Error>)?
     }
 
     private var grants: [String: AccountAuthState] = [:]
@@ -254,7 +255,12 @@ public actor AuthMiddleware {
             return
         }
 
-        if let grant = current.grant {
+        if let completed = current.lastCompletedRefresh, completed.id == refreshID {
+            continuation.resume(with: completed.result)
+            return
+        }
+
+        if let grant = current.grant, !grant.isExpired(at: nowProvider()) {
             continuation.resume(returning: grant)
         } else {
             continuation.resume(throwing: NetworkingError.accessTokenUnavailable)
@@ -307,14 +313,19 @@ public actor AuthMiddleware {
                 return
             }
             current.grant = refreshedGrant
+            current.lastCompletedRefresh = (refreshID, .success(refreshedGrant))
             grants[accountID] = current
             for continuation in active.waiters.values {
                 continuation.resume(returning: refreshedGrant)
             }
 
         case .failure(let error):
-            grants[accountID] = current
             let mappedError: Error = (error is CancellationError) ? NetworkingError.cancelled : error
+            if let existingGrant = current.grant, existingGrant.needsRenewal(at: nowProvider()) {
+                current.grant = nil
+            }
+            current.lastCompletedRefresh = (refreshID, .failure(mappedError))
+            grants[accountID] = current
             for continuation in active.waiters.values {
                 continuation.resume(throwing: mappedError)
             }

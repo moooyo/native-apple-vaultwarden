@@ -182,27 +182,54 @@ struct VaultReaderTests {
             userName: "alice@poison.test",
             credentialID: credID
         )
-        try await fixture.insertLogin(
-            id: "cipher-poison",
-            name: "Poisoned Secrets Login",
-            username: "alice@poison.test",
-            password: "never-decrypt-on-list",
-            totp: "JBSWY3DPEHPK3PXP",
-            uris: [PlaintextUri(uri: "https://poison.test/login", match: .domain)],
-            passkeys: [passkey]
+        // Publish a valid GCM-authenticated OVS2 snapshot whose stored Bitwarden E2EE payload has
+        // poisoned password/TOTP/passkey ciphertexts encrypted under a wrong key: listing must still
+        // succeed purely from the zero-secret display index without decrypting any secrets.
+        let wrongKey = try SymmetricCryptoKey.random()
+        defer { wrongKey.erase() }
+        let poisoned = try SymmetricCrypto.encrypt("poison-secret", using: wrongKey)
+        let poisonedPayload = CipherPayload(
+            login: LoginModel(
+                username: try SymmetricCrypto.encrypt("alice@poison.test", using: fixture.userKey),
+                password: poisoned,
+                totp: poisoned,
+                uris: [LoginUriModel(uri: try SymmetricCrypto.encrypt("https://poison.test/login", using: fixture.userKey), match: .domain)],
+                fido2Credentials: [
+                    Fido2CredentialModel(
+                        credentialId: try SymmetricCrypto.encrypt(Base64URL.encode(credID), using: fixture.userKey),
+                        keyValue: poisoned,
+                        rpId: try SymmetricCrypto.encrypt("poison.test", using: fixture.userKey)
+                    ),
+                ]
+            )
         )
-
-        // Corrupt Part 2 (CipherSection) on disk: listing must succeed purely from sealed Part 1
-        // display metadata without ever reading or decrypting Part 2 secrets.
-        let snapURL = AutoFillSnapshotStore.snapshotURL(in: fixture.snapshotsDir, accountID: fixture.accountID)
-        var rawBytes = try Data(contentsOf: snapURL)
-        let idxLen = Int(UInt32(rawBytes[4]) | (UInt32(rawBytes[5]) << 8) | (UInt32(rawBytes[6]) << 16) | (UInt32(rawBytes[7]) << 24))
-        let part2Start = 8 + idxLen
-        #expect(part2Start < rawBytes.count)
-        for i in part2Start..<rawBytes.count {
-            rawBytes[i] ^= 0xFF
-        }
-        try rawBytes.write(to: snapURL, options: .atomic)
+        let poisonedRow = AutoFillSnapshotCipher(
+            id: "cipher-poison",
+            type: CipherType.login.rawValue,
+            revisionDate: BitwardenJSON.formatISO8601Date(Date()),
+            encName: try SymmetricCrypto.encrypt("Poisoned Secrets Login", using: fixture.userKey).stringValue,
+            encBlob: try poisonedPayload.encodedJSON()
+        )
+        let precomputed = AutoFillDisplayRecordInput(
+            title: "Poisoned Secrets Login",
+            subtitle: "alice@poison.test",
+            username: "alice@poison.test",
+            uris: [AutoFillDisplayURI(rawURI: "https://poison.test/login", host: "poison.test", registrableDomain: "poison.test", matchType: UriMatchType.domain.rawValue)],
+            domains: ["poison.test"],
+            hasPassword: true,
+            hasTOTP: true,
+            passkeys: [AutoFillDisplayPasskey(credentialID: credID, rpID: "poison.test", rpName: "Poison Test", userName: "alice@poison.test", userDisplayName: "Alice", isDiscoverable: true)]
+        )
+        let pubKeyring = VaultKeyring()
+        _ = try await pubKeyring.unlock(accountID: fixture.accountID, userKey: fixture.userKey)
+        try await fixture.snapshotStore.publish(
+            AutoFillSnapshotBuildInput(
+                accountID: fixture.accountID,
+                ciphers: [poisonedRow],
+                precomputedDisplays: ["cipher-poison": precomputed]
+            ),
+            keyring: pubKeyring
+        )
 
         _ = try await fixture.publishLease()
         _ = try await fixture.reader.unlockWithBiometrics(reason: "Listing test")
@@ -753,7 +780,7 @@ struct VaultReaderTests {
         let staged = try await fixture.eventInbox.inspectPendingSnapshot(
             accountID: fixture.accountID
         ).passkeySignCountUpdates
-        #expect(staged.count == 2)
+        #expect(staged.count == 1)
         #expect(staged.last?.cipherID == "cipher-pk-counter")
         #expect(staged.last?.signCount == 7)
         await fixture.cleanup()

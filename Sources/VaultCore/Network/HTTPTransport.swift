@@ -217,6 +217,8 @@ public final class HTTPTransport: Sendable {
                     state.httpResponse = httpResponse
                     if case .memory(var buffer) = state.destination,
                        httpResponse.expectedContentLength > 0 {
+                        // Detach buffer from enum before mutating to avoid copy-on-write reallocation.
+                        state.destination = .memory(Data())
                         let expected = Int(clamping: httpResponse.expectedContentLength)
                         buffer.reserveCapacity(min(expected, min(limit, HTTPTransport.maxInitialBufferCapacity)))
                         state.destination = .memory(buffer)
@@ -238,35 +240,53 @@ public final class HTTPTransport: Sendable {
         }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-            let shouldCancel: Bool = stateLock.withLock { state in
+            enum ChunkAction {
+                case none
+                case cancel
+                case writeToFile(FileHandle)
+            }
+
+            let action: ChunkAction = stateLock.withLock { state in
                 guard !state.finished, state.earlyError == nil else {
-                    return false
+                    return .none
                 }
                 if data.count > limit - state.bytesReceived {
                     state.earlyError = HTTPTransport.responseTooLargeError
-                    return true
+                    return .cancel
                 }
                 state.bytesReceived += data.count
                 switch state.destination {
                 case .memory(var buffer):
+                    // Detach buffer from enum before appending so Data stays uniquely referenced (O(N) not O(N^2)).
+                    state.destination = .memory(Data())
                     buffer.append(data)
                     state.destination = .memory(buffer)
-                    return false
+                    return .none
                 case .file(let handle):
-                    do {
-                        try handle.write(contentsOf: data)
-                        return false
-                    } catch {
-                        state.earlyError = NetworkingError.transport(
-                            code: -1,
-                            description: "Unable to write downloaded response chunk: \(error.localizedDescription)"
-                        )
-                        return true
-                    }
+                    return .writeToFile(handle)
                 }
             }
-            if shouldCancel {
+
+            switch action {
+            case .none:
+                break
+            case .cancel:
                 dataTask.cancel()
+            case .writeToFile(let handle):
+                // Perform disk write outside the unfair lock (URLSession serializes didReceive per task).
+                do {
+                    try handle.write(contentsOf: data)
+                } catch {
+                    stateLock.withLock { state in
+                        if state.earlyError == nil {
+                            state.earlyError = NetworkingError.transport(
+                                code: -1,
+                                description: "Unable to write downloaded response chunk: \(error.localizedDescription)"
+                            )
+                        }
+                    }
+                    dataTask.cancel()
+                }
             }
         }
 
@@ -374,11 +394,7 @@ public final class HTTPTransport: Sendable {
         for task in tasksToCancel {
             task.cancel()
         }
-        session.getAllTasks { tasks in
-            for task in tasks {
-                task.cancel()
-            }
-        }
+        session.invalidateAndCancel()
     }
 
     private func prepareRequest(

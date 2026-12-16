@@ -395,7 +395,10 @@ struct VaultSessionTests {
         let tokenStore = KeychainSessionTokenStore(keychain: privateKeychain)
         let accessState = AutoFillAccessStateStore(keychain: sharedKeychain)
         let snapshotStore = AutoFillSnapshotStore(directoryURL: rootDir.appendingPathComponent("snapshots", isDirectory: true))
-        let inbox = AutoFillEventInbox(keychain: sharedKeychain)
+        let inbox = AutoFillEventInbox(
+            keychain: sharedKeychain,
+            directoryURL: rootDir.appendingPathComponent("inbox", isDirectory: true)
+        )
         return VaultSession(
             fileStore: store,
             keyring: VaultKeyring(),

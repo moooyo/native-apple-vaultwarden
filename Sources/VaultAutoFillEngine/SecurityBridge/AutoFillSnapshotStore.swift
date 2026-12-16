@@ -5,7 +5,7 @@ import VaultPrimitives
 
 // MARK: - Snapshot Domain Models
 
-/// Minimal active personal cipher ciphertext record stored in an `OVS1` AutoFill snapshot.
+/// Minimal active personal cipher ciphertext record stored in a sealed `OVS2` AutoFill snapshot.
 /// Strictly excludes trashed items, archived items, SSH keys, folders, attachments, and sends.
 public struct AutoFillSnapshotCipher: Codable, Sendable, Equatable {
     public let id: String
@@ -106,7 +106,7 @@ public struct AutoFillDisplayRecordInput: Sendable, Equatable {
     }
 }
 
-/// Complete input assembled by the host process to atomically publish an `OVS1` snapshot.
+/// Complete input assembled by the host process to atomically publish an `OVS2` snapshot.
 public struct AutoFillSnapshotBuildInput: Sendable {
     public let accountID: String
     public let equivalentDomains: [[String]]
@@ -132,7 +132,7 @@ public struct AutoFillSnapshotBuildInput: Sendable {
     }
 }
 
-/// Non-secret URI descriptor stored in the sealed `OVS1` index.
+/// Non-secret URI descriptor stored in the sealed `OVS2` snapshot.
 public struct AutoFillDisplayURI: Codable, Sendable, Equatable {
     public let rawURI: String
     public let host: String?
@@ -147,7 +147,7 @@ public struct AutoFillDisplayURI: Codable, Sendable, Equatable {
     }
 }
 
-/// Non-secret passkey descriptor stored in the sealed `OVS1` index.
+/// Non-secret passkey descriptor stored in the sealed `OVS2` snapshot.
 /// Strictly excludes private key (`keyValue`) and `userHandle`.
 public struct AutoFillDisplayPasskey: Codable, Sendable, Equatable {
     public let credentialID: Data
@@ -174,7 +174,7 @@ public struct AutoFillDisplayPasskey: Codable, Sendable, Equatable {
     }
 }
 
-/// Zero-secret display metadata record stored in the sealed `OVS1` index.
+/// Zero-secret display metadata record stored in the sealed `OVS2` snapshot.
 ///
 /// Security invariant: NEVER contains passwords, TOTP seeds, notes, card numbers, CVVs,
 /// identity secrets, custom fields, or passkey private keys.
@@ -191,8 +191,6 @@ public struct AutoFillDisplayRecord: Codable, Sendable, Equatable {
     public let hasPassword: Bool
     public let hasTOTP: Bool
     public let passkeys: [AutoFillDisplayPasskey]
-    public let blobOffset: UInt64
-    public let blobLength: UInt32
 
     public init(
         id: String,
@@ -206,9 +204,7 @@ public struct AutoFillDisplayRecord: Codable, Sendable, Equatable {
         domains: [String],
         hasPassword: Bool,
         hasTOTP: Bool,
-        passkeys: [AutoFillDisplayPasskey],
-        blobOffset: UInt64,
-        blobLength: UInt32
+        passkeys: [AutoFillDisplayPasskey]
     ) {
         self.id = id
         self.type = type
@@ -222,8 +218,6 @@ public struct AutoFillDisplayRecord: Codable, Sendable, Equatable {
         self.hasPassword = hasPassword
         self.hasTOTP = hasTOTP
         self.passkeys = passkeys
-        self.blobOffset = blobOffset
-        self.blobLength = blobLength
     }
 }
 
@@ -234,49 +228,45 @@ public struct AutoFillSpecialURIRule: Sendable, Equatable {
     public let matchType: Int
 }
 
-/// Sealed Part 1 index payload for `OVS1`.
-public struct AutoFillSnapshotIndex: Codable, Sendable, Equatable {
-    public let accountID: String
-    public let publishedAtEpochSeconds: Int64
-    public let equivalentDomains: [[String]]
-    public let recentCipherIDs: [String]
-    public let records: [AutoFillDisplayRecord]
+/// Complete GCM-authenticated payload for an `OVS2` AutoFill snapshot.
+private struct AutoFillSnapshotEnvelope: Codable, Sendable {
+    let accountID: String
+    let publishedAtEpochSeconds: Int64
+    let equivalentDomains: [[String]]
+    let recentCipherIDs: [String]
+    let records: [AutoFillDisplayRecord]
+    let ciphersByID: [String: AutoFillSnapshotCipher]
 }
 
 // MARK: - Format Constants
 
-private enum OVS1Format {
-    static let magic = Data("OVS1".utf8) // 4 bytes
-    static let headerLength = 8 // 4B magic + 4B UInt32 LE indexLength
-    static let maximumCipherBlobBytes = 2 * 1024 * 1024
-    static let maximumIndexBytes = 32 * 1024 * 1024
+private enum OVS2Format {
+    static let magic = Data("OVS2".utf8) // 4 bytes
+    static let headerLength = 4
+    static let maximumFileBytes = 64 * 1_024 * 1_024 // 64 MiB
 
-    static func makeAAD(prefix8: Data, totalBytes: UInt64, accountID: String) -> Data {
-        var aad = Data(capacity: headerLength + 8 + accountID.utf8.count)
-        aad.append(prefix8)
-        var leTotal = totalBytes.littleEndian
-        withUnsafeBytes(of: &leTotal) { aad.append(contentsOf: $0) }
+    static func makeAAD(accountID: String) -> Data {
+        var aad = Data(capacity: magic.count + accountID.utf8.count)
+        aad.append(magic)
         aad.append(contentsOf: accountID.utf8)
         return aad
     }
 }
 
-// MARK: - OVS1 Snapshot Reader (Actor-Serialized On-Demand `pread`)
+// MARK: - In-Memory Authenticated Snapshot Reader (Zero Open File Descriptors)
 
-/// Read-only handle to an immutable `OVS1` AutoFill snapshot.
+/// Read-only in-memory handle for a fully authenticated `OVS2` AutoFill snapshot.
 ///
-/// Decrypted zero-secret display metadata and in-memory lookup maps live in `index`,
-/// while individual Bitwarden E2EE cipher blobs are read strictly on demand via `Darwin.pread`.
+/// Holds zero open file descriptors, authenticates both display metadata and ciphertext payloads
+/// under a single AES-256-GCM tag, and serves $O(1)$ lookups by cipher ID, domain, host, RP ID,
+/// and credential ID.
 public actor AutoFillSnapshotReader {
-    public nonisolated let accountID: String
-    public nonisolated let equivalentDomains: [[String]]
-    public nonisolated let publishedAt: Date
-
-    private var fd: Int32
-    private let cipherSectionOffset: UInt64
-    private let cipherSectionLength: UInt64
+    public let accountID: String
+    public let publishedAt: Date
+    public let equivalentDomains: [[String]]
 
     private var records: [AutoFillDisplayRecord]
+    private var ciphersByID: [String: AutoFillSnapshotCipher]
     private var byCipherID: [String: Int]
     private var byBaseDomain: [String: [Int]]
     private var byHost: [String: [Int]]
@@ -285,40 +275,27 @@ public actor AutoFillSnapshotReader {
     private var specialURIRules: [AutoFillSpecialURIRule]
     private var recentLoginIndices: [Int]
 
-    init(
-        fd: Int32,
-        index: AutoFillSnapshotIndex,
-        cipherSectionOffset: UInt64,
-        cipherSectionLength: UInt64
-    ) throws {
-        // Validate every record's blob range up front against the file's CipherSection.
-        for record in index.records {
-            let length = UInt64(record.blobLength)
-            guard length > 0,
-                  length <= UInt64(OVS1Format.maximumCipherBlobBytes),
-                  record.blobOffset <= cipherSectionLength,
-                  length <= cipherSectionLength - record.blobOffset else {
-                _ = Darwin.close(fd)
-                throw SecurityBridgeError.invalidHandoffEnvelope
-            }
-        }
+    fileprivate init(envelope: AutoFillSnapshotEnvelope) throws {
+        self.accountID = envelope.accountID
+        self.publishedAt = Date(timeIntervalSince1970: TimeInterval(envelope.publishedAtEpochSeconds))
+        self.equivalentDomains = envelope.equivalentDomains
+        self.records = envelope.records
+        self.ciphersByID = envelope.ciphersByID
 
-        self.fd = fd
-        self.accountID = index.accountID
-        self.equivalentDomains = index.equivalentDomains
-        self.publishedAt = Date(timeIntervalSince1970: TimeInterval(index.publishedAtEpochSeconds))
-        self.cipherSectionOffset = cipherSectionOffset
-        self.cipherSectionLength = cipherSectionLength
-        self.records = index.records
-
-        var byID: [String: Int] = Dictionary(minimumCapacity: index.records.count)
+        var byID: [String: Int] = Dictionary(minimumCapacity: envelope.records.count)
         var byBase: [String: [Int]] = [:]
         var byHostMap: [String: [Int]] = [:]
         var byRP: [String: [Int]] = [:]
         var byCred: [Data: [Int]] = [:]
         var special: [AutoFillSpecialURIRule] = []
 
-        for (idx, record) in index.records.enumerated() {
+        for (idx, record) in envelope.records.enumerated() {
+            guard let cipher = envelope.ciphersByID[record.id],
+                  cipher.id == record.id,
+                  cipher.type == record.type,
+                  cipher.reprompt == record.reprompt else {
+                throw SecurityBridgeError.invalidHandoffEnvelope
+            }
             byID[record.id] = idx
 
             var seenBase = Set<String>()
@@ -354,9 +331,9 @@ public actor AutoFillSnapshotReader {
 
         var recents: [Int] = []
         var seenRecents = Set<Int>()
-        for recentID in index.recentCipherIDs {
+        for recentID in envelope.recentCipherIDs {
             if let idx = byID[recentID],
-               index.records[idx].type == CipherType.login.rawValue,
+               envelope.records[idx].type == CipherType.login.rawValue,
                seenRecents.insert(idx).inserted {
                 recents.append(idx)
             }
@@ -371,19 +348,10 @@ public actor AutoFillSnapshotReader {
         self.recentLoginIndices = recents
     }
 
-    deinit {
-        if fd >= 0 {
-            _ = Darwin.close(fd)
-        }
-    }
-
-    /// Closes the underlying file descriptor and clears in-memory metadata.
+    /// Clears all in-memory snapshot metadata and ciphertext records.
     public func close() {
-        if fd >= 0 {
-            _ = Darwin.close(fd)
-            fd = -1
-        }
         records.removeAll()
+        ciphersByID.removeAll()
         byCipherID.removeAll()
         byBaseDomain.removeAll()
         byHost.removeAll()
@@ -393,7 +361,7 @@ public actor AutoFillSnapshotReader {
         recentLoginIndices.removeAll()
     }
 
-    // MARK: - In-Memory Metadata Queries
+    // MARK: - In-Memory Metadata & Cipher Queries
 
     public func allRecords() -> [AutoFillDisplayRecord] { records }
 
@@ -430,26 +398,13 @@ public actor AutoFillSnapshotReader {
         return recentLoginIndices.prefix(limit).map { records[$0] }
     }
 
-    // MARK: - On-Demand Single-Cipher `pread`
-
-    /// Reads and decodes the single Bitwarden E2EE ciphertext blob for `cipherID` via `Darwin.pread`.
     public func loadCipher(id cipherID: String) throws -> AutoFillSnapshotCipher? {
         guard let record = record(forCipherID: cipherID) else { return nil }
         return try loadCipher(for: record)
     }
 
-    /// Reads and decodes the single Bitwarden E2EE ciphertext blob referenced by `record`.
     public func loadCipher(for record: AutoFillDisplayRecord) throws -> AutoFillSnapshotCipher {
-        guard fd >= 0 else {
-            throw SecurityBridgeError.storageUnavailable
-        }
-        let length = Int(record.blobLength)
-        guard length > 0, length <= OVS1Format.maximumCipherBlobBytes else {
-            throw SecurityBridgeError.invalidHandoffEnvelope
-        }
-        let absoluteOffset = cipherSectionOffset + record.blobOffset
-        let raw = try Self.preadExact(fd: fd, offset: off_t(absoluteOffset), length: length)
-        guard let cipher = try? JSONDecoder().decode(AutoFillSnapshotCipher.self, from: raw),
+        guard let cipher = ciphersByID[record.id],
               cipher.id == record.id,
               cipher.type == record.type,
               cipher.reprompt == record.reprompt else {
@@ -457,32 +412,12 @@ public actor AutoFillSnapshotReader {
         }
         return cipher
     }
-
-    fileprivate static func preadExact(fd: Int32, offset: off_t, length: Int) throws -> Data {
-        var data = Data(count: length)
-        try data.withUnsafeMutableBytes { rawBuf in
-            guard let base = rawBuf.baseAddress else {
-                throw SecurityBridgeError.storageUnavailable
-            }
-            var total = 0
-            while total < length {
-                let n = Darwin.pread(fd, base.advanced(by: total), length - total, offset + off_t(total))
-                if n > 0 {
-                    total += n
-                } else if n < 0 && errno == EINTR {
-                    continue
-                } else {
-                    throw SecurityBridgeError.invalidHandoffEnvelope
-                }
-            }
-        }
-        return data
-    }
 }
 
-// MARK: - OVS1 Snapshot Store
+// MARK: - OVS2 Snapshot Store
 
-/// Atomic publisher and opener for `OVS1` AutoFill snapshots under `<AppGroup>/snapshots/<accountTag>.ovsnap`.
+/// Atomic publisher and opener for single-sealed `OVS2` AutoFill snapshots under
+/// `<AppGroup>/snapshots/<accountTag>.ovsnap`.
 public actor AutoFillSnapshotStore {
     public let directoryURL: URL
 
@@ -497,7 +432,7 @@ public actor AutoFillSnapshotStore {
         )
     }
 
-    /// Atomically publishes an `OVS1` snapshot for `input.accountID`.
+    /// Atomically publishes a fully GCM-authenticated `OVS2` snapshot for `input.accountID`.
     public func publish(
         _ input: AutoFillSnapshotBuildInput,
         keyring: VaultKeyring
@@ -510,28 +445,38 @@ public actor AutoFillSnapshotStore {
         defer { keyBuffer.erase() }
 
         let symmetricKey: SymmetricKey = try keyBuffer.withLiveBytes { bytes in
-            SymmetricKey(data: Data(bytes))
+            SymmetricKey(data: bytes)
         }
 
-        let encoder = JSONEncoder()
         var displayRecords: [AutoFillDisplayRecord] = []
         displayRecords.reserveCapacity(input.ciphers.count)
-        var cipherSection = Data()
+        var ciphersByID: [String: AutoFillSnapshotCipher] = Dictionary(minimumCapacity: input.ciphers.count)
 
         for cipher in input.ciphers {
             guard cipher.type != CipherType.sshKey.rawValue else { continue }
 
-            let precomputed = input.precomputedDisplays?[cipher.id]
-            let detail: PlaintextCipher?
-            if precomputed != nil {
-                detail = nil
-            } else if input.precomputedDisplays != nil {
-                // Host already ran single-pass zero-secret projection and skipped unreadable ciphers.
-                continue
+            let display: AutoFillDisplayRecord
+            if let precomputedMap = input.precomputedDisplays {
+                guard let precomputed = precomputedMap[cipher.id] else { continue }
+                display = AutoFillDisplayRecord(
+                    id: cipher.id,
+                    type: cipher.type,
+                    reprompt: cipher.reprompt,
+                    revisionDate: cipher.revisionDate,
+                    title: precomputed.title,
+                    subtitle: precomputed.subtitle,
+                    username: precomputed.username,
+                    uris: precomputed.uris,
+                    domains: precomputed.domains,
+                    hasPassword: precomputed.hasPassword,
+                    hasTOTP: precomputed.hasTOTP,
+                    passkeys: precomputed.passkeys
+                )
             } else {
                 guard let recordInput = cipher.toRecordInput(accountID: input.accountID) else {
                     continue
                 }
+                let detail: PlaintextCipher
                 do {
                     detail = try await keyring.decryptDetail(
                         accountID: input.accountID,
@@ -542,73 +487,31 @@ public actor AutoFillSnapshotStore {
                 } catch {
                     continue
                 }
+                display = Self.buildDisplayRecord(cipher: cipher, detail: detail)
             }
 
-            let blobData = try encoder.encode(cipher)
-            guard blobData.count <= OVS1Format.maximumCipherBlobBytes else { continue }
-            let blobOffset = UInt64(cipherSection.count)
-            let blobLength = UInt32(blobData.count)
-            cipherSection.append(blobData)
-
-            if let precomputed {
-                displayRecords.append(
-                    AutoFillDisplayRecord(
-                        id: cipher.id,
-                        type: cipher.type,
-                        reprompt: cipher.reprompt,
-                        revisionDate: cipher.revisionDate,
-                        title: precomputed.title,
-                        subtitle: precomputed.subtitle,
-                        username: precomputed.username,
-                        uris: precomputed.uris,
-                        domains: precomputed.domains,
-                        hasPassword: precomputed.hasPassword,
-                        hasTOTP: precomputed.hasTOTP,
-                        passkeys: precomputed.passkeys,
-                        blobOffset: blobOffset,
-                        blobLength: blobLength
-                    )
-                )
-            } else if let detail {
-                displayRecords.append(
-                    Self.buildDisplayRecord(
-                        cipher: cipher,
-                        detail: detail,
-                        blobOffset: blobOffset,
-                        blobLength: blobLength
-                    )
-                )
-            }
+            displayRecords.append(display)
+            ciphersByID[cipher.id] = cipher
         }
 
-        let index = AutoFillSnapshotIndex(
+        let envelope = AutoFillSnapshotEnvelope(
             accountID: input.accountID,
             publishedAtEpochSeconds: Int64(input.publishedAt.timeIntervalSince1970),
             equivalentDomains: input.equivalentDomains,
             recentCipherIDs: input.recentCipherIDs,
-            records: displayRecords
+            records: displayRecords,
+            ciphersByID: ciphersByID
         )
-        let indexPlaintext = try encoder.encode(index)
-
-        // Reserve space for nonce (12) + ciphertext + tag (16) = plaintext + 28 bytes.
-        let sealedIndexLength = UInt32(indexPlaintext.count + 28)
-        var header = Data(capacity: OVS1Format.headerLength)
-        header.append(OVS1Format.magic)
-        var leLen = sealedIndexLength.littleEndian
-        withUnsafeBytes(of: &leLen) { header.append(contentsOf: $0) }
-
-        let totalBytes = UInt64(header.count) + UInt64(sealedIndexLength) + UInt64(cipherSection.count)
-        let aad = OVS1Format.makeAAD(prefix8: header, totalBytes: totalBytes, accountID: input.accountID)
-        let sealedBox = try AES.GCM.seal(indexPlaintext, using: symmetricKey, authenticating: aad)
-        guard let sealedIndex = sealedBox.combined,
-              sealedIndex.count == Int(sealedIndexLength) else {
+        let plaintext = try JSONEncoder().encode(envelope)
+        let aad = OVS2Format.makeAAD(accountID: input.accountID)
+        let sealedBox = try AES.GCM.seal(plaintext, using: symmetricKey, authenticating: aad)
+        guard let combined = sealedBox.combined else {
             throw SecurityBridgeError.invalidHandoffEnvelope
         }
 
-        var fileBytes = Data(capacity: header.count + sealedIndex.count + cipherSection.count)
-        fileBytes.append(header)
-        fileBytes.append(sealedIndex)
-        fileBytes.append(cipherSection)
+        var fileBytes = Data(capacity: OVS2Format.headerLength + combined.count)
+        fileBytes.append(OVS2Format.magic)
+        fileBytes.append(combined)
 
         try FileManager.default.createDirectory(
             at: directoryURL,
@@ -630,7 +533,7 @@ public actor AutoFillSnapshotStore {
         try? targetURL.setResourceValues(resourceValues)
     }
 
-    /// Opens and authenticates `accountID`'s `OVS1` snapshot for zero-lock on-demand reads.
+    /// Reads, authenticates, and decrypts `accountID`'s `OVS2` snapshot without retaining any open `fd`.
     public func openSnapshot(
         accountID: String,
         keyring: VaultKeyring
@@ -640,111 +543,54 @@ public actor AutoFillSnapshotStore {
         }
 
         let fileURL = Self.snapshotURL(in: directoryURL, accountID: accountID)
-        let fd = Darwin.open(fileURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        if fd < 0 {
-            if errno == ENOENT {
-                throw SecurityBridgeError.notFound
-            }
-            throw SecurityBridgeError.storageUnavailable
-        }
-
-        var fileStat = stat()
-        guard Darwin.fstat(fd, &fileStat) == 0,
-              (fileStat.st_mode & S_IFMT) == S_IFREG else {
-            _ = Darwin.close(fd)
-            throw SecurityBridgeError.storageUnavailable
-        }
-
-        let totalBytes = UInt64(max(0, fileStat.st_size))
-        guard totalBytes >= UInt64(OVS1Format.headerLength) else {
-            _ = Darwin.close(fd)
+        let fileBytes = try Self.readRegularFileNoFollow(at: fileURL, maxBytes: OVS2Format.maximumFileBytes)
+        guard fileBytes.count >= OVS2Format.headerLength else {
             throw SecurityBridgeError.invalidHandoffEnvelope
         }
-
-        let header: Data
-        do {
-            header = try AutoFillSnapshotReader.preadExact(fd: fd, offset: 0, length: OVS1Format.headerLength)
-        } catch {
-            _ = Darwin.close(fd)
-            throw error
-        }
-
-        guard header.prefix(4) == OVS1Format.magic else {
-            _ = Darwin.close(fd)
+        guard fileBytes.prefix(OVS2Format.headerLength) == OVS2Format.magic else {
             throw SecurityBridgeError.unsupportedSnapshotVersion
         }
-
-        let indexLength = UInt32(header[4])
-            | (UInt32(header[5]) << 8)
-            | (UInt32(header[6]) << 16)
-            | (UInt32(header[7]) << 24)
-        let indexLen64 = UInt64(indexLength)
-        guard indexLength >= 28,
-              indexLength <= UInt32(OVS1Format.maximumIndexBytes),
-              UInt64(OVS1Format.headerLength) + indexLen64 <= totalBytes else {
-            _ = Darwin.close(fd)
+        let sealedPayload = fileBytes.dropFirst(OVS2Format.headerLength)
+        guard sealedPayload.count >= 28 else {
             throw SecurityBridgeError.invalidHandoffEnvelope
         }
 
-        let sealedIndex: Data
-        do {
-            sealedIndex = try AutoFillSnapshotReader.preadExact(
-                fd: fd,
-                offset: off_t(OVS1Format.headerLength),
-                length: Int(indexLength)
-            )
-        } catch {
-            _ = Darwin.close(fd)
-            throw error
-        }
-
-        let keyBuffer: ErasableBuffer
-        do {
-            keyBuffer = try await keyring.deriveAutoFillSnapshotKey(accountID: accountID)
-        } catch {
-            _ = Darwin.close(fd)
-            throw error
-        }
+        let keyBuffer = try await keyring.deriveAutoFillSnapshotKey(accountID: accountID)
         defer { keyBuffer.erase() }
 
-        let index: AutoFillSnapshotIndex
+        let symmetricKey: SymmetricKey = try keyBuffer.withLiveBytes { bytes in
+            SymmetricKey(data: bytes)
+        }
+
+        let plaintext: Data
         do {
-            let symmetricKey: SymmetricKey = try keyBuffer.withLiveBytes { bytes in
-                SymmetricKey(data: Data(bytes))
-            }
-            let box = try AES.GCM.SealedBox(combined: sealedIndex)
-            let aad = OVS1Format.makeAAD(prefix8: header, totalBytes: totalBytes, accountID: accountID)
-            let plaintext = try AES.GCM.open(box, using: symmetricKey, authenticating: aad)
-            index = try JSONDecoder().decode(AutoFillSnapshotIndex.self, from: plaintext)
-            guard index.accountID == accountID else {
-                throw SecurityBridgeError.invalidHandoffEnvelope
-            }
+            let box = try AES.GCM.SealedBox(combined: sealedPayload)
+            plaintext = try AES.GCM.open(box, using: symmetricKey, authenticating: OVS2Format.makeAAD(accountID: accountID))
         } catch {
-            _ = Darwin.close(fd)
             throw SecurityBridgeError.invalidHandoffEnvelope
         }
 
-        let cipherOffset = UInt64(OVS1Format.headerLength) + indexLen64
-        let cipherLength = totalBytes - cipherOffset
-        return try AutoFillSnapshotReader(
-            fd: fd,
-            index: index,
-            cipherSectionOffset: cipherOffset,
-            cipherSectionLength: cipherLength
-        )
+        guard let envelope = try? JSONDecoder().decode(AutoFillSnapshotEnvelope.self, from: plaintext),
+              envelope.accountID == accountID else {
+            throw SecurityBridgeError.invalidHandoffEnvelope
+        }
+
+        return try AutoFillSnapshotReader(envelope: envelope)
     }
 
-    /// Returns `true` when an `OVS1` snapshot file currently exists on disk for `accountID`.
+    /// Returns `true` when an `OVS2` snapshot file exists for `accountID`.
     public func hasSnapshot(accountID: String) -> Bool {
         guard !accountID.isEmpty else { return false }
         let fileURL = Self.snapshotURL(in: directoryURL, accountID: accountID)
         let fd = Darwin.open(fileURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { return false }
         defer { _ = Darwin.close(fd) }
-        guard let magic = try? AutoFillSnapshotReader.preadExact(fd: fd, offset: 0, length: 4) else {
-            return false
+        var magic = Data(count: OVS2Format.headerLength)
+        let readCount = magic.withUnsafeMutableBytes { buf -> Int in
+            guard let base = buf.baseAddress else { return -1 }
+            return Darwin.pread(fd, base, OVS2Format.headerLength, 0)
         }
-        return magic == OVS1Format.magic
+        return readCount == OVS2Format.headerLength && magic == OVS2Format.magic
     }
 
     /// Deletes `accountID`'s snapshot file if present.
@@ -754,13 +600,52 @@ public actor AutoFillSnapshotStore {
         try? FileManager.default.removeItem(at: fileURL)
     }
 
-    // MARK: - Zero-Secret Display Record Builder
+    // MARK: - Private Helpers
+
+    private static func readRegularFileNoFollow(at url: URL, maxBytes: Int) throws -> Data {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        if fd < 0 {
+            if errno == ENOENT {
+                throw SecurityBridgeError.notFound
+            }
+            throw SecurityBridgeError.storageUnavailable
+        }
+        defer { _ = Darwin.close(fd) }
+
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG else {
+            throw SecurityBridgeError.storageUnavailable
+        }
+        let size = Int(st.st_size)
+        guard size >= 0, size <= maxBytes else {
+            throw SecurityBridgeError.invalidHandoffEnvelope
+        }
+        guard size > 0 else { return Data() }
+
+        var data = Data(count: size)
+        try data.withUnsafeMutableBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else {
+                throw SecurityBridgeError.storageUnavailable
+            }
+            var total = 0
+            while total < size {
+                let n = Darwin.read(fd, base.advanced(by: total), size - total)
+                if n > 0 {
+                    total += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    throw SecurityBridgeError.invalidHandoffEnvelope
+                }
+            }
+        }
+        return data
+    }
 
     private static func buildDisplayRecord(
         cipher: AutoFillSnapshotCipher,
-        detail: PlaintextCipher,
-        blobOffset: UInt64,
-        blobLength: UInt32
+        detail: PlaintextCipher
     ) -> AutoFillDisplayRecord {
         let trimmedTitle = detail.name.trimmingCharacters(in: .whitespacesAndNewlines)
         let title = trimmedTitle.isEmpty ? "Untitled" : trimmedTitle
@@ -850,9 +735,7 @@ public actor AutoFillSnapshotStore {
             domains: domains,
             hasPassword: hasPassword,
             hasTOTP: hasTOTP,
-            passkeys: passkeys,
-            blobOffset: blobOffset,
-            blobLength: blobLength
+            passkeys: passkeys
         )
     }
 

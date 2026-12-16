@@ -70,7 +70,8 @@ public enum HostContainerBootstrap {
         let autoFillAccessState = AutoFillAccessStateStore(keychain: sharedKeychain)
         let snapshotsDirectory = sharedGroupDirectory.appendingPathComponent("snapshots", isDirectory: true)
         let snapshotStore = AutoFillSnapshotStore(directoryURL: snapshotsDirectory)
-        let eventInbox = AutoFillEventInbox(keychain: sharedKeychain)
+        let inboxDirectory = sharedGroupDirectory.appendingPathComponent("inbox", isDirectory: true)
+        let eventInbox = AutoFillEventInbox(keychain: sharedKeychain, directoryURL: inboxDirectory)
         let identityPublisher = SystemCredentialIdentityPublisher()
 
         let configuration = VaultSessionConfiguration(
@@ -165,7 +166,7 @@ public enum HostContainerBootstrap {
         return directory
     }
 
-    /// Removes orphaned temporary staging directories from `tmp/`.
+    /// Removes orphaned temporary staging directories and crash-abandoned temp files from `tmp/`.
     public static func cleanupTemporaryStagingDirectories() {
         let tempDir = FileManager.default.temporaryDirectory
         for directoryName in [
@@ -175,6 +176,19 @@ public enum HostContainerBootstrap {
         ] {
             let directoryURL = tempDir.appendingPathComponent(directoryName, isDirectory: true)
             try? FileManager.default.removeItem(at: directoryURL)
+        }
+        if let entries = try? FileManager.default.contentsOfDirectory(
+            at: tempDir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsSubdirectoryDescendants]
+        ) {
+            let orphanPrefixes = ["openvault-att-up-", "openvault-att-dl-", "openvault-send-up-"]
+            for url in entries {
+                let name = url.lastPathComponent
+                if name.hasSuffix(".tmp") && orphanPrefixes.contains(where: { name.hasPrefix($0) }) {
+                    try? FileManager.default.removeItem(at: url)
+                }
+            }
         }
     }
 

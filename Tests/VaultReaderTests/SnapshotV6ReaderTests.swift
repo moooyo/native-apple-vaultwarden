@@ -140,6 +140,6 @@ struct OVS1ReaderTests {
         let snap = try await fixture.eventInbox.drainSnapshot(accountID: fixture.accountID)
         let scKey = AutoFillInboxSnapshot.signCountKey(cipherID: "cipher-sc-mono", credentialID: credID)
         #expect(snap.passkeySignCounts[scKey] == 7)
-        #expect(snap.signCountEventIDsByKey[scKey]?.count == 2)
+        #expect(snap.signCountEventIDsByKey[scKey]?.count == 1)
     }
 }

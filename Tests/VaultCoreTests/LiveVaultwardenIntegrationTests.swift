@@ -279,7 +279,10 @@ struct LiveVaultwardenIntegrationTests {
             sessionTokenStore: KeychainSessionTokenStore(keychain: privateKeychain),
             autoFillAccessState: AutoFillAccessStateStore(keychain: sharedKeychain),
             snapshotStore: AutoFillSnapshotStore(directoryURL: rootDir.appendingPathComponent("snapshots", isDirectory: true)),
-            eventInbox: AutoFillEventInbox(keychain: sharedKeychain),
+            eventInbox: AutoFillEventInbox(
+                keychain: sharedKeychain,
+                directoryURL: rootDir.appendingPathComponent("inbox", isDirectory: true)
+            ),
             identityPublisher: NoopCredentialIdentityPublisher(),
             configuration: VaultSessionConfiguration(
                 allowLoopbackHTTPPort: loopbackPort,
