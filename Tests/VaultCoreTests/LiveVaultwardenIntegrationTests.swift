@@ -156,28 +156,7 @@ struct LiveVaultwardenIntegrationTests {
         )
         #expect(afterDeleteAtt.attachments.isEmpty)
 
-        // 7. Bitwarden Send create -> list -> detail -> delete
-        let createdSend = try await harness.session.createSend(
-            draft: SendDraftInput(
-                type: .text,
-                name: "Live Integration Send",
-                notes: "Temporary secret",
-                text: "one-time-token-9876",
-                textHidden: true,
-                maxAccessCount: 2,
-                deletionDate: Date().addingTimeInterval(86_400),
-                hideEmail: true,
-                disabled: false
-            )
-        )
-        #expect(createdSend.name == "Live Integration Send")
-        let sends = try await harness.session.listSends()
-        #expect(sends.map(\.id).contains(createdSend.id))
-        let sendDetail = try await harness.session.sendDetail(id: createdSend.id)
-        #expect(sendDetail.text == "one-time-token-9876")
-        try await harness.session.deleteSend(id: createdSend.id)
-
-        // 8. Lock -> re-unlock from persisted VaultSQLiteStore -> verify cached items & fresh sync
+        // 7. Lock -> re-unlock from persisted VaultSQLiteStore -> verify cached items & fresh sync
         await harness.session.lockAll()
         await #expect(throws: VaultCoreError.locked) {
             _ = try await harness.session.allSummaries()

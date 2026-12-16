@@ -46,7 +46,6 @@ struct VaultUIScreenTests {
         let settingsVM = SettingsViewModel(store: store, preferences: defaults)
         let codesVM = CodesViewModel(store: store)
         let generatorVM = GeneratorViewModel(session: session)
-        let sendVM = SendWorkspaceViewModel(session: session)
         let detailVM = ItemDetailViewModel(store: store)
         let editVM = ItemEditViewModel(session: session, type: .login)
         let loginVM = LoginViewModel(session: session)
@@ -64,12 +63,6 @@ struct VaultUIScreenTests {
         _ = UnlockScreen(viewModel: unlockVM, onSignOut: {})
         _ = CodesScreen(viewModel: codesVM, accountID: sampleAccount.id, clipboardLifetime: 30)
         _ = GeneratorScreen(viewModel: generatorVM, accountID: sampleAccount.id, clipboardLifetime: 30)
-        _ = SendWorkspaceScreen(
-            viewModel: sendVM,
-            accountID: sampleAccount.id,
-            serverBaseURL: sampleAccount.serverURL,
-            clipboardLifetime: 30
-        )
         _ = SyncStatusScreen(store: store, accountID: sampleAccount.id)
         _ = SettingsScreen(
             settingsModel: settingsVM,

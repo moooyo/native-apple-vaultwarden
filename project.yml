@@ -58,41 +58,13 @@ targets:
         PROVISIONING_PROFILE_SPECIFIER: $(OPENVAULT_MACOS_AUTOFILL_PROFILE)
         ENABLE_HARDENED_RUNTIME: YES
 
-  OpenVaultSSHAgent:
-    type: application
-    platform: macOS
-    deploymentTarget: "26.0"
-    sources:
-      - path: App/macOS/SSHAgent
-        excludes: [Info-SSHAgent.plist]
-    dependencies:
-      - {package: OpenVault, product: VaultSSHAgent}
-      - {package: OpenVault, product: VaultCore}
-      - {package: OpenVault, product: VaultAutoFillEngine}
-      - {package: OpenVault, product: VaultStorage}
-      - {package: OpenVault, product: VaultPrimitives}
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: $(OPENVAULT_BUNDLE_ID).ssh-agent
-        PRODUCT_NAME: OpenVaultSSHAgent
-        GENERATE_INFOPLIST_FILE: NO
-        INFOPLIST_FILE: App/macOS/SSHAgent/Info-SSHAgent.plist
-        CODE_SIGN_ENTITLEMENTS: Config/Entitlements/OpenVaultSSHAgent-macOS.entitlements
-        ENABLE_HARDENED_RUNTIME: YES
-        ENABLE_DEBUG_DYLIB: NO
-
   OpenVault:
     type: application
     platform: macOS
     deploymentTarget: "26.0"
     sources:
       - path: App/macOS/App
-        excludes: [Info-macOS.plist, dev.moooyo.openvault.ssh-agent.plist]
-      - path: App/macOS/App/dev.moooyo.openvault.ssh-agent.plist
-        buildPhase:
-          copyFiles:
-            destination: wrapper
-            subpath: Contents/Library/LaunchAgents
+        excludes: [Info-macOS.plist]
       - path: App/Resources
     dependencies:
       - {package: OpenVault, product: VaultDesignSystem}
@@ -106,13 +78,6 @@ targets:
         embed: true
         codeSign: true
         removeHeaders: false
-      - target: OpenVaultSSHAgent
-        embed: true
-        codeSign: true
-        removeHeaders: false
-        copy:
-          destination: wrapper
-          subpath: Contents/Helpers
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(OPENVAULT_BUNDLE_ID)
@@ -173,7 +138,6 @@ schemes:
       targets:
         OpenVault: all
         OpenVaultAutoFill-macOS: all
-        OpenVaultSSHAgent: all
     run:
       config: Debug
   OpenVault-iOS:

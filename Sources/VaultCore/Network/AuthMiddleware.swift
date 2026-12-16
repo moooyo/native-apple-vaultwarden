@@ -159,7 +159,7 @@ public actor AuthMiddleware {
         let refreshedGrant: AccessGrant
         do {
             refreshedGrant = try await awaitCancellably(refreshTask)
-        } catch is CancellationError {
+        } catch let error where error is CancellationError || (error as? NetworkingError) == .cancelled {
             // If `installGrant` replaced the refresh for the same generation, return the newer grant.
             if !Task.isCancelled,
                let current = grants[accountID],

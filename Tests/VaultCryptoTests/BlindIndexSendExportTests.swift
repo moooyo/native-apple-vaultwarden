@@ -147,28 +147,4 @@ struct BlindIndexSendExportTests {
         #expect(DomainNormalizer.normalizeDomain("例え。jp") == NormalizedDomain(host: "xn--r8jz45g.jp", registrableDomain: "xn--r8jz45g.jp"))
         #expect(DomainNormalizer.normalizeRPID("MÜnchen.de") == "xn--mnchen-3ya.de")
     }
-
-    // MARK: - SendCryptography
-
-    @Test("SendCryptography contentKey and passwordVerifier")
-    func sendKeyAndVerifier() throws {
-        let secret = Data(0..<16)
-        let k1 = try SendCryptography.contentKey(secret: secret)
-        let k2 = try SendCryptography.contentKey(secret: secret)
-        #expect(k1 == k2)
-
-        let v1 = try SendCryptography.passwordVerifier("send-pass", secret: secret)
-        let v2 = try SendCryptography.passwordVerifier("send-pass", secret: secret)
-        let v3 = try SendCryptography.passwordVerifier("other-pass", secret: secret)
-        #expect(Data(base64Encoded: v1)?.count == 32)
-        #expect(v1 == v2)
-        #expect(v1 != v3)
-
-        #expect(throws: CryptoError.invalidKeyLength) {
-            _ = try SendCryptography.contentKey(secret: Data(count: 15))
-        }
-        #expect(throws: CryptoError.invalidKeyLength) {
-            _ = try SendCryptography.passwordVerifier("pass", secret: Data(count: 32))
-        }
-    }
 }

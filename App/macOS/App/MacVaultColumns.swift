@@ -222,14 +222,6 @@ struct MacVaultDetailColumnView: View {
                 clipboardLifetime: lifetime,
                 onAddCodeLogin: { appState.beginCreatingNewItem() }
             )
-        case .send:
-            SendWorkspaceScreen(
-                viewModel: appState.sendModel,
-                accountID: account.id,
-                serverBaseURL: account.serverURL,
-                clipboardLifetime: lifetime,
-                createTrigger: appState.createSendTrigger
-            )
         case .generator:
             GeneratorScreen(viewModel: appState.generatorModel, accountID: account.id, clipboardLifetime: lifetime)
         case .sync:

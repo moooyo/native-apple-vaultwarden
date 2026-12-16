@@ -9,10 +9,10 @@ package enum FieldPresence: Sendable, Equatable { case missing, null, present }
 /// Full `/api/sync` response.
 ///
 /// `profile` is required (a missing or corrupt profile makes the vault unopenable).
-/// `ciphers`, `folders`, and `sends` are decoded element-by-element via `Failable<T>`
+/// `ciphers` and `folders` are decoded element-by-element via `Failable<T>`
 /// so one malformed item never drops the rest of the vault.
 public struct SyncResponse: Decodable, Sendable, Equatable {
-    package enum Scope: String, Sendable, CaseIterable { case ciphers, folders, sends }
+    package enum Scope: String, Sendable, CaseIterable { case ciphers, folders }
     private var observations: [Scope: FieldPresence] = [:]
 
     package func presence(_ scope: Scope) -> FieldPresence {
@@ -23,13 +23,11 @@ public struct SyncResponse: Decodable, Sendable, Equatable {
         presence(scope) == .present
     }
 
-    package var hasCompleteSends: Bool { enumerated(.sends) && droppedSendErrors.isEmpty }
     package var hasCompleteCiphers: Bool { enumerated(.ciphers) && droppedCipherErrors.isEmpty }
 
     public let profile: ProfileResponse
     public let cipherResults: [Failable<CipherResponse>]
     public let folderResults: [Failable<FolderResponse>]
-    public let sendResults: [Failable<SendResponse>]
     public let domains: DomainsResponse?
 
     public var ciphers: [CipherResponse] { cipherResults.compactMap(\.value) }
@@ -38,20 +36,15 @@ public struct SyncResponse: Decodable, Sendable, Equatable {
     public var folders: [FolderResponse] { folderResults.compactMap(\.value) }
     public var droppedFolderErrors: [String] { folderResults.compactMap(\.error) }
 
-    public var sends: [SendResponse] { sendResults.compactMap(\.value) }
-    public var droppedSendErrors: [String] { sendResults.compactMap(\.error) }
-
     public init(
         profile: ProfileResponse,
         ciphers: [CipherResponse] = [],
         folders: [FolderResponse] = [],
-        sends: [SendResponse] = [],
         domains: DomainsResponse? = nil
     ) {
         self.profile = profile
         self.cipherResults = ciphers.map(Failable.init(value:))
         self.folderResults = folders.map(Failable.init(value:))
-        self.sendResults = sends.map(Failable.init(value:))
         self.domains = domains
     }
 
@@ -59,13 +52,11 @@ public struct SyncResponse: Decodable, Sendable, Equatable {
         profile: ProfileResponse,
         cipherResults: [Failable<CipherResponse>],
         folderResults: [Failable<FolderResponse>],
-        sendResults: [Failable<SendResponse>],
         domains: DomainsResponse? = nil
     ) {
         self.profile = profile
         self.cipherResults = cipherResults
         self.folderResults = folderResults
-        self.sendResults = sendResults
         self.domains = domains
     }
 
@@ -73,7 +64,6 @@ public struct SyncResponse: Decodable, Sendable, Equatable {
         case profile
         case ciphers
         case folders
-        case sends
         case domains
     }
 
@@ -88,7 +78,6 @@ public struct SyncResponse: Decodable, Sendable, Equatable {
         }
         self.cipherResults = try container.decodeIfPresent([Failable<CipherResponse>].self, forKey: CodingKeys.ciphers) ?? []
         self.folderResults = try container.decodeIfPresent([Failable<FolderResponse>].self, forKey: CodingKeys.folders) ?? []
-        self.sendResults = try container.decodeIfPresent([Failable<SendResponse>].self, forKey: CodingKeys.sends) ?? []
         self.domains = try container.decodeIfPresent(DomainsResponse.self, forKey: CodingKeys.domains)
     }
 }
@@ -210,198 +199,6 @@ public struct FolderResponse: Codable, Sendable, Equatable {
         case id
         case name
         case revision = "revisionDate"
-    }
-}
-
-// MARK: - Sends
-
-/// Text payload for a Bitwarden Send.
-public struct SendTextModel: Codable, Sendable, Equatable {
-    public var text: EncString?
-    public var hidden: Bool
-
-    public init(text: EncString? = nil, hidden: Bool = false) {
-        self.text = text
-        self.hidden = hidden
-    }
-
-    public init(from decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.text = try container.decodeIfPresent(EncString.self, forKey: .text)
-        self.hidden = try container.decodeIfPresent(Bool.self, forKey: .hidden) ?? false
-    }
-}
-
-/// File metadata for a Bitwarden Send.
-public struct SendFileModel: Codable, Sendable, Equatable {
-    public var id: String?
-    public var fileName: EncString
-    public var size: String?
-    public var sizeName: String?
-
-    public init(
-        id: String? = nil,
-        fileName: EncString,
-        size: String? = nil,
-        sizeName: String? = nil
-    ) {
-        self.id = id
-        self.fileName = fileName
-        self.size = size
-        self.sizeName = sizeName
-    }
-
-    public init(from decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.id = try container.decodeIfPresent(String.self, forKey: .id)
-        self.fileName = try container.decode(EncString.self, forKey: .fileName)
-        self.size = try container.decodeLossyString(forKey: .size)
-        self.sizeName = try container.decodeIfPresent(String.self, forKey: .sizeName)
-    }
-}
-
-/// Bitwarden Send returned by `/api/sync` or `/api/sends`.
-public struct SendResponse: Codable, Sendable, Equatable {
-    public let id: String
-    public let accessId: String
-    public let type: SendType
-    public let key: EncString
-    public let name: EncString
-    public let notes: EncString?
-    public let text: SendTextModel?
-    public let file: SendFileModel?
-    public let password: String?
-    public let authType: Int?
-    public let emails: String?
-    public let maxAccessCount: Int?
-    public let accessCount: Int
-    public let disabled: Bool
-    public let hideEmail: Bool?
-    public let revision: RevisionTimestamp
-    public var revisionDate: Date { revision.date }
-    public let expirationDate: Date?
-    public let deletionDate: Date
-
-    public init(
-        id: String,
-        accessId: String,
-        type: SendType,
-        key: EncString,
-        name: EncString,
-        notes: EncString? = nil,
-        text: SendTextModel? = nil,
-        file: SendFileModel? = nil,
-        password: String? = nil,
-        authType: Int? = nil,
-        emails: String? = nil,
-        maxAccessCount: Int? = nil,
-        accessCount: Int = 0,
-        disabled: Bool = false,
-        hideEmail: Bool? = nil,
-        revisionDate: Date,
-        expirationDate: Date? = nil,
-        deletionDate: Date
-    ) {
-        self.init(id: id, accessId: accessId, type: type, key: key, name: name, notes: notes, text: text,
-                  file: file, password: password, authType: authType, emails: emails, maxAccessCount: maxAccessCount,
-                  accessCount: accessCount, disabled: disabled, hideEmail: hideEmail, revision: RevisionTimestamp(date: revisionDate),
-                  expirationDate: expirationDate, deletionDate: deletionDate)
-    }
-
-    package init(
-        id: String,
-        accessId: String,
-        type: SendType,
-        key: EncString,
-        name: EncString,
-        notes: EncString? = nil,
-        text: SendTextModel? = nil,
-        file: SendFileModel? = nil,
-        password: String? = nil,
-        authType: Int? = nil,
-        emails: String? = nil,
-        maxAccessCount: Int? = nil,
-        accessCount: Int = 0,
-        disabled: Bool = false,
-        hideEmail: Bool? = nil,
-        revision: RevisionTimestamp,
-        expirationDate: Date? = nil,
-        deletionDate: Date
-    ) {
-        self.id = id
-        self.accessId = accessId
-        self.type = type
-        self.key = key
-        self.name = name
-        self.notes = notes
-        self.text = text
-        self.file = file
-        self.password = password
-        self.authType = authType
-        self.emails = emails
-        self.maxAccessCount = maxAccessCount
-        self.accessCount = accessCount
-        self.disabled = disabled
-        self.hideEmail = hideEmail
-        self.revision = revision
-        self.expirationDate = expirationDate
-        self.deletionDate = deletionDate
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case id
-        case accessId
-        case type
-        case key
-        case name
-        case notes
-        case text
-        case file
-        case password
-        case authType
-        case emails
-        case maxAccessCount
-        case accessCount
-        case disabled
-        case hideEmail
-        case revision = "revisionDate"
-        case expirationDate
-        case deletionDate
-    }
-
-    public init(from decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.id = try container.decode(String.self, forKey: .id)
-        self.accessId = try container.decode(String.self, forKey: .accessId)
-        self.type = try container.decode(SendType.self, forKey: .type)
-        self.key = try container.decode(EncString.self, forKey: .key)
-        self.name = try container.decode(EncString.self, forKey: .name)
-        self.notes = try container.decodeIfPresent(EncString.self, forKey: .notes)
-        self.text = try container.decodeIfPresent(SendTextModel.self, forKey: .text)
-        self.file = try container.decodeIfPresent(SendFileModel.self, forKey: .file)
-        self.password = try container.decodeIfPresent(String.self, forKey: .password)
-        self.authType = try container.decodeIfPresent(Int.self, forKey: .authType)
-        self.emails = try container.decodeIfPresent(String.self, forKey: .emails)
-        self.maxAccessCount = try container.decodeIfPresent(Int.self, forKey: .maxAccessCount)
-        self.accessCount = try container.decodeIfPresent(Int.self, forKey: .accessCount) ?? 0
-        self.disabled = try container.decodeIfPresent(Bool.self, forKey: .disabled) ?? false
-        self.hideEmail = try container.decodeIfPresent(Bool.self, forKey: .hideEmail)
-        self.revision = try container.decode(RevisionTimestamp.self, forKey: .revision)
-        self.expirationDate = try container.decodeIfPresent(Date.self, forKey: .expirationDate)
-        self.deletionDate = try container.decode(Date.self, forKey: .deletionDate)
-    }
-}
-
-/// Response from creating a file Send (`POST /api/sends/file/v2`).
-public struct SendUploadResponse: Decodable, Sendable, Equatable {
-    public let fileUploadType: Int
-    public let url: URL?
-    public let sendResponse: SendResponse
-
-    public init(fileUploadType: Int, url: URL? = nil, sendResponse: SendResponse) {
-        self.fileUploadType = fileUploadType
-        self.url = url
-        self.sendResponse = sendResponse
     }
 }
 

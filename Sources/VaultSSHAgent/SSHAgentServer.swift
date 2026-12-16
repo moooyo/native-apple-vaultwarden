@@ -522,35 +522,35 @@ public actor SSHAgentServer {
         }
 
         guard approved else { return .failure }
-        defer {
-            if wasLocked {
-                if let relock = ephemeralRelockHandler {
-                    Task { await relock(accountID) }
-                } else {
-                    let kr = self.keyring
-                    let store = self.fileStore
-                    Task {
-                        await kr.lock(accountID: accountID)
-                        await store.closeConnection()
-                    }
-                }
-            }
+
+        let response: SSHAgentResponse
+        if await keyring.isUnlocked(accountID: accountID),
+           let cipher = try? await fileStore.cipher(accountID: accountID, id: matched.cipherID),
+           cipher.organizationId == nil,
+           cipher.type == .sshKey,
+           cipher.deletedDate == nil,
+           cipher.archivedDate == nil,
+           let detail = try? await keyring.decryptDetail(accountID: accountID, cipher: cipher),
+           let pem = detail.sshKey?.privateKey,
+           let signingKey = try? SSHSigningKey.parse(privateKeyPEM: pem),
+           signingKey.publicKey.wireBlob == keyBlob,
+           let signature = try? signingKey.sign(data, flags: flags) {
+            response = .signResponse(signature: signature)
+        } else {
+            response = .failure
         }
 
-        guard await keyring.isUnlocked(accountID: accountID),
-              let cipher = try? await fileStore.cipher(accountID: accountID, id: matched.cipherID),
-              cipher.organizationId == nil,
-              cipher.type == .sshKey,
-              cipher.deletedDate == nil,
-              cipher.archivedDate == nil,
-              let detail = try? await keyring.decryptDetail(accountID: accountID, cipher: cipher),
-              let pem = detail.sshKey?.privateKey,
-              let signingKey = try? SSHSigningKey.parse(privateKeyPEM: pem),
-              signingKey.publicKey.wireBlob == keyBlob,
-              let signature = try? signingKey.sign(data, flags: flags) else {
-            return .failure
+        // Relock synchronously before returning so a rapid follow-up SIGN_REQUEST
+        // never races against an unstructured background relock task.
+        if wasLocked {
+            if let relock = ephemeralRelockHandler {
+                await relock(accountID)
+            } else {
+                await keyring.lock(accountID: accountID)
+                await fileStore.closeConnection()
+            }
         }
-        return .signResponse(signature: signature)
+        return response
     }
 
     private func clampDuration(

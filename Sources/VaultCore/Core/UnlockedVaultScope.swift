@@ -2,17 +2,15 @@ import Foundation
 import os
 
 /// Scoped lifetime owner for an unlocked account's live background workers
-/// (periodic sync, real-time SignalR WebSocket push, and `NWPathMonitor` connectivity watcher).
+/// (lightweight `/api/accounts/revision-date` periodic check and initial AutoFill handoff drain).
 ///
 /// Created atomically on unlock and invalidated on lock/account-switch so every background
-/// stream and WebSocket terminates immediately with zero leaked tasks or cross-session bleed.
+/// task terminates immediately with zero leaked connections or cross-session bleed.
 final class UnlockedVaultScope: Sendable {
     private struct State: Sendable {
         var invalidated: Bool = false
         var periodicSyncTask: Task<Void, Never>?
-        var notificationsTask: Task<Void, Never>?
-        var connectivityTask: Task<Void, Never>?
-        var notificationsClient: VaultNotificationsClient?
+        var backgroundDrainTask: Task<Void, Never>?
     }
 
     let id: UUID = UUID()
@@ -40,26 +38,11 @@ final class UnlockedVaultScope: Sendable {
         if shouldCancel { task.cancel() }
     }
 
-    func attachNotifications(client: VaultNotificationsClient, task: Task<Void, Never>) {
-        let (shouldCancel, replacedClient) = state.withLock { st -> (Bool, VaultNotificationsClient?) in
-            if st.invalidated { return (true, client) }
-            st.notificationsTask?.cancel()
-            let old = st.notificationsClient
-            st.notificationsClient = client
-            st.notificationsTask = task
-            return (false, old)
-        }
-        if shouldCancel { task.cancel() }
-        if let replacedClient {
-            Task { await replacedClient.stop() }
-        }
-    }
-
-    func attachConnectivity(_ task: Task<Void, Never>) {
+    func attachBackgroundDrain(_ task: Task<Void, Never>) {
         let shouldCancel = state.withLock { st -> Bool in
             if st.invalidated { return true }
-            st.connectivityTask?.cancel()
-            st.connectivityTask = task
+            st.backgroundDrainTask?.cancel()
+            st.backgroundDrainTask = task
             return false
         }
         if shouldCancel { task.cancel() }
@@ -70,16 +53,10 @@ final class UnlockedVaultScope: Sendable {
             st.invalidated = true
             let copy = st
             st.periodicSyncTask = nil
-            st.notificationsTask = nil
-            st.connectivityTask = nil
-            st.notificationsClient = nil
+            st.backgroundDrainTask = nil
             return copy
         }
         snapshot.periodicSyncTask?.cancel()
-        snapshot.notificationsTask?.cancel()
-        snapshot.connectivityTask?.cancel()
-        if let client = snapshot.notificationsClient {
-            Task { await client.stop() }
-        }
+        snapshot.backgroundDrainTask?.cancel()
     }
 }

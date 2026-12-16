@@ -458,9 +458,11 @@ extension VaultSession {
         emit(.sessionChanged)
         emit(.vaultChanged(accountID: account.id))
 
-        // Best-effort drain any queued offline outbox mutations & AutoFill events on unlock.
-        _ = try? await drainOutbox()
-        _ = try? await drainAutoFillInbox()
+        // Kick off best-effort AutoFill handoff drain in background so unlock never blocks on network.
+        activeScope?.attachBackgroundDrain(Task { [weak self] in
+            guard let self else { return }
+            _ = try? await self.drainAutoFillInbox()
+        })
     }
 
     public func lock() async {
@@ -471,6 +473,11 @@ extension VaultSession {
         generation &+= 1
         unlockedAccountID = nil
         stopBackgroundSyncLoop()
+        inFlightInboxDrain?.cancel()
+        inFlightInboxDrain = nil
+        inFlightOutboxDrain?.cancel()
+        inFlightOutboxDrain = nil
+        derivedProjectionRefreshDepth = 0
         await keyring.lockAll()
         await authMiddleware.revokeAll()
         clearInMemoryVaultState()
@@ -634,6 +641,11 @@ extension VaultSession {
                     expectedToken: currentRefresh
                 )
             }
+            // Re-check generation fencing AFTER suspension so locking or signing out mid-refresh
+            // can NEVER write a live OAuth access token into the shared Keychain or mutate SQLite.
+            guard generation == expectedGen, unlockedAccountID == accountID else {
+                throw NetworkingError.accessTokenUnavailable
+            }
             if account.sessionStatus != .active {
                 _ = try? await fileStore.mutateAccount(id: account.id) { stored in
                     stored.sessionStatus = .active
@@ -648,7 +660,7 @@ extension VaultSession {
             )
             return grant
         } catch let error as NetworkingError {
-            if case .unauthorized = error {
+            if case .unauthorized = error, generation == expectedGen, unlockedAccountID == accountID {
                 _ = try? await fileStore.mutateAccount(id: account.id) { stored in
                     stored.sessionStatus = .reauthenticationRequired
                 }

@@ -323,8 +323,8 @@ struct BitwardenAPIClientTests {
         }
     }
 
-    @Test("Folders, Sends (direct & Azure streaming upload), Attachments, and Pagination guard")
-    func foldersSendsAndAttachments() async throws {
+    @Test("Folders, Attachments (direct & Azure streaming upload), and Pagination guard")
+    func foldersAndAttachments() async throws {
         let host = TestFixtures.uniqueHost()
         let azureHost = TestFixtures.uniqueHost()
         defer {
@@ -334,9 +334,6 @@ struct BitwardenAPIClientTests {
 
         let enc = makeEncString("Secret")
         let folderJSON = #"{"id":"f-1","name":"\#(enc.stringValue)","revisionDate":"2026-12-09T00:00:00Z"}"#
-        let sendJSON = """
-        {"id":"s-1","accessId":"acc-1","type":0,"key":"\(enc.stringValue)","name":"\(enc.stringValue)","accessCount":0,"disabled":false,"revisionDate":"2026-12-09T00:00:00Z","deletionDate":"2026-12-16T00:00:00Z"}
-        """
         let folderReturnPaginated = OSAllocatedUnfairLock<Bool>(initialState: false)
         let uploadedMultipartBodies = OSAllocatedUnfairLock<[Data]>(initialState: [])
         let azureAuthHeader = OSAllocatedUnfairLock<String?>(initialState: "UNSET")
@@ -355,18 +352,6 @@ struct BitwardenAPIClientTests {
             case ("POST", "/api/folders"), ("PUT", "/api/folders/f-1"):
                 return .response(statusCode: 200, body: Data(folderJSON.utf8))
             case ("DELETE", "/api/folders/f-1"):
-                return .response(statusCode: 200)
-            case ("GET", "/api/sends"):
-                return .response(statusCode: 200, body: Data(#"{"data":[\#(sendJSON)]}"#.utf8))
-            case ("POST", "/api/sends"), ("PUT", "/api/sends/s-1"), ("PUT", "/api/sends/s-1/remove-password"):
-                return .response(statusCode: 200, body: Data(sendJSON.utf8))
-            case ("POST", "/api/sends/file/v2"):
-                let uploadResp = #"{"fileUploadType":0,"url":"https://\#(host)/api/sends/s-1/file/file-1","sendResponse":\#(sendJSON)}"#
-                return .response(statusCode: 200, body: Data(uploadResp.utf8))
-            case ("POST", "/api/sends/s-1/file/file-1"):
-                uploadedMultipartBodies.withLock { $0.append(body) }
-                return .response(statusCode: 200)
-            case ("DELETE", "/api/sends/s-1"):
                 return .response(statusCode: 200)
             case ("POST", "/api/ciphers/c-1/attachment/v2"):
                 let attResp = #"{"attachmentId":"att-1","url":"https://\#(host)/api/ciphers/c-1/attachment/att-1","fileUploadType":0}"#
@@ -406,14 +391,6 @@ struct BitwardenAPIClientTests {
         _ = try await client.updateFolder(id: "f-1", request: FolderRequest(name: enc), accountID: "acct-1", generation: lease)
         try await client.deleteFolder(id: "f-1", accountID: "acct-1", generation: lease)
 
-        // Sends
-        let sendList = try await client.sends(accountID: "acct-1", generation: lease)
-        #expect(sendList.count == 1)
-        let sendReq = SendRequest(type: .text, key: enc, name: enc, deletionDate: Date())
-        _ = try await client.createTextSend(sendReq, accountID: "acct-1", generation: lease)
-        let fileSendResp = try await client.createFileSend(sendReq, accountID: "acct-1", generation: lease)
-        #expect(fileSendResp.sendResponse.id == "s-1")
-
         // Create temp file for streaming upload tests
         let tempFile = FileManager.default.temporaryDirectory
             .appendingPathComponent("vault-network-test-\(UUID().uuidString).bin")
@@ -421,33 +398,7 @@ struct BitwardenAPIClientTests {
         try payloadBytes.write(to: tempFile)
         defer { try? FileManager.default.removeItem(at: tempFile) }
 
-        try await client.uploadSendFile(
-            sendID: "s-1",
-            fileID: "file-1",
-            fileURL: tempFile,
-            uploadType: .direct,
-            accountID: "acct-1",
-            generation: lease
-        )
-
-        // Azure upload does NOT leak Bearer token and sets x-ms-blob-type: BlockBlob
-        try await client.uploadSendFile(
-            sendID: "s-1",
-            fileID: "file-1",
-            fileURL: tempFile,
-            uploadURL: URL(string: "https://\(azureHost)/blob/file-1?sig=abc")!,
-            uploadType: .azure,
-            accountID: "acct-1",
-            generation: lease
-        )
-        #expect(azureAuthHeader.withLock { $0 } == nil)
-        #expect(azureBlobType.withLock { $0 } == "BlockBlob")
-
-        _ = try await client.updateSend(id: "s-1", request: sendReq, accountID: "acct-1", generation: lease)
-        _ = try await client.removeSendPassword(id: "s-1", accountID: "acct-1", generation: lease)
-        try await client.deleteSend(id: "s-1", accountID: "acct-1", generation: lease)
-
-        // Attachments
+        // Attachments (direct + Azure)
         let attCreate = try await client.createAttachment(
             cipherID: "c-1",
             request: AttachmentUploadRequest(key: enc, fileName: enc, fileSize: payloadBytes.count),
@@ -465,8 +416,20 @@ struct BitwardenAPIClientTests {
             generation: lease
         )
 
+        try await client.uploadAttachment(
+            cipherID: "c-1",
+            attachmentID: "att-1",
+            fileURL: tempFile,
+            uploadURL: URL(string: "https://\(azureHost)/blob/att-1?sig=abc")!,
+            uploadType: .azure,
+            accountID: "acct-1",
+            generation: lease
+        )
+        #expect(azureAuthHeader.withLock { $0 } == nil)
+        #expect(azureBlobType.withLock { $0 } == "BlockBlob")
+
         let bodies = uploadedMultipartBodies.withLock { $0 }
-        #expect(bodies.count == 2)
+        #expect(bodies.count == 1)
         for body in bodies {
             let text = String(decoding: body, as: UTF8.self)
             #expect(text.contains("ENCRYPTED-FILE-CONTENT-12345"))
@@ -543,17 +506,6 @@ struct BitwardenAPIClientTests {
 
         let metadataURL = URL(string: "https://169.254.169.254/latest/meta-data/")!
         await #expect(throws: NetworkingError.invalidServerURL) {
-            try await client.uploadSendFile(
-                sendID: "s-1",
-                fileID: "f-1",
-                fileURL: tempFile,
-                uploadURL: metadataURL,
-                uploadType: .azure,
-                accountID: "acct-1",
-                generation: lease
-            )
-        }
-        await #expect(throws: NetworkingError.invalidServerURL) {
             try await client.uploadAttachment(
                 cipherID: "c-1",
                 attachmentID: "att-1",
@@ -591,17 +543,8 @@ struct BitwardenAPIClientTests {
         try Data("encrypted-payload".utf8).write(to: tempFile)
         defer { try? FileManager.default.removeItem(at: tempFile) }
 
-        let textSendReq = SendRequest(type: .text, key: enc, name: enc, deletionDate: Date(timeIntervalSinceNow: 3600))
-        let fileSendReq = SendRequest(type: .file, key: enc, name: enc, deletionDate: Date(timeIntervalSinceNow: 3600))
-
         await #expect(throws: NetworkingError.unauthorized(message: "Token rejected")) {
             _ = try await client.createFolder(FolderRequest(name: enc), accountID: "acct-1", generation: lease)
-        }
-        await #expect(throws: NetworkingError.unauthorized(message: "Token rejected")) {
-            _ = try await client.createTextSend(textSendReq, accountID: "acct-1", generation: lease)
-        }
-        await #expect(throws: NetworkingError.unauthorized(message: "Token rejected")) {
-            _ = try await client.createFileSend(fileSendReq, accountID: "acct-1", generation: lease)
         }
         await #expect(throws: NetworkingError.unauthorized(message: "Token rejected")) {
             _ = try await client.createAttachment(
@@ -624,11 +567,9 @@ struct BitwardenAPIClientTests {
 
         let recorded = attempts.withLock { $0 }
         #expect(recorded["POST /api/folders"] == 2)
-        #expect(recorded["POST /api/sends"] == 2)
-        #expect(recorded["POST /api/sends/file/v2"] == 2)
         #expect(recorded["POST /api/ciphers/c-1/attachment/v2"] == 2)
         #expect(recorded["POST /api/ciphers/c-1/attachment/att-1"] == 2)
-        #expect(refreshCalls.withLock { $0 } >= 5)
+        #expect(refreshCalls.withLock { $0 } >= 3)
     }
 
     @Test("Bounded 429 Retry-After retries idempotent GET once when delay <= 5s and never retries POST or large delays")

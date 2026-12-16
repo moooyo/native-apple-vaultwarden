@@ -7,8 +7,13 @@ import VaultPrimitives
 /// ciphers (`organizationId != nil`), detects server `profile.key` rotations, recovers cleanly
 /// from corrupted local cache files, and persists updates atomically into `VaultFileStore`.
 public actor VaultSyncService {
+    private struct SyncKey: Hashable {
+        let accountID: String
+        let generation: UInt64
+    }
+
     private let fileStore: VaultSQLiteStore
-    private var inFlightSyncs: [String: (forceFull: Bool, task: Task<SyncOutcome, Error>)] = [:]
+    private var inFlightSyncs: [SyncKey: (forceFull: Bool, task: Task<SyncOutcome, Error>)] = [:]
 
     public init(fileStore: VaultSQLiteStore) {
         self.fileStore = fileStore
@@ -20,8 +25,9 @@ public actor VaultSyncService {
         apiClient: BitwardenAPIClient,
         forceFullSync: Bool = false
     ) async throws -> SyncOutcome {
-        // Coalesce concurrent sync calls for the same account unless a caller escalates to forceFullSync.
-        if let existing = inFlightSyncs[account.id], (!forceFullSync || existing.forceFull) {
+        let key = SyncKey(accountID: account.id, generation: generation)
+        // Coalesce concurrent sync calls for the same (account, generation) unless escalating to forceFullSync.
+        if let existing = inFlightSyncs[key], (!forceFullSync || existing.forceFull) {
             return try await existing.task.value
         }
 
@@ -34,10 +40,10 @@ public actor VaultSyncService {
                 forceFullSync: forceFullSync
             )
         }
-        inFlightSyncs[account.id] = (forceFullSync, task)
+        inFlightSyncs[key] = (forceFullSync, task)
         defer {
-            if inFlightSyncs[account.id]?.task == task {
-                inFlightSyncs.removeValue(forKey: account.id)
+            if inFlightSyncs[key]?.task == task {
+                inFlightSyncs.removeValue(forKey: key)
             }
         }
         return try await task.value
@@ -90,12 +96,15 @@ public actor VaultSyncService {
             }
         }
 
-        // 2. Pull full `/api/sync` snapshot.
+        // 2. Pull full `/api/sync` snapshot and verify inventory completeness before overwriting SQLite.
         let syncResponse = try await apiClient.sync(
             accountID: account.id,
             generation: generation,
             excludeDomains: false
         )
+        guard syncResponse.hasCompleteCiphers else {
+            throw NetworkingError.decodingFailed("Incomplete /api/sync response: missing ciphers inventory.")
+        }
 
         // 3. Detect server-side protected UserKey rotation & update profile metadata atomically
         // without clobbering concurrent biometric or session-status changes.
@@ -158,9 +167,6 @@ public actor VaultSyncService {
             equivalentDomains: equivalentDomains
         )
         try await fileStore.saveVaultCache(newCache, accountID: account.id)
-        _ = try? await fileStore.mutateAccount(id: account.id) { stored in
-            stored.lastSyncDate = now
-        }
 
         return SyncOutcome(
             accountID: account.id,

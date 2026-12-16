@@ -409,10 +409,6 @@ struct SyncModelsTests {
         #expect(sync.ciphers[0].id == "cipher-good")
         #expect(sync.ciphers[0].attachments?.count == 1)
         #expect(sync.droppedCipherErrors.count == 1)
-
-        #expect(sync.sends.count == 1)
-        #expect(sync.sends[0].text?.hidden == true)
-        #expect(sync.droppedSendErrors.isEmpty)
     }
 
     @Test("TokenResponse mixes OAuth snake_case and Bitwarden PascalCase keys")
@@ -696,7 +692,7 @@ struct AppConstantsAndSecurityTests {
         }
     }
 
-    @Test("Enums, SendRequest, AttachmentUploadRequest, and TwoFactor DTOs")
+    @Test("Enums, AttachmentUploadRequest, and TwoFactor DTOs")
     func enumsAndRequestDTOs() throws {
         #expect(CipherType.login.rawValue == 1)
         #expect(CipherType.secureNote.rawValue == 2)
@@ -707,19 +703,7 @@ struct AppConstantsAndSecurityTests {
         #expect(TimeoutAction.signOut.rawValue == "signOut")
         #expect(VaultScope.trashed.rawValue == "trashed")
 
-        let enc = try sampleEnc("send")
-
-        let sendReq = SendRequest(
-            type: .text,
-            key: enc,
-            name: enc,
-            text: SendTextModel(text: enc, hidden: true),
-            deletionDate: Date(timeIntervalSince1970: 1_800_000_000),
-            hideEmail: true
-        )
-        let sendData = try BitwardenJSON.encoder().encode(sendReq)
-        let sendDecoded = try BitwardenJSON.decoder().decode(SendRequest.self, from: sendData)
-        #expect(sendDecoded == sendReq)
+        let enc = try sampleEnc("att")
 
         let attachReq = AttachmentUploadRequest(key: enc, fileName: enc, fileSize: 4096)
         let attachData = try BitwardenJSON.encoder().encode(attachReq)

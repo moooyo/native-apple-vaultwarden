@@ -39,7 +39,6 @@ struct IOSWorkspaceCommandActions {
     let canCopyTOTP: Bool
     let newItem: () -> Void
     let newFolder: () -> Void
-    let newSend: () -> Void
     let openSettings: () -> Void
     let syncVault: () -> Void
     let focusSearch: () -> Void
@@ -76,9 +75,6 @@ private struct OpenVaultIOSCommands: Commands {
                 .disabled(commands == nil)
             Button("New Folder") { commands?.newFolder() }
                 .keyboardShortcut("n", modifiers: [.shift, .command])
-                .disabled(commands == nil)
-            Button("New Send") { commands?.newSend() }
-                .keyboardShortcut("n", modifiers: [.option, .command])
                 .disabled(commands == nil)
             Divider()
             Button("New Window") { openWindow(id: "main") }
@@ -126,9 +122,8 @@ private struct OpenVaultIOSCommands: Commands {
         CommandGroup(after: .toolbar) {
             Button("Vault") { commands?.selectTab(.vault) }.keyboardShortcut("1", modifiers: .command).disabled(commands == nil)
             Button("Codes") { commands?.selectTab(.codes) }.keyboardShortcut("2", modifiers: .command).disabled(commands == nil)
-            Button("Send") { commands?.selectTab(.send) }.keyboardShortcut("3", modifiers: .command).disabled(commands == nil)
-            Button("Generator") { commands?.selectTab(.generator) }.keyboardShortcut("4", modifiers: .command).disabled(commands == nil)
-            Button("Search") { commands?.focusSearch() }.keyboardShortcut("5", modifiers: .command).disabled(commands == nil)
+            Button("Generator") { commands?.selectTab(.generator) }.keyboardShortcut("3", modifiers: .command).disabled(commands == nil)
+            Button("Search") { commands?.focusSearch() }.keyboardShortcut("4", modifiers: .command).disabled(commands == nil)
         }
     }
 }

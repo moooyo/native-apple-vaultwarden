@@ -63,15 +63,14 @@ for ent_path in sorted((repo / "Config/Entitlements").glob("*.entitlements")):
         if key == "com.apple.security.cs.disable-library-validation":
             fail(f"{ent_path.relative_to(repo)}: forbidden entitlement '{key}'")
 
-# 2. macOS host & standalone SSH agent entitlements: personal direct-distribution
-#    keeping App Group + Data Protection Keychain sharing without temporary exceptions.
+# 2. macOS host entitlements: personal direct-distribution keeping App Group +
+#    Data Protection Keychain sharing without temporary exceptions.
 allowed_mac_host_entitlements = {
     "com.apple.security.application-groups",
     "keychain-access-groups",
 }
 for rel in (
     "Config/Entitlements/OpenVault-macOS.entitlements",
-    "Config/Entitlements/OpenVaultSSHAgent-macOS.entitlements",
 ):
     mac_ent_path = repo / rel
     mac_ent = load_plist(mac_ent_path)
@@ -210,18 +209,13 @@ if app_bundle is not None:
     else:
         for forbidden_subpath in (
             "Contents/Helpers/OpenVaultCore.app",
+            "Contents/Helpers/OpenVaultSSHAgent.app",
+            "Contents/Library/LaunchAgents/dev.moooyo.openvault.ssh-agent.plist",
             "Contents/XPCServices/OpenVaultCore.xpc",
             "Contents/MacOS/OpenVaultSSHBridge",
         ):
             if (app_bundle / forbidden_subpath).exists():
-                fail(f"{app_bundle}: obsolete v3 artifact '{forbidden_subpath}' must not exist")
-
-        ssh_helper = app_bundle / "Contents/Helpers/OpenVaultSSHAgent.app"
-        if not ssh_helper.is_dir():
-            fail(f"{app_bundle}: missing standalone SSH agent helper Contents/Helpers/OpenVaultSSHAgent.app")
-        ssh_plist = app_bundle / "Contents/Library/LaunchAgents/dev.moooyo.openvault.ssh-agent.plist"
-        if not ssh_plist.is_file():
-            fail(f"{app_bundle}: missing SMAppService plist Contents/Library/LaunchAgents/dev.moooyo.openvault.ssh-agent.plist")
+                fail(f"{app_bundle}: obsolete helper artifact '{forbidden_subpath}' must not exist")
 
         def extract_live_entitlements(target_path: pathlib.Path) -> dict | None:
             proc = subprocess.run(
