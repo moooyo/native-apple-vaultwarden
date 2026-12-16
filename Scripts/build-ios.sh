@@ -323,16 +323,25 @@ if [[ "$INSTALL_TO_DEVICE" -eq 1 ]]; then
 import json, sys
 with open(sys.argv[1], "r", encoding="utf-8") as fh:
     data = json.load(fh)
-devices = []
+active = []
+paired_physical = []
 for dev in data.get("result", {}).get("devices", []):
     hw = dev.get("hardwareProperties", {})
     conn = dev.get("connectionProperties", {})
-    if hw.get("platform") == "iOS" and conn.get("tunnelState") in ("connected", "available", "paired"):
-        ident = dev.get("identifier")
-        if ident:
-            devices.append(ident)
-if len(devices) == 1:
-    print(devices[0])
+    if hw.get("platform") != "iOS" or hw.get("reality") != "physical":
+        continue
+    if conn.get("pairingState") != "paired":
+        continue
+    ident = hw.get("udid") or dev.get("identifier")
+    if not ident:
+        continue
+    paired_physical.append(ident)
+    if conn.get("tunnelState") in ("connected", "available"):
+        active.append(ident)
+if len(active) == 1:
+    print(active[0])
+elif len(paired_physical) == 1:
+    print(paired_physical[0])
 PY
 )"
     if [[ -z "$DEVICE_ID" ]]; then
