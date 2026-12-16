@@ -3,7 +3,7 @@ import Observation
 import VaultCore
 import VaultPrimitives
 
-/// Reversable single-item action surfaced in undo toast banners.
+/// Reversible single-item action surfaced in undo toast banners.
 public enum UndoActionKind: Sendable, Equatable {
     case archived(cipherID: String, name: String)
     case unarchived(cipherID: String, name: String)
@@ -21,9 +21,10 @@ public struct UndoBannerState: Identifiable, Sendable, Equatable {
     }
 }
 
-/// Direct in-memory list/search ViewModel for the active personal vault.
+/// Reactive in-memory list/search ViewModel for the active personal vault.
 ///
-/// Zero keyset pagination, zero duplicate client-side filtering, zero organization/collection facets.
+/// Computes `items` synchronously from `VaultStore.allSummaries` — zero actor hops on filter,
+/// sort, or search changes, zero pagination, and zero redundant reload loops.
 @MainActor
 @Observable
 public final class VaultListViewModel {
@@ -54,16 +55,20 @@ public final class VaultListViewModel {
     public var searchQuery: String = ""
     public var sortOrder: VaultSortOrder = .nameAscending
 
-    // Projected results & selection
-    public private(set) var items: [CipherSummary] = []
+    // Selection & mutation UI state
     public var selectedCipherID: String?
     public var selectedCipherIDs: Set<String> = []
     public var isMultiSelectMode: Bool = false
-    public private(set) var isLoading: Bool = false
     public private(set) var isMutating: Bool = false
     public private(set) var undoBanner: UndoBannerState?
     public var errorMessage: String?
 
+    /// Synchronously filtered & sorted view over `VaultStore`'s in-memory unlocked projections.
+    public var items: [CipherSummary] {
+        store.queryCiphers(filter: currentFilter, sort: sortOrder)
+    }
+
+    public var isLoading: Bool { false }
     public var folders: [FolderSummary] { store.folders }
     public var pinnedSummaries: [CipherSummary] { store.activeSummaries.filter(\.favorite) }
     public var activeCount: Int { store.activeCount }
@@ -76,7 +81,8 @@ public final class VaultListViewModel {
     public func count(for type: CipherType) -> Int { store.count(for: type) }
 
     public var areAllDisplayedSelected: Bool {
-        !items.isEmpty && items.allSatisfy { selectedCipherIDs.contains($0.id) }
+        let displayed = items
+        return !displayed.isEmpty && displayed.allSatisfy { selectedCipherIDs.contains($0.id) }
     }
 
     public func selectAllDisplayed() {
@@ -106,18 +112,8 @@ public final class VaultListViewModel {
     }
 
     public func reload() async {
-        guard store.isUnlocked else {
-            items = []
-            return
-        }
-        isLoading = true
-        defer { isLoading = false }
-        do {
-            items = try await session.queryCiphers(filter: currentFilter, sort: sortOrder)
-            errorMessage = nil
-        } catch {
-            errorMessage = VaultCoreError.map(error).localizedDescription
-        }
+        await store.refreshVaultProjections()
+        errorMessage = nil
     }
 
     public func resetFilters(keepingScope: Bool = false) {
@@ -132,7 +128,6 @@ public final class VaultListViewModel {
     }
 
     public func clear() {
-        items = []
         selectedCipherID = nil
         selectedCipherIDs = []
         undoBanner = nil
@@ -155,7 +150,6 @@ public final class VaultListViewModel {
             }
         }
         await store.refreshVaultProjections()
-        await reload()
         return BulkOperationResult(succeededIDs: ok, failedIDs: fail)
     }
 
@@ -196,7 +190,6 @@ public final class VaultListViewModel {
             }
         }
         await store.refreshVaultProjections()
-        await reload()
         return BulkOperationResult(succeededIDs: ok, failedIDs: fail)
     }
 
@@ -204,8 +197,7 @@ public final class VaultListViewModel {
         undoBanner = nil
     }
 
-    public func performUndo(accountID: String = "") async throws {
-        _ = accountID
+    public func performUndo() async throws {
         guard let banner = undoBanner else { return }
         undoBanner = nil
         switch banner.kind {
@@ -228,18 +220,16 @@ public final class VaultListViewModel {
         defer { isMutating = false }
         let updated = try await session.toggleFavorite(id: cipherID)
         await store.refreshVaultProjections()
-        await reload()
         return updated
     }
 
     public func softDeleteCipher(cipherID: String, repromptPassword: String? = nil) async throws {
         isMutating = true
         defer { isMutating = false }
-        let name = store.allSummaries.first(where: { $0.id == cipherID })?.name ?? ""
+        let name = store.summary(for: cipherID)?.name ?? ""
         try await session.softDeleteCipher(id: cipherID, repromptPassword: repromptPassword)
         undoBanner = UndoBannerState(kind: .trashed(cipherID: cipherID, name: name))
         await store.refreshVaultProjections()
-        await reload()
     }
 
     @discardableResult
@@ -249,7 +239,6 @@ public final class VaultListViewModel {
         let restored = try await session.restoreCipher(id: cipherID)
         undoBanner = UndoBannerState(kind: .restored(cipherID: cipherID, name: restored.name))
         await store.refreshVaultProjections()
-        await reload()
         return restored
     }
 
@@ -258,7 +247,6 @@ public final class VaultListViewModel {
         defer { isMutating = false }
         try await session.deleteCipherPermanently(id: cipherID, repromptPassword: repromptPassword)
         await store.refreshVaultProjections()
-        await reload()
     }
 
     @discardableResult
@@ -270,7 +258,6 @@ public final class VaultListViewModel {
             try await session.deleteCipherPermanently(id: item.id)
         }
         await store.refreshVaultProjections()
-        await reload()
         return trashed.count
     }
 
@@ -281,7 +268,6 @@ public final class VaultListViewModel {
         let archived = try await session.archiveCipher(id: cipherID)
         undoBanner = UndoBannerState(kind: .archived(cipherID: cipherID, name: archived.name))
         await store.refreshVaultProjections()
-        await reload()
         return archived
     }
 
@@ -292,7 +278,6 @@ public final class VaultListViewModel {
         let unarchived = try await session.unarchiveCipher(id: cipherID)
         undoBanner = UndoBannerState(kind: .unarchived(cipherID: cipherID, name: unarchived.name))
         await store.refreshVaultProjections()
-        await reload()
         return unarchived
     }
 
@@ -302,7 +287,6 @@ public final class VaultListViewModel {
         defer { isMutating = false }
         let created = try await session.createFolder(name: name)
         await store.refreshVaultProjections()
-        await reload()
         return created
     }
 
@@ -312,7 +296,6 @@ public final class VaultListViewModel {
         defer { isMutating = false }
         let updated = try await session.renameFolder(id: id, name: name)
         await store.refreshVaultProjections()
-        await reload()
         return updated
     }
 
@@ -324,6 +307,5 @@ public final class VaultListViewModel {
             folderFilter = nil
         }
         await store.refreshVaultProjections()
-        await reload()
     }
 }

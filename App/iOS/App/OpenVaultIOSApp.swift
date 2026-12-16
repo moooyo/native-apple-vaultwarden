@@ -265,7 +265,6 @@ private struct IOSRootView: View {
             }
         } else if let session = root.session,
                   let store = root.store,
-                  let sessionModel = root.sessionModel,
                   let settingsModel = root.settingsModel,
                   let generatorModel = root.generatorModel,
                   let syncModel = root.syncModel {
@@ -274,7 +273,6 @@ private struct IOSRootView: View {
                 session: session,
                 store: store,
                 scenePlatformBridge: platformBridge,
-                sessionModel: sessionModel,
                 settingsModel: settingsModel,
                 generatorModel: generatorModel,
                 syncModel: syncModel
@@ -333,7 +331,6 @@ private struct IOSSessionRouterView: View {
     let session: VaultSession
     let store: VaultStore
     let scenePlatformBridge: IOSPlatformBridge
-    let sessionModel: AppSessionViewModel
     let settingsModel: SettingsViewModel
     let generatorModel: GeneratorViewModel
     let syncModel: SyncStatusViewModel
@@ -349,7 +346,6 @@ private struct IOSSessionRouterView: View {
         session: VaultSession,
         store: VaultStore,
         scenePlatformBridge: IOSPlatformBridge,
-        sessionModel: AppSessionViewModel,
         settingsModel: SettingsViewModel,
         generatorModel: GeneratorViewModel,
         syncModel: SyncStatusViewModel
@@ -358,14 +354,13 @@ private struct IOSSessionRouterView: View {
         self.session = session
         self.store = store
         self.scenePlatformBridge = scenePlatformBridge
-        self.sessionModel = sessionModel
         self.settingsModel = settingsModel
         self.generatorModel = generatorModel
         self.syncModel = syncModel
     }
 
     private var activePhase: SessionPhase {
-        displayedPhase ?? sessionModel.phase
+        displayedPhase ?? store.phase
     }
 
     var body: some View {
@@ -380,7 +375,7 @@ private struct IOSSessionRouterView: View {
                     IOSLoginHostView(session: session) {
                         root.recordUserActivity()
                         Task {
-                            await sessionModel.refreshAccounts()
+                            await store.refreshAll()
                         }
                     }
                 }
@@ -404,7 +399,7 @@ private struct IOSSessionRouterView: View {
                     isBiometricAutoTriggerPaused: !root.foregroundReady
                 ) {
                     Task {
-                        await sessionModel.signOut(accountID: account.id)
+                        await store.signOut(accountID: account.id)
                     }
                 }
                 .safeAreaInset(edge: .bottom) {
@@ -426,12 +421,11 @@ private struct IOSSessionRouterView: View {
                     store: store,
                     platformBridge: scenePlatformBridge,
                     account: account,
-                    sessionModel: sessionModel,
                     settingsModel: settingsModel,
                     generatorModel: generatorModel,
                     syncModel: syncModel
                 )
-                .id(sessionModel.contentGeneration)
+                .id(store.contentGeneration)
                 .zIndex(1)
                 .transition(.opacity)
             }
@@ -439,10 +433,10 @@ private struct IOSSessionRouterView: View {
         .animation(VaultMotion.unlockExit(reduceMotion: reduceMotion), value: activePhase)
         .onAppear {
             if displayedPhase == nil {
-                displayedPhase = sessionModel.phase
+                displayedPhase = store.phase
             }
         }
-        .onChange(of: sessionModel.phase) { oldPhase, newPhase in
+        .onChange(of: store.phase) { oldPhase, newPhase in
             // Metadata-only refreshes for the same unlocked account must not restart transitions.
             if case (.unlocked(let oldAccount), .unlocked(let newAccount)) = (oldPhase, newPhase),
                oldAccount.id == newAccount.id {
@@ -484,7 +478,7 @@ private struct IOSSessionRouterView: View {
                 break
             }
         }
-        .onChange(of: sessionModel.contentGeneration) { _, _ in
+        .onChange(of: store.contentGeneration) { _, _ in
             root.clearUnlockedViewModels()
             scenePlatformBridge.cancelPendingDocumentOperations()
         }

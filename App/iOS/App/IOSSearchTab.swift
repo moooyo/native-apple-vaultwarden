@@ -9,7 +9,6 @@ struct IOSSearchTab: View {
     let session: VaultSession
     let store: VaultStore
     let account: AccountInfo
-    let sessionModel: AppSessionViewModel
     let settingsModel: SettingsViewModel
     @Bindable var searchModel: VaultListViewModel
     let vaultListModel: VaultListViewModel
@@ -28,11 +27,6 @@ struct IOSSearchTab: View {
     @State private var chipHapticTrigger: Int = 0
     @State private var trashHapticTrigger: Int = 0
     @State private var detailReloadToken: Int = 0
-
-    private var searchKey: String {
-        let typePart = searchModel.typeFilter.map { String($0.rawValue) } ?? "all"
-        return "\(account.id)|\(store.vaultRevision)|\(searchModel.searchQuery)|\(typePart)|\(searchModel.onlyFavorites)|\(searchModel.onlyWithTOTP)"
-    }
 
     var body: some View {
         NavigationStack(path: $searchPath) {
@@ -84,14 +78,8 @@ struct IOSSearchTab: View {
                     }
                 )
             }
-            .task(id: searchKey) {
+            .onChange(of: searchModel.searchQuery) { _, _ in
                 onActivity()
-                let trimmed = searchModel.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    try? await Task.sleep(for: .milliseconds(80))
-                    guard !Task.isCancelled else { return }
-                }
-                await searchModel.reload()
             }
             .sheet(item: $editPresentation) { presentation in
                 IOSItemEditHost(
@@ -104,7 +92,6 @@ struct IOSSearchTab: View {
                         detailReloadToken &+= 1
                         Task {
                             await store.refreshVaultProjections()
-                            await searchModel.reload()
                         }
                     },
                     onCancel: {

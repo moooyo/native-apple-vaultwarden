@@ -98,7 +98,7 @@ public final class WorkspaceCommandCoordinator {
     public var errorMessage: String?
 
     @ObservationIgnored public var onCopySecret: ((_ value: String, _ toastMessage: String) -> Void)?
-    @ObservationIgnored public var onOpenEditDraft: ((_ draft: PlaintextCipher) -> Void)?
+    @ObservationIgnored public var onOpenEditDraft: ((_ draft: PlaintextCipher, _ repromptPassword: String?) -> Void)?
     @ObservationIgnored public var onItemCloned: ((_ summary: CipherSummary) -> Void)?
     @ObservationIgnored public var onItemsMutated: (() async -> Void)?
 
@@ -131,12 +131,12 @@ public final class WorkspaceCommandCoordinator {
         switch action {
         case .copySecret(_, let cipherID, let field, let toast):
             let detail = try await session.cipherDetail(id: cipherID, repromptPassword: password)
-            if let secret = Self.extractSecret(field, from: detail), !secret.isEmpty {
+            if let secret = field.extract(from: detail), !secret.isEmpty {
                 onCopySecret?(secret, toast)
             }
         case .editCipher(_, let cipherID):
             let detail = try await session.cipherDetail(id: cipherID, repromptPassword: password)
-            onOpenEditDraft?(detail)
+            onOpenEditDraft?(detail, password)
         case .cloneCipher(_, let cipherID):
             let cloned = try await session.cloneCipher(id: cipherID, repromptPassword: password)
             await store.refreshVaultProjections()
@@ -146,8 +146,7 @@ public final class WorkspaceCommandCoordinator {
         pendingRepromptAction = nil
     }
 
-    public func confirmCreateFolder(accountID: String = "") async {
-        _ = accountID
+    public func confirmCreateFolder() async {
         let trimmed = folderDialogName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         do {
@@ -161,8 +160,7 @@ public final class WorkspaceCommandCoordinator {
         }
     }
 
-    public func confirmRenameFolder(accountID: String = "", folder: FolderSummary) async {
-        _ = accountID
+    public func confirmRenameFolder(folder: FolderSummary) async {
         let trimmed = folderDialogName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         do {
@@ -176,8 +174,7 @@ public final class WorkspaceCommandCoordinator {
         }
     }
 
-    public func performDeleteFolder(accountID: String = "", folder: FolderSummary) async {
-        _ = accountID
+    public func performDeleteFolder(folder: FolderSummary) async {
         do {
             try await session.deleteFolder(id: folder.id)
             activeFolderDialog = nil
@@ -188,8 +185,7 @@ public final class WorkspaceCommandCoordinator {
         }
     }
 
-    public func confirmEmptyTrash(accountID: String = "") async {
-        _ = accountID
+    public func confirmEmptyTrash() async {
         let trashed = store.allSummaries.filter(\.isTrashed)
         do {
             for item in trashed {
@@ -203,8 +199,7 @@ public final class WorkspaceCommandCoordinator {
         }
     }
 
-    public func confirmPermanentDelete(accountID: String = "", cipherID: String) async {
-        _ = accountID
+    public func confirmPermanentDelete(cipherID: String) async {
         do {
             try await session.deleteCipherPermanently(id: cipherID)
             destructiveConfirmation = nil
@@ -215,8 +210,7 @@ public final class WorkspaceCommandCoordinator {
         }
     }
 
-    public func confirmBulkPermanentDelete(accountID: String = "", cipherIDs: Set<String>) async {
-        _ = accountID
+    public func confirmBulkPermanentDelete(cipherIDs: Set<String>) async {
         do {
             for id in cipherIDs {
                 try await session.deleteCipherPermanently(id: id)
@@ -236,21 +230,5 @@ public final class WorkspaceCommandCoordinator {
         destructiveConfirmation = nil
         toastMessage = nil
         errorMessage = nil
-    }
-
-    private static func extractSecret(_ field: SecretFieldKind, from cipher: PlaintextCipher) -> String? {
-        switch field {
-        case .password: return cipher.login?.password
-        case .totp: return cipher.login?.totp
-        case .cardNumber: return cipher.card?.number
-        case .cardCode: return cipher.card?.code
-        case .identitySSN: return cipher.identity?.ssn
-        case .identityPassportNumber: return cipher.identity?.passportNumber
-        case .identityLicenseNumber: return cipher.identity?.licenseNumber
-        case .sshPrivateKey: return cipher.sshKey?.privateKey
-        case .notes: return cipher.notes
-        case .customField(let idx): return cipher.fields.indices.contains(idx) ? cipher.fields[idx].value : nil
-        case .passwordHistory(let idx): return cipher.passwordHistory.indices.contains(idx) ? cipher.passwordHistory[idx].password : nil
-        }
     }
 }

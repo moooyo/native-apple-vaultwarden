@@ -61,13 +61,12 @@ struct VaultUIScreenTests {
 
         let session = try makeSession(rootDir: root)
         let store = VaultStore(session: session)
-        let sessionVM = AppSessionViewModel(store: store)
         let settingsVM = SettingsViewModel(store: store, preferences: InMemoryPreferencesStore())
         let syncVM = SyncStatusViewModel(store: store)
-        let codesVM = CodesViewModel(session: session)
+        let codesVM = CodesViewModel(store: store)
         let generatorVM = GeneratorViewModel(session: session)
         let sendVM = SendWorkspaceViewModel(session: session)
-        let detailVM = ItemDetailViewModel(session: session)
+        let detailVM = ItemDetailViewModel(store: store)
         let editVM = ItemEditViewModel(session: session, type: .login)
         let loginVM = LoginViewModel(session: session)
 
@@ -94,7 +93,7 @@ struct VaultUIScreenTests {
         _ = SettingsScreen(
             settingsModel: settingsVM,
             syncModel: syncVM,
-            sessionModel: sessionVM,
+            store: store,
             account: sampleAccount,
             folders: [],
             itemCount: 0

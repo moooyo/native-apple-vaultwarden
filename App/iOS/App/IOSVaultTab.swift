@@ -31,7 +31,6 @@ struct IOSVaultTab: View {
     let session: VaultSession
     let store: VaultStore
     let account: AccountInfo
-    let sessionModel: AppSessionViewModel
     let settingsModel: SettingsViewModel
     @Bindable var vaultListModel: VaultListViewModel
     let syncModel: SyncStatusViewModel
@@ -78,11 +77,6 @@ struct IOSVaultTab: View {
             && vaultListModel.folderFilter == nil
             && !vaultListModel.unfiledOnly
             && !vaultListModel.pinnedSummaries.isEmpty
-    }
-
-    private var filterKey: String {
-        let typePart = vaultListModel.typeFilter.map { String($0.rawValue) } ?? "all"
-        return "\(account.id)|\(store.vaultRevision)|\(vaultListModel.scope)|\(typePart)|\(vaultListModel.folderFilter ?? "nil")|\(vaultListModel.unfiledOnly)|\(vaultListModel.onlyFavorites)|\(vaultListModel.onlyWithTOTP)|\(vaultListModel.sortOrder.rawValue)"
     }
 
     private func makeCreatePresentation(type: CipherType) -> IOSEditPresentation {
@@ -132,9 +126,6 @@ struct IOSVaultTab: View {
         }
         .vaultHaptic(.mediumImpact, trigger: trashHapticTrigger)
         .vaultHaptic(.selection, trigger: chipHapticTrigger)
-        .task(id: filterKey) {
-            await vaultListModel.reload()
-        }
         .onChange(of: usesPadSplitLayout) { wasSplit, isSplit in
             if !wasSplit, isSplit {
                 if let topRoute = navigationPath.last {
@@ -186,7 +177,6 @@ struct IOSVaultTab: View {
                     detailReloadToken &+= 1
                     Task {
                         await store.refreshVaultProjections()
-                        await vaultListModel.reload()
                     }
                 },
                 onCancel: {

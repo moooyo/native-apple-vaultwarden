@@ -155,7 +155,6 @@ struct MacMainWorkspaceView: View {
                     }
                     Task {
                         await appState.store.refreshVaultProjections()
-                        await appState.vaultListModel.reload()
                         await appState.itemDetailModel.load(cipherID: savedSummary.id)
                     }
                 },
@@ -174,24 +173,8 @@ struct MacMainWorkspaceView: View {
                 await appState.applySidebarSelection(destination, accountID: account.id)
             }
         }
-        .onChange(of: appState.vaultListModel.sortOrder) { _, _ in
-            Task {
-                await appState.vaultListModel.reload()
-            }
-        }
         .onChange(of: appState.store.vaultRevision) { _, _ in
-            Task {
-                await appState.vaultListModel.reload()
-                appState.reconcileSidebarSelectionAfterVaultReload()
-            }
-        }
-        .task(id: "\(account.id)::\(appState.vaultListModel.searchQuery)") {
-            let trimmed = appState.vaultListModel.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                try? await Task.sleep(for: .milliseconds(80))
-                guard !Task.isCancelled else { return }
-            }
-            await appState.vaultListModel.reload()
+            appState.reconcileSidebarSelectionAfterVaultReload()
         }
         .task(id: account.id) {
             await appState.applySidebarSelection(appState.sidebarSelection ?? .allItems, accountID: account.id)

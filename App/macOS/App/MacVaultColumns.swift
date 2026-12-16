@@ -524,7 +524,6 @@ struct MacVaultDetailColumnView: View {
                     onPasskeyDeleted: {
                         Task {
                             await appState.store.refreshVaultProjections()
-                            await appState.vaultListModel.reload()
                         }
                     }
                 )

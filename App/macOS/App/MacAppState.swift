@@ -75,7 +75,6 @@ final class MacAppState {
     let platformBridge: MacPlatformBridge
     let sshApprovalPresenter: MacSSHApprovalPresenter
 
-    let sessionModel: AppSessionViewModel
     let loginModel: LoginViewModel
     let vaultListModel: VaultListViewModel
     let itemDetailModel: ItemDetailViewModel
@@ -129,7 +128,6 @@ final class MacAppState {
         }
 
         let bridge = MacPlatformBridge(clipboard: clipboard)
-        let sessionModel = AppSessionViewModel(store: store)
         let settingsModel = SettingsViewModel(store: store)
         let vaultListModel = VaultListViewModel(store: store)
         let syncModel = SyncStatusViewModel(store: store)
@@ -141,11 +139,10 @@ final class MacAppState {
         self.clipboard = clipboard
         self.platformBridge = bridge
         self.sshApprovalPresenter = sshPresenter
-        self.sessionModel = sessionModel
         self.loginModel = LoginViewModel(session: session)
         self.vaultListModel = vaultListModel
-        self.itemDetailModel = ItemDetailViewModel(session: session)
-        self.codesModel = CodesViewModel(session: session)
+        self.itemDetailModel = ItemDetailViewModel(store: store)
+        self.codesModel = CodesViewModel(store: store)
         self.generatorModel = GeneratorViewModel(session: session)
         self.sendModel = SendWorkspaceViewModel(session: session)
         self.syncModel = syncModel
@@ -163,8 +160,8 @@ final class MacAppState {
             self.platformBridge.copySecret(secret, lifetime: self.settingsModel.clipboardLifetime.timeInterval)
             self.showResultToast(toast)
         }
-        commandCoordinator.onOpenEditDraft = { [weak self] draft in
-            self?.beginEditing(cipher: draft)
+        commandCoordinator.onOpenEditDraft = { [weak self] draft, repromptPassword in
+            self?.beginEditing(cipher: draft, repromptPassword: repromptPassword)
         }
         commandCoordinator.onItemCloned = { [weak self] cloned in
             guard let self else { return }
@@ -176,10 +173,9 @@ final class MacAppState {
         }
         commandCoordinator.onItemsMutated = { [weak self] in
             guard let self else { return }
-            await self.vaultListModel.reload()
             self.reconcileSidebarSelectionAfterVaultReload()
             if let activeID = self.itemDetailModel.cipherID,
-               !self.store.allSummaries.contains(where: { $0.id == activeID }) {
+               self.store.summary(for: activeID) == nil {
                 self.itemDetailModel.clear()
             }
         }
@@ -187,7 +183,7 @@ final class MacAppState {
         sshPresenter.localeProvider = { [weak self] in self?.localeOverride }
         bridge.localeProvider = { [weak self] in self?.localeOverride }
         bridge.contentGenerationProvider = { [weak self] in
-            self?.sessionModel.contentGeneration ?? UUID()
+            self?.store.contentGeneration ?? UUID()
         }
 
         self.activeObserver = NotificationCenter.default.addObserver(
@@ -230,8 +226,8 @@ final class MacAppState {
         hasStarted = true
 
         activityAdapter.start()
-        await sessionModel.start()
-        if let active = sessionModel.activeAccount {
+        await store.bootstrap()
+        if let active = store.activeAccount {
             await settingsModel.loadStatus(for: active)
         } else {
             await settingsModel.loadFromCore()
@@ -291,19 +287,19 @@ final class MacAppState {
     }
 
     func handlePhaseChanged() async {
-        switch sessionModel.phase {
+        switch store.phase {
         case .unlocked(let account):
             if lastActiveAccountID != nil && lastActiveAccountID != account.id {
                 sidebarSelection = .allItems
             }
             lastActiveAccountID = account.id
             globalHotKeyManager.registerLockVaultHotKey { [weak self] in
-                guard let self, self.sessionModel.phase.isUnlocked else { return }
+                guard let self, self.store.phase.isUnlocked else { return }
                 self.lockVault()
             }
             await settingsModel.loadStatus(for: account)
             _ = await syncModel.drainAutoFillHandoffs()
-            guard case .unlocked(let current) = sessionModel.phase,
+            guard case .unlocked(let current) = store.phase,
                   current.id == account.id else {
                 return
             }
@@ -327,7 +323,7 @@ final class MacAppState {
 
         case .signedOut, .loading:
             inboxWatcher.stop()
-            if case .signedOut = sessionModel.phase {
+            if case .signedOut = store.phase {
                 lastActiveAccountID = nil
                 sidebarSelection = .allItems
             }
@@ -338,10 +334,9 @@ final class MacAppState {
     }
 
     private func drainAutoFillHandoffsOnForeground() async {
-        guard case .unlocked = sessionModel.phase else { return }
+        guard case .unlocked = store.phase else { return }
         let drained = await syncModel.drainAutoFillHandoffs()
         guard drained > 0 else { return }
-        await vaultListModel.reload()
         showResultToast(localized("Uploaded \(drained) AutoFill item(s) to Vaultwarden."))
     }
 
@@ -349,6 +344,7 @@ final class MacAppState {
         _ destination: MacSidebarDestination,
         accountID: String
     ) async {
+        _ = accountID
         vaultListModel.typeFilter = nil
         vaultListModel.folderFilter = nil
         vaultListModel.unfiledOnly = false
@@ -359,40 +355,33 @@ final class MacAppState {
         switch destination {
         case .allItems:
             vaultListModel.scope = .active
-            await vaultListModel.reload()
 
         case .favorites:
             vaultListModel.scope = .active
             vaultListModel.onlyFavorites = true
-            await vaultListModel.reload()
 
         case .type(let cipherType):
             vaultListModel.scope = .active
             vaultListModel.typeFilter = cipherType
-            await vaultListModel.reload()
 
         case .folder(let folderID):
             vaultListModel.scope = .active
             vaultListModel.folderFilter = folderID
-            await vaultListModel.reload()
 
         case .unfiled:
             vaultListModel.scope = .active
             vaultListModel.unfiledOnly = true
-            await vaultListModel.reload()
 
         case .archive:
             vaultListModel.scope = .archived
-            await vaultListModel.reload()
 
         case .trash:
             vaultListModel.scope = .trashed
-            await vaultListModel.reload()
 
         case .codes:
             vaultListModel.selectedCipherID = nil
             vaultListModel.exitMultiSelectMode()
-            await codesModel.load(accountID: accountID)
+            await codesModel.load()
 
         case .send:
             vaultListModel.selectedCipherID = nil
@@ -414,7 +403,7 @@ final class MacAppState {
     // MARK: - Command Actions (§7.13)
 
     func beginCreatingNewItem() {
-        guard case .unlocked = sessionModel.phase else { return }
+        guard case .unlocked = store.phase else { return }
         var type: CipherType = .login
         var folderID: String?
         var favorite = false
@@ -476,7 +465,6 @@ final class MacAppState {
                 if sidebarSelection == .archive || sidebarSelection == .favorites {
                     sidebarSelection = .allItems
                 }
-                await vaultListModel.reload()
                 vaultListModel.selectedCipherID = cloned.id
                 vaultListModel.selectedCipherIDs = [cloned.id]
                 showResultToast(localized("Cloned item"))
@@ -492,7 +480,7 @@ final class MacAppState {
     }
 
     func navigateToCipher(id cipherID: String) {
-        guard case .unlocked = sessionModel.phase else { return }
+        guard case .unlocked = store.phase else { return }
         vaultListModel.searchQuery = ""
         isSearchPresented = false
         vaultListModel.exitMultiSelectMode()
@@ -500,15 +488,10 @@ final class MacAppState {
         vaultListModel.resetFilters(keepingScope: false)
         vaultListModel.selectedCipherID = cipherID
         vaultListModel.selectedCipherIDs = [cipherID]
-        Task {
-            await vaultListModel.reload()
-            vaultListModel.selectedCipherID = cipherID
-            vaultListModel.selectedCipherIDs = [cipherID]
-        }
     }
 
     func focusSearch() {
-        guard case .unlocked = sessionModel.phase else { return }
+        guard case .unlocked = store.phase else { return }
         if sidebarSelection?.isWorkspaceOnly == true {
             sidebarSelection = .allItems
             Task { @MainActor [weak self] in
@@ -554,7 +537,7 @@ final class MacAppState {
     }
 
     func toggleSelectedFavorite() {
-        guard case .unlocked = sessionModel.phase,
+        guard case .unlocked = store.phase,
               let cipherID = vaultListModel.selectedCipherID else { return }
         Task {
             do {
@@ -569,12 +552,12 @@ final class MacAppState {
         NSApp.keyWindow?.makeFirstResponder(nil)
         clipboard.clearIfOwned()
         Task {
-            await sessionModel.lock()
+            await store.lock()
         }
     }
 
     func triggerSync() {
-        guard case .unlocked = sessionModel.phase else { return }
+        guard case .unlocked = store.phase else { return }
         Task {
             do {
                 _ = try await syncModel.sync(forceFullSync: false)
@@ -586,7 +569,7 @@ final class MacAppState {
     }
 
     func copySelectedUsername() {
-        guard case .unlocked = sessionModel.phase,
+        guard case .unlocked = store.phase,
               let summary = selectedSummary,
               let username = summary.subtitle,
               !username.isEmpty else { return }
@@ -598,7 +581,7 @@ final class MacAppState {
     }
 
     func copySelectedPassword() {
-        guard case .unlocked = sessionModel.phase,
+        guard case .unlocked = store.phase,
               let cipherID = vaultListModel.selectedCipherID else { return }
         copySecretWithRepromptSupport(
             cipherID: cipherID,
@@ -625,20 +608,7 @@ final class MacAppState {
         Task {
             do {
                 let detail = try await session.cipherDetail(id: cipherID)
-                let secret: String? = switch field {
-                case .password: detail.login?.password
-                case .totp: detail.login?.totp
-                case .cardNumber: detail.card?.number
-                case .cardCode: detail.card?.code
-                case .identitySSN: detail.identity?.ssn
-                case .identityPassportNumber: detail.identity?.passportNumber
-                case .identityLicenseNumber: detail.identity?.licenseNumber
-                case .sshPrivateKey: detail.sshKey?.privateKey
-                case .notes: detail.notes
-                case .customField(let idx): detail.fields.indices.contains(idx) ? detail.fields[idx].value : nil
-                case .passwordHistory(let idx): detail.passwordHistory.indices.contains(idx) ? detail.passwordHistory[idx].password : nil
-                }
-                if let secret, !secret.isEmpty {
+                if let secret = field.extract(from: detail), !secret.isEmpty {
                     platformBridge.copySecret(secret, lifetime: settingsModel.clipboardLifetime.timeInterval)
                     await session.recordItemUse(id: cipherID)
                     showResultToast(toastMessage)
@@ -650,7 +620,7 @@ final class MacAppState {
     }
 
     func copySelectedTOTP() {
-        guard case .unlocked = sessionModel.phase,
+        guard case .unlocked = store.phase,
               let cipherID = vaultListModel.selectedCipherID else { return }
         Task {
             if let snapshot = try? await session.totpCode(cipherID: cipherID, at: Date()) {
@@ -662,7 +632,7 @@ final class MacAppState {
     }
 
     func trashSelectedItem() {
-        guard case .unlocked = sessionModel.phase,
+        guard case .unlocked = store.phase,
               let cipherID = vaultListModel.selectedCipherID else { return }
         Task {
             do {
@@ -675,7 +645,7 @@ final class MacAppState {
     }
 
     func archiveSelectedItem() {
-        guard case .unlocked = sessionModel.phase,
+        guard case .unlocked = store.phase,
               let cipherID = vaultListModel.selectedCipherID else { return }
         let isArchived = selectedSummary?.isArchived == true
         Task {

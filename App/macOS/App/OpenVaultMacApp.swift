@@ -159,21 +159,21 @@ private struct OpenVaultCommands: Commands {
                 appState.beginCreatingNewItem()
             }
             .keyboardShortcut("n", modifiers: .command)
-            .disabled(!appState.sessionModel.phase.isUnlocked)
+            .disabled(!appState.store.phase.isUnlocked)
 
             Button("New Folder") {
                 revealMainWindow()
                 appState.commandCoordinator.beginCreateFolder()
             }
             .keyboardShortcut("n", modifiers: [.shift, .command])
-            .disabled(!appState.sessionModel.phase.isUnlocked)
+            .disabled(!appState.store.phase.isUnlocked)
 
             Button("New Send") {
                 revealMainWindow()
                 appState.sidebarSelection = .send
                 appState.createSendTrigger &+= 1
             }
-            .disabled(!appState.sessionModel.phase.isUnlocked)
+            .disabled(!appState.store.phase.isUnlocked)
         }
 
         CommandMenu("Vault") {
@@ -181,26 +181,26 @@ private struct OpenVaultCommands: Commands {
                 appState.triggerSync()
             }
             .keyboardShortcut("r", modifiers: .command)
-            .disabled(!appState.sessionModel.phase.isUnlocked)
+            .disabled(!appState.store.phase.isUnlocked)
 
             Button("Search Vault") {
                 revealMainWindow()
                 appState.focusSearch()
             }
             .keyboardShortcut("k", modifiers: .command)
-            .disabled(!appState.sessionModel.phase.isUnlocked)
+            .disabled(!appState.store.phase.isUnlocked)
 
             Button("Sync Status") {
                 revealMainWindow()
                 appState.sidebarSelection = .sync
             }
-            .disabled(!appState.sessionModel.phase.isUnlocked)
+            .disabled(!appState.store.phase.isUnlocked)
 
             Divider()
 
             let selected = appState.selectedSummary
             let isTrashSelection = appState.sidebarSelection == .trash || selected?.isTrashed == true
-            let hasActiveSelection = appState.sessionModel.phase.isUnlocked && selected != nil && !isTrashSelection
+            let hasActiveSelection = appState.store.phase.isUnlocked && selected != nil && !isTrashSelection
 
             Button("Edit") {
                 revealMainWindow()
@@ -219,7 +219,7 @@ private struct OpenVaultCommands: Commands {
                 appState.infoCommandTrigger &+= 1
             }
             .keyboardShortcut("i", modifiers: .command)
-            .disabled(!appState.sessionModel.phase.isUnlocked || appState.vaultListModel.selectedCipherID == nil)
+            .disabled(!appState.store.phase.isUnlocked || appState.vaultListModel.selectedCipherID == nil)
 
             Divider()
 
@@ -242,11 +242,11 @@ private struct OpenVaultCommands: Commands {
             .disabled(!hasActiveSelection || selected?.hasTOTP != true)
 
             Button("Generate & Copy Password") {
-                guard case .unlocked(let account) = appState.sessionModel.phase else { return }
+                guard case .unlocked(let account) = appState.store.phase else { return }
                 appState.generateAndCopyPassword(accountID: account.id, showToast: true)
             }
             .keyboardShortcut("g", modifiers: [.option, .command])
-            .disabled(!appState.sessionModel.phase.isUnlocked)
+            .disabled(!appState.store.phase.isUnlocked)
 
             Divider()
 
@@ -266,7 +266,7 @@ private struct OpenVaultCommands: Commands {
                 appState.lockVault()
             }
             .keyboardShortcut("l", modifiers: .command)
-            .disabled(!appState.sessionModel.phase.isUnlocked)
+            .disabled(!appState.store.phase.isUnlocked)
         }
     }
 }
@@ -287,7 +287,7 @@ private struct MacRootSceneView: View {
     @State private var animateWorkspaceEntrance: Bool = true
 
     private var activePhase: SessionPhase {
-        displayedPhase ?? appState.sessionModel.phase
+        displayedPhase ?? appState.store.phase
     }
 
     private var windowChromeMode: MacRootWindowChromeMode {
@@ -317,7 +317,7 @@ private struct MacRootSceneView: View {
                     viewModel: appState.loginModel,
                     onAuthenticated: {
                         Task {
-                            await appState.sessionModel.refreshAccounts()
+                            await appState.store.refreshAll()
                         }
                     }
                 )
@@ -354,7 +354,7 @@ private struct MacRootSceneView: View {
                     showsFrostedBackdrop: false,
                     onSignOut: {
                         Task {
-                            await appState.sessionModel.signOut(accountID: account.id)
+                            await appState.store.signOut(accountID: account.id)
                         }
                     }
                 )
@@ -413,13 +413,13 @@ private struct MacRootSceneView: View {
         )
         .onAppear {
             if displayedPhase == nil {
-                displayedPhase = appState.sessionModel.phase
+                displayedPhase = appState.store.phase
             }
         }
-        .onChange(of: appState.sessionModel.contentGeneration) { _, _ in
+        .onChange(of: appState.store.contentGeneration) { _, _ in
             appState.handleContentGenerationChanged()
         }
-        .onChange(of: appState.sessionModel.phase) { oldPhase, newPhase in
+        .onChange(of: appState.store.phase) { oldPhase, newPhase in
             // Metadata-only refresh (e.g. `lastSyncedAt` updated on sync) for the same unlocked
             // account must not tear down the workspace or re-run `handlePhaseChanged()`.
             if case (.unlocked(let oldAccount), .unlocked(let newAccount)) = (oldPhase, newPhase),
@@ -449,7 +449,7 @@ private struct MacRootSceneView: View {
                         try? await Task.sleep(for: VaultMotion.unlockExitDelay)
                         guard !Task.isCancelled else { return }
                         withAnimation(VaultMotion.macFrost(isLocked: false, reduceMotion: reduceMotion)) {
-                            displayedPhase = appState.sessionModel.phase
+                            displayedPhase = appState.store.phase
                         }
                     }
                 }
@@ -688,11 +688,11 @@ private struct MacSettingsHostView: View {
 
     var body: some View {
         Group {
-            if let account = appState.sessionModel.activeAccount {
+            if let account = appState.store.activeAccount {
                 SettingsScreen(
                     settingsModel: appState.settingsModel,
                     syncModel: appState.syncModel,
-                    sessionModel: appState.sessionModel,
+                    store: appState.store,
                     account: account,
                     folders: appState.vaultListModel.folders,
                     itemCount: appState.vaultListModel.activeCount,
@@ -738,7 +738,7 @@ private struct MacSettingsHostView: View {
                                 onAuthenticated: {
                                     appState.isPresentingAddAccountSheet = false
                                     Task {
-                                        await appState.sessionModel.refreshAccounts()
+                                        await appState.store.refreshAll()
                                     }
                                 }
                             )

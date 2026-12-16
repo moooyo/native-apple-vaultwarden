@@ -25,19 +25,11 @@ public enum ClipboardLifetime: Int, Codable, Sendable, Equatable, Hashable, Case
 
 public extension AutoLockPolicy {
     var minutesValue: Int {
-        switch self {
-        case .immediately: return 0
-        case .minutes(let m), .onSystemIdle(let m): return max(1, m)
-        case .onSleep, .onScreenLock, .onRestart, .never: return 0
-        }
+        CorePolicySnapshot.minutes(for: self)
     }
 
     init(minutes: Int) {
-        if minutes <= 0 {
-            self = .never
-        } else {
-            self = .minutes(minutes)
-        }
+        self = minutes <= 0 ? .never : .minutes(minutes)
     }
 }
 
@@ -86,7 +78,8 @@ public enum AutoLockSystemEvent: Sendable, Equatable, Hashable {
     case restart
 }
 
-/// Application preferences, security/AutoFill/SSH toggles backed directly by `VaultStore` & `VaultSession`.
+/// Application preferences and security/AutoFill/SSH toggles backed directly by `VaultStore.policy`
+/// (zero duplicated core policy state) plus device-local UI preferences.
 @MainActor
 @Observable
 public final class SettingsViewModel {
@@ -101,33 +94,54 @@ public final class SettingsViewModel {
     public var session: VaultSession { store.session }
     public let homelab: HomelabNetworkViewModel
 
+    // Core policy properties projected directly from `store.policy` (single source of truth).
     public var autoLockPolicy: AutoLockPolicy {
-        didSet {
-            guard oldValue != autoLockPolicy, !isApplyingPolicy else { return }
-            persistCorePatch(CorePolicyPatch(autoLockPolicy: autoLockPolicy))
+        get { store.policy.autoLockPolicy }
+        set {
+            guard newValue != store.policy.autoLockPolicy else { return }
+            applyAndPersistCorePatch(CorePolicyPatch(autoLockPolicy: newValue))
         }
     }
 
+    public var clipboardLifetime: ClipboardLifetime {
+        get { ClipboardLifetime(seconds: store.policy.clipboardClearSeconds) }
+        set {
+            guard newValue.rawValue != store.policy.clipboardClearSeconds else { return }
+            preferences.set(newValue.rawValue, forKey: OpenVaultConstants.Preference.clipboardTimeout)
+            applyAndPersistCorePatch(CorePolicyPatch(clipboardClearSeconds: newValue.rawValue))
+        }
+    }
+
+    public var lockOnSleepOrScreenLock: Bool {
+        get { store.policy.lockOnSleep || store.policy.lockOnScreenLock }
+        set {
+            guard newValue != lockOnSleepOrScreenLock else { return }
+            applyAndPersistCorePatch(CorePolicyPatch(lockOnSleep: newValue, lockOnScreenLock: newValue))
+        }
+    }
+
+    public var sshApprovalPolicy: SSHApprovalPolicyPreference {
+        get { store.policy.sshApprovalPolicy }
+        set {
+            guard newValue != store.policy.sshApprovalPolicy else { return }
+            applyAndPersistCorePatch(CorePolicyPatch(sshApprovalPolicy: newValue))
+        }
+    }
+
+    public var appearance: AppAppearance {
+        get { AppAppearance(coreMode: store.policy.appearanceMode) }
+        set {
+            guard newValue.coreMode != store.policy.appearanceMode else { return }
+            applyAndPersistCorePatch(CorePolicyPatch(appearanceMode: newValue.coreMode))
+        }
+    }
+
+    // Device-local UI preferences persisted via `PreferencesStoring`.
     public var timeoutAction: TimeoutAction {
         didSet {
             if oldValue != timeoutAction {
                 preferences.set(timeoutAction.rawValue, forKey: Self.timeoutActionKey)
             }
-        }
-    }
-
-    public var clipboardLifetime: ClipboardLifetime {
-        didSet {
-            guard oldValue != clipboardLifetime, !isApplyingPolicy else { return }
-            preferences.set(clipboardLifetime.rawValue, forKey: OpenVaultConstants.Preference.clipboardTimeout)
-            persistCorePatch(CorePolicyPatch(clipboardClearSeconds: clipboardLifetime.rawValue))
-        }
-    }
-
-    public var lockOnSleepOrScreenLock: Bool {
-        didSet {
-            guard oldValue != lockOnSleepOrScreenLock, !isApplyingPolicy else { return }
-            persistCorePatch(CorePolicyPatch(lockOnSleep: lockOnSleepOrScreenLock, lockOnScreenLock: lockOnSleepOrScreenLock))
         }
     }
 
@@ -146,20 +160,6 @@ public final class SettingsViewModel {
                 preferences.set(autoFillConditionalPasskeyUpgrade, forKey: Self.conditionalPasskeyUpgradeKey)
                 publishAutoFillProviderPolicy()
             }
-        }
-    }
-
-    public var sshApprovalPolicy: SSHApprovalPolicyPreference {
-        didSet {
-            guard oldValue != sshApprovalPolicy, !isApplyingPolicy else { return }
-            persistCorePatch(CorePolicyPatch(sshApprovalPolicy: sshApprovalPolicy))
-        }
-    }
-
-    public var appearance: AppAppearance {
-        didSet {
-            guard oldValue != appearance, !isApplyingPolicy else { return }
-            persistCorePatch(CorePolicyPatch(appearanceMode: appearance.coreMode))
         }
     }
 
@@ -231,7 +231,6 @@ public final class SettingsViewModel {
     public var errorMessage: String?
 
     @ObservationIgnored private let preferences: any PreferencesStoring
-    @ObservationIgnored private var isApplyingPolicy = false
     @ObservationIgnored private var providerPolicyRevision: UInt64 = 0
 
     public init(
@@ -244,21 +243,15 @@ public final class SettingsViewModel {
         self.homelab.identityURL = preferences.string(forKey: OpenVaultConstants.Preference.customIdentityURL) ?? ""
         self.homelab.apiURL = preferences.string(forKey: OpenVaultConstants.Preference.customAPIURL) ?? ""
 
-        let p = store.policy
-        self.autoLockPolicy = p.autoLockPolicy
         self.timeoutAction = preferences.string(forKey: Self.timeoutActionKey).flatMap(TimeoutAction.init(rawValue:)) ?? .lock
-        self.clipboardLifetime = ClipboardLifetime(seconds: p.clipboardClearSeconds)
-        self.lockOnSleepOrScreenLock = p.lockOnSleep || p.lockOnScreenLock
         self.copyCodeAfterFill = preferences.object(forKey: Self.copyCodeAfterFillKey) as? Bool ?? true
         self.autoFillConditionalPasskeyUpgrade = preferences.object(forKey: Self.conditionalPasskeyUpgradeKey) as? Bool ?? true
-        self.sshApprovalPolicy = p.sshApprovalPolicy
-        self.appearance = AppAppearance(coreMode: p.appearanceMode)
         self.language = preferences.string(forKey: Self.languageKey).flatMap(AppLanguage.init(rawValue:)) ?? .system
         self.showUsernamesInList = preferences.object(forKey: Self.showUsernamesInListKey) as? Bool ?? true
         self.showInMenuBar = preferences.object(forKey: Self.showInMenuBarKey) as? Bool ?? true
 
         publishAutoFillProviderPolicy()
-        preferences.set(self.clipboardLifetime.rawValue, forKey: OpenVaultConstants.Preference.clipboardTimeout)
+        preferences.set(clipboardLifetime.rawValue, forKey: OpenVaultConstants.Preference.clipboardTimeout)
     }
 
     public func loadFromCore() async {
@@ -287,13 +280,18 @@ public final class SettingsViewModel {
     }
 
     public func applyCorePolicy(_ policy: CorePolicySnapshot) {
-        isApplyingPolicy = true
-        defer { isApplyingPolicy = false }
-        autoLockPolicy = policy.autoLockPolicy
-        clipboardLifetime = ClipboardLifetime(seconds: policy.clipboardClearSeconds)
-        lockOnSleepOrScreenLock = policy.lockOnSleep || policy.lockOnScreenLock
-        sshApprovalPolicy = policy.sshApprovalPolicy
-        appearance = AppAppearance(coreMode: policy.appearanceMode)
+        store.applyOptimisticPolicyPatch(
+            CorePolicyPatch(
+                autoLockPolicy: policy.autoLockPolicy,
+                lockOnSleep: policy.lockOnSleep,
+                lockOnScreenLock: policy.lockOnScreenLock,
+                clipboardClearSeconds: policy.clipboardClearSeconds,
+                appearanceMode: policy.appearanceMode,
+                syncIntervalSeconds: policy.syncIntervalSeconds,
+                sshAgentEnabled: policy.sshAgentEnabled,
+                sshApprovalPolicy: policy.sshApprovalPolicy
+            )
+        )
         preferences.set(clipboardLifetime.rawValue, forKey: OpenVaultConstants.Preference.clipboardTimeout)
         publishAutoFillProviderPolicy()
     }
@@ -365,7 +363,8 @@ public final class SettingsViewModel {
         }
     }
 
-    private func persistCorePatch(_ patch: CorePolicyPatch) {
+    private func applyAndPersistCorePatch(_ patch: CorePolicyPatch) {
+        store.applyOptimisticPolicyPatch(patch)
         Task { [weak self] in
             guard let self else { return }
             _ = try? await self.session.updatePolicy(patch)

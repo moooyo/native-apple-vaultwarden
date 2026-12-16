@@ -50,7 +50,7 @@ public struct CodesScreen: View {
             } else if let error = viewModel.errorMessage, entries.isEmpty {
                 VStack(spacing: VaultTokens.Spacing.lg) {
                     ErrorBannerView(message: error) {
-                        Task { await viewModel.load(accountID: accountID, at: Date()) }
+                        Task { await viewModel.load(at: Date()) }
                     }
                     .frame(maxWidth: 440)
                 }
@@ -97,7 +97,7 @@ public struct CodesScreen: View {
             copiedDetailCode = false
         }
         .task(id: accountID) {
-            await viewModel.load(accountID: accountID, at: Date())
+            await viewModel.load(at: Date())
             if selectedEntryID == nil {
                 selectedEntryID = viewModel.entries.first?.id
             }
@@ -110,7 +110,7 @@ public struct CodesScreen: View {
                 try? await Task.sleep(for: .seconds(waitSeconds))
                 guard !Task.isCancelled else { break }
                 guard !viewModel.entries.isEmpty else { continue }
-                await viewModel.tick(accountID: accountID, at: Date())
+                await viewModel.tick(at: Date())
             }
         }
     }
@@ -133,7 +133,7 @@ public struct CodesScreen: View {
             if let error = viewModel.errorMessage {
                 Section {
                     ErrorBannerView(message: error) {
-                        Task { await viewModel.load(accountID: accountID, at: Date()) }
+                        Task { await viewModel.load(at: Date()) }
                     }
                 }
             }
@@ -241,7 +241,7 @@ public struct CodesScreen: View {
             VStack(spacing: VaultTokens.Spacing.md) {
                 if let error = viewModel.errorMessage {
                     ErrorBannerView(message: error) {
-                        Task { await viewModel.load(accountID: accountID, at: Date()) }
+                        Task { await viewModel.load(at: Date()) }
                     }
                 }
 
@@ -267,7 +267,7 @@ public struct CodesScreen: View {
         return VStack(spacing: 0) {
             if let error = viewModel.errorMessage {
                 ErrorBannerView(message: error) {
-                    Task { await viewModel.load(accountID: accountID, at: Date()) }
+                    Task { await viewModel.load(at: Date()) }
                 }
                 .padding(.horizontal, VaultTokens.Spacing.lg)
                 .padding(.vertical, VaultTokens.Spacing.sm)

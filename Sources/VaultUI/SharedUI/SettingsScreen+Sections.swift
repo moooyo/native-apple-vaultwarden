@@ -160,7 +160,7 @@ extension SettingsScreen {
 
     @ViewBuilder
     var accountsSwitcherSection: some View {
-        let accounts = sessionModel.accounts
+        let accounts = store.accounts
         if !accounts.isEmpty || onAddAccount != nil {
             Section {
                 ForEach(accounts) { candidate in
@@ -208,7 +208,7 @@ extension SettingsScreen {
                             isSwitchingAccount = true
                             Task {
                                 defer { isSwitchingAccount = false }
-                                await sessionModel.switchAccount(to: candidate.id)
+                                await store.switchAccount(to: candidate.id)
                             }
                         } label: {
                             rowContent
@@ -345,9 +345,7 @@ extension SettingsScreen {
                     get: { settingsModel.biometricEnabled },
                     set: { enabled in
                         Task {
-                            if (try? await settingsModel.setBiometricEnabled(enabled)) != nil {
-                                await sessionModel.refresh()
-                            }
+                            _ = try? await settingsModel.setBiometricEnabled(enabled)
                         }
                     }
                 )
@@ -668,7 +666,7 @@ extension SettingsScreen {
                     onLockVault()
                 } else {
                     Task {
-                        await sessionModel.lock()
+                        await store.lock()
                     }
                 }
             } label: {

@@ -59,7 +59,7 @@ struct IOSFolderDetailView: View {
             if let error = folderModel.errorMessage {
                 Section {
                     ErrorBannerView(message: error) {
-                        Task { await loadFolderItems() }
+                        Task { await folderModel.reload() }
                     }
                 }
             }
@@ -172,20 +172,11 @@ struct IOSFolderDetailView: View {
                 .accessibilityLabel("New Item")
             }
         }
-        .task(id: "\(account.id)::\(folderID)::\(store.vaultRevision)") {
-            await loadFolderItems()
-        }
-        .onChange(of: vaultListModel.sortOrder) { _, newSortOrder in
+        .onChange(of: vaultListModel.sortOrder, initial: true) { _, newSortOrder in
             folderModel.sortOrder = newSortOrder
-            Task { await loadFolderItems() }
+            folderModel.scope = .active
+            folderModel.folderFilter = folderID
         }
-    }
-
-    private func loadFolderItems() async {
-        folderModel.sortOrder = vaultListModel.sortOrder
-        folderModel.scope = .active
-        folderModel.folderFilter = folderID
-        await folderModel.reload()
     }
 }
 
@@ -591,10 +582,7 @@ struct IOSHiddenItemsView: View {
     }
 
     private func reloadHiddenLists() async {
-        await viewModel.reload()
-        if includeArchivedSection {
-            await archivedViewModel.reload()
-        }
+        await store.refreshVaultProjections()
     }
 
     private func showToast(_ message: String) {
