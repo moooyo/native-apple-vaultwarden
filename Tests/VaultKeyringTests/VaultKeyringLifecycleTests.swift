@@ -223,112 +223,15 @@ struct VaultKeyringLifecycleTests {
         }
     }
 
-    // MARK: - RSA Organization Key Unwrap & Organization Encryption
+    // MARK: - Per-Item Cipher Key Wrap / Unwrap
 
-    @Test("RSA OAEP-SHA1 and OAEP-SHA256 organization key unwrap and org cipher decrypt")
-    func rsaOrgKeyUnwrapAndDecrypt() async throws {
+    @Test("Per-item cipher key wrap/unwrap round-trip for personal scope")
+    func perItemCipherKeyWrapUnwrap() async throws {
         let keyring = VaultKeyring()
         let userKey = try SymmetricCryptoKey.random()
         defer { userKey.erase() }
 
-        let rsaPair = try RSACrypto.generateKeyPair()
-        let protectedPrivateKey = try Self.encryptPrivateKey(rsaPair, using: userKey)
-
-        let orgKey1 = try SymmetricCryptoKey.random()
-        let orgKey2 = try SymmetricCryptoKey.random()
-        defer {
-            orgKey1.erase()
-            orgKey2.erase()
-        }
-
-        let rawOrg1 = try orgKey1.withLiveCombinedBytes { Data($0) }
-        let rawOrg2 = try orgKey2.withLiveCombinedBytes { Data($0) }
-        let encOrg1 = try RSACrypto.encrypt(rawOrg1, publicKeySPKI: rsaPair.publicKeySPKI, type: .rsa2048_OaepSha1_B64)
-        let encOrg2 = try RSACrypto.encrypt(rawOrg2, publicKeySPKI: rsaPair.publicKeySPKI, type: .rsa2048_OaepSha256_B64)
-
-        // Unlock without private key first -> decryptRSA & installOrganizationKeys without private key fail.
-        try await keyring.unlock(accountID: "acct-org", userKey: userKey)
-        await #expect(throws: VaultKeyringError.privateKeyUnavailable) {
-            _ = try await keyring.decryptRSA(encOrg1, accountID: "acct-org")
-        }
-        await #expect(throws: VaultKeyringError.privateKeyUnavailable) {
-            try await keyring.installOrganizationKeys(
-                accountID: "acct-org",
-                protectedOrgKeys: ["org-1": encOrg1]
-            )
-        }
-
-        // Install private key + org-1 (OAEP-SHA1) and org-2 (OAEP-SHA256).
-        try await keyring.installOrganizationKeys(
-            accountID: "acct-org",
-            protectedPrivateKey: protectedPrivateKey,
-            protectedOrgKeys: ["org-1": encOrg1, "org-2": encOrg2]
-        )
-
-        // Direct decryptRSA works for both SHA1 and SHA256 OAEP.
-        #expect(try await keyring.decryptRSA(encOrg1, accountID: "acct-org") == rawOrg1)
-        #expect(try await keyring.decryptRSA(encOrg2, accountID: "acct-org") == rawOrg2)
-
-        // Encrypt with org-1 and org-2 keys, verify isolation from userKey and between orgs.
-        let org1Ciphertext = try await keyring.encryptString(
-            "shared-org-1-secret",
-            accountID: "acct-org",
-            organizationID: "org-1"
-        )
-        let org2Ciphertext = try await keyring.encryptString(
-            "shared-org-2-secret",
-            accountID: "acct-org",
-            organizationID: "org-2"
-        )
-
-        #expect(try SymmetricCrypto.decryptString(org1Ciphertext, using: orgKey1) == "shared-org-1-secret")
-        #expect(try await keyring.decryptString(org1Ciphertext, accountID: "acct-org", organizationID: "org-1") == "shared-org-1-secret")
-        #expect(try await keyring.decryptString(org2Ciphertext, accountID: "acct-org", organizationID: "org-2") == "shared-org-2-secret")
-
-        await #expect(throws: VaultKeyringError.decryptionFailed) {
-            _ = try await keyring.decryptString(org1Ciphertext, accountID: "acct-org", organizationID: "org-2")
-        }
-        await #expect(throws: VaultKeyringError.organizationKeyUnavailable("org-missing")) {
-            _ = try await keyring.decryptString(org1Ciphertext, accountID: "acct-org", organizationID: "org-missing")
-        }
-
-        // Replacing existing org keys revokes org-2 while retaining org-1.
-        try await keyring.installOrganizationKeys(
-            accountID: "acct-org",
-            protectedOrgKeys: ["org-1": encOrg1],
-            replaceExisting: true
-        )
-        #expect(try await keyring.decryptString(org1Ciphertext, accountID: "acct-org", organizationID: "org-1") == "shared-org-1-secret")
-        await #expect(throws: VaultKeyringError.organizationKeyUnavailable("org-2")) {
-            _ = try await keyring.decryptString(org2Ciphertext, accountID: "acct-org", organizationID: "org-2")
-        }
-    }
-
-    // MARK: - Per-Item Cipher Key Wrap / Unwrap
-
-    @Test("Per-item cipher key wrap/unwrap round-trip for personal and organization scopes")
-    func perItemCipherKeyWrapUnwrap() async throws {
-        let keyring = VaultKeyring()
-        let userKey = try SymmetricCryptoKey.random()
-        let rsaPair = try RSACrypto.generateKeyPair()
-        let orgKey = try SymmetricCryptoKey.random()
-        defer {
-            userKey.erase()
-            orgKey.erase()
-        }
-
-        let protectedPriv = try Self.encryptPrivateKey(rsaPair, using: userKey)
-        let encOrgKey = try RSACrypto.encrypt(
-            try orgKey.withLiveCombinedBytes { Data($0) },
-            publicKeySPKI: rsaPair.publicKeySPKI,
-            type: .rsa2048_OaepSha256_B64
-        )
-        try await keyring.unlock(
-            accountID: "acct-1",
-            userKey: userKey,
-            protectedPrivateKey: protectedPriv,
-            protectedOrgKeys: ["org-a": encOrgKey]
-        )
+        try await keyring.unlock(accountID: "acct-1", userKey: userKey)
 
         // Personal per-item key
         let personalItemKey = try SymmetricCryptoKey.random()
@@ -346,19 +249,6 @@ struct VaultKeyringLifecycleTests {
         #expect(try await keyring.decryptString(encrypted, accountID: "acct-1", cipherKey: personalItemKey) == "per-item-secret")
         await #expect(throws: VaultKeyringError.decryptionFailed) {
             _ = try await keyring.decryptString(encrypted, accountID: "acct-1")
-        }
-
-        // Organization per-item key
-        let orgItemKey = try SymmetricCryptoKey.random()
-        defer { orgItemKey.erase() }
-        let wrappedOrg = try await keyring.wrapCipherKey(orgItemKey, accountID: "acct-1", organizationID: "org-a")
-        let unwrappedOrg = try await keyring.unwrapCipherKey(wrappedOrg, accountID: "acct-1", organizationID: "org-a")
-        defer { unwrappedOrg.erase() }
-        #expect(unwrappedOrg == orgItemKey)
-
-        // Unwrapping org-wrapped cipher key with userKey must fail.
-        await #expect(throws: VaultKeyringError.decryptionFailed) {
-            _ = try await keyring.unwrapCipherKey(wrappedOrg, accountID: "acct-1")
         }
 
         // Wrapping an erased cipher key or wrapping with an erased wrapping key must fail.

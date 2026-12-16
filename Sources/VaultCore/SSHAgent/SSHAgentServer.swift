@@ -8,7 +8,6 @@ import VaultAutoFillEngine
 /// Configuration for `SSHAgentServer`.
 public struct SSHAgentConfiguration: Sendable, Equatable {
     public let socketPath: String
-    public let compatibilitySymlinkPath: String?
     public let maxConcurrentConnections: Int
     public let maxPacketsPerConnection: Int
     public let idleTimeout: Duration
@@ -17,7 +16,6 @@ public struct SSHAgentConfiguration: Sendable, Equatable {
 
     public init(
         socketPath: String,
-        compatibilitySymlinkPath: String? = nil,
         maxConcurrentConnections: Int = 8,
         maxPacketsPerConnection: Int = 96,
         idleTimeout: Duration = .seconds(30),
@@ -25,7 +23,6 @@ public struct SSHAgentConfiguration: Sendable, Equatable {
         approvalTimeout: Duration = .seconds(60)
     ) {
         self.socketPath = socketPath
-        self.compatibilitySymlinkPath = compatibilitySymlinkPath
         self.maxConcurrentConnections = max(1, maxConcurrentConnections)
         self.maxPacketsPerConnection = max(1, maxPacketsPerConnection)
         self.idleTimeout = idleTimeout
@@ -34,7 +31,7 @@ public struct SSHAgentConfiguration: Sendable, Equatable {
     }
 }
 
-/// Headless OpenSSH Unix-domain socket agent server backed by `VaultDatabase` and `VaultKeyring`.
+/// Headless OpenSSH Unix-domain socket agent server backed by `VaultFileStore` and `VaultKeyring`.
 ///
 /// Enforces read-only OpenSSH agent semantics (`REQUEST_IDENTITIES`, `SIGN_REQUEST`,
 /// `session-bind@openssh.com`), rejects forwarded sessions, authenticates local peers,
@@ -61,7 +58,7 @@ public actor SSHAgentServer {
     public let configuration: SSHAgentConfiguration
     public let approvalCache: SSHApprovalCache
 
-    private let database: VaultDatabase
+    private let fileStore: VaultFileStore
     private let keyring: VaultKeyring
     private let prompter: any SSHApprovalPrompter
     private let accountIDProvider: @Sendable () async -> String?
@@ -80,12 +77,9 @@ public actor SSHAgentServer {
     private var listenFD: Int32 = -1
     private var acceptSource: DispatchSourceRead?
     private var boundSocketIdentity: FileIdentity?
-    private var createdSymlinkPath: String?
     private var activeConnections: [UUID: Task<Void, Never>] = [:]
     private var isStarted = false
 
-    // Per-account snapshot of `[cipherID: revisionDate]` captured when `ssh_public_identities`
-    // was last refreshed while unlocked, detecting item renames and key rotations.
     private var cachedIdentityRevisions: [String: [String: String]] = [:]
 
     // FIFO approval prompt serialization queue with cancellation support.
@@ -98,7 +92,7 @@ public actor SSHAgentServer {
 
     public init(
         configuration: SSHAgentConfiguration,
-        database: VaultDatabase,
+        fileStore: VaultFileStore,
         keyring: VaultKeyring,
         prompter: any SSHApprovalPrompter,
         approvalCache: SSHApprovalCache = SSHApprovalCache(),
@@ -107,7 +101,7 @@ public actor SSHAgentServer {
     ) {
         self.init(
             configuration: configuration,
-            database: database,
+            fileStore: fileStore,
             keyring: keyring,
             prompter: prompter,
             approvalCache: approvalCache,
@@ -119,7 +113,7 @@ public actor SSHAgentServer {
 
     init(
         configuration: SSHAgentConfiguration,
-        database: VaultDatabase,
+        fileStore: VaultFileStore,
         keyring: VaultKeyring,
         prompter: any SSHApprovalPrompter,
         approvalCache: SSHApprovalCache = SSHApprovalCache(),
@@ -128,7 +122,7 @@ public actor SSHAgentServer {
         ephemeralRelockHandler: (@Sendable (_ accountID: String) async -> Void)? = nil
     ) {
         self.configuration = configuration
-        self.database = database
+        self.fileStore = fileStore
         self.keyring = keyring
         self.prompter = prompter
         self.approvalCache = approvalCache
@@ -137,14 +131,14 @@ public actor SSHAgentServer {
         if let accountIDProvider {
             self.accountIDProvider = accountIDProvider
         } else {
-            self.accountIDProvider = { [database] in
-                try? await database.activeSession()?.accountID
+            self.accountIDProvider = { [fileStore] in
+                try? await fileStore.activeAccountID()
             }
         }
     }
 
-    /// Binds the Unix domain socket, installs any optional compatibility symlink,
-    /// subscribes `approvalCache` to `VaultKeyring.events()`, and begins accepting connections.
+    /// Binds the Unix domain socket, subscribes `approvalCache` to `VaultKeyring.events()`,
+    /// and begins accepting connections.
     public func start() async throws {
         guard !isStarted else {
             throw SSHAgentError.serverAlreadyRunning
@@ -158,25 +152,11 @@ public actor SSHAgentServer {
         let fd = try Self.createAndBindListeningSocket(at: socketPath)
         do {
             let boundIdentity = try Self.verifyBoundSocketIdentity(at: socketPath)
-            // Assign immediately so any subsequent startup failure preserves `dev:ino` verification
-            // when unlinking the newly bound socket.
             self.boundSocketIdentity = boundIdentity
-            let symlinkPath: String?
-            if let requestedSymlink = configuration.compatibilitySymlinkPath {
-                try Self.installCompatibilitySymlink(
-                    at: requestedSymlink,
-                    target: socketPath,
-                    expectedTargetIdentity: boundIdentity
-                )
-                symlinkPath = requestedSymlink
-            } else {
-                symlinkPath = nil
-            }
 
             await approvalCache.subscribe(to: keyring)
 
             self.listenFD = fd
-            self.createdSymlinkPath = symlinkPath
             self.isStarted = true
 
             let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: ioQueue)
@@ -197,7 +177,7 @@ public actor SSHAgentServer {
     }
 
     /// Stops accepting connections, cancels and awaits all active client handlers,
-    /// stops lock-event observation, clears cached approvals, and unlinks owned socket/symlink files.
+    /// stops lock-event observation, clears cached approvals, and unlinks the owned socket.
     public func stop() async {
         guard isStarted || listenFD >= 0 else { return }
         isStarted = false
@@ -220,7 +200,6 @@ public actor SSHAgentServer {
             _ = Darwin.close(fdToClose)
         }
 
-        // Immediately release any queued prompt waiters before awaiting tasks so stop() never stalls.
         let queuedWaiters = promptWaiters
         promptWaiters.removeAll()
         for waiter in queuedWaiters {
@@ -240,15 +219,6 @@ public actor SSHAgentServer {
 
         await approvalCache.stopObserving()
         await approvalCache.clearAll()
-
-        if let symlinkPath = createdSymlinkPath {
-            Self.removeCompatibilitySymlinkIfOwned(
-                at: symlinkPath,
-                expectedTargetPath: configuration.socketPath,
-                expectedTargetIdentity: boundSocketIdentity
-            )
-            createdSymlinkPath = nil
-        }
 
         if let identity = boundSocketIdentity {
             Self.unlinkSocketIfOwned(at: configuration.socketPath, expectedIdentity: identity)
@@ -467,18 +437,19 @@ public actor SSHAgentServer {
         let isUnlocked = await keyring.isUnlocked(accountID: accountID)
         if !isUnlocked {
             // Locked mode: serve ONLY public key blobs from the public identity cache whose
-            // backing cipher is still eligible (not trashed, archived, reprompted, or hidden),
-            // with strictly empty comments so vault item names are never leaked.
-            let rows = (try? await database.sshPublicIdentities(accountID: accountID)) ?? []
+            // backing cipher is still eligible, with strictly empty comments.
+            let cache = (try? await fileStore.loadVaultCache(accountID: accountID)) ?? VaultCache()
+            let localState = (try? await fileStore.loadLocalState(accountID: accountID)) ?? AccountLocalState()
             var identities: [SSHAgentIdentity] = []
-            identities.reserveCapacity(rows.count)
-            for row in rows {
-                guard let cipherRow = try? await database.cipher(id: row.cipherID, accountID: accountID),
-                      Self.isEligibleSSHCipher(cipherRow),
-                      let parsed = try? SSHKeyEncoding.parseAuthorizedPublicKey(row.publicKey) else {
+            identities.reserveCapacity(localState.sshPublicIdentities.count)
+            for row in localState.sshPublicIdentities {
+                guard let cipher = cache.ciphers[row.cipherID],
+                      Self.isEligibleSSHCipher(cipher),
+                      let blob = Data(base64Encoded: row.publicKeyBlobBase64),
+                      !blob.isEmpty else {
                     continue
                 }
-                identities.append(SSHAgentIdentity(publicKeyBlob: parsed.blob, comment: ""))
+                identities.append(SSHAgentIdentity(publicKeyBlob: blob, comment: ""))
             }
             return identities
         }
@@ -741,14 +712,15 @@ public actor SSHAgentServer {
     // MARK: - Vault Identity Indexing & JIT Signing
 
     private func loadOrRefreshUnlockedIdentities(accountID: String) async -> [ResolvedSSHIdentity] {
-        let activeCiphers = (try? await database.ciphers(accountID: accountID, scope: .active)) ?? []
-        let eligibleCiphers = activeCiphers.filter(Self.isEligibleSSHCipher)
+        let cache = (try? await fileStore.loadVaultCache(accountID: accountID)) ?? VaultCache()
+        let eligibleCiphers = cache.ciphers.values.filter(Self.isEligibleSSHCipher)
         let eligibleIDs = Set(eligibleCiphers.map(\.id))
         let currentRevisions = Dictionary(
-            uniqueKeysWithValues: eligibleCiphers.map { ($0.id, $0.revisionDate) }
+            uniqueKeysWithValues: eligibleCiphers.map { ($0.id, BitwardenJSON.formatISO8601Date($0.revisionDate)) }
         )
 
-        let cachedRows = (try? await database.sshPublicIdentities(accountID: accountID)) ?? []
+        let localState = (try? await fileStore.loadLocalState(accountID: accountID)) ?? AccountLocalState()
+        let cachedRows = localState.sshPublicIdentities
         let cachedIDs = Set(cachedRows.map(\.cipherID))
 
         if !eligibleIDs.isEmpty
@@ -758,12 +730,12 @@ public actor SSHAgentServer {
             resolved.reserveCapacity(cachedRows.count)
             var allValid = true
             for row in cachedRows {
-                if let parsed = try? SSHKeyEncoding.parseAuthorizedPublicKey(row.publicKey) {
+                if let blob = Data(base64Encoded: row.publicKeyBlobBase64), !blob.isEmpty {
                     resolved.append(
                         ResolvedSSHIdentity(
                             cipherID: row.cipherID,
-                            itemName: row.name,
-                            publicKeyBlob: parsed.blob
+                            itemName: row.itemName,
+                            publicKeyBlob: blob
                         )
                     )
                 } else {
@@ -778,26 +750,20 @@ public actor SSHAgentServer {
 
         // Cold or invalidated cache: decrypt ONLY item name and public key (never privateKey).
         var resolved: [ResolvedSSHIdentity] = []
-        var rowsToPersist: [SSHPublicIdentityRow] = []
+        var rowsToPersist: [SSHPublicIdentityRecord] = []
         resolved.reserveCapacity(eligibleCiphers.count)
         rowsToPersist.reserveCapacity(eligibleCiphers.count)
 
         for cipher in eligibleCiphers {
-            guard let encNameRaw = cipher.encName,
-                  let encName = try? EncString(parsing: encNameRaw),
-                  let encBlob = cipher.encBlob,
-                  let payload = try? CipherPayload.decode(from: encBlob),
-                  let encPublicKey = payload.sshKey?.publicKey else {
+            guard let encPublicKey = cipher.sshKey?.publicKey else {
                 continue
             }
 
             let itemKey: SymmetricCryptoKey?
-            if let rawCipherKey = cipher.encCipherKey,
-               let encCipherKey = try? EncString(parsing: rawCipherKey) {
+            if let encCipherKey = cipher.key {
                 guard let unwrapped = try? await keyring.unwrapCipherKey(
                     encCipherKey,
-                    accountID: accountID,
-                    organizationID: cipher.organizationID
+                    accountID: accountID
                 ) else {
                     continue
                 }
@@ -808,15 +774,13 @@ public actor SSHAgentServer {
             defer { itemKey?.erase() }
 
             guard let name = try? await keyring.decryptString(
-                      encName,
+                      cipher.name,
                       accountID: accountID,
-                      organizationID: cipher.organizationID,
                       cipherKey: itemKey
                   ),
                   let publicKeyLine = try? await keyring.decryptString(
                       encPublicKey,
                       accountID: accountID,
-                      organizationID: cipher.organizationID,
                       cipherKey: itemKey
                   ),
                   let parsed = try? SSHKeyEncoding.parseAuthorizedPublicKey(publicKeyLine) else {
@@ -831,18 +795,19 @@ public actor SSHAgentServer {
                 )
             )
             rowsToPersist.append(
-                SSHPublicIdentityRow(
-                    accountID: accountID,
+                SSHPublicIdentityRecord(
                     cipherID: cipher.id,
-                    name: name,
-                    publicKey: publicKeyLine
+                    itemName: name,
+                    publicKeyBlobBase64: parsed.blob.base64EncodedString(),
+                    revisionDate: BitwardenJSON.formatISO8601Date(cipher.revisionDate)
                 )
             )
         }
 
-        // Record observed revisions and best-effort update the public identity cache.
         cachedIdentityRevisions[accountID] = currentRevisions
-        try? await database.replaceSSHPublicIdentities(rowsToPersist, accountID: accountID)
+        _ = try? await fileStore.mutateLocalState(accountID: accountID) { state in
+            state.sshPublicIdentities = rowsToPersist
+        }
         return resolved
     }
 
@@ -851,29 +816,27 @@ public actor SSHAgentServer {
         accountID: String
     ) async -> ResolvedSSHIdentity? {
         let isUnlocked = await keyring.isUnlocked(accountID: accountID)
-        let cachedRows = (try? await database.sshPublicIdentities(accountID: accountID)) ?? []
+        let cache = (try? await fileStore.loadVaultCache(accountID: accountID)) ?? VaultCache()
+        let localState = (try? await fileStore.loadLocalState(accountID: accountID)) ?? AccountLocalState()
 
-        for row in cachedRows {
-            if let parsed = try? SSHKeyEncoding.parseAuthorizedPublicKey(row.publicKey),
-               parsed.blob == keyBlob {
-                // Verify the backing cipher is still eligible (not trashed, archived, reprompted,
-                // or hidden) BEFORE prompting the user / Touch ID.
-                guard let cipherRow = try? await database.cipher(id: row.cipherID, accountID: accountID),
-                      Self.isEligibleSSHCipher(cipherRow) else {
+        for row in localState.sshPublicIdentities {
+            if let blob = Data(base64Encoded: row.publicKeyBlobBase64), blob == keyBlob {
+                guard let cipher = cache.ciphers[row.cipherID],
+                      Self.isEligibleSSHCipher(cipher) else {
                     continue
                 }
-                if isUnlocked, cachedIdentityRevisions[accountID]?[row.cipherID] != cipherRow.revisionDate {
+                let rev = BitwardenJSON.formatISO8601Date(cipher.revisionDate)
+                if isUnlocked, cachedIdentityRevisions[accountID]?[row.cipherID] != rev {
                     break
                 }
                 return ResolvedSSHIdentity(
                     cipherID: row.cipherID,
-                    itemName: row.name,
-                    publicKeyBlob: parsed.blob
+                    itemName: row.itemName,
+                    publicKeyBlob: blob
                 )
             }
         }
 
-        // If unlocked and cache missed or revision changed, refresh from encrypted cipher rows.
         guard isUnlocked else {
             return nil
         }
@@ -888,35 +851,26 @@ public actor SSHAgentServer {
         data: Data,
         flags: UInt32
     ) async throws -> Data {
-        guard let row = try await database.cipher(id: cipherID, accountID: accountID),
-              Self.isEligibleSSHCipher(row),
-              let encBlob = row.encBlob,
-              let payload = try? CipherPayload.decode(from: encBlob),
-              let encPrivateKey = payload.sshKey?.privateKey else {
+        let cache = try await fileStore.loadVaultCache(accountID: accountID)
+        guard let cipher = cache.ciphers[cipherID],
+              Self.isEligibleSSHCipher(cipher),
+              let encPrivateKey = cipher.sshKey?.privateKey else {
             throw SSHAgentError.identityNotFound
         }
 
         let itemKey: SymmetricCryptoKey?
-        if let rawCipherKey = row.encCipherKey {
-            let encCipherKey = try EncString(parsing: rawCipherKey)
-            itemKey = try await keyring.unwrapCipherKey(
-                encCipherKey,
-                accountID: accountID,
-                organizationID: row.organizationID
-            )
+        if let encCipherKey = cipher.key {
+            itemKey = try await keyring.unwrapCipherKey(encCipherKey, accountID: accountID)
         } else {
             itemKey = nil
         }
         defer { itemKey?.erase() }
 
-        // Decrypt raw UTF-8 private key bytes directly into Data -> SecretBox and wipe Data in defer
-        // (avoids creating an immutable Swift String copy of private key material).
         var rawPEMData: Data
         do {
             rawPEMData = try await keyring.decrypt(
                 encPrivateKey,
                 accountID: accountID,
-                organizationID: row.organizationID,
                 cipherKey: itemKey
             )
         } catch {
@@ -935,12 +889,12 @@ public actor SSHAgentServer {
         return try signingKey.sign(data: data, flags: flags)
     }
 
-    private static func isEligibleSSHCipher(_ row: CipherRow) -> Bool {
-        row.type == CipherType.sshKey.rawValue
-            && row.deletedDate == nil
-            && row.archivedDate == nil
-            && row.viewPassword
-            && row.reprompt == 0
+    private static func isEligibleSSHCipher(_ cipher: CipherResponse) -> Bool {
+        cipher.type == .sshKey
+            && cipher.organizationId == nil
+            && cipher.deletedDate == nil
+            && cipher.archivedDate == nil
+            && cipher.reprompt == 0
     }
 
     // MARK: - Unix Domain Socket & Symlink Security Helpers
@@ -1084,79 +1038,6 @@ public actor SSHAgentServer {
             return
         }
         _ = Darwin.unlink(socketPath)
-    }
-
-    private static func installCompatibilitySymlink(
-        at symlinkPath: String,
-        target: String,
-        expectedTargetIdentity: FileIdentity
-    ) throws {
-        var st = stat()
-        if Darwin.lstat(symlinkPath, &st) == 0 {
-            // Never overwrite a non-symlink or another user's entry.
-            guard (st.st_mode & S_IFMT) == S_IFLNK, st.st_uid == Darwin.geteuid() else {
-                throw SSHAgentError.symlinkOwnershipMismatch
-            }
-            guard Darwin.unlink(symlinkPath) == 0 else {
-                throw SSHAgentError.symlinkCreationFailed(errno)
-            }
-        } else if errno != ENOENT {
-            throw SSHAgentError.symlinkOwnershipMismatch
-        }
-
-        guard Darwin.symlink(target, symlinkPath) == 0 else {
-            throw SSHAgentError.symlinkCreationFailed(errno)
-        }
-
-        // Verify symlink metadata (`S_IFLNK` + UID) and resolved target (`dev:ino`).
-        var linkStat = stat()
-        var targetStat = stat()
-        guard Darwin.lstat(symlinkPath, &linkStat) == 0,
-              (linkStat.st_mode & S_IFMT) == S_IFLNK,
-              linkStat.st_uid == Darwin.geteuid(),
-              Darwin.fstatat(AT_FDCWD, symlinkPath, &targetStat, 0) == 0,
-              targetStat.st_dev == expectedTargetIdentity.dev,
-              targetStat.st_ino == expectedTargetIdentity.ino else {
-            _ = Darwin.unlink(symlinkPath)
-            throw SSHAgentError.symlinkOwnershipMismatch
-        }
-    }
-
-    private static func removeCompatibilitySymlinkIfOwned(
-        at symlinkPath: String,
-        expectedTargetPath: String,
-        expectedTargetIdentity: FileIdentity?
-    ) {
-        var linkStat = stat()
-        guard Darwin.lstat(symlinkPath, &linkStat) == 0,
-              (linkStat.st_mode & S_IFMT) == S_IFLNK,
-              linkStat.st_uid == Darwin.geteuid() else {
-            return
-        }
-
-        // Verify target still matches our socket via dev:ino or readlink target.
-        var matches = false
-        if let expectedTargetIdentity {
-            var targetStat = stat()
-            if Darwin.fstatat(AT_FDCWD, symlinkPath, &targetStat, 0) == 0,
-               targetStat.st_dev == expectedTargetIdentity.dev,
-               targetStat.st_ino == expectedTargetIdentity.ino {
-                matches = true
-            }
-        }
-        if !matches {
-            var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
-            let len = Darwin.readlink(symlinkPath, &buffer, buffer.count - 1)
-            if len > 0 {
-                let targetBytes = buffer.prefix(len).map { UInt8(bitPattern: $0) }
-                if String(bytes: targetBytes, encoding: .utf8) == expectedTargetPath {
-                    matches = true
-                }
-            }
-        }
-        if matches {
-            _ = Darwin.unlink(symlinkPath)
-        }
     }
 
     private static func configureAcceptedClientSocket(_ fd: Int32) throws {

@@ -1,7 +1,7 @@
 import SwiftUI
-import VaultCoreAPI
-import VaultUI
+import VaultCore
 import VaultPrimitives
+import VaultUI
 
 // MARK: - Unlocked Workspace (4 Primary Tabs + Native Bottom Search + iPad Adaptable Sidebar §6, §8)
 
@@ -13,19 +13,17 @@ enum IOSDestination: Hashable {
     case search
     case type(CipherType)
     case folder(String)
-    case organization(String)
-    case collection(String)
     case archived
     case trashed
 }
 
 struct IOSUnlockedWorkspace: View {
     let root: IOSCompositionRoot
-    let core: any VaultCoreServicing
+    let session: VaultSession
+    let store: VaultStore
     let platformBridge: IOSPlatformBridge
     let account: AccountInfo
     let sessionModel: AppSessionViewModel
-    let overviewStore: VaultOverviewStore
     let settingsModel: SettingsViewModel
     let generatorModel: GeneratorViewModel
     let syncModel: SyncStatusViewModel
@@ -33,8 +31,6 @@ struct IOSUnlockedWorkspace: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.locale) private var locale
-    // Per-window navigation, filter, search, and selection models so side-by-side
-    // iPad windows stay completely independent while sharing session, overviewStore, & VaultCore.
     @State private var vaultListModel: VaultListViewModel
     @State private var searchListModel: VaultListViewModel
     @State private var codesModel: CodesViewModel
@@ -57,59 +53,38 @@ struct IOSUnlockedWorkspace: View {
 
     init(
         root: IOSCompositionRoot,
-        core: any VaultCoreServicing,
+        session: VaultSession,
+        store: VaultStore,
         platformBridge: IOSPlatformBridge,
         account: AccountInfo,
         sessionModel: AppSessionViewModel,
-        overviewStore: VaultOverviewStore,
         settingsModel: SettingsViewModel,
         generatorModel: GeneratorViewModel,
         syncModel: SyncStatusViewModel
     ) {
         self.root = root
-        self.core = core
+        self.session = session
+        self.store = store
         self.platformBridge = platformBridge
         self.account = account
         self.sessionModel = sessionModel
-        self.overviewStore = overviewStore
         self.settingsModel = settingsModel
         self.generatorModel = generatorModel
         self.syncModel = syncModel
-        let vaultList = VaultListViewModel(
-            core: core,
-            overviewStore: overviewStore,
-            dispatcher: sessionModel.dispatcher
-        )
-        let toast = VaultToastCoordinator()
-        self._vaultListModel = State(initialValue: vaultList)
-        self._searchListModel = State(
-            initialValue: VaultListViewModel(
-                core: core,
-                overviewStore: overviewStore,
-                dispatcher: sessionModel.dispatcher
-            )
-        )
-        self._codesModel = State(initialValue: CodesViewModel(core: core))
-        self._sendModel = State(initialValue: SendWorkspaceViewModel(core: core))
-        self._toastCoordinator = State(initialValue: toast)
-        self._commandCoordinator = State(
-            initialValue: WorkspaceCommandCoordinator(
-                core: core,
-                sessionModel: sessionModel,
-                settingsModel: settingsModel,
-                syncModel: syncModel,
-                vaultListModel: vaultList,
-                toastCoordinator: toast,
-                platformBridge: platformBridge
-            )
-        )
+        self._vaultListModel = State(initialValue: VaultListViewModel(store: store))
+        self._searchListModel = State(initialValue: VaultListViewModel(store: store))
+        self._codesModel = State(initialValue: CodesViewModel(session: session))
+        self._sendModel = State(initialValue: SendWorkspaceViewModel(session: session))
+        self._toastCoordinator = State(initialValue: VaultToastCoordinator())
+        self._commandCoordinator = State(initialValue: WorkspaceCommandCoordinator(store: store))
     }
 
     private var workspaceTabView: some View {
         TabView(selection: $selectedTab) {
             Tab("Vault", systemImage: "lock.fill", value: IOSDestination.vault) {
                 IOSVaultTab(
-                    core: core,
+                    session: session,
+                    store: store,
                     account: account,
                     sessionModel: sessionModel,
                     settingsModel: settingsModel,
@@ -136,12 +111,6 @@ struct IOSUnlockedWorkspace: View {
                             codesEditPresentation = .create(type: .login, folderID: nil)
                         }
                     )
-                    .onAppear {
-                        codesModel.observe(accountID: account.id, via: sessionModel.dispatcher)
-                    }
-                    .onDisappear {
-                        codesModel.stopObserving()
-                    }
                     .toolbar {
                         ToolbarItem(placement: .topBarTrailing) {
                             IOSSettingsGearButton {
@@ -162,11 +131,7 @@ struct IOSUnlockedWorkspace: View {
                         clipboardLifetime: settingsModel.clipboardLifetime.timeInterval,
                         createTrigger: sendCreateTrigger
                     )
-                    .onAppear {
-                        sendModel.observe(accountID: account.id, via: sessionModel.dispatcher)
-                    }
                     .onDisappear {
-                        sendModel.stopObserving()
                         platformBridge.cleanupStagedSendFile(at: nil)
                     }
                     .toolbar {
@@ -200,7 +165,8 @@ struct IOSUnlockedWorkspace: View {
 
             Tab(value: IOSDestination.search, role: .search) {
                 IOSSearchTab(
-                    core: core,
+                    session: session,
+                    store: store,
                     account: account,
                     sessionModel: sessionModel,
                     settingsModel: settingsModel,
@@ -219,7 +185,8 @@ struct IOSUnlockedWorkspace: View {
                 ForEach([CipherType.login, .card, .identity, .secureNote, .sshKey], id: \.self) { cipherType in
                     Tab(cipherType.pluralLocalizationKey, systemImage: cipherType.symbolName, value: IOSDestination.type(cipherType)) {
                         IOSVaultTab(
-                            core: core,
+                            session: session,
+                            store: store,
                             account: account,
                             sessionModel: sessionModel,
                             settingsModel: settingsModel,
@@ -245,7 +212,8 @@ struct IOSUnlockedWorkspace: View {
                 ForEach(vaultListModel.folders) { folder in
                     Tab(folder.name, systemImage: "folder.fill", value: IOSDestination.folder(folder.id)) {
                         IOSVaultTab(
-                            core: core,
+                            session: session,
+                            store: store,
                             account: account,
                             sessionModel: sessionModel,
                             settingsModel: settingsModel,
@@ -267,44 +235,17 @@ struct IOSUnlockedWorkspace: View {
             }
             .sectionActions {
                 Button("New Folder", systemImage: "plus") {
-                    commandCoordinator.presentCreateFolder()
+                    commandCoordinator.beginCreateFolder()
                 }
             }
             .defaultVisibility(.hidden, for: .tabBar)
-
-            let enabledOrgs = vaultListModel.organizations.filter(\.enabled)
-            if !enabledOrgs.isEmpty {
-                TabSection("Collections") {
-                    ForEach(enabledOrgs) { org in
-                        Tab(org.name, systemImage: "building.2", value: IOSDestination.organization(org.id)) {
-                            scopedVaultTab(
-                                verbatimTitle: org.name,
-                                destination: .organization(org.id)
-                            )
-                        }
-                        .tabPlacement(.sidebarOnly)
-
-                        ForEach(vaultListModel.collections(for: org.id)) { collection in
-                            Tab(collection.name, systemImage: "rectangle.stack", value: IOSDestination.collection(collection.id)) {
-                                scopedVaultTab(
-                                    verbatimTitle: collection.name,
-                                    destination: .collection(collection.id)
-                                )
-                            }
-                            .tabPlacement(.sidebarOnly)
-                        }
-                    }
-                }
-                .defaultVisibility(.hidden, for: .tabBar)
-            }
 
             TabSection("Hidden Items") {
                 Tab("Archived", systemImage: "archivebox.fill", value: IOSDestination.archived) {
                     NavigationStack {
                         IOSHiddenItemsView(
-                            core: core,
-                            overviewStore: overviewStore,
-                            dispatcher: sessionModel.dispatcher,
+                            session: session,
+                            store: store,
                             accountID: account.id,
                             scope: .archived,
                             includeArchivedSection: false,
@@ -322,15 +263,14 @@ struct IOSUnlockedWorkspace: View {
                     }
                     .vaultToastHost(coordinator: toastCoordinator, isActive: selectedTab == .archived)
                 }
-                .badge(overviewStore.archivedCount)
+                .badge(store.archivedCount)
                 .tabPlacement(.sidebarOnly)
 
                 Tab("Trash", systemImage: "trash.fill", value: IOSDestination.trashed) {
                     NavigationStack {
                         IOSHiddenItemsView(
-                            core: core,
-                            overviewStore: overviewStore,
-                            dispatcher: sessionModel.dispatcher,
+                            session: session,
+                            store: store,
                             accountID: account.id,
                             scope: .trashed,
                             includeArchivedSection: false,
@@ -348,7 +288,7 @@ struct IOSUnlockedWorkspace: View {
                     }
                     .vaultToastHost(coordinator: toastCoordinator, isActive: selectedTab == .trashed)
                 }
-                .badge(overviewStore.trashedCount)
+                .badge(store.trashedCount)
                 .tabPlacement(.sidebarOnly)
             }
             .defaultVisibility(.hidden, for: .tabBar)
@@ -361,54 +301,46 @@ struct IOSUnlockedWorkspace: View {
     var body: some View {
         workspaceTabView
         .task(id: account.id) {
-            commandCoordinator.localeProvider = { locale }
-            commandCoordinator.onSecretCopied = {
+            commandCoordinator.onCopySecret = { secret, toast in
+                platformBridge.copySecret(secret, lifetime: settingsModel.clipboardLifetime.timeInterval)
                 commandCopyHapticTrigger &+= 1
+                toastCoordinator.show(message:toast)
             }
-            commandCoordinator.onFolderDeleted = { folderID in
-                lastDeletedFolderID = folderID
-                if case .folder(let activeFolderID) = selectedTab, activeFolderID == folderID {
-                    selectedTab = .vault
-                }
+            commandCoordinator.onOpenEditDraft = { draft in
+                codesEditPresentation = .edit(draft, repromptPassword: nil)
             }
-            commandCoordinator.onCipherPermanentlyDeleted = { deletedIDs in
-                lastPermanentlyDeletedCipherIDs = deletedIDs
-                if let selectedID = vaultListModel.selectedCipherID, deletedIDs.contains(selectedID) {
+            commandCoordinator.onItemsMutated = {
+                await vaultListModel.reload()
+                if let selectedID = vaultListModel.selectedCipherID,
+                   !store.allSummaries.contains(where: { $0.id == selectedID }) {
+                    lastPermanentlyDeletedCipherIDs = [selectedID]
                     vaultListModel.selectedCipherID = nil
                 }
             }
-            let invalidations = sessionModel.dispatcher.vaultInvalidations(accountID: account.id)
-            await overviewStore.load(accountID: account.id)
-            for await _ in invalidations {
-                guard !Task.isCancelled else { break }
-                await vaultListModel.load(accountID: account.id)
-            }
+            await vaultListModel.reload()
         }
-        .onChange(of: locale) { _, newLocale in
-            commandCoordinator.localeProvider = { newLocale }
+        .onChange(of: store.vaultRevision) { _, _ in
+            Task {
+                await vaultListModel.reload()
+            }
         }
         .onChange(of: selectedTab) { _, destination in
             root.recordUserActivity()
             applySidebarDestination(destination)
         }
-        .onChange(of: vaultListModel.folders.map(\.id)) { _, folderIDs in
+        .onChange(of: vaultListModel.folders.map(\.id)) { oldIDs, folderIDs in
+            let removed = Set(oldIDs).subtracting(folderIDs)
+            if let firstRemoved = removed.first {
+                lastDeletedFolderID = firstRemoved
+            }
             if case .folder(let activeFolderID) = selectedTab, !folderIDs.contains(activeFolderID) {
                 selectedTab = .vault
             }
         }
-        .onChange(of: vaultListModel.organizations) { _, _ in
-            reconcileSelectedTabAfterMetadataChange()
-        }
-        .onChange(of: vaultListModel.collections.map(\.id)) { _, _ in
-            reconcileSelectedTabAfterMetadataChange()
-        }
         .onChange(of: horizontalSizeClass) { oldSize, newSize in
-            // When resizing an iPad window into compact Split View, sidebar-only destinations
-            // disappear from the tab bar; migrate smoothly into the Vault tab so the user is
-            // never stranded on a hidden tab without filter chips or back navigation.
             guard oldSize == .regular, newSize == .compact else { return }
             switch selectedTab {
-            case .type, .folder, .organization, .collection:
+            case .type, .folder:
                 preserveFiltersOnNextVaultSwitch = true
                 selectedTab = .vault
             case .archived:
@@ -423,15 +355,17 @@ struct IOSUnlockedWorkspace: View {
         }
         .sheet(item: $codesEditPresentation) { presentation in
             IOSItemEditHost(
-                core: core,
+                session: session,
                 accountID: account.id,
                 folders: vaultListModel.folders,
-                organizations: vaultListModel.organizations,
-                collections: vaultListModel.collections,
                 presentation: presentation,
                 onSaved: { saved in
                     codesEditPresentation = nil
                     vaultListModel.selectedCipherID = saved.id
+                    Task {
+                        await store.refreshVaultProjections()
+                        await vaultListModel.reload()
+                    }
                 },
                 onCancel: {
                     codesEditPresentation = nil
@@ -451,18 +385,18 @@ struct IOSUnlockedWorkspace: View {
                     sessionModel: sessionModel,
                     account: account,
                     folders: vaultListModel.folders,
-                    itemCount: vaultListModel.totalActiveCount,
+                    itemCount: vaultListModel.activeCount,
                     onCreateFolder: { name in
-                        _ = try? await vaultListModel.createFolder(accountID: account.id, name: name)
+                        _ = try? await vaultListModel.createFolder(name: name)
                     },
                     onRenameFolder: { id, name in
-                        _ = try? await vaultListModel.renameFolder(accountID: account.id, folderID: id, name: name)
+                        _ = try? await vaultListModel.renameFolder(id: id, name: name)
                     },
                     onDeleteFolder: { id in
-                        try? await vaultListModel.deleteFolder(accountID: account.id, folderID: id)
+                        try? await vaultListModel.deleteFolder(id: id)
                     },
                     onAddAccount: {
-                        addAccountLoginModel = LoginViewModel(core: core)
+                        addAccountLoginModel = LoginViewModel(session: session)
                         isPresentingAddAccountSheet = true
                     }
                 )
@@ -520,13 +454,13 @@ struct IOSUnlockedWorkspace: View {
 
     private var selectedVaultSummary: CipherSummary? {
         switch selectedTab {
-        case .vault, .type, .folder, .organization, .collection:
+        case .vault, .type, .folder:
             break
         case .codes, .send, .generator, .search, .archived, .trashed:
             return nil
         }
         guard let selectedID = vaultListModel.selectedCipherID else { return nil }
-        return vaultListModel.summaries.first(where: { $0.id == selectedID })
+        return vaultListModel.items.first(where: { $0.id == selectedID })
     }
 
     private var workspaceCommandActions: IOSWorkspaceCommandActions {
@@ -538,20 +472,12 @@ struct IOSUnlockedWorkspace: View {
             canCopyTOTP: selected?.hasTOTP == true,
             newItem: {
                 root.recordUserActivity()
-                let defaults = NewItemDefaults.resolve(
-                    from: vaultListModel,
-                    overview: overviewStore
-                )
-                codesEditPresentation = .create(
-                    type: defaults.type,
-                    folderID: defaults.folderID,
-                    organizationID: defaults.organizationID,
-                    collectionIDs: defaults.collectionIDs
-                )
+                let defaults = NewItemDefaults.resolve(from: vaultListModel)
+                codesEditPresentation = .create(type: defaults.type, folderID: defaults.folderID)
             },
             newFolder: {
                 root.recordUserActivity()
-                commandCoordinator.presentCreateFolder()
+                commandCoordinator.beginCreateFolder()
             },
             newSend: {
                 root.recordUserActivity()
@@ -565,7 +491,12 @@ struct IOSUnlockedWorkspace: View {
             syncVault: {
                 root.recordUserActivity()
                 Task {
-                    await commandCoordinator.syncVault(accountID: account.id)
+                    do {
+                        _ = try await syncModel.sync(forceFullSync: false)
+                        toastCoordinator.show(message:IOSLocalized.text("Vault synced", locale: locale))
+                    } catch {
+                        toastCoordinator.show(message:VaultCoreError.map(error).localizedDescription)
+                    }
                 }
             },
             focusSearch: {
@@ -584,84 +515,52 @@ struct IOSUnlockedWorkspace: View {
             },
             copyUsername: {
                 root.recordUserActivity()
-                guard let selected else { return }
-                Task {
-                    await commandCoordinator.copyUsername(
-                        accountID: account.id,
-                        cipherID: selected.id,
-                        context: "keyboard.copy_username"
-                    )
-                }
+                guard let selected, let username = selected.subtitle, !username.isEmpty else { return }
+                platformBridge.copySecret(username, lifetime: settingsModel.clipboardLifetime.timeInterval)
+                commandCopyHapticTrigger &+= 1
+                toastCoordinator.show(message:IOSLocalized.text("Copied username", locale: locale))
+                Task { await session.recordItemUse(id: selected.id) }
             },
             copyPassword: {
                 root.recordUserActivity()
                 guard let selected, selected.type == .login else { return }
-                commandCoordinator.requestCopySecret(
-                    accountID: account.id,
-                    cipherID: selected.id,
-                    reprompt: selected.reprompt,
-                    field: .password,
-                    context: "keyboard.copy_password",
-                    toastMessage: IOSLocalized.text("Copied password", locale: locale)
-                )
+                let message = IOSLocalized.text("Copied password", locale: locale)
+                if selected.reprompt != 0 {
+                    commandCoordinator.pendingRepromptAction = .copySecret(
+                        cipherID: selected.id,
+                        field: .password,
+                        toastMessage: message
+                    )
+                } else {
+                    Task {
+                        if let detail = try? await session.cipherDetail(id: selected.id),
+                           let pw = detail.login?.password, !pw.isEmpty {
+                            platformBridge.copySecret(pw, lifetime: settingsModel.clipboardLifetime.timeInterval)
+                            await session.recordItemUse(id: selected.id)
+                            commandCopyHapticTrigger &+= 1
+                            toastCoordinator.show(message:message)
+                        }
+                    }
+                }
             },
             copyVerificationCode: {
                 root.recordUserActivity()
                 guard let selected, selected.hasTOTP else { return }
                 Task {
-                    await commandCoordinator.copyTOTP(
-                        accountID: account.id,
-                        cipherID: selected.id,
-                        context: "keyboard.copy_totp"
-                    )
+                    if let snap = try? await session.totpCode(cipherID: selected.id, at: Date()) {
+                        platformBridge.copySecret(snap.code, lifetime: settingsModel.clipboardLifetime.timeInterval)
+                        await session.recordItemUse(id: selected.id)
+                        commandCopyHapticTrigger &+= 1
+                        toastCoordinator.show(message:IOSLocalized.text("Copied verification code", locale: locale))
+                    }
                 }
             },
             lockVault: {
                 Task {
-                    await commandCoordinator.lockVault()
+                    await sessionModel.lock()
                 }
             }
         )
-    }
-
-    private func scopedVaultTab(
-        verbatimTitle: String,
-        destination: IOSDestination
-    ) -> some View {
-        IOSVaultTab(
-            core: core,
-            account: account,
-            sessionModel: sessionModel,
-            settingsModel: settingsModel,
-            vaultListModel: vaultListModel,
-            syncModel: syncModel,
-            commandCoordinator: commandCoordinator,
-            forcedVerbatimTitle: verbatimTitle,
-            editCommandTrigger: selectedTab == destination ? editCommandTrigger : 0,
-            deletedFolderID: lastDeletedFolderID,
-            permanentlyDeletedCipherIDs: lastPermanentlyDeletedCipherIDs,
-            onSwitchToVaultTab: { selectedTab = .vault },
-            onOpenSettings: { isShowingSettings = true },
-            onActivity: { root.recordUserActivity() }
-        )
-        .vaultToastHost(coordinator: toastCoordinator, isActive: selectedTab == destination)
-    }
-
-    private func reconcileSelectedTabAfterMetadataChange() {
-        let enabledOrgIDs = Set(vaultListModel.organizations.filter(\.enabled).map(\.id))
-        switch selectedTab {
-        case .organization(let activeOrgID) where !enabledOrgIDs.contains(activeOrgID):
-            selectedTab = .vault
-        case .collection(let activeColID):
-            let stillValid = vaultListModel.collections.contains {
-                $0.id == activeColID && enabledOrgIDs.contains($0.organizationID)
-            }
-            if !stillValid {
-                selectedTab = .vault
-            }
-        default:
-            break
-        }
     }
 
     private func applySidebarDestination(_ destination: IOSDestination) {
@@ -671,52 +570,27 @@ struct IOSUnlockedWorkspace: View {
                 preserveFiltersOnNextVaultSwitch = false
                 return
             }
-            vaultListModel.applyFilters(
-                scope: .active,
-                typeFilter: nil,
-                folderFilter: nil
-            )
+            vaultListModel.resetFilters(keepingScope: false)
+            Task { await vaultListModel.reload() }
         case .type(let cipherType):
-            vaultListModel.applyFilters(
-                scope: .active,
-                typeFilter: cipherType,
-                folderFilter: nil
-            )
-            if let selected = vaultListModel.selectedCipherID,
-               !vaultListModel.summaries.contains(where: { $0.id == selected }) {
-                vaultListModel.selectedCipherID = vaultListModel.summaries.first?.id
+            vaultListModel.resetFilters(keepingScope: false)
+            vaultListModel.typeFilter = cipherType
+            Task {
+                await vaultListModel.reload()
+                if let selected = vaultListModel.selectedCipherID,
+                   !vaultListModel.items.contains(where: { $0.id == selected }) {
+                    vaultListModel.selectedCipherID = vaultListModel.items.first?.id
+                }
             }
         case .folder(let folderID):
-            vaultListModel.applyFilters(
-                scope: .active,
-                typeFilter: nil,
-                folderFilter: folderID
-            )
-            if let selected = vaultListModel.selectedCipherID,
-               !vaultListModel.summaries.contains(where: { $0.id == selected }) {
-                vaultListModel.selectedCipherID = vaultListModel.summaries.first?.id
-            }
-        case .organization(let organizationID):
-            vaultListModel.applyFilters(
-                scope: .active,
-                typeFilter: nil,
-                folderFilter: nil,
-                organizationFilter: organizationID
-            )
-            if let selected = vaultListModel.selectedCipherID,
-               !vaultListModel.summaries.contains(where: { $0.id == selected }) {
-                vaultListModel.selectedCipherID = vaultListModel.summaries.first?.id
-            }
-        case .collection(let collectionID):
-            vaultListModel.applyFilters(
-                scope: .active,
-                typeFilter: nil,
-                folderFilter: nil,
-                collectionFilter: collectionID
-            )
-            if let selected = vaultListModel.selectedCipherID,
-               !vaultListModel.summaries.contains(where: { $0.id == selected }) {
-                vaultListModel.selectedCipherID = vaultListModel.summaries.first?.id
+            vaultListModel.resetFilters(keepingScope: false)
+            vaultListModel.folderFilter = folderID
+            Task {
+                await vaultListModel.reload()
+                if let selected = vaultListModel.selectedCipherID,
+                   !vaultListModel.items.contains(where: { $0.id == selected }) {
+                    vaultListModel.selectedCipherID = vaultListModel.items.first?.id
+                }
             }
         case .codes, .send, .generator, .search, .archived, .trashed:
             break

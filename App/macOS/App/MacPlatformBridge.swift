@@ -1,7 +1,7 @@
 import AppKit
 import Foundation
 import UniformTypeIdentifiers
-import VaultCoreAPI
+import VaultCore
 import VaultPrimitives
 import VaultUI
 

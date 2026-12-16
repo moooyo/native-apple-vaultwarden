@@ -1,5 +1,5 @@
 import SwiftUI
-import VaultCoreAPI
+import VaultCore
 import VaultPrimitives
 
 /// Live authenticator verification codes screen aligned with the 2026-12-09 handoff (§5.8, §6.4, §7.6):

@@ -198,3 +198,11 @@ public actor SSHApprovalCache {
         }
     }
 }
+
+/// Fail-closed default prompter used on iOS and headless test configurations.
+public struct DenyAllSSHApprovalPrompter: SSHApprovalPrompter {
+    public init() {}
+    public func requestApproval(_ request: SSHApprovalRequest) async -> SSHApprovalDecision {
+        .denied
+    }
+}

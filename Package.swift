@@ -7,7 +7,6 @@ let package = Package(
     platforms: [.iOS("26.0"), .macOS("26.0")],
     products: [
         .library(name: "VaultPrimitives", targets: ["VaultPrimitives"]),
-        .library(name: "VaultCoreAPI", targets: ["VaultCoreAPI"]),
         .library(name: "VaultAutoFillEngine", targets: ["VaultAutoFillEngine"]),
         .library(name: "VaultCore", targets: ["VaultCore"]),
         .library(name: "VaultDesignSystem", targets: ["VaultDesignSystem"]),
@@ -28,7 +27,7 @@ let package = Package(
             ]
         ),
 
-        // MARK: - 2. VaultPrimitives (Pure Crypto, FIDO2, Generators, Protocol — zero I/O, zero SQLite)
+        // MARK: - 2. VaultPrimitives (Pure Crypto, FIDO2, Generators, Protocol — zero I/O)
         .target(
             name: "VaultPrimitives",
             dependencies: ["CArgon2"],
@@ -53,15 +52,7 @@ let package = Package(
             dependencies: ["VaultPrimitives"]
         ),
 
-        // MARK: - 3. VaultCoreAPI (Thin Redacted Domain Contract & Boundary Models)
-        .target(
-            name: "VaultCoreAPI",
-            dependencies: [
-                "VaultPrimitives",
-            ]
-        ),
-
-        // MARK: - 4. VaultAutoFillEngine (Least-Privilege Keyring, SecurityBridge, Reader — zero SQLite / Network)
+        // MARK: - 3. VaultAutoFillEngine (Least-Privilege Keyring, SecurityBridge, Reader — zero Network / Host Storage)
         .target(
             name: "VaultAutoFillEngine",
             dependencies: ["VaultPrimitives"]
@@ -79,41 +70,36 @@ let package = Package(
             dependencies: ["VaultAutoFillEngine", "VaultCore", "VaultPrimitives"]
         ),
 
-        // MARK: - 5. VaultCore (Privileged Domain Engine: Storage, Network, Sync, SSHAgent, Core)
+        // MARK: - 4. VaultCore (Single-Active Session, Atomic File Store, Network, Sync, SSHAgent)
         .target(
             name: "VaultCore",
             dependencies: [
                 "VaultPrimitives",
-                "VaultCoreAPI",
                 "VaultAutoFillEngine",
             ]
         ),
         .testTarget(
             name: "VaultStorageTests",
-            dependencies: [
-                "VaultCore",
-                "VaultCoreAPI",
-                "VaultPrimitives",
-            ]
+            dependencies: ["VaultCore", "VaultPrimitives"]
         ),
         .testTarget(
             name: "VaultNetworkTests",
-            dependencies: ["VaultCore", "VaultCoreAPI", "VaultPrimitives"]
+            dependencies: ["VaultCore", "VaultPrimitives"]
         ),
         .testTarget(
             name: "VaultSyncTests",
-            dependencies: ["VaultCore", "VaultCoreAPI", "VaultAutoFillEngine", "VaultPrimitives"]
+            dependencies: ["VaultCore", "VaultAutoFillEngine", "VaultPrimitives"]
         ),
         .testTarget(
             name: "SSHAgentCoreTests",
-            dependencies: ["VaultCore", "VaultCoreAPI", "VaultAutoFillEngine", "VaultPrimitives"]
+            dependencies: ["VaultCore", "VaultAutoFillEngine", "VaultPrimitives"]
         ),
         .testTarget(
             name: "VaultCoreTests",
-            dependencies: ["VaultCore", "VaultCoreAPI", "VaultAutoFillEngine", "VaultPrimitives"]
+            dependencies: ["VaultCore", "VaultAutoFillEngine", "VaultPrimitives"]
         ),
 
-        // MARK: - 6. VaultDesignSystem (Zero-Dependency Pure SwiftUI Tokens, Motion & Components)
+        // MARK: - 5. VaultDesignSystem (Zero-Dependency Pure SwiftUI Tokens, Motion & Components)
         .target(
             name: "VaultDesignSystem",
             dependencies: [],
@@ -124,23 +110,24 @@ let package = Package(
             dependencies: ["VaultDesignSystem"]
         ),
 
-        // MARK: - 7. VaultUI (Zero-Privilege Host Presentation: ViewModels, SharedUI)
+        // MARK: - 6. VaultUI (Host Presentation: VaultStore, ViewModels, SharedUI)
         .target(
             name: "VaultUI",
             dependencies: [
                 "VaultDesignSystem",
                 "VaultPrimitives",
-                "VaultCoreAPI",
+                "VaultAutoFillEngine",
+                "VaultCore",
             ],
             resources: [.process("Resources")]
         ),
         .testTarget(
             name: "VaultViewModelsTests",
-            dependencies: ["VaultUI", "VaultCoreAPI", "VaultPrimitives"]
+            dependencies: ["VaultUI", "VaultCore", "VaultAutoFillEngine", "VaultPrimitives"]
         ),
         .testTarget(
             name: "VaultUITests",
-            dependencies: ["VaultUI", "VaultDesignSystem", "VaultCoreAPI", "VaultPrimitives"]
+            dependencies: ["VaultUI", "VaultDesignSystem", "VaultCore", "VaultAutoFillEngine", "VaultPrimitives"]
         ),
     ]
 )

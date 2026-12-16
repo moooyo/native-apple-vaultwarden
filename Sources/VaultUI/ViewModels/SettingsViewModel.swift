@@ -1,9 +1,8 @@
 import Foundation
 import Observation
-import VaultCoreAPI
+import VaultAutoFillEngine
+import VaultCore
 import VaultPrimitives
-
-// MARK: - Settings & Monotonic Session Timeout
 
 /// Supported clipboard auto-clear lifetimes (in seconds, or `0` for never).
 public enum ClipboardLifetime: Int, Codable, Sendable, Equatable, Hashable, CaseIterable {
@@ -20,40 +19,66 @@ public enum ClipboardLifetime: Int, Codable, Sendable, Equatable, Hashable, Case
     }
 
     public init(seconds: Int) {
-        self = ClipboardLifetime(rawValue: seconds) ?? .oneMinute
+        self = ClipboardLifetime(rawValue: seconds) ?? .thirtySeconds
     }
 }
 
-/// Default approval policy before signing with an SSH key in Settings › SSH (§7.11).
+public extension AutoLockPolicy {
+    var minutesValue: Int {
+        switch self {
+        case .immediately: return 0
+        case .minutes(let m), .onSystemIdle(let m): return max(1, m)
+        case .onSleep, .onScreenLock, .onRestart, .never: return 0
+        }
+    }
+
+    init(minutes: Int) {
+        if minutes <= 0 {
+            self = .never
+        } else {
+            self = .minutes(minutes)
+        }
+    }
+}
+
 public typealias SSHApprovalPolicy = SSHApprovalPolicyPreference
 
-/// User-selected app language override.
 public enum AppLanguage: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
     case system
     case english = "en"
     case simplifiedChinese = "zh-Hans"
 
-    /// Explicit `Locale` override for SwiftUI views and localized resources, or `nil` for system default.
     public var localeOverride: Locale? {
         switch self {
-        case .system:
-            return nil
-        case .english:
-            return Locale(identifier: "en")
-        case .simplifiedChinese:
-            return Locale(identifier: "zh-Hans")
+        case .system: return nil
+        case .english: return Locale(identifier: "en")
+        case .simplifiedChinese: return Locale(identifier: "zh-Hans")
         }
     }
 }
 
-/// User-selected app appearance override.
 public enum AppAppearance: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
     case system
     case light
     case dark
+
+    public var coreMode: VaultAppearanceMode {
+        switch self {
+        case .system: return .system
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+
+    public init(coreMode: VaultAppearanceMode) {
+        switch coreMode {
+        case .system: self = .system
+        case .light: self = .light
+        case .dark: self = .dark
+        }
+    }
 }
 
-/// System lifecycle events that can trigger an immediate auto-lock policy evaluation.
 public enum AutoLockSystemEvent: Sendable, Equatable, Hashable {
     case background
     case sleep
@@ -61,54 +86,55 @@ public enum AutoLockSystemEvent: Sendable, Equatable, Hashable {
     case restart
 }
 
-/// Application preferences, security/SSH agent toggles, and per-account monotonic
-/// `ContinuousClock.Instant` session timeout management.
-///
-/// Composes `HomelabNetworkViewModel` for custom HTTP header configuration (`homelab`).
+/// Application preferences, security/AutoFill/SSH toggles backed directly by `VaultStore` & `VaultSession`.
 @MainActor
 @Observable
 public final class SettingsViewModel {
     private static let showUsernamesInListKey = "openvault.privacy.showUsernamesInList"
     private static let showInMenuBarKey = "openvault.macos.showInMenuBar"
-    private static let lockOnSleepOrScreenLockKey = "openvault.security.lockOnSleepOrScreenLock"
     private static let languageKey = "openvault.appearance.language"
-    private static let appearanceKey = "openvault.appearance.mode"
+    private static let timeoutActionKey = "openvault.security.timeoutAction"
+    private static let copyCodeAfterFillKey = "openvault.autofill.copyCodeAfterFill"
+    private static let conditionalPasskeyUpgradeKey = "openvault.autofill.conditionalPasskeyUpgrade"
 
-    // MARK: - Composed Sub-Models
-
+    public let store: VaultStore
+    public var session: VaultSession { store.session }
     public let homelab: HomelabNetworkViewModel
-
-    // MARK: - Preferences & Policy State
 
     public var autoLockPolicy: AutoLockPolicy {
         didSet {
-            if oldValue != autoLockPolicy {
-                persistAutoLockPolicy()
-                dispatcher?.publish(.autoLockPolicyChanged(autoLockPolicy))
-            }
+            guard oldValue != autoLockPolicy, !isApplyingPolicy else { return }
+            let minutes = autoLockPolicy == .never ? 0 : autoLockPolicy.minutesValue
+            persistCorePatch(CorePolicyPatch(autoLockMinutes: minutes))
         }
     }
 
     public var timeoutAction: TimeoutAction {
         didSet {
             if oldValue != timeoutAction {
-                preferences.set(timeoutAction.rawValue, forKey: OpenVaultConstants.Preference.timeoutAction)
+                preferences.set(timeoutAction.rawValue, forKey: Self.timeoutActionKey)
             }
         }
     }
 
     public var clipboardLifetime: ClipboardLifetime {
         didSet {
-            if oldValue != clipboardLifetime {
-                preferences.set(clipboardLifetime.rawValue, forKey: OpenVaultConstants.Preference.clipboardTimeout)
-            }
+            guard oldValue != clipboardLifetime, !isApplyingPolicy else { return }
+            persistCorePatch(CorePolicyPatch(clipboardClearSeconds: clipboardLifetime.rawValue))
+        }
+    }
+
+    public var lockOnSleepOrScreenLock: Bool {
+        didSet {
+            guard oldValue != lockOnSleepOrScreenLock, !isApplyingPolicy else { return }
+            persistCorePatch(CorePolicyPatch(lockOnSleep: lockOnSleepOrScreenLock, lockOnScreenLock: lockOnSleepOrScreenLock))
         }
     }
 
     public var copyCodeAfterFill: Bool {
         didSet {
             if oldValue != copyCodeAfterFill {
-                syncCorePolicyIfNeeded(CorePolicyPatch(copyCodeAfterFill: copyCodeAfterFill))
+                preferences.set(copyCodeAfterFill, forKey: Self.copyCodeAfterFillKey)
             }
         }
     }
@@ -116,15 +142,32 @@ public final class SettingsViewModel {
     public var autoFillConditionalPasskeyUpgrade: Bool {
         didSet {
             if oldValue != autoFillConditionalPasskeyUpgrade {
-                syncCorePolicyIfNeeded(
-                    CorePolicyPatch(conditionalPasskeyUpgradeEnabled: autoFillConditionalPasskeyUpgrade)
-                )
+                preferences.set(autoFillConditionalPasskeyUpgrade, forKey: Self.conditionalPasskeyUpgradeKey)
             }
         }
     }
 
-    public private(set) var autoFillIndependentBiometric: Bool = false
-    public private(set) var isUpdatingAutoFillAccessMode: Bool = false
+    public var sshApprovalPolicy: SSHApprovalPolicyPreference {
+        didSet {
+            guard oldValue != sshApprovalPolicy, !isApplyingPolicy else { return }
+            persistCorePatch(CorePolicyPatch(sshApprovalPolicy: sshApprovalPolicy))
+        }
+    }
+
+    public var appearance: AppAppearance {
+        didSet {
+            guard oldValue != appearance, !isApplyingPolicy else { return }
+            persistCorePatch(CorePolicyPatch(appearanceMode: appearance.coreMode))
+        }
+    }
+
+    public var language: AppLanguage {
+        didSet {
+            if oldValue != language {
+                preferences.set(language.rawValue, forKey: Self.languageKey)
+            }
+        }
+    }
 
     public var showUsernamesInList: Bool {
         didSet {
@@ -142,350 +185,158 @@ public final class SettingsViewModel {
         }
     }
 
-    public var lockOnSleepOrScreenLock: Bool {
-        didSet {
-            if oldValue != lockOnSleepOrScreenLock {
-                preferences.set(lockOnSleepOrScreenLock, forKey: Self.lockOnSleepOrScreenLockKey)
-            }
-        }
-    }
-
-    public var sshApprovalPolicy: SSHApprovalPolicy {
-        didSet {
-            if oldValue != sshApprovalPolicy {
-                syncCorePolicyIfNeeded(CorePolicyPatch(sshApprovalPolicy: sshApprovalPolicy))
-            }
-        }
-    }
-
-    public var language: AppLanguage {
-        didSet {
-            if oldValue != language {
-                preferences.set(language.rawValue, forKey: Self.languageKey)
-            }
-        }
-    }
-
-    public var appearance: AppAppearance {
-        didSet {
-            if oldValue != appearance {
-                preferences.set(appearance.rawValue, forKey: Self.appearanceKey)
-            }
-        }
-    }
-
-    /// Returns `true` when `raw` is empty (no override) or a valid `https://` URL with a host
-    /// and without embedded credentials, query strings, or fragments.
-    public static func isValidCustomEndpointURL(_ raw: String) -> Bool {
-        HomelabNetworkViewModel.isValidCustomEndpointURL(raw)
-    }
-
     public var customIdentityURL: String {
-        didSet {
-            if oldValue != customIdentityURL {
-                let trimmed = customIdentityURL.trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmed.isEmpty {
-                    preferences.removeObject(forKey: OpenVaultConstants.Preference.customIdentityURL)
-                } else if Self.isValidCustomEndpointURL(trimmed) {
-                    preferences.set(trimmed, forKey: OpenVaultConstants.Preference.customIdentityURL)
-                }
-            }
-        }
+        get { homelab.identityURL }
+        set { homelab.identityURL = newValue }
     }
 
     public var customAPIURL: String {
-        didSet {
-            if oldValue != customAPIURL {
-                let trimmed = customAPIURL.trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmed.isEmpty {
-                    preferences.removeObject(forKey: OpenVaultConstants.Preference.customAPIURL)
-                } else if Self.isValidCustomEndpointURL(trimmed) {
-                    preferences.set(trimmed, forKey: OpenVaultConstants.Preference.customAPIURL)
-                }
-            }
-        }
+        get { homelab.apiURL }
+        set { homelab.apiURL = newValue }
     }
 
-    public private(set) var biometricEnabled: Bool = false
-    public private(set) var sshAgentStatus: SSHAgentStatus?
+    public var biometricEnabled: Bool {
+        store.activeAccount?.biometricUnlockEnabled ?? false
+    }
+
+    public var autoFillIndependentBiometric: Bool {
+        store.activeAccount?.autoFillAccessMode == .independentBiometric
+    }
+
+    public var sshAgentStatus: SSHAgentStatus {
+        store.sshAgentStatus
+    }
+
     public private(set) var isUpdatingBiometrics: Bool = false
+    public private(set) var isUpdatingAutoFillAccessMode: Bool = false
     public private(set) var isUpdatingSSHAgent: Bool = false
     public var errorMessage: String?
 
-    @ObservationIgnored private let core: any VaultCoreServicing
     @ObservationIgnored private let preferences: any PreferencesStoring
-    @ObservationIgnored private let dispatcher: VaultEventDispatcher?
-    @ObservationIgnored private var isHydratingCorePolicy: Bool = false
-    @ObservationIgnored private var policyWrite: Task<Void, Never>?
-    @ObservationIgnored private var committedPolicyVersion: UInt64?
-    @ObservationIgnored private var policyGeneration: UInt64 = 0
+    @ObservationIgnored private var isApplyingPolicy = false
 
     public init(
-        core: any VaultCoreServicing,
-        preferences: any PreferencesStoring = UserDefaultsPreferencesStore(),
-        dispatcher: VaultEventDispatcher? = nil
+        store: VaultStore,
+        preferences: any PreferencesStoring = UserDefaultsPreferencesStore()
     ) {
-        self.core = core
+        self.store = store
         self.preferences = preferences
-        self.dispatcher = dispatcher
-        self.homelab = HomelabNetworkViewModel(core: core)
+        self.homelab = HomelabNetworkViewModel(session: store.session)
 
-        self.autoLockPolicy = .minutes(15)
-
-        if let rawAction = preferences.string(forKey: OpenVaultConstants.Preference.timeoutAction),
-           let parsedAction = TimeoutAction(rawValue: rawAction) {
-            self.timeoutAction = parsedAction
-        } else {
-            self.timeoutAction = .lock
-        }
-
-        if preferences.object(forKey: OpenVaultConstants.Preference.clipboardTimeout) != nil {
-            self.clipboardLifetime = ClipboardLifetime(
-                seconds: preferences.integer(forKey: OpenVaultConstants.Preference.clipboardTimeout)
-            )
-        } else {
-            self.clipboardLifetime = .oneMinute
-        }
-
-        self.copyCodeAfterFill = true
-        self.autoFillConditionalPasskeyUpgrade = true
-
-        if preferences.object(forKey: Self.showUsernamesInListKey) != nil {
-            self.showUsernamesInList = preferences.bool(forKey: Self.showUsernamesInListKey)
-        } else {
-            self.showUsernamesInList = true
-        }
-
-        if preferences.object(forKey: Self.showInMenuBarKey) != nil {
-            self.showInMenuBar = preferences.bool(forKey: Self.showInMenuBarKey)
-        } else {
-            self.showInMenuBar = true
-        }
-
-        if preferences.object(forKey: Self.lockOnSleepOrScreenLockKey) != nil {
-            self.lockOnSleepOrScreenLock = preferences.bool(forKey: Self.lockOnSleepOrScreenLockKey)
-        } else {
-            self.lockOnSleepOrScreenLock = true
-        }
-
-        self.sshApprovalPolicy = .askEveryTime
-
-        if let rawLang = preferences.string(forKey: Self.languageKey),
-           let parsedLang = AppLanguage(rawValue: rawLang) {
-            self.language = parsedLang
-        } else {
-            self.language = .system
-        }
-
-        if let rawAppearance = preferences.string(forKey: Self.appearanceKey),
-           let parsedAppearance = AppAppearance(rawValue: rawAppearance) {
-            self.appearance = parsedAppearance
-        } else {
-            self.appearance = .system
-        }
-
-        self.customIdentityURL = preferences.string(forKey: OpenVaultConstants.Preference.customIdentityURL) ?? ""
-        self.customAPIURL = preferences.string(forKey: OpenVaultConstants.Preference.customAPIURL) ?? ""
+        let p = store.policy
+        self.autoLockPolicy = AutoLockPolicy(minutes: p.autoLockMinutes)
+        self.timeoutAction = preferences.string(forKey: Self.timeoutActionKey).flatMap(TimeoutAction.init(rawValue:)) ?? .lock
+        self.clipboardLifetime = ClipboardLifetime(seconds: p.clipboardClearSeconds)
+        self.lockOnSleepOrScreenLock = p.lockOnSleep || p.lockOnScreenLock
+        self.copyCodeAfterFill = preferences.object(forKey: Self.copyCodeAfterFillKey) as? Bool ?? true
+        self.autoFillConditionalPasskeyUpgrade = preferences.object(forKey: Self.conditionalPasskeyUpgradeKey) as? Bool ?? true
+        self.sshApprovalPolicy = p.sshApprovalPolicy
+        self.appearance = AppAppearance(coreMode: p.appearanceMode)
+        self.language = preferences.string(forKey: Self.languageKey).flatMap(AppLanguage.init(rawValue:)) ?? .system
+        self.showUsernamesInList = preferences.object(forKey: Self.showUsernamesInListKey) as? Bool ?? true
+        self.showInMenuBar = preferences.object(forKey: Self.showInMenuBarKey) as? Bool ?? true
     }
 
-    public convenience init(
-        core: any VaultCoreServicing,
-        defaults: UserDefaults,
-        dispatcher: VaultEventDispatcher? = nil
-    ) {
-        self.init(
-            core: core,
-            preferences: UserDefaultsPreferencesStore(defaults: defaults),
-            dispatcher: dispatcher
-        )
-    }
-
-    // MARK: - Core-Backed Security Toggles
-
-    /// Loads current biometric state (from `account`), SSH agent status, and core policy preferences from `core`.
-    public func loadStatus(for account: AccountInfo?) async {
-        biometricEnabled = account?.biometricEnabled ?? false
-        sshAgentStatus = await core.sshAgentStatus()
-        if let accountID = account?.id {
+    public func loadFromCore() async {
+        let p = await session.policy()
+        applyCorePolicy(p)
+        if let accountID = store.activeAccountID {
             await homelab.loadHomelabConfig(accountID: accountID)
-        } else {
-            homelab.resetLoadedConfig()
-        }
-        await waitForPolicyWrites()
-        let version = policyGeneration
-        do {
-            let snapshot = try await core.corePolicyPreferences()
-            if version == policyGeneration { applyPolicy(snapshot) }
-        } catch { errorMessage = error.localizedDescription }
-    }
-
-    private func applyPolicy(_ policy: CorePolicySnapshot) {
-        committedPolicyVersion = policy.version
-        isHydratingCorePolicy = true
-        defer { isHydratingCorePolicy = false }
-        copyCodeAfterFill = policy.copyCodeAfterFill
-        autoFillConditionalPasskeyUpgrade = policy.conditionalPasskeyUpgradeEnabled
-        autoFillIndependentBiometric = policy.autoFillIndependentBiometric
-        sshApprovalPolicy = policy.sshApprovalPolicy
-        if let raw = policy.autoLockPolicyJSON {
-            autoLockPolicy = (try? JSONDecoder().decode(AutoLockPolicy.self, from: Data(raw.utf8))) ?? .immediately
-        } else {
-            autoLockPolicy = .minutes(15)
         }
     }
 
-    package func waitForPolicyWrites() async {
-        await policyWrite?.value
+    public func loadStatus(for account: AccountInfo) async {
+        let p = await session.policy()
+        applyCorePolicy(p)
+        homelab.identityURL = account.identityURL ?? ""
+        homelab.apiURL = account.apiURL ?? ""
+        await homelab.loadHomelabConfig(accountID: account.id)
     }
 
-    private func syncCorePolicyIfNeeded(_ patch: CorePolicyPatch) {
-        guard !isHydratingCorePolicy else { return }
-        policyGeneration &+= 1
-        let version = policyGeneration
-        let previous = policyWrite
-        let service = core
-        policyWrite = Task { [weak self] in
-            await previous?.value
-            do {
-                guard let self else { return }
-                var patch = patch
-                patch.expectedVersion = self.committedPolicyVersion
-                let snapshot = try await service.updateCorePolicyPreferences(patch)
-                self.committedPolicyVersion = snapshot.version
-                guard version == self.policyGeneration else { return }
-                self.applyPolicy(snapshot)
-            } catch {
-                let snapshot = try? await service.corePolicyPreferences()
-                guard let self, version == self.policyGeneration else { return }
-                self.applyPolicy(snapshot ?? CorePolicySnapshot(conditionalPasskeyUpgradeEnabled: false, copyCodeAfterFill: false))
-                self.errorMessage = error.localizedDescription
-            }
-        }
-    }
-
-    /// Enables or disables biometric unlock for `accountID`.
-    public func setBiometricEnabled(_ enabled: Bool, accountID: String) async throws {
-        isUpdatingBiometrics = true
-        errorMessage = nil
-        defer { isUpdatingBiometrics = false }
-
-        do {
-            if enabled {
-                try await core.enableBiometricUnlock(accountID: accountID)
-            } else {
-                try await core.disableBiometricUnlock(accountID: accountID)
-            }
-            biometricEnabled = enabled
-            if !enabled, autoFillIndependentBiometric {
-                autoFillIndependentBiometric = false
-            }
-        } catch {
-            errorMessage = error.localizedDescription
-            throw error
-        }
-    }
-
-    /// Enables or disables independent biometric AutoFill (`AutoFillAccessMode.independentBiometric`),
-    /// updating the shared Keychain AutoFill lease immediately.
-    public func setAutoFillIndependentBiometric(_ enabled: Bool, accountID: String?) async throws {
-        isUpdatingAutoFillAccessMode = true
-        errorMessage = nil
-        defer { isUpdatingAutoFillAccessMode = false }
-
-        do {
-            try await core.setAutoFillIndependentBiometric(enabled, accountID: accountID)
-            autoFillIndependentBiometric = enabled
-            committedPolicyVersion = try await core.corePolicyPreferences().version
-        } catch {
-            errorMessage = error.localizedDescription
-            throw error
-        }
-    }
-
-    /// Enables or disables the embedded SSH agent and updates `sshAgentStatus`.
-    @discardableResult
-    public func setSSHAgentEnabled(
-        _ enabled: Bool,
-        useBitwardenCompatPath: Bool? = nil
-    ) async throws -> SSHAgentStatus {
-        isUpdatingSSHAgent = true
-        errorMessage = nil
-        defer { isUpdatingSSHAgent = false }
-
-        let compatPath = useBitwardenCompatPath ?? sshAgentStatus?.useBitwardenCompatPath ?? false
-        do {
-            let status = try await core.setSSHAgentEnabled(
-                enabled,
-                useBitwardenCompatPath: compatPath
-            )
-            sshAgentStatus = status
-            committedPolicyVersion = try await core.corePolicyPreferences().version
-            return status
-        } catch {
-            errorMessage = error.localizedDescription
-            throw error
-        }
-    }
-
-    // MARK: - Auto-Lock Policy Predicates (Deadlines Owned by SessionTimeoutCoordinator)
-
-    public func timeoutDuration(for policy: AutoLockPolicy? = nil) -> Duration? {
-        switch policy ?? autoLockPolicy {
-        case .immediately:
-            return .zero
-        case .minutes(let minutes), .onSystemIdle(let minutes):
-            return .seconds(Int64(max(minutes, 0)) * 60)
-        case .onSleep, .onScreenLock, .onRestart, .never:
-            return nil
-        }
-    }
-
-    public func shouldTriggerTimeout(for event: AutoLockSystemEvent) -> Bool {
-        switch (autoLockPolicy, event) {
-        case (.immediately, .background),
-             (.immediately, .sleep),
-             (.immediately, .screenLock),
-             (.immediately, .restart):
-            return true
-        case (.onSleep, .sleep),
-             (.onScreenLock, .screenLock),
-             (.onRestart, .restart):
-            return true
-        default:
-            return false
-        }
-    }
-
-    public func shouldLock(for event: AutoLockSystemEvent) -> Bool {
-        effectiveTimeoutAction(for: event) != nil
-    }
-
-    public func effectiveTimeoutAction(for event: AutoLockSystemEvent) -> TimeoutAction? {
-        if shouldTriggerTimeout(for: event) {
-            return timeoutAction
-        }
-        if lockOnSleepOrScreenLock && (event == .sleep || event == .screenLock) {
-            return .lock
-        }
-        return nil
-    }
-
-    // MARK: - Transient Session State Cleanup
-
-    /// Purges transient account-scoped session state across composed sub-models on lock,
-    /// sign-out, or account switch.
     public func clearTransientSessionState() {
         homelab.resetLoadedConfig()
         errorMessage = nil
     }
 
-    // MARK: - Private Helpers
+    public func applyCorePolicy(_ policy: CorePolicySnapshot) {
+        isApplyingPolicy = true
+        defer { isApplyingPolicy = false }
+        autoLockPolicy = AutoLockPolicy(minutes: policy.autoLockMinutes)
+        clipboardLifetime = ClipboardLifetime(seconds: policy.clipboardClearSeconds)
+        lockOnSleepOrScreenLock = policy.lockOnSleep || policy.lockOnScreenLock
+        sshApprovalPolicy = policy.sshApprovalPolicy
+        appearance = AppAppearance(coreMode: policy.appearanceMode)
+    }
 
-    private func persistAutoLockPolicy() {
-        if let data = try? JSONEncoder().encode(autoLockPolicy) {
-            if let json = String(data: data, encoding: .utf8) {
-                syncCorePolicyIfNeeded(CorePolicyPatch(autoLockPolicyJSON: json))
-            }
+    @discardableResult
+    public func setBiometricEnabled(_ enabled: Bool) async throws -> AccountInfo {
+        isUpdatingBiometrics = true
+        defer { isUpdatingBiometrics = false }
+        do {
+            let updated = try await session.setBiometricUnlock(enabled: enabled)
+            await store.refreshAll()
+            errorMessage = nil
+            return updated
+        } catch {
+            let mapped = VaultCoreError.map(error)
+            errorMessage = mapped.localizedDescription
+            throw mapped
+        }
+    }
+
+    @discardableResult
+    public func setAutoFillIndependentBiometric(_ enabled: Bool) async throws -> AccountInfo {
+        isUpdatingAutoFillAccessMode = true
+        defer { isUpdatingAutoFillAccessMode = false }
+        let mode: AutoFillAccessMode = enabled ? .independentBiometric : .activeAppSession
+        do {
+            let updated = try await session.configureAutoFillAccess(mode: mode)
+            await store.refreshAll()
+            errorMessage = nil
+            return updated
+        } catch {
+            let mapped = VaultCoreError.map(error)
+            errorMessage = mapped.localizedDescription
+            throw mapped
+        }
+    }
+
+    @discardableResult
+    public func setSSHAgentEnabled(_ enabled: Bool) async throws -> SSHAgentStatus {
+        isUpdatingSSHAgent = true
+        defer { isUpdatingSSHAgent = false }
+        do {
+            let status = try await session.setSSHAgentEnabled(enabled)
+            errorMessage = nil
+            return status
+        } catch {
+            let mapped = VaultCoreError.map(error)
+            errorMessage = mapped.localizedDescription
+            throw mapped
+        }
+    }
+
+    public func clearSSHApprovals() async {
+        await session.clearSSHApprovals()
+    }
+
+    public static func isValidCustomEndpointURL(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return true }
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https",
+              let host = url.host,
+              !host.isEmpty else {
+            return false
+        }
+        return true
+    }
+
+    private func persistCorePatch(_ patch: CorePolicyPatch) {
+        Task { [weak self] in
+            guard let self else { return }
+            _ = try? await self.session.updatePolicy(patch)
         }
     }
 }

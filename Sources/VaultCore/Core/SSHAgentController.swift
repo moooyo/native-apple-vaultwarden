@@ -1,299 +1,170 @@
 import Foundation
-import VaultPrimitives
 import VaultAutoFillEngine
-import VaultCoreAPI
+import VaultPrimitives
 
-/// Thin host delegate consumed by `SSHAgentController` for policy persistence, lease lookup,
-/// and ephemeral re-lock callbacks.
-protocol SSHAgentHostDelegate: Sendable {
-    func applyCorePolicyPatch(_ patch: CorePolicyPatch) async throws -> CorePolicySnapshot
-    func currentLeaseSync(for accountID: String) -> AccountSessionLease?
-    func lock(accountID: String) async -> LockResult
-}
-
-/// Dedicated actor owning the in-process macOS SSH agent server lifecycle, configuration,
-/// approval cache cleanup, and public identity indexing (`ssh_agent_public_identity`).
-///
-/// Start/stop transitions are serialized via `lifecycleGate` and fenced by `desiredGeneration`
-/// so concurrent `applyEnabled` / `stopForTeardown` calls across `await newServer.start()` can
-/// never race or leave a zombie listener running.
+/// Dedicated actor owning the in-process macOS SSH agent server lifecycle,
+/// approval cache cleanup, and public identity indexing (`local-state.json`).
 actor SSHAgentController {
-    private let database: VaultDatabase
+    private let fileStore: VaultFileStore
     private let keyring: VaultKeyring
     private let prompter: any SSHApprovalPrompter
     private let socketPath: String
-    private let compatSocketPath: String?
-    private let lifecycleGate = VaultMutationCoordinator()
 
     private var server: SSHAgentServer?
     private var desiredGeneration: UInt64 = 0
     private(set) var isEnabled: Bool = false
-    private(set) var useBitwardenCompatPath: Bool = false
+    private var lastError: String?
 
     init(
-        database: VaultDatabase,
+        fileStore: VaultFileStore,
         keyring: VaultKeyring,
         prompter: any SSHApprovalPrompter,
-        socketPath: String,
-        compatSocketPath: String?
+        socketPath: String
     ) {
-        self.database = database
+        self.fileStore = fileStore
         self.keyring = keyring
         self.prompter = prompter
         self.socketPath = socketPath
-        self.compatSocketPath = compatSocketPath
     }
 
-    func status() async -> SSHAgentStatus {
-        let isRunning: Bool
+    func status(approvalPolicy: SSHApprovalPolicyPreference) async -> SSHAgentStatus {
+        let running: Bool
+        let cachedCount: Int
+        let activeConns: Int
         if let server {
-            isRunning = await server.isRunning
+            running = await server.isRunning
+            cachedCount = await server.approvalCache.activeCount()
+            activeConns = await server.activeConnectionCount
         } else {
-            isRunning = false
+            running = false
+            cachedCount = 0
+            activeConns = 0
         }
-
         let indexedCount: Int
-        if let activeID = try? await database.activeSession()?.accountID,
-           let rows = try? await database.sshPublicIdentities(accountID: activeID) {
-            indexedCount = rows.count
+        if let activeID = try? await fileStore.activeAccountID(),
+           let state = try? await fileStore.loadLocalState(accountID: activeID) {
+            indexedCount = state.sshPublicIdentities.count
         } else {
             indexedCount = 0
         }
-
         return SSHAgentStatus(
-            isEnabled: isEnabled,
-            isRunning: isRunning,
+            enabled: isEnabled,
+            running: running,
             socketPath: socketPath,
-            useBitwardenCompatPath: useBitwardenCompatPath,
-            indexedKeyCount: indexedCount
+            approvalPolicy: approvalPolicy,
+            indexedKeyCount: indexedCount,
+            cachedApprovalCount: cachedCount,
+            activeConnectionCount: activeConns,
+            lastError: lastError
         )
     }
 
     func applyEnabled(
         _ enabled: Bool,
-        useBitwardenCompatPath: Bool,
-        persistPolicy: Bool,
-        host: any SSHAgentHostDelegate
+        approvalPolicy: SSHApprovalPolicyPreference,
+        onEphemeralRelock: @escaping @Sendable (_ accountID: String) async -> Void
     ) async throws -> SSHAgentStatus {
         desiredGeneration &+= 1
-        let targetGeneration = desiredGeneration
-        return try await lifecycleGate.run { [self] in
-            try await self.performApplyEnabled(
-                enabled,
-                useBitwardenCompatPath: useBitwardenCompatPath,
-                persistPolicy: persistPolicy,
-                host: host,
-                generation: targetGeneration
-            )
-        }
-    }
-
-    private func performApplyEnabled(
-        _ enabled: Bool,
-        useBitwardenCompatPath: Bool,
-        persistPolicy: Bool,
-        host: any SSHAgentHostDelegate,
-        generation: UInt64
-    ) async throws -> SSHAgentStatus {
-        guard generation == desiredGeneration else {
-            return await status()
-        }
+        let targetGen = desiredGeneration
 
         if !enabled {
-            if let server {
-                await server.stop()
-                self.server = nil
+            if let existing = server {
+                await existing.stop()
+                server = nil
             }
-            self.isEnabled = false
-            self.useBitwardenCompatPath = useBitwardenCompatPath
-            if persistPolicy {
-                _ = try? await host.applyCorePolicyPatch(
-                    CorePolicyPatch(sshAgentEnabled: false, sshAgentUseCompatPath: useBitwardenCompatPath)
-                )
-            }
-            return await status()
+            isEnabled = false
+            lastError = nil
+            return await status(approvalPolicy: approvalPolicy)
         }
 
-        if let existing = server {
-            let running = await existing.isRunning
-            guard generation == desiredGeneration else {
-                return await status()
-            }
-            if running && self.useBitwardenCompatPath == useBitwardenCompatPath {
-                self.isEnabled = true
-                if let activeID = try? await database.activeSession()?.accountID,
-                   await keyring.isUnlocked(accountID: activeID) {
-                    await refreshPublicIdentitiesBestEffort(accountID: activeID, host: host)
-                }
-                return await status()
-            }
-            await existing.stop()
-            self.server = nil
+        if let existing = server, await existing.isRunning {
+            isEnabled = true
+            lastError = nil
+            return await status(approvalPolicy: approvalPolicy)
         }
 
-        guard generation == desiredGeneration else {
-            return await status()
-        }
-
-        if let activeID = try? await database.activeSession()?.accountID,
-           await keyring.isUnlocked(accountID: activeID) {
-            await refreshPublicIdentitiesBestEffort(accountID: activeID, host: host)
-        }
-
-        guard generation == desiredGeneration else {
-            return await status()
-        }
-
-        let compatPath = useBitwardenCompatPath ? compatSocketPath : nil
-        let agentConfig = SSHAgentConfiguration(
-            socketPath: socketPath,
-            compatibilitySymlinkPath: compatPath
-        )
+        let agentConfig = SSHAgentConfiguration(socketPath: socketPath)
         let newServer = SSHAgentServer(
             configuration: agentConfig,
-            database: database,
+            fileStore: fileStore,
             keyring: keyring,
             prompter: prompter,
-            ephemeralRelockHandler: { accountID in
-                _ = await host.lock(accountID: accountID)
-            }
+            ephemeralRelockHandler: onEphemeralRelock
         )
 
         do {
             try await newServer.start()
         } catch {
+            lastError = error.localizedDescription
             throw VaultCoreError.map(error)
         }
 
-        // Re-check generation after awaiting `newServer.start()` so a concurrent disable or
-        // teardown request never gets overwritten by a stale start completion.
-        guard generation == desiredGeneration else {
+        guard targetGen == desiredGeneration else {
             await newServer.stop()
-            return await status()
+            return await status(approvalPolicy: approvalPolicy)
         }
 
-        self.server = newServer
-        self.isEnabled = true
-        self.useBitwardenCompatPath = useBitwardenCompatPath
-        if persistPolicy {
-            _ = try? await host.applyCorePolicyPatch(
-                CorePolicyPatch(sshAgentEnabled: true, sshAgentUseCompatPath: useBitwardenCompatPath)
-            )
-        }
-        return await status()
+        server = newServer
+        isEnabled = true
+        lastError = nil
+        return await status(approvalPolicy: approvalPolicy)
     }
 
-    /// Stops the live SSH socket server during teardown without modifying persisted policy.
-    func stopForTeardown() async {
-        desiredGeneration &+= 1
-        try? await lifecycleGate.run { [self] in
-            await self.performStopForTeardown()
-        }
-    }
-
-    private func performStopForTeardown() async {
-        if let server {
-            await server.stop()
-            self.server = nil
-        }
-        isEnabled = false
-    }
-
-    func clearAllApprovals() async {
+    func clearApprovals() async {
         if let server {
             await server.approvalCache.clearAll()
         }
     }
 
-    func clearApprovals(accountID: String) async {
-        if let server {
-            await server.approvalCache.clear(accountID: accountID)
+    func stopForTeardown() async {
+        desiredGeneration &+= 1
+        isEnabled = false
+        if let existing = server {
+            await existing.stop()
+            server = nil
         }
     }
 
-    /// Indexes ONLY public key strings and item names (never private keys) for active eligible
-    /// SSH key ciphers into `ssh_agent_public_identity`.
-    @discardableResult
-    func refreshPublicIdentitiesBestEffort(
-        accountID: String,
-        host: any SSHAgentHostDelegate
-    ) async -> Bool {
-        guard let lease = host.currentLeaseSync(for: accountID),
-              await keyring.isUnlocked(accountID: accountID) else {
-            return false
+    /// Rebuilds the cached SSH public identities in `local-state.json` for `accountID`
+    /// while unlocked (decrypting ONLY item names and public keys, never private keys).
+    func refreshPublicIdentities(accountID: String) async {
+        guard await keyring.isUnlocked(accountID: accountID),
+              let cache = try? await fileStore.loadVaultCache(accountID: accountID) else {
+            return
         }
-        let startRevision = await database.searchRequiredRevision(accountID: accountID)
-        guard let activeCiphers = try? await database.ciphers(accountID: accountID, scope: .active) else {
-            return false
-        }
-
-        var entries: [SSHPublicIdentityRow] = []
-        for row in activeCiphers where row.type == CipherType.sshKey.rawValue
-            && row.deletedDate == nil
-            && row.archivedDate == nil
-            && row.viewPassword
-            && row.reprompt == 0
+        var records: [SSHPublicIdentityRecord] = []
+        for cipher in cache.ciphers.values where
+            cipher.type == .sshKey
+            && cipher.organizationId == nil
+            && cipher.deletedDate == nil
+            && cipher.archivedDate == nil
+            && cipher.reprompt == 0
         {
-            guard let rawName = row.encName,
-                  let encName = try? EncString(parsing: rawName),
-                  let encBlob = row.encBlob,
-                  let payload = try? CipherPayload.decode(from: encBlob),
-                  let encPublicKey = payload.sshKey?.publicKey else {
-                continue
-            }
-
+            guard let encPublicKey = cipher.sshKey?.publicKey else { continue }
             let itemKey: SymmetricCryptoKey?
-            if let rawCipherKey = row.encCipherKey,
-               let parsedCipherKey = try? EncString(parsing: rawCipherKey) {
-                itemKey = try? await keyring.unwrapCipherKey(
-                    parsedCipherKey,
-                    accountID: accountID,
-                    organizationID: row.organizationID
-                )
+            if let encKey = cipher.key {
+                itemKey = try? await keyring.unwrapCipherKey(encKey, accountID: accountID)
             } else {
                 itemKey = nil
             }
             defer { itemKey?.erase() }
 
-            guard let name = try? await keyring.decryptString(
-                      encName,
-                      accountID: accountID,
-                      organizationID: row.organizationID,
-                      cipherKey: itemKey
-                  ),
-                  let publicKey = try? await keyring.decryptString(
-                      encPublicKey,
-                      accountID: accountID,
-                      organizationID: row.organizationID,
-                      cipherKey: itemKey
-                  ),
-                  !publicKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  (try? SSHKeyEncoding.parseAuthorizedPublicKey(publicKey)) != nil else {
+            guard let name = try? await keyring.decryptString(cipher.name, accountID: accountID, cipherKey: itemKey),
+                  let pubLine = try? await keyring.decryptString(encPublicKey, accountID: accountID, cipherKey: itemKey),
+                  let parsed = try? SSHKeyEncoding.parseAuthorizedPublicKey(pubLine) else {
                 continue
             }
-
-            entries.append(
-                SSHPublicIdentityRow(
-                    accountID: accountID,
-                    cipherID: row.id,
-                    name: name,
-                    publicKey: publicKey
+            records.append(
+                SSHPublicIdentityRecord(
+                    cipherID: cipher.id,
+                    itemName: name,
+                    publicKeyBlobBase64: parsed.blob.base64EncodedString(),
+                    revisionDate: BitwardenJSON.formatISO8601Date(cipher.revisionDate)
                 )
             )
         }
-
-        do {
-            guard host.currentLeaseSync(for: accountID)?.matches(lease) == true else { return false }
-            return try await database.inTransaction { [entries] db in
-                guard host.currentLeaseSync(for: accountID)?.matches(lease) == true,
-                      db.searchRequiredRevision(accountID: accountID) == startRevision else {
-                    return false
-                }
-                try db.replaceSSHPublicIdentities(entries, accountID: accountID)
-                return true
-            }
-        } catch {
-            return false
+        _ = try? await fileStore.mutateLocalState(accountID: accountID) { state in
+            state.sshPublicIdentities = records
         }
     }
 }

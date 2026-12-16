@@ -2,7 +2,7 @@ import CArgon2
 import CryptoKit
 import Foundation
 
-public enum KdfParameters: Sendable, Equatable, Codable {
+public enum KdfParameters: Sendable, Equatable, Hashable, Codable {
     case pbkdf2(iterations: Int)
     case argon2id(iterations: Int, memoryMiB: Int, parallelism: Int)
 
@@ -11,6 +11,47 @@ public enum KdfParameters: Sendable, Equatable, Codable {
         switch self {
         case .pbkdf2: return 0
         case .argon2id: return 1
+        }
+    }
+
+    public var iterations: Int {
+        switch self {
+        case .pbkdf2(let iterations): return iterations
+        case .argon2id(let iterations, _, _): return iterations
+        }
+    }
+
+    public var memoryMiB: Int? {
+        switch self {
+        case .pbkdf2: return nil
+        case .argon2id(_, let memoryMiB, _): return memoryMiB
+        }
+    }
+
+    public var parallelism: Int? {
+        switch self {
+        case .pbkdf2: return nil
+        case .argon2id(_, _, let parallelism): return parallelism
+        }
+    }
+
+    public static func fromWire(
+        kdf: Int,
+        iterations: Int,
+        memory: Int? = nil,
+        parallelism: Int? = nil
+    ) -> KdfParameters? {
+        switch kdf {
+        case 0:
+            return .pbkdf2(iterations: iterations)
+        case 1:
+            return .argon2id(
+                iterations: iterations,
+                memoryMiB: memory ?? 64,
+                parallelism: parallelism ?? 4
+            )
+        default:
+            return nil
         }
     }
 }

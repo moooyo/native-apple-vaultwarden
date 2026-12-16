@@ -1,5 +1,5 @@
 import SwiftUI
-import VaultCoreAPI
+import VaultCore
 import VaultPrimitives
 
 /// Reusable SwiftUI `ViewModifier` attaching the shared `RepromptPasswordSheet`, folder

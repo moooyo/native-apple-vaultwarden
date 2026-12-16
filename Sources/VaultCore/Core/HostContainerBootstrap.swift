@@ -1,30 +1,17 @@
-#if canImport(Darwin)
-import Darwin
-#endif
 import Foundation
 import VaultAutoFillEngine
-import VaultCoreAPI
 import VaultPrimitives
 
 /// Shared in-process host composition-root bootstrapper used by both macOS and iOS apps.
 ///
-/// Unifies private SQLite directory creation, App Group snapshot/inbox directory resolution,
-/// process-private vs shared Data Protection Keychain wiring, and `VaultContainer` assembly
-/// so platform shells only supply OS-specific metadata and hooks.
+/// Unifies atomic file-store setup (`Application Support/OpenVault/`), App Group snapshot
+/// directory resolution, split process-private vs shared Data Protection Keychain wiring,
+/// and `VaultSession` assembly.
 public enum HostContainerBootstrap {
-    /// Non-sensitive cold-launch filesystem probe result for staged `.ovevt` AutoFill inbox files.
-    public enum SharedInboxPresence: Sendable, Equatable {
-        case none
-        case present
-        case indeterminate
-    }
-
     public struct Options: Sendable {
-        public let databaseFileName: String
         public let deviceIdentifierDefaultsKey: String
         public let deviceType: Int
         public let deviceName: String
-        public let applyCompleteFileProtection: Bool
         public let appGroupID: String?
         public let sharedGroupSubdirectory: String?
         public let failWhenConfiguredAppGroupUnavailable: Bool
@@ -32,22 +19,18 @@ public enum HostContainerBootstrap {
         public let sshApprovalPrompter: any SSHApprovalPrompter
 
         public init(
-            databaseFileName: String = "openvault.sqlite",
             deviceIdentifierDefaultsKey: String,
             deviceType: Int,
             deviceName: String,
-            applyCompleteFileProtection: Bool = false,
             appGroupID: String?,
             sharedGroupSubdirectory: String? = nil,
             failWhenConfiguredAppGroupUnavailable: Bool = false,
-            sshAgentSocketPath: String = VaultContainerConfiguration.defaultSSHAgentSocketPath(),
+            sshAgentSocketPath: String = VaultSessionConfiguration.defaultSSHAgentSocketPath(),
             sshApprovalPrompter: any SSHApprovalPrompter = DenyAllSSHApprovalPrompter()
         ) {
-            self.databaseFileName = databaseFileName
             self.deviceIdentifierDefaultsKey = deviceIdentifierDefaultsKey
             self.deviceType = deviceType
             self.deviceName = deviceName
-            self.applyCompleteFileProtection = applyCompleteFileProtection
             self.appGroupID = appGroupID
             self.sharedGroupSubdirectory = sharedGroupSubdirectory
             self.failWhenConfiguredAppGroupUnavailable = failWhenConfiguredAppGroupUnavailable
@@ -57,69 +40,52 @@ public enum HostContainerBootstrap {
     }
 
     public struct Result: Sendable {
-        public let container: VaultContainer
-        public let databaseURL: URL
+        public let session: VaultSession
+        public let storageDirectoryURL: URL
         public let sharedGroupDirectoryURL: URL
-        public let inboxDirectoryURL: URL
     }
 
-    /// Bootstraps SQLite, split shared/private Data Protection Keychains, AutoFill snapshot/inbox
-    /// stores, OS credential identity publishing, and `VaultContainer`.
     public static func bootstrap(_ options: Options) async throws -> Result {
-        let privateDataDirectory = try resolvePrivateDatabaseDirectory(
-            applyCompleteFileProtection: options.applyCompleteFileProtection
-        )
+        let privateDataDirectory = try resolvePrivateStorageDirectory()
         let sharedGroupDirectory = try resolveSharedGroupDirectory(
             appGroupID: options.appGroupID,
             subdirectory: options.sharedGroupSubdirectory,
             failWhenUnavailable: options.failWhenConfiguredAppGroupUnavailable,
             fallbackPrivateDirectory: privateDataDirectory
         )
-        let dbURL = privateDataDirectory.appendingPathComponent(options.databaseFileName, isDirectory: false)
 
         let accessGroup = OpenVaultConstants.keychainAccessGroup
         let privateAccessGroup = OpenVaultConstants.privateKeychainAccessGroup
         let service = OpenVaultConstants.keychainService
 
-        let keychain = KeychainBridge(
-            configuration: .dataProtection(
-                accessGroup: accessGroup,
-                service: service
-            )
+        let sharedKeychain = KeychainBridge(
+            configuration: .dataProtection(accessGroup: accessGroup, service: service)
         )
         let privateKeychain = KeychainBridge(
-            configuration: .dataProtection(
-                accessGroup: privateAccessGroup,
-                service: service + ".app-session"
-            )
+            configuration: .dataProtection(accessGroup: privateAccessGroup, service: service + ".app-session")
         )
         let sessionTokenStore = KeychainSessionTokenStore(keychain: privateKeychain)
-        let database = try VaultDatabase(databaseURL: dbURL)
-
+        let fileStore = try VaultFileStore(rootDirectory: privateDataDirectory)
         let keyring = VaultKeyring()
-        let autoFillAccessState = AutoFillAccessStateStore(keychain: keychain)
+        let autoFillAccessState = AutoFillAccessStateStore(keychain: sharedKeychain)
         let snapshotsDirectory = sharedGroupDirectory.appendingPathComponent("snapshots", isDirectory: true)
         let snapshotStore = AutoFillSnapshotStore(directoryURL: snapshotsDirectory)
-        let eventInbox = AutoFillEventInbox(keychain: keychain)
-        let inboxDirectory = sharedGroupDirectory.appendingPathComponent("inbox", isDirectory: true)
-        let identityPublisher = ASCredentialIdentityPublisher()
+        let eventInbox = AutoFillEventInbox(keychain: sharedKeychain)
+        let identityPublisher = SystemCredentialIdentityPublisher()
 
-        let configuration = VaultContainerConfiguration(
+        let configuration = VaultSessionConfiguration(
             deviceMetadata: persistentDeviceMetadata(
                 defaultsKey: options.deviceIdentifierDefaultsKey,
                 deviceType: options.deviceType,
                 deviceName: options.deviceName
             ),
-            sshAgentSocketPath: options.sshAgentSocketPath,
-            sshAgentCompatSocketPath: nil,
-            autoFillAccessMode: .activeAppSession,
-            projectionDebounceDelay: .milliseconds(150)
+            sshAgentSocketPath: options.sshAgentSocketPath
         )
 
-        let container = VaultContainer(
-            database: database,
+        let session = VaultSession(
+            fileStore: fileStore,
             keyring: keyring,
-            keychain: keychain,
+            keychain: sharedKeychain,
             sessionTokenStore: sessionTokenStore,
             autoFillAccessState: autoFillAccessState,
             snapshotStore: snapshotStore,
@@ -130,18 +96,13 @@ public enum HostContainerBootstrap {
         )
 
         return Result(
-            container: container,
-            databaseURL: dbURL,
-            sharedGroupDirectoryURL: sharedGroupDirectory,
-            inboxDirectoryURL: inboxDirectory
+            session: session,
+            storageDirectoryURL: privateDataDirectory,
+            sharedGroupDirectoryURL: sharedGroupDirectory
         )
     }
 
-    // MARK: - Filesystem & Staging Utilities
-
-    public static func resolvePrivateDatabaseDirectory(
-        applyCompleteFileProtection: Bool
-    ) throws -> URL {
+    public static func resolvePrivateStorageDirectory() throws -> URL {
         let appSupportURL = try FileManager.default.url(
             for: .applicationSupportDirectory,
             in: .userDomainMask,
@@ -149,13 +110,9 @@ public enum HostContainerBootstrap {
             create: true
         )
         var directory = appSupportURL.appendingPathComponent("OpenVault", isDirectory: true)
-        var attributes: [FileAttributeKey: Any] = [
-            .posixPermissions: NSNumber(value: 0o700),
-        ]
-        #if os(iOS) || os(macOS)
-        if applyCompleteFileProtection {
-            attributes[.protectionKey] = FileProtectionType.complete
-        }
+        var attributes: [FileAttributeKey: Any] = [.posixPermissions: NSNumber(value: 0o700)]
+        #if os(iOS)
+        attributes[.protectionKey] = FileProtectionType.complete
         #endif
         try FileManager.default.createDirectory(
             at: directory,
@@ -208,7 +165,7 @@ public enum HostContainerBootstrap {
         return directory
     }
 
-    /// Removes orphaned plaintext Send, multipart, and export staging directories from `tmp/`.
+    /// Removes orphaned temporary staging directories from `tmp/`.
     public static func cleanupTemporaryStagingDirectories() {
         let tempDir = FileManager.default.temporaryDirectory
         for directoryName in [
@@ -221,51 +178,20 @@ public enum HostContainerBootstrap {
         }
     }
 
-    /// Non-sensitive cold-launch probe checking whether any staged AutoFill events exist
-    /// in the shared Data Protection Keychain without opening SQLite or decoding payloads.
-    public static func stagedInboxEventPresence() async -> SharedInboxPresence {
-        let keychain = KeychainBridge(
-            configuration: .dataProtection(
-                accessGroup: OpenVaultConstants.keychainAccessGroup,
-                service: OpenVaultConstants.keychainService
-            )
-        )
-        let inbox = AutoFillEventInbox(keychain: keychain)
-        do {
-            return (try await inbox.hasAnyPendingEvents()) ? .present : .none
-        } catch {
-            return .indeterminate
-        }
-    }
-
     public static func persistentDeviceMetadata(
         defaultsKey: String,
         deviceType: Int,
         deviceName: String
     ) -> DeviceMetadata {
-        let defaults = OpenVaultConstants.Preference.defaults
+        let defaults = UserDefaults.standard
         let identifier: String
         if let existing = defaults.string(forKey: defaultsKey), !existing.isEmpty {
             identifier = existing
         } else {
-            let fresh = UUID().uuidString.lowercased()
-            defaults.set(fresh, forKey: defaultsKey)
-            identifier = fresh
+            let created = UUID().uuidString.lowercased()
+            defaults.set(created, forKey: defaultsKey)
+            identifier = created
         }
-        return DeviceMetadata(
-            type: deviceType,
-            identifier: identifier,
-            name: deviceName
-        )
-    }
-
-    private static func isSymlink(_ url: URL) -> Bool {
-        #if canImport(Darwin)
-        var st = stat()
-        guard Darwin.lstat(url.path, &st) == 0 else { return false }
-        return (st.st_mode & S_IFMT) == S_IFLNK
-        #else
-        return false
-        #endif
+        return DeviceMetadata(type: deviceType, identifier: identifier, name: deviceName)
     }
 }

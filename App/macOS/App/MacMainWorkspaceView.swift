@@ -1,6 +1,6 @@
 import AppKit
 import SwiftUI
-import VaultCoreAPI
+import VaultCore
 import VaultUI
 import VaultPrimitives
 
@@ -146,8 +146,6 @@ struct MacMainWorkspaceView: View {
                 viewModel: token.viewModel,
                 accountID: account.id,
                 folders: appState.vaultListModel.folders,
-                organizations: appState.vaultListModel.organizations,
-                collections: appState.vaultListModel.collections,
                 onSaved: { savedSummary in
                     appState.dismissEditSheet()
                     appState.vaultListModel.selectedCipherID = savedSummary.id
@@ -156,11 +154,9 @@ struct MacMainWorkspaceView: View {
                         appState.sidebarSelection = .allItems
                     }
                     Task {
-                        await appState.vaultListModel.load(accountID: account.id)
-                        await appState.itemDetailModel.load(
-                            accountID: account.id,
-                            cipherID: savedSummary.id
-                        )
+                        await appState.store.refreshVaultProjections()
+                        await appState.vaultListModel.reload()
+                        await appState.itemDetailModel.load(cipherID: savedSummary.id)
                     }
                 },
                 onCancel: {
@@ -178,18 +174,26 @@ struct MacMainWorkspaceView: View {
                 await appState.applySidebarSelection(destination, accountID: account.id)
             }
         }
+        .onChange(of: appState.vaultListModel.sortOrder) { _, _ in
+            Task {
+                await appState.vaultListModel.reload()
+            }
+        }
+        .onChange(of: appState.store.vaultRevision) { _, _ in
+            Task {
+                await appState.vaultListModel.reload()
+                appState.reconcileSidebarSelectionAfterVaultReload()
+            }
+        }
         .task(id: "\(account.id)::\(appState.vaultListModel.searchQuery)") {
             let trimmed = appState.vaultListModel.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty {
-                await appState.vaultListModel.restoreCachedSnapshotIfAvailable(accountID: account.id)
-                return
+            if !trimmed.isEmpty {
+                try? await Task.sleep(for: .milliseconds(80))
+                guard !Task.isCancelled else { return }
             }
-            try? await Task.sleep(for: .milliseconds(120))
-            guard !Task.isCancelled else { return }
-            await appState.vaultListModel.search(accountID: account.id)
+            await appState.vaultListModel.reload()
         }
         .task(id: account.id) {
-            guard !appState.vaultListModel.isLoading else { return }
             await appState.applySidebarSelection(appState.sidebarSelection ?? .allItems, accountID: account.id)
         }
     }
@@ -215,7 +219,7 @@ private struct MacSidebarColumnView: View {
         List(selection: $appState.sidebarSelection) {
                 Section {
                     Label("All Items", systemImage: "tray.full.fill")
-                        .badge(appState.vaultListModel.totalActiveCount)
+                        .badge(appState.vaultListModel.activeCount)
                         .tag(MacSidebarDestination.allItems)
 
                     Label {
@@ -224,11 +228,11 @@ private struct MacSidebarColumnView: View {
                         Image(systemName: "star.fill")
                             .foregroundStyle(VaultTokens.Colors.pinned)
                     }
-                    .badge(appState.vaultListModel.pinnedCount)
+                    .badge(appState.vaultListModel.favoritesCount)
                     .tag(MacSidebarDestination.favorites)
 
                     Label("Codes", systemImage: "clock.badge.checkmark.fill")
-                        .badge(appState.vaultListModel.codesCount)
+                        .badge(appState.vaultListModel.totpCount)
                         .tag(MacSidebarDestination.codes)
                 }
 
@@ -247,10 +251,10 @@ private struct MacSidebarColumnView: View {
                             .tag(MacSidebarDestination.folder(folder.id))
                             .contextMenu {
                                 Button("Rename Folder…") {
-                                    appState.commandCoordinator.presentRenameFolder(folder)
+                                    appState.commandCoordinator.beginRenameFolder(folder)
                                 }
                                 Button("Delete Folder", role: .destructive) {
-                                    appState.commandCoordinator.requestDeleteFolder(folder, accountID: account.id)
+                                    appState.commandCoordinator.beginDeleteFolder(folder)
                                 }
                             }
                     }
@@ -264,7 +268,7 @@ private struct MacSidebarColumnView: View {
                         Text("Folders")
                         Spacer()
                         Button {
-                            appState.commandCoordinator.presentCreateFolder()
+                            appState.commandCoordinator.beginCreateFolder()
                         } label: {
                             Image(systemName: "plus")
                                 .font(.caption)
@@ -272,22 +276,6 @@ private struct MacSidebarColumnView: View {
                         .buttonStyle(.plain)
                         .help("New Folder")
                         .accessibilityLabel("New Folder")
-                    }
-                }
-
-                let enabledOrganizations = appState.vaultListModel.organizations.filter(\.enabled)
-                if !enabledOrganizations.isEmpty {
-                    Section("Collections") {
-                        ForEach(enabledOrganizations) { org in
-                            Label(org.name, systemImage: "building.2")
-                                .tag(MacSidebarDestination.organization(org.id))
-
-                            ForEach(appState.vaultListModel.collections(for: org.id)) { collection in
-                                Label(collection.name, systemImage: "rectangle.stack")
-                                    .padding(.leading, 12)
-                                    .tag(MacSidebarDestination.collection(collection.id))
-                            }
-                        }
                     }
                 }
 
@@ -308,12 +296,12 @@ private struct MacSidebarColumnView: View {
                                 : "arrow.triangle.2.circlepath"
                         )
                         .foregroundStyle(
-                            syncReport.headline == .syncFailed || syncReport.headline == .accountKeyChanged
+                            syncReport.lastError != nil
                                 ? VaultTokens.Colors.weak
                                 : (syncReport.needsAttention ? VaultTokens.Colors.expiring : Color.secondary)
                         )
                     }
-                    .badge(syncReport.pendingAutoFillCount > 0 ? syncReport.pendingAutoFillCount : 0)
+                    .badge(syncReport.pendingHandoffs.totalPendingCount)
                     .tag(MacSidebarDestination.sync)
                 }
 

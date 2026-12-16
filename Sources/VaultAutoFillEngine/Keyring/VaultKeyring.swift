@@ -1,23 +1,17 @@
 import Foundation
 import VaultPrimitives
 
-/// Single multi-account key-hierarchy actor owning all in-memory decrypted key material,
-/// lifecycle lock/unlock events, and high-throughput cipher/folder/Send cryptography.
+/// Single-account/key-hierarchy actor owning in-memory decrypted personal `UserKey` material,
+/// lifecycle lock/unlock events, and cipher/folder/Send cryptography.
 public actor VaultKeyring {
     public static let autoFillSnapshotHKDFInfo = "OpenVault.AutoFill.v1"
 
     package struct AccountKeyContext {
         package let userKey: SymmetricCryptoKey
-        package var privateKeyPKCS8: ErasableBuffer?
-        package var organizationKeys: [String: SymmetricCryptoKey]
         package var generation: UInt64
 
         func erase() {
             userKey.erase()
-            privateKeyPKCS8?.erase()
-            for key in organizationKeys.values {
-                key.erase()
-            }
         }
     }
 
@@ -79,13 +73,6 @@ public actor VaultKeyring {
         contexts[accountID]?.generation
     }
 
-    package func renewGeneration(accountID: String, expected: UInt64) throws -> UInt64 {
-        guard contexts[accountID]?.generation == expected else { throw VaultKeyringError.locked }
-        generationCounter &+= 1
-        contexts[accountID]?.generation = generationCounter
-        return generationCounter
-    }
-
     // MARK: - Unlock / Lock Lifecycle
 
     /// Unlocks `accountID` using a master password and KDF parameters (PBKDF2-SHA256 or Argon2id).
@@ -96,8 +83,6 @@ public actor VaultKeyring {
         email: String,
         parameters: KdfParameters,
         protectedUserKey: EncString,
-        protectedPrivateKey: EncString? = nil,
-        protectedOrgKeys: [String: EncString] = [:],
         maximumArgon2MemoryKiB overrideMemoryCapKiB: Int? = nil
     ) async throws -> UInt64 {
         let effectiveCapKiB = min(
@@ -144,21 +129,14 @@ public actor VaultKeyring {
             throw VaultKeyringError.invalidUserKey
         }
 
-        return try await installContext(
-            accountID: accountID,
-            ownedUserKey: userKey,
-            protectedPrivateKey: protectedPrivateKey,
-            protectedOrgKeys: protectedOrgKeys
-        )
+        return await installContext(accountID: accountID, ownedUserKey: userKey)
     }
 
     /// Unlocks `accountID` directly from an already-unwrapped 64-byte `userKey`.
     @discardableResult
     public func unlock(
         accountID: String,
-        userKey: SymmetricCryptoKey,
-        protectedPrivateKey: EncString? = nil,
-        protectedOrgKeys: [String: EncString] = [:]
+        userKey: SymmetricCryptoKey
     ) throws -> UInt64 {
         let ownedKey = userKey.isolatedCopy()
         let isAllZero: Bool
@@ -175,72 +153,7 @@ public actor VaultKeyring {
             throw VaultKeyringError.invalidUserKey
         }
 
-        return try installContext(
-            accountID: accountID,
-            ownedUserKey: ownedKey,
-            protectedPrivateKey: protectedPrivateKey,
-            protectedOrgKeys: protectedOrgKeys
-        )
-    }
-
-    /// Installs or refreshes an unlocked account's RSA private key and/or organization keys.
-    public func installOrganizationKeys(
-        accountID: String,
-        protectedPrivateKey: EncString? = nil,
-        protectedOrgKeys: [String: EncString],
-        replaceExisting: Bool = false,
-        expectedGeneration: UInt64? = nil
-    ) throws {
-        var context = try requireContext(for: accountID)
-        if let expectedGeneration, expectedGeneration != context.generation { throw VaultKeyringError.locked }
-
-        var newPrivateKey: ErasableBuffer?
-        if let protectedPrivateKey {
-            newPrivateKey = try decryptPrivateKey(protectedPrivateKey, using: context.userKey)
-        }
-
-        let activePrivateKey = newPrivateKey ?? context.privateKeyPKCS8
-        var unwrappedOrgKeys: [String: SymmetricCryptoKey] = [:]
-        unwrappedOrgKeys.reserveCapacity(protectedOrgKeys.count)
-
-        do {
-            if !protectedOrgKeys.isEmpty {
-                guard let privateKeyBuffer = activePrivateKey else {
-                    throw VaultKeyringError.privateKeyUnavailable
-                }
-                for (orgID, encOrgKey) in protectedOrgKeys {
-                    unwrappedOrgKeys[orgID] = try unwrapOrganizationKey(
-                        encOrgKey,
-                        privateKeyBuffer: privateKeyBuffer
-                    )
-                }
-            }
-        } catch {
-            newPrivateKey?.erase()
-            for key in unwrappedOrgKeys.values {
-                key.erase()
-            }
-            throw error
-        }
-
-        if let newPrivateKey {
-            context.privateKeyPKCS8?.erase()
-            context.privateKeyPKCS8 = newPrivateKey
-        }
-
-        if replaceExisting {
-            for key in context.organizationKeys.values {
-                key.erase()
-            }
-            context.organizationKeys = unwrappedOrgKeys
-        } else {
-            for (orgID, key) in unwrappedOrgKeys {
-                context.organizationKeys[orgID]?.erase()
-                context.organizationKeys[orgID] = key
-            }
-        }
-
-        contexts[accountID] = context
+        return installContext(accountID: accountID, ownedUserKey: ownedKey)
     }
 
     public func lock(accountID: String) {
@@ -269,70 +182,53 @@ public actor VaultKeyring {
     public func encrypt(
         _ data: Data,
         accountID: String,
-        organizationID: String? = nil,
         cipherKey: SymmetricCryptoKey? = nil
     ) throws -> EncString {
-        let key = try resolveKey(accountID: accountID, organizationID: organizationID, cipherKey: cipherKey)
+        let key = try resolveKey(accountID: accountID, cipherKey: cipherKey)
         return try Self.encryptData(data, using: key)
     }
 
     public func encryptString(
         _ string: String,
         accountID: String,
-        organizationID: String? = nil,
         cipherKey: SymmetricCryptoKey? = nil
     ) throws -> EncString {
-        let key = try resolveKey(accountID: accountID, organizationID: organizationID, cipherKey: cipherKey)
+        let key = try resolveKey(accountID: accountID, cipherKey: cipherKey)
         return try Self.encryptText(string, using: key)
     }
 
     public func decrypt(
         _ encString: EncString,
         accountID: String,
-        organizationID: String? = nil,
         cipherKey: SymmetricCryptoKey? = nil
     ) throws -> Data {
-        let key = try resolveKey(accountID: accountID, organizationID: organizationID, cipherKey: cipherKey)
+        let key = try resolveKey(accountID: accountID, cipherKey: cipherKey)
         return try Self.decryptData(encString, using: key)
     }
 
     public func decryptString(
         _ encString: EncString,
         accountID: String,
-        organizationID: String? = nil,
         cipherKey: SymmetricCryptoKey? = nil
     ) throws -> String {
-        let key = try resolveKey(accountID: accountID, organizationID: organizationID, cipherKey: cipherKey)
+        let key = try resolveKey(accountID: accountID, cipherKey: cipherKey)
         return try Self.decryptText(encString, using: key)
     }
 
     public func unwrapCipherKey(
         _ protectedKey: EncString,
-        accountID: String,
-        organizationID: String? = nil
+        accountID: String
     ) throws -> SymmetricCryptoKey {
-        let wrappingKey = try resolveKey(accountID: accountID, organizationID: organizationID, cipherKey: nil)
+        let wrappingKey = try resolveKey(accountID: accountID, cipherKey: nil)
         return try Self.unwrapSymmetricKey(protectedKey, using: wrappingKey)
     }
 
     public func wrapCipherKey(
         _ cipherKey: SymmetricCryptoKey,
-        accountID: String,
-        organizationID: String? = nil
-    ) throws -> EncString {
-        let wrappingKey = try resolveKey(accountID: accountID, organizationID: organizationID, cipherKey: nil)
-        return try Self.wrapSymmetricKey(cipherKey, using: wrappingKey)
-    }
-
-    public func decryptRSA(
-        _ encString: EncString,
         accountID: String
-    ) throws -> Data {
-        let context = try requireContext(for: accountID)
-        guard let privateKeyBuffer = context.privateKeyPKCS8 else {
-            throw VaultKeyringError.privateKeyUnavailable
-        }
-        return try Self.decryptRSAWithBuffer(encString, privateKeyBuffer: privateKeyBuffer)
+    ) throws -> EncString {
+        let wrappingKey = try resolveKey(accountID: accountID, cipherKey: nil)
+        return try Self.wrapSymmetricKey(cipherKey, using: wrappingKey)
     }
 
     /// Derives a dedicated 32-byte HKDF-SHA256 encryption key from `accountID`'s `UserKey`
@@ -354,44 +250,13 @@ public actor VaultKeyring {
 
     private func installContext(
         accountID: String,
-        ownedUserKey: SymmetricCryptoKey,
-        protectedPrivateKey: EncString?,
-        protectedOrgKeys: [String: EncString]
-    ) throws -> UInt64 {
-        var privateKeyBuffer: ErasableBuffer?
-        var organizationKeys: [String: SymmetricCryptoKey] = [:]
-
-        do {
-            if let protectedPrivateKey {
-                privateKeyBuffer = try decryptPrivateKey(protectedPrivateKey, using: ownedUserKey)
-            }
-            if !protectedOrgKeys.isEmpty {
-                guard let buffer = privateKeyBuffer else {
-                    throw VaultKeyringError.privateKeyUnavailable
-                }
-                organizationKeys.reserveCapacity(protectedOrgKeys.count)
-                for (orgID, encOrgKey) in protectedOrgKeys {
-                    organizationKeys[orgID] = try unwrapOrganizationKey(
-                        encOrgKey,
-                        privateKeyBuffer: buffer
-                    )
-                }
-            }
-        } catch {
-            ownedUserKey.erase()
-            privateKeyBuffer?.erase()
-            for key in organizationKeys.values { key.erase() }
-            if error is VaultKeyringError { throw error }
-            throw VaultKeyringError.invalidUserKey
-        }
-
+        ownedUserKey: SymmetricCryptoKey
+    ) -> UInt64 {
         generationCounter &+= 1
         let generation = generationCounter
 
         let context = AccountKeyContext(
             userKey: ownedUserKey,
-            privateKeyPKCS8: privateKeyBuffer,
-            organizationKeys: organizationKeys,
             generation: generation
         )
 
@@ -410,55 +275,12 @@ public actor VaultKeyring {
         return context
     }
 
-    package func resolveBaseKey(
-        in context: AccountKeyContext,
-        organizationID: String?
-    ) throws -> SymmetricCryptoKey {
-        if let organizationID {
-            guard let orgKey = context.organizationKeys[organizationID] else {
-                throw VaultKeyringError.organizationKeyUnavailable(organizationID)
-            }
-            return orgKey
-        }
-        return context.userKey
-    }
-
     func resolveKey(
         accountID: String,
-        organizationID: String?,
         cipherKey: SymmetricCryptoKey?
     ) throws -> SymmetricCryptoKey {
         let context = try requireContext(for: accountID)
-        if let cipherKey { return cipherKey }
-        return try resolveBaseKey(in: context, organizationID: organizationID)
-    }
-
-    private func decryptPrivateKey(
-        _ protectedPrivateKey: EncString,
-        using userKey: SymmetricCryptoKey
-    ) throws -> ErasableBuffer {
-        var pkcs8Data = try Self.decryptData(protectedPrivateKey, using: userKey)
-        defer { pkcs8Data.withUnsafeMutableBytes(SecureBytes.erase) }
-        guard !pkcs8Data.isEmpty else {
-            throw VaultKeyringError.decryptionFailed
-        }
-        return ErasableBuffer(copying: pkcs8Data)
-    }
-
-    private func unwrapOrganizationKey(
-        _ encOrgKey: EncString,
-        privateKeyBuffer: ErasableBuffer
-    ) throws -> SymmetricCryptoKey {
-        var rawOrgKey = try Self.decryptRSAWithBuffer(encOrgKey, privateKeyBuffer: privateKeyBuffer)
-        defer { rawOrgKey.withUnsafeMutableBytes(SecureBytes.erase) }
-        guard rawOrgKey.count == 64 else {
-            throw VaultKeyringError.decryptionFailed
-        }
-        do {
-            return try SymmetricCryptoKey(combined: rawOrgKey)
-        } catch {
-            throw VaultKeyringError.decryptionFailed
-        }
+        return cipherKey ?? context.userKey
     }
 
     package static func encryptData(_ data: Data, using key: SymmetricCryptoKey) throws -> EncString {
@@ -546,39 +368,6 @@ public actor VaultKeyring {
             return try SymmetricCrypto.encrypt(raw, using: wrappingKey)
         } catch {
             throw VaultKeyringError.encryptionFailed
-        }
-    }
-
-    static func decryptRSAWithBuffer(
-        _ encString: EncString,
-        privateKeyBuffer: ErasableBuffer
-    ) throws -> Data {
-        guard encString.type == .rsa2048_OaepSha1_B64 || encString.type == .rsa2048_OaepSha256_B64 else {
-            throw VaultKeyringError.unsupportedEncryptionType(encString.type.rawValue)
-        }
-
-        var box = SecretBox(count: privateKeyBuffer.count)
-        do {
-            try privateKeyBuffer.withLiveBytes { source in
-                box.withUnsafeMutableBytes { dest in
-                    if !source.isEmpty {
-                        dest.copyMemory(from: source)
-                    }
-                }
-            }
-        } catch {
-            throw VaultKeyringError.decryptionFailed
-        }
-
-        do {
-            return try RSACrypto.decrypt(encString, privateKeyPKCS8: box)
-        } catch let cryptoError as CryptoError {
-            switch cryptoError {
-            case .unsupportedEncStringType(let raw): throw VaultKeyringError.unsupportedEncryptionType(raw)
-            default: throw VaultKeyringError.decryptionFailed
-            }
-        } catch {
-            throw VaultKeyringError.decryptionFailed
         }
     }
 

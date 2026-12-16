@@ -7,14 +7,14 @@ extension BitwardenAPIClient {
     /// Fetches the account's latest revision timestamp (`GET /api/accounts/revision-date`).
     public func revisionDate(
         accountID: String,
-        lease: AccountSessionLease
+        generation: UInt64
     ) async throws -> RevisionDateResponse {
         let url = try environment.apiURL(pathComponents: ["accounts", "revision-date"])
         return try await performAuthenticatedJSON(
             url: url,
             method: "GET",
             accountID: accountID,
-            lease: lease,
+            generation: generation,
             allowRetryOn429: true
         )
     }
@@ -22,7 +22,7 @@ extension BitwardenAPIClient {
     /// Performs a full vault sync (`GET /api/sync`).
     public func sync(
         accountID: String,
-        lease: AccountSessionLease,
+        generation: UInt64,
         excludeDomains: Bool = true
     ) async throws -> SyncResponse {
         let url = try environment.apiURL(
@@ -33,55 +33,34 @@ extension BitwardenAPIClient {
             url: url,
             method: "GET",
             accountID: accountID,
-            lease: lease,
+            generation: generation,
             allowRetryOn429: true
         )
     }
 
     // MARK: - Ciphers
 
-    /// Fetches a single cipher by ID (`GET /api/ciphers/{id}`) for incremental sync.
+    /// Fetches a single cipher by ID (`GET /api/ciphers/{id}`).
     public func fetchCipher(
         id: String,
         accountID: String,
-        lease: AccountSessionLease
+        generation: UInt64
     ) async throws -> CipherResponse {
         let url = try environment.apiURL(pathComponents: ["ciphers", id])
         return try await performAuthenticatedJSON(
             url: url,
             method: "GET",
             accountID: accountID,
-            lease: lease,
+            generation: generation,
             allowRetryOn429: true
         )
     }
 
-    /// Updates collection assignments for an existing organization cipher (`PUT /api/ciphers/{id}/collections`).
-    public func updateCipherCollections(
-        id: String,
-        collectionIDs: [String],
-        accountID: String,
-        lease: AccountSessionLease
-    ) async throws {
-        let url = try environment.apiURL(pathComponents: ["ciphers", id, "collections"])
-        let body = try encodeJSON(CipherCollectionsRequest(collectionIds: collectionIDs))
-        try await performAuthenticatedVoid(
-            url: url,
-            method: "PUT",
-            body: body,
-            accountID: accountID,
-            lease: lease
-        )
-    }
-
     /// Creates a personal cipher (`POST /api/ciphers`).
-    ///
-    /// Uses `isCipherCreate: true` and disables post-send 401 retry so non-idempotent POSTs
-    /// are never double-transmitted.
     public func createCipher(
         _ requestBody: CipherRequest,
         accountID: String,
-        lease: AccountSessionLease
+        generation: UInt64
     ) async throws -> CipherResponse {
         let url = try environment.apiURL(pathComponents: ["ciphers"])
         let body = try encodeJSON(requestBody)
@@ -90,29 +69,7 @@ extension BitwardenAPIClient {
             method: "POST",
             body: body,
             accountID: accountID,
-            lease: lease,
-            isCipherCreate: true,
-            allowRetryOn401: false
-        )
-    }
-
-    /// Creates a cipher assigned to organization collections (`POST /api/ciphers/create`).
-    ///
-    /// Uses `isCipherCreate: true` and disables post-send 401 retry so non-idempotent POSTs
-    /// are never double-transmitted.
-    public func createCipherWithCollections(
-        _ requestBody: CipherCreateWithCollectionsRequest,
-        accountID: String,
-        lease: AccountSessionLease
-    ) async throws -> CipherResponse {
-        let url = try environment.apiURL(pathComponents: ["ciphers", "create"])
-        let body = try encodeJSON(requestBody)
-        return try await performAuthenticatedJSON(
-            url: url,
-            method: "POST",
-            body: body,
-            accountID: accountID,
-            lease: lease,
+            generation: generation,
             isCipherCreate: true,
             allowRetryOn401: false
         )
@@ -123,7 +80,7 @@ extension BitwardenAPIClient {
         id: String,
         request requestBody: CipherRequest,
         accountID: String,
-        lease: AccountSessionLease
+        generation: UInt64
     ) async throws -> CipherResponse {
         let url = try environment.apiURL(pathComponents: ["ciphers", id])
         let body = try encodeJSON(requestBody)
@@ -132,7 +89,7 @@ extension BitwardenAPIClient {
             method: "PUT",
             body: body,
             accountID: accountID,
-            lease: lease
+            generation: generation
         )
     }
 
@@ -140,14 +97,14 @@ extension BitwardenAPIClient {
     public func deleteCipher(
         id: String,
         accountID: String,
-        lease: AccountSessionLease
+        generation: UInt64
     ) async throws {
         let url = try environment.apiURL(pathComponents: ["ciphers", id])
         try await performAuthenticatedVoid(
             url: url,
             method: "DELETE",
             accountID: accountID,
-            lease: lease
+            generation: generation
         )
     }
 
@@ -155,14 +112,14 @@ extension BitwardenAPIClient {
     public func softDeleteCipher(
         id: String,
         accountID: String,
-        lease: AccountSessionLease
+        generation: UInt64
     ) async throws {
         let url = try environment.apiURL(pathComponents: ["ciphers", id, "delete"])
         try await performAuthenticatedVoid(
             url: url,
             method: "PUT",
             accountID: accountID,
-            lease: lease
+            generation: generation
         )
     }
 
@@ -170,14 +127,14 @@ extension BitwardenAPIClient {
     public func restoreCipher(
         id: String,
         accountID: String,
-        lease: AccountSessionLease
+        generation: UInt64
     ) async throws -> CipherResponse {
         let url = try environment.apiURL(pathComponents: ["ciphers", id, "restore"])
         return try await performAuthenticatedJSON(
             url: url,
             method: "PUT",
             accountID: accountID,
-            lease: lease
+            generation: generation
         )
     }
 
@@ -185,14 +142,14 @@ extension BitwardenAPIClient {
     public func archiveCipher(
         id: String,
         accountID: String,
-        lease: AccountSessionLease
+        generation: UInt64
     ) async throws -> CipherResponse {
         let url = try environment.apiURL(pathComponents: ["ciphers", id, "archive"])
         return try await performAuthenticatedJSON(
             url: url,
             method: "PUT",
             accountID: accountID,
-            lease: lease
+            generation: generation
         )
     }
 
@@ -200,14 +157,14 @@ extension BitwardenAPIClient {
     public func unarchiveCipher(
         id: String,
         accountID: String,
-        lease: AccountSessionLease
+        generation: UInt64
     ) async throws -> CipherResponse {
         let url = try environment.apiURL(pathComponents: ["ciphers", id, "unarchive"])
         return try await performAuthenticatedJSON(
             url: url,
             method: "PUT",
             accountID: accountID,
-            lease: lease
+            generation: generation
         )
     }
 
@@ -216,13 +173,13 @@ extension BitwardenAPIClient {
     /// Lists all folders (`GET /api/folders`).
     public func folders(
         accountID: String,
-        lease: AccountSessionLease
+        generation: UInt64
     ) async throws -> [FolderResponse] {
         let url = try environment.apiURL(pathComponents: ["folders"])
         return try await performAuthenticatedList(
             url: url,
             accountID: accountID,
-            lease: lease,
+            generation: generation,
             allowRetryOn429: true
         )
     }
@@ -231,7 +188,7 @@ extension BitwardenAPIClient {
     public func createFolder(
         _ requestBody: FolderRequest,
         accountID: String,
-        lease: AccountSessionLease
+        generation: UInt64
     ) async throws -> FolderResponse {
         let url = try environment.apiURL(pathComponents: ["folders"])
         let body = try encodeJSON(requestBody)
@@ -240,7 +197,7 @@ extension BitwardenAPIClient {
             method: "POST",
             body: body,
             accountID: accountID,
-            lease: lease,
+            generation: generation,
             allowRetryOn401: false
         )
     }
@@ -250,7 +207,7 @@ extension BitwardenAPIClient {
         id: String,
         request requestBody: FolderRequest,
         accountID: String,
-        lease: AccountSessionLease
+        generation: UInt64
     ) async throws -> FolderResponse {
         let url = try environment.apiURL(pathComponents: ["folders", id])
         let body = try encodeJSON(requestBody)
@@ -259,7 +216,7 @@ extension BitwardenAPIClient {
             method: "PUT",
             body: body,
             accountID: accountID,
-            lease: lease
+            generation: generation
         )
     }
 
@@ -267,14 +224,14 @@ extension BitwardenAPIClient {
     public func deleteFolder(
         id: String,
         accountID: String,
-        lease: AccountSessionLease
+        generation: UInt64
     ) async throws {
         let url = try environment.apiURL(pathComponents: ["folders", id])
         try await performAuthenticatedVoid(
             url: url,
             method: "DELETE",
             accountID: accountID,
-            lease: lease
+            generation: generation
         )
     }
 
@@ -283,13 +240,13 @@ extension BitwardenAPIClient {
     /// Lists all Sends (`GET /api/sends`).
     public func sends(
         accountID: String,
-        lease: AccountSessionLease
+        generation: UInt64
     ) async throws -> [SendResponse] {
         let url = try environment.apiURL(pathComponents: ["sends"])
         return try await performAuthenticatedList(
             url: url,
             accountID: accountID,
-            lease: lease,
+            generation: generation,
             allowRetryOn429: true
         )
     }
@@ -298,7 +255,7 @@ extension BitwardenAPIClient {
     public func createTextSend(
         _ requestBody: SendRequest,
         accountID: String,
-        lease: AccountSessionLease
+        generation: UInt64
     ) async throws -> SendResponse {
         let url = try environment.apiURL(pathComponents: ["sends"])
         let body = try encodeJSON(requestBody)
@@ -307,7 +264,7 @@ extension BitwardenAPIClient {
             method: "POST",
             body: body,
             accountID: accountID,
-            lease: lease,
+            generation: generation,
             allowRetryOn401: false
         )
     }
@@ -316,7 +273,7 @@ extension BitwardenAPIClient {
     public func createFileSend(
         _ requestBody: SendRequest,
         accountID: String,
-        lease: AccountSessionLease
+        generation: UInt64
     ) async throws -> SendUploadResponse {
         let url = try environment.apiURL(pathComponents: ["sends", "file", "v2"])
         let body = try encodeJSON(requestBody)
@@ -325,13 +282,12 @@ extension BitwardenAPIClient {
             method: "POST",
             body: body,
             accountID: accountID,
-            lease: lease,
+            generation: generation,
             allowRetryOn401: false
         )
     }
 
-    /// Uploads an encrypted Send file (`POST /api/sends/{id}/file/{fileID}` for direct upload,
-    /// or `PUT` to validated Azure URL for Azure Blob upload).
+    /// Uploads an encrypted Send file (`POST /api/sends/{id}/file/{fileID}` or Azure Blob PUT).
     public func uploadSendFile(
         sendID: String,
         fileID: String,
@@ -340,7 +296,7 @@ extension BitwardenAPIClient {
         uploadURL: URL? = nil,
         uploadType: FileUploadType = .direct,
         accountID: String,
-        lease: AccountSessionLease
+        generation: UInt64
     ) async throws {
         switch uploadType {
         case .direct:
@@ -350,15 +306,13 @@ extension BitwardenAPIClient {
                 fileURL: fileURL,
                 fileName: encryptedFileName ?? "data",
                 accountID: accountID,
-                lease: lease,
+                generation: generation,
                 allowRetryOn401: false
             )
         case .azure:
             guard let uploadURL else {
                 throw NetworkingError.invalidServerURL
             }
-            // Validate full (scheme, host, port) origin so private homelab proxy headers and SPKI
-            // pinning are strictly scoped to the configured Bitwarden server origin.
             let (validated, isSameOrigin) = try environment.validateDownloadURL(uploadURL)
             var request = makeRequest(
                 url: validated,
@@ -380,7 +334,7 @@ extension BitwardenAPIClient {
         id: String,
         request requestBody: SendRequest,
         accountID: String,
-        lease: AccountSessionLease
+        generation: UInt64
     ) async throws -> SendResponse {
         let url = try environment.apiURL(pathComponents: ["sends", id])
         let body = try encodeJSON(requestBody)
@@ -389,7 +343,7 @@ extension BitwardenAPIClient {
             method: "PUT",
             body: body,
             accountID: accountID,
-            lease: lease
+            generation: generation
         )
     }
 
@@ -397,14 +351,14 @@ extension BitwardenAPIClient {
     public func removeSendPassword(
         id: String,
         accountID: String,
-        lease: AccountSessionLease
+        generation: UInt64
     ) async throws -> SendResponse {
         let url = try environment.apiURL(pathComponents: ["sends", id, "remove-password"])
         return try await performAuthenticatedJSON(
             url: url,
             method: "PUT",
             accountID: accountID,
-            lease: lease
+            generation: generation
         )
     }
 
@@ -412,14 +366,14 @@ extension BitwardenAPIClient {
     public func deleteSend(
         id: String,
         accountID: String,
-        lease: AccountSessionLease
+        generation: UInt64
     ) async throws {
         let url = try environment.apiURL(pathComponents: ["sends", id])
         try await performAuthenticatedVoid(
             url: url,
             method: "DELETE",
             accountID: accountID,
-            lease: lease
+            generation: generation
         )
     }
 
@@ -430,7 +384,7 @@ extension BitwardenAPIClient {
         cipherID: String,
         request requestBody: AttachmentUploadRequest,
         accountID: String,
-        lease: AccountSessionLease
+        generation: UInt64
     ) async throws -> AttachmentUploadResponse {
         let url = try environment.apiURL(pathComponents: ["ciphers", cipherID, "attachment", "v2"])
         let body = try encodeJSON(requestBody)
@@ -439,13 +393,12 @@ extension BitwardenAPIClient {
             method: "POST",
             body: body,
             accountID: accountID,
-            lease: lease,
+            generation: generation,
             allowRetryOn401: false
         )
     }
 
-    /// Uploads an encrypted cipher attachment (`POST /api/ciphers/{id}/attachment/{attachmentID}`
-    /// for direct upload, or `PUT` to validated Azure URL).
+    /// Uploads an encrypted cipher attachment.
     public func uploadAttachment(
         cipherID: String,
         attachmentID: String,
@@ -453,7 +406,7 @@ extension BitwardenAPIClient {
         uploadURL: URL? = nil,
         uploadType: FileUploadType = .direct,
         accountID: String,
-        lease: AccountSessionLease
+        generation: UInt64
     ) async throws {
         switch uploadType {
         case .direct:
@@ -462,15 +415,13 @@ extension BitwardenAPIClient {
                 url: url,
                 fileURL: fileURL,
                 accountID: accountID,
-                lease: lease,
+                generation: generation,
                 allowRetryOn401: false
             )
         case .azure:
             guard let uploadURL else {
                 throw NetworkingError.invalidServerURL
             }
-            // Validate full (scheme, host, port) origin so private homelab proxy headers and SPKI
-            // pinning are strictly scoped to the configured Bitwarden server origin.
             let (validated, isSameOrigin) = try environment.validateDownloadURL(uploadURL)
             var request = makeRequest(
                 url: validated,
@@ -492,31 +443,26 @@ extension BitwardenAPIClient {
         cipherID: String,
         attachmentID: String,
         accountID: String,
-        lease: AccountSessionLease
+        generation: UInt64
     ) async throws -> AttachmentDownloadInfo {
         let url = try environment.apiURL(pathComponents: ["ciphers", cipherID, "attachment", attachmentID])
         return try await performAuthenticatedJSON(
             url: url,
             method: "GET",
             accountID: accountID,
-            lease: lease,
+            generation: generation,
             allowRetryOn429: true
         )
     }
 
-    /// Streams encrypted attachment bytes from a server-issued download URL directly to
-    /// `destinationURL`, enforcing same-origin pinning/headers or cross-origin SSRF restrictions
-    /// and a strict `maximumBytes` ceiling.
+    /// Streams encrypted attachment bytes from a server-issued download URL to `destinationURL`.
     public func downloadAttachment(
         from rawURL: URL,
         to destinationURL: URL,
         maximumBytes: Int
     ) async throws {
         let (validatedURL, isSameOrigin) = try environment.validateDownloadURL(rawURL)
-        let request = makeRequest(
-            url: validatedURL,
-            method: "GET"
-        )
+        let request = makeRequest(url: validatedURL, method: "GET")
         let response = try await transport.downloadToFile(
             request,
             destinationURL: destinationURL,
@@ -531,14 +477,14 @@ extension BitwardenAPIClient {
         cipherID: String,
         attachmentID: String,
         accountID: String,
-        lease: AccountSessionLease
+        generation: UInt64
     ) async throws {
         let url = try environment.apiURL(pathComponents: ["ciphers", cipherID, "attachment", attachmentID])
         try await performAuthenticatedVoid(
             url: url,
             method: "DELETE",
             accountID: accountID,
-            lease: lease
+            generation: generation
         )
     }
 }

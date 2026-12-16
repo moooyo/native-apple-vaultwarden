@@ -1,6 +1,6 @@
 import Foundation
 import SwiftUI
-import VaultCoreAPI
+import VaultCore
 import VaultPrimitives
 
 // MARK: - Localization Helpers

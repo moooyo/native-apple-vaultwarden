@@ -2,7 +2,7 @@
 import LocalAuthentication
 #endif
 import SwiftUI
-import VaultCoreAPI
+import VaultCore
 import VaultPrimitives
 
 /// Vault lock screen aligned with the 2026-12-09 Liquid Glass & motion handoff:
@@ -79,7 +79,7 @@ public struct UnlockScreen: View {
         guard !viewModel.showPasswordInput, let vmError = viewModel.errorMessage else {
             return nil
         }
-        if vmError == VaultCoreError.biometricFailed.localizedDescription {
+        if vmError == VaultCoreError.biometricUnavailable.localizedDescription {
             #if os(macOS)
             return VaultSharedStrings.localized("Touch ID Not Recognized", locale: locale)
             #else
@@ -93,7 +93,8 @@ public struct UnlockScreen: View {
         guard viewModel.showPasswordInput, let error = viewModel.errorMessage else {
             return nil
         }
-        if error == VaultCoreError.invalidCredentials.localizedDescription {
+        if error == VaultCoreError.invalidMasterPassword.localizedDescription
+            || error == VaultCoreError.invalidCredentials.localizedDescription {
             return VaultSharedStrings.localized("Incorrect master password", locale: locale)
         }
         return error

@@ -1,5 +1,5 @@
 import SwiftUI
-import VaultCoreAPI
+import VaultCore
 import VaultPrimitives
 
 /// Password, passphrase, and username generator workspace aligned with the 2026-12-09 handoff:
@@ -17,7 +17,7 @@ public struct GeneratorScreen: View {
     private let clipboardLifetime: TimeInterval?
 
     @State private var showCopiedBadge = false
-    @State private var copiedHistoryID: UUID?
+    @State private var copiedHistoryID: String?
     @State private var showClearHistoryConfirmation = false
     @State private var showHistoryInspector = true
     @State private var showHistorySheet = false
@@ -117,7 +117,7 @@ public struct GeneratorScreen: View {
             if viewModel.generatedValue.isEmpty {
                 viewModel.generate()
             }
-            await viewModel.loadHistory(accountID: accountID)
+            await viewModel.loadHistory()
         }
         .onChange(of: viewModel.mode) { _, _ in
             modeSwitchTrigger &+= 1
@@ -175,7 +175,7 @@ public struct GeneratorScreen: View {
             }
             Button(role: .destructive) {
                 Task {
-                    await viewModel.clearHistory(accountID: accountID)
+                    await viewModel.clearHistory()
                 }
             } label: {
                 Text("Clear History", bundle: .module)
@@ -742,7 +742,7 @@ public struct GeneratorScreen: View {
                 }
                 Button(role: .destructive) {
                     Task {
-                        await viewModel.clearHistory(accountID: accountID)
+                        await viewModel.clearHistory()
                     }
                 } label: {
                     Text("Clear History", bundle: .module)
@@ -844,7 +844,7 @@ public struct GeneratorScreen: View {
         copyTrigger &+= 1
         showCopiedBadge = true
         Task {
-            await viewModel.recordCurrentSecret(accountID: accountID)
+            await viewModel.recordCurrentSecret()
         }
     }
 }

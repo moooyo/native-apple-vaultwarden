@@ -1,5 +1,5 @@
 import SwiftUI
-import VaultCoreAPI
+import VaultCore
 import VaultPrimitives
 
 // MARK: - Send Editor Sheet
@@ -17,7 +17,7 @@ struct SendEditorSheet: View {
     let accountID: String
     let serverBaseURL: String
     let clipboardLifetime: TimeInterval?
-    let existing: SendEditDraft?
+    let existing: PlaintextSend?
     let onDismiss: () -> Void
 
     @State private var sendType: SendType
@@ -71,7 +71,7 @@ struct SendEditorSheet: View {
         accountID: String,
         serverBaseURL: String,
         clipboardLifetime: TimeInterval? = nil,
-        existing: SendEditDraft?,
+        existing: PlaintextSend?,
         onDismiss: @escaping () -> Void
     ) {
         self.viewModel = viewModel
@@ -479,31 +479,28 @@ struct SendEditorSheet: View {
             text: sendType == .text ? textContent : nil,
             textHidden: textHidden,
             fileName: selectedFileURL?.lastPathComponent ?? existing?.fileName,
-            deletionDate: deletionDate,
-            expirationDate: hasExpirationDate ? expirationDate : nil,
-            maxAccessCount: hasMaxAccessCount ? maxAccessCount : nil,
             password: password.isEmpty ? nil : password,
-            disabled: disabled,
-            hideEmail: hideEmail
+            maxAccessCount: hasMaxAccessCount ? maxAccessCount : nil,
+            expirationDate: hasExpirationDate ? expirationDate : nil,
+            deletionDate: deletionDate,
+            hideEmail: hideEmail,
+            disabled: disabled
         )
 
         Task {
             do {
                 if let existing {
                     _ = try await viewModel.updateSend(
-                        accountID: accountID,
                         sendID: existing.id,
                         draft: draft
                     )
                 } else {
                     let created = try await viewModel.createSend(
-                        accountID: accountID,
                         draft: draft,
                         fileURL: stagedFileURL
                     )
                     if viewModel.canShare(created),
                        let shareLink = try? await viewModel.fetchSecretForCopy(
-                           accountID: accountID,
                            sendID: created.id,
                            field: .shareURL
                        ),

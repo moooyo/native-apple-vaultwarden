@@ -1,18 +1,15 @@
 import Foundation
 import VaultPrimitives
 
-/// Storage-agnostic encrypted cipher row passed into `VaultKeyring` batch summary
-/// and single-item detail decryption APIs so `VaultKeyring` has zero dependency on `VaultStorage`.
+/// Storage-agnostic encrypted personal cipher input passed into `VaultKeyring`
+/// summary and single-item detail decryption APIs.
 public struct CipherRecordInput: Sendable, Equatable {
     public let id: String
     public let accountID: String
     public let type: CipherType
     public let folderID: String?
-    public let organizationID: String?
     public let favorite: Bool
     public let reprompt: Int
-    public let edit: Bool
-    public let viewPassword: Bool
     public let revisionDate: Date
     public let creationDate: Date?
     public let deletedDate: Date?
@@ -27,11 +24,8 @@ public struct CipherRecordInput: Sendable, Equatable {
         accountID: String,
         type: CipherType,
         folderID: String? = nil,
-        organizationID: String? = nil,
         favorite: Bool = false,
         reprompt: Int = 0,
-        edit: Bool = true,
-        viewPassword: Bool = true,
         revisionDate: Date,
         creationDate: Date? = nil,
         deletedDate: Date? = nil,
@@ -45,11 +39,8 @@ public struct CipherRecordInput: Sendable, Equatable {
         self.accountID = accountID
         self.type = type
         self.folderID = folderID
-        self.organizationID = organizationID
         self.favorite = favorite
         self.reprompt = reprompt
-        self.edit = edit
-        self.viewPassword = viewPassword
         self.revisionDate = revisionDate
         self.creationDate = creationDate
         self.deletedDate = deletedDate
@@ -71,11 +62,8 @@ public struct CipherRecordInput: Sendable, Equatable {
             accountID: accountID,
             type: response.type,
             folderID: response.folderId,
-            organizationID: response.organizationId,
             favorite: response.favorite,
             reprompt: response.reprompt,
-            edit: response.edit ?? true,
-            viewPassword: response.viewPassword ?? true,
             revisionDate: response.revisionDate,
             creationDate: response.creationDate,
             deletedDate: response.deletedDate,

@@ -30,9 +30,9 @@ struct AuthMiddlewareTests {
         let clock = OSAllocatedUnfairLock<ContinuousClock.Instant>(initialState: base)
         let middleware = AuthMiddleware(now: { clock.withLock { $0 } })
 
-        let lease = AccountSessionLease(accountID: "acct-1", sessionID: UUID(), generation: 1)
+        let lease = UInt64(1)
         let initialGrant = AccessGrant(token: "tok-1", expiresIn: 100, now: base) // renewAt = base + 90s
-        await middleware.installGrant(accountID: "acct-1", lease: lease, grant: initialGrant)
+        await middleware.installGrant(accountID: "acct-1", generation: lease, grant: initialGrant)
 
         let refreshCount = OSAllocatedUnfairLock<Int>(initialState: 0)
         let handler: TokenRefreshHandler = { _, _ in
@@ -44,7 +44,7 @@ struct AuthMiddlewareTests {
         // Before renewAt -> no refresh
         let token1 = try await middleware.validBearer(
             accountID: "acct-1",
-            expectedLease: lease,
+            generation: lease,
             refreshHandler: handler
         )
         #expect(token1 == "tok-1")
@@ -54,7 +54,7 @@ struct AuthMiddlewareTests {
         clock.withLock { $0 = base.advanced(by: .seconds(92)) }
         let token2 = try await middleware.validBearer(
             accountID: "acct-1",
-            expectedLease: lease,
+            generation: lease,
             refreshHandler: handler
         )
         #expect(token2 == "tok-2")
@@ -63,7 +63,7 @@ struct AuthMiddlewareTests {
         // Subsequent call uses cached tok-2 without another refresh
         let token3 = try await middleware.validBearer(
             accountID: "acct-1",
-            expectedLease: lease,
+            generation: lease,
             refreshHandler: handler
         )
         #expect(token3 == "tok-2")
@@ -74,10 +74,10 @@ struct AuthMiddlewareTests {
     func concurrentSingleFlightCoalescing() async throws {
         let base = ContinuousClock.now
         let middleware = AuthMiddleware(now: { base.advanced(by: .seconds(95)) })
-        let lease = AccountSessionLease(accountID: "acct-coalesce", sessionID: UUID(), generation: 0)
+        let lease = UInt64(0)
         await middleware.installGrant(
             accountID: "acct-coalesce",
-            lease: lease,
+            generation: lease,
             grant: AccessGrant(token: "stale", expiresIn: 100, now: base)
         )
 
@@ -93,7 +93,7 @@ struct AuthMiddlewareTests {
                 group.addTask {
                     try await middleware.validBearer(
                         accountID: "acct-coalesce",
-                        expectedLease: lease,
+                        generation: lease,
                         refreshHandler: handler
                     )
                 }
@@ -113,10 +113,10 @@ struct AuthMiddlewareTests {
     @Test("401 single-retry refreshes once, succeeds on retry, and respects allowRetryOn401 false")
     func unauthorizedSingleRetry() async throws {
         let middleware = AuthMiddleware()
-        let lease = AccountSessionLease(accountID: "acct-401", sessionID: UUID(), generation: 0)
+        let lease = UInt64(0)
         await middleware.installGrant(
             accountID: "acct-401",
-            lease: lease,
+            generation: lease,
             grant: AccessGrant(token: "tok-old", expiresIn: 3600)
         )
 
@@ -133,7 +133,7 @@ struct AuthMiddlewareTests {
 
         let result: String = try await middleware.executeAuthenticated(
             accountID: "acct-401",
-            expectedLease: lease,
+            generation: lease,
             allowRetryOn401: true,
             refreshHandler: handler
         ) { bearer in
@@ -153,7 +153,7 @@ struct AuthMiddlewareTests {
         await #expect(throws: NetworkingError.unauthorized(message: "Rejected")) {
             _ = try await middleware.executeAuthenticated(
                 accountID: "acct-401",
-                expectedLease: lease,
+                generation: lease,
                 allowRetryOn401: false,
                 refreshHandler: handler
             ) { _ in
@@ -169,7 +169,7 @@ struct AuthMiddlewareTests {
         await #expect(throws: NetworkingError.unauthorized(message: "Always rejected")) {
             _ = try await middleware.executeAuthenticated(
                 accountID: "acct-401",
-                expectedLease: lease,
+                generation: lease,
                 allowRetryOn401: true,
                 refreshHandler: handler
             ) { _ in
@@ -184,10 +184,10 @@ struct AuthMiddlewareTests {
     @Test("Concurrent 401 responses coalesce onto a single refresh and all succeed on retry")
     func concurrent401Coalescing() async throws {
         let middleware = AuthMiddleware()
-        let lease = AccountSessionLease(accountID: "acct-c401", sessionID: UUID(), generation: 0)
+        let lease = UInt64(0)
         await middleware.installGrant(
             accountID: "acct-c401",
-            lease: lease,
+            generation: lease,
             grant: AccessGrant(token: "tok-expired-on-server", expiresIn: 3600)
         )
 
@@ -203,7 +203,7 @@ struct AuthMiddlewareTests {
                 group.addTask {
                     try await middleware.executeAuthenticated(
                         accountID: "acct-c401",
-                        expectedLease: lease,
+                        generation: lease,
                         allowRetryOn401: true,
                         refreshHandler: handler
                     ) { bearer in
@@ -231,11 +231,11 @@ struct AuthMiddlewareTests {
         let base = ContinuousClock.now
         let middleware = AuthMiddleware(now: { base.advanced(by: .seconds(95)) })
 
-        let leaseA = AccountSessionLease(accountID: "acct-aba", sessionID: UUID(), generation: 1)
-        let leaseB = AccountSessionLease(accountID: "acct-aba", sessionID: UUID(), generation: 2)
+        let leaseA = UInt64(1)
+        let leaseB = UInt64(2)
         await middleware.installGrant(
             accountID: "acct-aba",
-            lease: leaseA,
+            generation: leaseA,
             grant: AccessGrant(token: "tok-a-stale", expiresIn: 100, now: base)
         )
 
@@ -244,7 +244,7 @@ struct AuthMiddlewareTests {
         await #expect(throws: NetworkingError.accessTokenUnavailable) {
             _ = try await middleware.validBearer(
                 accountID: "acct-aba",
-                expectedLease: leaseB,
+                generation: leaseB,
                 refreshHandler: { _, _ in
                     wrongLeaseCalls.withLock { $0 += 1 }
                     return AccessGrant(token: "should-not-happen", expiresIn: 300)
@@ -260,7 +260,7 @@ struct AuthMiddlewareTests {
         let staleTask = Task {
             try await middleware.validBearer(
                 accountID: "acct-aba",
-                expectedLease: leaseA,
+                generation: leaseA,
                 refreshHandler: { _, _ in
                     refreshStarted.continuation.yield()
                     for await _ in allowRefreshFinish.stream {
@@ -279,7 +279,7 @@ struct AuthMiddlewareTests {
         // Rotate account to leaseB with a fresh token while leaseA's refresh is mid-flight
         await middleware.installGrant(
             accountID: "acct-aba",
-            lease: leaseB,
+            generation: leaseB,
             grant: AccessGrant(token: "fresh-lease-b", expiresIn: 600, now: base.advanced(by: .seconds(95)))
         )
 
@@ -295,10 +295,10 @@ struct AuthMiddlewareTests {
         }
 
         // Confirm leaseB's grant was NOT clobbered by leaseA's stale refresh
-        #expect(await middleware.currentLease(accountID: "acct-aba") == leaseB)
+        #expect(await middleware.currentGeneration(accountID: "acct-aba") == leaseB)
         let activeToken = try await middleware.validBearer(
             accountID: "acct-aba",
-            expectedLease: leaseB,
+            generation: leaseB,
             refreshHandler: { _, _ in
                 Issue.record("Unexpected refresh for valid leaseB")
                 return AccessGrant(token: "unexpected", expiresIn: 600)
@@ -308,11 +308,11 @@ struct AuthMiddlewareTests {
 
         // 3. Revoke clears account state
         await middleware.revoke(accountID: "acct-aba")
-        #expect(await middleware.currentLease(accountID: "acct-aba") == nil)
+        #expect(await middleware.currentGeneration(accountID: "acct-aba") == nil)
         await #expect(throws: NetworkingError.accessTokenUnavailable) {
             _ = try await middleware.validBearer(
                 accountID: "acct-aba",
-                expectedLease: leaseB,
+                generation: leaseB,
                 refreshHandler: { _, _ in AccessGrant(token: "x", expiresIn: 60) }
             )
         }
@@ -322,8 +322,8 @@ struct AuthMiddlewareTests {
     func registerMatchingLeasePreservesInFlightRefresh() async throws {
         let base = ContinuousClock.now
         let middleware = AuthMiddleware(now: { base })
-        let lease = AccountSessionLease(accountID: "acct-sf", sessionID: UUID(), generation: 1)
-        await middleware.registerLease(accountID: "acct-sf", lease: lease)
+        let lease = UInt64(1)
+        await middleware.registerSession(accountID: "acct-sf", generation: lease)
 
         let refreshStarted = AsyncStream<Void>.makeStream()
         let allowFinish = AsyncStream<Void>.makeStream()
@@ -332,7 +332,7 @@ struct AuthMiddlewareTests {
         let task1 = Task {
             try await middleware.validBearer(
                 accountID: "acct-sf",
-                expectedLease: lease,
+                generation: lease,
                 refreshHandler: { _, _ in
                     callCount.withLock { $0 += 1 }
                     refreshStarted.continuation.yield()
@@ -345,12 +345,12 @@ struct AuthMiddlewareTests {
         for await _ in refreshStarted.stream { break }
 
         // Re-registering the same lease while refresh is in flight must not orphan or duplicate it.
-        await middleware.registerLease(accountID: "acct-sf", lease: lease)
+        await middleware.registerSession(accountID: "acct-sf", generation: lease)
 
         let task2 = Task {
             try await middleware.validBearer(
                 accountID: "acct-sf",
-                expectedLease: lease,
+                generation: lease,
                 refreshHandler: { _, _ in
                     callCount.withLock { $0 += 1 }
                     return AccessGrant(token: "duplicate-should-not-run", expiresIn: 300, now: base)
@@ -371,10 +371,10 @@ struct AuthMiddlewareTests {
     func cancellingSoleWaiterPreservesTokenRotation() async throws {
         let base = ContinuousClock.now
         let middleware = AuthMiddleware(now: { base.advanced(by: .seconds(95)) })
-        let lease = AccountSessionLease(accountID: "acct-cancel", sessionID: UUID(), generation: 1)
+        let lease = UInt64(1)
         await middleware.installGrant(
             accountID: "acct-cancel",
-            lease: lease,
+            generation: lease,
             grant: AccessGrant(token: "tok-stale", expiresIn: 100, now: base)
         )
 
@@ -386,7 +386,7 @@ struct AuthMiddlewareTests {
         let callerTask = Task {
             try await middleware.validBearer(
                 accountID: "acct-cancel",
-                expectedLease: lease,
+                generation: lease,
                 refreshHandler: { _, _ in
                     refreshStarted.continuation.yield()
                     for await _ in allowFinish.stream { break }
@@ -417,7 +417,7 @@ struct AuthMiddlewareTests {
         // Subsequent request immediately reuses the persisted rotated token without another refresh.
         let reused = try await middleware.validBearer(
             accountID: "acct-cancel",
-            expectedLease: lease,
+            generation: lease,
             refreshHandler: { _, _ in
                 Issue.record("Should reuse rotated grant instead of refreshing again")
                 return AccessGrant(token: "unexpected", expiresIn: 600)

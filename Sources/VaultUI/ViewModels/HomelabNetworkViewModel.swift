@@ -1,49 +1,38 @@
 import Foundation
 import Observation
-import VaultCoreAPI
+import VaultCore
 import VaultPrimitives
 
 /// Unified `@MainActor @Observable` ViewModel managing both post-login account custom HTTP
 /// headers (persisted in Core's private Keychain) and pre-login staged overrides (split endpoints
 /// and custom HTTP headers such as Cloudflare Access service tokens).
-///
-/// Security: Sensitive pre-login custom header values are held privately (`@ObservationIgnored`)
-/// and never exposed back into observable UI state.
 @MainActor
 @Observable
 public final class HomelabNetworkViewModel {
-    // MARK: - Post-Login Account Configuration State
-
     public private(set) var homelabConfig: HomelabNetworkConfig = HomelabNetworkConfig()
     public private(set) var isUpdatingHomelabConfig: Bool = false
     public var homelabConfigErrorMessage: String?
 
-    // MARK: - Pre-Login Staged Override State
-
     public var identityURL: String = ""
     public var apiURL: String = ""
     public var customHeadersText: String = ""
-    /// Sorted names of staged custom HTTP headers (values are stored privately and never exposed back).
     public private(set) var configuredCustomHeaderNames: [String] = []
 
-    @ObservationIgnored private let core: (any VaultToolsServicing)?
+    @ObservationIgnored private let session: VaultSession?
     @ObservationIgnored private var loadGeneration: UInt64 = 0
     @ObservationIgnored private var pendingTwoFactorHomelabConfig: HomelabNetworkConfigPatch?
     @ObservationIgnored private var stagedCustomHeaders: [String: String] = [:]
 
-    public init(core: (any VaultToolsServicing)? = nil) {
-        self.core = core
+    public init(session: VaultSession? = nil) {
+        self.session = session
     }
 
-    // MARK: - Post-Login Account Configuration Actions
-
-    /// Loads the redacted per-account Homelab networking configuration from Core.
     public func loadHomelabConfig(accountID: String) async {
-        guard let core else { return }
+        guard let session else { return }
         loadGeneration &+= 1
         let capturedGeneration = loadGeneration
         do {
-            let loaded = try await core.homelabNetworkConfig(accountID: accountID)
+            let loaded = try await session.homelabNetworkConfig(accountID: accountID)
             guard loadGeneration == capturedGeneration else { return }
             homelabConfig = loaded
             homelabConfigErrorMessage = nil
@@ -53,13 +42,12 @@ public final class HomelabNetworkViewModel {
         }
     }
 
-    /// Validates, persists, and live-applies per-account Homelab networking overrides.
     @discardableResult
     public func updateHomelabConfig(
         accountID: String,
         patch: HomelabNetworkConfigPatch
     ) async throws -> HomelabNetworkConfig {
-        guard let core else {
+        guard let session else {
             throw VaultCoreError.invalidInput("Account Homelab service is unavailable.")
         }
         loadGeneration &+= 1
@@ -72,7 +60,7 @@ public final class HomelabNetworkViewModel {
             }
         }
         do {
-            let updated = try await core.updateHomelabNetworkConfig(accountID: accountID, patch: patch)
+            let updated = try await session.updateHomelabNetworkConfig(patch, accountID: accountID)
             guard loadGeneration == capturedGeneration else { return updated }
             homelabConfig = updated
             return updated
@@ -105,7 +93,7 @@ public final class HomelabNetworkViewModel {
     public var hasCustomNetworkConfiguration: Bool {
         !identityURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !apiURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || stagedNetworkConfig.hasCustomConfiguration
+            || stagedNetworkConfig.hasCustomSettings
     }
 
     /// Applies pre-login split-endpoint and custom header overrides staged by the UI sheet.

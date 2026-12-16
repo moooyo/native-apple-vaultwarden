@@ -40,7 +40,7 @@ final class MacSystemActivityAdapter {
             matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown, .scrollWheel]
         ) { [weak self] event in
             MainActor.assumeIsolated {
-                self?.coordinator.recordActivity()
+                self?.coordinator.recordUserActivity()
             }
             return event
         }
@@ -48,19 +48,27 @@ final class MacSystemActivityAdapter {
         let workspaceCenter = NSWorkspace.shared.notificationCenter
         workspaceObservers = [
             workspaceCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.coordinator.handleWillSleep() }
+                Task { @MainActor [weak self] in
+                    await self?.coordinator.handleSystemEvent(.sleep)
+                }
             },
             workspaceCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.coordinator.handleDidWake() }
+                Task { @MainActor [weak self] in
+                    await self?.coordinator.evaluateIdleTimeout()
+                }
             },
             workspaceCenter.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.coordinator.handleSystemEvent(.screenLock) }
+                Task { @MainActor [weak self] in
+                    await self?.coordinator.handleSystemEvent(.screenLock)
+                }
             },
         ]
 
         appObservers = [
             NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.coordinator.handleSystemEvent(.resignActive) }
+                Task { @MainActor [weak self] in
+                    await self?.coordinator.handleSystemEvent(.background)
+                }
             }
         ]
 
@@ -69,7 +77,9 @@ final class MacSystemActivityAdapter {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.coordinator.handleSystemEvent(.screenLock) }
+            Task { @MainActor [weak self] in
+                await self?.coordinator.handleSystemEvent(.screenLock)
+            }
         }
 
         coordinator.start()

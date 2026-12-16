@@ -1,5 +1,5 @@
 import SwiftUI
-import VaultCoreAPI
+import VaultCore
 import VaultPrimitives
 
 // MARK: - Send Detail Content & Sheet
@@ -8,7 +8,7 @@ struct SendDetailContent: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     let send: SendSummary
-    let detail: SendDetailView?
+    let detail: PlaintextSend?
     let revealedSecrets: [SendSecretFieldKind: String]
     let isSubmitting: Bool
     let onRevealSecret: (SendSecretFieldKind) -> Void
@@ -27,8 +27,8 @@ struct SendDetailContent: View {
 
     var body: some View {
         let isExpired = send.expirationDate.map { $0 <= Date() } ?? false
-        let isUnavailable = isExpired || send.disabled || !send.publicationState.allowsSharing
-        let canShareLink = send.hasConfirmedShareLink && !isUnavailable
+        let isUnavailable = isExpired || send.disabled
+        let canShareLink = send.hasShareLink && !isUnavailable
         let canEdit = !isSubmitting
         let revealedShareURL = revealedSecrets[.shareURL]
         let revealedText = revealedSecrets[.text]
@@ -123,10 +123,6 @@ struct SendDetailContent: View {
                         .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
                         #endif
                     }
-                }
-
-                if send.publicationState != .published {
-                    publicationStatusCard
                 }
 
                 if canShareLink {
@@ -239,7 +235,7 @@ struct SendDetailContent: View {
                                     .font(VaultTokens.Typography.body)
                                     .privacySensitive()
                                     .textSelection(.enabled)
-                            } else if let length = detail?.textLength {
+                            } else if let length = detail?.text?.count {
                                 Text("Hidden (\(length) characters)", bundle: .module)
                                     .font(VaultTokens.Typography.body)
                                     .foregroundStyle(.secondary)
@@ -434,44 +430,6 @@ struct SendDetailContent: View {
     }
 
     @ViewBuilder
-    private var publicationStatusCard: some View {
-        let info = publicationStatusPresentation
-        ConcentricRectangleCard {
-            HStack(alignment: .top, spacing: VaultTokens.Spacing.sm) {
-                Image(systemName: info.symbol)
-                    .foregroundStyle(info.tint)
-                    .font(.body.weight(.semibold))
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
-                    Text(info.title, bundle: .module)
-                        .font(VaultTokens.Typography.footnote.weight(.semibold))
-                        .foregroundStyle(info.tint)
-                    Text(info.detail, bundle: .module)
-                        .font(VaultTokens.Typography.footnote)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .accessibilityElement(children: .combine)
-        }
-    }
-
-    private var publicationStatusPresentation: (title: LocalizedStringKey, detail: LocalizedStringKey, symbol: String, tint: Color) {
-        switch send.publicationState {
-        case .published:
-            return ("Synced to server", "Ready to share.", "checkmark.icloud", .green)
-        case .publishUncertain:
-            return (
-                "Waiting for server confirmation",
-                "Creation could not be confirmed with the server. Sync to verify status before sharing.",
-                "exclamationmark.icloud",
-                VaultTokens.Colors.fair
-            )
-        }
-    }
-
-    @ViewBuilder
     private func metadataRow<Value: View>(
         label: Text,
         @ViewBuilder value: () -> Value
@@ -499,7 +457,7 @@ struct SendDetailContent: View {
 
 struct SendDetailSheet: View {
     let send: SendSummary
-    let detail: SendDetailView?
+    let detail: PlaintextSend?
     let revealedSecrets: [SendSecretFieldKind: String]
     let isSubmitting: Bool
     let onRevealSecret: (SendSecretFieldKind) -> Void

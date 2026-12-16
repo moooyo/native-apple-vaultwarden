@@ -1,0 +1,929 @@
+import Darwin
+import Foundation
+import VaultAutoFillEngine
+import VaultPrimitives
+
+extension VaultSession {
+    // MARK: - In-Memory Query, Filter, Search & Folders
+
+    /// Directly filters and sorts the active unlocked account's in-memory `CipherSummary` list.
+    /// Zero SQLite queries, zero keyset pagination.
+    public func queryCiphers(
+        filter: VaultFilter = VaultFilter(),
+        sort: VaultSortOrder = .nameAscending
+    ) async throws -> [CipherSummary] {
+        _ = try await requireUnlockedAccount()
+
+        let queryTokens = filter.searchQuery
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .split(whereSeparator: \.isWhitespace)
+            .map(String.init)
+
+        var scored: [(summary: CipherSummary, score: Int)] = []
+        scored.reserveCapacity(cachedSummaries.count)
+
+        for summary in cachedSummaries {
+            // Scope filter
+            switch filter.scope {
+            case .active:
+                guard summary.isActive else { continue }
+            case .archived:
+                guard summary.isArchived else { continue }
+            case .trashed:
+                guard summary.isTrashed else { continue }
+            case .all:
+                break
+            }
+
+            // Facet filters
+            if let type = filter.type, summary.type != type { continue }
+            if filter.onlyFavorites && !summary.favorite { continue }
+            if filter.onlyWithTOTP && !summary.hasTOTP { continue }
+            if filter.onlyWithPasskeys && !summary.hasPasskey { continue }
+            if filter.unfiledOnly {
+                if summary.folderID != nil { continue }
+            } else if let folderID = filter.folderID {
+                if summary.folderID != folderID { continue }
+            }
+
+            // Search scoring across summary + non-secret SearchDocumentCipher
+            if queryTokens.isEmpty {
+                scored.append((summary, 0))
+            } else {
+                let doc = cachedSearchDocs[summary.id]
+                if let score = Self.matchScore(summary: summary, doc: doc, tokens: queryTokens) {
+                    scored.append((summary, score))
+                }
+            }
+        }
+
+        let recentUse = cachedRecentUse
+        scored.sort { lhs, rhs in
+            if !queryTokens.isEmpty && lhs.score != rhs.score {
+                return lhs.score > rhs.score
+            }
+            return Self.compareSummaries(lhs.summary, rhs.summary, sort: sort, recentUse: recentUse)
+        }
+
+        return scored.map(\.summary)
+    }
+
+    public func allSummaries() async throws -> [CipherSummary] {
+        _ = try await requireUnlockedAccount()
+        return cachedSummaries
+    }
+
+    public func folders() async throws -> [FolderSummary] {
+        _ = try await requireUnlockedAccount()
+        return cachedFolders
+    }
+
+    // MARK: - Live TOTP Codes
+
+    public func totpCodes(at date: Date = Date()) async throws -> [TOTPCodeSnapshot] {
+        let (account, _) = try await requireUnlockedAccount()
+        let cache = try await fileStore.loadVaultCache(accountID: account.id)
+        let totpSummaries = cachedSummaries.filter { $0.isActive && $0.type == .login && $0.hasTOTP }
+
+        var snapshots: [TOTPCodeSnapshot] = []
+        snapshots.reserveCapacity(totpSummaries.count)
+        for summary in totpSummaries {
+            guard let response = cache.ciphers[summary.id],
+                  let record = try? CipherRecordInput(accountID: account.id, response: response),
+                  let rawSeed = try? await keyring.decryptLoginTOTP(accountID: account.id, record: record),
+                  let config = try? TOTP.parse(rawSeed) else {
+                continue
+            }
+            let code = TOTP.code(for: config, at: date)
+            let remaining = TOTP.secondsRemaining(for: config, at: date)
+            snapshots.append(
+                TOTPCodeSnapshot(
+                    cipherID: summary.id,
+                    name: summary.name,
+                    username: summary.subtitle,
+                    code: code,
+                    period: config.period,
+                    remainingSeconds: remaining,
+                    generatedAt: date
+                )
+            )
+        }
+        return snapshots.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    public func totpCode(cipherID: String, at date: Date = Date()) async throws -> TOTPCodeSnapshot? {
+        let (account, _) = try await requireUnlockedAccount()
+        let cache = try await fileStore.loadVaultCache(accountID: account.id)
+        guard let response = cache.ciphers[cipherID],
+              let record = try? CipherRecordInput(accountID: account.id, response: response),
+              let rawSeed = try? await keyring.decryptLoginTOTP(accountID: account.id, record: record),
+              let config = try? TOTP.parse(rawSeed) else {
+            return nil
+        }
+        let code = TOTP.code(for: config, at: date)
+        let summary = cachedSummaries.first { $0.id == cipherID }
+        return TOTPCodeSnapshot(
+            cipherID: cipherID,
+            name: summary?.name ?? "",
+            username: summary?.subtitle,
+            code: code,
+            period: config.period,
+            remainingSeconds: TOTP.secondsRemaining(for: config, at: date),
+            generatedAt: date
+        )
+    }
+
+    // MARK: - Single-Item Decryption & CRUD
+
+    /// Performs just-in-time decryption of a single personal cipher and returns `PlaintextCipher`.
+    public func cipherDetail(
+        id: String,
+        repromptPassword: String? = nil
+    ) async throws -> PlaintextCipher {
+        let (account, _) = try await requireUnlockedAccount()
+        let cache = try await fileStore.loadVaultCache(accountID: account.id)
+        guard let response = cache.ciphers[id] else {
+            throw VaultCoreError.itemNotFound
+        }
+        try await requireRepromptIfNeeded(reprompt: response.reprompt, password: repromptPassword)
+        let record = try CipherRecordInput(accountID: account.id, response: response)
+        do {
+            return try await keyring.decryptDetail(accountID: account.id, record: record)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+    }
+
+    @discardableResult
+    public func createCipher(_ plaintext: PlaintextCipher) async throws -> CipherSummary {
+        let (account, expectedGen) = try await requireUnlockedAccount()
+        let trimmedName = plaintext.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else {
+            throw VaultCoreError.invalidInput("Item name is required.")
+        }
+
+        let encrypted: EncryptedCipherResult
+        do {
+            encrypted = try await keyring.encryptCipher(
+                accountID: account.id,
+                plaintext: plaintext,
+                generatePerItemKey: true
+            )
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        let request = CipherRequest(
+            type: plaintext.type,
+            name: encrypted.encName,
+            notes: encrypted.encNotes,
+            folderId: plaintext.folderID,
+            favorite: plaintext.favorite,
+            reprompt: plaintext.reprompt,
+            key: encrypted.encCipherKey,
+            payload: encrypted.payload
+        )
+
+        let client = try await apiClient(for: account)
+        let created: CipherResponse
+        do {
+            created = try await client.createCipher(request, accountID: account.id, generation: expectedGen)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        return try await commitMutatedCipher(created, accountID: account.id, expectedGeneration: expectedGen)
+    }
+
+    @discardableResult
+    public func updateCipher(
+        _ plaintext: PlaintextCipher,
+        repromptPassword: String? = nil
+    ) async throws -> CipherSummary {
+        let (account, expectedGen) = try await requireUnlockedAccount()
+        guard let id = plaintext.id, !id.isEmpty else {
+            throw VaultCoreError.invalidInput("Cipher ID is required for updates.")
+        }
+        let trimmedName = plaintext.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else {
+            throw VaultCoreError.invalidInput("Item name is required.")
+        }
+
+        let cache = try await fileStore.loadVaultCache(accountID: account.id)
+        guard let existing = cache.ciphers[id] else {
+            throw VaultCoreError.itemNotFound
+        }
+        try await requireRepromptIfNeeded(reprompt: existing.reprompt, password: repromptPassword)
+
+        // Append previous login password to password history if changed.
+        var effectivePlaintext = plaintext
+        if plaintext.type == .login,
+           let existingRecord = try? CipherRecordInput(accountID: account.id, response: existing),
+           let previousDetail = try? await keyring.decryptDetail(accountID: account.id, record: existingRecord),
+           let oldPassword = previousDetail.login?.password,
+           !oldPassword.isEmpty,
+           oldPassword != plaintext.login?.password {
+            var history = effectivePlaintext.passwordHistory
+            history.insert(PlaintextPasswordHistory(password: oldPassword, lastUsedDate: Date()), at: 0)
+            if history.count > 5 { history = Array(history.prefix(5)) }
+            effectivePlaintext.passwordHistory = history
+            effectivePlaintext.login?.passwordRevisionDate = Date()
+        }
+
+        let encrypted: EncryptedCipherResult
+        do {
+            encrypted = try await keyring.encryptCipher(
+                accountID: account.id,
+                plaintext: effectivePlaintext,
+                generatePerItemKey: existing.key != nil,
+                existingEncCipherKey: existing.key,
+                existingAttachments: existing.attachments
+            )
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        let request = CipherRequest(
+            type: effectivePlaintext.type,
+            name: encrypted.encName,
+            notes: encrypted.encNotes,
+            folderId: effectivePlaintext.folderID,
+            favorite: effectivePlaintext.favorite,
+            reprompt: effectivePlaintext.reprompt,
+            key: encrypted.encCipherKey,
+            payload: encrypted.payload,
+            lastKnownRevision: existing.revision
+        )
+
+        let client = try await apiClient(for: account)
+        let updated: CipherResponse
+        do {
+            updated = try await client.updateCipher(
+                id: id,
+                request: request,
+                accountID: account.id,
+                generation: expectedGen
+            )
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        return try await commitMutatedCipher(updated, accountID: account.id, expectedGeneration: expectedGen)
+    }
+
+    @discardableResult
+    public func cloneCipher(
+        id: String,
+        repromptPassword: String? = nil
+    ) async throws -> CipherSummary {
+        var detail = try await cipherDetail(id: id, repromptPassword: repromptPassword)
+        detail.id = nil
+        detail.name = "\(detail.name) - Clone"
+        detail.attachments = []
+        detail.login?.passkeys = []
+        detail.revisionDate = nil
+        detail.creationDate = nil
+        detail.deletedDate = nil
+        detail.archivedDate = nil
+        return try await createCipher(detail)
+    }
+
+    @discardableResult
+    public func toggleFavorite(id: String) async throws -> CipherSummary {
+        let (account, _) = try await requireUnlockedAccount()
+        let cache = try await fileStore.loadVaultCache(accountID: account.id)
+        guard let existing = cache.ciphers[id] else {
+            throw VaultCoreError.itemNotFound
+        }
+        let record = try CipherRecordInput(accountID: account.id, response: existing)
+        var detail = try await keyring.decryptDetail(accountID: account.id, record: record)
+        detail.favorite.toggle()
+        return try await updateCipherWithoutReprompt(detail, existing: existing, account: account)
+    }
+
+    private func updateCipherWithoutReprompt(
+        _ plaintext: PlaintextCipher,
+        existing: CipherResponse,
+        account: StoredAccount
+    ) async throws -> CipherSummary {
+        let expectedGen = generation
+        let encrypted = try await keyring.encryptCipher(
+            accountID: account.id,
+            plaintext: plaintext,
+            generatePerItemKey: existing.key != nil,
+            existingEncCipherKey: existing.key,
+            existingAttachments: existing.attachments
+        )
+        let request = CipherRequest(
+            type: plaintext.type,
+            name: encrypted.encName,
+            notes: encrypted.encNotes,
+            folderId: plaintext.folderID,
+            favorite: plaintext.favorite,
+            reprompt: plaintext.reprompt,
+            key: encrypted.encCipherKey,
+            payload: encrypted.payload,
+            lastKnownRevision: existing.revision
+        )
+        let client = try await apiClient(for: account)
+        let updated: CipherResponse
+        do {
+            updated = try await client.updateCipher(
+                id: existing.id,
+                request: request,
+                accountID: account.id,
+                generation: expectedGen
+            )
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+        return try await commitMutatedCipher(updated, accountID: account.id, expectedGeneration: expectedGen)
+    }
+
+    public func softDeleteCipher(id: String, repromptPassword: String? = nil) async throws {
+        let (account, expectedGen) = try await requireUnlockedAccount()
+        let cache = try await fileStore.loadVaultCache(accountID: account.id)
+        guard let existing = cache.ciphers[id] else {
+            throw VaultCoreError.itemNotFound
+        }
+        try await requireRepromptIfNeeded(reprompt: existing.reprompt, password: repromptPassword)
+
+        let client = try await apiClient(for: account)
+        do {
+            try await client.softDeleteCipher(id: id, accountID: account.id, generation: expectedGen)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        // Fetch authoritative trashed cipher or mark deletedDate locally if server returns 200.
+        if let fetched = try? await client.fetchCipher(id: id, accountID: account.id, generation: expectedGen) {
+            _ = try await commitMutatedCipher(fetched, accountID: account.id, expectedGeneration: expectedGen)
+        } else {
+            let trashed = CipherResponse(
+                id: existing.id,
+                organizationId: nil,
+                folderId: existing.folderId,
+                type: existing.type,
+                name: existing.name,
+                notes: existing.notes,
+                favorite: existing.favorite,
+                reprompt: existing.reprompt,
+                login: existing.login,
+                card: existing.card,
+                identity: existing.identity,
+                secureNote: existing.secureNote,
+                sshKey: existing.sshKey,
+                fields: existing.fields,
+                attachments: existing.attachments,
+                passwordHistory: existing.passwordHistory,
+                key: existing.key,
+                revisionDate: Date(),
+                creationDate: existing.creationDate,
+                deletedDate: Date(),
+                archivedDate: existing.archivedDate
+            )
+            _ = try await commitMutatedCipher(trashed, accountID: account.id, expectedGeneration: expectedGen)
+        }
+    }
+
+    @discardableResult
+    public func restoreCipher(id: String) async throws -> CipherSummary {
+        let (account, expectedGen) = try await requireUnlockedAccount()
+        let client = try await apiClient(for: account)
+        let restored: CipherResponse
+        do {
+            restored = try await client.restoreCipher(id: id, accountID: account.id, generation: expectedGen)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+        return try await commitMutatedCipher(restored, accountID: account.id, expectedGeneration: expectedGen)
+    }
+
+    public func deleteCipherPermanently(id: String, repromptPassword: String? = nil) async throws {
+        let (account, expectedGen) = try await requireUnlockedAccount()
+        let cache = try await fileStore.loadVaultCache(accountID: account.id)
+        if let existing = cache.ciphers[id] {
+            try await requireRepromptIfNeeded(reprompt: existing.reprompt, password: repromptPassword)
+        }
+        let client = try await apiClient(for: account)
+        do {
+            try await client.deleteCipher(id: id, accountID: account.id, generation: expectedGen)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        try requireGeneration(expectedGen, accountID: account.id)
+        try await fileStore.mutateVaultCache(accountID: account.id) { cache in
+            cache.ciphers.removeValue(forKey: id)
+        }
+        try await rebuildInMemoryIndex(accountID: account.id, expectedGeneration: expectedGen)
+        emit(.vaultChanged(accountID: account.id))
+        await refreshDerivedProjections(accountID: account.id, expectedGeneration: expectedGen)
+    }
+
+    @discardableResult
+    public func archiveCipher(id: String) async throws -> CipherSummary {
+        let (account, expectedGen) = try await requireUnlockedAccount()
+        let client = try await apiClient(for: account)
+        let archived: CipherResponse
+        do {
+            archived = try await client.archiveCipher(id: id, accountID: account.id, generation: expectedGen)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+        return try await commitMutatedCipher(archived, accountID: account.id, expectedGeneration: expectedGen)
+    }
+
+    @discardableResult
+    public func unarchiveCipher(id: String) async throws -> CipherSummary {
+        let (account, expectedGen) = try await requireUnlockedAccount()
+        let client = try await apiClient(for: account)
+        let unarchived: CipherResponse
+        do {
+            unarchived = try await client.unarchiveCipher(id: id, accountID: account.id, generation: expectedGen)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+        return try await commitMutatedCipher(unarchived, accountID: account.id, expectedGeneration: expectedGen)
+    }
+
+    @discardableResult
+    public func deletePasskey(
+        cipherID: String,
+        credentialID: String,
+        repromptPassword: String? = nil
+    ) async throws -> PlaintextCipher {
+        var detail = try await cipherDetail(id: cipherID, repromptPassword: repromptPassword)
+        guard var login = detail.login else {
+            throw VaultCoreError.itemNotFound
+        }
+        let targetCanonical = VaultKeyring.canonicalCredentialID(credentialID) ?? credentialID
+        let originalCount = login.passkeys.count
+        login.passkeys.removeAll { pk in
+            guard let id = pk.credentialID else { return false }
+            return id == credentialID || VaultKeyring.canonicalCredentialID(id) == targetCanonical
+        }
+        guard login.passkeys.count < originalCount else {
+            throw VaultCoreError.itemNotFound
+        }
+        detail.login = login
+        _ = try await updateCipher(detail, repromptPassword: repromptPassword)
+        return try await cipherDetail(id: cipherID, repromptPassword: repromptPassword)
+    }
+
+    public func recordItemUse(id: String) async {
+        guard let (account, _) = try? await requireUnlockedAccount() else { return }
+        let now = Date()
+        cachedRecentUse[id] = now
+        _ = try? await fileStore.mutateLocalState(accountID: account.id) { state in
+            state.recentUse[id] = now
+        }
+    }
+
+    // MARK: - Folders
+
+    @discardableResult
+    public func createFolder(name: String) async throws -> FolderSummary {
+        let (account, expectedGen) = try await requireUnlockedAccount()
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw VaultCoreError.invalidInput("Folder name is required.")
+        }
+
+        let encName: EncString
+        do {
+            encName = try await keyring.encryptString(trimmed, accountID: account.id)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        let client = try await apiClient(for: account)
+        let created: FolderResponse
+        do {
+            created = try await client.createFolder(
+                FolderRequest(name: encName),
+                accountID: account.id,
+                generation: expectedGen
+            )
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        try requireGeneration(expectedGen, accountID: account.id)
+        try await fileStore.mutateVaultCache(accountID: account.id) { cache in
+            cache.folders[created.id] = created
+        }
+        try await rebuildInMemoryIndex(accountID: account.id, expectedGeneration: expectedGen)
+        emit(.vaultChanged(accountID: account.id))
+        return cachedFolders.first { $0.id == created.id }
+            ?? FolderSummary(id: created.id, accountID: account.id, name: trimmed, revisionDate: created.revisionDate)
+    }
+
+    @discardableResult
+    public func renameFolder(id: String, name: String) async throws -> FolderSummary {
+        let (account, expectedGen) = try await requireUnlockedAccount()
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw VaultCoreError.invalidInput("Folder name is required.")
+        }
+
+        let encName: EncString
+        do {
+            encName = try await keyring.encryptString(trimmed, accountID: account.id)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        let client = try await apiClient(for: account)
+        let updated: FolderResponse
+        do {
+            updated = try await client.updateFolder(
+                id: id,
+                request: FolderRequest(name: encName),
+                accountID: account.id,
+                generation: expectedGen
+            )
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        try requireGeneration(expectedGen, accountID: account.id)
+        try await fileStore.mutateVaultCache(accountID: account.id) { cache in
+            cache.folders[updated.id] = updated
+        }
+        try await rebuildInMemoryIndex(accountID: account.id, expectedGeneration: expectedGen)
+        emit(.vaultChanged(accountID: account.id))
+        return cachedFolders.first { $0.id == updated.id }
+            ?? FolderSummary(id: updated.id, accountID: account.id, name: trimmed, revisionDate: updated.revisionDate)
+    }
+
+    public func deleteFolder(id: String) async throws {
+        let (account, expectedGen) = try await requireUnlockedAccount()
+        let client = try await apiClient(for: account)
+        do {
+            try await client.deleteFolder(id: id, accountID: account.id, generation: expectedGen)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        try requireGeneration(expectedGen, accountID: account.id)
+        try await fileStore.mutateVaultCache(accountID: account.id) { cache in
+            cache.folders.removeValue(forKey: id)
+            for (cipherID, var cipher) in cache.ciphers where cipher.folderId == id {
+                cipher.folderId = nil
+                cache.ciphers[cipherID] = cipher
+            }
+        }
+        try await rebuildInMemoryIndex(accountID: account.id, expectedGeneration: expectedGen)
+        emit(.vaultChanged(accountID: account.id))
+    }
+
+    // MARK: - Attachments
+
+    @discardableResult
+    public func uploadAttachment(
+        cipherID: String,
+        fileURL: URL,
+        fileName: String? = nil,
+        repromptPassword: String? = nil
+    ) async throws -> PlaintextCipher {
+        let (account, expectedGen) = try await requireUnlockedAccount()
+        let cache = try await fileStore.loadVaultCache(accountID: account.id)
+        guard let existing = cache.ciphers[cipherID] else {
+            throw VaultCoreError.itemNotFound
+        }
+        guard existing.deletedDate == nil else {
+            throw VaultCoreError.invalidInput("Restore this item from Trash before adding attachments.")
+        }
+        try await requireRepromptIfNeeded(reprompt: existing.reprompt, password: repromptPassword)
+
+        let rawName = (fileName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? fileName!
+            : fileURL.lastPathComponent
+        let sanitizedName = rawName
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\\", with: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sanitizedName.isEmpty else {
+            throw VaultCoreError.invalidInput("Attachment filename is required.")
+        }
+
+        let prepared = try await keyring.prepareAttachmentUpload(
+            accountID: account.id,
+            fileName: sanitizedName,
+            encCipherKey: existing.key
+        )
+        defer { prepared.contentKey.erase() }
+
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("openvault-att-up-\(UUID().uuidString.lowercased()).tmp")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        let didStartScope = fileURL.startAccessingSecurityScopedResource()
+        defer { if didStartScope { fileURL.stopAccessingSecurityScopedResource() } }
+
+        let contentKey = prepared.contentKey
+        let maxBytes = configuration.maximumSendFileBytes
+        let encryptedByteCount: Int = try await computePool.run {
+            let input = try FileHandle(forReadingFrom: fileURL)
+            defer { try? input.close() }
+            FileManager.default.createFile(
+                atPath: tempURL.path,
+                contents: nil,
+                attributes: [.posixPermissions: 0o600]
+            )
+            let output = try FileHandle(forWritingTo: tempURL)
+            defer { try? output.close() }
+            return try SendCryptography.writeEncryptedFile(
+                from: input,
+                to: output,
+                using: contentKey,
+                maximumBytes: maxBytes
+            )
+        }
+
+        let client = try await apiClient(for: account)
+        let reservation: AttachmentUploadResponse
+        do {
+            reservation = try await client.createAttachment(
+                cipherID: cipherID,
+                request: AttachmentUploadRequest(
+                    key: prepared.wrappedKey,
+                    fileName: prepared.encryptedFileName,
+                    fileSize: encryptedByteCount
+                ),
+                accountID: account.id,
+                generation: expectedGen
+            )
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+        guard !reservation.attachmentId.isEmpty,
+              let uploadType = FileUploadType(rawValue: reservation.fileUploadType) else {
+            throw VaultCoreError.conflict("Unexpected attachment reservation response.")
+        }
+
+        do {
+            try await client.uploadAttachment(
+                cipherID: cipherID,
+                attachmentID: reservation.attachmentId,
+                fileURL: tempURL,
+                uploadURL: reservation.url,
+                uploadType: uploadType,
+                accountID: account.id,
+                generation: expectedGen
+            )
+            let refreshed = try await client.fetchCipher(id: cipherID, accountID: account.id, generation: expectedGen)
+            _ = try await commitMutatedCipher(refreshed, accountID: account.id, expectedGeneration: expectedGen)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        return try await cipherDetail(id: cipherID, repromptPassword: repromptPassword)
+    }
+
+    public func downloadAttachment(
+        cipherID: String,
+        attachmentID: String,
+        repromptPassword: String? = nil
+    ) async throws -> DownloadedAttachment {
+        let (account, expectedGen) = try await requireUnlockedAccount()
+        let cache = try await fileStore.loadVaultCache(accountID: account.id)
+        guard let existing = cache.ciphers[cipherID] else {
+            throw VaultCoreError.itemNotFound
+        }
+        try await requireRepromptIfNeeded(reprompt: existing.reprompt, password: repromptPassword)
+
+        let client = try await apiClient(for: account)
+        let info: AttachmentDownloadInfo
+        do {
+            info = try await client.attachmentDownloadInfo(
+                cipherID: cipherID,
+                attachmentID: attachmentID,
+                accountID: account.id,
+                generation: expectedGen
+            )
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        let localAtt = existing.attachments?.first { $0.id == attachmentID }
+        let resolved = try await keyring.resolveAttachmentDecryption(
+            accountID: account.id,
+            encAttachmentKey: info.key ?? localAtt?.key,
+            encFileName: info.fileName ?? localAtt?.fileName,
+            encCipherKey: existing.key
+        )
+        defer { resolved.contentKey.erase() }
+
+        let encryptedTempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("openvault-att-dl-\(UUID().uuidString.lowercased()).tmp")
+        defer { try? FileManager.default.removeItem(at: encryptedTempURL) }
+
+        do {
+            try await client.downloadAttachment(
+                from: info.url,
+                to: encryptedTempURL,
+                maximumBytes: configuration.maximumSendFileBytes
+            )
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        let contentKey = resolved.contentKey
+        let maxBytes = configuration.maximumSendFileBytes
+        let decryptedData: Data = try await computePool.run {
+            let input = try FileHandle(forReadingFrom: encryptedTempURL)
+            defer { try? input.close() }
+            let outURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("openvault-att-plain-\(UUID().uuidString.lowercased()).tmp")
+            let fd = Darwin.open(outURL.path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+            guard fd >= 0 else {
+                throw VaultCoreError.storage("Unable to allocate anonymous temporary file.")
+            }
+            _ = Darwin.unlink(outURL.path)
+            let output = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            _ = try SendCryptography.readDecryptedFile(
+                from: input,
+                to: output,
+                using: contentKey,
+                maximumBytes: maxBytes
+            )
+            try output.seek(toOffset: 0)
+            return try output.readToEnd() ?? Data()
+        }
+
+        return DownloadedAttachment(
+            attachmentID: attachmentID,
+            fileName: resolved.fileName ?? "attachment",
+            data: decryptedData
+        )
+    }
+
+    @discardableResult
+    public func deleteAttachment(
+        cipherID: String,
+        attachmentID: String,
+        repromptPassword: String? = nil
+    ) async throws -> PlaintextCipher {
+        let (account, expectedGen) = try await requireUnlockedAccount()
+        let cache = try await fileStore.loadVaultCache(accountID: account.id)
+        guard let existing = cache.ciphers[cipherID] else {
+            throw VaultCoreError.itemNotFound
+        }
+        try await requireRepromptIfNeeded(reprompt: existing.reprompt, password: repromptPassword)
+
+        let client = try await apiClient(for: account)
+        do {
+            try await client.deleteAttachment(
+                cipherID: cipherID,
+                attachmentID: attachmentID,
+                accountID: account.id,
+                generation: expectedGen
+            )
+            let refreshed = try await client.fetchCipher(id: cipherID, accountID: account.id, generation: expectedGen)
+            _ = try await commitMutatedCipher(refreshed, accountID: account.id, expectedGeneration: expectedGen)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        return try await cipherDetail(id: cipherID, repromptPassword: repromptPassword)
+    }
+
+    // MARK: - Password Generator History
+
+    public func generatorHistory() async throws -> [GeneratorHistoryItem] {
+        let (account, _) = try await requireUnlockedAccount()
+        let state = try await fileStore.loadLocalState(accountID: account.id)
+        return state.generatorHistory
+    }
+
+    @discardableResult
+    public func recordGeneratedPassword(_ value: String) async throws -> [GeneratorHistoryItem] {
+        let (account, _) = try await requireUnlockedAccount()
+        guard !value.isEmpty else { return try await generatorHistory() }
+        return try await fileStore.mutateLocalState(accountID: account.id) { state in
+            state.generatorHistory.removeAll { $0.value == value }
+            state.generatorHistory.insert(GeneratorHistoryItem(value: value), at: 0)
+            return state.generatorHistory
+        }
+    }
+
+    public func clearGeneratorHistory() async throws {
+        let (account, _) = try await requireUnlockedAccount()
+        try await fileStore.mutateLocalState(accountID: account.id) { state in
+            state.generatorHistory.removeAll()
+        }
+    }
+
+    // MARK: - Internal Commit & Search Scoring Helpers
+
+    func commitMutatedCipher(
+        _ response: CipherResponse,
+        accountID: String,
+        expectedGeneration: UInt64
+    ) async throws -> CipherSummary {
+        try requireGeneration(expectedGeneration, accountID: accountID)
+        try await fileStore.mutateVaultCache(accountID: accountID) { cache in
+            cache.ciphers[response.id] = response
+        }
+        try await rebuildInMemoryIndex(accountID: accountID, expectedGeneration: expectedGeneration)
+        emit(.vaultChanged(accountID: accountID))
+        await refreshDerivedProjections(accountID: accountID, expectedGeneration: expectedGeneration)
+
+        if let summary = cachedSummaries.first(where: { $0.id == response.id }) {
+            return summary
+        }
+        throw VaultCoreError.itemNotFound
+    }
+
+    private static func matchScore(
+        summary: CipherSummary,
+        doc: SearchDocumentCipher?,
+        tokens: [String]
+    ) -> Int? {
+        let lowerName = summary.name.lowercased()
+        let lowerSubtitle = summary.subtitle?.lowercased() ?? ""
+        let lowerDomains = summary.domains.map { $0.lowercased() }
+
+        var extraFields: [String] = []
+        if let doc {
+            if let notes = doc.notes, !notes.isEmpty { extraFields.append(notes.lowercased()) }
+            if let u = doc.loginUsername, !u.isEmpty { extraFields.append(u.lowercased()) }
+            for uri in doc.loginURIs { extraFields.append(uri.lowercased()) }
+            for rp in doc.passkeyRPIDs { extraFields.append(rp.lowercased()) }
+            if let b = doc.cardBrand { extraFields.append(b.lowercased()) }
+            if let h = doc.cardholderName { extraFields.append(h.lowercased()) }
+            if let l4 = doc.cardLastFour { extraFields.append(l4.lowercased()) }
+            for idVal in doc.identitySearchValues { extraFields.append(idVal.lowercased()) }
+            if let fp = doc.sshFingerprint { extraFields.append(fp.lowercased()) }
+            if let c = doc.sshPublicKeyComment { extraFields.append(c.lowercased()) }
+            for field in doc.customFields {
+                if let fn = field.name { extraFields.append(fn.lowercased()) }
+                if let fv = field.value { extraFields.append(fv.lowercased()) }
+            }
+        }
+
+        var totalScore = 0
+        for token in tokens {
+            var tokenBest = 0
+            if lowerName == token {
+                tokenBest = max(tokenBest, 100)
+            } else if lowerName.hasPrefix(token) {
+                tokenBest = max(tokenBest, 80)
+            } else if lowerName.contains(token) {
+                tokenBest = max(tokenBest, 60)
+            }
+
+            if lowerDomains.contains(where: { $0 == token || $0.hasPrefix(token) }) {
+                tokenBest = max(tokenBest, 70)
+            } else if lowerDomains.contains(where: { $0.contains(token) }) {
+                tokenBest = max(tokenBest, 50)
+            }
+
+            if lowerSubtitle.hasPrefix(token) {
+                tokenBest = max(tokenBest, 55)
+            } else if lowerSubtitle.contains(token) {
+                tokenBest = max(tokenBest, 40)
+            }
+
+            if tokenBest == 0 && extraFields.contains(where: { $0.contains(token) }) {
+                tokenBest = 25
+            }
+
+            guard tokenBest > 0 else { return nil }
+            totalScore += tokenBest
+        }
+        return totalScore + (summary.favorite ? 5 : 0)
+    }
+
+    private static func compareSummaries(
+        _ lhs: CipherSummary,
+        _ rhs: CipherSummary,
+        sort: VaultSortOrder,
+        recentUse: [String: Date]
+    ) -> Bool {
+        switch sort {
+        case .nameAscending:
+            let cmp = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
+            return cmp != .orderedSame ? cmp == .orderedAscending : lhs.id < rhs.id
+        case .nameDescending:
+            let cmp = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
+            return cmp != .orderedSame ? cmp == .orderedDescending : lhs.id < rhs.id
+        case .recentlyUsed:
+            let lUse = recentUse[lhs.id] ?? .distantPast
+            let rUse = recentUse[rhs.id] ?? .distantPast
+            if lUse != rUse { return lUse > rUse }
+            return lhs.revisionDate > rhs.revisionDate
+        case .recentlyModified:
+            if lhs.revisionDate != rhs.revisionDate { return lhs.revisionDate > rhs.revisionDate }
+            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        case .recentlyCreated:
+            let lDate = lhs.creationDate ?? lhs.revisionDate
+            let rDate = rhs.creationDate ?? rhs.revisionDate
+            if lDate != rDate { return lDate > rDate }
+            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        }
+    }
+}

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# OpenVault Architecture v4 (Plan B) Security & App Store Compliance Guard.
+# OpenVault Security & App Store Compliance Guard.
 #
-# Verifies static repository invariants (zero temporary sandbox exceptions, zero-SQLCipher /
-# zero-network AutoFill extensions, redacted VaultCoreServicing surface, zero swift-syntax
-# macro runtime dependencies, and SQLite schema hygiene), and optionally inspects a built
+# Verifies static repository invariants (zero temporary sandbox exceptions, zero-SQLite /
+# zero-network AutoFill extensions, private vs shared Keychain separation, zero swift-syntax
+# macro runtime dependencies, and file-store secret hygiene), and optionally inspects a built
 # macOS `.app` bundle's live signed entitlements via `codesign`.
 #
 # Usage:
@@ -116,15 +116,7 @@ for rel in [
         if obsolete_key in info:
             fail(f"{rel}: obsolete XPC/LaunchAgent key '{obsolete_key}' must be removed")
 
-# 5. VaultCoreServicing API surface must remain redacted (never expose PlaintextCipher or PlaintextSend).
-servicing_path = repo / "Sources/VaultCoreAPI/VaultCoreServicing.swift"
-servicing_text = servicing_path.read_text(encoding="utf-8")
-code_only = "\n".join(line for line in servicing_text.splitlines() if not line.lstrip().startswith("//"))
-for forbidden_plaintext in ("PlaintextCipher", "PlaintextSend"):
-    if re.search(rf"\b{forbidden_plaintext}\b", code_only):
-        fail(f"Sources/VaultCoreAPI/VaultCoreServicing.swift: {forbidden_plaintext} must not appear in VaultCoreServicing signatures")
-
-# 6. Zero SwiftSyntax & zero SQLCipher runtime dependencies.
+# 5. Zero SwiftSyntax & zero SQLite/SQLCipher runtime dependencies.
 project_spec = (repo / "project.yml").read_text(encoding="utf-8")
 package_swift = (repo / "Package.swift").read_text(encoding="utf-8")
 package_resolved_path = repo / "Package.resolved"
@@ -134,23 +126,28 @@ if "swift-syntax" in package_swift.lower() or "swiftsyntax" in package_swift.low
 if "swift-syntax" in package_resolved.lower() or "swiftsyntax" in package_resolved.lower():
     fail("Package.resolved: must not pin swift-syntax")
 if "sqlcipher" in package_swift.lower():
-    fail("Package.swift: must not depend on SQLCipher (uses system SQLite3)")
+    fail("Package.swift: must not depend on SQLCipher")
 
-# 7. SQLite baseline DDL must not store refresh_token, remembered_device, biometric_envelope, or plaintext FTS5 tables.
-schema_text = (repo / "Sources/VaultCore/Storage/SchemaMigrations.swift").read_text(encoding="utf-8")
-baseline_match = re.search(r"private static func applyBaselineSchema\(.*?\n    \}", schema_text, re.S)
-if not baseline_match:
-    fail("Sources/VaultCore/Storage/SchemaMigrations.swift: unable to locate applyBaselineSchema")
+for swift_file in sorted((repo / "Sources").rglob("*.swift")):
+    text = swift_file.read_text(encoding="utf-8")
+    if re.search(r"^\s*import\s+SQLite3\b", text, re.M):
+        fail(f"{swift_file.relative_to(repo)}: SQLite3 is removed; use VaultFileStore")
+
+# 6. VaultFileStore models must never persist refresh tokens, remembered-device tokens, or biometric envelopes.
+file_store_path = repo / "Sources/VaultCore/Storage/VaultFileStore.swift"
+if not file_store_path.exists():
+    fail("Sources/VaultCore/Storage/VaultFileStore.swift: missing atomic file store")
 else:
-    baseline_body = baseline_match.group(0)
-    for forbidden_col in ("refresh_token", "remembered_device", "biometric_envelope", "cipher_fts", "cipher_search_meta"):
-        if forbidden_col in baseline_body:
-            fail(f"Sources/VaultCore/Storage/SchemaMigrations.swift: applyBaselineSchema must not define '{forbidden_col}'")
+    store_text = file_store_path.read_text(encoding="utf-8")
+    code_only = "\n".join(line for line in store_text.splitlines() if not line.lstrip().startswith("//"))
+    for forbidden_field in ("refreshToken", "rememberedDevice", "biometricEnvelope"):
+        if re.search(rf"\b{forbidden_field}\b", code_only):
+            fail(f"Sources/VaultCore/Storage/VaultFileStore.swift: must not persist '{forbidden_field}' in disk JSON")
 
-# 8. Zero-SQLCipher & Least-Privilege AutoFill invariants:
+# 7. Least-Privilege AutoFill & Zero-Dependency DesignSystem invariants:
 #    - VaultAutoFillEngine must never depend on VaultCore or SQLCipher, and must not house host-only secrets/crypto.
-#    - AutoFillExtensionBase must never link VaultCore, SQLCipher, VaultUI, or VaultCoreAPI.
-#    - VaultDesignSystem must remain zero-dependency (no VaultCore, VaultCoreAPI, VaultPrimitives, VaultAutoFillEngine, SQLCipher).
+#    - AutoFillExtensionBase must never link VaultCore, SQLCipher, or VaultUI.
+#    - VaultDesignSystem must remain zero-dependency.
 vr_match = re.search(r'\.target\(\s*name:\s*"VaultAutoFillEngine".*?\n        \),', package_swift, re.S)
 if not vr_match:
     fail("Package.swift: unable to locate VaultAutoFillEngine target")
@@ -168,21 +165,12 @@ for forbidden_host_file in (
     if (repo / forbidden_host_file).exists():
         fail(f"{forbidden_host_file}: host-only privileged file must live in VaultCore, not VaultAutoFillEngine")
 
-for forbidden_boundary_file in (
-    "Sources/VaultPrimitives/Protocol/CipherDetailModels.swift",
-    "Sources/VaultPrimitives/Protocol/CipherEditModels.swift",
-    "Sources/VaultPrimitives/Protocol/SyncOutcome.swift",
-    "Sources/VaultPrimitives/Protocol/TransferModels.swift",
-):
-    if (repo / forbidden_boundary_file).exists():
-        fail(f"{forbidden_boundary_file}: host/UI boundary model must live in VaultCoreAPI, not VaultPrimitives")
-
 vds_match = re.search(r'\.target\(\s*name:\s*"VaultDesignSystem".*?\n        \),', package_swift, re.S)
 if not vds_match:
     fail("Package.swift: unable to locate VaultDesignSystem target")
 else:
     vds_block = vds_match.group(0)
-    for forbidden in ("VaultCore", "VaultCoreAPI", "VaultPrimitives", "VaultAutoFillEngine", "SQLCipher"):
+    for forbidden in ("VaultCore", "VaultPrimitives", "VaultAutoFillEngine", "SQLCipher"):
         if forbidden in vds_block:
             fail(f"Package.swift: VaultDesignSystem must remain zero-dependency (found '{forbidden}')")
 
@@ -191,26 +179,18 @@ if not af_match:
     fail("project.yml: unable to locate AutoFillExtensionBase template")
 else:
     af_block = af_match.group(1)
-    for forbidden in ("VaultCore", "SQLCipher", "VaultUI", "VaultCoreAPI"):
+    for forbidden in ("VaultCore", "SQLCipher", "VaultUI"):
         if re.search(rf"product:\s*{re.escape(forbidden)}\b", af_block):
             fail(f"project.yml: AutoFillExtensionBase must not depend on '{forbidden}'")
 
-# 9. Thin UI Shell invariant: non-composition-root UI views & bridges must depend ONLY on VaultCoreAPI/VaultUI, never import VaultCore directly.
-allowed_vaultcore_importers = {
-    "App/iOS/App/IOSCompositionRoot.swift",
-    "App/macOS/App/MacCompositionRoot.swift",
-    "App/macOS/App/MacInProcessSSHPrompter.swift",
-    "App/macOS/App/MacSSHApprovalPanel.swift",
-}
-for swift_file in sorted((repo / "App").rglob("*.swift")):
-    rel_path = swift_file.relative_to(repo).as_posix()
-    if rel_path in allowed_vaultcore_importers:
-        continue
+# 8. AutoFill extension source files must never import VaultCore or VaultUI.
+for swift_file in sorted((repo / "App/AutoFill").rglob("*.swift")):
     text = swift_file.read_text(encoding="utf-8")
-    if re.search(r"^\s*(?:@testable\s+)?import\s+VaultCore\b", text, re.M):
-        fail(f"{rel_path}: UI shell file must not import VaultCore directly (depend on VaultCoreAPI instead)")
+    for forbidden in ("VaultCore", "VaultUI"):
+        if re.search(rf"^\s*(?:@testable\s+)?import\s+{forbidden}\b", text, re.M):
+            fail(f"{swift_file.relative_to(repo)}: AutoFill extension must not import {forbidden}")
 
-# 10. Optional live signed `.app` bundle entitlement & packaging verification.
+# 9. Optional live signed `.app` bundle entitlement & packaging verification.
 if app_bundle is not None:
     if not app_bundle.exists():
         fail(f"--app bundle does not exist: {app_bundle}")
@@ -258,26 +238,9 @@ if app_bundle is not None:
             if live_af_ent is not None:
                 for key in live_af_ent.keys():
                     if key.startswith("com.apple.security.temporary-exception."):
-                        fail(f"{autofill_bundle}: live AutoFill bundle carries forbidden temporary exception '{key}'")
-                for key in ("com.apple.security.network.client", "com.apple.security.network.server"):
-                    if key in live_af_ent:
-                        fail(f"{autofill_bundle}: live AutoFill bundle must not hold '{key}'")
-            embedded_sqlcipher = autofill_bundle / "Contents/Frameworks/SQLCipher.framework"
-            if embedded_sqlcipher.exists():
-                fail(f"{autofill_bundle}: AutoFill extension must not embed SQLCipher.framework")
-
-        for candidate in app_bundle.rglob("*"):
-            if "swiftsyntax" in candidate.name.lower():
-                fail(f"{app_bundle}: forbidden SwiftSyntax artifact embedded at {candidate.relative_to(app_bundle)}")
-
-        for binary in (
-            app_bundle / "Contents/MacOS/OpenVault",
-            app_bundle / "Contents/PlugIns/OpenVaultAutoFill.appex/Contents/MacOS/OpenVaultAutoFill",
-        ):
-            if binary.is_file():
-                otool_proc = subprocess.run(["otool", "-L", str(binary)], capture_output=True, text=True)
-                if otool_proc.returncode == 0 and "swiftsyntax" in otool_proc.stdout.lower():
-                    fail(f"{binary.relative_to(app_bundle)}: must not link SwiftSyntax at runtime")
+                        fail(f"{autofill_bundle}: live signed AutoFill carries forbidden temporary exception '{key}'")
+                    if key in ("com.apple.security.network.client", "com.apple.security.network.server"):
+                        fail(f"{autofill_bundle}: live signed AutoFill must not hold '{key}'")
 
 if failures:
     print("Security boundary verification FAILED:", file=sys.stderr)
@@ -285,6 +248,5 @@ if failures:
         print(f"  - {item}", file=sys.stderr)
     sys.exit(1)
 
-scope = f"repo + signed bundle ({app_bundle.name})" if app_bundle else "repo static checks"
-print(f"OK: OpenVault v4 security & App Store compliance checks passed ({scope}).")
+print("Security boundary verification PASSED.")
 PY

@@ -1,13 +1,13 @@
 import SwiftUI
-import VaultCoreAPI
-import VaultUI
+import VaultCore
 import VaultPrimitives
+import VaultUI
 
 // MARK: - Folder Detail (iPhone §5.6)
 
 struct IOSFolderDetailView: View {
-    let core: any VaultCoreServicing
-    let dispatcher: VaultEventDispatcher?
+    let session: VaultSession
+    let store: VaultStore
     let account: AccountInfo
     let folderID: String
     let settingsModel: SettingsViewModel
@@ -21,8 +21,8 @@ struct IOSFolderDetailView: View {
     @State private var trashHapticTrigger = 0
 
     init(
-        core: any VaultCoreServicing,
-        dispatcher: VaultEventDispatcher? = nil,
+        session: VaultSession,
+        store: VaultStore,
         account: AccountInfo,
         folderID: String,
         settingsModel: SettingsViewModel,
@@ -32,8 +32,8 @@ struct IOSFolderDetailView: View {
         onRenameFolder: @escaping (FolderSummary) -> Void,
         onDeleteFolder: @escaping (FolderSummary) -> Void
     ) {
-        self.core = core
-        self.dispatcher = dispatcher
+        self.session = session
+        self.store = store
         self.account = account
         self.folderID = folderID
         self.settingsModel = settingsModel
@@ -42,13 +42,10 @@ struct IOSFolderDetailView: View {
         self.onNewItemInFolder = onNewItemInFolder
         self.onRenameFolder = onRenameFolder
         self.onDeleteFolder = onDeleteFolder
-        let model = VaultListViewModel(
-            core: core,
-            overviewStore: vaultListModel.overviewStore,
-            dispatcher: dispatcher
-        )
+        let model = VaultListViewModel(store: store)
         model.sortOrder = vaultListModel.sortOrder
-        model.applyFilters(scope: .active, typeFilter: nil, folderFilter: folderID)
+        model.scope = .active
+        model.folderFilter = folderID
         _folderModel = State(initialValue: model)
     }
 
@@ -67,10 +64,10 @@ struct IOSFolderDetailView: View {
                 }
             }
 
-            if folderModel.isLoading && folderModel.summaries.isEmpty {
+            if folderModel.isLoading && folderModel.items.isEmpty {
                 ProgressView()
                     .frame(maxWidth: .infinity, alignment: .center)
-            } else if folderModel.summaries.isEmpty && folderModel.errorMessage == nil {
+            } else if folderModel.items.isEmpty && folderModel.errorMessage == nil {
                 ContentUnavailableView(
                     "Empty Folder",
                     systemImage: "folder",
@@ -78,20 +75,12 @@ struct IOSFolderDetailView: View {
                 )
                 .listRowBackground(Color.clear)
             } else {
-                ForEach(folderModel.summaries) { summary in
+                ForEach(folderModel.items) { summary in
                     NavigationLink(value: IOSVaultRoute.item(summary.id)) {
                         VaultItemRow(
                             summary: summary,
                             showUsername: settingsModel.showUsernamesInList
                         )
-                    }
-                    .onAppear {
-                        Task {
-                            await folderModel.loadNextPageIfNeeded(
-                                accountID: account.id,
-                                currentItemID: summary.id
-                            )
-                        }
                     }
                     .swipeActions(edge: .leading, allowsFullSwipe: true) {
                         if summary.type == .login {
@@ -107,7 +96,7 @@ struct IOSFolderDetailView: View {
                         Button(role: .destructive) {
                             trashHapticTrigger &+= 1
                             Task {
-                                try? await vaultListModel.trashCipher(accountID: account.id, cipherID: summary.id)
+                                try? await vaultListModel.softDeleteCipher(cipherID: summary.id)
                             }
                         } label: {
                             Label("Trash", systemImage: "trash")
@@ -116,7 +105,7 @@ struct IOSFolderDetailView: View {
                         Button {
                             trashHapticTrigger &+= 1
                             Task {
-                                try? await vaultListModel.archiveCipher(accountID: account.id, cipherID: summary.id)
+                                _ = try? await vaultListModel.archiveCipher(cipherID: summary.id)
                             }
                         } label: {
                             Label("Archive", systemImage: "archivebox")
@@ -134,7 +123,7 @@ struct IOSFolderDetailView: View {
                         Button(role: .destructive) {
                             trashHapticTrigger &+= 1
                             Task {
-                                try? await vaultListModel.trashCipher(accountID: account.id, cipherID: summary.id)
+                                try? await vaultListModel.softDeleteCipher(cipherID: summary.id)
                             }
                         } label: {
                             Label("Move to Trash", systemImage: "trash")
@@ -142,7 +131,7 @@ struct IOSFolderDetailView: View {
                         Button {
                             trashHapticTrigger &+= 1
                             Task {
-                                try? await vaultListModel.archiveCipher(accountID: account.id, cipherID: summary.id)
+                                _ = try? await vaultListModel.archiveCipher(cipherID: summary.id)
                             }
                         } label: {
                             Label("Archive", systemImage: "archivebox")
@@ -183,33 +172,29 @@ struct IOSFolderDetailView: View {
                 .accessibilityLabel("New Item")
             }
         }
-        .task(id: "\(account.id)::\(folderID)") {
-            let invalidations = dispatcher?.vaultInvalidations(accountID: account.id)
+        .task(id: "\(account.id)::\(folderID)::\(store.vaultRevision)") {
             await loadFolderItems()
-            guard let invalidations else { return }
-            for await _ in invalidations {
-                guard !Task.isCancelled else { break }
-                await loadFolderItems()
-            }
         }
         .onChange(of: vaultListModel.sortOrder) { _, newSortOrder in
             folderModel.sortOrder = newSortOrder
+            Task { await loadFolderItems() }
         }
     }
 
     private func loadFolderItems() async {
         folderModel.sortOrder = vaultListModel.sortOrder
-        folderModel.applyFilters(scope: .active, typeFilter: nil, folderFilter: folderID)
-        await folderModel.load(accountID: account.id)
+        folderModel.scope = .active
+        folderModel.folderFilter = folderID
+        await folderModel.reload()
     }
 }
 
 // MARK: - Hidden Items (Archived & Trash — Combined on iPhone §5.15, Scoped on iPad Sidebar)
 
 struct IOSHiddenItemsView: View {
-    let core: any VaultCoreServicing
+    let session: VaultSession
+    let store: VaultStore
     let accountID: String
-    let dispatcher: VaultEventDispatcher?
     let scope: VaultScope
     let includeArchivedSection: Bool
     let clipboardLifetime: TimeInterval?
@@ -232,9 +217,8 @@ struct IOSHiddenItemsView: View {
     @State private var detailReloadToken: Int = 0
 
     init(
-        core: any VaultCoreServicing,
-        overviewStore: VaultOverviewStore? = nil,
-        dispatcher: VaultEventDispatcher? = nil,
+        session: VaultSession,
+        store: VaultStore,
         accountID: String,
         scope: VaultScope,
         includeArchivedSection: Bool = false,
@@ -243,8 +227,8 @@ struct IOSHiddenItemsView: View {
         showUsername: Bool,
         onSelectCipher: ((String) -> Void)? = nil
     ) {
-        self.core = core
-        self.dispatcher = dispatcher
+        self.session = session
+        self.store = store
         self.accountID = accountID
         self.scope = scope
         self.includeArchivedSection = includeArchivedSection
@@ -252,19 +236,11 @@ struct IOSHiddenItemsView: View {
         self.folders = folders
         self.showUsername = showUsername
         self.onSelectCipher = onSelectCipher
-        let model = VaultListViewModel(
-            core: core,
-            overviewStore: overviewStore,
-            dispatcher: dispatcher
-        )
+        let model = VaultListViewModel(store: store)
         model.scope = scope
         _viewModel = State(initialValue: model)
 
-        let archModel = VaultListViewModel(
-            core: core,
-            overviewStore: overviewStore,
-            dispatcher: dispatcher
-        )
+        let archModel = VaultListViewModel(store: store)
         archModel.scope = .archived
         _archivedViewModel = State(initialValue: archModel)
     }
@@ -279,38 +255,38 @@ struct IOSHiddenItemsView: View {
 
             if includeArchivedSection {
                 Section("Trash") {
-                    if viewModel.isLoading && viewModel.summaries.isEmpty {
+                    if viewModel.isLoading && viewModel.items.isEmpty {
                         ProgressView()
                             .frame(maxWidth: .infinity, alignment: .center)
-                    } else if viewModel.summaries.isEmpty {
+                    } else if viewModel.items.isEmpty {
                         Text("Trash is empty")
                             .font(VaultTokens.Typography.subheadline)
                             .foregroundStyle(.secondary)
                     } else {
-                        ForEach(viewModel.summaries) { summary in
+                        ForEach(viewModel.items) { summary in
                             hiddenRow(summary: summary, isTrashed: true, model: viewModel)
                         }
                     }
                 }
 
                 Section("Archived") {
-                    if archivedViewModel.isLoading && archivedViewModel.summaries.isEmpty {
+                    if archivedViewModel.isLoading && archivedViewModel.items.isEmpty {
                         ProgressView()
                             .frame(maxWidth: .infinity, alignment: .center)
-                    } else if archivedViewModel.summaries.isEmpty {
+                    } else if archivedViewModel.items.isEmpty {
                         Text("No archived items")
                             .font(VaultTokens.Typography.subheadline)
                             .foregroundStyle(.secondary)
                     } else {
-                        ForEach(archivedViewModel.summaries) { summary in
+                        ForEach(archivedViewModel.items) { summary in
                             hiddenRow(summary: summary, isTrashed: false, model: archivedViewModel)
                         }
                     }
                 }
-            } else if viewModel.isLoading && viewModel.summaries.isEmpty {
+            } else if viewModel.isLoading && viewModel.items.isEmpty {
                 ProgressView()
                     .frame(maxWidth: .infinity, alignment: .center)
-            } else if viewModel.summaries.isEmpty {
+            } else if viewModel.items.isEmpty {
                 ContentUnavailableView(
                     scope == .trashed ? "Trash Is Empty" : "No Archived Items",
                     systemImage: scope == .trashed ? "trash" : "archivebox",
@@ -322,7 +298,7 @@ struct IOSHiddenItemsView: View {
                 )
                 .listRowBackground(Color.clear)
             } else {
-                ForEach(viewModel.summaries) { summary in
+                ForEach(viewModel.items) { summary in
                     hiddenRow(summary: summary, isTrashed: scope == .trashed, model: viewModel)
                 }
             }
@@ -333,13 +309,12 @@ struct IOSHiddenItemsView: View {
         .vaultHaptic(.mediumImpact, trigger: trashHapticTrigger)
         .vaultHaptic(.success, trigger: successHapticTrigger)
         .navigationDestination(for: String.self) { cipherID in
-            let isTrashedItem = viewModel.summaries.contains(where: { $0.id == cipherID && $0.isTrashed })
+            let isTrashedItem = viewModel.items.contains(where: { $0.id == cipherID && $0.isTrashed })
             let archiveTargetModel = includeArchivedSection ? archivedViewModel : viewModel
-            let targetName = archiveTargetModel.summaries.first(where: { $0.id == cipherID })?.name
+            let targetName = archiveTargetModel.items.first(where: { $0.id == cipherID })?.name
             IOSDismissibleDetailWrapper(dismissTrigger: detailDismissSignal) { dismiss in
                 IOSItemDetailHost(
-                    core: core,
-                    dispatcher: dispatcher,
+                    session: session,
                     accountID: accountID,
                     cipherID: cipherID,
                     clipboardLifetime: clipboardLifetime,
@@ -353,12 +328,12 @@ struct IOSHiddenItemsView: View {
                         dismiss()
                         Task {
                             do {
-                                try await archiveTargetModel.trashCipher(accountID: accountID, cipherID: cipherID)
+                                try await archiveTargetModel.softDeleteCipher(cipherID: cipherID)
                                 if let targetName {
                                     showToast(IOSLocalized.text("Moved \"\(targetName)\" to Trash", locale: locale))
                                 }
                             } catch {
-                                showToast(error.localizedDescription)
+                                showToast(VaultCoreError.map(error).localizedDescription)
                             }
                         }
                     },
@@ -368,12 +343,12 @@ struct IOSHiddenItemsView: View {
                         Task {
                             if !isTrashedItem {
                                 do {
-                                    try await archiveTargetModel.unarchiveCipher(accountID: accountID, cipherID: cipherID)
+                                    _ = try await archiveTargetModel.unarchiveCipher(cipherID: cipherID)
                                     if let targetName {
                                         showToast(IOSLocalized.text("Unarchived \"\(targetName)\"", locale: locale))
                                     }
                                 } catch {
-                                    showToast(error.localizedDescription)
+                                    showToast(VaultCoreError.map(error).localizedDescription)
                                 }
                             }
                         }
@@ -382,17 +357,17 @@ struct IOSHiddenItemsView: View {
                     onRestore: isTrashedItem ? {
                         dismiss()
                         Task {
-                            let restored = viewModel.summaries.first(where: { $0.id == cipherID })
+                            let restored = viewModel.items.first(where: { $0.id == cipherID })
                             do {
-                                try await viewModel.restoreCipher(accountID: accountID, cipherID: cipherID)
+                                _ = try await viewModel.restoreCipher(cipherID: cipherID)
                                 showToast(restoreMessage(for: restored))
                             } catch {
-                                showToast(error.localizedDescription)
+                                showToast(VaultCoreError.map(error).localizedDescription)
                             }
                         }
                     } : nil,
                     onDeletePermanently: isTrashedItem ? {
-                        if let target = viewModel.summaries.first(where: { $0.id == cipherID }) {
+                        if let target = viewModel.items.first(where: { $0.id == cipherID }) {
                             warningHapticTrigger &+= 1
                             pendingDeleteCipher = target
                         }
@@ -401,7 +376,7 @@ struct IOSHiddenItemsView: View {
             }
         }
         .toolbar {
-            if (scope == .trashed || includeArchivedSection) && !viewModel.summaries.isEmpty {
+            if (scope == .trashed || includeArchivedSection) && !viewModel.items.isEmpty {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Empty", role: .destructive) {
                         warningHapticTrigger &+= 1
@@ -410,14 +385,8 @@ struct IOSHiddenItemsView: View {
                 }
             }
         }
-        .task(id: accountID) {
-            let invalidations = dispatcher?.vaultInvalidations(accountID: accountID)
+        .task(id: "\(accountID)::\(store.vaultRevision)") {
             await reloadHiddenLists()
-            guard let invalidations else { return }
-            for await _ in invalidations {
-                guard !Task.isCancelled else { break }
-                await reloadHiddenLists()
-            }
         }
         .alert(
             "Delete Item Permanently?",
@@ -432,10 +401,10 @@ struct IOSHiddenItemsView: View {
                 detailDismissSignal &+= 1
                 Task {
                     do {
-                        try await viewModel.permanentlyDeleteCipher(accountID: accountID, cipherID: target.id)
+                        try await viewModel.deleteCipherPermanently(cipherID: target.id)
                         showToast(IOSLocalized.text("Deleted permanently", locale: locale))
                     } catch {
-                        showToast(error.localizedDescription)
+                        showToast(VaultCoreError.map(error).localizedDescription)
                     }
                 }
             }
@@ -449,10 +418,10 @@ struct IOSHiddenItemsView: View {
             Button("Empty Trash", role: .destructive) {
                 Task {
                     do {
-                        _ = try await viewModel.emptyTrash(accountID: accountID)
+                        _ = try await viewModel.emptyTrash()
                         showToast(IOSLocalized.text("Trash emptied", locale: locale))
                     } catch {
-                        showToast(error.localizedDescription)
+                        showToast(VaultCoreError.map(error).localizedDescription)
                     }
                 }
             }
@@ -462,7 +431,7 @@ struct IOSHiddenItemsView: View {
         }
         .sheet(item: $editPresentation) { presentation in
             IOSItemEditHost(
-                core: core,
+                session: session,
                 accountID: accountID,
                 folders: folders,
                 presentation: presentation,
@@ -511,16 +480,16 @@ struct IOSHiddenItemsView: View {
                 Task {
                     do {
                         if isTrashed {
-                            try await model.restoreCipher(accountID: accountID, cipherID: summary.id)
+                            _ = try await model.restoreCipher(cipherID: summary.id)
                             successHapticTrigger &+= 1
                             showToast(restoreMessage(for: summary))
                         } else {
-                            try await model.unarchiveCipher(accountID: accountID, cipherID: summary.id)
+                            _ = try await model.unarchiveCipher(cipherID: summary.id)
                             successHapticTrigger &+= 1
                             showToast(IOSLocalized.text("Unarchived \"\(summary.name)\"", locale: locale))
                         }
                     } catch {
-                        showToast(error.localizedDescription)
+                        showToast(VaultCoreError.map(error).localizedDescription)
                     }
                 }
             } label: {
@@ -544,10 +513,10 @@ struct IOSHiddenItemsView: View {
                     trashHapticTrigger &+= 1
                     Task {
                         do {
-                            try await model.trashCipher(accountID: accountID, cipherID: summary.id)
+                            try await model.softDeleteCipher(cipherID: summary.id)
                             showToast(IOSLocalized.text("Moved \"\(summary.name)\" to Trash", locale: locale))
                         } catch {
-                            showToast(error.localizedDescription)
+                            showToast(VaultCoreError.map(error).localizedDescription)
                         }
                     }
                 } label: {
@@ -560,16 +529,16 @@ struct IOSHiddenItemsView: View {
                 Task {
                     do {
                         if isTrashed {
-                            try await model.restoreCipher(accountID: accountID, cipherID: summary.id)
+                            _ = try await model.restoreCipher(cipherID: summary.id)
                             successHapticTrigger &+= 1
                             showToast(restoreMessage(for: summary))
                         } else {
-                            try await model.unarchiveCipher(accountID: accountID, cipherID: summary.id)
+                            _ = try await model.unarchiveCipher(cipherID: summary.id)
                             successHapticTrigger &+= 1
                             showToast(IOSLocalized.text("Unarchived \"\(summary.name)\"", locale: locale))
                         }
                     } catch {
-                        showToast(error.localizedDescription)
+                        showToast(VaultCoreError.map(error).localizedDescription)
                     }
                 }
             } label: {
@@ -591,10 +560,10 @@ struct IOSHiddenItemsView: View {
                     trashHapticTrigger &+= 1
                     Task {
                         do {
-                            try await model.trashCipher(accountID: accountID, cipherID: summary.id)
+                            try await model.softDeleteCipher(cipherID: summary.id)
                             showToast(IOSLocalized.text("Moved \"\(summary.name)\" to Trash", locale: locale))
                         } catch {
-                            showToast(error.localizedDescription)
+                            showToast(VaultCoreError.map(error).localizedDescription)
                         }
                     }
                 } label: {
@@ -622,13 +591,13 @@ struct IOSHiddenItemsView: View {
     }
 
     private func reloadHiddenLists() async {
-        await viewModel.load(accountID: accountID)
+        await viewModel.reload()
         if includeArchivedSection {
-            await archivedViewModel.load(accountID: accountID)
+            await archivedViewModel.reload()
         }
     }
 
     private func showToast(_ message: String) {
-        toastCoordinator?.show(message: message, duration: VaultMotion.resultToastDuration)
+        toastCoordinator?.show(message:message)
     }
 }

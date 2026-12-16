@@ -1,5 +1,5 @@
 import SwiftUI
-import VaultCoreAPI
+import VaultCore
 import VaultPrimitives
 
 /// Shared sheet for inspecting and updating custom server endpoints (`identityURL` and `apiURL`

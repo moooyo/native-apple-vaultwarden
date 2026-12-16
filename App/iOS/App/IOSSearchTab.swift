@@ -1,12 +1,13 @@
 import SwiftUI
-import VaultCoreAPI
-import VaultUI
+import VaultCore
 import VaultPrimitives
+import VaultUI
 
 // MARK: - Search Tab (Native Bottom Search)
 
 struct IOSSearchTab: View {
-    let core: any VaultCoreServicing
+    let session: VaultSession
+    let store: VaultStore
     let account: AccountInfo
     let sessionModel: AppSessionViewModel
     let settingsModel: SettingsViewModel
@@ -20,6 +21,8 @@ struct IOSSearchTab: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.locale) private var locale
+    @Environment(\.platformBridge) private var platformBridge
+    @Environment(\.vaultToastCoordinator) private var toastCoordinator
     @State private var searchPath: [String] = []
     @State private var editPresentation: IOSEditPresentation?
     @State private var chipHapticTrigger: Int = 0
@@ -28,7 +31,7 @@ struct IOSSearchTab: View {
 
     private var searchKey: String {
         let typePart = searchModel.typeFilter.map { String($0.rawValue) } ?? "all"
-        return "\(account.id)|\(searchModel.searchQuery)|\(typePart)|\(searchModel.favoritesOnly)|\(searchModel.codesOnly)"
+        return "\(account.id)|\(store.vaultRevision)|\(searchModel.searchQuery)|\(typePart)|\(searchModel.onlyFavorites)|\(searchModel.onlyWithTOTP)"
     }
 
     var body: some View {
@@ -47,8 +50,7 @@ struct IOSSearchTab: View {
             .vaultHaptic(.mediumImpact, trigger: trashHapticTrigger)
             .navigationDestination(for: String.self) { cipherID in
                 IOSItemDetailHost(
-                    core: core,
-                    dispatcher: sessionModel.dispatcher,
+                    session: session,
                     accountID: account.id,
                     cipherID: cipherID,
                     clipboardLifetime: settingsModel.clipboardLifetime.timeInterval,
@@ -63,7 +65,7 @@ struct IOSSearchTab: View {
                             searchPath.removeLast()
                         }
                         Task {
-                            try? await vaultListModel.trashCipher(accountID: account.id, cipherID: cipherID)
+                            try? await vaultListModel.softDeleteCipher(cipherID: cipherID)
                         }
                     },
                     onArchive: {
@@ -72,51 +74,38 @@ struct IOSSearchTab: View {
                             searchPath.removeLast()
                         }
                         Task {
-                            try? await vaultListModel.archiveCipher(accountID: account.id, cipherID: cipherID)
+                            _ = try? await vaultListModel.archiveCipher(cipherID: cipherID)
                         }
                     },
                     onToggleFavorite: {
                         Task {
-                            try? await vaultListModel.toggleFavorite(accountID: account.id, cipherID: cipherID)
+                            _ = try? await vaultListModel.toggleFavorite(cipherID: cipherID)
                         }
                     }
                 )
             }
-            .task(id: account.id) {
-                let invalidations = sessionModel.dispatcher.vaultInvalidations(accountID: account.id)
-                await searchModel.load(accountID: account.id)
-                for await _ in invalidations {
-                    guard !Task.isCancelled else { break }
-                    let trimmed = searchModel.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if trimmed.isEmpty && searchModel.typeFilter == nil && !searchModel.favoritesOnly && !searchModel.codesOnly {
-                        await searchModel.load(accountID: account.id)
-                    } else {
-                        await searchModel.search(accountID: account.id)
-                    }
-                }
-            }
             .task(id: searchKey) {
                 onActivity()
                 let trimmed = searchModel.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmed.isEmpty && searchModel.typeFilter == nil && !searchModel.favoritesOnly && !searchModel.codesOnly {
-                    await searchModel.restoreCachedSnapshotIfAvailable(accountID: account.id)
-                    return
-                }
                 if !trimmed.isEmpty {
-                    try? await Task.sleep(for: .milliseconds(120))
+                    try? await Task.sleep(for: .milliseconds(80))
                     guard !Task.isCancelled else { return }
                 }
-                await searchModel.search(accountID: account.id)
+                await searchModel.reload()
             }
             .sheet(item: $editPresentation) { presentation in
                 IOSItemEditHost(
-                    core: core,
+                    session: session,
                     accountID: account.id,
                     folders: vaultListModel.folders,
                     presentation: presentation,
                     onSaved: { _ in
                         editPresentation = nil
                         detailReloadToken &+= 1
+                        Task {
+                            await store.refreshVaultProjections()
+                            await searchModel.reload()
+                        }
                     },
                     onCancel: {
                         editPresentation = nil
@@ -129,10 +118,9 @@ struct IOSSearchTab: View {
 
     private var searchListContent: some View {
         let trimmedQuery = searchModel.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        let hasActiveChipFilter = searchModel.typeFilter != nil || searchModel.favoritesOnly || searchModel.codesOnly
+        let hasActiveChipFilter = searchModel.typeFilter != nil || searchModel.onlyFavorites || searchModel.onlyWithTOTP
 
         return List {
-            // Keep type filter chips visible whenever a chip filter is active so active filters are never silently hidden.
             if trimmedQuery.isEmpty || hasActiveChipFilter {
                 Section {
                     IOSTypeFilterStrip(
@@ -154,18 +142,18 @@ struct IOSSearchTab: View {
                     description: Text("Search by item name, username, or website.")
                 )
                 .listRowBackground(Color.clear)
-            } else if searchModel.isLoading && searchModel.summaries.isEmpty {
+            } else if searchModel.isLoading && searchModel.items.isEmpty {
                 ProgressView()
                     .frame(maxWidth: .infinity, alignment: .center)
-            } else if let error = searchModel.errorMessage, searchModel.summaries.isEmpty {
+            } else if let error = searchModel.errorMessage, searchModel.items.isEmpty {
                 ErrorBannerView(message: error) {
                     onActivity()
                     Task {
-                        await searchModel.search(accountID: account.id)
+                        await searchModel.reload()
                     }
                 }
                 .listRowBackground(Color.clear)
-            } else if searchModel.summaries.isEmpty {
+            } else if searchModel.items.isEmpty {
                 Group {
                     if trimmedQuery.isEmpty {
                         ContentUnavailableView.search
@@ -175,9 +163,9 @@ struct IOSSearchTab: View {
                 }
                 .listRowBackground(Color.clear)
             } else {
-                let count = searchModel.summaries.count
+                let count = searchModel.items.count
                 Section(count == 1 ? "1 Result" : "\(count) Results") {
-                    ForEach(searchModel.summaries) { summary in
+                    ForEach(searchModel.items) { summary in
                         NavigationLink(value: summary.id) {
                             VaultItemRow(
                                 summary: summary,
@@ -198,7 +186,7 @@ struct IOSSearchTab: View {
                             Button(role: .destructive) {
                                 trashHapticTrigger &+= 1
                                 Task {
-                                    try? await vaultListModel.trashCipher(accountID: account.id, cipherID: summary.id)
+                                    try? await vaultListModel.softDeleteCipher(cipherID: summary.id)
                                 }
                             } label: {
                                 Label("Trash", systemImage: "trash")
@@ -207,7 +195,7 @@ struct IOSSearchTab: View {
                             Button {
                                 trashHapticTrigger &+= 1
                                 Task {
-                                    try? await vaultListModel.archiveCipher(accountID: account.id, cipherID: summary.id)
+                                    _ = try? await vaultListModel.archiveCipher(cipherID: summary.id)
                                 }
                             } label: {
                                 Label("Archive", systemImage: "archivebox")
@@ -225,7 +213,7 @@ struct IOSSearchTab: View {
                             Button(role: .destructive) {
                                 trashHapticTrigger &+= 1
                                 Task {
-                                    try? await vaultListModel.trashCipher(accountID: account.id, cipherID: summary.id)
+                                    try? await vaultListModel.softDeleteCipher(cipherID: summary.id)
                                 }
                             } label: {
                                 Label("Move to Trash", systemImage: "trash")
@@ -233,7 +221,7 @@ struct IOSSearchTab: View {
                             Button {
                                 trashHapticTrigger &+= 1
                                 Task {
-                                    try? await vaultListModel.archiveCipher(accountID: account.id, cipherID: summary.id)
+                                    _ = try? await vaultListModel.archiveCipher(cipherID: summary.id)
                                 }
                             } label: {
                                 Label("Archive", systemImage: "archivebox")
@@ -246,13 +234,22 @@ struct IOSSearchTab: View {
     }
 
     private func copyPasswordFromSearch(_ summary: CipherSummary) {
-        commandCoordinator.requestCopySecret(
-            accountID: account.id,
-            cipherID: summary.id,
-            reprompt: summary.reprompt,
-            field: .password,
-            context: "search.swipe",
-            toastMessage: IOSLocalized.text("Copied password", locale: locale)
-        )
+        let toast = IOSLocalized.text("Copied password", locale: locale)
+        if summary.reprompt != 0 {
+            commandCoordinator.pendingRepromptAction = .copySecret(
+                cipherID: summary.id,
+                field: .password,
+                toastMessage: toast
+            )
+            return
+        }
+        Task {
+            if let detail = try? await session.cipherDetail(id: summary.id),
+               let password = detail.login?.password, !password.isEmpty {
+                platformBridge.copySecret(password, lifetime: settingsModel.clipboardLifetime.timeInterval)
+                await session.recordItemUse(id: summary.id)
+                toastCoordinator?.show(message:toast)
+            }
+        }
     }
 }

@@ -1,7 +1,7 @@
 import SwiftUI
-import VaultCoreAPI
-import VaultUI
+import VaultCore
 import VaultPrimitives
+import VaultUI
 
 // MARK: - Detail & Editor Host Wrappers
 
@@ -24,14 +24,13 @@ struct IOSDismissibleDetailWrapper<Content: View>: View {
 
 struct IOSItemDetailHost: View {
     @State private var viewModel: ItemDetailViewModel
-    let dispatcher: VaultEventDispatcher?
     let accountID: String
     let cipherID: String
     let clipboardLifetime: TimeInterval?
     let folders: [FolderSummary]
     let reloadToken: Int
     let editCommandTrigger: Int
-    let onEdit: (CipherEditDraft, String?) -> Void
+    let onEdit: (PlaintextCipher, String?) -> Void
     let onTrash: () -> Void
     let onArchive: () -> Void
     let onToggleFavorite: (() -> Void)?
@@ -43,15 +42,14 @@ struct IOSItemDetailHost: View {
     @Environment(\.scenePhase) private var scenePhase
 
     init(
-        core: any VaultCoreServicing,
-        dispatcher: VaultEventDispatcher? = nil,
+        session: VaultSession,
         accountID: String,
         cipherID: String,
         clipboardLifetime: TimeInterval?,
         folders: [FolderSummary],
         reloadToken: Int = 0,
         editCommandTrigger: Int = 0,
-        onEdit: @escaping (CipherEditDraft, String?) -> Void,
+        onEdit: @escaping (PlaintextCipher, String?) -> Void,
         onTrash: @escaping () -> Void,
         onArchive: @escaping () -> Void,
         onToggleFavorite: (() -> Void)?,
@@ -60,8 +58,7 @@ struct IOSItemDetailHost: View {
         onCloned: ((CipherSummary) -> Void)? = nil,
         onPasskeyDeleted: (() -> Void)? = nil
     ) {
-        _viewModel = State(initialValue: ItemDetailViewModel(core: core))
-        self.dispatcher = dispatcher
+        _viewModel = State(initialValue: ItemDetailViewModel(session: session))
         self.accountID = accountID
         self.cipherID = cipherID
         self.clipboardLifetime = clipboardLifetime
@@ -87,8 +84,8 @@ struct IOSItemDetailHost: View {
             folders: folders,
             reloadToken: reloadToken,
             editCommandTrigger: editCommandTrigger,
-            onEdit: { draft in
-                onEdit(draft, viewModel.consumePendingEditRepromptPassword())
+            onEdit: { cipher in
+                onEdit(cipher, viewModel.consumePendingEditRepromptPassword())
             },
             onTrash: onTrash,
             onArchive: onArchive,
@@ -98,19 +95,6 @@ struct IOSItemDetailHost: View {
             onCloned: onCloned,
             onPasskeyDeleted: onPasskeyDeleted
         )
-        .onAppear {
-            if let dispatcher {
-                viewModel.observe(accountID: accountID, via: dispatcher)
-            }
-        }
-        .onChange(of: accountID) { _, newAccountID in
-            if let dispatcher {
-                viewModel.observe(accountID: newAccountID, via: dispatcher)
-            }
-        }
-        .onDisappear {
-            viewModel.stopObserving()
-        }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase != .active {
                 viewModel.hideAllSecrets()
@@ -123,36 +107,30 @@ struct IOSItemEditHost: View {
     @State private var viewModel: ItemEditViewModel
     let accountID: String
     let folders: [FolderSummary]
-    let organizations: [OrganizationSummary]
-    let collections: [CollectionSummary]
     let onSaved: (CipherSummary) -> Void
     let onCancel: () -> Void
 
     init(
-        core: any VaultCoreServicing,
+        session: VaultSession,
         accountID: String,
         folders: [FolderSummary],
-        organizations: [OrganizationSummary] = [],
-        collections: [CollectionSummary] = [],
         presentation: IOSEditPresentation,
         onSaved: @escaping (CipherSummary) -> Void,
         onCancel: @escaping () -> Void
     ) {
         switch presentation {
-        case .create(let type, let folderID, let organizationID, let collectionIDs):
+        case .create(let type, let folderID):
             _viewModel = State(
                 initialValue: ItemEditViewModel(
-                    core: core,
+                    session: session,
                     type: type,
-                    folderID: folderID,
-                    organizationID: organizationID,
-                    collectionIDs: collectionIDs
+                    folderID: folderID
                 )
             )
         case .edit(let cipher, let repromptPassword):
             _viewModel = State(
                 initialValue: ItemEditViewModel(
-                    core: core,
+                    session: session,
                     existing: cipher,
                     repromptPassword: repromptPassword
                 )
@@ -160,8 +138,6 @@ struct IOSItemEditHost: View {
         }
         self.accountID = accountID
         self.folders = folders
-        self.organizations = organizations
-        self.collections = collections
         self.onSaved = onSaved
         self.onCancel = onCancel
     }
@@ -171,8 +147,6 @@ struct IOSItemEditHost: View {
             viewModel: viewModel,
             accountID: accountID,
             folders: folders,
-            organizations: organizations,
-            collections: collections,
             onSaved: { summary in
                 viewModel.clear()
                 onSaved(summary)
@@ -202,44 +176,32 @@ struct IOSTypeFilterStrip: View {
             HStack(spacing: VaultTokens.Spacing.sm) {
                 chip(
                     title: "All",
-                    count: vaultListModel.totalActiveCount,
+                    count: vaultListModel.activeCount,
                     systemImage: "square.grid.2x2.fill",
                     isSelected: vaultListModel.typeFilter == nil
-                        && !vaultListModel.favoritesOnly
-                        && !vaultListModel.codesOnly
+                        && !vaultListModel.onlyFavorites
+                        && !vaultListModel.onlyWithTOTP
                         && vaultListModel.folderFilter == nil
                         && !vaultListModel.unfiledOnly
-                        && vaultListModel.organizationFilter == nil
-                        && vaultListModel.collectionFilter == nil
                 ) {
-                    vaultListModel.applyFilters(
-                        typeFilter: nil,
-                        folderFilter: nil,
-                        unfiledOnly: false,
-                        favoritesOnly: false,
-                        codesOnly: false,
-                        organizationFilter: nil,
-                        collectionFilter: nil
-                    )
+                    vaultListModel.typeFilter = nil
+                    vaultListModel.folderFilter = nil
+                    vaultListModel.unfiledOnly = false
+                    vaultListModel.onlyFavorites = false
+                    vaultListModel.onlyWithTOTP = false
                     onChipChanged()
                 }
 
                 chip(
                     title: "Pinned",
-                    count: vaultListModel.pinnedCount,
+                    count: vaultListModel.favoritesCount,
                     systemImage: "star.fill",
-                    isSelected: vaultListModel.favoritesOnly
+                    isSelected: vaultListModel.onlyFavorites
                 ) {
-                    let next = !vaultListModel.favoritesOnly
-                    vaultListModel.applyFilters(
-                        typeFilter: nil,
-                        folderFilter: vaultListModel.folderFilter,
-                        unfiledOnly: vaultListModel.unfiledOnly,
-                        favoritesOnly: next,
-                        codesOnly: false,
-                        organizationFilter: vaultListModel.organizationFilter,
-                        collectionFilter: vaultListModel.collectionFilter
-                    )
+                    let next = !vaultListModel.onlyFavorites
+                    vaultListModel.typeFilter = nil
+                    vaultListModel.onlyFavorites = next
+                    vaultListModel.onlyWithTOTP = false
                     onChipChanged()
                 }
 
@@ -254,20 +216,14 @@ struct IOSTypeFilterStrip: View {
 
                 chip(
                     title: "Codes",
-                    count: vaultListModel.codesCount,
+                    count: vaultListModel.totpCount,
                     systemImage: "timer",
-                    isSelected: vaultListModel.codesOnly
+                    isSelected: vaultListModel.onlyWithTOTP
                 ) {
-                    let next = !vaultListModel.codesOnly
-                    vaultListModel.applyFilters(
-                        typeFilter: nil,
-                        folderFilter: vaultListModel.folderFilter,
-                        unfiledOnly: vaultListModel.unfiledOnly,
-                        favoritesOnly: false,
-                        codesOnly: next,
-                        organizationFilter: vaultListModel.organizationFilter,
-                        collectionFilter: vaultListModel.collectionFilter
-                    )
+                    let next = !vaultListModel.onlyWithTOTP
+                    vaultListModel.typeFilter = nil
+                    vaultListModel.onlyFavorites = false
+                    vaultListModel.onlyWithTOTP = next
                     onChipChanged()
                 }
 
@@ -313,16 +269,9 @@ struct IOSTypeFilterStrip: View {
     }
 
     private func toggle(_ type: CipherType) {
-        let next: CipherType? = (vaultListModel.typeFilter == type) ? nil : type
-        vaultListModel.applyFilters(
-            typeFilter: next,
-            folderFilter: vaultListModel.folderFilter,
-            unfiledOnly: vaultListModel.unfiledOnly,
-            favoritesOnly: false,
-            codesOnly: false,
-            organizationFilter: vaultListModel.organizationFilter,
-            collectionFilter: vaultListModel.collectionFilter
-        )
+        vaultListModel.typeFilter = (vaultListModel.typeFilter == type) ? nil : type
+        vaultListModel.onlyFavorites = false
+        vaultListModel.onlyWithTOTP = false
         onChipChanged()
     }
 
@@ -346,7 +295,6 @@ struct IOSTypeFilterStrip: View {
                 Image(systemName: systemImage)
                     .font(.caption.weight(.semibold))
                     .accessibilityHidden(true)
-                // Constant semibold weight avoids width shifts on selection (§9.6 #8)
                 Text(title)
                     .font(VaultTokens.Typography.footnote.weight(.semibold))
                 if count > 0 {

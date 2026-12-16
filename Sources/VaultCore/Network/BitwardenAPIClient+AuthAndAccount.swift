@@ -152,14 +152,14 @@ extension BitwardenAPIClient {
     /// Fetches the authenticated account profile (`GET /api/accounts/profile`).
     public func profile(
         accountID: String,
-        lease: AccountSessionLease
+        generation: UInt64
     ) async throws -> ProfileResponse {
         let url = try environment.apiURL(pathComponents: ["accounts", "profile"])
         return try await performAuthenticatedJSON(
             url: url,
             method: "GET",
             accountID: accountID,
-            lease: lease,
+            generation: generation,
             allowRetryOn429: true
         )
     }

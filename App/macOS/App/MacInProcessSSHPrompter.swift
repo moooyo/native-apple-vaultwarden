@@ -2,32 +2,29 @@ import Foundation
 import LocalAuthentication
 import os
 import VaultCore
-import VaultCoreAPI
 
 /// In-process macOS `SSHApprovalPrompter` bridging `SSHAgentServer` directly to `LAContext`
-/// Touch ID and `MacSSHApprovalPresenter` with zero cross-process IPC hops.
+/// Touch ID and `MacSSHApprovalPresenter`.
 final class MacInProcessSSHPrompter: SSHApprovalPrompter, Sendable {
     private let presenter: MacSSHApprovalPresenter
-    private let containerProviderLock = OSAllocatedUnfairLock<(@Sendable () -> VaultContainer?)?>(initialState: nil)
+    private let sessionProviderLock = OSAllocatedUnfairLock<(@Sendable () -> VaultSession?)?>(initialState: nil)
 
     init(presenter: MacSSHApprovalPresenter) {
         self.presenter = presenter
     }
 
-    func attach(container: VaultContainer) {
-        containerProviderLock.withLock { $0 = { [weak container] in container } }
+    func attach(session: VaultSession) {
+        sessionProviderLock.withLock { $0 = { [weak session] in session } }
     }
 
     func requestApproval(_ request: SSHApprovalRequest) async -> SSHApprovalDecision {
-        guard let container = containerProviderLock.withLock({ $0 })?() else {
+        guard let session = sessionProviderLock.withLock({ $0 })?() else {
             return .denied
         }
 
-        let defaultPolicy: SSHApprovalPolicyPreference =
-            (try? await container.corePolicyPreferences().sshApprovalPolicy) ?? .askEveryTime
+        let defaultPolicy = await session.policy().sshApprovalPolicy
 
-        // Case 1: Vault is unlocked -> collect user approval duration via Glass NSPanel,
-        // then require fresh hardware Touch ID / device-owner presence before returning.
+        // Case 1: Vault is unlocked -> collect user approval duration via panel, then verify Touch ID.
         if !request.isVaultLocked {
             let panelDecision = await presenter.present(request, defaultPolicy: defaultPolicy)
             guard case .approved(let duration) = panelDecision else {
@@ -37,13 +34,8 @@ final class MacInProcessSSHPrompter: SSHApprovalPrompter, Sendable {
             return verified ? .approved(duration: duration) : .denied
         }
 
-        // Case 2: Vault is locked, biometric unlock is enabled, peer is validly signed with
-        // library validation enforced, and the signing request is bound to a verified host key ->
-        // attempt headless Touch ID unlock directly in-process. `SSHAgentServer` re-locks
-        // ephemerally right after signing because `.once` is returned for locked-vault headless
-        // approvals. Unsigned, library-validation-disabled, or unbound signing requests always
-        // route through `MacSSHApprovalPresenter` (Case 3) so M-9/M-10 warnings are shown.
-        let accounts = (try? await container.accounts()) ?? []
+        // Case 2: Vault is locked, biometrics enabled, signed peer, verified host key -> headless Touch ID.
+        let accounts = (try? await session.accounts()) ?? []
         let targetAccount = accounts.first(where: { $0.id == request.accountID })
         if targetAccount?.biometricEnabled == true,
            request.peer.canCacheApproval,
@@ -51,17 +43,13 @@ final class MacInProcessSSHPrompter: SSHApprovalPrompter, Sendable {
            !hostKeyFingerprint.isEmpty {
             let reason = Self.localizedReason(for: request)
             do {
-                _ = try await container.unlockWithBiometrics(
-                    accountID: request.accountID,
-                    reason: reason
-                )
+                _ = try await session.unlockWithBiometrics(accountID: request.accountID, reason: reason)
                 return .approved(duration: .once)
             } catch let coreError as VaultCoreError {
                 switch coreError {
-                case .biometricCanceled:
+                case .biometricCancelled:
                     return .denied
-                case .biometricFallbackToPassword, .biometricUnavailable, .biometricFailed:
-                    // Fall through to interactive panel for master-password unlock.
+                case .biometricUnavailable:
                     break
                 default:
                     return .denied
@@ -71,19 +59,13 @@ final class MacInProcessSSHPrompter: SSHApprovalPrompter, Sendable {
             }
         }
 
-        // Case 3: Vault is locked without biometrics (or user tapped "Use Master Password", or
-        // peer/request requires visible M-9/M-10 warnings) -> present the interactive approval
-        // panel directly in-process. The panel invokes `onUnlockWithMasterPassword` or
-        // `onUnlockWithBiometrics` on `container`, so no secondary Touch ID prompt is needed once unlocked.
+        // Case 3: Interactive approval panel.
         let panelDecision = await presenter.present(request, defaultPolicy: defaultPolicy)
         guard case .approved(let duration) = panelDecision else {
             return .denied
         }
-        let refreshedAccounts = (try? await container.accounts()) ?? []
-        guard refreshedAccounts.first(where: { $0.id == request.accountID })?.isUnlocked == true else {
-            return .denied
-        }
-        return .approved(duration: duration)
+        let isUnlocked = await session.isUnlocked(accountID: request.accountID)
+        return isUnlocked ? .approved(duration: duration) : .denied
     }
 
     static func localizedReason(for request: SSHApprovalRequest) -> String {
@@ -94,18 +76,14 @@ final class MacInProcessSSHPrompter: SSHApprovalPrompter, Sendable {
             peerDescription = request.peer.displayName
         }
 
-        let hostSuffix: String
-        if let fp = request.verifiedHostKeyFingerprint, !fp.isEmpty {
-            hostSuffix = " on \(fp)"
-        } else {
-            hostSuffix = ""
-        }
+        let hostSuffix = (request.verifiedHostKeyFingerprint?.isEmpty == false)
+            ? " on \(request.verifiedHostKeyFingerprint!)"
+            : ""
         return "Sign SSH request for \(peerDescription)\(hostSuffix) using \"\(request.itemName)\" (\(request.publicKeyFingerprint))"
     }
 
     private final class SendableLAContext: @unchecked Sendable {
         let raw: LAContext
-
         init() {
             let ctx = LAContext()
             ctx.touchIDAuthenticationAllowableReuseDuration = 0

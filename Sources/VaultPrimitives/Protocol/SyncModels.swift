@@ -9,15 +9,14 @@ package enum FieldPresence: Sendable, Equatable { case missing, null, present }
 /// Full `/api/sync` response.
 ///
 /// `profile` is required (a missing or corrupt profile makes the vault unopenable).
-/// `ciphers`, `folders`, `collections`, and `sends` are decoded element-by-element via
-/// `Failable<T>` so one malformed item never drops the rest of the vault.
+/// `ciphers`, `folders`, and `sends` are decoded element-by-element via `Failable<T>`
+/// so one malformed item never drops the rest of the vault.
 public struct SyncResponse: Decodable, Sendable, Equatable {
-    package enum Scope: String, Sendable, CaseIterable { case ciphers, folders, collections, sends, organizations }
+    package enum Scope: String, Sendable, CaseIterable { case ciphers, folders, sends }
     private var observations: [Scope: FieldPresence] = [:]
 
     package func presence(_ scope: Scope) -> FieldPresence {
-        if scope == .organizations { return profile.organizationPresence }
-        return observations[scope] ?? .present
+        observations[scope] ?? .present
     }
 
     package func enumerated(_ scope: Scope) -> Bool {
@@ -30,7 +29,6 @@ public struct SyncResponse: Decodable, Sendable, Equatable {
     public let profile: ProfileResponse
     public let cipherResults: [Failable<CipherResponse>]
     public let folderResults: [Failable<FolderResponse>]
-    public let collectionResults: [Failable<CollectionResponse>]
     public let sendResults: [Failable<SendResponse>]
     public let domains: DomainsResponse?
 
@@ -40,9 +38,6 @@ public struct SyncResponse: Decodable, Sendable, Equatable {
     public var folders: [FolderResponse] { folderResults.compactMap(\.value) }
     public var droppedFolderErrors: [String] { folderResults.compactMap(\.error) }
 
-    public var collections: [CollectionResponse] { collectionResults.compactMap(\.value) }
-    public var droppedCollectionErrors: [String] { collectionResults.compactMap(\.error) }
-
     public var sends: [SendResponse] { sendResults.compactMap(\.value) }
     public var droppedSendErrors: [String] { sendResults.compactMap(\.error) }
 
@@ -50,14 +45,12 @@ public struct SyncResponse: Decodable, Sendable, Equatable {
         profile: ProfileResponse,
         ciphers: [CipherResponse] = [],
         folders: [FolderResponse] = [],
-        collections: [CollectionResponse] = [],
         sends: [SendResponse] = [],
         domains: DomainsResponse? = nil
     ) {
         self.profile = profile
         self.cipherResults = ciphers.map(Failable.init(value:))
         self.folderResults = folders.map(Failable.init(value:))
-        self.collectionResults = collections.map(Failable.init(value:))
         self.sendResults = sends.map(Failable.init(value:))
         self.domains = domains
     }
@@ -66,14 +59,12 @@ public struct SyncResponse: Decodable, Sendable, Equatable {
         profile: ProfileResponse,
         cipherResults: [Failable<CipherResponse>],
         folderResults: [Failable<FolderResponse>],
-        collectionResults: [Failable<CollectionResponse>],
         sendResults: [Failable<SendResponse>],
         domains: DomainsResponse? = nil
     ) {
         self.profile = profile
         self.cipherResults = cipherResults
         self.folderResults = folderResults
-        self.collectionResults = collectionResults
         self.sendResults = sendResults
         self.domains = domains
     }
@@ -82,7 +73,6 @@ public struct SyncResponse: Decodable, Sendable, Equatable {
         case profile
         case ciphers
         case folders
-        case collections
         case sends
         case domains
     }
@@ -91,14 +81,13 @@ public struct SyncResponse: Decodable, Sendable, Equatable {
         let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
         _ = try container.presence(of: CodingKeys.profile)
         self.profile = try container.decode(ProfileResponse.self, forKey: CodingKeys.profile)
-        for scope in Scope.allCases where scope != .organizations {
+        for scope in Scope.allCases {
             guard let key = CodingKeys(rawValue: scope.rawValue) else { continue }
             let evidence = try container.presence(of: key)
             if evidence != .present { observations[scope] = evidence }
         }
         self.cipherResults = try container.decodeIfPresent([Failable<CipherResponse>].self, forKey: CodingKeys.ciphers) ?? []
         self.folderResults = try container.decodeIfPresent([Failable<FolderResponse>].self, forKey: CodingKeys.folders) ?? []
-        self.collectionResults = try container.decodeIfPresent([Failable<CollectionResponse>].self, forKey: CodingKeys.collections) ?? []
         self.sendResults = try container.decodeIfPresent([Failable<SendResponse>].self, forKey: CodingKeys.sends) ?? []
         self.domains = try container.decodeIfPresent(DomainsResponse.self, forKey: CodingKeys.domains)
     }
@@ -140,7 +129,7 @@ public struct DomainsResponse: Codable, Sendable, Equatable {
     }
 }
 
-// MARK: - Profile & Organizations
+// MARK: - Profile
 
 /// Account profile returned inside `/api/sync` and `/api/accounts/profile`.
 public struct ProfileResponse: Codable, Sendable, Equatable {
@@ -149,8 +138,6 @@ public struct ProfileResponse: Codable, Sendable, Equatable {
     public let name: String?
     public let key: EncString?
     public let privateKey: EncString?
-    public let organizations: [ProfileOrganization]
-    package private(set) var organizationPresence: FieldPresence = .present
     public let securityStamp: String?
     public let emailVerified: Bool?
     public let twoFactorEnabled: Bool?
@@ -162,7 +149,6 @@ public struct ProfileResponse: Codable, Sendable, Equatable {
         name: String? = nil,
         key: EncString? = nil,
         privateKey: EncString? = nil,
-        organizations: [ProfileOrganization] = [],
         securityStamp: String? = nil,
         emailVerified: Bool? = nil,
         twoFactorEnabled: Bool? = nil,
@@ -173,7 +159,6 @@ public struct ProfileResponse: Codable, Sendable, Equatable {
         self.name = name
         self.key = key
         self.privateKey = privateKey
-        self.organizations = organizations
         self.securityStamp = securityStamp
         self.emailVerified = emailVerified
         self.twoFactorEnabled = twoFactorEnabled
@@ -186,7 +171,6 @@ public struct ProfileResponse: Codable, Sendable, Equatable {
         case name
         case key
         case privateKey
-        case organizations
         case securityStamp
         case emailVerified
         case twoFactorEnabled
@@ -200,8 +184,6 @@ public struct ProfileResponse: Codable, Sendable, Equatable {
         self.name = try container.decodeIfPresent(String.self, forKey: CodingKeys.name)
         self.key = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.key)
         self.privateKey = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.privateKey)
-        self.organizationPresence = try container.presence(of: CodingKeys.organizations)
-        self.organizations = try container.decodeIfPresent([ProfileOrganization].self, forKey: CodingKeys.organizations) ?? []
         self.securityStamp = try container.decodeIfPresent(String.self, forKey: CodingKeys.securityStamp)
         self.emailVerified = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.emailVerified)
         self.twoFactorEnabled = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.twoFactorEnabled)
@@ -209,75 +191,7 @@ public struct ProfileResponse: Codable, Sendable, Equatable {
     }
 }
 
-/// Organization membership carried inside `ProfileResponse`.
-public struct ProfileOrganization: Codable, Sendable, Equatable {
-    public let id: String
-    public let name: String?
-    /// RSA-wrapped organization symmetric key (if confirmed).
-    public let key: EncString?
-    /// Membership status (0 = Invited, 1 = Accepted, 2 = Confirmed).
-    public let status: Int
-    public let enabled: Bool
-    /// Optional organization role (0 = Owner, 1 = Admin, 2 = User, 3 = Manager, 4 = Custom).
-    public let type: Int?
-    public let usesKeyConnector: Bool?
-    public let useSso: Bool?
-    public let usePolicies: Bool?
-    public let useTotp: Bool?
-
-    public init(
-        id: String,
-        name: String? = nil,
-        key: EncString? = nil,
-        status: Int = 2,
-        enabled: Bool = true,
-        type: Int? = nil,
-        usesKeyConnector: Bool? = nil,
-        useSso: Bool? = nil,
-        usePolicies: Bool? = nil,
-        useTotp: Bool? = nil
-    ) {
-        self.id = id
-        self.name = name
-        self.key = key
-        self.status = status
-        self.enabled = enabled
-        self.type = type
-        self.usesKeyConnector = usesKeyConnector
-        self.useSso = useSso
-        self.usePolicies = usePolicies
-        self.useTotp = useTotp
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case id
-        case name
-        case key
-        case status
-        case enabled
-        case type
-        case usesKeyConnector
-        case useSso
-        case usePolicies
-        case useTotp
-    }
-
-    public init(from decoder: any Decoder) throws {
-        let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
-        self.id = try container.decode(String.self, forKey: CodingKeys.id)
-        self.name = try container.decodeIfPresent(String.self, forKey: CodingKeys.name)
-        self.key = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.key)
-        self.status = try container.decodeIfPresent(Int.self, forKey: CodingKeys.status) ?? 2
-        self.enabled = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.enabled) ?? true
-        self.type = try container.decodeIfPresent(Int.self, forKey: CodingKeys.type)
-        self.usesKeyConnector = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.usesKeyConnector)
-        self.useSso = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.useSso)
-        self.usePolicies = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.usePolicies)
-        self.useTotp = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.useTotp)
-    }
-}
-
-// MARK: - Folders & Collections
+// MARK: - Folders
 
 /// Vault folder returned by `/api/sync` or `/api/folders`.
 public struct FolderResponse: Codable, Sendable, Equatable {
@@ -296,32 +210,6 @@ public struct FolderResponse: Codable, Sendable, Equatable {
         case id
         case name
         case revision = "revisionDate"
-    }
-}
-
-/// Organization collection returned by `/api/sync`.
-public struct CollectionResponse: Codable, Sendable, Equatable {
-    public let id: String
-    public let organizationId: String
-    public let name: EncString
-    public let readOnly: Bool?
-    public let hidePasswords: Bool?
-    public let externalId: String?
-
-    public init(
-        id: String,
-        organizationId: String,
-        name: EncString,
-        readOnly: Bool? = nil,
-        hidePasswords: Bool? = nil,
-        externalId: String? = nil
-    ) {
-        self.id = id
-        self.organizationId = organizationId
-        self.name = name
-        self.readOnly = readOnly
-        self.hidePasswords = hidePasswords
-        self.externalId = externalId
     }
 }
 

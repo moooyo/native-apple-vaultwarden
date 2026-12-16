@@ -1,5 +1,5 @@
 import SwiftUI
-import VaultCoreAPI
+import VaultCore
 import VaultPrimitives
 
 /// Single-item just-in-time (JIT) detail view aligned with the 2026-12-09 handoff (§5.4, §6.3, §7.4):
@@ -33,7 +33,7 @@ public struct ItemDetailScreen: View {
     private let editCommandTrigger: Int
     private let infoCommandTrigger: Int
     private let contextResetToken: String
-    let onEdit: (CipherEditDraft) -> Void
+    let onEdit: (PlaintextCipher) -> Void
     let onTrash: () -> Void
     private let onArchive: () -> Void
     private let onToggleFavorite: (() -> Void)?
@@ -43,6 +43,7 @@ public struct ItemDetailScreen: View {
     private let onPasskeyDeleted: (() -> Void)?
 
     private enum PendingRepromptAction: Identifiable {
+        case unlockDetail
         case reveal(SecretFieldKind)
         case copy(SecretFieldKind)
         case edit
@@ -50,10 +51,12 @@ public struct ItemDetailScreen: View {
         case downloadAttachment(PlaintextAttachment)
         case deleteAttachment(PlaintextAttachment)
         case cloneCipher
-        case deletePasskey(PasskeyPublicView)
+        case deletePasskey(PlaintextPasskey)
 
         var id: String {
             switch self {
+            case .unlockDetail:
+                return "unlock-detail"
             case .reveal(let field):
                 return "reveal-\(field)"
             case .copy(let field):
@@ -85,7 +88,7 @@ public struct ItemDetailScreen: View {
     @State private var stagedAttachmentUploadURL: URL?
     @State private var pendingExportAttachment: DownloadedAttachment?
     @State var attachmentPendingDeletion: PlaintextAttachment?
-    @State var passkeyPendingDeletion: PasskeyPublicView?
+    @State var passkeyPendingDeletion: PlaintextPasskey?
     @State private var hoverRevealTasks: [SecretFieldKind: Task<Void, Never>] = [:]
     @State private var toastMessage: String?
     @State private var toastTask: Task<Void, Never>?
@@ -100,7 +103,7 @@ public struct ItemDetailScreen: View {
         editCommandTrigger: Int = 0,
         infoCommandTrigger: Int = 0,
         contextResetToken: String = "",
-        onEdit: @escaping (CipherEditDraft) -> Void,
+        onEdit: @escaping (PlaintextCipher) -> Void,
         onTrash: @escaping () -> Void,
         onArchive: @escaping () -> Void,
         onToggleFavorite: (() -> Void)? = nil,
@@ -140,13 +143,27 @@ public struct ItemDetailScreen: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let cipher = viewModel.cipher {
                 detailScrollView(for: cipher)
-                    .environment(\.vaultDetailResetToken, cipher.id)
+                    .environment(\.vaultDetailResetToken, cipher.id ?? cipherID)
                     .transition(.opacity)
+            } else if viewModel.requiresReprompt {
+                ContentUnavailableView {
+                    Label {
+                        Text(viewModel.summaryFallback?.name ?? "Protected Item")
+                    } icon: {
+                        Image(systemName: "lock.shield")
+                    }
+                } description: {
+                    Text("Master password confirmation is required to view this item.", bundle: .module)
+                } actions: {
+                    ProminentActionButton("Verify Master Password", bundle: .module, systemImage: "lock.open", fullWidth: false) {
+                        pendingRepromptAction = .unlockDetail
+                    }
+                }
             } else if let error = viewModel.errorMessage {
                 VStack(spacing: VaultTokens.Spacing.lg) {
                     ErrorBannerView(message: error) {
                         Task {
-                            await viewModel.load(accountID: accountID, cipherID: cipherID)
+                            await viewModel.load(cipherID: cipherID)
                         }
                     }
                     .frame(maxWidth: 440)
@@ -195,7 +212,6 @@ public struct ItemDetailScreen: View {
             // so UIKit never drops `UIDocumentPickerViewController` on top of a dismissing sheet.
             if let downloaded = pendingExportAttachment {
                 pendingExportAttachment = nil
-                let targetAccountID = viewModel.accountID
                 let targetCipherID = viewModel.cipherID
                 Task {
                     do {
@@ -203,14 +219,14 @@ public struct ItemDetailScreen: View {
                             downloaded.data,
                             suggestedName: downloaded.fileName
                         )
-                        guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else {
+                        guard viewModel.cipherID == targetCipherID else {
                             return
                         }
                         if saved {
                             showToast(VaultSharedStrings.localized("Attachment saved", locale: locale))
                         }
                     } catch {
-                        guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else {
+                        guard viewModel.cipherID == targetCipherID else {
                             return
                         }
                         showToast(error.localizedDescription)
@@ -289,7 +305,7 @@ public struct ItemDetailScreen: View {
             copiedNoteBadge = false
             cancelHoverRevealTasks()
             dismissToast()
-            await viewModel.load(accountID: accountID, cipherID: cipherID)
+            await viewModel.load(cipherID: cipherID)
         }
         .onChange(of: contextResetToken) { _, _ in
             clearPendingRepromptAction()
@@ -298,7 +314,7 @@ public struct ItemDetailScreen: View {
             showItemInfoPopover = false
         }
         .onChange(of: editCommandTrigger) { _, newValue in
-            guard newValue > 0, let cipher = viewModel.cipher, cipher.edit, cipher.deletedDate == nil else {
+            guard newValue > 0, let cipher = viewModel.cipher, cipher.deletedDate == nil else {
                 return
             }
             beginEditingFlow()
@@ -333,7 +349,7 @@ public struct ItemDetailScreen: View {
         if let cipher = viewModel.cipher {
             #if os(macOS)
             // Group 1: Edit text button in its own toolbar group (§1.1 #6 & §7.4)
-            if cipher.edit && cipher.deletedDate == nil {
+            if cipher.deletedDate == nil {
                 ToolbarItem(placement: .primaryAction) {
                     Button {
                         beginEditingFlow()
@@ -365,33 +381,29 @@ public struct ItemDetailScreen: View {
                 }
 
                 if cipher.deletedDate == nil {
-                    if cipher.viewPassword {
-                        Button {
-                            beginCloneCipher()
-                        } label: {
-                            Label {
-                                Text("Clone Item", bundle: .module)
-                            } icon: {
-                                Image(systemName: "plus.square.on.square")
-                            }
+                    Button {
+                        beginCloneCipher()
+                    } label: {
+                        Label {
+                            Text("Clone Item", bundle: .module)
+                        } icon: {
+                            Image(systemName: "plus.square.on.square")
                         }
-                        .disabled(viewModel.isCloning)
-                        .help(Text("Clone Item", bundle: .module))
                     }
+                    .disabled(viewModel.isCloning)
+                    .help(Text("Clone Item", bundle: .module))
 
-                    if cipher.edit {
-                        Button {
-                            beginAddAttachment()
-                        } label: {
-                            Label {
-                                Text("Add Attachment", bundle: .module)
-                            } icon: {
-                                Image(systemName: "paperclip")
-                            }
+                    Button {
+                        beginAddAttachment()
+                    } label: {
+                        Label {
+                            Text("Add Attachment", bundle: .module)
+                        } icon: {
+                            Image(systemName: "paperclip")
                         }
-                        .disabled(viewModel.isUploadingAttachment)
-                        .help(Text("Add Attachment", bundle: .module))
                     }
+                    .disabled(viewModel.isUploadingAttachment)
+                    .help(Text("Add Attachment", bundle: .module))
 
                     Button {
                         onArchive()
@@ -433,7 +445,7 @@ public struct ItemDetailScreen: View {
             }
             #else
             // iOS / iPadOS Toolbar: Edit standalone group, then Pin + More (§1.1 #6, §5.4, §6.3)
-            if cipher.edit && cipher.deletedDate == nil {
+            if cipher.deletedDate == nil {
                 ToolbarItem(placement: .primaryAction) {
                     Button {
                         beginEditingFlow()
@@ -479,31 +491,27 @@ public struct ItemDetailScreen: View {
                             }
                         }
 
-                        if cipher.viewPassword {
-                            Button {
-                                beginCloneCipher()
-                            } label: {
-                                Label {
-                                    Text("Clone Item", bundle: .module)
-                                } icon: {
-                                    Image(systemName: "plus.square.on.square")
-                                }
+                        Button {
+                            beginCloneCipher()
+                        } label: {
+                            Label {
+                                Text("Clone Item", bundle: .module)
+                            } icon: {
+                                Image(systemName: "plus.square.on.square")
                             }
-                            .disabled(viewModel.isCloning)
                         }
+                        .disabled(viewModel.isCloning)
 
-                        if cipher.edit {
-                            Button {
-                                beginAddAttachment()
-                            } label: {
-                                Label {
-                                    Text("Add Attachment…", bundle: .module)
-                                } icon: {
-                                    Image(systemName: "paperclip")
-                                }
+                        Button {
+                            beginAddAttachment()
+                        } label: {
+                            Label {
+                                Text("Add Attachment…", bundle: .module)
+                            } icon: {
+                                Image(systemName: "paperclip")
                             }
-                            .disabled(viewModel.isUploadingAttachment)
                         }
+                        .disabled(viewModel.isUploadingAttachment)
 
                         Button {
                             onArchive()
@@ -540,7 +548,7 @@ public struct ItemDetailScreen: View {
     // MARK: - Main Detail Content
 
     @ViewBuilder
-    private func detailScrollView(for cipher: CipherDetailView) -> some View {
+    private func detailScrollView(for cipher: PlaintextCipher) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 if cipher.deletedDate != nil {
@@ -555,11 +563,11 @@ public struct ItemDetailScreen: View {
                     switch cipher.type {
                     case .login:
                         if let login = cipher.login {
-                            loginSections(login: login, canViewPassword: cipher.viewPassword)
+                            loginSections(login: login)
                         }
                     case .card:
                         if let card = cipher.card {
-                            cardSection(card: card, canViewPassword: cipher.viewPassword)
+                            cardSection(card: card)
                         }
                     case .identity:
                         if let identity = cipher.identity {
@@ -573,18 +581,18 @@ public struct ItemDetailScreen: View {
                         EmptyView()
                     }
 
-                    if cipher.hasNotes {
+                    if !(cipher.notes?.isEmpty ?? true) {
                         notesSection()
                     }
 
                     if !cipher.fields.isEmpty {
-                        customFieldsSection(fields: cipher.fields, canViewPassword: cipher.viewPassword)
+                        customFieldsSection(fields: cipher.fields)
                     }
 
                     if !cipher.attachments.isEmpty || viewModel.isUploadingAttachment {
                         attachmentsSection(
                             attachments: cipher.attachments,
-                            canEdit: cipher.edit && cipher.deletedDate == nil
+                            canEdit: cipher.deletedDate == nil
                         )
                     }
 
@@ -594,8 +602,9 @@ public struct ItemDetailScreen: View {
                         }
                     }
 
-                    if !cipher.passwordHistoryDates.isEmpty && cipher.viewPassword {
-                        passwordHistorySection(dates: cipher.passwordHistoryDates)
+                    let historyDates = cipher.passwordHistory.map(\.lastUsedDate)
+                    if !historyDates.isEmpty {
+                        passwordHistorySection(dates: historyDates)
                     }
                 }
                 .padding(.top, 22)
@@ -690,7 +699,7 @@ public struct ItemDetailScreen: View {
     // MARK: - Header (§5.4, §7.4)
 
     @ViewBuilder
-    private func headerView(for cipher: CipherDetailView) -> some View {
+    private func headerView(for cipher: PlaintextCipher) -> some View {
         #if os(macOS)
         HStack(spacing: 16) {
             ItemTileBadge(
@@ -863,16 +872,15 @@ public struct ItemDetailScreen: View {
             return
         }
         isLoadingEditDraft = true
-        let targetAccountID = accountID
         let targetCipherID = cipherID
         Task {
             defer { isLoadingEditDraft = false }
             do {
                 let draft = try await viewModel.loadEditDraft()
-                guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
+                guard viewModel.cipherID == targetCipherID else { return }
                 onEdit(draft)
             } catch {
-                guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
+                guard viewModel.cipherID == targetCipherID else { return }
                 showToast(error.localizedDescription)
             }
         }
@@ -935,7 +943,9 @@ public struct ItemDetailScreen: View {
             return false
         }
         do {
-            let value = try await viewModel.fetchSecretForCopy(field)
+            guard let value = try await viewModel.fetchSecretForCopy(field), !value.isEmpty else {
+                return false
+            }
             platformBridge.copySecret(value, lifetime: clipboardLifetime)
             recordUse()
             return true
@@ -949,30 +959,37 @@ public struct ItemDetailScreen: View {
         _ action: PendingRepromptAction,
         password: String
     ) async throws {
-        let targetAccountID = accountID
         let targetCipherID = cipherID
         switch action {
+        case .unlockDetail:
+            await viewModel.load(cipherID: targetCipherID, repromptPassword: password)
+            if viewModel.cipher != nil {
+                pendingRepromptAction = nil
+            } else {
+                throw VaultCoreError.invalidMasterPassword
+            }
         case .reveal(let field):
             _ = try await viewModel.revealSecret(field, repromptPassword: password)
-            guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
+            guard viewModel.cipherID == targetCipherID else { return }
             pendingRepromptAction = nil
         case .copy(let field):
-            let value = try await viewModel.fetchSecretForCopy(field, repromptPassword: password)
-            guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
+            guard let value = try await viewModel.fetchSecretForCopy(field, repromptPassword: password),
+                  !value.isEmpty else {
+                pendingRepromptAction = nil
+                return
+            }
+            guard viewModel.cipherID == targetCipherID else { return }
             platformBridge.copySecret(value, lifetime: clipboardLifetime)
             recordUse()
             pendingRepromptAction = nil
             showToast(VaultSharedStrings.localized("Copied", locale: locale))
         case .edit:
             let draft = try await viewModel.loadEditDraft(repromptPassword: password)
-            guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
+            guard viewModel.cipherID == targetCipherID else { return }
             pendingRepromptAction = nil
             onEdit(draft)
         case .uploadAttachment(let fileURL):
-            // Keep `stagedAttachmentUploadURL` intact if reprompt password verification fails so
-            // the user can retry inside the sheet without losing the staged file; clean up on
-            // success or when the sheet dismisses.
-            _ = try await viewModel.uploadAttachment(
+            try await viewModel.uploadAttachment(
                 fileURL: fileURL,
                 fileName: fileURL.lastPathComponent,
                 repromptPassword: password
@@ -981,7 +998,7 @@ public struct ItemDetailScreen: View {
                 stagedAttachmentUploadURL = nil
             }
             platformBridge.cleanupStagedSendFile(at: fileURL)
-            guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
+            guard viewModel.cipherID == targetCipherID else { return }
             pendingRepromptAction = nil
             showToast(VaultSharedStrings.localized("Attachment added", locale: locale))
         case .downloadAttachment(let attachment):
@@ -989,20 +1006,20 @@ public struct ItemDetailScreen: View {
                 id: attachment.id,
                 repromptPassword: password
             )
-            guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
+            guard viewModel.cipherID == targetCipherID else { return }
             pendingExportAttachment = downloaded
             pendingRepromptAction = nil
         case .deleteAttachment(let attachment):
-            _ = try await viewModel.deleteAttachment(
+            try await viewModel.deleteAttachment(
                 id: attachment.id,
                 repromptPassword: password
             )
-            guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
+            guard viewModel.cipherID == targetCipherID else { return }
             pendingRepromptAction = nil
             showToast(VaultSharedStrings.localized("Attachment deleted", locale: locale))
         case .cloneCipher:
             let cloned = try await viewModel.cloneCurrentCipher(repromptPassword: password)
-            guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
+            guard viewModel.cipherID == targetCipherID else { return }
             pendingRepromptAction = nil
             showToast(VaultSharedStrings.localized("Item cloned", locale: locale))
             onCloned?(cloned)
@@ -1011,8 +1028,8 @@ public struct ItemDetailScreen: View {
                 pendingRepromptAction = nil
                 return
             }
-            _ = try await viewModel.deletePasskey(credentialID: credentialID, repromptPassword: password)
-            guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
+            try await viewModel.deletePasskey(credentialID: credentialID, repromptPassword: password)
+            guard viewModel.cipherID == targetCipherID else { return }
             pendingRepromptAction = nil
             showToast(VaultSharedStrings.localized("Passkey removed", locale: locale))
             onPasskeyDeleted?()
@@ -1025,24 +1042,23 @@ public struct ItemDetailScreen: View {
             pendingRepromptAction = .cloneCipher
             return
         }
-        let targetAccountID = accountID
         let targetCipherID = cipherID
         Task {
             do {
                 let cloned = try await viewModel.cloneCurrentCipher()
-                guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
+                guard viewModel.cipherID == targetCipherID else { return }
                 showToast(VaultSharedStrings.localized("Item cloned", locale: locale))
                 onCloned?(cloned)
             } catch is CancellationError {
                 return
             } catch {
-                guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
+                guard viewModel.cipherID == targetCipherID else { return }
                 showToast(error.localizedDescription)
             }
         }
     }
 
-    func beginDeletePasskey(_ passkey: PasskeyPublicView) {
+    func beginDeletePasskey(_ passkey: PlaintextPasskey) {
         guard !viewModel.isDeletingPasskey, let credentialID = passkey.credentialID, !credentialID.isEmpty else {
             return
         }
@@ -1050,18 +1066,17 @@ public struct ItemDetailScreen: View {
             pendingRepromptAction = .deletePasskey(passkey)
             return
         }
-        let targetAccountID = accountID
         let targetCipherID = cipherID
         Task {
             do {
-                _ = try await viewModel.deletePasskey(credentialID: credentialID)
-                guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
+                try await viewModel.deletePasskey(credentialID: credentialID)
+                guard viewModel.cipherID == targetCipherID else { return }
                 showToast(VaultSharedStrings.localized("Passkey removed", locale: locale))
                 onPasskeyDeleted?()
             } catch is CancellationError {
                 return
             } catch {
-                guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
+                guard viewModel.cipherID == targetCipherID else { return }
                 showToast(error.localizedDescription)
             }
         }
@@ -1080,14 +1095,13 @@ public struct ItemDetailScreen: View {
 
     func beginAddAttachment() {
         guard !viewModel.isUploadingAttachment else { return }
-        let targetAccountID = accountID
         let targetCipherID = cipherID
         Task {
             do {
                 guard let pickedURL = try await platformBridge.pickSendFileURL() else {
                     return
                 }
-                guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else {
+                guard viewModel.cipherID == targetCipherID else {
                     platformBridge.cleanupStagedSendFile(at: pickedURL)
                     return
                 }
@@ -1100,14 +1114,14 @@ public struct ItemDetailScreen: View {
                     return
                 }
                 defer { platformBridge.cleanupStagedSendFile(at: pickedURL) }
-                _ = try await viewModel.uploadAttachment(
+                try await viewModel.uploadAttachment(
                     fileURL: pickedURL,
                     fileName: pickedURL.lastPathComponent
                 )
-                guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
+                guard viewModel.cipherID == targetCipherID else { return }
                 showToast(VaultSharedStrings.localized("Attachment added", locale: locale))
             } catch {
-                guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
+                guard viewModel.cipherID == targetCipherID else { return }
                 showToast(VaultSharedStrings.localized(error.localizedDescription, locale: locale))
             }
         }
@@ -1119,22 +1133,21 @@ public struct ItemDetailScreen: View {
             pendingRepromptAction = .downloadAttachment(attachment)
             return
         }
-        let targetAccountID = accountID
         let targetCipherID = cipherID
         Task {
             do {
                 let downloaded = try await viewModel.downloadAttachment(id: attachment.id)
-                guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
+                guard viewModel.cipherID == targetCipherID else { return }
                 let saved = try await platformBridge.saveExportFile(
                     downloaded.data,
                     suggestedName: downloaded.fileName
                 )
-                guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
+                guard viewModel.cipherID == targetCipherID else { return }
                 if saved {
                     showToast(VaultSharedStrings.localized("Attachment saved", locale: locale))
                 }
             } catch {
-                guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
+                guard viewModel.cipherID == targetCipherID else { return }
                 showToast(error.localizedDescription)
             }
         }
@@ -1146,15 +1159,14 @@ public struct ItemDetailScreen: View {
             pendingRepromptAction = .deleteAttachment(attachment)
             return
         }
-        let targetAccountID = accountID
         let targetCipherID = cipherID
         Task {
             do {
-                _ = try await viewModel.deleteAttachment(id: attachment.id)
-                guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
+                try await viewModel.deleteAttachment(id: attachment.id)
+                guard viewModel.cipherID == targetCipherID else { return }
                 showToast(VaultSharedStrings.localized("Attachment deleted", locale: locale))
             } catch {
-                guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
+                guard viewModel.cipherID == targetCipherID else { return }
                 showToast(error.localizedDescription)
             }
         }
@@ -1167,7 +1179,7 @@ public struct ItemDetailScreen: View {
 
     func recordUse() {
         Task {
-            await viewModel.recordUse(context: "detail")
+            await viewModel.recordUse()
         }
     }
 

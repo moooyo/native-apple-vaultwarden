@@ -1,5 +1,5 @@
 import SwiftUI
-import VaultCoreAPI
+import VaultCore
 import VaultPrimitives
 import VaultUI
 
@@ -32,21 +32,13 @@ struct MacVaultListColumnView: View {
         )
 
         return List(selection: selectionBinding) {
-            ForEach(vaultListModel.summaries) { summary in
+            ForEach(vaultListModel.items) { summary in
                 VaultItemRow(
                     summary: summary,
                     showUsername: appState.settingsModel.showUsernamesInList,
                     subtitleOverride: hiddenSubtitle(for: summary, folderNamesByID: folderNamesByID)
                 )
                     .tag(summary.id)
-                    .onAppear {
-                        Task {
-                            await vaultListModel.loadNextPageIfNeeded(
-                                accountID: account.id,
-                                currentItemID: summary.id
-                            )
-                        }
-                    }
                     .contextMenu {
                         if vaultListModel.selectedCipherIDs.count > 1,
                            vaultListModel.selectedCipherIDs.contains(summary.id) {
@@ -59,18 +51,18 @@ struct MacVaultListColumnView: View {
         }
         .listStyle(.inset)
         .overlay {
-            if vaultListModel.isLoading && vaultListModel.summaries.isEmpty {
+            if vaultListModel.isLoading && vaultListModel.items.isEmpty {
                 ProgressView("Loading items…")
-            } else if appState.syncModel.isSyncing && vaultListModel.summaries.isEmpty {
+            } else if appState.syncModel.isSyncing && vaultListModel.items.isEmpty {
                 ProgressView("Syncing vault…")
-            } else if let error = vaultListModel.errorMessage, vaultListModel.summaries.isEmpty {
+            } else if let error = vaultListModel.errorMessage, vaultListModel.items.isEmpty {
                 VStack(spacing: VaultTokens.Spacing.md) {
                     ErrorBannerView(message: error) {
-                        Task { await vaultListModel.load(accountID: account.id) }
+                        Task { await vaultListModel.reload() }
                     }
                 }
                 .padding(VaultTokens.Spacing.lg)
-            } else if vaultListModel.summaries.isEmpty {
+            } else if vaultListModel.items.isEmpty {
                 let empty = emptyStateContent(
                     isSearching: !vaultListModel.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 )
@@ -85,19 +77,19 @@ struct MacVaultListColumnView: View {
         .toolbar {
             if appState.sidebarSelection == .trash {
                 ToolbarItemGroup(placement: .primaryAction) {
-                    Text("\(max(vaultListModel.totalMatchedCount, vaultListModel.summaries.count)) items")
+                    Text("\(vaultListModel.items.count) items")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 4)
 
                     Button(role: .destructive) {
-                        appState.commandCoordinator.requestEmptyTrash()
+                        appState.commandCoordinator.destructiveConfirmation = .emptyTrash
                     } label: {
                         Text("Empty Trash…")
-                            .foregroundStyle(vaultListModel.summaries.isEmpty ? Color.secondary : VaultTokens.Colors.weak)
+                            .foregroundStyle(vaultListModel.items.isEmpty ? Color.secondary : VaultTokens.Colors.weak)
                     }
                     .tint(VaultTokens.Colors.weak)
-                    .disabled(vaultListModel.summaries.isEmpty)
+                    .disabled(vaultListModel.items.isEmpty)
                     .help("Empty Trash")
                 }
             } else {
@@ -149,10 +141,6 @@ struct MacVaultListColumnView: View {
             return ("No Pinned Items", "star", "Pin frequently used items to access them quickly here.")
         case .folder:
             return ("Folder Is Empty", "folder", "Create a new item in this folder or move existing items here.")
-        case .organization:
-            return ("No Organization Items", "building.2", "Shared items belonging to this organization appear here.")
-        case .collection:
-            return ("Collection Is Empty", "rectangle.stack", "Create a new item in this collection or assign existing organization items here.")
         default:
             return ("No Items", "tray", "Create a new item or sync your vault to see items here.")
         }
@@ -165,16 +153,6 @@ struct MacVaultListColumnView: View {
                 return Text(folderName)
             }
             return Text("Folder")
-        case .organization(let organizationID):
-            if let orgName = appState.vaultListModel.organizations.first(where: { $0.id == organizationID })?.name {
-                return Text(orgName)
-            }
-            return Text("Organization")
-        case .collection(let collectionID):
-            if let colName = appState.vaultListModel.collections.first(where: { $0.id == collectionID })?.name {
-                return Text(colName)
-            }
-            return Text("Collection")
         case .some(let destination):
             return destination.isWorkspaceOnly ? Text("Vault") : Text(destination.title)
         case .none:
@@ -185,11 +163,11 @@ struct MacVaultListColumnView: View {
     @ViewBuilder
     private func bulkContextMenu(ids: Set<String>) -> some View {
         let count = ids.count
-        let busy = appState.vaultListModel.isPerformingBulkAction
+        let busy = appState.vaultListModel.isMutating
         if appState.sidebarSelection == .trash {
             Button("Restore \(count) Items") {
                 Task {
-                    let result = await appState.vaultListModel.bulkRestore(accountID: account.id, cipherIDs: ids)
+                    let result = await appState.vaultListModel.bulkRestore(cipherIDs: ids)
                     clearDetailIfAffected(ids)
                     appState.showResultToast(macBulkToast(appState: appState, action: .restored, result: result))
                 }
@@ -200,7 +178,6 @@ struct MacVaultListColumnView: View {
                 Button("Unfiled") {
                     Task {
                         let result = await appState.vaultListModel.bulkMoveToFolder(
-                            accountID: account.id,
                             cipherIDs: ids,
                             folderID: nil
                         )
@@ -214,7 +191,6 @@ struct MacVaultListColumnView: View {
                         Button(folder.name) {
                             Task {
                                 let result = await appState.vaultListModel.bulkMoveToFolder(
-                                    accountID: account.id,
                                     cipherIDs: ids,
                                     folderID: folder.id
                                 )
@@ -230,7 +206,7 @@ struct MacVaultListColumnView: View {
             if appState.sidebarSelection == .archive {
                 Button("Unarchive \(count) Items") {
                     Task {
-                        let result = await appState.vaultListModel.bulkUnarchive(accountID: account.id, cipherIDs: ids)
+                        let result = await appState.vaultListModel.bulkUnarchive(cipherIDs: ids)
                         clearDetailIfAffected(ids)
                         appState.showResultToast(macBulkToast(appState: appState, action: .unarchived, result: result))
                     }
@@ -239,7 +215,7 @@ struct MacVaultListColumnView: View {
             } else {
                 Button("Archive \(count) Items") {
                     Task {
-                        let result = await appState.vaultListModel.bulkArchive(accountID: account.id, cipherIDs: ids)
+                        let result = await appState.vaultListModel.bulkArchive(cipherIDs: ids)
                         clearDetailIfAffected(ids)
                         appState.showResultToast(macBulkToast(appState: appState, action: .archived, result: result))
                     }
@@ -251,7 +227,7 @@ struct MacVaultListColumnView: View {
 
             Button("Move \(count) Items to Trash", role: .destructive) {
                 Task {
-                    let result = await appState.vaultListModel.bulkTrash(accountID: account.id, cipherIDs: ids)
+                    let result = await appState.vaultListModel.bulkSoftDelete(cipherIDs: ids)
                     clearDetailIfAffected(ids)
                     appState.showResultToast(macBulkToast(appState: appState, action: .trashed, result: result))
                 }
@@ -272,10 +248,7 @@ struct MacVaultListColumnView: View {
             Button("Restore") {
                 Task {
                     do {
-                        try await appState.vaultListModel.restoreCipher(
-                            accountID: account.id,
-                            cipherID: summary.id
-                        )
+                        _ = try await appState.vaultListModel.restoreCipher(cipherID: summary.id)
                         if appState.itemDetailModel.cipherID == summary.id {
                             appState.itemDetailModel.clear()
                         }
@@ -287,12 +260,12 @@ struct MacVaultListColumnView: View {
                             )
                         )
                     } catch {
-                        appState.showResultToast(error.localizedDescription)
+                        appState.showResultToast(VaultCoreError.map(error).localizedDescription)
                     }
                 }
             }
             Button("Delete Permanently…", role: .destructive) {
-                appState.commandCoordinator.requestPermanentDelete(cipherID: summary.id)
+                appState.commandCoordinator.destructiveConfirmation = .permanentlyDeleteCipher(id: summary.id)
             }
         } else {
             if summary.type == .login, let username = summary.subtitle, !username.isEmpty {
@@ -303,11 +276,7 @@ struct MacVaultListColumnView: View {
                     )
                     appState.showResultToast(appState.localized("Copied username"))
                     Task {
-                        try? await appState.core.recordUse(
-                            accountID: account.id,
-                            cipherID: summary.id,
-                            context: "list.context.username"
-                        )
+                        await appState.session.recordItemUse(id: summary.id)
                     }
                 }
             }
@@ -315,11 +284,9 @@ struct MacVaultListColumnView: View {
             if summary.type == .login {
                 Button("Copy Password") {
                     appState.copySecretWithRepromptSupport(
-                        accountID: account.id,
                         cipherID: summary.id,
                         reprompt: summary.reprompt,
                         field: .password,
-                        context: "list.context.password",
                         toastMessage: appState.localized("Copied password")
                     )
                 }
@@ -328,8 +295,7 @@ struct MacVaultListColumnView: View {
             if summary.hasTOTP {
                 Button("Copy Verification Code") {
                     Task {
-                        if let snapshot = try? await appState.core.totpCode(
-                            accountID: account.id,
+                        if let snapshot = try? await appState.session.totpCode(
                             cipherID: summary.id,
                             at: Date()
                         ) {
@@ -337,11 +303,7 @@ struct MacVaultListColumnView: View {
                                 snapshot.code,
                                 lifetime: appState.settingsModel.clipboardLifetime.timeInterval
                             )
-                            try? await appState.core.recordUse(
-                                accountID: account.id,
-                                cipherID: summary.id,
-                                context: "list.context.totp"
-                            )
+                            await appState.session.recordItemUse(id: summary.id)
                             appState.showResultToast(appState.localized("Copied verification code"))
                         }
                     }
@@ -350,33 +312,22 @@ struct MacVaultListColumnView: View {
 
             Divider()
 
-            let isReadOnly = appState.itemDetailModel.cipher?.id == summary.id
-                && appState.itemDetailModel.cipher?.edit == false
-            if !isReadOnly {
-                Button("Edit…") {
-                    appState.beginEditingCipher(accountID: account.id, summary: summary)
-                }
+            Button("Edit…") {
+                appState.beginEditingCipher(summary: summary)
             }
 
             Button(summary.favorite ? "Unpin" : "Pin") {
                 Task {
                     do {
-                        try await appState.vaultListModel.toggleFavorite(
-                            accountID: account.id,
-                            cipherID: summary.id
-                        )
+                        _ = try await appState.vaultListModel.toggleFavorite(cipherID: summary.id)
                     } catch {
-                        appState.showResultToast(error.localizedDescription)
+                        appState.showResultToast(VaultCoreError.map(error).localizedDescription)
                     }
                 }
             }
 
-            let cannotViewPassword = appState.itemDetailModel.cipher?.id == summary.id
-                && appState.itemDetailModel.cipher?.viewPassword == false
-            if !cannotViewPassword {
-                Button("Clone Item") {
-                    appState.beginCloningCipher(accountID: account.id, summary: summary)
-                }
+            Button("Clone Item") {
+                appState.beginCloningCipher(summary: summary)
             }
 
             Divider()
@@ -384,15 +335,12 @@ struct MacVaultListColumnView: View {
             Button("Move to Trash", role: .destructive) {
                 Task {
                     do {
-                        try await appState.vaultListModel.trashCipher(
-                            accountID: account.id,
-                            cipherID: summary.id
-                        )
+                        try await appState.vaultListModel.softDeleteCipher(cipherID: summary.id)
                         if appState.itemDetailModel.cipherID == summary.id {
                             appState.itemDetailModel.clear()
                         }
                     } catch {
-                        appState.showResultToast(error.localizedDescription)
+                        appState.showResultToast(VaultCoreError.map(error).localizedDescription)
                     }
                 }
             }
@@ -401,15 +349,12 @@ struct MacVaultListColumnView: View {
                 Button("Unarchive") {
                     Task {
                         do {
-                            try await appState.vaultListModel.unarchiveCipher(
-                                accountID: account.id,
-                                cipherID: summary.id
-                            )
+                            _ = try await appState.vaultListModel.unarchiveCipher(cipherID: summary.id)
                             if appState.itemDetailModel.cipherID == summary.id {
                                 appState.itemDetailModel.clear()
                             }
                         } catch {
-                            appState.showResultToast(error.localizedDescription)
+                            appState.showResultToast(VaultCoreError.map(error).localizedDescription)
                         }
                     }
                 }
@@ -417,15 +362,12 @@ struct MacVaultListColumnView: View {
                 Button("Archive") {
                     Task {
                         do {
-                            try await appState.vaultListModel.archiveCipher(
-                                accountID: account.id,
-                                cipherID: summary.id
-                            )
+                            _ = try await appState.vaultListModel.archiveCipher(cipherID: summary.id)
                             if appState.itemDetailModel.cipherID == summary.id {
                                 appState.itemDetailModel.clear()
                             }
                         } catch {
-                            appState.showResultToast(error.localizedDescription)
+                            appState.showResultToast(VaultCoreError.map(error).localizedDescription)
                         }
                     }
                 }
@@ -453,12 +395,6 @@ struct MacVaultDetailColumnView: View {
                     appState.beginCreatingNewItem()
                 }
             )
-            .onAppear {
-                appState.codesModel.observe(accountID: account.id, via: appState.eventDispatcher)
-            }
-            .onDisappear {
-                appState.codesModel.stopObserving()
-            }
 
         case .send:
             SendWorkspaceScreen(
@@ -468,12 +404,6 @@ struct MacVaultDetailColumnView: View {
                 clipboardLifetime: clipboardLifetime,
                 createTrigger: appState.createSendTrigger
             )
-            .onAppear {
-                appState.sendModel.observe(accountID: account.id, via: appState.eventDispatcher)
-            }
-            .onDisappear {
-                appState.sendModel.stopObserving()
-            }
 
         case .generator:
             GeneratorScreen(
@@ -496,7 +426,7 @@ struct MacVaultDetailColumnView: View {
                     selectedIDs: appState.vaultListModel.selectedCipherIDs
                 )
             } else if let selectedID = appState.vaultListModel.selectedCipherID {
-                let selectedSummary = appState.vaultListModel.summaries.first { $0.id == selectedID }
+                let selectedSummary = appState.vaultListModel.items.first { $0.id == selectedID }
                 let sidebarToken = String(describing: appState.sidebarSelection)
                 ItemDetailScreen(
                     viewModel: appState.itemDetailModel,
@@ -517,15 +447,12 @@ struct MacVaultDetailColumnView: View {
                         guard selectedSummary?.isTrashed != true else { return }
                         Task {
                             do {
-                                try await appState.vaultListModel.trashCipher(
-                                    accountID: account.id,
-                                    cipherID: selectedID
-                                )
+                                try await appState.vaultListModel.softDeleteCipher(cipherID: selectedID)
                                 if appState.itemDetailModel.cipherID == selectedID {
                                     appState.itemDetailModel.clear()
                                 }
                             } catch {
-                                appState.showResultToast(error.localizedDescription)
+                                appState.showResultToast(VaultCoreError.map(error).localizedDescription)
                             }
                         }
                     },
@@ -533,43 +460,31 @@ struct MacVaultDetailColumnView: View {
                         Task {
                             do {
                                 if selectedSummary?.isArchived == true {
-                                    try await appState.vaultListModel.unarchiveCipher(
-                                        accountID: account.id,
-                                        cipherID: selectedID
-                                    )
+                                    _ = try await appState.vaultListModel.unarchiveCipher(cipherID: selectedID)
                                 } else {
-                                    try await appState.vaultListModel.archiveCipher(
-                                        accountID: account.id,
-                                        cipherID: selectedID
-                                    )
+                                    _ = try await appState.vaultListModel.archiveCipher(cipherID: selectedID)
                                 }
                                 if appState.itemDetailModel.cipherID == selectedID {
                                     appState.itemDetailModel.clear()
                                 }
                             } catch {
-                                appState.showResultToast(error.localizedDescription)
+                                appState.showResultToast(VaultCoreError.map(error).localizedDescription)
                             }
                         }
                     },
                     onToggleFavorite: {
                         Task {
                             do {
-                                try await appState.vaultListModel.toggleFavorite(
-                                    accountID: account.id,
-                                    cipherID: selectedID
-                                )
+                                _ = try await appState.vaultListModel.toggleFavorite(cipherID: selectedID)
                             } catch {
-                                appState.showResultToast(error.localizedDescription)
+                                appState.showResultToast(VaultCoreError.map(error).localizedDescription)
                             }
                         }
                     },
                     onRestore: {
                         Task {
                             do {
-                                try await appState.vaultListModel.restoreCipher(
-                                    accountID: account.id,
-                                    cipherID: selectedID
-                                )
+                                _ = try await appState.vaultListModel.restoreCipher(cipherID: selectedID)
                                 if appState.itemDetailModel.cipherID == selectedID {
                                     appState.itemDetailModel.clear()
                                 }
@@ -581,33 +496,26 @@ struct MacVaultDetailColumnView: View {
                                     )
                                 )
                             } catch {
-                                appState.showResultToast(error.localizedDescription)
+                                appState.showResultToast(VaultCoreError.map(error).localizedDescription)
                             }
                         }
                     },
                     onDeletePermanently: {
-                        appState.commandCoordinator.requestPermanentDelete(cipherID: selectedID)
+                        appState.commandCoordinator.destructiveConfirmation = .permanentlyDeleteCipher(id: selectedID)
                     },
                     onCloned: { cloned in
-                        let needsScopeSwitch: Bool = switch appState.sidebarSelection {
-                        case .archive, .favorites, .organization, .collection:
-                            true
-                        default:
-                            false
-                        }
+                        let needsScopeSwitch = (appState.sidebarSelection == .archive || appState.sidebarSelection == .favorites)
                         if needsScopeSwitch {
                             appState.sidebarSelection = .allItems
                         }
                         Task {
-                            // Yield one tick when switching `sidebarSelection` so `.onChange` applies
-                            // filters first, then run a single full overview+list reload without racing.
                             if needsScopeSwitch {
                                 await Task.yield()
                             }
+                            await appState.store.refreshVaultProjections()
                             await appState.applySidebarSelection(
                                 appState.sidebarSelection ?? .allItems,
-                                accountID: account.id,
-                                forceReload: true
+                                accountID: account.id
                             )
                             appState.vaultListModel.selectedCipherID = cloned.id
                             appState.vaultListModel.selectedCipherIDs = [cloned.id]
@@ -615,7 +523,8 @@ struct MacVaultDetailColumnView: View {
                     },
                     onPasskeyDeleted: {
                         Task {
-                            await appState.vaultListModel.load(accountID: account.id)
+                            await appState.store.refreshVaultProjections()
+                            await appState.vaultListModel.reload()
                         }
                     }
                 )
@@ -657,7 +566,7 @@ private struct MacBulkSelectionDetailView: View {
                     .foregroundStyle(.secondary)
             }
 
-            if appState.vaultListModel.isPerformingBulkAction {
+            if appState.vaultListModel.isMutating {
                 ProgressView("Applying bulk action…")
                     .controlSize(.regular)
             } else {
@@ -665,10 +574,7 @@ private struct MacBulkSelectionDetailView: View {
                     if isTrashScope {
                         Button {
                             Task {
-                                let result = await appState.vaultListModel.bulkRestore(
-                                    accountID: account.id,
-                                    cipherIDs: selectedIDs
-                                )
+                                let result = await appState.vaultListModel.bulkRestore(cipherIDs: selectedIDs)
                                 clearDetailIfAffected(selectedIDs)
                                 appState.showResultToast(macBulkToast(appState: appState, action: .restored, result: result))
                             }
@@ -679,7 +585,7 @@ private struct MacBulkSelectionDetailView: View {
                         .buttonStyle(.borderedProminent)
 
                         Button(role: .destructive) {
-                            appState.commandCoordinator.requestBulkPermanentDelete(cipherIDs: selectedIDs)
+                            appState.commandCoordinator.destructiveConfirmation = .bulkPermanentlyDelete(ids: selectedIDs)
                         } label: {
                             Label("Delete Permanently…", systemImage: "trash.slash")
                                 .frame(maxWidth: 260)
@@ -708,17 +614,11 @@ private struct MacBulkSelectionDetailView: View {
                             Task {
                                 let result: VaultListViewModel.BulkOperationResult
                                 if isArchiveScope {
-                                    result = await appState.vaultListModel.bulkUnarchive(
-                                        accountID: account.id,
-                                        cipherIDs: selectedIDs
-                                    )
+                                    result = await appState.vaultListModel.bulkUnarchive(cipherIDs: selectedIDs)
                                     clearDetailIfAffected(selectedIDs)
                                     appState.showResultToast(macBulkToast(appState: appState, action: .unarchived, result: result))
                                 } else {
-                                    result = await appState.vaultListModel.bulkArchive(
-                                        accountID: account.id,
-                                        cipherIDs: selectedIDs
-                                    )
+                                    result = await appState.vaultListModel.bulkArchive(cipherIDs: selectedIDs)
                                     clearDetailIfAffected(selectedIDs)
                                     appState.showResultToast(macBulkToast(appState: appState, action: .archived, result: result))
                                 }
@@ -734,10 +634,7 @@ private struct MacBulkSelectionDetailView: View {
 
                         Button(role: .destructive) {
                             Task {
-                                let result = await appState.vaultListModel.bulkTrash(
-                                    accountID: account.id,
-                                    cipherIDs: selectedIDs
-                                )
+                                let result = await appState.vaultListModel.bulkSoftDelete(cipherIDs: selectedIDs)
                                 clearDetailIfAffected(selectedIDs)
                                 appState.showResultToast(macBulkToast(appState: appState, action: .trashed, result: result))
                             }
@@ -771,7 +668,6 @@ private struct MacBulkSelectionDetailView: View {
         let ids = selectedIDs
         Task {
             let result = await appState.vaultListModel.bulkMoveToFolder(
-                accountID: account.id,
                 cipherIDs: ids,
                 folderID: folderID
             )

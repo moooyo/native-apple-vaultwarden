@@ -1,12 +1,9 @@
 import Foundation
 import Observation
-import VaultCoreAPI
+import VaultCore
 import VaultPrimitives
 
 /// Shared unlock ViewModel used by iOS, macOS, and macOS Menu Bar unlock surfaces.
-///
-/// Tracks `passwordRevision` so stale async unlock failures never overwrite newer user typing,
-/// and enforces `maxBiometricRetries` before falling back to master password input.
 @MainActor
 @Observable
 public final class UnlockViewModel {
@@ -34,27 +31,23 @@ public final class UnlockViewModel {
     public private(set) var didUnlock: Bool = false
 
     public var canRetryBiometrics: Bool {
-        account.biometricEnabled && !biometricUnavailable && biometricRetryCount < maxBiometricRetries
+        account.biometricUnlockEnabled && !biometricUnavailable && biometricRetryCount < maxBiometricRetries
     }
 
-    @ObservationIgnored private let service: any VaultSessionServicing
+    @ObservationIgnored private let session: VaultSession
     @ObservationIgnored private var activeAttemptID: UInt64 = 0
 
     public init(
-        core: any VaultSessionServicing,
+        session: VaultSession,
         account: AccountInfo,
         maxBiometricRetries: Int = 2
     ) {
-        self.service = core
+        self.session = session
         self.account = account
         self.maxBiometricRetries = max(maxBiometricRetries, 1)
-        self.showPasswordInput = !account.biometricEnabled
+        self.showPasswordInput = !account.biometricUnlockEnabled
     }
 
-    /// Attempts to unlock the account using the current `password`.
-    ///
-    /// Clears `password` on successful unlock or on non-wrong-password errors when
-    /// `passwordRevision` still matches the submitted revision.
     @discardableResult
     public func unlockWithPassword() async -> AccountInfo? {
         let attemptPassword = password
@@ -71,13 +64,8 @@ public final class UnlockViewModel {
         errorMessage = nil
 
         do {
-            let unlocked = try await service.unlockWithMasterPassword(
-                accountID: account.id,
-                password: attemptPassword
-            )
-            if attemptID == activeAttemptID {
-                isVerifying = false
-            }
+            let unlocked = try await session.unlockWithPassword(attemptPassword, accountID: account.id)
+            if attemptID == activeAttemptID { isVerifying = false }
             account = unlocked
             password = ""
             biometricRetryCount = 0
@@ -86,22 +74,15 @@ public final class UnlockViewModel {
             unlockSuccessCount &+= 1
             return unlocked
         } catch {
-            if attemptID == activeAttemptID {
-                isVerifying = false
-            }
-
-            // Discard stale response side-effects when the user has already edited the password
-            // or started a newer unlock attempt.
+            if attemptID == activeAttemptID { isVerifying = false }
             guard attemptID == activeAttemptID, passwordRevision == submittedRevision else {
                 return nil
             }
-
             passwordFailureCount &+= 1
-            if let coreError = error as? VaultCoreError, coreError == .invalidCredentials {
-                // Keep the password text synchronously; the UI clears it after the 0.5s error shake.
+            if let coreError = error as? VaultCoreError,
+               coreError == .invalidMasterPassword || coreError == .invalidCredentials {
                 errorMessage = coreError.localizedDescription
             } else {
-                // Non-wrong-password error: clear the password immediately.
                 password = ""
                 errorMessage = error.localizedDescription
             }
@@ -109,11 +90,9 @@ public final class UnlockViewModel {
         }
     }
 
-    /// Attempts biometric unlock, enforcing `maxBiometricRetries` before switching
-    /// to master password input.
     @discardableResult
     public func unlockWithBiometrics(reason: String) async -> AccountInfo? {
-        guard account.biometricEnabled else {
+        guard account.biometricUnlockEnabled else {
             showPasswordInput = true
             return nil
         }
@@ -130,13 +109,8 @@ public final class UnlockViewModel {
         errorMessage = nil
 
         do {
-            let unlocked = try await service.unlockWithBiometrics(
-                accountID: account.id,
-                reason: reason
-            )
-            if attemptID == activeAttemptID {
-                isVerifying = false
-            }
+            let unlocked = try await session.unlockWithBiometrics(accountID: account.id, reason: reason)
+            if attemptID == activeAttemptID { isVerifying = false }
             account = unlocked
             password = ""
             biometricRetryCount = 0
@@ -145,39 +119,24 @@ public final class UnlockViewModel {
             unlockSuccessCount &+= 1
             return unlocked
         } catch {
-            if attemptID == activeAttemptID {
-                isVerifying = false
-            }
-
+            if attemptID == activeAttemptID { isVerifying = false }
             if let coreError = error as? VaultCoreError {
                 switch coreError {
-                case .biometricFailed:
-                    biometricRetryCount += 1
-                    biometricFailureCount &+= 1
-                    if biometricRetryCount >= maxBiometricRetries {
-                        showPasswordInput = true
-                        // Do not leak biometric errors into the master password error slot (§3.4).
-                        errorMessage = nil
-                    } else {
-                        errorMessage = coreError.localizedDescription
-                    }
-                case .biometricCanceled:
-                    // Silent cancel per handoff §3.4: remain on lock screen without error text.
-                    errorMessage = nil
-                case .biometricFallbackToPassword:
-                    // User tapped "Enter Password" on the system biometric sheet: switch silently
-                    // to master password entry without shaking or firing an error haptic.
-                    showPasswordInput = true
+                case .biometricCancelled:
                     errorMessage = nil
                 case .biometricUnavailable:
-                    // Biometry locked out or unavailable: show password entry only (§3.4).
                     biometricUnavailable = true
                     showPasswordInput = true
                     errorMessage = nil
                 default:
+                    biometricRetryCount += 1
                     biometricFailureCount &+= 1
-                    showPasswordInput = true
-                    errorMessage = nil
+                    if biometricRetryCount >= maxBiometricRetries {
+                        showPasswordInput = true
+                        errorMessage = nil
+                    } else {
+                        errorMessage = coreError.localizedDescription
+                    }
                 }
             } else {
                 biometricFailureCount &+= 1
@@ -188,7 +147,6 @@ public final class UnlockViewModel {
         }
     }
 
-    /// Records a biometric failure reported directly by the local platform authentication sheet.
     public func recordLocalBiometricFailure(message: String) {
         biometricRetryCount += 1
         biometricFailureCount &+= 1
@@ -200,7 +158,6 @@ public final class UnlockViewModel {
         }
     }
 
-    /// Marks biometrics as unavailable / locked out and switches directly to password entry (§3.4).
     public func markBiometricsUnavailable() {
         activeAttemptID &+= 1
         isVerifying = false
@@ -209,7 +166,6 @@ public final class UnlockViewModel {
         errorMessage = nil
     }
 
-    /// Reveals the master password input field manually and releases any pending biometric wait.
     public func switchToPasswordInput() {
         activeAttemptID &+= 1
         isVerifying = false
@@ -217,23 +173,17 @@ public final class UnlockViewModel {
         errorMessage = nil
     }
 
-    /// Switches back to biometric mode (when biometrics are available and retries remain) and clears password errors.
     public func switchToBiometricInput() {
-        guard account.biometricEnabled, !biometricUnavailable, canRetryBiometrics else { return }
+        guard account.biometricUnlockEnabled, !biometricUnavailable, canRetryBiometrics else { return }
         showPasswordInput = false
         errorMessage = nil
     }
 
-    /// Resets transient biometric retry count on a fresh foreground return while preserving
-    /// hard `biometricUnavailable` lockout state.
     public func resetBiometricRetries() {
         biometricRetryCount = 0
-        if !showPasswordInput {
-            errorMessage = nil
-        }
+        if !showPasswordInput { errorMessage = nil }
     }
 
-    /// Resets transient unlock state when switching to a different account.
     public func reset(for account: AccountInfo) {
         activeAttemptID &+= 1
         self.account = account
@@ -245,7 +195,7 @@ public final class UnlockViewModel {
         self.passwordFailureCount = 0
         self.unlockSuccessCount = 0
         self.didUnlock = false
-        self.showPasswordInput = !account.biometricEnabled
+        self.showPasswordInput = !account.biometricUnlockEnabled
         self.errorMessage = nil
     }
 }

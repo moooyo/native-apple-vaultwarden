@@ -1,5 +1,5 @@
 import SwiftUI
-import VaultCoreAPI
+import VaultCore
 import VaultPrimitives
 
 /// Unified cross-platform cipher editor supporting all 5 Bitwarden cipher types,
@@ -22,8 +22,6 @@ public struct ItemEditSheet: View {
     private let viewModel: ItemEditViewModel
     private let accountID: String
     private let folders: [FolderSummary]
-    private let organizations: [OrganizationSummary]
-    private let collections: [CollectionSummary]
     private let onSaved: (CipherSummary) -> Void
     private let onCancel: () -> Void
 
@@ -36,7 +34,6 @@ public struct ItemEditSheet: View {
     @State private var isScanningTOTPQR = false
     @State private var qrScanErrorMessage: String?
     @State private var qrScanTask: Task<Void, Never>?
-    @State private var initialFormSignature: String = ""
     @State private var typeChangeHapticTrigger = 0
     @State private var saveSuccessHapticTrigger = 0
     @State private var saveErrorHapticTrigger = 0
@@ -44,48 +41,8 @@ public struct ItemEditSheet: View {
     @FocusState private var isLoginPasswordFocused: Bool
     @FocusState private var isCardCodeFocused: Bool
 
-    private var currentFormSignature: String {
-        let uris = viewModel.loginURIs.map { "\($0.uri)#\($0.match?.rawValue ?? -1)" }.joined(separator: ",")
-        let fields = viewModel.fields.map { "\($0.type.rawValue):\($0.name):\($0.value)" }.joined(separator: ",")
-        let card = [
-            viewModel.cardholderName,
-            viewModel.cardBrand,
-            viewModel.cardNumber,
-            viewModel.cardExpMonth,
-            viewModel.cardExpYear,
-            viewModel.cardCode,
-        ].joined(separator: "|")
-        let identity = [
-            viewModel.identityTitle,
-            viewModel.identityFirstName,
-            viewModel.identityMiddleName,
-            viewModel.identityLastName,
-            viewModel.identityUsername,
-            viewModel.identityCompany,
-            viewModel.identitySSN,
-            viewModel.identityPassportNumber,
-            viewModel.identityLicenseNumber,
-            viewModel.identityEmail,
-            viewModel.identityPhone,
-            viewModel.identityAddress1,
-            viewModel.identityAddress2,
-            viewModel.identityAddress3,
-            viewModel.identityCity,
-            viewModel.identityState,
-            viewModel.identityPostalCode,
-            viewModel.identityCountry,
-        ].joined(separator: "|")
-        let ssh = [
-            viewModel.sshPrivateKey,
-            viewModel.sshPublicKey,
-            viewModel.sshKeyFingerprint,
-        ].joined(separator: "|")
-        let orgCollections = viewModel.selectedCollectionIDs.sorted().joined(separator: ",")
-        return "\(viewModel.type.rawValue)|\(viewModel.name)|\(viewModel.folderID ?? "")|\(viewModel.organizationID ?? "")|\(orgCollections)|\(viewModel.favorite)|\(viewModel.reprompt)|\(viewModel.notes)|\(viewModel.loginUsername)|\(viewModel.loginPassword)|\(viewModel.loginTOTP)|\(uris)|\(card)|\(identity)|\(ssh)|\(fields)"
-    }
-
     private var hasUnsavedChanges: Bool {
-        !initialFormSignature.isEmpty && currentFormSignature != initialFormSignature
+        viewModel.hasUnsavedChanges
     }
 
     private var saveAccessibilityLabel: Text {
@@ -98,8 +55,6 @@ public struct ItemEditSheet: View {
             return Text("Save (fix invalid authenticator key first)", bundle: .module)
         case .incompleteSSHKey:
             return Text("Save (complete SSH key fields first)", bundle: .module)
-        case .missingOrganizationCollection:
-            return Text("Save (select a collection first)", bundle: .module)
         }
     }
 
@@ -107,16 +62,12 @@ public struct ItemEditSheet: View {
         viewModel: ItemEditViewModel,
         accountID: String,
         folders: [FolderSummary],
-        organizations: [OrganizationSummary] = [],
-        collections: [CollectionSummary] = [],
         onSaved: @escaping (CipherSummary) -> Void,
         onCancel: @escaping () -> Void
     ) {
         self.viewModel = viewModel
         self.accountID = accountID
         self.folders = folders
-        self.organizations = organizations
-        self.collections = collections
         self.onSaved = onSaved
         self.onCancel = onCancel
     }
@@ -244,9 +195,6 @@ public struct ItemEditSheet: View {
                         isNameFieldFocused = true
                     }
                 }
-                if initialFormSignature.isEmpty {
-                    initialFormSignature = currentFormSignature
-                }
             }
             .onChange(of: scenePhase) { _, newPhase in
                 if newPhase != .active {
@@ -260,7 +208,7 @@ public struct ItemEditSheet: View {
                     onVerify: { password in
                         viewModel.setRepromptPassword(password)
                         do {
-                            let summary = try await viewModel.save(accountID: accountID)
+                            let summary = try await viewModel.save()
                             isPresentingRepromptForSave = false
                             onSaved(summary)
                         } catch {
@@ -458,97 +406,6 @@ public struct ItemEditSheet: View {
                     .foregroundStyle(VaultTokens.Colors.weak)
             }
         }
-
-        let enabledOrganizations = organizations.filter(\.enabled)
-        let shouldShowOrgSection = (!viewModel.isEditing && !enabledOrganizations.isEmpty)
-            || (viewModel.isEditing && viewModel.organizationID != nil)
-        if shouldShowOrgSection {
-            organizationSection(viewModel: viewModel, enabledOrganizations: enabledOrganizations)
-        }
-    }
-
-    @ViewBuilder
-    private func organizationSection(
-        viewModel: ItemEditViewModel,
-        enabledOrganizations: [OrganizationSummary]
-    ) -> some View {
-        @Bindable var viewModel = viewModel
-        let activeOrgID = viewModel.organizationID
-        let assignableCollections = activeOrgID.map { orgID in
-            collections
-                .filter { $0.organizationID == orgID && (!$0.readOnly || viewModel.selectedCollectionIDs.contains($0.id)) }
-                .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        } ?? []
-
-        Section {
-            if viewModel.isEditing {
-                if let orgID = activeOrgID {
-                    let orgName = organizations.first(where: { $0.id == orgID })?.name ?? orgID
-                    LabeledContent {
-                        Text(orgName)
-                    } label: {
-                        Text("Organization", bundle: .module)
-                    }
-                }
-            } else {
-                Picker(selection: $viewModel.organizationID) {
-                    Text("Personal Vault", bundle: .module)
-                        .tag(Optional<String>.none)
-                    ForEach(enabledOrganizations) { org in
-                        Text(org.name)
-                            .tag(Optional(org.id))
-                    }
-                } label: {
-                    Text("Owner", bundle: .module)
-                }
-            }
-
-            if activeOrgID != nil {
-                if assignableCollections.isEmpty {
-                    Text("No writable collections available in this organization.", bundle: .module)
-                        .font(VaultTokens.Typography.footnote)
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(assignableCollections) { collection in
-                        let isSelected = viewModel.selectedCollectionIDs.contains(collection.id)
-                        Button {
-                            guard !collection.readOnly else { return }
-                            if isSelected {
-                                viewModel.selectedCollectionIDs.remove(collection.id)
-                            } else {
-                                viewModel.selectedCollectionIDs.insert(collection.id)
-                            }
-                        } label: {
-                            HStack {
-                                Label {
-                                    Text(collection.name)
-                                        .foregroundStyle(.primary)
-                                } icon: {
-                                    Image(systemName: "rectangle.stack")
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                if isSelected {
-                                    Image(systemName: "checkmark")
-                                        .foregroundStyle(Color.accentColor)
-                                        .fontWeight(.semibold)
-                                }
-                            }
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(collection.readOnly)
-                        .accessibilityAddTraits(isSelected ? .isSelected : [])
-                    }
-                }
-            }
-        } header: {
-            Text("Ownership & Collections", bundle: .module)
-        } footer: {
-            if viewModel.validationError == .missingOrganizationCollection {
-                Text("Select at least one collection for an organization item.", bundle: .module)
-                    .foregroundStyle(VaultTokens.Colors.weak)
-            }
-        }
     }
 
     // MARK: - Login
@@ -577,7 +434,7 @@ public struct ItemEditSheet: View {
 
             HStack(spacing: VaultTokens.Spacing.xs) {
                 Group {
-                    if showLoginPassword && viewModel.canViewPassword {
+                    if showLoginPassword {
                         TextField(
                             text: $viewModel.loginPassword,
                             prompt: Text("Password", bundle: .module)
@@ -596,7 +453,6 @@ public struct ItemEditSheet: View {
                 .font(VaultTokens.Typography.monospacedSecret)
                 .privacySensitive()
                 .autocorrectionDisabled()
-                .disabled(!viewModel.canViewPassword)
                 #if os(iOS)
                 .textInputAutocapitalization(.never)
                 #endif
@@ -607,64 +463,61 @@ public struct ItemEditSheet: View {
                     }
                 }
 
-                if viewModel.canViewPassword {
-                    Button {
-                        let wasFocused = isLoginPasswordFocused
-                        showLoginPassword.toggle()
-                        if wasFocused {
-                            Task { @MainActor in
-                                isLoginPasswordFocused = true
-                            }
+                Button {
+                    let wasFocused = isLoginPasswordFocused
+                    showLoginPassword.toggle()
+                    if wasFocused {
+                        Task { @MainActor in
+                            isLoginPasswordFocused = true
                         }
-                    } label: {
-                        Image(systemName: showLoginPassword ? "eye.slash" : "eye")
-                            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-                            .foregroundStyle(.secondary)
-                            #if os(macOS)
-                            .frame(width: 24, height: 24)
-                            .contentShape(Rectangle())
-                            #else
-                            .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
-                            #endif
                     }
-                    .buttonStyle(.plain)
-                    #if os(macOS)
-                    .help(
-                        showLoginPassword
-                            ? Text("Hide password", bundle: .module)
-                            : Text("Show password", bundle: .module)
-                    )
-                    #endif
-                    .accessibilityLabel(
-                        showLoginPassword
-                            ? Text("Hide password", bundle: .module)
-                            : Text("Show password", bundle: .module)
-                    )
-
-                    Button {
-                        if viewModel.generateLoginPassword() != nil {
-                            VaultAccessibility.announce("Generated new value", bundle: .module, locale: locale)
-                        }
-                    } label: {
-                        Image(systemName: "wand.and.stars")
-                            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-                            .foregroundStyle(Color.accentColor)
-                            #if os(macOS)
-                            .frame(width: 24, height: 24)
-                            .contentShape(Rectangle())
-                            #else
-                            .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
-                            #endif
-                    }
-                    .buttonStyle(.plain)
-                    #if os(macOS)
-                    .help(Text("Generate password", bundle: .module))
-                    #endif
-                    .accessibilityLabel(Text("Generate password", bundle: .module))
+                } label: {
+                    Image(systemName: showLoginPassword ? "eye.slash" : "eye")
+                        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                        .foregroundStyle(.secondary)
+                        #if os(macOS)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                        #else
+                        .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
+                        #endif
                 }
+                .buttonStyle(.plain)
+                #if os(macOS)
+                .help(
+                    showLoginPassword
+                        ? Text("Hide password", bundle: .module)
+                        : Text("Show password", bundle: .module)
+                )
+                #endif
+                .accessibilityLabel(
+                    showLoginPassword
+                        ? Text("Hide password", bundle: .module)
+                        : Text("Show password", bundle: .module)
+                )
+
+                Button {
+                    _ = viewModel.generateLoginPassword()
+                    VaultAccessibility.announce("Generated new value", bundle: .module, locale: locale)
+                } label: {
+                    Image(systemName: "wand.and.stars")
+                        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                        .foregroundStyle(Color.accentColor)
+                        #if os(macOS)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                        #else
+                        .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
+                        #endif
+                }
+                .buttonStyle(.plain)
+                #if os(macOS)
+                .help(Text("Generate password", bundle: .module))
+                #endif
+                .accessibilityLabel(Text("Generate password", bundle: .module))
             }
 
-            if !viewModel.loginPassword.isEmpty && viewModel.canViewPassword {
+            if !viewModel.loginPassword.isEmpty {
                 let level = viewModel.loginPasswordStrength
                 let style = PasswordStrengthStyle(score: level.rawValue)
                 HStack(spacing: 4) {
@@ -682,20 +535,16 @@ public struct ItemEditSheet: View {
                 .accessibilityLabel(style.accessibilityLabelText)
             }
 
-            let totpLocked = viewModel.isTOTPRedacted || !viewModel.canViewPassword
             HStack(spacing: VaultTokens.Spacing.xs) {
                 TextField(
                     text: $viewModel.loginTOTP,
-                    prompt: totpLocked
-                        ? Text("Hidden by organization policy", bundle: .module)
-                        : Text("otpauth:// or Base32 secret", bundle: .module)
+                    prompt: Text("otpauth:// or Base32 secret", bundle: .module)
                 ) {
                     Text("Authenticator Key (TOTP)", bundle: .module)
                 }
                 .font(VaultTokens.Typography.monospacedSecret)
                 .privacySensitive()
                 .autocorrectionDisabled()
-                .disabled(totpLocked)
                 #if os(iOS)
                 .textInputAutocapitalization(.never)
                 #endif
@@ -708,7 +557,7 @@ public struct ItemEditSheet: View {
                     }
                 }
 
-                if !totpLocked {
+                if true {
                     Menu {
                         if platformBridge.supportsCameraQRScanning {
                             Button {
@@ -1014,7 +863,7 @@ public struct ItemEditSheet: View {
 
             HStack {
                 Group {
-                    if showCardCode && viewModel.canViewPassword {
+                    if showCardCode {
                         TextField(
                             text: $viewModel.cardCode,
                             prompt: Text("CVV", bundle: .module)
@@ -1036,10 +885,9 @@ public struct ItemEditSheet: View {
                 #if os(iOS)
                 .textInputAutocapitalization(.never)
                 #endif
-                .disabled(!viewModel.canViewPassword)
                 .focused($isCardCodeFocused)
 
-                if viewModel.canViewPassword {
+                if true {
                     Button {
                         let wasFocused = isCardCodeFocused
                         showCardCode.toggle()
@@ -1198,22 +1046,15 @@ public struct ItemEditSheet: View {
                     .font(VaultTokens.Typography.caption)
                     .foregroundStyle(.secondary)
                     .accessibilityHidden(true)
-                if viewModel.isSSHPrivateKeyRedacted || !viewModel.canViewPassword {
-                    Text("Hidden by organization policy", bundle: .module)
-                        .font(VaultTokens.Typography.footnote)
-                        .foregroundStyle(.secondary)
-                        .padding(.vertical, VaultTokens.Spacing.xs)
-                } else {
-                    TextEditor(text: $viewModel.sshPrivateKey)
-                        .font(VaultTokens.Typography.monospacedSecret)
-                        .privacySensitive()
-                        .frame(minHeight: 96)
-                        .autocorrectionDisabled()
-                        #if os(iOS)
-                        .textInputAutocapitalization(.never)
-                        #endif
-                        .accessibilityLabel(Text("Private Key", bundle: .module))
-                }
+                TextEditor(text: $viewModel.sshPrivateKey)
+                    .font(VaultTokens.Typography.monospacedSecret)
+                    .privacySensitive()
+                    .frame(minHeight: 96)
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                    .accessibilityLabel(Text("Private Key", bundle: .module))
             }
 
             VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
@@ -1280,7 +1121,6 @@ public struct ItemEditSheet: View {
 
         Section {
             ForEach($viewModel.fields) { $field in
-                let isLockedField = field.isRedacted || (!viewModel.canViewPassword && field.type == .hidden)
                 VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
                     HStack {
                         TextField(
@@ -1289,7 +1129,6 @@ public struct ItemEditSheet: View {
                         ) {
                             Text("Field Name", bundle: .module)
                         }
-                        .disabled(isLockedField)
 
                         let availableTypes: [FieldType] = field.type == .linked
                             ? [.text, .hidden, .boolean, .linked]
@@ -1302,25 +1141,22 @@ public struct ItemEditSheet: View {
                             Text("Field Type", bundle: .module)
                         }
                         .labelsHidden()
-                        .disabled(isLockedField)
 
-                        if !isLockedField {
-                            Button(role: .destructive) {
-                                viewModel.removeCustomField(id: field.id)
-                            } label: {
-                                Image(systemName: "minus.circle.fill")
-                                    .foregroundStyle(.red)
-                                    #if !os(macOS)
-                                    .frame(
-                                        minWidth: VaultTokens.Spacing.minTouchTarget,
-                                        minHeight: VaultTokens.Spacing.minTouchTarget
-                                    )
-                                    .contentShape(Rectangle())
-                                    #endif
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(Text("Remove custom field", bundle: .module))
+                        Button(role: .destructive) {
+                            viewModel.removeCustomField(id: field.id)
+                        } label: {
+                            Image(systemName: "minus.circle.fill")
+                                .foregroundStyle(.red)
+                                #if !os(macOS)
+                                .frame(
+                                    minWidth: VaultTokens.Spacing.minTouchTarget,
+                                    minHeight: VaultTokens.Spacing.minTouchTarget
+                                )
+                                .contentShape(Rectangle())
+                                #endif
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(Text("Remove custom field", bundle: .module))
                     }
 
                     switch field.type {
@@ -1335,20 +1171,16 @@ public struct ItemEditSheet: View {
                                 .font(VaultTokens.Typography.caption)
                                 .foregroundStyle(.secondary)
                         }
-                        .disabled(isLockedField)
                     case .hidden:
                         SecureField(
                             text: $field.value,
-                            prompt: isLockedField
-                                ? Text("Hidden by organization policy", bundle: .module)
-                                : Text("Hidden value", bundle: .module)
+                            prompt: Text("Hidden value", bundle: .module)
                         ) {
                             Text("Value", bundle: .module)
                         }
                         .font(VaultTokens.Typography.monospacedSecret)
                         .privacySensitive()
                         .autocorrectionDisabled()
-                        .disabled(isLockedField)
                         #if os(iOS)
                         .textInputAutocapitalization(.never)
                         #endif
@@ -1401,7 +1233,7 @@ public struct ItemEditSheet: View {
         }
         Task {
             do {
-                let summary = try await viewModel.save(accountID: accountID)
+                let summary = try await viewModel.save()
                 saveSuccessHapticTrigger &+= 1
                 onSaved(summary)
             } catch {

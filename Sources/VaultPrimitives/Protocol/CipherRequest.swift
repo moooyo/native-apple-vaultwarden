@@ -10,7 +10,6 @@ public struct CipherRequest: Codable, Sendable, Equatable {
     public var name: EncString
     public var notes: EncString?
     public var folderId: String?
-    public var organizationId: String?
     public var favorite: Bool
     public var reprompt: Int
     public var key: EncString?
@@ -31,7 +30,6 @@ public struct CipherRequest: Codable, Sendable, Equatable {
         name: EncString,
         notes: EncString? = nil,
         folderId: String? = nil,
-        organizationId: String? = nil,
         favorite: Bool = false,
         reprompt: Int = 0,
         key: EncString? = nil,
@@ -49,7 +47,6 @@ public struct CipherRequest: Codable, Sendable, Equatable {
         self.name = name
         self.notes = notes
         self.folderId = folderId
-        self.organizationId = organizationId
         self.favorite = favorite
         self.reprompt = reprompt
         self.key = key
@@ -69,7 +66,6 @@ public struct CipherRequest: Codable, Sendable, Equatable {
         name: EncString,
         notes: EncString? = nil,
         folderId: String? = nil,
-        organizationId: String? = nil,
         favorite: Bool = false,
         reprompt: Int = 0,
         key: EncString? = nil,
@@ -82,7 +78,6 @@ public struct CipherRequest: Codable, Sendable, Equatable {
             name: name,
             notes: notes,
             folderId: folderId,
-            organizationId: organizationId,
             favorite: favorite,
             reprompt: reprompt,
             key: key,
@@ -103,7 +98,6 @@ public struct CipherRequest: Codable, Sendable, Equatable {
         case name
         case notes
         case folderId
-        case organizationId
         case favorite
         case reprompt
         case key
@@ -124,7 +118,6 @@ public struct CipherRequest: Codable, Sendable, Equatable {
         self.name = try container.decode(EncString.self, forKey: .name)
         self.notes = try container.decodeIfPresent(EncString.self, forKey: .notes)
         self.folderId = try container.decodeIfPresent(String.self, forKey: .folderId)
-        self.organizationId = try container.decodeIfPresent(String.self, forKey: .organizationId)
         self.favorite = try container.decodeIfPresent(Bool.self, forKey: .favorite) ?? false
         self.reprompt = try container.decodeIfPresent(Int.self, forKey: .reprompt) ?? 0
         self.key = try container.decodeIfPresent(EncString.self, forKey: .key)
@@ -137,23 +130,6 @@ public struct CipherRequest: Codable, Sendable, Equatable {
         self.passwordHistory = try container.decodeIfPresent([PasswordHistoryModel].self, forKey: .passwordHistory)
         self.lastKnownRevision = try container.decodeIfPresent(RevisionTimestamp.self, forKey: .lastKnownRevision)
         self.encryptedFor = try container.decodeIfPresent(String.self, forKey: .encryptedFor)
-    }
-}
-
-/// Request body for creating a cipher assigned to organization collections (`POST /api/ciphers/create`).
-public struct CipherCreateWithCollectionsRequest: Codable, Sendable, Equatable {
-    public var cipher: CipherRequest
-    public var collectionIds: [String]
-
-    public init(cipher: CipherRequest, collectionIds: [String]) {
-        self.cipher = cipher
-        self.collectionIds = collectionIds
-    }
-
-    public init(from decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.cipher = try container.decode(CipherRequest.self, forKey: .cipher)
-        self.collectionIds = try container.decodeIfPresent([String].self, forKey: .collectionIds) ?? []
     }
 }
 

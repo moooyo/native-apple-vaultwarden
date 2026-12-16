@@ -2,7 +2,7 @@
 import AppKit
 #endif
 import SwiftUI
-import VaultCoreAPI
+import VaultCore
 import VaultPrimitives
 
 extension SettingsScreen {
@@ -55,12 +55,11 @@ extension SettingsScreen {
 
             let syncReport = syncModel.statusReport
             let syncedTimestamp = syncModel.lastSuccessfulPullAt ?? account.lastSyncedAt
-            let dotColor: Color = switch syncReport.headline {
-            case .accountKeyChanged, .syncFailed:
+            let dotColor: Color = if syncReport.lastError != nil {
                 VaultTokens.Colors.weak
-            case .partialSync, .refreshRequired, .pendingAutoFillSaves:
+            } else if syncReport.pendingHandoffs.hasPendingEvents {
                 VaultTokens.Colors.expiring
-            case .upToDate:
+            } else {
                 syncedTimestamp == nil ? Color.secondary : VaultTokens.Colors.strong
             }
 
@@ -69,28 +68,15 @@ extension SettingsScreen {
                     Circle()
                         .fill(dotColor)
                         .frame(width: 7, height: 7)
-                    switch syncReport.headline {
-                    case .accountKeyChanged:
-                        Text("Account key changed", bundle: .module)
-                            .font(VaultTokens.Typography.footnote)
-                            .foregroundStyle(VaultTokens.Colors.weak)
-                    case .syncFailed:
+                    if syncReport.lastError != nil {
                         Text("Sync failed", bundle: .module)
                             .font(VaultTokens.Typography.footnote)
                             .foregroundStyle(VaultTokens.Colors.weak)
-                    case .partialSync:
-                        Text("Partial sync", bundle: .module)
-                            .font(VaultTokens.Typography.footnote)
-                            .foregroundStyle(VaultTokens.Colors.expiring)
-                    case .refreshRequired:
-                        Text("Refresh needed", bundle: .module)
-                            .font(VaultTokens.Typography.footnote)
-                            .foregroundStyle(VaultTokens.Colors.expiring)
-                    case .pendingAutoFillSaves:
+                    } else if syncReport.pendingHandoffs.hasPendingEvents {
                         Text("AutoFill saves pending", bundle: .module)
                             .font(VaultTokens.Typography.footnote)
                             .foregroundStyle(VaultTokens.Colors.expiring)
-                    case .upToDate:
+                    } else {
                         if let syncedAt = syncedTimestamp {
                             Text("Synced · \(syncedAt, format: .relative(presentation: .named))", bundle: .module)
                                 .font(VaultTokens.Typography.footnote)
@@ -107,7 +93,7 @@ extension SettingsScreen {
                 }
                 Button {
                     Task {
-                        _ = try? await syncModel.sync(accountID: account.id)
+                        _ = try? await syncModel.sync()
                     }
                 } label: {
                     Group {
@@ -222,7 +208,7 @@ extension SettingsScreen {
                             isSwitchingAccount = true
                             Task {
                                 defer { isSwitchingAccount = false }
-                                await sessionModel.switchAccount(candidate.id)
+                                await sessionModel.switchAccount(to: candidate.id)
                             }
                         } label: {
                             rowContent
@@ -359,11 +345,8 @@ extension SettingsScreen {
                     get: { settingsModel.biometricEnabled },
                     set: { enabled in
                         Task {
-                            if (try? await settingsModel.setBiometricEnabled(
-                                enabled,
-                                accountID: account.id
-                            )) != nil {
-                                await sessionModel.refreshAccounts()
+                            if (try? await settingsModel.setBiometricEnabled(enabled)) != nil {
+                                await sessionModel.refresh()
                             }
                         }
                     }
@@ -445,10 +428,7 @@ extension SettingsScreen {
                         get: { settingsModel.autoFillIndependentBiometric },
                         set: { enabled in
                             Task {
-                                _ = try? await settingsModel.setAutoFillIndependentBiometric(
-                                    enabled,
-                                    accountID: account.id
-                                )
+                                _ = try? await settingsModel.setAutoFillIndependentBiometric(enabled)
                             }
                         }
                     )
@@ -513,7 +493,7 @@ extension SettingsScreen {
         Section {
             Toggle(
                 isOn: Binding(
-                    get: { status?.isEnabled ?? false },
+                    get: { status.isEnabled },
                     set: { enabled in
                         Task {
                             _ = try? await settingsModel.setSSHAgentEnabled(enabled)
@@ -532,64 +512,62 @@ extension SettingsScreen {
             } label: {
                 Text("Before using key", bundle: .module)
             }
-            .disabled(!(status?.isEnabled ?? false) || settingsModel.isUpdatingSSHAgent)
+            .disabled(!status.isEnabled || settingsModel.isUpdatingSSHAgent)
 
-            if let status {
-                LabeledContent {
-                    StatusPillBadge(
-                        text: status.isRunning
-                            ? Text("Running", bundle: .module)
-                            : Text("Stopped", bundle: .module),
-                        tint: status.isRunning ? VaultTokens.Colors.strong : .secondary
-                    )
-                } label: {
-                    Text("Status", bundle: .module)
-                }
+            LabeledContent {
+                StatusPillBadge(
+                    text: status.isRunning
+                        ? Text("Running", bundle: .module)
+                        : Text("Stopped", bundle: .module),
+                    tint: status.isRunning ? VaultTokens.Colors.strong : .secondary
+                )
+            } label: {
+                Text("Status", bundle: .module)
+            }
 
-                LabeledContent {
-                    Text("\(status.indexedKeyCount)")
-                        .monospacedDigit()
-                } label: {
-                    Text("Available SSH Keys", bundle: .module)
-                }
+            LabeledContent {
+                Text("\(status.indexedKeyCount)")
+                    .monospacedDigit()
+            } label: {
+                Text("Available SSH Keys", bundle: .module)
+            }
 
-                if !status.socketPath.isEmpty {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Socket Path", bundle: .module)
-                                .font(VaultTokens.Typography.caption)
-                                .foregroundStyle(.secondary)
-                            Text(status.socketPath)
-                                .font(VaultTokens.Typography.caption)
-                                .monospaced()
-                                .lineLimit(2)
-                                .environment(\.layoutDirection, .leftToRight)
-                        }
-                        Spacer()
-                        InlineCopyBadge(isPresented: $copiedSocketPath, trigger: copiedSocketTrigger)
-                        Button {
-                            platformBridge.copyPlaintext(status.socketPath)
-                            copiedSocketTrigger &+= 1
-                            copiedSocketPath = true
-                        } label: {
-                            Image(systemName: "doc.on.doc")
-                                .foregroundStyle(.secondary)
-                                #if os(macOS)
-                                .frame(width: 24, height: 24)
-                                .contentShape(Rectangle())
-                                #endif
-                        }
-                        .buttonStyle(.plain)
-                        .help(Text("Copy socket path", bundle: .module))
-                        .accessibilityLabel(Text("Copy socket path", bundle: .module))
+            if !status.socketPath.isEmpty {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Socket Path", bundle: .module)
+                            .font(VaultTokens.Typography.caption)
+                            .foregroundStyle(.secondary)
+                        Text(status.socketPath)
+                            .font(VaultTokens.Typography.caption)
+                            .monospaced()
+                            .lineLimit(2)
+                            .environment(\.layoutDirection, .leftToRight)
                     }
+                    Spacer()
+                    InlineCopyBadge(isPresented: $copiedSocketPath, trigger: copiedSocketTrigger)
+                    Button {
+                        platformBridge.copyPlaintext(status.socketPath)
+                        copiedSocketTrigger &+= 1
+                        copiedSocketPath = true
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                            .foregroundStyle(.secondary)
+                            #if os(macOS)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
+                            #endif
+                    }
+                    .buttonStyle(.plain)
+                    .help(Text("Copy socket path", bundle: .module))
+                    .accessibilityLabel(Text("Copy socket path", bundle: .module))
                 }
             }
         } header: {
             Text("SSH Agent", bundle: .module)
         } footer: {
-            if let socketPath = status?.socketPath, !socketPath.isEmpty {
-                Text("Add `IdentityAgent \"\(socketPath)\"` to `~/.ssh/config` to connect OpenSSH to OpenVault.")
+            if !status.socketPath.isEmpty {
+                Text("Add `IdentityAgent \"\(status.socketPath)\"` to `~/.ssh/config` to connect OpenSSH to OpenVault.")
             }
         }
     }
@@ -660,15 +638,15 @@ extension SettingsScreen {
                     Spacer()
                     if syncModel.statusReport.needsAttention {
                         let report = syncModel.statusReport
-                        if report.pendingAutoFillCount > 0 {
+                        if report.pendingHandoffs.totalPendingCount > 0 {
                             StatusPillBadge(
-                                text: Text("\(report.pendingAutoFillCount)"),
+                                text: Text("\(report.pendingHandoffs.totalPendingCount)"),
                                 tint: VaultTokens.Colors.expiring
                             )
                         } else {
                             StatusPillBadge(
                                 text: Text("Attention", bundle: .module),
-                                tint: report.headline == .syncFailed || report.headline == .accountKeyChanged
+                                tint: report.lastError != nil
                                     ? VaultTokens.Colors.weak
                                     : VaultTokens.Colors.expiring
                             )

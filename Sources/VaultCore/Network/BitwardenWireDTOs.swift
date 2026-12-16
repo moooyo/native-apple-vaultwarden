@@ -68,7 +68,3 @@ public struct AttachmentDownloadInfo: Codable, Sendable, Equatable {
 struct PasswordHintRequest: Encodable, Sendable {
     let email: String
 }
-
-struct CipherCollectionsRequest: Encodable, Sendable {
-    let collectionIds: [String]
-}

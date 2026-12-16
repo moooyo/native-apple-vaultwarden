@@ -1,7 +1,7 @@
 import SwiftUI
-import VaultCoreAPI
-import VaultUI
+import VaultCore
 import VaultPrimitives
+import VaultUI
 
 // MARK: - Vault Tab
 
@@ -14,26 +14,22 @@ enum IOSVaultRoute: Hashable {
 }
 
 enum IOSEditPresentation: Identifiable {
-    case create(
-        type: CipherType,
-        folderID: String?,
-        organizationID: String? = nil,
-        collectionIDs: [String] = []
-    )
-    case edit(CipherEditDraft, repromptPassword: String? = nil)
+    case create(type: CipherType, folderID: String?)
+    case edit(PlaintextCipher, repromptPassword: String? = nil)
 
     var id: String {
         switch self {
-        case .create(let type, let folderID, let organizationID, let collectionIDs):
-            return "create-\(type.rawValue)-\(folderID ?? "none")-\(organizationID ?? "personal")-\(collectionIDs.joined(separator: ","))"
-        case .edit(let draft, _):
-            return "edit-\(draft.cipherID)"
+        case .create(let type, let folderID):
+            return "create-\(type.rawValue)-\(folderID ?? "none")"
+        case .edit(let cipher, _):
+            return "edit-\(cipher.id ?? "new")"
         }
     }
 }
 
 struct IOSVaultTab: View {
-    let core: any VaultCoreServicing
+    let session: VaultSession
+    let store: VaultStore
     let account: AccountInfo
     let sessionModel: AppSessionViewModel
     let settingsModel: SettingsViewModel
@@ -54,6 +50,7 @@ struct IOSVaultTab: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.locale) private var locale
+    @Environment(\.platformBridge) private var platformBridge
     @Environment(\.vaultToastCoordinator) private var toastCoordinator
 
     @Namespace private var pinnedZoomNamespace
@@ -76,26 +73,21 @@ struct IOSVaultTab: View {
     private var showPinnedOverview: Bool {
         !usesPadSplitLayout
             && vaultListModel.typeFilter == nil
-            && !vaultListModel.favoritesOnly
-            && !vaultListModel.codesOnly
+            && !vaultListModel.onlyFavorites
+            && !vaultListModel.onlyWithTOTP
             && vaultListModel.folderFilter == nil
             && !vaultListModel.unfiledOnly
-            && vaultListModel.organizationFilter == nil
-            && vaultListModel.collectionFilter == nil
             && !vaultListModel.pinnedSummaries.isEmpty
     }
 
+    private var filterKey: String {
+        let typePart = vaultListModel.typeFilter.map { String($0.rawValue) } ?? "all"
+        return "\(account.id)|\(store.vaultRevision)|\(vaultListModel.scope)|\(typePart)|\(vaultListModel.folderFilter ?? "nil")|\(vaultListModel.unfiledOnly)|\(vaultListModel.onlyFavorites)|\(vaultListModel.onlyWithTOTP)|\(vaultListModel.sortOrder.rawValue)"
+    }
+
     private func makeCreatePresentation(type: CipherType) -> IOSEditPresentation {
-        let defaults = NewItemDefaults.resolve(
-            from: vaultListModel,
-            preferredType: type
-        )
-        return .create(
-            type: defaults.type,
-            folderID: defaults.folderID,
-            organizationID: defaults.organizationID,
-            collectionIDs: defaults.collectionIDs
-        )
+        let defaults = NewItemDefaults.resolve(from: vaultListModel, preferredType: type)
+        return .create(type: defaults.type, folderID: defaults.folderID)
     }
 
     var body: some View {
@@ -140,17 +132,11 @@ struct IOSVaultTab: View {
         }
         .vaultHaptic(.mediumImpact, trigger: trashHapticTrigger)
         .vaultHaptic(.selection, trigger: chipHapticTrigger)
-        .task(id: account.id) {
-            vaultListModel.sortPinnedFirst = usesPadSplitLayout
-            if !vaultListModel.hasLoadedSnapshot(accountID: account.id, scope: vaultListModel.scope) {
-                await vaultListModel.load(accountID: account.id)
-            }
+        .task(id: filterKey) {
+            await vaultListModel.reload()
         }
         .onChange(of: usesPadSplitLayout) { wasSplit, isSplit in
-            vaultListModel.sortPinnedFirst = isSplit
-
             if !wasSplit, isSplit {
-                // Promote active compact navigation target into the split-view selection/filter.
                 if let topRoute = navigationPath.last {
                     switch topRoute {
                     case .item(let id), .pinnedItem(let id):
@@ -164,7 +150,6 @@ struct IOSVaultTab: View {
                     navigationPath.removeAll()
                 }
             } else if wasSplit, !isSplit {
-                // Preserve an explicitly opened item when collapsing from Split View into compact width.
                 if let pendingScope = pendingCompactHiddenRoute.wrappedValue {
                     navigationPath = [.hidden(pendingScope)]
                     pendingCompactHiddenRoute.wrappedValue = nil
@@ -191,16 +176,18 @@ struct IOSVaultTab: View {
         }
         .sheet(item: $editPresentation) { presentation in
             IOSItemEditHost(
-                core: core,
+                session: session,
                 accountID: account.id,
                 folders: vaultListModel.folders,
-                organizations: vaultListModel.organizations,
-                collections: vaultListModel.collections,
                 presentation: presentation,
                 onSaved: { saved in
                     editPresentation = nil
                     vaultListModel.selectedCipherID = saved.id
                     detailReloadToken &+= 1
+                    Task {
+                        await store.refreshVaultProjections()
+                        await vaultListModel.reload()
+                    }
                 },
                 onCancel: {
                     editPresentation = nil
@@ -240,8 +227,8 @@ struct IOSVaultTab: View {
 
         case .folder(let folderID):
             IOSFolderDetailView(
-                core: core,
-                dispatcher: sessionModel.dispatcher,
+                session: session,
+                store: store,
                 account: account,
                 folderID: folderID,
                 settingsModel: settingsModel,
@@ -253,10 +240,10 @@ struct IOSVaultTab: View {
                     editPresentation = .create(type: .login, folderID: folderID)
                 },
                 onRenameFolder: { folder in
-                    commandCoordinator.presentRenameFolder(folder)
+                    commandCoordinator.beginRenameFolder(folder)
                 },
                 onDeleteFolder: { folder in
-                    commandCoordinator.requestDeleteFolder(folder, accountID: account.id)
+                    commandCoordinator.beginDeleteFolder(folder)
                     if folder.itemCount == 0 && !navigationPath.isEmpty {
                         navigationPath.removeLast()
                     }
@@ -265,9 +252,8 @@ struct IOSVaultTab: View {
 
         case .hidden(let scope):
             IOSHiddenItemsView(
-                core: core,
-                overviewStore: vaultListModel.overviewStore,
-                dispatcher: sessionModel.dispatcher,
+                session: session,
+                store: store,
                 accountID: account.id,
                 scope: scope,
                 includeArchivedSection: false,
@@ -285,9 +271,8 @@ struct IOSVaultTab: View {
 
         case .combinedHidden:
             IOSHiddenItemsView(
-                core: core,
-                overviewStore: vaultListModel.overviewStore,
-                dispatcher: sessionModel.dispatcher,
+                session: session,
+                store: store,
                 accountID: account.id,
                 scope: .trashed,
                 includeArchivedSection: true,
@@ -307,8 +292,7 @@ struct IOSVaultTab: View {
 
     private func itemDetailDestination(cipherID: String, popOnMutate: Bool) -> some View {
         IOSItemDetailHost(
-            core: core,
-            dispatcher: sessionModel.dispatcher,
+            session: session,
             accountID: account.id,
             cipherID: cipherID,
             clipboardLifetime: settingsModel.clipboardLifetime.timeInterval,
@@ -324,7 +308,7 @@ struct IOSVaultTab: View {
                     navigationPath.removeLast()
                 }
                 Task {
-                    try? await vaultListModel.trashCipher(accountID: account.id, cipherID: cipherID)
+                    try? await vaultListModel.softDeleteCipher(cipherID: cipherID)
                 }
             },
             onArchive: {
@@ -333,24 +317,22 @@ struct IOSVaultTab: View {
                     navigationPath.removeLast()
                 }
                 Task {
-                    let detail = try? await core.cipherDetail(accountID: account.id, cipherID: cipherID)
-                    if detail?.archivedDate != nil {
+                    let summary = store.allSummaries.first(where: { $0.id == cipherID })
+                    if summary?.isArchived == true {
                         do {
-                            try await vaultListModel.unarchiveCipher(accountID: account.id, cipherID: cipherID)
-                            if let name = detail?.name {
-                                showResultToast(IOSLocalized.text("Unarchived \"\(name)\"", locale: locale))
-                            }
+                            let unarchived = try await vaultListModel.unarchiveCipher(cipherID: cipherID)
+                            showResultToast(IOSLocalized.text("Unarchived \"\(unarchived.name)\"", locale: locale))
                         } catch {
-                            showResultToast(error.localizedDescription)
+                            showResultToast(VaultCoreError.map(error).localizedDescription)
                         }
                     } else {
-                        try? await vaultListModel.archiveCipher(accountID: account.id, cipherID: cipherID)
+                        _ = try? await vaultListModel.archiveCipher(cipherID: cipherID)
                     }
                 }
             },
             onToggleFavorite: {
                 Task {
-                    try? await vaultListModel.toggleFavorite(accountID: account.id, cipherID: cipherID)
+                    _ = try? await vaultListModel.toggleFavorite(cipherID: cipherID)
                 }
             },
             onRestore: {
@@ -359,35 +341,37 @@ struct IOSVaultTab: View {
                 }
                 Task {
                     do {
-                        try await vaultListModel.restoreCipher(accountID: account.id, cipherID: cipherID)
+                        _ = try await vaultListModel.restoreCipher(cipherID: cipherID)
                         showResultToast(IOSLocalized.text("Restored item", locale: locale))
                     } catch {
-                        showResultToast(error.localizedDescription)
+                        showResultToast(VaultCoreError.map(error).localizedDescription)
                     }
                 }
             },
             onDeletePermanently: {
-                commandCoordinator.requestPermanentDelete(cipherID: cipherID)
+                commandCoordinator.destructiveConfirmation = .permanentlyDeleteCipher(id: cipherID)
             },
             onCloned: { cloned in
-                let isInOrgOrCollectionTab = vaultListModel.organizationFilter != nil || vaultListModel.collectionFilter != nil
-                if vaultListModel.favoritesOnly || isInOrgOrCollectionTab {
-                    vaultListModel.applyFilters(
-                        scope: .active,
-                        typeFilter: nil,
-                        folderFilter: cloned.folderID
-                    )
-                    if isInOrgOrCollectionTab {
-                        onSwitchToVaultTab?()
-                    }
+                if vaultListModel.onlyFavorites {
+                    vaultListModel.resetFilters(keepingScope: false)
+                    vaultListModel.folderFilter = cloned.folderID
                 }
                 vaultListModel.selectedCipherID = cloned.id
                 hasExplicitSelection = true
                 if !usesPadSplitLayout {
                     navigationPath = [.item(cloned.id)]
                 }
+                Task {
+                    await store.refreshVaultProjections()
+                    await vaultListModel.reload()
+                }
             },
-            onPasskeyDeleted: nil
+            onPasskeyDeleted: {
+                Task {
+                    await store.refreshVaultProjections()
+                    await vaultListModel.reload()
+                }
+            }
         )
     }
 
@@ -430,7 +414,7 @@ struct IOSVaultTab: View {
         }
         .refreshable {
             onActivity()
-            _ = try? await syncModel.sync(accountID: account.id)
+            _ = try? await syncModel.sync(forceFullSync: false)
         }
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
@@ -444,18 +428,20 @@ struct IOSVaultTab: View {
                     } label: {
                         Text(vaultListModel.areAllDisplayedSelected ? "Deselect All" : "Select All")
                     }
-                    .disabled(vaultListModel.isPerformingBulkAction)
+                    .disabled(vaultListModel.isMutating)
                 } else {
                     Menu {
                         Picker("Sort By", selection: $vaultListModel.sortOrder) {
-                            Text("Name").tag(VaultSortOrder.name)
-                            Text("Modified Date").tag(VaultSortOrder.modifiedDate)
-                            Text("Type").tag(VaultSortOrder.type)
+                            Text("Name (A–Z)").tag(VaultSortOrder.nameAscending)
+                            Text("Name (Z–A)").tag(VaultSortOrder.nameDescending)
+                            Text("Recently Used").tag(VaultSortOrder.recentlyUsed)
+                            Text("Modified Date").tag(VaultSortOrder.recentlyModified)
+                            Text("Created Date").tag(VaultSortOrder.recentlyCreated)
                         }
 
                         Divider()
 
-                        if !vaultListModel.summaries.isEmpty {
+                        if !vaultListModel.items.isEmpty {
                             Button {
                                 vaultListModel.selectedCipherIDs.removeAll()
                                 vaultListModel.isMultiSelectMode = true
@@ -465,14 +451,19 @@ struct IOSVaultTab: View {
                         }
 
                         Button {
-                            commandCoordinator.presentCreateFolder()
+                            commandCoordinator.beginCreateFolder()
                         } label: {
                             Label("New Folder", systemImage: "folder.badge.plus")
                         }
 
                         Button {
                             Task {
-                                await commandCoordinator.syncVault(accountID: account.id)
+                                do {
+                                    _ = try await syncModel.sync(forceFullSync: false)
+                                    showResultToast(IOSLocalized.text("Vault synced", locale: locale))
+                                } catch {
+                                    showResultToast(VaultCoreError.map(error).localizedDescription)
+                                }
                             }
                         } label: {
                             Label("Sync Vault", systemImage: "arrow.triangle.2.circlepath")
@@ -489,7 +480,7 @@ struct IOSVaultTab: View {
                     Button("Done") {
                         vaultListModel.exitMultiSelectMode()
                     }
-                    .disabled(vaultListModel.isPerformingBulkAction)
+                    .disabled(vaultListModel.isMutating)
                 } else {
                     Menu {
                         Button {
@@ -553,7 +544,6 @@ struct IOSVaultTab: View {
                 }
             }
 
-            // 4-column Pinned overview grid (2-column at AX1-AX5) with matched zoom transition (§3.7, §5.3)
             if showPinnedOverview {
                 let pinnedColumns = dynamicTypeSize.isAccessibilitySize ? 2 : 4
                 Section("Pinned") {
@@ -644,12 +634,12 @@ struct IOSVaultTab: View {
                                 Label("New Item in Folder", systemImage: "plus")
                             }
                             Button {
-                                commandCoordinator.presentRenameFolder(folder)
+                                commandCoordinator.beginRenameFolder(folder)
                             } label: {
                                 Label("Rename Folder", systemImage: "pencil")
                             }
                             Button(role: .destructive) {
-                                commandCoordinator.requestDeleteFolder(folder, accountID: account.id)
+                                commandCoordinator.beginDeleteFolder(folder)
                             } label: {
                                 Label("Delete Folder", systemImage: "trash")
                             }
@@ -687,7 +677,7 @@ struct IOSVaultTab: View {
                         Text("Folders")
                         Spacer()
                         Button {
-                            commandCoordinator.presentCreateFolder()
+                            commandCoordinator.beginCreateFolder()
                         } label: {
                             Image(systemName: "plus")
                                 .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: 28, alignment: .trailing)
@@ -698,90 +688,14 @@ struct IOSVaultTab: View {
                 }
             }
 
-            let enabledOrgs = vaultListModel.organizations.filter(\.enabled)
-            if !isScopedSidebarView && !enabledOrgs.isEmpty {
-                Section("Collections") {
-                    if vaultListModel.organizationFilter != nil || vaultListModel.collectionFilter != nil {
-                        Button {
-                            vaultListModel.organizationFilter = nil
-                            vaultListModel.collectionFilter = nil
-                            onActivity()
-                        } label: {
-                            Label("All Collections", systemImage: "rectangle.stack")
-                        }
-                    }
-
-                    ForEach(enabledOrgs) { org in
-                        Button {
-                            if vaultListModel.organizationFilter == org.id && vaultListModel.collectionFilter == nil {
-                                vaultListModel.organizationFilter = nil
-                            } else {
-                                vaultListModel.collectionFilter = nil
-                                vaultListModel.organizationFilter = org.id
-                            }
-                            onActivity()
-                        } label: {
-                            HStack {
-                                Label(org.name, systemImage: "building.2")
-                                Spacer()
-                                if vaultListModel.organizationFilter == org.id && vaultListModel.collectionFilter == nil {
-                                    Image(systemName: "checkmark")
-                                        .font(.footnote.weight(.semibold))
-                                        .foregroundStyle(Color.accentColor)
-                                }
-                            }
-                        }
-                        .tint(.primary)
-
-                        ForEach(vaultListModel.collections(for: org.id)) { collection in
-                            Button {
-                                if vaultListModel.collectionFilter == collection.id {
-                                    vaultListModel.collectionFilter = nil
-                                } else {
-                                    vaultListModel.organizationFilter = nil
-                                    vaultListModel.collectionFilter = collection.id
-                                }
-                                onActivity()
-                            } label: {
-                                HStack {
-                                    Label(collection.name, systemImage: "rectangle.stack")
-                                        .padding(.leading, 12)
-                                    Spacer()
-                                    if vaultListModel.collectionFilter == collection.id {
-                                        Image(systemName: "checkmark")
-                                            .font(.footnote.weight(.semibold))
-                                            .foregroundStyle(Color.accentColor)
-                                    }
-                                }
-                            }
-                            .tint(.primary)
-                            .contextMenu {
-                                if !collection.readOnly {
-                                    Button {
-                                        editPresentation = .create(
-                                            type: .login,
-                                            folderID: nil,
-                                            organizationID: collection.organizationID,
-                                            collectionIDs: [collection.id]
-                                        )
-                                    } label: {
-                                        Label("New Item in Collection", systemImage: "plus")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
             Section {
-                if vaultListModel.isLoading && vaultListModel.summaries.isEmpty {
+                if vaultListModel.isLoading && vaultListModel.items.isEmpty {
                     ProgressView()
                         .frame(maxWidth: .infinity, alignment: .center)
-                } else if syncModel.isSyncing && vaultListModel.summaries.isEmpty {
+                } else if syncModel.isSyncing && vaultListModel.items.isEmpty {
                     ProgressView()
                         .frame(maxWidth: .infinity, alignment: .center)
-                } else if vaultListModel.summaries.isEmpty {
+                } else if vaultListModel.items.isEmpty {
                     ContentUnavailableView(
                         "No Vault Items",
                         systemImage: "lock.fill",
@@ -789,18 +703,9 @@ struct IOSVaultTab: View {
                     )
                     .listRowBackground(Color.clear)
                 } else {
-                    ForEach(vaultListModel.summaries) { summary in
+                    ForEach(vaultListModel.items) { summary in
                         vaultItemRowLink(summary: summary, isSplitView: isSplitView)
                             .accessibilityIdentifier("vault-item-\(summary.id)")
-                            .onAppear {
-                                Task {
-                                    await vaultListModel.loadNextPageIfNeeded(
-                                        accountID: account.id,
-                                        currentItemID: summary.id
-                                    )
-                                }
-                            }
-                            // Leading swipe: Copy Password (§1.1 #14; disabled during multi-select)
                             .swipeActions(edge: .leading, allowsFullSwipe: true) {
                                 if !vaultListModel.isMultiSelectMode, summary.type == .login {
                                     Button {
@@ -811,13 +716,12 @@ struct IOSVaultTab: View {
                                     .tint(.blue)
                                 }
                             }
-                            // Trailing swipe: Trash + Archive (disabled during multi-select)
                             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                                 if !vaultListModel.isMultiSelectMode {
                                     Button(role: .destructive) {
                                         trashHapticTrigger &+= 1
                                         Task {
-                                            try? await vaultListModel.trashCipher(accountID: account.id, cipherID: summary.id)
+                                            try? await vaultListModel.softDeleteCipher(cipherID: summary.id)
                                         }
                                     } label: {
                                         Label("Trash", systemImage: "trash")
@@ -826,7 +730,7 @@ struct IOSVaultTab: View {
                                     Button {
                                         trashHapticTrigger &+= 1
                                         Task {
-                                            try? await vaultListModel.archiveCipher(accountID: account.id, cipherID: summary.id)
+                                            _ = try? await vaultListModel.archiveCipher(cipherID: summary.id)
                                         }
                                     } label: {
                                         Label("Archive", systemImage: "archivebox")
@@ -834,7 +738,6 @@ struct IOSVaultTab: View {
                                     .tint(.orange)
                                 }
                             }
-                            // Context menu matches swipe order: Copy Password first, Trash second (§1.1 #14)
                             .contextMenu {
                                 if !vaultListModel.isMultiSelectMode {
                                     if summary.type == .login {
@@ -847,7 +750,7 @@ struct IOSVaultTab: View {
                                     Button(role: .destructive) {
                                         trashHapticTrigger &+= 1
                                         Task {
-                                            try? await vaultListModel.trashCipher(accountID: account.id, cipherID: summary.id)
+                                            try? await vaultListModel.softDeleteCipher(cipherID: summary.id)
                                         }
                                     } label: {
                                         Label("Move to Trash", systemImage: "trash")
@@ -855,7 +758,7 @@ struct IOSVaultTab: View {
                                     Button {
                                         trashHapticTrigger &+= 1
                                         Task {
-                                            try? await vaultListModel.archiveCipher(accountID: account.id, cipherID: summary.id)
+                                            _ = try? await vaultListModel.archiveCipher(cipherID: summary.id)
                                         }
                                     } label: {
                                         Label("Archive", systemImage: "archivebox")
@@ -875,7 +778,7 @@ struct IOSVaultTab: View {
                         HStack {
                             Label("Archived", systemImage: "archivebox")
                             Spacer()
-                            Text("\(vaultListModel.overviewStore.archivedCount)")
+                            Text("\(store.archivedCount)")
                                 .font(VaultTokens.Typography.footnote)
                                 .foregroundStyle(.secondary)
                         }
@@ -885,7 +788,7 @@ struct IOSVaultTab: View {
                         HStack {
                             Label("Trash", systemImage: "trash")
                             Spacer()
-                            Text("\(vaultListModel.overviewStore.trashedCount)")
+                            Text("\(store.trashedCount)")
                                 .font(VaultTokens.Typography.footnote)
                                 .foregroundStyle(.secondary)
                         }
@@ -898,7 +801,7 @@ struct IOSVaultTab: View {
     @ViewBuilder
     private var iosBulkActionBar: some View {
         let selected = vaultListModel.selectedCipherIDs
-        let disabled = selected.isEmpty || vaultListModel.isPerformingBulkAction
+        let disabled = selected.isEmpty || vaultListModel.isMutating
 
         HStack(spacing: VaultTokens.Spacing.md) {
             Text("\(selected.count) selected")
@@ -912,7 +815,6 @@ struct IOSVaultTab: View {
                 Button("Unfiled") {
                     Task {
                         let result = await vaultListModel.bulkMoveToFolder(
-                            accountID: account.id,
                             cipherIDs: selected,
                             folderID: nil
                         )
@@ -927,7 +829,6 @@ struct IOSVaultTab: View {
                         Button(folder.name) {
                             Task {
                                 let result = await vaultListModel.bulkMoveToFolder(
-                                    accountID: account.id,
                                     cipherIDs: selected,
                                     folderID: folder.id
                                 )
@@ -949,10 +850,7 @@ struct IOSVaultTab: View {
             Button {
                 trashHapticTrigger &+= 1
                 Task {
-                    let result = await vaultListModel.bulkArchive(
-                        accountID: account.id,
-                        cipherIDs: selected
-                    )
+                    let result = await vaultListModel.bulkArchive(cipherIDs: selected)
                     showResultToast(
                         VaultFeedbackFormatter.bulkToast(action: .archived, result: result, locale: locale)
                     )
@@ -967,10 +865,7 @@ struct IOSVaultTab: View {
             Button(role: .destructive) {
                 trashHapticTrigger &+= 1
                 Task {
-                    let result = await vaultListModel.bulkTrash(
-                        accountID: account.id,
-                        cipherIDs: selected
-                    )
+                    let result = await vaultListModel.bulkSoftDelete(cipherIDs: selected)
                     showResultToast(
                         VaultFeedbackFormatter.bulkToast(action: .trashed, result: result, locale: locale)
                     )
@@ -1043,20 +938,14 @@ struct IOSVaultTab: View {
 
     @ViewBuilder
     private var itemsSectionHeaderView: some View {
-        if let collectionID = vaultListModel.collectionFilter,
-           let collection = vaultListModel.collections.first(where: { $0.id == collectionID }) {
-            Text(verbatim: collection.name)
-        } else if let organizationID = vaultListModel.organizationFilter,
-                  let organization = vaultListModel.organizations.first(where: { $0.id == organizationID }) {
-            Text(verbatim: organization.name)
-        } else if vaultListModel.unfiledOnly {
+        if vaultListModel.unfiledOnly {
             Text("Unfiled")
         } else if let folderID = vaultListModel.folderFilter,
                   let folder = vaultListModel.folders.first(where: { $0.id == folderID }) {
             Text(verbatim: folder.name)
-        } else if vaultListModel.favoritesOnly {
+        } else if vaultListModel.onlyFavorites {
             Text("Pinned")
-        } else if vaultListModel.codesOnly {
+        } else if vaultListModel.onlyWithTOTP {
             Text("Codes")
         } else if let typeFilter = vaultListModel.typeFilter {
             Text(typeFilter.pluralLocalizationKey)
@@ -1066,17 +955,26 @@ struct IOSVaultTab: View {
     }
 
     private func copyPasswordFromList(summary: CipherSummary) {
-        commandCoordinator.requestCopySecret(
-            accountID: account.id,
-            cipherID: summary.id,
-            reprompt: summary.reprompt,
-            field: .password,
-            context: "list.swipe",
-            toastMessage: IOSLocalized.text("Copied password", locale: locale)
-        )
+        let toast = IOSLocalized.text("Copied password", locale: locale)
+        if summary.reprompt != 0 {
+            commandCoordinator.pendingRepromptAction = .copySecret(
+                cipherID: summary.id,
+                field: .password,
+                toastMessage: toast
+            )
+            return
+        }
+        Task {
+            if let detail = try? await session.cipherDetail(id: summary.id),
+               let password = detail.login?.password, !password.isEmpty {
+                platformBridge.copySecret(password, lifetime: settingsModel.clipboardLifetime.timeInterval)
+                await session.recordItemUse(id: summary.id)
+                showResultToast(toast)
+            }
+        }
     }
 
     private func showResultToast(_ message: String) {
-        commandCoordinator.showToast(message)
+        toastCoordinator?.show(message:message)
     }
 }
