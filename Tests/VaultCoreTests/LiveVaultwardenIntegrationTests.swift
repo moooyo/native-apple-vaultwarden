@@ -179,7 +179,7 @@ struct LiveVaultwardenIntegrationTests {
         #expect(sendDetail.text == "one-time-token-9876")
         try await harness.session.deleteSend(id: createdSend.id)
 
-        // 8. Lock -> re-unlock from persisted VaultFileStore -> verify cached items & fresh sync
+        // 8. Lock -> re-unlock from persisted VaultSQLiteStore -> verify cached items & fresh sync
         await harness.session.lockAll()
         await #expect(throws: VaultCoreError.locked) {
             _ = try await harness.session.allSummaries()
@@ -258,7 +258,7 @@ struct LiveVaultwardenIntegrationTests {
             .appendingPathComponent("ov-live-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: rootDir, withIntermediateDirectories: true)
 
-        let fileStore = try VaultFileStore(rootDirectory: rootDir)
+        let fileStore = try VaultSQLiteStore(rootDirectory: rootDir)
         let privateKC = InMemoryKeychainItemStore()
         let sharedKC = InMemoryKeychainItemStore()
         let se = InMemorySecureEnclaveKeyStore()

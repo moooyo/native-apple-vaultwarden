@@ -166,8 +166,7 @@ extension VaultSession {
 
     public func totpCode(cipherID: String, at date: Date = Date()) async throws -> TOTPCodeSnapshot? {
         let (account, _) = try await requireUnlockedAccount()
-        let cache = try await fileStore.loadVaultCache(accountID: account.id)
-        guard let response = cache.ciphers[cipherID],
+        guard let response = try await fileStore.cipher(accountID: account.id, id: cipherID),
               let rawSeed = try? await keyring.decryptLoginTOTP(
                   accountID: account.id,
                   record: CipherRecordInput(accountID: account.id, response: response)
@@ -196,8 +195,7 @@ extension VaultSession {
         repromptPassword: String? = nil
     ) async throws -> PlaintextCipher {
         let (account, _) = try await requireUnlockedAccount()
-        let cache = try await fileStore.loadVaultCache(accountID: account.id)
-        guard let response = cache.ciphers[id] else {
+        guard let response = try await fileStore.cipher(accountID: account.id, id: id) else {
             throw VaultCoreError.itemNotFound
         }
         try await requireRepromptIfNeeded(reprompt: response.reprompt, password: repromptPassword)
@@ -208,8 +206,7 @@ extension VaultSession {
         id: String,
         accountID: String
     ) async throws -> PlaintextCipher {
-        let cache = try await fileStore.loadVaultCache(accountID: accountID)
-        guard let response = cache.ciphers[id] else {
+        guard let response = try await fileStore.cipher(accountID: accountID, id: id) else {
             throw VaultCoreError.itemNotFound
         }
         return try await decryptCipherDetailVerified(response: response, accountID: accountID)
@@ -283,8 +280,7 @@ extension VaultSession {
             throw VaultCoreError.invalidInput("Item name is required.")
         }
 
-        let cache = try await fileStore.loadVaultCache(accountID: account.id)
-        guard let existing = cache.ciphers[id] else {
+        guard let existing = try await fileStore.cipher(accountID: account.id, id: id) else {
             throw VaultCoreError.itemNotFound
         }
         if let openedRevision = plaintext.revision,
@@ -371,11 +367,10 @@ extension VaultSession {
     @discardableResult
     public func toggleFavorite(id: String) async throws -> CipherSummary {
         let (account, expectedGen) = try await requireUnlockedAccount()
-        let cache = try await fileStore.loadVaultCache(accountID: account.id)
-        try requireGeneration(expectedGen, accountID: account.id)
-        guard let existing = cache.ciphers[id] else {
+        guard let existing = try await fileStore.cipher(accountID: account.id, id: id) else {
             throw VaultCoreError.itemNotFound
         }
+        try requireGeneration(expectedGen, accountID: account.id)
         let record = CipherRecordInput(accountID: account.id, response: existing)
         var detail = try await keyring.decryptDetail(accountID: account.id, record: record)
         try requireGeneration(expectedGen, accountID: account.id)
@@ -431,8 +426,7 @@ extension VaultSession {
 
     public func softDeleteCipher(id: String, repromptPassword: String? = nil) async throws {
         let (account, expectedGen) = try await requireUnlockedAccount()
-        let cache = try await fileStore.loadVaultCache(accountID: account.id)
-        guard let existing = cache.ciphers[id] else {
+        guard let existing = try await fileStore.cipher(accountID: account.id, id: id) else {
             throw VaultCoreError.itemNotFound
         }
         try await requireRepromptIfNeeded(reprompt: existing.reprompt, password: repromptPassword)
@@ -490,8 +484,7 @@ extension VaultSession {
 
     public func deleteCipherPermanently(id: String, repromptPassword: String? = nil) async throws {
         let (account, expectedGen) = try await requireUnlockedAccount()
-        let cache = try await fileStore.loadVaultCache(accountID: account.id)
-        if let existing = cache.ciphers[id] {
+        if let existing = try await fileStore.cipher(accountID: account.id, id: id) {
             try await requireRepromptIfNeeded(reprompt: existing.reprompt, password: repromptPassword)
         }
         let client = try await apiClient(for: account)
@@ -502,9 +495,8 @@ extension VaultSession {
         }
 
         try requireGeneration(expectedGen, accountID: account.id)
-        try await fileStore.mutateVaultCache(accountID: account.id) { cache in
-            cache.ciphers.removeValue(forKey: id)
-        }
+        try await fileStore.deleteCipher(id: id, accountID: account.id)
+        try requireGeneration(expectedGen, accountID: account.id)
         removeIncrementalCipher(id: id)
         emit(.vaultChanged(accountID: account.id))
         await refreshDerivedProjections(accountID: account.id, expectedGeneration: expectedGen)
@@ -543,8 +535,7 @@ extension VaultSession {
         repromptPassword: String? = nil
     ) async throws -> PlaintextCipher {
         let (account, expectedGen) = try await requireUnlockedAccount()
-        let cache = try await fileStore.loadVaultCache(accountID: account.id)
-        guard let existing = cache.ciphers[cipherID] else {
+        guard let existing = try await fileStore.cipher(accountID: account.id, id: cipherID) else {
             throw VaultCoreError.itemNotFound
         }
         try await requireRepromptIfNeeded(reprompt: existing.reprompt, password: repromptPassword)
@@ -612,9 +603,8 @@ extension VaultSession {
         }
 
         try requireGeneration(expectedGen, accountID: account.id)
-        try await fileStore.mutateVaultCache(accountID: account.id) { cache in
-            cache.folders[created.id] = created
-        }
+        try await fileStore.upsertFolder(created, accountID: account.id)
+        try requireGeneration(expectedGen, accountID: account.id)
         let summary = FolderSummary(
             id: created.id,
             accountID: account.id,
@@ -659,9 +649,8 @@ extension VaultSession {
         }
 
         try requireGeneration(expectedGen, accountID: account.id)
-        try await fileStore.mutateVaultCache(accountID: account.id) { cache in
-            cache.folders[updated.id] = updated
-        }
+        try await fileStore.upsertFolder(updated, accountID: account.id)
+        try requireGeneration(expectedGen, accountID: account.id)
         let summary = FolderSummary(
             id: updated.id,
             accountID: account.id,
@@ -687,13 +676,8 @@ extension VaultSession {
         }
 
         try requireGeneration(expectedGen, accountID: account.id)
-        try await fileStore.mutateVaultCache(accountID: account.id) { cache in
-            cache.folders.removeValue(forKey: id)
-            for (cipherID, var cipher) in cache.ciphers where cipher.folderId == id {
-                cipher.folderId = nil
-                cache.ciphers[cipherID] = cipher
-            }
-        }
+        try await fileStore.deleteFolder(id: id, accountID: account.id)
+        try requireGeneration(expectedGen, accountID: account.id)
         cachedFolders.removeAll { $0.id == id }
         cachedSummaries = cachedSummaries.map { s in
             guard s.folderID == id else { return s }
@@ -736,8 +720,7 @@ extension VaultSession {
         repromptPassword: String? = nil
     ) async throws -> PlaintextCipher {
         let (account, expectedGen) = try await requireUnlockedAccount()
-        let cache = try await fileStore.loadVaultCache(accountID: account.id)
-        guard let existing = cache.ciphers[cipherID] else {
+        guard let existing = try await fileStore.cipher(accountID: account.id, id: cipherID) else {
             throw VaultCoreError.itemNotFound
         }
         guard existing.deletedDate == nil else {
@@ -837,8 +820,7 @@ extension VaultSession {
         repromptPassword: String? = nil
     ) async throws -> DownloadedAttachment {
         let (account, expectedGen) = try await requireUnlockedAccount()
-        let cache = try await fileStore.loadVaultCache(accountID: account.id)
-        guard let existing = cache.ciphers[cipherID] else {
+        guard let existing = try await fileStore.cipher(accountID: account.id, id: cipherID) else {
             throw VaultCoreError.itemNotFound
         }
         try await requireRepromptIfNeeded(reprompt: existing.reprompt, password: repromptPassword)
@@ -927,8 +909,7 @@ extension VaultSession {
         repromptPassword: String? = nil
     ) async throws -> PlaintextCipher {
         let (account, expectedGen) = try await requireUnlockedAccount()
-        let cache = try await fileStore.loadVaultCache(accountID: account.id)
-        guard let existing = cache.ciphers[cipherID] else {
+        guard let existing = try await fileStore.cipher(accountID: account.id, id: cipherID) else {
             throw VaultCoreError.itemNotFound
         }
         try await requireRepromptIfNeeded(reprompt: existing.reprompt, password: repromptPassword)
@@ -1009,9 +990,8 @@ extension VaultSession {
         expectedGeneration: UInt64
     ) async throws -> CipherSummary {
         try requireGeneration(expectedGeneration, accountID: accountID)
-        try await fileStore.mutateVaultCache(accountID: accountID) { cache in
-            cache.ciphers[response.id] = response
-        }
+        try await fileStore.upsertCipher(response, accountID: accountID)
+        try requireGeneration(expectedGeneration, accountID: accountID)
         let summary = try await applyIncrementalCipher(
             response,
             accountID: accountID,

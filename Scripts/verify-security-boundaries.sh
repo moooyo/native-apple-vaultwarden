@@ -111,7 +111,7 @@ for rel in [
         if obsolete_key in info:
             fail(f"{rel}: obsolete XPC/LaunchAgent key '{obsolete_key}' must be removed")
 
-# 5. Zero SwiftSyntax & zero SQLite/SQLCipher runtime dependencies.
+# 5. Zero third-party SwiftPM dependencies (no swift-syntax, no SQLCipher) and strict zero-I/O VaultPrimitives.
 project_spec = (repo / "project.yml").read_text(encoding="utf-8")
 package_swift = (repo / "Package.swift").read_text(encoding="utf-8")
 package_resolved_path = repo / "Package.resolved"
@@ -123,21 +123,23 @@ if "swift-syntax" in package_resolved.lower() or "swiftsyntax" in package_resolv
 if "sqlcipher" in package_swift.lower():
     fail("Package.swift: must not depend on SQLCipher")
 
-for swift_file in sorted((repo / "Sources").rglob("*.swift")):
+for swift_file in sorted((repo / "Sources/VaultPrimitives").rglob("*.swift")):
     text = swift_file.read_text(encoding="utf-8")
-    if re.search(r"^\s*import\s+SQLite3\b", text, re.M):
-        fail(f"{swift_file.relative_to(repo)}: SQLite3 is removed; use VaultFileStore")
+    for forbidden_io in ("Bundle.main", "UserDefaults", "FileHandle"):
+        if forbidden_io in text:
+            fail(f"{swift_file.relative_to(repo)}: VaultPrimitives must remain strictly zero-I/O (found '{forbidden_io}')")
 
-# 6. VaultFileStore models must never persist refresh tokens, remembered-device tokens, or biometric envelopes.
-file_store_path = repo / "Sources/VaultCore/Storage/VaultFileStore.swift"
-if not file_store_path.exists():
-    fail("Sources/VaultCore/Storage/VaultFileStore.swift: missing atomic file store")
-else:
-    store_text = file_store_path.read_text(encoding="utf-8")
-    code_only = "\n".join(line for line in store_text.splitlines() if not line.lstrip().startswith("//"))
-    for forbidden_field in ("refreshToken", "rememberedDevice", "biometricEnvelope", "GeneratorHistoryItem"):
-        if re.search(rf"\b{forbidden_field}\b", code_only):
-            fail(f"Sources/VaultCore/Storage/VaultFileStore.swift: must not persist '{forbidden_field}' in disk JSON")
+# 6. VaultStorage models must never persist refresh tokens, remembered-device tokens, or biometric envelopes.
+for storage_rel in ("Sources/VaultStorage/StorageModels.swift", "Sources/VaultStorage/VaultSQLiteStore.swift"):
+    storage_path = repo / storage_rel
+    if not storage_path.exists():
+        fail(f"{storage_rel}: missing SQLite storage source")
+    else:
+        store_text = storage_path.read_text(encoding="utf-8")
+        code_only = "\n".join(line for line in store_text.splitlines() if not line.lstrip().startswith("//"))
+        for forbidden_field in ("refreshToken", "rememberedDevice", "biometricEnvelope", "GeneratorHistoryItem"):
+            if re.search(rf"\b{forbidden_field}\b", code_only):
+                fail(f"{storage_rel}: must not persist '{forbidden_field}' in SQLite storage")
 
 # 7. Least-Privilege AutoFill & Zero-Dependency DesignSystem invariants:
 #    - VaultAutoFillEngine must never depend on VaultCore or SQLCipher, and must not house host-only secrets/crypto.

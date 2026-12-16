@@ -29,7 +29,7 @@ public actor SSHAgentServer {
     public let configuration: SSHAgentConfiguration
     public let approvalCache: SSHApprovalCache
 
-    private let fileStore: VaultFileStore
+    private let fileStore: VaultSQLiteStore
     private let keyring: VaultKeyring
     private let prompter: any SSHApprovalPrompter
     private let ephemeralRelockHandler: (@Sendable (_ accountID: String) async -> Void)?
@@ -50,7 +50,7 @@ public actor SSHAgentServer {
 
     public init(
         configuration: SSHAgentConfiguration,
-        fileStore: VaultFileStore,
+        fileStore: VaultSQLiteStore,
         keyring: VaultKeyring,
         prompter: any SSHApprovalPrompter,
         approvalPolicy: SSHApprovalPolicyPreference = .cache15Minutes,
@@ -136,17 +136,16 @@ public actor SSHAgentServer {
     @discardableResult
     public static func indexUnlockedIdentities(
         accountID: String,
-        fileStore: VaultFileStore,
+        fileStore: VaultSQLiteStore,
         keyring: VaultKeyring
     ) async -> [SSHPublicIdentityRecord] {
         guard await keyring.isUnlocked(accountID: accountID),
-              let cache = try? await fileStore.loadVaultCache(accountID: accountID) else {
+              let sshCiphers = try? await fileStore.ciphers(accountID: accountID, type: .sshKey) else {
             return []
         }
 
         var indexed: [SSHPublicIdentityRecord] = []
-        for cipher in cache.ciphers.values where cipher.organizationId == nil
-            && cipher.type == .sshKey
+        for cipher in sshCiphers where cipher.organizationId == nil
             && cipher.deletedDate == nil
             && cipher.archivedDate == nil
         {
@@ -384,8 +383,7 @@ public actor SSHAgentServer {
         }
 
         guard await keyring.isUnlocked(accountID: accountID),
-              let cache = try? await fileStore.loadVaultCache(accountID: accountID),
-              let cipher = cache.ciphers[matched.cipherID],
+              let cipher = try? await fileStore.cipher(accountID: accountID, id: matched.cipherID),
               cipher.organizationId == nil,
               cipher.type == .sshKey,
               cipher.deletedDate == nil,

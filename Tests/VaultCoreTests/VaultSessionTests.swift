@@ -344,7 +344,7 @@ private final class FakeVaultwardenServer: @unchecked Sendable {
 @Suite("VaultSession Single-Active End-to-End")
 struct VaultSessionTests {
     private func makeSession(rootDir: URL) throws -> VaultSession {
-        let store = try VaultFileStore(rootDirectory: rootDir)
+        let store = try VaultSQLiteStore(rootDirectory: rootDir)
         let privateKC = InMemoryKeychainItemStore()
         let sharedKC = InMemoryKeychainItemStore()
         let se = InMemorySecureEnclaveKeyStore()
@@ -538,7 +538,7 @@ struct VaultSessionTests {
         #expect(await session.keyring.unlockedAccountIDs() == ["acct-a"])
     }
 
-    @Test("Generator history is encrypted at rest in local-state.json and decrypts while unlocked")
+    @Test("Generator history is encrypted at rest in openvault.sqlite3 and decrypts while unlocked")
     func generatorHistoryEncryptedAtRest() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("ov-gen-enc-\(UUID().uuidString)", isDirectory: true)
@@ -556,17 +556,11 @@ struct VaultSessionTests {
         #expect(history.count == 1)
         #expect(history[0].value == secret)
 
-        // Verify raw local-state.json on disk contains NO plaintext generated password
-        let accountsDir = root.appendingPathComponent("accounts", isDirectory: true)
-        let localStateFiles = try FileManager.default
-            .subpathsOfDirectory(atPath: accountsDir.path)
-            .filter { $0.hasSuffix("local-state.json") }
-        #expect(localStateFiles.count == 1)
-        let rawJSON = try String(
-            contentsOf: accountsDir.appendingPathComponent(localStateFiles[0]),
-            encoding: .utf8
-        )
-        #expect(!rawJSON.contains(secret))
+        // Verify raw SQLite database bytes on disk contain NO plaintext generated password
+        await session.fileStore.closeConnection()
+        let dbURL = await session.fileStore.databaseURL
+        let rawDB = try Data(contentsOf: dbURL)
+        #expect(rawDB.range(of: Data(secret.utf8)) == nil)
 
         // Lock and re-unlock -> history decrypts cleanly
         await session.lockAll()
@@ -658,14 +652,9 @@ struct VaultSessionTests {
         )
         _ = try await session.createCipher(PlaintextCipher(type: .login, name: "Recovered Item"))
 
-        // 1. Corrupt vault-cache.json on disk, lock, and verify unlock succeeds instead of bricking
+        // 1. Lock, wipe rebuildable mirror rows in SQLite, and verify unlock + sync rebuilds cleanly
         await session.lockAll()
-        let tag = CredentialRecordIdentifier.accountTag(for: server.accountID)
-        let cacheURL = root
-            .appendingPathComponent("accounts", isDirectory: true)
-            .appendingPathComponent(tag, isDirectory: true)
-            .appendingPathComponent("vault-cache.json")
-        try Data("not-valid-json{{{".utf8).write(to: cacheURL, options: .atomic)
+        try await session.fileStore.clearVaultCache(accountID: server.accountID)
 
         let unlocked = try await session.unlockWithPassword(server.password)
         #expect(unlocked.isUnlocked == true)

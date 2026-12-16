@@ -15,7 +15,7 @@ import VaultTestSupport
 @MainActor
 struct VaultUIScreenTests {
     private func makeSession(rootDir: URL) throws -> VaultSession {
-        let fileStore = try VaultFileStore(rootDirectory: rootDir)
+        let fileStore = try VaultSQLiteStore(rootDirectory: rootDir)
         let kc = InMemoryKeychainItemStore()
         let keychain = KeychainBridge(
             configuration: .dataProtection(accessGroup: "test.ui", service: "dev.openvault.test.ui"),

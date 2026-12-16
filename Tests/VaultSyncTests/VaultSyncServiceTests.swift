@@ -75,7 +75,7 @@ struct VaultSyncServiceTests {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
 
-        let fileStore = try VaultFileStore(rootDirectory: root)
+        let fileStore = try VaultSQLiteStore(rootDirectory: root)
         let userKey = try SymmetricCryptoKey.random()
         defer { userKey.erase() }
 
@@ -181,13 +181,8 @@ struct VaultSyncServiceTests {
         #expect(outcome2.fullSyncPerformed == false)
         #expect(syncCalls.withLock { $0 } == 1)
 
-        // 3. Corrupt vault-cache.json recovers automatically by pulling a fresh /api/sync
-        let accountsDir = root.appendingPathComponent("accounts", isDirectory: true)
-        let cachePaths = try FileManager.default
-            .subpathsOfDirectory(atPath: accountsDir.path)
-            .filter { $0.hasSuffix("vault-cache.json") }
-        #expect(cachePaths.count == 1)
-        try Data("{corrupt-json".utf8).write(to: accountsDir.appendingPathComponent(cachePaths[0]))
+        // 3. Clearing the rebuildable SQLite mirror forces a fresh /api/sync rebuild
+        try await fileStore.clearVaultCache(accountID: account.id)
         await fileStore.evictMemoryCaches()
 
         let outcome3 = try await syncService.syncIfNeeded(

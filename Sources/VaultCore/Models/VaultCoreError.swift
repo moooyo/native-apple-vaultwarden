@@ -103,7 +103,7 @@ public enum VaultCoreError: Error, LocalizedError, Sendable, Equatable {
                 return .storage(bridgeError.localizedDescription)
             }
         }
-        if let storeError = error as? VaultFileStoreError {
+        if let storeError = error as? VaultStorageError {
             return .storage(storeError.localizedDescription)
         }
         return .storage(error.localizedDescription)

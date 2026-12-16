@@ -7,6 +7,7 @@ let package = Package(
     platforms: [.iOS("26.0"), .macOS("26.0")],
     products: [
         .library(name: "VaultPrimitives", targets: ["VaultPrimitives"]),
+        .library(name: "VaultStorage", targets: ["VaultStorage"]),
         .library(name: "VaultAutoFillEngine", targets: ["VaultAutoFillEngine"]),
         .library(name: "VaultCore", targets: ["VaultCore"]),
         .library(name: "VaultSSHAgent", targets: ["VaultSSHAgent"]),
@@ -55,67 +56,75 @@ let package = Package(
             dependencies: ["VaultPrimitives"]
         ),
 
-        // MARK: - Shared Test Support (not exported as a product)
+        // MARK: - 2b. VaultStorage (Zero-Dep System libsqlite3 Shared Store + Offline Outbox)
         .target(
-            name: "VaultTestSupport",
-            dependencies: ["VaultAutoFillEngine", "VaultPrimitives"],
-            path: "Tests/VaultTestSupport"
-        ),
-
-        // MARK: - 3. VaultAutoFillEngine (Least-Privilege Keyring, SecurityBridge, Reader — zero Network / Host Storage)
-        .target(
-            name: "VaultAutoFillEngine",
+            name: "VaultStorage",
             dependencies: ["VaultPrimitives"]
         ),
         .testTarget(
+            name: "VaultStorageTests",
+            dependencies: ["VaultStorage", "VaultPrimitives"]
+        ),
+
+        // MARK: - Shared Test Support (not exported as a product)
+        .target(
+            name: "VaultTestSupport",
+            dependencies: ["VaultAutoFillEngine", "VaultStorage", "VaultPrimitives"],
+            path: "Tests/VaultTestSupport"
+        ),
+
+        // MARK: - 3. VaultAutoFillEngine (Least-Privilege Keyring, SecurityBridge, Reader — zero Network)
+        .target(
+            name: "VaultAutoFillEngine",
+            dependencies: ["VaultPrimitives", "VaultStorage"]
+        ),
+        .testTarget(
             name: "VaultKeyringTests",
-            dependencies: ["VaultAutoFillEngine", "VaultCore", "VaultPrimitives"]
+            dependencies: ["VaultAutoFillEngine", "VaultStorage", "VaultCore", "VaultPrimitives"]
         ),
         .testTarget(
             name: "VaultSecurityBridgeTests",
-            dependencies: ["VaultAutoFillEngine", "VaultPrimitives", "VaultTestSupport"]
+            dependencies: ["VaultAutoFillEngine", "VaultStorage", "VaultPrimitives", "VaultTestSupport"]
         ),
         .testTarget(
             name: "VaultReaderTests",
-            dependencies: ["VaultAutoFillEngine", "VaultCore", "VaultPrimitives", "VaultTestSupport"]
+            dependencies: ["VaultAutoFillEngine", "VaultStorage", "VaultCore", "VaultPrimitives", "VaultTestSupport"]
         ),
 
-        // MARK: - 4. VaultCore (Single-Active Session, Atomic File Store, Network, Sync, SSHAgent)
+        // MARK: - 4. VaultCore (Single-Active Session, Network, Sync, SSHAgent Seam)
         .target(
             name: "VaultCore",
             dependencies: [
                 "VaultPrimitives",
+                "VaultStorage",
                 "VaultAutoFillEngine",
             ]
         ),
         .testTarget(
-            name: "VaultStorageTests",
-            dependencies: ["VaultCore", "VaultPrimitives"]
-        ),
-        .testTarget(
             name: "VaultNetworkTests",
-            dependencies: ["VaultCore", "VaultPrimitives"]
+            dependencies: ["VaultCore", "VaultStorage", "VaultPrimitives"]
         ),
         .testTarget(
             name: "VaultSyncTests",
-            dependencies: ["VaultCore", "VaultAutoFillEngine", "VaultPrimitives"]
+            dependencies: ["VaultCore", "VaultStorage", "VaultAutoFillEngine", "VaultPrimitives"]
         ),
         // MARK: - 4b. VaultSSHAgent (macOS-only lightweight OpenSSH agent — never linked into iOS)
         .target(
             name: "VaultSSHAgent",
             dependencies: [
                 "VaultPrimitives",
+                "VaultStorage",
                 "VaultAutoFillEngine",
                 "VaultCore",
             ]
         ),
         .testTarget(
             name: "SSHAgentCoreTests",
-            dependencies: ["VaultSSHAgent", "VaultCore", "VaultAutoFillEngine", "VaultPrimitives"]
+            dependencies: ["VaultSSHAgent", "VaultCore", "VaultStorage", "VaultAutoFillEngine", "VaultPrimitives"]
         ),
         .testTarget(
             name: "VaultCoreTests",
-            dependencies: ["VaultCore", "VaultAutoFillEngine", "VaultPrimitives", "VaultTestSupport"]
+            dependencies: ["VaultCore", "VaultStorage", "VaultAutoFillEngine", "VaultPrimitives", "VaultTestSupport"]
         ),
 
         // MARK: - 5. VaultDesignSystem (Zero-Dependency Pure SwiftUI Tokens, Motion & Components)

@@ -16,7 +16,7 @@ public enum HostContainerBootstrap {
         public let sharedGroupSubdirectory: String?
         public let failWhenConfiguredAppGroupUnavailable: Bool
         public let sshAgentSocketPath: String
-        public let sshAgentFactory: (@Sendable (VaultFileStore, VaultKeyring) -> any SSHAgentManaging)?
+        public let sshAgentFactory: (@Sendable (VaultSQLiteStore, VaultKeyring) -> any SSHAgentManaging)?
 
         public init(
             deviceIdentifierDefaultsKey: String,
@@ -26,7 +26,7 @@ public enum HostContainerBootstrap {
             sharedGroupSubdirectory: String? = nil,
             failWhenConfiguredAppGroupUnavailable: Bool = false,
             sshAgentSocketPath: String = VaultSessionConfiguration.defaultSSHAgentSocketPath(),
-            sshAgentFactory: (@Sendable (VaultFileStore, VaultKeyring) -> any SSHAgentManaging)? = nil
+            sshAgentFactory: (@Sendable (VaultSQLiteStore, VaultKeyring) -> any SSHAgentManaging)? = nil
         ) {
             self.deviceIdentifierDefaultsKey = deviceIdentifierDefaultsKey
             self.deviceType = deviceType
@@ -65,7 +65,7 @@ public enum HostContainerBootstrap {
             configuration: .dataProtection(accessGroup: privateAccessGroup, service: service + ".app-session")
         )
         let sessionTokenStore = KeychainSessionTokenStore(keychain: privateKeychain)
-        let fileStore = try VaultFileStore(rootDirectory: privateDataDirectory)
+        let fileStore = try VaultSQLiteStore(rootDirectory: sharedGroupDirectory)
         let keyring = VaultKeyring()
         let autoFillAccessState = AutoFillAccessStateStore(keychain: sharedKeychain)
         let snapshotsDirectory = sharedGroupDirectory.appendingPathComponent("snapshots", isDirectory: true)
