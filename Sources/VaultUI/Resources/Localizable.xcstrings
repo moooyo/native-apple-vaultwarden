@@ -9667,18 +9667,18 @@
         }
       }
     },
-    "SSH keys require a private key, public key, and key fingerprint.": {
+    "SSH keys require a private key and public key.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "SSH keys require a private key, public key, and key fingerprint."
+            "value": "SSH keys require a private key and public key."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "SSH 密钥需要完整填写私钥、公钥和密钥指纹。"
+            "value": "SSH 密钥需要填写私钥和公钥。"
           }
         }
       }

@@ -43,14 +43,6 @@ public enum VaultTokens: Sendable {
     /// Compact badge, field, and nested control corner radius (8 pt).
     public static let compactRadius: CGFloat = 8
 
-    /// Computes a concentric inner radius for a nested shape inset within an outer container.
-    public static func concentricRadius(
-        outer: CGFloat = cardCornerRadius,
-        inset: CGFloat
-    ) -> CGFloat {
-        max(compactRadius, outer - max(0, inset))
-    }
-
     /// Typography roles aligned with platform HIG scales: iOS/iPadOS roles scale with Dynamic Type,
     /// while macOS uses fixed desktop-density sizes for display/chrome roles (22pt title, 15pt
     /// section title, 13pt subheadline, 11pt footnote/caption) alongside semantic text styles for

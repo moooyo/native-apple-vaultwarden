@@ -311,7 +311,7 @@ public final class VaultToastCoordinator {
         } else if onUndo != nil {
             VaultAccessibility.isVoiceOverRunning ? .seconds(12) : VaultMotion.undoToastDuration
         } else {
-            .seconds(2.2)
+            VaultMotion.resultToastDuration
         }
         dismissTask = Task { [weak self] in
             try? await Task.sleep(for: resolvedDuration)
