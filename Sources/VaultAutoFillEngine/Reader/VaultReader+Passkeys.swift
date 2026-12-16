@@ -72,7 +72,7 @@ extension VaultReader {
             }
             guard let login = detail.login else { continue }
 
-            for (pkIdx, passkey) in login.passkeys.enumerated() {
+            for passkey in login.passkeys {
                 guard let rawRP = passkey.rpID,
                       DomainNormalizer.normalizeRPID(rawRP) == normalizedRPID,
                       let rawCredID = passkey.credentialID,
@@ -110,11 +110,9 @@ extension VaultReader {
                     userVerified: userVerified
                 )
                 if assertion.nextSignCount > 0 {
-                    try await persistSignCountUpdate(
+                    try await stageSignCountEvent(
                         accountID: accountID,
-                        cipher: cipher,
-                        detail: detail,
-                        passkeyIndex: pkIdx,
+                        cipherID: cipher.id,
                         credentialID: passkeyCredID,
                         nextSignCount: assertion.nextSignCount
                     )
@@ -291,7 +289,7 @@ extension VaultReader {
             createdAt: now
         )
 
-        // Commit durably to SQLite BEFORE returning attestationObject.
+        // Commit durably to SQLite BEFORE returning attestationObject (zero-network local outbox).
         do {
             try await store.applyOptimisticCipherMutation(
                 accountID: accountID,
@@ -303,33 +301,11 @@ extension VaultReader {
             throw Self.mapStorageError(error)
         }
 
-        // Hybrid write path: attempt immediate direct Vaultwarden upload (short timeout);
-        // on failure/offline, the optimistic cipher + SQLite Outbox row remain durable.
-        var finalCipherID = tempCipherID
-        if let directUploader,
-           let uploaded = await directUploader.createCipher(request, accountID: accountID) {
-            if let uploadedEntry = try? await AutoFillDisplayIndex.buildEntry(
-                accountID: accountID,
-                cipher: uploaded,
-                plaintext: draft,
-                keyring: keyring
-            ),
-               (try? await store.completeOutboxMutation(
-                mutationID: stagedID,
-                committedCipher: uploaded,
-                replacedTemporaryCipherID: tempCipherID,
-                displayIndexEntry: uploadedEntry,
-                accountID: accountID
-               )) != nil {
-                finalCipherID = uploaded.id
-            }
-        }
-
         AutoFillOutboxEventStore.postOutboxNotification()
 
         let recordIdentifier = CredentialRecordIdentifier.encode(
             accountID: accountID,
-            cipherID: finalCipherID
+            cipherID: tempCipherID
         )
         return RegisteredPasskeyOutput(
             credentialID: regResult.credentialId,
@@ -425,88 +401,6 @@ extension VaultReader {
     }
 
     // MARK: - Private Passkey Helpers
-
-    private func persistSignCountUpdate(
-        accountID: String,
-        cipher: CipherResponse,
-        detail: PlaintextCipher,
-        passkeyIndex: Int,
-        credentialID: Data,
-        nextSignCount: UInt32
-    ) async throws {
-        // Temporary offline-created ciphers have not been assigned a real server ID yet:
-        // record a lightweight coalesced signCount event so host drain applies it cleanly.
-        if cipher.id.hasPrefix("offline-") {
-            try await stageSignCountEvent(
-                accountID: accountID,
-                cipherID: cipher.id,
-                credentialID: credentialID,
-                nextSignCount: nextSignCount
-            )
-            return
-        }
-
-        var updatedDetail = detail
-        guard var login = updatedDetail.login, passkeyIndex < login.passkeys.count else {
-            try await stageSignCountEvent(accountID: accountID, cipherID: cipher.id, credentialID: credentialID, nextSignCount: nextSignCount)
-            return
-        }
-        login.passkeys[passkeyIndex].counter = String(nextSignCount)
-        updatedDetail.login = login
-
-        guard let request = try? await keyring.encryptCipher(
-            accountID: accountID,
-            plaintext: updatedDetail,
-            generatePerItemKey: cipher.key != nil,
-            existingEncCipherKey: cipher.key,
-            existingAttachments: cipher.attachments,
-            lastKnownRevision: cipher.revision
-        ) else {
-            try await stageSignCountEvent(accountID: accountID, cipherID: cipher.id, credentialID: credentialID, nextSignCount: nextSignCount)
-            return
-        }
-
-        let now = Date()
-        let optimistic = CipherResponse(
-            id: cipher.id,
-            request: request,
-            attachments: cipher.attachments,
-            revision: cipher.revision,
-            creationDate: cipher.creationDate
-        )
-        let mutationID = UUID().uuidString.lowercased()
-        let sealed = try await sealOutboxCipherRequest(request, accountID: accountID)
-        let mutation = OutboxMutation(
-            mutationID: mutationID,
-            accountID: accountID,
-            entityType: .cipher,
-            entityID: cipher.id,
-            operation: .update,
-            openedRevision: cipher.revision.rawValue,
-            encPayload: sealed,
-            createdAt: now
-        )
-
-        do {
-            try await store.applyOptimisticCipherMutation(
-                accountID: accountID,
-                upsertedCipher: optimistic,
-                mutation: mutation
-            )
-        } catch {
-            throw Self.mapStorageError(error)
-        }
-
-        if let directUploader,
-           let uploaded = await directUploader.updateCipher(id: cipher.id, request: request, accountID: accountID) {
-            try? await store.completeOutboxMutation(
-                mutationID: mutationID,
-                committedCipher: uploaded,
-                accountID: accountID
-            )
-        }
-        AutoFillOutboxEventStore.postOutboxNotification()
-    }
 
     private func stageSignCountEvent(
         accountID: String,

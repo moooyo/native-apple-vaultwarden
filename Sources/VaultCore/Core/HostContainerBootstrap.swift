@@ -68,7 +68,6 @@ public enum HostContainerBootstrap {
         let fileStore = try VaultSQLiteStore(rootDirectory: sharedGroupDirectory)
         let keyring = VaultKeyring()
         let eventStore = AutoFillOutboxEventStore(keychain: sharedKeychain, store: fileStore)
-        let uploadGrantStore = AutoFillUploadGrantStore(keychain: sharedKeychain)
         let identityPublisher = SystemCredentialIdentityPublisher()
 
         let configuration = VaultSessionConfiguration(
@@ -88,7 +87,6 @@ public enum HostContainerBootstrap {
             keychain: sharedKeychain,
             sessionTokenStore: sessionTokenStore,
             eventStore: eventStore,
-            uploadGrantStore: uploadGrantStore,
             identityPublisher: identityPublisher,
             sshAgentManager: sshAgentManager,
             configuration: configuration

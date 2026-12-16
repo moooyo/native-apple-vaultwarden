@@ -326,11 +326,6 @@ extension VaultSession {
             generation: activeGen,
             grant: grant
         )
-        await publishAutoFillUploadGrant(
-            account: stored,
-            token: tokenResponse.accessToken,
-            expiresIn: TimeInterval(tokenResponse.expiresIn)
-        )
 
         // Sync personal vault immediately after sign-in; only run fallback index/projection
         // rebuild if the initial sync failed or skipped rebuilding.
@@ -496,7 +491,6 @@ extension VaultSession {
         invalidateAPIClient(accountID: accountID)
         await authMiddleware.revoke(accountID: accountID)
         await sessionTokenStore.clearAccount(accountID: accountID)
-        await uploadGrantStore.clear(accountID: accountID)
         await keychain.disableBiometricUnlock(accountID: accountID)
         await ConditionalPasskeyUpgradeTicketStore(keychain: keychain).clear(accountID: accountID)
         await eventStore.purgeAccount(accountID: accountID)
@@ -566,18 +560,6 @@ extension VaultSession {
         try await fileStore.upsertAccount(account, setActive: false)
         emit(.sessionChanged)
         return await buildAccountInfo(for: account, activeID: activeAccountID)
-    }
-
-    func publishAutoFillUploadGrant(account: StoredAccount, token: String, expiresIn: TimeInterval) async {
-        guard let client = try? await apiClient(for: account) else { return }
-        await uploadGrantStore.publish(
-            AutoFillUploadGrant(
-                apiBaseURL: client.environment.apiBaseURL,
-                accessToken: token,
-                expiresAt: Date().addingTimeInterval(expiresIn)
-            ),
-            accountID: account.id
-        )
     }
 
     // MARK: - Homelab Custom Headers
@@ -653,11 +635,6 @@ extension VaultSession {
                 emit(.sessionChanged)
             }
             let grant = AccessGrant(token: token.accessToken, expiresIn: TimeInterval(token.expiresIn))
-            await publishAutoFillUploadGrant(
-                account: account,
-                token: token.accessToken,
-                expiresIn: TimeInterval(token.expiresIn)
-            )
             return grant
         } catch let error as NetworkingError {
             if case .unauthorized = error, generation == expectedGen, unlockedAccountID == accountID {

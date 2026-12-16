@@ -737,13 +737,10 @@ struct VaultReaderTests {
         )
         #expect(second.nextSignCount == 7)
 
-        let storedCipher = try #require(try await fixture.store.cipher(accountID: fixture.accountID, id: "cipher-pk-counter"))
-        let detail = try await fixture.keyring.decryptDetail(
-            accountID: fixture.accountID,
-            cipher: storedCipher
-        )
-        #expect(detail.login?.passkeys.first?.counter == "7")
-        #expect(try await fixture.store.pendingOutboxMutations(accountID: fixture.accountID, entityType: .cipher).count == 2)
+        let pending = try await fixture.eventStore.inspectPendingSnapshot(accountID: fixture.accountID)
+        let scKey = AutoFillInboxSnapshot.signCountKey(cipherID: "cipher-pk-counter", credentialID: credID)
+        #expect(pending.passkeySignCounts[scKey] == 7)
+        #expect(try await fixture.store.pendingOutboxMutations(accountID: fixture.accountID, entityType: .cipher).isEmpty)
         await fixture.cleanup()
     }
 

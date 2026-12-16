@@ -5,7 +5,7 @@ import VaultPrimitives
 import VaultTestSupport
 @testable import VaultAutoFillEngine
 
-@Suite("AutoFillUploadGrantStore, Non-Destructive SE Rotation & ConditionalPasskeyUpgradeTicketStore")
+@Suite("Non-Destructive SE Rotation & ConditionalPasskeyUpgradeTicketStore")
 struct AutoFillControlPlaneTests {
     private func makeBridge(
         itemStore: InMemoryKeychainItemStore = InMemoryKeychainItemStore(),
@@ -16,26 +16,6 @@ struct AutoFillControlPlaneTests {
             itemStore: itemStore,
             secureEnclave: seStore
         )
-    }
-
-    @Test("AutoFillUploadGrantStore publishes short-lived scoped tokens, rejects expired grants, and clears cleanly")
-    func uploadGrantLifecycle() async throws {
-        let store = AutoFillUploadGrantStore(keychain: makeBridge())
-        let now = Date(timeIntervalSince1970: 1_700_000_000)
-
-        #expect(await store.loadValid(accountID: "acct-1", at: now) == nil)
-
-        let grant = AutoFillUploadGrant(
-            apiBaseURL: URL(string: "https://vault.home.lan/api")!,
-            accessToken: "scoped-jwt-123",
-            expiresAt: now.addingTimeInterval(300)
-        )
-        await store.publish(grant, accountID: "acct-1")
-        #expect(await store.loadValid(accountID: "acct-1", at: now) == grant)
-        #expect(await store.loadValid(accountID: "acct-1", at: now.addingTimeInterval(296)) == nil)
-
-        await store.clear(accountID: "acct-1")
-        #expect(await store.loadValid(accountID: "acct-1", at: now) == nil)
     }
 
     @Test("KeychainBridge non-destructively rotates Secure Enclave keys without destroying working enrollment on failure")

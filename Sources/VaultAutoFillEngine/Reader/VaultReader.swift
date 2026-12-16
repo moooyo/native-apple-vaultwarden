@@ -3,14 +3,14 @@ import Foundation
 import VaultPrimitives
 import VaultStorage
 
-/// Hybrid SQLite-backed AutoFill reader & writer designed for the iOS/macOS Credential Provider
-/// Extension memory budget.
+/// Pure zero-network SQLite-backed AutoFill reader & writer designed for the iOS/macOS Credential
+/// Provider Extension memory budget.
 ///
 /// - **Read path**: 100% local SQLite `display_index` (O(1) keyed HMAC token JOINs) + O(1) single-row
 ///   `SELECT enc_json FROM ciphers WHERE cipher_id = ?`. Zero full-vault deserialization.
 /// - **Write path**: Atomically commits optimistic E2EE ciphers + sealed `display_index` +
-///   `outbox_mutations` in one SQLite transaction, attempts an optional bounded direct Vaultwarden
-///   upload when online, and falls back seamlessly to the queued SQLite Outbox when offline.
+///   encrypted `outbox_mutations` in one SQLite transaction, then wakes the host app via Darwin
+///   notification to drain to Vaultwarden. Zero outbound network access inside the extension.
 /// - **Lifecycle**: Explicitly closes the SQLite handle on `lock()` to prevent iOS `0xdead10cc`.
 public actor VaultReader {
     static let maximumSearchLimit = 500
@@ -21,7 +21,6 @@ public actor VaultReader {
     let keyring: VaultKeyring
     private let keychain: KeychainBridge
     let eventStore: AutoFillOutboxEventStore
-    let directUploader: (any AutoFillDirectUploader)?
 
     private var unlockedAccountID: String?
     private var activeDisplayKeys: AutoFillDisplayIndex.DerivedKeys?
@@ -35,14 +34,12 @@ public actor VaultReader {
         store: VaultSQLiteStore,
         keyring: VaultKeyring = VaultKeyring(),
         keychain: KeychainBridge,
-        eventStore: AutoFillOutboxEventStore? = nil,
-        directUploader: (any AutoFillDirectUploader)? = nil
+        eventStore: AutoFillOutboxEventStore? = nil
     ) {
         self.store = store
         self.keyring = keyring
         self.keychain = keychain
         self.eventStore = eventStore ?? AutoFillOutboxEventStore(keychain: keychain, store: store)
-        self.directUploader = directUploader
     }
 
     public var activeAccountID: String? { unlockedAccountID }

@@ -66,15 +66,15 @@ struct OVS1ReaderTests {
         #expect(neverHits.isEmpty)
     }
 
-    @Test("Hybrid AutoFill writes upload directly when online and fall back atomically to SQLite Outbox when offline")
-    func hybridDirectUploadAndOfflineOutboxFallback() async throws {
-        let fixture = try await VaultReaderTestFixture(accountID: "acct-hybrid-write", onlineDirectUpload: true)
+    @Test("Zero-network AutoFill writes commit atomically to local SQLite ciphers, display_index, and encrypted outbox")
+    func zeroNetworkLocalOutboxWrites() async throws {
+        let fixture = try await VaultReaderTestFixture(accountID: "acct-local-write")
         defer { Task { await fixture.cleanup() } }
 
-        _ = try await fixture.reader.unlockWithBiometrics(reason: "Test hybrid writes")
+        _ = try await fixture.reader.unlockWithBiometrics(reason: "Test zero-network local writes")
 
-        // 1. Online passkey registration uploads directly and leaves zero pending Outbox rows
-        let onlinePK = try await fixture.reader.registerPasskey(
+        // 1. Passkey registration stages durably in SQLite ciphers + display_index + outbox_mutations
+        let stagedPK = try await fixture.reader.registerPasskey(
             rpID: "direct.example.com",
             rpName: "Direct RP",
             userName: "alice@direct.example.com",
@@ -82,14 +82,13 @@ struct OVS1ReaderTests {
             userDisplayName: "Alice",
             clientDataHash: Data(repeating: 0x11, count: 32)
         )
-        #expect(fixture.directUploader.createdCount == 1)
-        #expect(try await fixture.store.pendingOutboxCount(accountID: fixture.accountID) == 0)
-        let directID = try #require(CredentialRecordIdentifier.decode(onlinePK.recordIdentifier, expectedAccountID: fixture.accountID))
-        #expect(directID == "srv-1")
-        #expect(try await fixture.store.cipher(accountID: fixture.accountID, id: "srv-1") != nil)
+        #expect(try await fixture.store.pendingOutboxCount(accountID: fixture.accountID) == 1)
+        let stagedID = try #require(CredentialRecordIdentifier.decode(stagedPK.recordIdentifier, expectedAccountID: fixture.accountID))
+        #expect(stagedID.hasPrefix("offline-"))
+        #expect(try await fixture.store.cipher(accountID: fixture.accountID, id: stagedID) != nil)
 
-        // 2. Offline password save commits optimistically to SQLite ciphers + display_index + outbox_mutations
-        fixture.directUploader.isOnline = false
+        // 2. Confirmed password save commits optimistically to SQLite ciphers + display_index + outbox_mutations
+        //    and is immediately fillable before the host app drains.
         let (_, offlineRecID, _) = try await fixture.reader.stageConfirmedPasswordSave(
             sessionID: "sess-off-1",
             targetCipherID: nil,
@@ -98,7 +97,7 @@ struct OVS1ReaderTests {
             username: "bob",
             password: "OfflinePassword!9"
         )
-        #expect(try await fixture.store.pendingOutboxCount(accountID: fixture.accountID) == 1)
+        #expect(try await fixture.store.pendingOutboxCount(accountID: fixture.accountID) == 2)
         let offlineFilled = try await fixture.reader.fillPassword(
             recordIdentifier: offlineRecID,
             serviceIdentifier: "offline.example.com",
@@ -159,13 +158,10 @@ struct OVS1ReaderTests {
         )
         #expect(second.nextSignCount == 7)
 
-        // Optimistic cipher in SQLite already holds counter == "7" AND outbox has pending updates
-        let storedCipher = try #require(try await fixture.store.cipher(accountID: fixture.accountID, id: "cipher-sc-mono"))
-        let detail = try await fixture.keyring.decryptDetail(
-            accountID: fixture.accountID,
-            cipher: storedCipher
-        )
-        #expect(detail.login?.passkeys.first?.counter == "7")
-        #expect(try await fixture.store.pendingOutboxMutations(accountID: fixture.accountID, entityType: .cipher).count == 2)
+        // Lightweight coalesced signCount events advance monotonically to 7 without full-cipher outbox bloat.
+        let pending = try await fixture.eventStore.inspectPendingSnapshot(accountID: fixture.accountID)
+        let scKey = AutoFillInboxSnapshot.signCountKey(cipherID: "cipher-sc-mono", credentialID: credID)
+        #expect(pending.passkeySignCounts[scKey] == 7)
+        #expect(try await fixture.store.pendingOutboxMutations(accountID: fixture.accountID, entityType: .cipher).isEmpty)
     }
 }

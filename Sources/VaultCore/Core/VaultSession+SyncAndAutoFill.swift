@@ -8,8 +8,9 @@ extension VaultSession {
     @discardableResult
     public func sync(forceFullSync: Bool = false) async throws -> SyncOutcome {
         let (account, expectedGen) = try await requireUnlockedAccount()
-        // Drain any offline outbox mutations BEFORE full sync overwrites local rows.
-        _ = try? await drainOutbox()
+        // Drain all AutoFill outbox mutations & staged events BEFORE full sync overwrites local rows,
+        // preserving offline-* -> server ID mappings for any coalesced passkey signCount events.
+        _ = try? await drainAutoFillInbox()
         try requireGeneration(expectedGen, accountID: account.id)
         let client = try await apiClient(for: account)
 

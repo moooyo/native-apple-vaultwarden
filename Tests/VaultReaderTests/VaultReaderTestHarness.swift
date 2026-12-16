@@ -1,86 +1,9 @@
 import CryptoKit
 import Foundation
-import os
 import VaultAutoFillEngine
 import VaultPrimitives
 import VaultStorage
 import VaultTestSupport
-
-/// Controllable in-memory `AutoFillDirectUploader` for verifying hybrid online upload vs offline SQLite Outbox fallback.
-final class MockAutoFillDirectUploader: AutoFillDirectUploader, Sendable {
-    private struct State {
-        var isOnline: Bool = false
-        var createdRequests: [CipherRequest] = []
-        var updatedRequests: [(id: String, request: CipherRequest)] = []
-        var nextServerID: Int = 1
-    }
-
-    private let state = OSAllocatedUnfairLock<State>(initialState: State())
-
-    var isOnline: Bool {
-        get { state.withLock { $0.isOnline } }
-        set { state.withLock { $0.isOnline = newValue } }
-    }
-
-    var createdCount: Int { state.withLock { $0.createdRequests.count } }
-    var updatedCount: Int { state.withLock { $0.updatedRequests.count } }
-
-    func createCipher(_ request: CipherRequest, accountID _: String) async -> CipherResponse? {
-        state.withLock { st in
-            guard st.isOnline else { return nil }
-            st.createdRequests.append(request)
-            let serverID = "srv-\(st.nextServerID)"
-            st.nextServerID += 1
-            let now = Date()
-            return CipherResponse(
-                id: serverID,
-                folderId: request.folderId,
-                type: request.type,
-                name: request.name,
-                notes: request.notes,
-                favorite: request.favorite,
-                reprompt: request.reprompt,
-                login: request.login,
-                card: request.card,
-                identity: request.identity,
-                secureNote: request.secureNote,
-                sshKey: request.sshKey,
-                fields: request.fields,
-                passwordHistory: request.passwordHistory,
-                key: request.key,
-                revisionDate: now,
-                creationDate: now
-            )
-        }
-    }
-
-    func updateCipher(id: String, request: CipherRequest, accountID _: String) async -> CipherResponse? {
-        state.withLock { st in
-            guard st.isOnline else { return nil }
-            st.updatedRequests.append((id, request))
-            let now = Date()
-            return CipherResponse(
-                id: id,
-                folderId: request.folderId,
-                type: request.type,
-                name: request.name,
-                notes: request.notes,
-                favorite: request.favorite,
-                reprompt: request.reprompt,
-                login: request.login,
-                card: request.card,
-                identity: request.identity,
-                secureNote: request.secureNote,
-                sshKey: request.sshKey,
-                fields: request.fields,
-                passwordHistory: request.passwordHistory,
-                key: request.key,
-                revisionDate: now,
-                creationDate: now
-            )
-        }
-    }
-}
 
 /// Mutable SQLite fixture builder populating `ciphers`, `display_index`, `local_state`, and `accounts`.
 actor SQLiteAutoFillFixtureBuilder {
@@ -160,9 +83,9 @@ actor SQLiteAutoFillFixtureBuilder {
     }
 }
 
-/// End-to-end SQLite-backed Hybrid AutoFill test environment wiring real `VaultSQLiteStore`,
+/// End-to-end SQLite-backed zero-network AutoFill test environment wiring real `VaultSQLiteStore`,
 /// `AutoFillDisplayIndex`, real `VaultKeyring`, real `Fido2Authenticator`, in-memory `KeychainBridge`,
-/// `AutoFillOutboxEventStore`, and controllable `MockAutoFillDirectUploader`.
+/// and `AutoFillOutboxEventStore`.
 struct VaultReaderTestFixture {
     let tempDir: URL
     let accountID: String
@@ -174,10 +97,9 @@ struct VaultReaderTestFixture {
     let seStore: InMemorySecureEnclaveKeyStore
     let keychain: KeychainBridge
     let eventStore: AutoFillOutboxEventStore
-    let directUploader: MockAutoFillDirectUploader
     let reader: VaultReader
 
-    init(accountID: String = "acct-autofill-1", onlineDirectUpload: Bool = false) async throws {
+    init(accountID: String = "acct-autofill-1") async throws {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("VaultReaderTests-\(UUID().uuidString.lowercased())", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -204,15 +126,12 @@ struct VaultReaderTestFixture {
         try await keychain.enableBiometricUnlock(userKey: userKey, accountID: accountID)
 
         let eventStore = AutoFillOutboxEventStore(keychain: keychain, store: store)
-        let directUploader = MockAutoFillDirectUploader()
-        directUploader.isOnline = onlineDirectUpload
         let keyring = VaultKeyring()
         let reader = VaultReader(
             store: store,
             keyring: keyring,
             keychain: keychain,
-            eventStore: eventStore,
-            directUploader: directUploader
+            eventStore: eventStore
         )
 
         self.tempDir = dir
@@ -225,7 +144,6 @@ struct VaultReaderTestFixture {
         self.seStore = seStore
         self.keychain = keychain
         self.eventStore = eventStore
-        self.directUploader = directUploader
         self.reader = reader
     }
 

@@ -321,26 +321,20 @@ public struct AccountLocalState: Codable, Sendable, Equatable {
     }
 }
 
-// MARK: - Offline Outbox Queue
+// MARK: - AutoFill Local Encrypted Outbox Queue
 
 public enum OutboxEntityType: String, Codable, Sendable, Equatable, Hashable {
     case cipher
-    case folder
-    case passkeySignCount
-    case credentialUpdate
     case autoFillEvent = "autofill_event"
 }
 
 public enum OutboxOperation: String, Codable, Sendable, Equatable, Hashable {
     case create
     case update
-    case softDelete
-    case permanentDelete
-    case restore
 }
 
-/// Durable encrypted mutation queued atomically in SQLite `outbox_mutations` when offline
-/// or when an AutoFill direct upload falls back to host sync.
+/// Durable encrypted mutation queued atomically in SQLite `outbox_mutations` by the zero-network
+/// AutoFill extension and drained by the host app.
 public struct OutboxMutation: Identifiable, Codable, Sendable, Equatable {
     public var id: String { mutationID }
     public let mutationID: String
