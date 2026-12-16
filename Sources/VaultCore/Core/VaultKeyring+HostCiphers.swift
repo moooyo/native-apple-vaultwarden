@@ -292,7 +292,6 @@ extension VaultKeyring {
         var cardLastFour: String?
         var idEmail: String?
         var idFirst: String?
-        var idMiddle: String?
         var idLast: String?
         var idUser: String?
         var idCompany: String?
@@ -457,7 +456,7 @@ extension VaultKeyring {
                 }
                 if wantSearch { _ = try idField(id.title, index: true) }
                 idFirst = try idField(id.firstName, index: wantSearch)
-                if wantSearch { idMiddle = try idField(id.middleName, index: true) }
+                if wantSearch { _ = try idField(id.middleName, index: true) }
                 idLast = try idField(id.lastName, index: wantSearch)
                 idUser = try idField(id.username, index: wantSearch)
                 if wantSearch || wantAutoFill { idCompany = try idField(id.company, index: wantSearch) }
