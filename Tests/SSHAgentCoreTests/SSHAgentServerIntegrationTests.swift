@@ -255,14 +255,28 @@ struct SSHAgentServerIntegrationTests {
         try await ctx.insertSSHKey(id: "k-trashed", name: "Trashed", fixture: trashed, deletedDate: Date())
         try await ctx.insertSSHKey(id: "k-archived", name: "Archived", fixture: archived, archivedDate: Date())
 
-        let keyring = ctx.keyring
-        let userKey = ctx.userKey
-        let accountID = ctx.accountID
-        let prompter = MockPrompter(decision: .approved(duration: .untilLock)) { req in
-            if req.isVaultLocked {
-                _ = try? await keyring.unlock(accountID: accountID, userKey: userKey)
+        final class EphemeralLockedPrompter: SSHApprovalPrompter, @unchecked Sendable {
+            private let userKey: SymmetricCryptoKey
+            private let recorded = OSAllocatedUnfairLock<[SSHApprovalRequest]>(initialState: [])
+
+            init(userKey: SymmetricCryptoKey) {
+                self.userKey = userKey
+            }
+
+            var recordedRequests: [SSHApprovalRequest] {
+                recorded.withLock { $0 }
+            }
+
+            func requestApproval(_ request: SSHApprovalRequest) async -> SSHApprovalDecision {
+                recorded.withLock { $0.append(request) }
+                if request.isVaultLocked,
+                   let cloned = try? SymmetricCryptoKey(combined: try userKey.withLiveCombinedBytes { Data($0) }) {
+                    return .approvedWithEphemeralKey(cloned)
+                }
+                return .approved(duration: .untilLock)
             }
         }
+        let prompter = EphemeralLockedPrompter(userKey: ctx.userKey)
         let server = SSHAgentServer(
             configuration: SSHAgentConfiguration(socketPath: ctx.socketPath),
             fileStore: ctx.fileStore,
@@ -464,26 +478,23 @@ struct SSHAgentServerIntegrationTests {
         await ctx.keyring.lockAll()
         #expect(await ctx.keyring.isUnlocked(accountID: ctx.accountID) == false)
 
-        // 1. Late-unlocking prompter after approvalTimeout MUST still trigger synchronous relock on `.failure`.
-        let relockCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+        // 1. Locked-vault signing refuses non-ephemeral approvals and NEVER forcibly locks a
+        //    shared keyring that the user manually unlocked while the prompt was open (B4 regression).
         let keyring = ctx.keyring
         let userKey = ctx.userKey
         let accountID = ctx.accountID
-        let lateUnlockPrompter = MockPrompter(decision: .approved(duration: .once)) { _ in
-            // Sleep past the 120ms deadline using non-cancellable delay, then unlock shared keyring.
-            usleep(220_000)
+        let concurrentUnlockPrompter = MockPrompter(decision: .approved(duration: .once)) { _ in
+            // Simulate user manually unlocking the host app while the SSH prompt is pending,
+            // then timing out past the 120ms deadline.
             _ = try? await keyring.unlock(accountID: accountID, userKey: userKey)
+            try? await Task.sleep(for: .milliseconds(220))
         }
         let server1 = SSHAgentServer(
             configuration: SSHAgentConfiguration(socketPath: ctx.socketPath, approvalTimeout: .milliseconds(120)),
             fileStore: ctx.fileStore,
             keyring: ctx.keyring,
-            prompter: lateUnlockPrompter,
-            approvalPolicy: .askEveryTime,
-            ephemeralRelockHandler: { acct in
-                relockCount.withLock { $0 += 1 }
-                await keyring.lock(accountID: acct)
-            }
+            prompter: concurrentUnlockPrompter,
+            approvalPolicy: .askEveryTime
         )
         try await server1.start()
         let client1 = try POSIXAgentClient(socketPath: ctx.socketPath)
@@ -492,8 +503,9 @@ struct SSHAgentServerIntegrationTests {
         await server1.stop()
 
         #expect(resp1 == .failure)
-        #expect(relockCount.withLock { $0 } == 1)
-        #expect(await ctx.keyring.isUnlocked(accountID: ctx.accountID) == false)
+        // User's manually unlocked GUI session MUST remain unlocked instead of being clobbered.
+        #expect(await ctx.keyring.isUnlocked(accountID: ctx.accountID) == true)
+        await ctx.keyring.lockAll()
 
         // 2. `.approvedWithEphemeralKey` signs validly while NEVER unlocking shared keyring, and erases ephemeral key.
         let clonedKey1 = try SymmetricCryptoKey(combined: try ctx.userKey.withLiveCombinedBytes { Data($0) })

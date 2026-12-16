@@ -242,10 +242,7 @@ public actor VaultSession {
         let updatedPolicy = try await updatePolicy(CorePolicyPatch(sshAgentEnabled: enabled))
         let status = try await sshController.applyEnabled(
             enabled,
-            approvalPolicy: updatedPolicy.sshApprovalPolicy,
-            onEphemeralRelock: { [weak self] _ in
-                await self?.lockAll()
-            }
+            approvalPolicy: updatedPolicy.sshApprovalPolicy
         )
         emit(.sshAgentChanged(status))
         return status
@@ -262,10 +259,7 @@ public actor VaultSession {
         guard currentPolicy.sshAgentEnabled else { return }
         if let status = try? await sshController.applyEnabled(
             true,
-            approvalPolicy: currentPolicy.sshApprovalPolicy,
-            onEphemeralRelock: { [weak self] _ in
-                await self?.lockAll()
-            }
+            approvalPolicy: currentPolicy.sshApprovalPolicy
         ) {
             emit(.sshAgentChanged(status))
         }

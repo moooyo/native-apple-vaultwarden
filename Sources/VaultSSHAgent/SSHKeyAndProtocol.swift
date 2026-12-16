@@ -45,7 +45,7 @@ public enum SSHAgentError: Error, Sendable, Equatable, LocalizedError {
 // MARK: - RFC 4251 Wire Codec
 
 public struct SSHWireReader {
-    private let bytes: [UInt8]
+    private var bytes: [UInt8]
     private var offset: Int = 0
 
     public init(data: Data) {
@@ -54,6 +54,12 @@ public struct SSHWireReader {
 
     public init(bytes: [UInt8]) {
         self.bytes = bytes
+    }
+
+    /// Wipes the internal byte copy in place via `memset_s` (required when parsing private keys).
+    public mutating func erase() {
+        bytes.withUnsafeMutableBytes(SecureBytes.erase)
+        offset = bytes.count
     }
 
     public var remainingCount: Int { bytes.count - offset }
@@ -267,13 +273,78 @@ public struct SSHSigningKey: ~Copyable, @unchecked Sendable {
         }
         var raw = try SSHKeyEncoding.extractPEMBlock(privateKeyPEM, expectedLabel: "OPENSSH PRIVATE KEY")
         defer { raw.withUnsafeMutableBytes(SecureBytes.erase) }
+        return try parseDecodedOpenSSHKey(&raw)
+    }
 
+    /// Parses an OpenSSH private key directly from UTF-8 PEM bytes in a `SecretBox` without
+    /// ever allocating an immutable, unerasable Swift `String`.
+    public static func parse(privateKeyPEMBytes: SecretBox) throws -> SSHSigningKey {
+        var raw = try privateKeyPEMBytes.withLiveBytes { buf -> Data in
+            try Self.extractPEMBlockFromUTF8Bytes(buf, expectedLabel: "OPENSSH PRIVATE KEY")
+        }
+        defer { raw.withUnsafeMutableBytes(SecureBytes.erase) }
+        return try parseDecodedOpenSSHKey(&raw)
+    }
+
+    private static func extractPEMBlockFromUTF8Bytes(
+        _ utf8: UnsafeRawBufferPointer,
+        expectedLabel: String
+    ) throws -> Data {
+        let encryptedMarker = Array("BEGIN ENCRYPTED PRIVATE KEY".utf8)
+        let beginMarker = Array("-----BEGIN \(expectedLabel)-----".utf8)
+        let endMarker = Array("-----END \(expectedLabel)-----".utf8)
+
+        var bytes = Array(utf8)
+        defer { bytes.withUnsafeMutableBytes(SecureBytes.erase) }
+
+        if Self.firstIndex(of: encryptedMarker, in: bytes, from: 0) != nil {
+            throw SSHAgentError.encryptedPrivateKeyNotSupported
+        }
+        guard let beginIdx = Self.firstIndex(of: beginMarker, in: bytes, from: 0) else {
+            throw SSHAgentError.unsupportedKeyFormat("Expected -----BEGIN \(expectedLabel)-----")
+        }
+        let bodyStart = beginIdx + beginMarker.count
+        guard let endIdx = Self.firstIndex(of: endMarker, in: bytes, from: bodyStart) else {
+            throw SSHAgentError.unsupportedKeyFormat("Expected -----END \(expectedLabel)-----")
+        }
+
+        var b64: [UInt8] = []
+        b64.reserveCapacity(endIdx - bodyStart)
+        defer { b64.withUnsafeMutableBytes(SecureBytes.erase) }
+        for idx in bodyStart..<endIdx {
+            let b = bytes[idx]
+            if b != 0x20 && b != 0x09 && b != 0x0A && b != 0x0D {
+                b64.append(b)
+            }
+        }
+        guard !b64.isEmpty, let decoded = Base64Codec.decodeStandard(b64.span) else {
+            throw SSHAgentError.malformedKey("Invalid base64 in PEM body")
+        }
+        return decoded
+    }
+
+    private static func firstIndex(of needle: [UInt8], in haystack: [UInt8], from start: Int) -> Int? {
+        guard !needle.isEmpty, start + needle.count <= haystack.count else { return nil }
+        let limit = haystack.count - needle.count
+        for i in start...limit {
+            var matched = true
+            for j in 0..<needle.count where haystack[i + j] != needle[j] {
+                matched = false
+                break
+            }
+            if matched { return i }
+        }
+        return nil
+    }
+
+    private static func parseDecodedOpenSSHKey(_ raw: inout Data) throws -> SSHSigningKey {
         let magic = Data("openssh-key-v1\0".utf8)
         guard raw.starts(with: magic) else {
             throw SSHAgentError.malformedKey("Missing openssh-key-v1 magic header")
         }
 
         var reader = SSHWireReader(data: raw.dropFirst(magic.count))
+        defer { reader.erase() }
         let cipherName = try reader.readString()
         let kdfName = try reader.readString()
         _ = try reader.readLengthPrefixedData() // kdfOptions
@@ -291,6 +362,7 @@ public struct SSHSigningKey: ~Copyable, @unchecked Sendable {
         defer { privBlock.withUnsafeMutableBytes(SecureBytes.erase) }
 
         var priv = SSHWireReader(data: privBlock)
+        defer { priv.erase() }
         let check1 = try priv.readUInt32()
         let check2 = try priv.readUInt32()
         guard check1 == check2 else {
@@ -309,7 +381,8 @@ public struct SSHSigningKey: ~Copyable, @unchecked Sendable {
             guard pk.count == 32, sk.count == 64 else {
                 throw SSHAgentError.malformedKey("Invalid Ed25519 key lengths")
             }
-            let seed = Data(sk.prefix(32))
+            var seed = Data(sk.prefix(32))
+            defer { seed.withUnsafeMutableBytes(SecureBytes.erase) }
             let skPub = Data(sk.suffix(32))
             let key = try Curve25519.Signing.PrivateKey(rawRepresentation: seed)
             let pubMatches = pk.withUnsafeBytes { pkBuf in
@@ -446,16 +519,6 @@ public struct SSHSigningKey: ~Copyable, @unchecked Sendable {
             storage: storage,
             publicKey: SSHPublicKey(keyType: keyType, wireBlob: derivedPubBlob, comment: comment)
         )
-    }
-
-    /// Parses an OpenSSH private key from a `SecretBox` UTF-8 PEM buffer.
-    public static func parse(privateKeyPEMBytes: borrowing SecretBox) throws -> SSHSigningKey {
-        var utf8 = privateKeyPEMBytes.withUnsafeBytes { Data($0) }
-        defer { utf8.withUnsafeMutableBytes(SecureBytes.erase) }
-        guard let pem = String(data: utf8, encoding: .utf8) else {
-            throw SSHAgentError.malformedKey("Invalid UTF-8 in private key")
-        }
-        return try parse(privateKeyPEM: pem)
     }
 
     /// Signs `payload` and returns an RFC 4253 / RFC 8332 OpenSSH wire-encoded signature blob.
@@ -639,73 +702,77 @@ public struct SSHSigningKey: ~Copyable, @unchecked Sendable {
         derSequence([derUnsignedInteger(n), derUnsignedInteger(e)])
     }
 
+    /// Constant-time fixed-width `value - 1` for unsigned big-endian integers, erasing scratch bytes.
     private static func bigIntSubtractOne(_ value: Data) -> Data {
         var bytes = Array(value)
-        var i = bytes.count - 1
-        while i >= 0 {
-            if bytes[i] > 0 {
-                bytes[i] &-= 1
-                break
-            } else {
-                bytes[i] = 0xFF
-                i -= 1
-            }
-        }
-        while bytes.first == 0 && bytes.count > 1 {
-            bytes.removeFirst()
+        defer { bytes.withUnsafeMutableBytes(SecureBytes.erase) }
+        guard !bytes.isEmpty else { return Data([0]) }
+
+        var borrow: UInt16 = 1
+        for i in stride(from: bytes.count - 1, through: 0, by: -1) {
+            let diff = Int16(bytes[i]) - Int16(borrow)
+            let underflow: UInt8 = diff < 0 ? 1 : 0
+            bytes[i] = UInt8(truncatingIfNeeded: diff)
+            borrow = UInt16(underflow)
         }
         return Data(bytes)
     }
 
-    /// Computes `dividend mod divisor` for arbitrary-size unsigned big-endian integers.
+    /// Constant-time fixed-width `dividend mod divisor` for unsigned big-endian integers.
+    ///
+    /// Executes identical memory accesses and arithmetic for every bit of `dividend` (no data-dependent
+    /// branches, array inserts, or shifts) and wipes all temporary secret buffers before returning.
     private static func bigIntMod(dividend: Data, divisor: Data) -> Data {
         var mod = Array(divisor)
+        defer { mod.withUnsafeMutableBytes(SecureBytes.erase) }
         while mod.first == 0 && mod.count > 1 { mod.removeFirst() }
         guard !(mod.count == 1 && mod[0] == 0) else { return Data([0]) }
 
-        var rem: [UInt8] = [0]
+        let width = mod.count + 1
+        var alignedMod = [UInt8](repeating: 0, count: width)
+        defer { alignedMod.withUnsafeMutableBytes(SecureBytes.erase) }
+        for i in 0..<mod.count {
+            alignedMod[i + 1] = mod[i]
+        }
+
+        var rem = [UInt8](repeating: 0, count: width)
+        var candidate = [UInt8](repeating: 0, count: width)
+        defer {
+            rem.withUnsafeMutableBytes(SecureBytes.erase)
+            candidate.withUnsafeMutableBytes(SecureBytes.erase)
+        }
+
         for byte in dividend {
             for bit in (0..<8).reversed() {
-                // rem = (rem << 1) | bit
+                // Fixed-width shift left: rem = (rem << 1) | nextBit
                 var carry: UInt8 = (byte >> bit) & 1
-                for idx in stride(from: rem.count - 1, through: 0, by: -1) {
+                for idx in stride(from: width - 1, through: 0, by: -1) {
                     let nextCarry = (rem[idx] & 0x80) >> 7
                     rem[idx] = (rem[idx] << 1) | carry
                     carry = nextCarry
                 }
-                if carry != 0 {
-                    rem.insert(carry, at: 0)
-                }
-                while rem.first == 0 && rem.count > 1 { rem.removeFirst() }
 
-                // if rem >= mod: rem -= mod
-                if bigIntCompare(rem, mod) >= 0 {
-                    var borrow: Int = 0
-                    let offset = rem.count - mod.count
-                    for idx in stride(from: rem.count - 1, through: 0, by: -1) {
-                        let mByte = idx >= offset ? Int(mod[idx - offset]) : 0
-                        var diff = Int(rem[idx]) - mByte - borrow
-                        if diff < 0 {
-                            diff += 256
-                            borrow = 1
-                        } else {
-                            borrow = 0
-                        }
-                        rem[idx] = UInt8(diff)
-                    }
-                    while rem.first == 0 && rem.count > 1 { rem.removeFirst() }
+                // Fixed-width trial subtraction: candidate = rem - alignedMod
+                var borrow: UInt8 = 0
+                for idx in stride(from: width - 1, through: 0, by: -1) {
+                    let lhs = Int16(rem[idx])
+                    let rhs = Int16(alignedMod[idx]) + Int16(borrow)
+                    let diff = lhs - rhs
+                    candidate[idx] = UInt8(truncatingIfNeeded: diff)
+                    borrow = diff < 0 ? 1 : 0
+                }
+
+                // Branchless select: keep `rem` when borrow == 1 (mask 0xFF), take `candidate` when borrow == 0 (mask 0x00).
+                let keepRemMask: UInt8 = 0 &- borrow
+                let takeCandMask: UInt8 = ~keepRemMask
+                for idx in 0..<width {
+                    rem[idx] = (rem[idx] & keepRemMask) | (candidate[idx] & takeCandMask)
                 }
             }
         }
-        return Data(rem)
-    }
 
-    private static func bigIntCompare(_ a: [UInt8], _ b: [UInt8]) -> Int {
-        if a.count != b.count { return a.count < b.count ? -1 : 1 }
-        for i in 0..<a.count where a[i] != b[i] {
-            return a[i] < b[i] ? -1 : 1
-        }
-        return 0
+        // Return fixed-width `mod.count` bytes (the top overflow byte is guaranteed 0).
+        return Data(rem.dropFirst())
     }
 
     private static func encodeECDSASig(_ raw: Data, half: Int) -> Data {
@@ -899,13 +966,20 @@ public struct SSHSignContext: Sendable, Equatable, Hashable {
             if method == "publickey-hostbound-v00@openssh.com",
                let hostKeyBlob = try? r.readLengthPrefixedData(maxLength: 16 * 1024),
                !hostKeyBlob.isEmpty {
-                hostFP = SSHPublicKey(keyType: "", wireBlob: hostKeyBlob).sha256Fingerprint
+                let candidateFP = SSHPublicKey(keyType: "", wireBlob: hostKeyBlob).sha256Fingerprint
+                // Only trust an embedded hostKeyBlob when no session-bind exists yet OR it matches
+                // a cryptographically verified session binding for this connection.
+                if sessionBindings.isEmpty || sessionBindings.contains(where: { $0.hostKeyFingerprint == candidateFP }) {
+                    hostFP = candidateFP
+                }
             }
-            return SSHSignContext(
-                purpose: .sshUserAuth(username: username, service: service),
-                hostKeyFingerprint: hostFP,
-                isForwarded: anyForwarded
-            )
+            if r.isAtEnd {
+                return SSHSignContext(
+                    purpose: .sshUserAuth(username: username, service: service),
+                    hostKeyFingerprint: hostFP,
+                    isForwarded: anyForwarded
+                )
+            }
         }
 
         return SSHSignContext(

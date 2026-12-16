@@ -43,18 +43,5 @@
 	<string>$(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)</string>
 	<key>OpenVaultKeychainService</key>
 	<string>$(OPENVAULT_BUNDLE_ID)</string>
-	<key>CFBundleURLTypes</key>
-	<array>
-		<dict>
-			<key>CFBundleTypeRole</key>
-			<string>Viewer</string>
-			<key>CFBundleURLName</key>
-			<string>$(PRODUCT_BUNDLE_IDENTIFIER).url</string>
-			<key>CFBundleURLSchemes</key>
-			<array>
-				<string>openvault</string>
-			</array>
-		</dict>
-	</array>
 </dict>
 </plist>
