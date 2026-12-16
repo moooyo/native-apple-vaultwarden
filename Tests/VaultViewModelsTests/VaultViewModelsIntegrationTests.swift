@@ -281,7 +281,10 @@ struct VaultViewModelsIntegrationTests {
         #expect(!generatorVM.generatedValue.isEmpty)
 
         let clockState = OSAllocatedUnfairLock<ContinuousClock.Instant>(initialState: .now)
-        let settingsVM = SettingsViewModel(store: store, preferences: InMemoryPreferencesStore())
+        let suite = "dev.moooyo.openvault.vm-test.\(UUID().uuidString)"
+        let testDefaults = UserDefaults(suiteName: suite)!
+        defer { testDefaults.removePersistentDomain(forName: suite) }
+        let settingsVM = SettingsViewModel(store: store, preferences: testDefaults)
         settingsVM.autoLockPolicy = .minutes(5)
 
         let timeout = SessionTimeoutCoordinator(
@@ -317,9 +320,8 @@ struct VaultViewModelsIntegrationTests {
         let suiteName = "dev.moooyo.openvault.test.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
-        let preferences = UserDefaultsPreferencesStore(defaults: defaults)
 
-        let settingsVM = SettingsViewModel(store: store, preferences: preferences)
+        let settingsVM = SettingsViewModel(store: store, preferences: defaults)
         // Initial publish sets default AutoFill provider policy & clipboard timeout
         #expect(OpenVaultConstants.Preference.shouldCopyCodeAfterFill(in: defaults) == true)
         #expect(OpenVaultConstants.Preference.isConditionalPasskeyUpgradeEnabled(in: defaults) == true)
@@ -336,7 +338,7 @@ struct VaultViewModelsIntegrationTests {
         // Non-minute AutoLockPolicy persists losslessly through CorePolicySnapshot
         for preset in [AutoLockPolicy.immediately, .onSleep, .onScreenLock, .onSystemIdle(15), .onRestart, .never] {
             _ = try await harness.session.updatePolicy(CorePolicyPatch(autoLockPolicy: preset))
-            let reloaded = SettingsViewModel(store: store, preferences: preferences)
+            let reloaded = SettingsViewModel(store: store, preferences: defaults)
             await reloaded.loadFromCore()
             #expect(reloaded.autoLockPolicy == preset)
         }
@@ -344,9 +346,9 @@ struct VaultViewModelsIntegrationTests {
         // Custom Identity / API URL persisted in Settings is resolved by LoginViewModel
         settingsVM.customIdentityURL = "https://id.example.com"
         settingsVM.customAPIURL = "https://api.example.com"
-        let loginVM = LoginViewModel(session: harness.session, preferences: preferences)
-        #expect(loginVM.homelab.resolvedIdentityURL(fallbackPreferences: preferences) == "https://id.example.com")
-        #expect(loginVM.homelab.resolvedAPIURL(fallbackPreferences: preferences) == "https://api.example.com")
+        let loginVM = LoginViewModel(session: harness.session, preferences: defaults)
+        #expect(loginVM.homelab.resolvedIdentityURL(fallbackPreferences: defaults) == "https://id.example.com")
+        #expect(loginVM.homelab.resolvedAPIURL(fallbackPreferences: defaults) == "https://api.example.com")
 
         // SessionTimeoutCoordinator honors .onScreenLock and .onSystemIdle
         settingsVM.lockOnSleepOrScreenLock = false

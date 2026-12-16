@@ -8,47 +8,6 @@ import Testing
 
 @Suite("VaultDesignSystem")
 struct VaultDesignSystemTests {
-    // MARK: - GlassResolution
-
-    @Test("GlassResolution covers all accessibility flag combinations")
-    func glassResolutionCombinations() {
-        let standard = GlassResolution.resolve(reduceTransparency: false, increasedContrast: false)
-        #expect(standard == .glass)
-        #expect(standard.isTranslucent)
-        #expect(!standard.requiresContrastBorder)
-
-        let reducedTransparency = GlassResolution.resolve(reduceTransparency: true, increasedContrast: false)
-        #expect(reducedTransparency == .opaqueMaterial)
-        #expect(!reducedTransparency.isTranslucent)
-        #expect(!reducedTransparency.requiresContrastBorder)
-
-        let increasedContrast = GlassResolution.resolve(reduceTransparency: false, increasedContrast: true)
-        #expect(increasedContrast == .highContrastOpaque)
-        #expect(!increasedContrast.isTranslucent)
-        #expect(increasedContrast.requiresContrastBorder)
-
-        let bothEnabled = GlassResolution.resolve(reduceTransparency: true, increasedContrast: true)
-        #expect(bothEnabled == .highContrastOpaque)
-        #expect(!bothEnabled.isTranslucent)
-        #expect(bothEnabled.requiresContrastBorder)
-    }
-
-    @Test("GlassResolution bridges ColorSchemeContrast accurately")
-    func glassResolutionColorSchemeContrastBridge() {
-        #expect(
-            GlassResolution.resolve(reduceTransparency: false, colorSchemeContrast: .standard) == .glass
-        )
-        #expect(
-            GlassResolution.resolve(reduceTransparency: true, colorSchemeContrast: .standard) == .opaqueMaterial
-        )
-        #expect(
-            GlassResolution.resolve(reduceTransparency: false, colorSchemeContrast: .increased) == .highContrastOpaque
-        )
-        #expect(
-            GlassResolution.resolve(reduceTransparency: true, colorSchemeContrast: .increased) == .highContrastOpaque
-        )
-    }
-
     // MARK: - OTPRingMath
 
     @Test("OTPRingMath fraction clamps boundaries and handles invalid periods")

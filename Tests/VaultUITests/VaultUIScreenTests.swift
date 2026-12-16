@@ -40,7 +40,10 @@ struct VaultUIScreenTests {
 
         let session = try makeSession(rootDir: root)
         let store = VaultStore(session: session)
-        let settingsVM = SettingsViewModel(store: store, preferences: InMemoryPreferencesStore())
+        let suiteName = "dev.moooyo.openvault.ui-test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settingsVM = SettingsViewModel(store: store, preferences: defaults)
         let syncVM = SyncStatusViewModel(store: store)
         let codesVM = CodesViewModel(store: store)
         let generatorVM = GeneratorViewModel(session: session)

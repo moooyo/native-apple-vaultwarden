@@ -567,13 +567,36 @@ public struct FadingLongSecretText: View {
 
 /// Lightweight frosted backdrop rendered behind the macOS lock screen (never renders real vault items).
 public struct VaultSkeletonBackdrop: View {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
+
     public init() {}
 
     public var body: some View {
-        Rectangle()
-            .fill(VaultTokens.Colors.groupedBackground)
-            .overlay(.ultraThinMaterial)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
+        let opaque = reduceTransparency || contrast == .increased
+        #if os(macOS)
+        let baseColor = Color(nsColor: .windowBackgroundColor)
+        #else
+        let baseColor = VaultTokens.Colors.groupedBackground
+        #endif
+        ZStack {
+            if opaque {
+                baseColor
+                    .ignoresSafeArea()
+            } else {
+                Rectangle()
+                    .fill(VaultTokens.Colors.groupedBackground)
+                    .overlay(.ultraThinMaterial)
+                    .blur(radius: 12)
+                    .scaleEffect(reduceMotion ? 1.0 : 1.015)
+
+                baseColor
+                    .opacity(0.46)
+                    .ignoresSafeArea()
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }

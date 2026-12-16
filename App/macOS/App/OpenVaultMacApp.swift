@@ -324,29 +324,9 @@ private struct MacRootSceneView: View {
                 .transition(.opacity)
 
             case .locked(let account):
-                // Full-bleed frosted skeleton stays stationary while only the foreground lock controls
-                // scale down (0.96) and fade on unlock (§3.5). Under Reduce Transparency, render an
-                // opaque window backdrop instead of a translucent blur scrim.
-                let useOpaqueBackdrop = !GlassResolution.resolve(
-                    reduceTransparency: reduceTransparency,
-                    colorSchemeContrast: colorSchemeContrast
-                ).isTranslucent
-                ZStack {
-                    if useOpaqueBackdrop {
-                        Color(nsColor: .windowBackgroundColor)
-                            .ignoresSafeArea()
-                    } else {
-                        VaultSkeletonBackdrop()
-                            .blur(radius: 12)
-                            .scaleEffect(reduceMotion ? 1.0 : 1.015)
-
-                        Color(nsColor: .windowBackgroundColor)
-                            .opacity(0.46)
-                            .ignoresSafeArea()
-                    }
-                }
-                .zIndex(1)
-                .transition(.opacity)
+                VaultSkeletonBackdrop()
+                    .zIndex(1)
+                    .transition(.opacity)
 
                 UnlockScreen(
                     viewModel: appState.unlockViewModel(for: account),
@@ -381,25 +361,8 @@ private struct MacRootSceneView: View {
                     .accessibilityHidden(isFrostingForLock)
 
                     if isFrostingForLock {
-                        // Swap to pure-shape frosted skeleton within 0.16s so cleared empty lists
-                        // are never visible during the lock transition (§3.5).
-                        let useOpaqueLockFrost = !GlassResolution.resolve(
-                            reduceTransparency: reduceTransparency,
-                            colorSchemeContrast: colorSchemeContrast
-                        ).isTranslucent
-                        ZStack {
-                            if useOpaqueLockFrost {
-                                Color(nsColor: .windowBackgroundColor)
-                                    .ignoresSafeArea()
-                            } else {
-                                VaultSkeletonBackdrop()
-                                    .blur(radius: 12)
-                                Color(nsColor: .windowBackgroundColor)
-                                    .opacity(0.46)
-                                    .ignoresSafeArea()
-                            }
-                        }
-                        .transition(.opacity)
+                        VaultSkeletonBackdrop()
+                            .transition(.opacity)
                     }
                 }
                 .zIndex(1)

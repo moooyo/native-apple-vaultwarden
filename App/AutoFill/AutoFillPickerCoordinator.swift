@@ -364,58 +364,28 @@ final class AutoFillPickerCoordinator {
 /// Hosts `AutoFillPickerView` and surfaces an interactive "Unlock Again" retry bar when
 /// biometric unlock fails or is canceled in picker mode so the user is never stranded.
 struct AutoFillPickerContainerView: View {
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorSchemeContrast) private var contrast
-
     let picker: AutoFillPickerView
     let onRetryUnlock: (() -> Void)?
 
     var body: some View {
-        let glassStyle = GlassResolution.resolve(
-            reduceTransparency: reduceTransparency,
-            colorSchemeContrast: contrast
-        )
-
         picker
             #if os(macOS)
             .macScreenCaptureProtected()
             #endif
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if let onRetryUnlock {
-                    Group {
-                        if glassStyle == .glass {
-                            Button(action: onRetryUnlock) {
-                                Label(
-                                    String(localized: "Unlock Again"),
-                                    systemImage: "lock.open.fill"
-                                )
-                                .font(.body.weight(.semibold))
-                                .frame(maxWidth: .infinity)
-                                .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 12)
-                            }
-                            .buttonStyle(.glassProminent)
-                            .controlSize(.large)
-                            .buttonBorderShape(.capsule)
-                            .accessibilityIdentifier("autofill-unlock-again-button")
-                        } else {
-                            ProminentActionButton(
-                                title: String(localized: "Unlock Again"),
-                                systemImage: "lock.open.fill",
-                                action: onRetryUnlock
-                            )
-                            .accessibilityIdentifier("autofill-unlock-again-button")
-                            .padding(.horizontal, VaultTokens.Spacing.lg)
-                            .padding(.vertical, VaultTokens.Spacing.md)
-                            .background(VaultTokens.Colors.groupedBackground)
-                            .overlay(alignment: .top) {
-                                Rectangle()
-                                    .fill(contrast == .increased ? VaultTokens.Colors.highContrastBorder : VaultTokens.Colors.separator)
-                                    .frame(height: contrast == .increased ? 1 : 0.5)
-                            }
-                        }
+                    Button(action: onRetryUnlock) {
+                        Label(String(localized: "Unlock Again"), systemImage: "lock.open.fill")
+                            .font(.body.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 12)
                     }
-                    .padding(.horizontal, glassStyle == .glass ? VaultTokens.Spacing.lg : 0)
-                    .padding(.vertical, glassStyle == .glass ? VaultTokens.Spacing.md : 0)
+                    .buttonStyle(.glassProminent)
+                    .controlSize(.large)
+                    .buttonBorderShape(.capsule)
+                    .accessibilityIdentifier("autofill-unlock-again-button")
+                    .padding(.horizontal, VaultTokens.Spacing.lg)
+                    .padding(.vertical, VaultTokens.Spacing.md)
                 }
             }
     }

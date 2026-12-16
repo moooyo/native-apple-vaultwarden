@@ -136,7 +136,7 @@ public final class SettingsViewModel {
         }
     }
 
-    // Device-local UI preferences persisted via `PreferencesStoring`.
+    // Device-local UI preferences persisted via `UserDefaults`.
     public var timeoutAction: TimeoutAction {
         didSet {
             if oldValue != timeoutAction {
@@ -230,12 +230,12 @@ public final class SettingsViewModel {
     public private(set) var isUpdatingSSHAgent: Bool = false
     public var errorMessage: String?
 
-    @ObservationIgnored private let preferences: any PreferencesStoring
+    @ObservationIgnored private let preferences: UserDefaults
     @ObservationIgnored private var providerPolicyRevision: UInt64 = 0
 
     public init(
         store: VaultStore,
-        preferences: any PreferencesStoring = UserDefaultsPreferencesStore()
+        preferences: UserDefaults = OpenVaultConstants.Preference.defaults
     ) {
         self.store = store
         self.preferences = preferences
