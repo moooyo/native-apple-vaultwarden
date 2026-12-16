@@ -16,7 +16,7 @@ public enum HostContainerBootstrap {
         public let sharedGroupSubdirectory: String?
         public let failWhenConfiguredAppGroupUnavailable: Bool
         public let sshAgentSocketPath: String
-        public let sshApprovalPrompter: any SSHApprovalPrompter
+        public let sshAgentFactory: (@Sendable (VaultFileStore, VaultKeyring) -> any SSHAgentManaging)?
 
         public init(
             deviceIdentifierDefaultsKey: String,
@@ -26,7 +26,7 @@ public enum HostContainerBootstrap {
             sharedGroupSubdirectory: String? = nil,
             failWhenConfiguredAppGroupUnavailable: Bool = false,
             sshAgentSocketPath: String = VaultSessionConfiguration.defaultSSHAgentSocketPath(),
-            sshApprovalPrompter: any SSHApprovalPrompter = DenyAllSSHApprovalPrompter()
+            sshAgentFactory: (@Sendable (VaultFileStore, VaultKeyring) -> any SSHAgentManaging)? = nil
         ) {
             self.deviceIdentifierDefaultsKey = deviceIdentifierDefaultsKey
             self.deviceType = deviceType
@@ -35,7 +35,7 @@ public enum HostContainerBootstrap {
             self.sharedGroupSubdirectory = sharedGroupSubdirectory
             self.failWhenConfiguredAppGroupUnavailable = failWhenConfiguredAppGroupUnavailable
             self.sshAgentSocketPath = sshAgentSocketPath
-            self.sshApprovalPrompter = sshApprovalPrompter
+            self.sshAgentFactory = sshAgentFactory
         }
     }
 
@@ -83,6 +83,8 @@ public enum HostContainerBootstrap {
             sshAgentSocketPath: options.sshAgentSocketPath
         )
 
+        let sshAgentManager: any SSHAgentManaging = options.sshAgentFactory?(fileStore, keyring) ?? NoopSSHAgentManager()
+
         let session = VaultSession(
             fileStore: fileStore,
             keyring: keyring,
@@ -92,7 +94,7 @@ public enum HostContainerBootstrap {
             snapshotStore: snapshotStore,
             eventInbox: eventInbox,
             identityPublisher: identityPublisher,
-            sshApprovalPrompter: options.sshApprovalPrompter,
+            sshAgentManager: sshAgentManager,
             configuration: configuration
         )
 

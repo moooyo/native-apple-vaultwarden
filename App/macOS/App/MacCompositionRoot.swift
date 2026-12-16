@@ -3,6 +3,7 @@ import OSLog
 import VaultAutoFillEngine
 import VaultCore
 import VaultPrimitives
+import VaultSSHAgent
 
 /// In-process macOS composition root bootstrapping `VaultSession` directly inside `OpenVault.app`.
 final class MacCompositionRoot: Sendable {
@@ -28,7 +29,7 @@ final class MacCompositionRoot: Sendable {
 
     static func bootstrap(sshPrompter: MacInProcessSSHPrompter) async throws -> MacCompositionRoot {
         HostContainerBootstrap.cleanupTemporaryStagingDirectories()
-        let sshSocketURL = resolveSandboxSSHSocketURL()
+        let sshSocketPath = VaultSessionConfiguration.defaultSSHAgentSocketPath()
         let result = try await HostContainerBootstrap.bootstrap(
             HostContainerBootstrap.Options(
                 deviceIdentifierDefaultsKey: deviceIdentifierKey,
@@ -37,8 +38,15 @@ final class MacCompositionRoot: Sendable {
                 appGroupID: OpenVaultConstants.configuredAppGroupID,
                 sharedGroupSubdirectory: nil,
                 failWhenConfiguredAppGroupUnavailable: true,
-                sshAgentSocketPath: sshSocketURL.path,
-                sshApprovalPrompter: sshPrompter
+                sshAgentSocketPath: sshSocketPath,
+                sshAgentFactory: { fileStore, keyring in
+                    SSHAgentController(
+                        fileStore: fileStore,
+                        keyring: keyring,
+                        prompter: sshPrompter,
+                        socketPath: sshSocketPath
+                    )
+                }
             )
         )
         sshPrompter.attach(session: result.session)
@@ -48,18 +56,12 @@ final class MacCompositionRoot: Sendable {
         return MacCompositionRoot(
             session: result.session,
             storageDirectoryURL: result.storageDirectoryURL,
-            sshSocketPath: sshSocketURL.path
+            sshSocketPath: sshSocketPath
         )
     }
 
     func shutdownForTermination() async {
         await session.stopSSHAgentForTeardown()
         await session.lockAll()
-    }
-
-    private static func resolveSandboxSSHSocketURL() -> URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("ssh", isDirectory: true)
-            .appendingPathComponent("agent.sock", isDirectory: false)
     }
 }

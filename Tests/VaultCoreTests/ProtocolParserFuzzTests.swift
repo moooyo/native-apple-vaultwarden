@@ -136,49 +136,6 @@ struct ProtocolParserFuzzTests {
         }
     }
 
-    @Test("Fuzz SSHAgentProtocol wire frames, SSHUserAuthRequest, authorized public keys, and private key PEMs")
-    func fuzzSSHAgentAndKeyParsers() {
-        var mutator = FuzzMutator(seed: 0xF004_0004)
-        let validSign = Data([SSHAgentMessageType.signRequest, 0, 0, 0, 4, 1, 2, 3, 4, 0, 0, 0, 4, 5, 6, 7, 8, 0, 0, 0, 0])
-        let validBind = Data([SSHAgentMessageType.extensionRequest, 0, 0, 0, 24])
-            + Data("session-bind@openssh.com".utf8)
-            + Data([0, 0, 0, 2, 1, 2, 0, 0, 0, 2, 3, 4, 0, 0, 0, 2, 5, 6, 0])
-        let corpus: [Data] = [
-            Data(),
-            Data([SSHAgentMessageType.requestIdentities]),
-            validSign,
-            validBind,
-            Data([0xFF, 0xFF, 0xFF, 0xFF]),
-            Data([0x00, 0x00, 0x00, 0x00]),
-            Data([SSHAgentMessageType.signRequest, 0x7F, 0xFF, 0xFF, 0xFF]),
-        ]
-
-        for _ in 0..<1_200 {
-            let payload = mutator.mutateBytes(corpus, maxLength: 512)
-            if payload.count >= 4 {
-                _ = try? SSHAgentProtocol.decodeFrameHeader(Data(payload.prefix(4)))
-            }
-            _ = try? SSHAgentProtocol.decodeRequestPayload(payload)
-            _ = try? SSHAgentProtocol.decodeResponsePayload(payload)
-            _ = try? SSHUserAuthRequest.parse(from: payload)
-        }
-
-        let pemCorpus = [
-            "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----",
-            "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIA==\n-----END PRIVATE KEY-----",
-            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI user@host",
-            "ecdsa-sha2-nistp256 AAAA user@host",
-            "ssh-rsa AAAA",
-            "",
-        ]
-        let pemAlphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=- \n:@.")
-        for _ in 0..<600 {
-            let text = mutator.mutateString(pemCorpus, alphabet: pemAlphabet, maxLength: 256)
-            _ = try? SSHKeyEncoding.parseAuthorizedPublicKey(text)
-            _ = try? SSHSigningKey.parse(privateKeyPEM: text)
-        }
-    }
-
     @Test("Fuzz FIDO2 CBOR, COSEKey, and AuthenticatorData parsers across 1,500 mutated binary inputs")
     func fuzzFido2CBORAndAuthenticatorData() {
         var mutator = FuzzMutator(seed: 0xF006_0006)

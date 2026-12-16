@@ -63,12 +63,9 @@ for ent_path in sorted((repo / "Config/Entitlements").glob("*.entitlements")):
         if key == "com.apple.security.cs.disable-library-validation":
             fail(f"{ent_path.relative_to(repo)}: forbidden entitlement '{key}'")
 
-# 2. macOS host app entitlements: strictly allowlisted App Store-safe sandbox permissions.
+# 2. macOS host app entitlements: personal direct-distribution (Developer ID / local signed)
+#    keeping App Group + Data Protection Keychain sharing without App Store sandbox overhead.
 allowed_mac_host_entitlements = {
-    "com.apple.security.app-sandbox",
-    "com.apple.security.network.client",
-    "com.apple.security.files.user-selected.read-write",
-    "com.apple.security.files.bookmarks.app-scope",
     "com.apple.security.application-groups",
     "keychain-access-groups",
 }
@@ -80,8 +77,6 @@ if extra_mac:
     fail(f"Config/Entitlements/OpenVault-macOS.entitlements: unexpected entitlement(s): {', '.join(extra_mac)}")
 if missing_mac:
     fail(f"Config/Entitlements/OpenVault-macOS.entitlements: missing required entitlement(s): {', '.join(missing_mac)}")
-if mac_ent.get("com.apple.security.app-sandbox") is not True:
-    fail("Config/Entitlements/OpenVault-macOS.entitlements: com.apple.security.app-sandbox must be true")
 
 # 3. AutoFill extensions must NEVER hold network entitlements.
 for rel in [
@@ -227,8 +222,6 @@ if app_bundle is not None:
                     fail(f"{app_bundle}: live signed bundle carries forbidden temporary exception '{key}'")
                 if key == "com.apple.security.cs.disable-library-validation":
                     fail(f"{app_bundle}: live signed bundle carries forbidden entitlement '{key}'")
-            if live_app_ent.get("com.apple.security.app-sandbox") is not True:
-                fail(f"{app_bundle}: com.apple.security.app-sandbox must be true")
 
         autofill_bundle = app_bundle / "Contents/PlugIns/OpenVaultAutoFill.appex"
         if not autofill_bundle.is_dir():
