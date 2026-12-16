@@ -177,7 +177,7 @@ public struct SSHPublicIdentityRecord: Codable, Sendable, Equatable, Hashable {
 public struct AccountLocalState: Codable, Sendable, Equatable {
     public var schemaVersion: Int
     public var recentUse: [String: Date]
-    public var generatorHistory: [GeneratorHistoryItem]
+    public var generatorHistory: [EncryptedGeneratorHistoryItem]
     public var passkeyImportReceipts: [String: Date]
     public var sshPublicIdentities: [SSHPublicIdentityRecord]
     public var autoFillAccessMode: AutoFillAccessMode
@@ -186,7 +186,7 @@ public struct AccountLocalState: Codable, Sendable, Equatable {
     public init(
         schemaVersion: Int = 1,
         recentUse: [String: Date] = [:],
-        generatorHistory: [GeneratorHistoryItem] = [],
+        generatorHistory: [EncryptedGeneratorHistoryItem] = [],
         passkeyImportReceipts: [String: Date] = [:],
         sshPublicIdentities: [SSHPublicIdentityRecord] = [],
         autoFillAccessMode: AutoFillAccessMode = .activeAppSession,
@@ -342,6 +342,16 @@ public actor VaultFileStore {
         cachedPolicy = policy
     }
 
+    @discardableResult
+    public func mutatePolicy(
+        _ body: (inout CorePolicySnapshot) -> Void
+    ) throws -> CorePolicySnapshot {
+        var current = (try? loadPolicy()) ?? CorePolicySnapshot()
+        body(&current)
+        try savePolicy(current)
+        return current
+    }
+
     // MARK: - Per-Account Vault Cache (`vault-cache.json`)
 
     public func loadVaultCache(accountID: String) throws -> VaultCache {
@@ -426,6 +436,7 @@ public actor VaultFileStore {
     /// Evicts in-memory decoded caches (e.g., on memory pressure or lock) without touching disk.
     public func evictMemoryCaches() {
         cachedVaults.removeAll(keepingCapacity: false)
+        cachedLocalStates.removeAll(keepingCapacity: false)
     }
 
     // MARK: - Atomic JSON I/O Helpers

@@ -329,4 +329,76 @@ struct VaultViewModelsIntegrationTests {
         await timeout.evaluateIdleTimeout()
         #expect(store.isUnlocked == false)
     }
+
+    @Test("SettingsViewModel persists non-minute AutoLockPolicy, publishes AutoFill provider policy, and shares custom endpoints with LoginViewModel")
+    func settingsPersistsPoliciesProviderFlagsAndCustomEndpoints() async throws {
+        let harness = try VMTestHarness()
+        _ = try await harness.session.signIn(
+            serverURL: "https://\(harness.host)",
+            email: harness.email,
+            masterPassword: harness.password
+        )
+
+        let store = VaultStore(session: harness.session)
+        await store.bootstrap()
+
+        let suiteName = "dev.moooyo.openvault.test.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let preferences = UserDefaultsPreferencesStore(defaults: defaults)
+
+        let settingsVM = SettingsViewModel(store: store, preferences: preferences)
+        // Initial publish sets default AutoFill provider policy & clipboard timeout
+        #expect(OpenVaultConstants.Preference.shouldCopyCodeAfterFill(in: defaults) == true)
+        #expect(OpenVaultConstants.Preference.isConditionalPasskeyUpgradeEnabled(in: defaults) == true)
+        #expect(OpenVaultConstants.Preference.clipboardLifetime(in: defaults) == 30)
+
+        // Toggle AutoFill policies and clipboard lifetime -> reflected immediately in shared defaults
+        settingsVM.copyCodeAfterFill = false
+        settingsVM.autoFillConditionalPasskeyUpgrade = false
+        settingsVM.clipboardLifetime = .twoMinutes
+        #expect(OpenVaultConstants.Preference.shouldCopyCodeAfterFill(in: defaults) == false)
+        #expect(OpenVaultConstants.Preference.isConditionalPasskeyUpgradeEnabled(in: defaults) == false)
+        #expect(OpenVaultConstants.Preference.clipboardLifetime(in: defaults) == 120)
+
+        // Non-minute AutoLockPolicy persists losslessly through CorePolicySnapshot
+        for preset in [AutoLockPolicy.immediately, .onSleep, .onScreenLock, .onSystemIdle(15), .onRestart, .never] {
+            _ = try await harness.session.updatePolicy(CorePolicyPatch(autoLockPolicy: preset))
+            let reloaded = SettingsViewModel(store: store, preferences: preferences)
+            await reloaded.loadFromCore()
+            #expect(reloaded.autoLockPolicy == preset)
+        }
+
+        // Custom Identity / API URL persisted in Settings is resolved by LoginViewModel
+        settingsVM.customIdentityURL = "https://id.example.com"
+        settingsVM.customAPIURL = "https://api.example.com"
+        let loginVM = LoginViewModel(session: harness.session, preferences: preferences)
+        #expect(loginVM.homelab.resolvedIdentityURL(fallbackPreferences: preferences) == "https://id.example.com")
+        #expect(loginVM.homelab.resolvedAPIURL(fallbackPreferences: preferences) == "https://api.example.com")
+
+        // SessionTimeoutCoordinator honors .onScreenLock and .onSystemIdle
+        settingsVM.lockOnSleepOrScreenLock = false
+        settingsVM.autoLockPolicy = .onScreenLock
+        let idleSeconds = OSAllocatedUnfairLock<TimeInterval>(initialState: 0)
+        let coordinator = SessionTimeoutCoordinator(
+            store: store,
+            settingsModel: settingsVM,
+            systemIdleSeconds: { idleSeconds.withLock { $0 } }
+        )
+        await coordinator.handleSystemEvent(.screenLock)
+        #expect(store.isUnlocked == false)
+
+        _ = try await harness.session.unlockWithPassword(harness.password, accountID: harness.accountID)
+        await store.refreshAll()
+        #expect(store.isUnlocked == true)
+
+        settingsVM.autoLockPolicy = .onSystemIdle(5)
+        idleSeconds.withLock { $0 = 240 }
+        await coordinator.evaluateIdleTimeout()
+        #expect(store.isUnlocked == true)
+
+        idleSeconds.withLock { $0 = 301 }
+        await coordinator.evaluateIdleTimeout()
+        #expect(store.isUnlocked == false)
+    }
 }

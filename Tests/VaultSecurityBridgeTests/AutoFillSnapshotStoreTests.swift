@@ -176,4 +176,45 @@ struct AutoFillSnapshotStoreTests {
             _ = try await store.openSnapshot(accountID: "acct-a", keyring: keyring)
         }
     }
+
+    @Test("Rejects tampered reprompt flag in unauthenticated OVS1 cipherSection")
+    func rejectsTamperedCipherSectionReprompt() async throws {
+        let dir = try TempTestDirectory.make(prefix: "OVS1-RepromptTamper")
+        defer { TempTestDirectory.remove(dir) }
+
+        let keyring = VaultKeyring()
+        let key = try SymmetricCryptoKey.random()
+        defer { key.erase() }
+        _ = try await keyring.unlock(accountID: "acct-rep", userKey: key)
+
+        let store = AutoFillSnapshotStore(directoryURL: dir)
+        let cipher = try makeEncryptedLoginCipher(
+            id: "c-reprompt",
+            title: "Bank",
+            username: "alice",
+            password: "pw",
+            uri: "https://bank.example",
+            reprompt: 1,
+            key: key
+        )
+        try await store.publish(
+            AutoFillSnapshotBuildInput(accountID: "acct-rep", ciphers: [cipher]),
+            keyring: keyring
+        )
+
+        // Tamper `"reprompt":1` -> `"reprompt":0` in-place (preserving exact byte length / AAD)
+        let fileURL = AutoFillSnapshotStore.snapshotURL(in: dir, accountID: "acct-rep")
+        var bytes = try Data(contentsOf: fileURL)
+        let needle = Data("\"reprompt\":1".utf8)
+        let replacement = Data("\"reprompt\":0".utf8)
+        let range = try #require(bytes.range(of: needle))
+        bytes.replaceSubrange(range, with: replacement)
+        try bytes.write(to: fileURL)
+
+        let reader = try await store.openSnapshot(accountID: "acct-rep", keyring: keyring)
+        await #expect(throws: SecurityBridgeError.invalidHandoffEnvelope) {
+            _ = try await reader.loadCipher(id: "c-reprompt")
+        }
+        await reader.close()
+    }
 }

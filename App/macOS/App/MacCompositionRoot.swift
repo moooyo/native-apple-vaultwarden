@@ -35,7 +35,7 @@ final class MacCompositionRoot: Sendable {
                 deviceType: DeviceMetadata.DeviceType.macOSDesktop,
                 deviceName: Host.current().localizedName ?? "OpenVault macOS",
                 appGroupID: OpenVaultConstants.configuredAppGroupID,
-                sharedGroupSubdirectory: "OpenVault",
+                sharedGroupSubdirectory: nil,
                 failWhenConfiguredAppGroupUnavailable: true,
                 sshAgentSocketPath: sshSocketURL.path,
                 sshApprovalPrompter: sshPrompter

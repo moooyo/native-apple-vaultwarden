@@ -119,6 +119,7 @@ public enum SSHApprovalPolicyPreference: String, Codable, Sendable, Equatable, H
 
 /// Persisted global user preferences stored in `preferences.json`.
 public struct CorePolicySnapshot: Codable, Sendable, Equatable {
+    public var autoLockPolicy: AutoLockPolicy
     public var autoLockMinutes: Int
     public var lockOnSleep: Bool
     public var lockOnScreenLock: Bool
@@ -129,6 +130,7 @@ public struct CorePolicySnapshot: Codable, Sendable, Equatable {
     public var sshApprovalPolicy: SSHApprovalPolicyPreference
 
     public init(
+        autoLockPolicy: AutoLockPolicy? = nil,
         autoLockMinutes: Int = 15,
         lockOnSleep: Bool = true,
         lockOnScreenLock: Bool = true,
@@ -138,7 +140,14 @@ public struct CorePolicySnapshot: Codable, Sendable, Equatable {
         sshAgentEnabled: Bool = false,
         sshApprovalPolicy: SSHApprovalPolicyPreference = .cache15Minutes
     ) {
-        self.autoLockMinutes = max(0, autoLockMinutes)
+        if let autoLockPolicy {
+            self.autoLockPolicy = autoLockPolicy
+            self.autoLockMinutes = Self.minutes(for: autoLockPolicy)
+        } else {
+            let clamped = max(0, autoLockMinutes)
+            self.autoLockMinutes = clamped
+            self.autoLockPolicy = clamped == 0 ? .never : .minutes(clamped)
+        }
         self.lockOnSleep = lockOnSleep
         self.lockOnScreenLock = lockOnScreenLock
         self.clipboardClearSeconds = max(0, clipboardClearSeconds)
@@ -147,10 +156,20 @@ public struct CorePolicySnapshot: Codable, Sendable, Equatable {
         self.sshAgentEnabled = sshAgentEnabled
         self.sshApprovalPolicy = sshApprovalPolicy
     }
+
+    public static func minutes(for policy: AutoLockPolicy) -> Int {
+        switch policy {
+        case .minutes(let m), .onSystemIdle(let m):
+            return max(1, m)
+        case .immediately, .onSleep, .onScreenLock, .onRestart, .never:
+            return 0
+        }
+    }
 }
 
 /// Partial update applied to `CorePolicySnapshot`.
 public struct CorePolicyPatch: Sendable, Equatable {
+    public var autoLockPolicy: AutoLockPolicy?
     public var autoLockMinutes: Int?
     public var lockOnSleep: Bool?
     public var lockOnScreenLock: Bool?
@@ -161,6 +180,7 @@ public struct CorePolicyPatch: Sendable, Equatable {
     public var sshApprovalPolicy: SSHApprovalPolicyPreference?
 
     public init(
+        autoLockPolicy: AutoLockPolicy? = nil,
         autoLockMinutes: Int? = nil,
         lockOnSleep: Bool? = nil,
         lockOnScreenLock: Bool? = nil,
@@ -170,6 +190,7 @@ public struct CorePolicyPatch: Sendable, Equatable {
         sshAgentEnabled: Bool? = nil,
         sshApprovalPolicy: SSHApprovalPolicyPreference? = nil
     ) {
+        self.autoLockPolicy = autoLockPolicy
         self.autoLockMinutes = autoLockMinutes
         self.lockOnSleep = lockOnSleep
         self.lockOnScreenLock = lockOnScreenLock
@@ -303,7 +324,7 @@ public struct DownloadedAttachment: Sendable, Equatable {
     }
 }
 
-/// Locally persisted password generator history entry.
+/// Decrypted password generator history entry returned to the unlocked UI.
 public struct GeneratorHistoryItem: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let id: String
     public let value: String
@@ -312,6 +333,23 @@ public struct GeneratorHistoryItem: Identifiable, Codable, Sendable, Equatable, 
     public init(id: String = UUID().uuidString.lowercased(), value: String, createdAt: Date = Date()) {
         self.id = id
         self.value = value
+        self.createdAt = createdAt
+    }
+}
+
+/// Encrypted-at-rest password generator history entry stored in `local-state.json`.
+public struct EncryptedGeneratorHistoryItem: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public let id: String
+    public let encryptedValue: EncString
+    public let createdAt: Date
+
+    public init(
+        id: String = UUID().uuidString.lowercased(),
+        encryptedValue: EncString,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.encryptedValue = encryptedValue
         self.createdAt = createdAt
     }
 }

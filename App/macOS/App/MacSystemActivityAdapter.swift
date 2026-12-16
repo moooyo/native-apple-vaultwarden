@@ -25,7 +25,7 @@ final class MacSystemActivityAdapter {
         stop()
     }
 
-    static func systemIdleSeconds() -> TimeInterval {
+    nonisolated static func systemIdleSeconds() -> TimeInterval {
         CGEventSource.secondsSinceLastEventType(
             .combinedSessionState,
             eventType: CGEventType(rawValue: ~0)!

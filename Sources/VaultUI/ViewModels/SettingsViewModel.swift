@@ -104,8 +104,7 @@ public final class SettingsViewModel {
     public var autoLockPolicy: AutoLockPolicy {
         didSet {
             guard oldValue != autoLockPolicy, !isApplyingPolicy else { return }
-            let minutes = autoLockPolicy == .never ? 0 : autoLockPolicy.minutesValue
-            persistCorePatch(CorePolicyPatch(autoLockMinutes: minutes))
+            persistCorePatch(CorePolicyPatch(autoLockPolicy: autoLockPolicy))
         }
     }
 
@@ -120,6 +119,7 @@ public final class SettingsViewModel {
     public var clipboardLifetime: ClipboardLifetime {
         didSet {
             guard oldValue != clipboardLifetime, !isApplyingPolicy else { return }
+            preferences.set(clipboardLifetime.rawValue, forKey: OpenVaultConstants.Preference.clipboardTimeout)
             persistCorePatch(CorePolicyPatch(clipboardClearSeconds: clipboardLifetime.rawValue))
         }
     }
@@ -135,6 +135,7 @@ public final class SettingsViewModel {
         didSet {
             if oldValue != copyCodeAfterFill {
                 preferences.set(copyCodeAfterFill, forKey: Self.copyCodeAfterFillKey)
+                publishAutoFillProviderPolicy()
             }
         }
     }
@@ -143,6 +144,7 @@ public final class SettingsViewModel {
         didSet {
             if oldValue != autoFillConditionalPasskeyUpgrade {
                 preferences.set(autoFillConditionalPasskeyUpgrade, forKey: Self.conditionalPasskeyUpgradeKey)
+                publishAutoFillProviderPolicy()
             }
         }
     }
@@ -187,12 +189,28 @@ public final class SettingsViewModel {
 
     public var customIdentityURL: String {
         get { homelab.identityURL }
-        set { homelab.identityURL = newValue }
+        set {
+            homelab.identityURL = newValue
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                preferences.removeObject(forKey: OpenVaultConstants.Preference.customIdentityURL)
+            } else {
+                preferences.set(trimmed, forKey: OpenVaultConstants.Preference.customIdentityURL)
+            }
+        }
     }
 
     public var customAPIURL: String {
         get { homelab.apiURL }
-        set { homelab.apiURL = newValue }
+        set {
+            homelab.apiURL = newValue
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                preferences.removeObject(forKey: OpenVaultConstants.Preference.customAPIURL)
+            } else {
+                preferences.set(trimmed, forKey: OpenVaultConstants.Preference.customAPIURL)
+            }
+        }
     }
 
     public var biometricEnabled: Bool {
@@ -214,6 +232,7 @@ public final class SettingsViewModel {
 
     @ObservationIgnored private let preferences: any PreferencesStoring
     @ObservationIgnored private var isApplyingPolicy = false
+    @ObservationIgnored private var providerPolicyRevision: UInt64 = 0
 
     public init(
         store: VaultStore,
@@ -222,9 +241,11 @@ public final class SettingsViewModel {
         self.store = store
         self.preferences = preferences
         self.homelab = HomelabNetworkViewModel(session: store.session)
+        self.homelab.identityURL = preferences.string(forKey: OpenVaultConstants.Preference.customIdentityURL) ?? ""
+        self.homelab.apiURL = preferences.string(forKey: OpenVaultConstants.Preference.customAPIURL) ?? ""
 
         let p = store.policy
-        self.autoLockPolicy = AutoLockPolicy(minutes: p.autoLockMinutes)
+        self.autoLockPolicy = p.autoLockPolicy
         self.timeoutAction = preferences.string(forKey: Self.timeoutActionKey).flatMap(TimeoutAction.init(rawValue:)) ?? .lock
         self.clipboardLifetime = ClipboardLifetime(seconds: p.clipboardClearSeconds)
         self.lockOnSleepOrScreenLock = p.lockOnSleep || p.lockOnScreenLock
@@ -235,6 +256,9 @@ public final class SettingsViewModel {
         self.language = preferences.string(forKey: Self.languageKey).flatMap(AppLanguage.init(rawValue:)) ?? .system
         self.showUsernamesInList = preferences.object(forKey: Self.showUsernamesInListKey) as? Bool ?? true
         self.showInMenuBar = preferences.object(forKey: Self.showInMenuBarKey) as? Bool ?? true
+
+        publishAutoFillProviderPolicy()
+        preferences.set(self.clipboardLifetime.rawValue, forKey: OpenVaultConstants.Preference.clipboardTimeout)
     }
 
     public func loadFromCore() async {
@@ -248,8 +272,12 @@ public final class SettingsViewModel {
     public func loadStatus(for account: AccountInfo) async {
         let p = await session.policy()
         applyCorePolicy(p)
-        homelab.identityURL = account.identityURL ?? ""
-        homelab.apiURL = account.apiURL ?? ""
+        homelab.identityURL = account.identityURL
+            ?? preferences.string(forKey: OpenVaultConstants.Preference.customIdentityURL)
+            ?? ""
+        homelab.apiURL = account.apiURL
+            ?? preferences.string(forKey: OpenVaultConstants.Preference.customAPIURL)
+            ?? ""
         await homelab.loadHomelabConfig(accountID: account.id)
     }
 
@@ -261,11 +289,13 @@ public final class SettingsViewModel {
     public func applyCorePolicy(_ policy: CorePolicySnapshot) {
         isApplyingPolicy = true
         defer { isApplyingPolicy = false }
-        autoLockPolicy = AutoLockPolicy(minutes: policy.autoLockMinutes)
+        autoLockPolicy = policy.autoLockPolicy
         clipboardLifetime = ClipboardLifetime(seconds: policy.clipboardClearSeconds)
         lockOnSleepOrScreenLock = policy.lockOnSleep || policy.lockOnScreenLock
         sshApprovalPolicy = policy.sshApprovalPolicy
         appearance = AppAppearance(coreMode: policy.appearanceMode)
+        preferences.set(clipboardLifetime.rawValue, forKey: OpenVaultConstants.Preference.clipboardTimeout)
+        publishAutoFillProviderPolicy()
     }
 
     @discardableResult
@@ -321,16 +351,18 @@ public final class SettingsViewModel {
     }
 
     public static func isValidCustomEndpointURL(_ raw: String) -> Bool {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { return true }
-        guard let url = URL(string: trimmed),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "https",
-              let host = url.host,
-              !host.isEmpty else {
-            return false
+        HomelabNetworkViewModel.isValidCustomEndpointURL(raw)
+    }
+
+    private func publishAutoFillProviderPolicy() {
+        providerPolicyRevision &+= 1
+        if let encoded = try? OpenVaultConstants.Preference.encodeProviderPolicy(
+            revision: providerPolicyRevision,
+            copyCode: copyCodeAfterFill,
+            conditionalUpgrade: autoFillConditionalPasskeyUpgrade
+        ) {
+            preferences.set(encoded, forKey: OpenVaultConstants.Preference.providerPolicyKey)
         }
-        return true
     }
 
     private func persistCorePatch(_ patch: CorePolicyPatch) {

@@ -6,12 +6,11 @@ OpenVault is a native Swift 6.2 personal Vaultwarden / Bitwarden-compatible clie
 
 ## 1. Module Topology
 
-OpenVault is organized into five SwiftPM libraries (plus vendored `CArgon2` and the tiny `CDarwinIO` C shim) and four XcodeGen targets (`project.yml`).
+OpenVault is organized into five SwiftPM libraries (plus vendored `CArgon2`) and four XcodeGen targets (`project.yml`).
 
 ```mermaid
 flowchart LR
     CArgon2["CArgon2 (C)"] --> VaultPrimitives
-    CDarwinIO["CDarwinIO (C)"] --> VaultAutoFillEngine
     VaultPrimitives --> VaultAutoFillEngine
     VaultPrimitives --> VaultCore
     VaultAutoFillEngine --> VaultCore
@@ -30,9 +29,8 @@ flowchart LR
 | Target | Responsibility | Key Dependencies |
 | --- | --- | --- |
 | `CArgon2` | Vendored `phc-winner-argon2` (`20190702`) for Argon2id KDF. | None |
-| `CDarwinIO` | Non-variadic C wrapper for Darwin `open_dprotected_np` (Class A file creation). | None |
 | `VaultPrimitives` | Cryptography (`SecretBox`, `SymmetricCrypto`, `ASN1DER`, `StrictBase64`, `KDF`, `KeyStretch`, `SendCryptography`, `TOTP`, `BlindIndex` domain/IP normalization, `PublicSuffixList`), Bitwarden wire models (`CipherPayload`, `EncString`, `CipherResponse`, `PlaintextCipher`, `CipherSummary`, `SyncResponse`, `SendResponse`), FIDO2/WebAuthn (`CBOR`, `Fido2Authenticator`, `CredentialKey`), and password/passphrase/username generators. | `CArgon2` |
-| `VaultAutoFillEngine` | Least-privilege AutoFill engine: personal `VaultKeyring` (JIT `decryptDetail`), `VaultReader`, atomic `OVS1` `AutoFillSnapshotStore`, `AutoFillAccessStateStore`, Data Protection Keychain `AutoFillEventInbox`, `ConditionalPasskeyUpgradeTicketStore`, and `KeychainBridge`. **Never imports `VaultCore`, `VaultUI`, or `SQLite3`.** | `VaultPrimitives`, `CDarwinIO` |
+| `VaultAutoFillEngine` | Least-privilege AutoFill engine: personal `VaultKeyring` (JIT `decryptDetail`), `VaultReader`, atomic `OVS1` `AutoFillSnapshotStore`, `AutoFillAccessStateStore`, Data Protection Keychain `AutoFillEventInbox`, `ConditionalPasskeyUpgradeTicketStore`, and `KeychainBridge`. **Never imports `VaultCore`, `VaultUI`, or `SQLite3`.** | `VaultPrimitives` |
 | `VaultCore` | Host runtime: `HostContainerBootstrap`, `VaultFileStore` (atomic JSON cache), single-active `VaultSession` actor, `VaultSyncService`, `SystemCredentialIdentityPublisher`, `KeychainSessionTokenStore`, `BitwardenAPIClient` + streaming `HTTPTransport` + `AuthMiddleware`, `VaultKeyring+HostCiphers`, `VaultKeyring+SendsAndAttachments`, and macOS `SSHAgentServer` / `SSHAgentController`. | `VaultPrimitives`, `VaultAutoFillEngine` |
 | `VaultDesignSystem` | Zero-dependency SwiftUI design tokens (`VaultTokens`, `VaultMotion`, `GlassResolution`, `Components`, `OTPRingMath`, `PasswordStrengthStyle`) shared by host apps and `OpenVaultAutoFill.appex`. | None |
 | `VaultUI` | Host-only shared SwiftUI screens, `@MainActor @Observable VaultStore`, focused ViewModels (`AppSessionViewModel`, `VaultListViewModel`, `ItemDetailViewModel`, `ItemEditViewModel`, `CodesViewModel`, `GeneratorViewModel`, `SendWorkspaceViewModel`, `SettingsViewModel`, `SyncStatusViewModel`, `LoginViewModel`, `UnlockViewModel`), `SessionTimeoutCoordinator`, and `WorkspaceCommandCoordinator`. Never linked into `OpenVaultAutoFill.appex`. | `VaultDesignSystem`, `VaultPrimitives`, `VaultAutoFillEngine`, `VaultCore` |

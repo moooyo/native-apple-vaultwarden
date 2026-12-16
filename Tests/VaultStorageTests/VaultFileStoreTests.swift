@@ -111,16 +111,20 @@ struct VaultFileStoreTests {
         #expect(loadedB.ciphers.isEmpty)
 
         let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let encItem = try EncString(parsing: "2.AAAAAAAAAAAAAAAAAAAAAA==|BBBBBBBBBBBBBBBBBBBBBA==|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
         _ = try await store.mutateLocalState(accountID: "acct-a") { state in
             state.recentUse["c-1"] = now
             state.autoFillAccessMode = .independentBiometric
-            state.generatorHistory.append(GeneratorHistoryItem(id: "g-1", value: "abc", createdAt: now))
+            state.generatorHistory.append(
+                EncryptedGeneratorHistoryItem(id: "g-1", encryptedValue: encItem, createdAt: now)
+            )
         }
 
         let stateA = try await store.loadLocalState(accountID: "acct-a")
         #expect(stateA.recentUse["c-1"] == now)
         #expect(stateA.autoFillAccessMode == .independentBiometric)
         #expect(stateA.generatorHistory.count == 1)
+        #expect(stateA.generatorHistory.first?.encryptedValue == encItem)
 
         // Removing account deletes its entire per-account directory
         try await store.deleteAccount(id: "acct-a")
@@ -135,7 +139,7 @@ struct VaultFileStoreTests {
 
         let store = try VaultFileStore(rootDirectory: root)
         let custom = CorePolicySnapshot(
-            autoLockMinutes: 5,
+            autoLockPolicy: .onSystemIdle(15),
             lockOnSleep: false,
             lockOnScreenLock: true,
             clipboardClearSeconds: 20,
@@ -149,5 +153,7 @@ struct VaultFileStoreTests {
         let store2 = try VaultFileStore(rootDirectory: root)
         let loaded = try await store2.loadPolicy()
         #expect(loaded == custom)
+        #expect(loaded.autoLockPolicy == .onSystemIdle(15))
+        #expect(loaded.autoLockMinutes == 15)
     }
 }

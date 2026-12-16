@@ -7,6 +7,7 @@ public final class SessionTimeoutCoordinator {
     private let store: VaultStore
     private let settingsModel: SettingsViewModel
     private let nowProvider: @Sendable () -> ContinuousClock.Instant
+    private let systemIdleSecondsProvider: (@Sendable () -> TimeInterval)?
 
     private var lastActivityAt: ContinuousClock.Instant
     private var watchdogTask: Task<Void, Never>?
@@ -14,11 +15,13 @@ public final class SessionTimeoutCoordinator {
     public init(
         store: VaultStore,
         settingsModel: SettingsViewModel,
-        now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }
+        now: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
+        systemIdleSeconds: (@Sendable () -> TimeInterval)? = nil
     ) {
         self.store = store
         self.settingsModel = settingsModel
         self.nowProvider = now
+        self.systemIdleSecondsProvider = systemIdleSeconds
         self.lastActivityAt = now()
     }
 
@@ -50,8 +53,12 @@ public final class SessionTimeoutCoordinator {
     public func handleSystemEvent(_ event: AutoLockSystemEvent) async {
         guard store.isUnlocked else { return }
         switch event {
-        case .sleep, .screenLock:
+        case .sleep:
             if settingsModel.lockOnSleepOrScreenLock || settingsModel.autoLockPolicy == .onSleep {
+                await triggerTimeoutAction()
+            }
+        case .screenLock:
+            if settingsModel.lockOnSleepOrScreenLock || settingsModel.autoLockPolicy == .onScreenLock {
                 await triggerTimeoutAction()
             }
         case .background:
@@ -67,12 +74,25 @@ public final class SessionTimeoutCoordinator {
 
     public func evaluateIdleTimeout() async {
         guard store.isUnlocked else { return }
-        guard case .minutes(let minutes) = settingsModel.autoLockPolicy, minutes > 0 else {
+        switch settingsModel.autoLockPolicy {
+        case .minutes(let minutes) where minutes > 0:
+            let elapsed = nowProvider() - lastActivityAt
+            if elapsed >= .seconds(minutes * 60) {
+                await triggerTimeoutAction()
+            }
+        case .onSystemIdle(let minutes) where minutes > 0:
+            if let systemIdleSecondsProvider {
+                if systemIdleSecondsProvider() >= TimeInterval(minutes * 60) {
+                    await triggerTimeoutAction()
+                }
+            } else {
+                let elapsed = nowProvider() - lastActivityAt
+                if elapsed >= .seconds(minutes * 60) {
+                    await triggerTimeoutAction()
+                }
+            }
+        default:
             return
-        }
-        let elapsed = nowProvider() - lastActivityAt
-        if elapsed >= .seconds(minutes * 60) {
-            await triggerTimeoutAction()
         }
     }
 

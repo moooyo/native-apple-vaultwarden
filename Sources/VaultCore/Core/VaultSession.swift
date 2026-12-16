@@ -221,17 +221,24 @@ public actor VaultSession {
 
     @discardableResult
     public func updatePolicy(_ patch: CorePolicyPatch) async throws -> CorePolicySnapshot {
-        var current = await policy()
-        if let v = patch.autoLockMinutes { current.autoLockMinutes = max(0, v) }
-        if let v = patch.lockOnSleep { current.lockOnSleep = v }
-        if let v = patch.lockOnScreenLock { current.lockOnScreenLock = v }
-        if let v = patch.clipboardClearSeconds { current.clipboardClearSeconds = max(0, v) }
-        if let v = patch.appearanceMode { current.appearanceMode = v }
-        if let v = patch.syncIntervalSeconds { current.syncIntervalSeconds = max(30, v) }
-        if let v = patch.sshAgentEnabled { current.sshAgentEnabled = v }
-        if let v = patch.sshApprovalPolicy { current.sshApprovalPolicy = v }
+        let current = try await fileStore.mutatePolicy { current in
+            if let v = patch.autoLockPolicy {
+                current.autoLockPolicy = v
+                current.autoLockMinutes = CorePolicySnapshot.minutes(for: v)
+            } else if let v = patch.autoLockMinutes {
+                let clamped = max(0, v)
+                current.autoLockMinutes = clamped
+                current.autoLockPolicy = clamped == 0 ? .never : .minutes(clamped)
+            }
+            if let v = patch.lockOnSleep { current.lockOnSleep = v }
+            if let v = patch.lockOnScreenLock { current.lockOnScreenLock = v }
+            if let v = patch.clipboardClearSeconds { current.clipboardClearSeconds = max(0, v) }
+            if let v = patch.appearanceMode { current.appearanceMode = v }
+            if let v = patch.syncIntervalSeconds { current.syncIntervalSeconds = max(30, v) }
+            if let v = patch.sshAgentEnabled { current.sshAgentEnabled = v }
+            if let v = patch.sshApprovalPolicy { current.sshApprovalPolicy = v }
+        }
 
-        try await fileStore.savePolicy(current)
         emit(.policyChanged(current))
         if unlockedAccountID != nil {
             restartBackgroundSyncLoop()

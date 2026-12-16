@@ -50,12 +50,12 @@ extension VaultSession {
     public func pendingHandoffStatus() async -> PendingAutoFillHandoffStatus {
         guard let accountID = await currentActiveAccountID(),
               let inbox = eventInbox,
-              let snapshot = try? await inbox.drainSnapshot(accountID: accountID) else {
+              let snapshot = try? await inbox.inspectPendingSnapshot(accountID: accountID) else {
             return PendingAutoFillHandoffStatus()
         }
         return PendingAutoFillHandoffStatus(
             passkeyRegistrations: snapshot.passkeyRegistrations.count,
-            passkeySignCountUpdates: snapshot.passkeySignCountUpdates.count,
+            passkeySignCountUpdates: snapshot.passkeySignCounts.count,
             passwordSaves: snapshot.confirmedPasswordSaves.count + snapshot.draftPasswordSaves.count,
             passwordUpdates: snapshot.credentialUpdates.count
         )
@@ -97,13 +97,17 @@ extension VaultSession {
             throw VaultCoreError.map(error)
         }
 
-        var localState = try await fileStore.loadLocalState(accountID: account.id)
+        var importedReceipts = Set(
+            ((try? await fileStore.loadLocalState(accountID: account.id)) ?? AccountLocalState())
+                .passkeyImportReceipts.keys
+        )
+        var stagedPasskeyCipherIDs: [String: String] = [:]
         var drainedCount = 0
 
         // 1. Passkey registrations
         for registration in snapshot.passkeyRegistrations {
             try requireGeneration(expectedGen, accountID: account.id)
-            if localState.passkeyImportReceipts[registration.id] != nil {
+            if importedReceipts.contains(registration.id) {
                 try? await inbox.acknowledge(id: registration.id, accountID: account.id)
                 continue
             }
@@ -125,6 +129,7 @@ extension VaultSession {
                 creationDate: registration.creationDate
             )
 
+            let savedCipherID: String
             do {
                 if let targetID = registration.cipherID, !targetID.isEmpty,
                    var existing = try? await cipherDetail(id: targetID),
@@ -137,7 +142,7 @@ extension VaultSession {
                         login.passkeys.append(passkey)
                     }
                     existing.login = login
-                    _ = try await updateCipher(existing)
+                    savedCipherID = try await updateCipher(existing).id
                 } else {
                     let draft = PlaintextCipher(
                         type: .login,
@@ -148,30 +153,50 @@ extension VaultSession {
                             passkeys: [passkey]
                         )
                     )
-                    _ = try await createCipher(draft)
+                    savedCipherID = try await createCipher(draft).id
                 }
             } catch {
                 // Keep event queued for next drain on offline/transient error.
                 continue
             }
 
-            localState.passkeyImportReceipts[registration.id] = Date()
-            try? await fileStore.saveLocalState(localState, accountID: account.id)
+            stagedPasskeyCipherIDs[registration.id] = savedCipherID
+            importedReceipts.insert(registration.id)
+            _ = try? await fileStore.mutateLocalState(accountID: account.id) { state in
+                state.passkeyImportReceipts[registration.id] = Date()
+            }
             try? await inbox.acknowledge(id: registration.id, accountID: account.id)
             drainedCount += 1
         }
 
-        // 2. Monotonic passkey signCount updates
+        // 2. Monotonic passkey signCount updates (coalesced to the maximum signCount per credential)
+        var processedSignCountKeys = Set<String>()
         for update in snapshot.passkeySignCountUpdates {
             try requireGeneration(expectedGen, accountID: account.id)
             let key = AutoFillInboxSnapshot.signCountKey(
                 cipherID: update.cipherID,
                 credentialID: update.credentialID
             )
-            let eventIDs = snapshot.signCountEventIDsByKey[key] ?? [update.id]
+            guard processedSignCountKeys.insert(key).inserted else { continue }
 
-            guard var detail = try? await cipherDetail(id: update.cipherID),
-                  var login = detail.login else {
+            let eventIDs = snapshot.signCountEventIDsByKey[key] ?? [update.id]
+            let targetSignCount = snapshot.passkeySignCounts[key] ?? update.signCount
+            let targetCipherID = stagedPasskeyCipherIDs[update.cipherID] ?? update.cipherID
+
+            var detail: PlaintextCipher
+            do {
+                detail = try await cipherDetail(id: targetCipherID)
+            } catch VaultCoreError.itemNotFound {
+                await inbox.acknowledge(ids: eventIDs, accountID: account.id)
+                continue
+            } catch VaultCoreError.locked {
+                throw VaultCoreError.locked
+            } catch {
+                // Keep queued on repromptRequired or transient errors.
+                continue
+            }
+
+            guard var login = detail.login else {
                 await inbox.acknowledge(ids: eventIDs, accountID: account.id)
                 continue
             }
@@ -182,8 +207,8 @@ extension VaultSession {
                 guard let pkID = login.passkeys[idx].credentialID else { continue }
                 if pkID == targetCanonical || VaultKeyring.canonicalCredentialID(pkID) == targetCanonical {
                     let currentCount = UInt32(login.passkeys[idx].counter ?? "0") ?? 0
-                    if update.signCount > currentCount {
-                        login.passkeys[idx].counter = String(update.signCount)
+                    if targetSignCount > currentCount {
+                        login.passkeys[idx].counter = String(targetSignCount)
                         modified = true
                     }
                     break
@@ -211,7 +236,7 @@ extension VaultSession {
         for save in snapshot.confirmedPasswordSaves {
             try requireGeneration(expectedGen, accountID: account.id)
             let receiptKey = "pw-save:\(save.id)"
-            if localState.passkeyImportReceipts[receiptKey] != nil {
+            if importedReceipts.contains(receiptKey) {
                 try? await inbox.acknowledge(id: save.id, accountID: account.id)
                 continue
             }
@@ -246,8 +271,10 @@ extension VaultSession {
             } catch {
                 continue
             }
-            localState.passkeyImportReceipts[receiptKey] = Date()
-            try? await fileStore.saveLocalState(localState, accountID: account.id)
+            importedReceipts.insert(receiptKey)
+            _ = try? await fileStore.mutateLocalState(accountID: account.id) { state in
+                state.passkeyImportReceipts[receiptKey] = Date()
+            }
             try? await inbox.acknowledge(id: save.id, accountID: account.id)
             drainedCount += 1
         }
@@ -260,7 +287,7 @@ extension VaultSession {
                 let expectedHandleB64 = userHandle.base64EncodedString()
                 let expectedHandleB64URL = Base64URL.encode(userHandle)
                 let matchingSummaries = cachedSummaries.filter { $0.isActive && $0.type == .login && $0.hasPasskey }
-                var applied = false
+                var hadFailure = false
                 for summary in matchingSummaries {
                     guard var detail = try? await cipherDetail(id: summary.id),
                           detail.reprompt == 0,
@@ -276,18 +303,22 @@ extension VaultSession {
                     }
                     if changed {
                         detail.login = login
-                        if (try? await updateCipher(detail)) != nil {
-                            applied = true
+                        do {
+                            _ = try await updateCipher(detail)
+                        } catch {
+                            hadFailure = true
                         }
                     }
                 }
-                _ = applied
-                try? await inbox.acknowledge(id: update.id, accountID: account.id)
-                drainedCount += 1
+                if !hadFailure {
+                    try? await inbox.acknowledge(id: update.id, accountID: account.id)
+                    drainedCount += 1
+                }
 
             case .unknownPasskey(let rpID, let credentialID, _):
                 let canonical = Base64URL.encode(credentialID)
                 let matchingSummaries = cachedSummaries.filter { $0.isActive && $0.type == .login && $0.hasPasskey }
+                var hadFailure = false
                 for summary in matchingSummaries {
                     guard var detail = try? await cipherDetail(id: summary.id),
                           detail.reprompt == 0,
@@ -299,17 +330,24 @@ extension VaultSession {
                     }
                     if login.passkeys.count < before {
                         detail.login = login
-                        _ = try? await updateCipher(detail)
+                        do {
+                            _ = try await updateCipher(detail)
+                        } catch {
+                            hadFailure = true
+                        }
                     }
                 }
-                try? await inbox.acknowledge(id: update.id, accountID: account.id)
-                drainedCount += 1
+                if !hadFailure {
+                    try? await inbox.acknowledge(id: update.id, accountID: account.id)
+                    drainedCount += 1
+                }
 
             case .allAcceptedPasskeys(let rpID, let userHandle, let acceptedIDs, _):
                 let acceptedSet = Set(acceptedIDs.map(Base64URL.encode))
                 let expectedHandleB64 = userHandle.base64EncodedString()
                 let expectedHandleB64URL = Base64URL.encode(userHandle)
                 let matchingSummaries = cachedSummaries.filter { $0.isActive && $0.type == .login && $0.hasPasskey }
+                var hadFailure = false
                 for summary in matchingSummaries {
                     guard var detail = try? await cipherDetail(id: summary.id),
                           detail.reprompt == 0,
@@ -326,11 +364,17 @@ extension VaultSession {
                     }
                     if login.passkeys.count < before {
                         detail.login = login
-                        _ = try? await updateCipher(detail)
+                        do {
+                            _ = try await updateCipher(detail)
+                        } catch {
+                            hadFailure = true
+                        }
                     }
                 }
-                try? await inbox.acknowledge(id: update.id, accountID: account.id)
-                drainedCount += 1
+                if !hadFailure {
+                    try? await inbox.acknowledge(id: update.id, accountID: account.id)
+                    drainedCount += 1
+                }
 
             case .unusedPassword:
                 // Advisory only — never auto-delete user passwords.
