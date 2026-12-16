@@ -81,14 +81,15 @@ for rel in (
     if missing_mac:
         fail(f"{rel}: missing required entitlement(s): {', '.join(missing_mac)}")
 
-# 3. Hybrid AutoFill extensions must NEVER listen as a server (outbound client allowed on macOS for direct Vaultwarden upload).
+# 3. Pure zero-network AutoFill extensions must NEVER hold network client or server entitlements.
 for rel in [
     "Config/Entitlements/OpenVaultAutoFill-macOS.entitlements",
     "Config/Entitlements/OpenVaultAutoFill-iOS.entitlements",
 ]:
     data = load_plist(repo / rel)
-    if "com.apple.security.network.server" in data:
-        fail(f"{rel}: AutoFill extension must not hold 'com.apple.security.network.server'")
+    for forbidden_net in ("com.apple.security.network.client", "com.apple.security.network.server"):
+        if forbidden_net in data:
+            fail(f"{rel}: zero-network AutoFill extension must not hold '{forbidden_net}'")
 
 # 4. Host macOS & iOS Info.plists must declare process-private Keychain access group & zero legacy XPC keys.
 for rel in [
@@ -163,6 +164,7 @@ for forbidden_host_file in (
     "Sources/VaultAutoFillEngine/SecurityBridge/AutoFillSnapshotStore.swift",
     "Sources/VaultAutoFillEngine/SecurityBridge/AutoFillEventInbox.swift",
     "Sources/VaultAutoFillEngine/SecurityBridge/AutoFillAccessState.swift",
+    "Sources/VaultAutoFillEngine/SecurityBridge/AutoFillDirectUploader.swift",
 ):
     if (repo / forbidden_host_file).exists():
         fail(f"{forbidden_host_file}: removed or host-only file must not exist in VaultAutoFillEngine")
@@ -250,8 +252,8 @@ if app_bundle is not None:
                 for key in live_af_ent.keys():
                     if key.startswith("com.apple.security.temporary-exception."):
                         fail(f"{autofill_bundle}: live signed AutoFill carries forbidden temporary exception '{key}'")
-                    if key == "com.apple.security.network.server":
-                        fail(f"{autofill_bundle}: live signed AutoFill must not hold '{key}'")
+                    if key in ("com.apple.security.network.client", "com.apple.security.network.server"):
+                        fail(f"{autofill_bundle}: live signed zero-network AutoFill must not hold '{key}'")
 
 if failures:
     print("Security boundary verification FAILED:", file=sys.stderr)

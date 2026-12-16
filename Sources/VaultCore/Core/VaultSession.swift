@@ -56,7 +56,6 @@ public actor VaultSession {
     public let keychain: KeychainBridge
     public let sessionTokenStore: any SessionTokenStoring
     public let eventStore: AutoFillOutboxEventStore
-    public let uploadGrantStore: AutoFillUploadGrantStore
     public let identityPublisher: any CredentialIdentityPublishing
     public let configuration: VaultSessionConfiguration
 
@@ -94,7 +93,6 @@ public actor VaultSession {
         keychain: KeychainBridge,
         sessionTokenStore: any SessionTokenStoring,
         eventStore: AutoFillOutboxEventStore? = nil,
-        uploadGrantStore: AutoFillUploadGrantStore? = nil,
         identityPublisher: any CredentialIdentityPublishing = NoopCredentialIdentityPublisher(),
         sshAgentManager: any SSHAgentManaging = NoopSSHAgentManager(),
         configuration: VaultSessionConfiguration = VaultSessionConfiguration()
@@ -104,7 +102,6 @@ public actor VaultSession {
         self.keychain = keychain
         self.sessionTokenStore = sessionTokenStore
         self.eventStore = eventStore ?? AutoFillOutboxEventStore(keychain: keychain, store: fileStore)
-        self.uploadGrantStore = uploadGrantStore ?? AutoFillUploadGrantStore(keychain: keychain)
         self.identityPublisher = identityPublisher
         self.configuration = configuration
         self.syncService = VaultSyncService(fileStore: fileStore)

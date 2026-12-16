@@ -3,11 +3,11 @@ import VaultPrimitives
 import VaultAutoFillEngine
 import VaultStorage
 
-/// Composes the hybrid SQLite-backed AutoFill runtime inside the credential provider extension.
+/// Composes the pure zero-network SQLite-backed AutoFill runtime inside the credential provider extension.
 ///
 /// - Read path: 100% local SQLite `display_index` + O(1) single-row cipher reads.
-/// - Write path: Atomic SQLite optimistic cipher + `outbox_mutations` commit with optional
-///   bounded 2.5s direct Vaultwarden upload via short-lived scoped access grants.
+/// - Write path: Atomic SQLite optimistic cipher + encrypted `outbox_mutations` commit, drained
+///   by the host app upon wake/foreground (zero network entitlements or OAuth tokens in AutoFill).
 /// - Explicit `closeConnection()` on `lockAndReset()` / memory warning to prevent iOS `0xdead10cc`.
 actor AutoFillExtensionEnvironment {
     private var reader: VaultReader?
@@ -58,15 +58,12 @@ actor AutoFillExtensionEnvironment {
         let store = try makeSQLiteStore()
         let keychain = sharedKeychain()
         let eventStore = AutoFillOutboxEventStore(keychain: keychain, store: store)
-        let grantStore = AutoFillUploadGrantStore(keychain: keychain)
-        let uploader = URLSessionAutoFillDirectUploader(grantStore: grantStore, timeoutSeconds: 2.5)
 
         let created = VaultReader(
             store: store,
             keyring: VaultKeyring(maximumArgon2MemoryKiB: KDF.extensionSafeMaximumMemoryKiB),
             keychain: keychain,
-            eventStore: eventStore,
-            directUploader: uploader
+            eventStore: eventStore
         )
         self.reader = created
         return created

@@ -75,11 +75,10 @@ public struct EquivalentDomainMatcher: Sendable, Equatable {
 }
 
 extension VaultReader {
-    // MARK: - iOS Save Password Hybrid Write (`SupportsSavePasswordCredentials`)
+    // MARK: - iOS Save Password Zero-Network Local Outbox Write (`SupportsSavePasswordCredentials`)
 
     /// Encrypts and commits a confirmed password save/update directly into SQLite (`ciphers` +
-    /// `display_index` + `outbox_mutations`), attempting an immediate direct Vaultwarden upload
-    /// when online and falling back seamlessly to SQLite Outbox when offline.
+    /// `display_index` + `outbox_mutations`) for host drain, with zero network access in AutoFill.
     public func stageConfirmedPasswordSave(
         sessionID: String,
         targetCipherID: String?,
@@ -191,23 +190,6 @@ extension VaultReader {
             }
 
             finalCipherID = existingCipher.id
-            if let directUploader,
-               !existingCipher.id.hasPrefix("offline-"),
-               let uploaded = await directUploader.updateCipher(id: existingCipher.id, request: request, accountID: accountID) {
-                if let uploadedEntry = try? await AutoFillDisplayIndex.buildEntry(
-                    accountID: accountID,
-                    cipher: uploaded,
-                    plaintext: updatedDetail,
-                    keyring: keyring
-                ) {
-                    try? await store.completeOutboxMutation(
-                        mutationID: entry.id,
-                        committedCipher: uploaded,
-                        displayIndexEntry: uploadedEntry,
-                        accountID: accountID
-                    )
-                }
-            }
         } else {
             let uriString = normalizedHost.contains("://") ? normalizedHost : "https://\(normalizedHost)"
             let draft = PlaintextCipher(
@@ -256,24 +238,6 @@ extension VaultReader {
             }
 
             finalCipherID = tempID
-            if let directUploader,
-               let uploaded = await directUploader.createCipher(request, accountID: accountID) {
-                if let uploadedEntry = try? await AutoFillDisplayIndex.buildEntry(
-                    accountID: accountID,
-                    cipher: uploaded,
-                    plaintext: draft,
-                    keyring: keyring
-                ),
-                   (try? await store.completeOutboxMutation(
-                    mutationID: entry.id,
-                    committedCipher: uploaded,
-                    replacedTemporaryCipherID: tempID,
-                    displayIndexEntry: uploadedEntry,
-                    accountID: accountID
-                   )) != nil {
-                    finalCipherID = uploaded.id
-                }
-            }
         }
 
         // Clean up any prior .draft save for this sessionID in the background event outbox.

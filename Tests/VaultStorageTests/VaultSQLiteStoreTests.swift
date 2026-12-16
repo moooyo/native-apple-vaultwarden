@@ -288,7 +288,7 @@ struct VaultSQLiteStoreTests {
             accountID: "acct-1",
             entityType: .cipher,
             entityID: "c-1",
-            operation: .softDelete,
+            operation: .update,
             encPayload: Data()
         )
         try await store.enqueueOutboxMutation(emptyDelete)

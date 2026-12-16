@@ -120,9 +120,6 @@ extension VaultSession {
                     if case .offline = mapped { break outboxLoop }
                     if case .cancelled = mapped { break outboxLoop }
                 }
-
-            case .softDelete, .permanentDelete, .restore:
-                continue
             }
         }
 
