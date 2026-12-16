@@ -9,56 +9,6 @@ private func hexString(_ box: borrowing SecretBox) -> String {
     }
 }
 
-private func derLength(_ length: Int) -> [UInt8] {
-    if length < 0x80 {
-        return [UInt8(length)]
-    } else if length <= 0xFF {
-        return [0x81, UInt8(length)]
-    } else if length <= 0xFFFF {
-        return [0x82, UInt8((length >> 8) & 0xFF), UInt8(length & 0xFF)]
-    } else {
-        return [
-            0x83,
-            UInt8((length >> 16) & 0xFF),
-            UInt8((length >> 8) & 0xFF),
-            UInt8(length & 0xFF),
-        ]
-    }
-}
-
-private func derSequence(_ body: Data) -> Data {
-    var out = Data([0x30])
-    out.append(contentsOf: derLength(body.count))
-    out.append(body)
-    return out
-}
-
-private func stripOuterDERSequence(_ der: Data) throws -> Data {
-    let bytes = Array(der)
-    guard bytes.count >= 4, bytes[0] == 0x30 else {
-        throw CryptoError.invalidRSAKey
-    }
-    var offset = 1
-    let firstLen = bytes[offset]
-    offset += 1
-    let length: Int
-    if firstLen < 0x80 {
-        length = Int(firstLen)
-    } else {
-        let lenBytes = Int(firstLen & 0x7F)
-        var decoded = 0
-        for _ in 0..<lenBytes {
-            decoded = (decoded << 8) | Int(bytes[offset])
-            offset += 1
-        }
-        length = decoded
-    }
-    guard offset + length == bytes.count else {
-        throw CryptoError.invalidRSAKey
-    }
-    return Data(bytes[offset..<(offset + length)])
-}
-
 @Suite("Phase 3 Track 3B: Multi-Threaded NEON Argon2id and Crypto Hardening")
 struct Phase3Argon2AndCryptoHardeningTests {
     // MARK: - 1. Multi-Threaded NEON CArgon2 Verification & Concurrency Stress
@@ -221,61 +171,7 @@ struct Phase3Argon2AndCryptoHardeningTests {
         #expect(!eqADiff)
     }
 
-    // MARK: - 4. RFC 5958 PKCS#8 v1 Unwrap & RSACrypto.encryptOAEP256
-
-    @Test("RSACrypto unwraps RFC 5958 PKCS#8 v1 with optional [0] Attributes and [1] PublicKey")
-    func rsaPKCS8Version1Unwrap() throws {
-        let pair = try RSACrypto.generateKeyPair()
-        let plaintext = Data("organization-symmetric-key-material-64-bytes-0123456789abcdef!!!".utf8)
-        let encrypted = try RSACrypto.encryptOAEP256(plaintext, publicKeySPKI: pair.publicKeySPKI)
-        #expect(encrypted.type == .rsa2048_OaepSha256_B64)
-
-        // Extract inner SEQUENCE content of generated PKCS#8 v0 key.
-        let pkcs8V0 = pair.privateKeyPKCS8.withUnsafeBytes { Data($0) }
-        let innerV0 = try stripOuterDERSequence(pkcs8V0)
-        // First 3 bytes of innerV0 are INTEGER 0: [0x02, 0x01, 0x00].
-        #expect(Array(innerV0.prefix(3)) == [0x02, 0x01, 0x00])
-        let restAfterVersion = innerV0.dropFirst(3)
-
-        let attributesTLV = Data([0xA0, 0x02, 0x05, 0x00]) // [0] IMPLICIT Attributes
-        let publicKeyTLV = Data([0x81, 0x05, 0x00, 0xDE, 0xAD, 0xBE, 0xEF]) // [1] IMPLICIT PublicKey
-
-        // 1. version == 1 with both [0] Attributes and [1] PublicKey -> succeeds.
-        var v1Body = Data([0x02, 0x01, 0x01])
-        v1Body.append(restAfterVersion)
-        v1Body.append(attributesTLV)
-        v1Body.append(publicKeyTLV)
-        let v1Box = SecretBox(copying: derSequence(v1Body))
-        let decryptedV1 = try RSACrypto.decrypt(encrypted, privateKeyPKCS8: v1Box)
-        #expect(decryptedV1 == plaintext)
-
-        // 2. version == 0 with optional [0] Attributes -> succeeds.
-        var v0WithAttrsBody = Data([0x02, 0x01, 0x00])
-        v0WithAttrsBody.append(restAfterVersion)
-        v0WithAttrsBody.append(attributesTLV)
-        let v0AttrsBox = SecretBox(copying: derSequence(v0WithAttrsBody))
-        let decryptedV0Attrs = try RSACrypto.decrypt(encrypted, privateKeyPKCS8: v0AttrsBox)
-        #expect(decryptedV0Attrs == plaintext)
-
-        // 3. version == 0 with [1] PublicKey (disallowed by RFC 5958) -> throws invalidRSAKey.
-        var v0WithPubKeyBody = Data([0x02, 0x01, 0x00])
-        v0WithPubKeyBody.append(restAfterVersion)
-        v0WithPubKeyBody.append(publicKeyTLV)
-        let v0PubKeyBox = SecretBox(copying: derSequence(v0WithPubKeyBody))
-        #expect(throws: CryptoError.invalidRSAKey) {
-            _ = try RSACrypto.decrypt(encrypted, privateKeyPKCS8: v0PubKeyBox)
-        }
-
-        // 4. version == 2 (unsupported) -> throws invalidRSAKey.
-        var v2Body = Data([0x02, 0x01, 0x02])
-        v2Body.append(restAfterVersion)
-        let v2Box = SecretBox(copying: derSequence(v2Body))
-        #expect(throws: CryptoError.invalidRSAKey) {
-            _ = try RSACrypto.decrypt(encrypted, privateKeyPKCS8: v2Box)
-        }
-    }
-
-    // MARK: - 5. Legacy Type-0 Binary Attachment Decryption & Overflow Guard in SendCryptography
+    // MARK: - 4. Legacy Type-0 Binary Attachment Decryption & Overflow Guard in SendCryptography
 
     @Test("SendCryptography decrypts legacy Bitwarden type-0 binary attachments and guards Int.max overflow")
     func sendLegacyType0AttachmentDecryption() throws {

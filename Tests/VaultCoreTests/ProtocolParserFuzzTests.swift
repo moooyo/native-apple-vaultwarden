@@ -232,11 +232,6 @@ struct ProtocolParserFuzzTests {
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let keychain = KeychainBridge(
-            configuration: .dataProtection(accessGroup: "fuzz.group", service: "fuzz.ovsnap"),
-            itemStore: InMemoryKeychainItemStore(),
-            secureEnclave: InMemorySecureEnclaveKeyStore()
-        )
         let store = AutoFillSnapshotStore(directoryURL: tempDir)
         let keyring = VaultKeyring()
         let userKey = try SymmetricCryptoKey.random()

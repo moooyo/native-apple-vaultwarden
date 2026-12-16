@@ -6,7 +6,7 @@ import VaultPrimitives
 /// before first login) and custom HTTP headers (such as Cloudflare Access service tokens).
 ///
 /// Security: Existing custom HTTP header values are never displayed back into the UI layer.
-/// Only header names are rendered; replacing them writes directly through `VaultCoreServicing`
+/// Only header names are rendered; replacing them writes directly through `VaultSession`
 /// (for signed-in accounts) or private non-observable storage on `HomelabNetworkViewModel`
 /// (for first login).
 struct HomelabNetworkSheet: View {
