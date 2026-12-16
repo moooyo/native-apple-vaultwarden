@@ -1,13 +1,14 @@
 import Foundation
 import VaultPrimitives
 
-/// Single-active personal vault sync service.
+/// Single-active personal vault sync service with per-account single-flight coalescing.
 ///
 /// Checks `/api/accounts/revision-date` before pulling `/api/sync`, skips remote organization
-/// ciphers (`organizationId != nil`), detects server `profile.key` rotations, and persists
-/// the resulting E2EE mirror atomically into `VaultFileStore`.
-public struct VaultSyncService: Sendable {
+/// ciphers (`organizationId != nil`), detects server `profile.key` rotations, recovers cleanly
+/// from corrupted local cache files, and persists updates atomically into `VaultFileStore`.
+public actor VaultSyncService {
     private let fileStore: VaultFileStore
+    private var inFlightSyncs: [String: (forceFull: Bool, task: Task<SyncOutcome, Error>)] = [:]
 
     public init(fileStore: VaultFileStore) {
         self.fileStore = fileStore
@@ -19,7 +20,39 @@ public struct VaultSyncService: Sendable {
         apiClient: BitwardenAPIClient,
         forceFullSync: Bool = false
     ) async throws -> SyncOutcome {
-        let existingCache = try await fileStore.loadVaultCache(accountID: account.id)
+        // Coalesce concurrent sync calls for the same account unless a caller escalates to forceFullSync.
+        if let existing = inFlightSyncs[account.id], (!forceFullSync || existing.forceFull) {
+            return try await existing.task.value
+        }
+
+        let task = Task<SyncOutcome, Error> {
+            try await Self.performSync(
+                fileStore: fileStore,
+                account: account,
+                generation: generation,
+                apiClient: apiClient,
+                forceFullSync: forceFullSync
+            )
+        }
+        inFlightSyncs[account.id] = (forceFullSync, task)
+        defer {
+            if inFlightSyncs[account.id]?.task == task {
+                inFlightSyncs.removeValue(forKey: account.id)
+            }
+        }
+        return try await task.value
+    }
+
+    private static func performSync(
+        fileStore: VaultFileStore,
+        account: StoredAccount,
+        generation: UInt64,
+        apiClient: BitwardenAPIClient,
+        forceFullSync: Bool
+    ) async throws -> SyncOutcome {
+        // `vault-cache.json` is strictly a rebuildable server mirror; recover from corrupt disk JSON
+        // by treating it as empty so `/api/sync` rebuilds it cleanly.
+        let existingCache = (try? await fileStore.loadVaultCache(accountID: account.id)) ?? VaultCache()
         let now = Date()
 
         // 1. Cheap revision-date pre-check when not forcing a full sync.
@@ -34,15 +67,18 @@ public struct VaultSyncService: Sendable {
                     let formatted = BitwardenJSON.formatISO8601Date(remoteDate)
                     remoteRevisionString = formatted
                     if formatted == localRevision {
-                        var updatedCache = existingCache
-                        updatedCache.syncState.lastSyncDate = now
-                        try await fileStore.saveVaultCache(updatedCache, accountID: account.id)
+                        // Mutate atomically against the latest cache so concurrent local mutations
+                        // committed while `revisionDate` was in flight are never overwritten.
+                        let counts = try await fileStore.mutateVaultCache(accountID: account.id) { cache in
+                            cache.syncState.lastSyncDate = now
+                            return (cache.ciphers.count, cache.folders.count)
+                        }
                         return SyncOutcome(
                             accountID: account.id,
                             skippedUnchanged: true,
                             fullSyncPerformed: false,
-                            cipherCount: existingCache.ciphers.count,
-                            folderCount: existingCache.folders.count,
+                            cipherCount: counts.0,
+                            folderCount: counts.1,
                             syncedAt: now
                         )
                     }
@@ -65,23 +101,22 @@ public struct VaultSyncService: Sendable {
             excludeDomains: false
         )
 
-        // 3. Detect server-side protected UserKey rotation.
-        var keyChanged = false
-        var updatedAccount = account
-        if let serverKey = syncResponse.profile.key?.stringValue,
-           !serverKey.isEmpty,
-           serverKey != account.protectedUserKey {
-            updatedAccount.protectedUserKey = serverKey
-            keyChanged = true
-        }
-        if let serverName = syncResponse.profile.name {
-            updatedAccount.name = serverName
-        }
-        if let serverStamp = syncResponse.profile.securityStamp {
-            updatedAccount.securityStamp = serverStamp
-        }
-        if updatedAccount != account {
-            try await fileStore.upsertAccount(updatedAccount, setActive: false)
+        // 3. Detect server-side protected UserKey rotation & update profile metadata atomically
+        // without clobbering concurrent biometric or session-status changes.
+        let serverKey = syncResponse.profile.key?.stringValue
+        let keyChanged = (serverKey?.isEmpty == false) && (serverKey != account.protectedUserKey)
+        let serverName = syncResponse.profile.name
+        let serverStamp = syncResponse.profile.securityStamp
+        _ = try await fileStore.mutateAccount(id: account.id) { stored in
+            if let serverKey, !serverKey.isEmpty, serverKey != stored.protectedUserKey {
+                stored.protectedUserKey = serverKey
+            }
+            if let serverName {
+                stored.name = serverName
+            }
+            if let serverStamp {
+                stored.securityStamp = serverStamp
+            }
         }
 
         // 4. Filter strictly to personal ciphers (`organizationId == nil`).

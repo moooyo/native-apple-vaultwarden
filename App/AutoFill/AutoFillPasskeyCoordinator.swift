@@ -242,8 +242,8 @@ final class AutoFillPasskeyCoordinator {
                     return .cancelled(.failed)
                 }
 
-                // Durably stage in shared Keychain BEFORE returning attestationObject.
-                let inbox = await environment.makeEventInbox()
+                // Durably stage in encrypted App Group inbox BEFORE returning attestationObject.
+                let inbox = try await environment.makeEventInbox()
                 try await inbox.append(.passkeyRegistered(staged))
 
                 let passkeyRecordID = CredentialRecordIdentifier.encode(

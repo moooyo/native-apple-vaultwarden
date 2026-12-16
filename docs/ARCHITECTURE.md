@@ -71,13 +71,13 @@ Because `VaultFileStore` keeps zero long-lived file descriptors open, iOS requir
 
 ---
 
-## 5. Zero-Network AutoFill & Passkey Extension (`OVS1`)
+## 5. Zero-Network AutoFill & Passkey Extension (`OVS2`)
 
 `OpenVaultAutoFill.appex` operates without network entitlements and without linking `VaultCore` or `VaultUI`:
 
-- **Atomic `OVS1` snapshot (`AutoFillSnapshotStore`):** A single AES-256-GCM sealed file (`snapshot.ovsnap`) under `<AppGroup>/snapshots/<accountTag>/` keyed by `HKDF(UserKey)`, written atomically via `DurableAtomicFileIO` (`open_dprotected_np` Class A on iOS, `0o600`, `isExcludedFromBackup = true`). Excludes SSH keys and archived/trashed items.
+- **Single-sealed `OVS2` snapshot (`AutoFillSnapshotStore`):** A single fully AES-256-GCM authenticated file (`<accountTag>.ovsnap`) under `<AppGroup>/snapshots/` keyed by `HKDF(UserKey)`, written atomically (`0o600`, iOS `.completeFileProtection`, `isExcludedFromBackup = true`) with zero long-lived open file descriptors. Excludes SSH keys and archived/trashed items.
 - **Access control (`AutoFillAccessStateStore`):** Tracks the active account, access mode (`.activeAppSession` or `.independentBiometric`), and `hostUnlocked` flag in the shared App Group Keychain.
-- **Shared Keychain event queue (`AutoFillEventInbox`):** Newly saved passwords, registered passkeys, WebAuthn `signCount` updates (batched cleanly), and relying-party credential update reports are persisted in the shared Data Protection Keychain and drained online by `VaultSession.drainAutoFillInbox()`.
+- **Encrypted App Group event queue (`AutoFillEventInbox`):** Newly saved passwords, registered passkeys, in-place coalesced WebAuthn `signCount` updates, and relying-party credential update reports are persisted in `<AppGroup>/inbox/<accountTag>.ovbox` (AES-256-GCM sealed under a single 32-byte key in shared Keychain, with 24-hour expiry for orphaned drafts) and drained online by `VaultSession.drainAutoFillInbox()`.
 
 ---
 

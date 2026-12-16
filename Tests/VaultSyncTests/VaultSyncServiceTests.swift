@@ -180,6 +180,25 @@ struct VaultSyncServiceTests {
         #expect(outcome2.skippedUnchanged == true)
         #expect(outcome2.fullSyncPerformed == false)
         #expect(syncCalls.withLock { $0 } == 1)
+
+        // 3. Corrupt vault-cache.json recovers automatically by pulling a fresh /api/sync
+        let accountsDir = root.appendingPathComponent("accounts", isDirectory: true)
+        let cachePaths = try FileManager.default
+            .subpathsOfDirectory(atPath: accountsDir.path)
+            .filter { $0.hasSuffix("vault-cache.json") }
+        #expect(cachePaths.count == 1)
+        try Data("{corrupt-json".utf8).write(to: accountsDir.appendingPathComponent(cachePaths[0]))
+        await fileStore.evictMemoryCaches()
+
+        let outcome3 = try await syncService.syncIfNeeded(
+            account: account,
+            generation: 1,
+            apiClient: client,
+            forceFullSync: false
+        )
+        #expect(outcome3.fullSyncPerformed == true)
+        #expect(outcome3.cipherCount == 1)
+        #expect(syncCalls.withLock { $0 } == 2)
     }
 
     @Test("Full-replacement identity publisher replaces active set cleanly and wipes on lock")

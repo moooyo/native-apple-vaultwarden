@@ -263,7 +263,8 @@ struct VaultReaderTestFixture {
         try await keychain.enableBiometricUnlock(userKey: userKey, accountID: accountID)
 
         let accessState = AutoFillAccessStateStore(keychain: keychain)
-        let eventInbox = AutoFillEventInbox(keychain: keychain) {}
+        let inboxDir = dir.appendingPathComponent("inbox", isDirectory: true)
+        let eventInbox = AutoFillEventInbox(keychain: keychain, directoryURL: inboxDir) {}
         let keyring = VaultKeyring()
         let reader = VaultReader(
             snapshotStore: snapshotStore,

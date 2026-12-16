@@ -425,4 +425,26 @@ struct AuthMiddlewareTests {
         )
         #expect(reused == "tok-rotated")
     }
+
+    @Test("Failed token refresh propagates error and clears stale expired grant instead of returning it")
+    func failedRefreshNeverReturnsExpiredGrant() async throws {
+        let base = ContinuousClock.now
+        let middleware = AuthMiddleware(now: { base.advanced(by: .seconds(120)) })
+        let lease = UInt64(1)
+        await middleware.installGrant(
+            accountID: "acct-fail",
+            generation: lease,
+            grant: AccessGrant(token: "tok-expired", expiresIn: 60, now: base)
+        )
+
+        await #expect(throws: NetworkingError.unauthorized(message: "Refresh token revoked")) {
+            _ = try await middleware.validBearer(
+                accountID: "acct-fail",
+                generation: lease,
+                refreshHandler: { _, _ in
+                    throw NetworkingError.unauthorized(message: "Refresh token revoked")
+                }
+            )
+        }
+    }
 }

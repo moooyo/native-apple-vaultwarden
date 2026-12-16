@@ -297,6 +297,22 @@ public actor VaultFileStore {
         cachedRegistry = registry
     }
 
+    @discardableResult
+    public func mutateAccount(
+        id: String,
+        _ body: (inout StoredAccount) -> Void
+    ) throws -> StoredAccount? {
+        var registry = try loadRegistry()
+        guard var account = registry.accounts[id] else { return nil }
+        let before = account
+        body(&account)
+        guard account != before else { return account }
+        registry.accounts[id] = account
+        try writeJSON(registry, to: accountsFileURL)
+        cachedRegistry = registry
+        return account
+    }
+
     public func setActiveAccount(id: String?) throws {
         var registry = try loadRegistry()
         if let id, registry.accounts[id] == nil {

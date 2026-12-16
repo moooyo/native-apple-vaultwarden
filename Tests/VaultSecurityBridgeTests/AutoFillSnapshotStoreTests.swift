@@ -90,7 +90,7 @@ struct AutoFillSnapshotStoreTests {
         // Verify zero plaintext secret leakage on disk.
         let fileURL = AutoFillSnapshotStore.snapshotURL(in: dir, accountID: "acct-1")
         let rawFile = try Data(contentsOf: fileURL)
-        #expect(rawFile.prefix(4) == Data("OVS1".utf8))
+        #expect(rawFile.prefix(4) == Data("OVS2".utf8))
         #expect(rawFile.range(of: Data("SecretPassword!42".utf8)) == nil)
         #expect(rawFile.range(of: Data("JBSWY3DPEHPK3PXP".utf8)) == nil)
         #expect(rawFile.range(of: Data("top-secret-note-cipher-42".utf8)) == nil)
@@ -177,9 +177,9 @@ struct AutoFillSnapshotStoreTests {
         }
     }
 
-    @Test("Rejects tampered reprompt flag in unauthenticated OVS1 cipherSection")
+    @Test("Rejects any byte tampering across the fully GCM-authenticated OVS2 snapshot")
     func rejectsTamperedCipherSectionReprompt() async throws {
-        let dir = try TempTestDirectory.make(prefix: "OVS1-RepromptTamper")
+        let dir = try TempTestDirectory.make(prefix: "OVS2-FullGCMTamper")
         defer { TempTestDirectory.remove(dir) }
 
         let keyring = VaultKeyring()
@@ -202,19 +202,14 @@ struct AutoFillSnapshotStoreTests {
             keyring: keyring
         )
 
-        // Tamper `"reprompt":1` -> `"reprompt":0` in-place (preserving exact byte length / AAD)
+        // Flip a byte near the end of the file (previously unauthenticated cipherSection in OVS1)
         let fileURL = AutoFillSnapshotStore.snapshotURL(in: dir, accountID: "acct-rep")
         var bytes = try Data(contentsOf: fileURL)
-        let needle = Data("\"reprompt\":1".utf8)
-        let replacement = Data("\"reprompt\":0".utf8)
-        let range = try #require(bytes.range(of: needle))
-        bytes.replaceSubrange(range, with: replacement)
+        bytes[bytes.count - 20] ^= 0xFF
         try bytes.write(to: fileURL)
 
-        let reader = try await store.openSnapshot(accountID: "acct-rep", keyring: keyring)
         await #expect(throws: SecurityBridgeError.invalidHandoffEnvelope) {
-            _ = try await reader.loadCipher(id: "c-reprompt")
+            _ = try await store.openSnapshot(accountID: "acct-rep", keyring: keyring)
         }
-        await reader.close()
     }
 }

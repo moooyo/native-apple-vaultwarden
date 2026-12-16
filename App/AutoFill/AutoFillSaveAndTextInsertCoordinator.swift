@@ -183,7 +183,7 @@ final class AutoFillSaveAndTextInsertCoordinator {
                     username: input.username,
                     password: input.password
                 )
-                let inbox = await env.makeEventInbox()
+                let inbox = try await env.makeEventInbox()
                 guard !Task.isCancelled else { return }
                 try await inbox.append(.passwordSaved(entry))
                 guard !Task.isCancelled else { return }

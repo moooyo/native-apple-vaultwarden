@@ -1,3 +1,5 @@
+import CryptoKit
+import Darwin
 import Foundation
 import VaultPrimitives
 
@@ -155,7 +157,6 @@ public enum AutoFillCredentialUpdateEvent: Codable, Sendable, Equatable {
     case unusedPassword(domain: String, userName: String, reportedAt: Date)
 }
 
-/// Queued credential update entry ready for host-app drain.
 public struct StagedCredentialUpdate: Codable, Sendable, Equatable {
     public let id: String
     public let accountID: String
@@ -226,7 +227,7 @@ public enum AutoFillInboxEvent: Codable, Sendable, Equatable {
     }
 }
 
-/// Snapshot of all pending events in `AutoFillEventInbox` for a single account.
+/// Coalesced view of pending staged AutoFill events for a single account.
 public struct AutoFillInboxSnapshot: Sendable, Equatable {
     public let passkeyRegistrations: [StagedPasskeyRegistration]
     public let passkeySignCountUpdates: [StagedPasskeySignCount]
@@ -270,26 +271,40 @@ public struct AutoFillInboxSnapshot: Sendable, Equatable {
     }
 }
 
-// MARK: - Keychain-Backed Event Queue
+// MARK: - Encrypted App-Group File Event Queue
 
-/// Shared Data Protection Keychain event queue for AutoFill extension-to-host handoff.
+/// Encrypted single-file-per-account event queue for AutoFill extension-to-host handoff.
 ///
-/// Each staged event is stored under its own key (`ov.af.evt.<accountTag>.<eventID>`) via
-/// `SecItemAdd` and deleted individually on host acknowledgement, eliminating App Group file
-/// locks, ECIES keypair ceremonies, and read-modify-write races.
+/// Stores each account's pending events in `<AppGroup>/inbox/<accountTag>.ovbox` sealed with
+/// AES-256-GCM under a single 32-byte symmetric key stored in the shared Data Protection Keychain
+/// (`ov.af.inbox-key`). Eliminates multi-item `kSecMatchLimitAll` Keychain scans, keeps plaintext
+/// passwords and passkey private keys out of Keychain, coalesces repeated `signCount` updates
+/// in-place, and automatically expires stale orphaned `.draft` password saves after 24 hours.
 public actor AutoFillEventInbox {
-    public static let keyPrefix = "ov.af.evt."
+    public static let inboxKeyAccount = "ov.af.inbox-key"
     public static let darwinNotificationName = "dev.moooyo.openvault.autofill.inbox-changed"
     public static let maximumPendingEventsPerAccount = 256
+    public static let draftExpirationInterval: TimeInterval = 24 * 60 * 60
+
+    private static let fileMagic = Data("OVB1".utf8)
+    private static let fileExtension = "ovbox"
+
+    private struct InboxFilePayload: Codable, Sendable {
+        var accountID: String
+        var events: [AutoFillInboxEvent]
+    }
 
     private let keychain: KeychainBridge
+    private let directoryURL: URL
     private let postDarwinNotification: @Sendable () -> Void
 
     public init(
         keychain: KeychainBridge,
+        directoryURL: URL,
         postDarwinNotification: @escaping @Sendable () -> Void = AutoFillEventInbox.defaultPostDarwinNotification
     ) {
         self.keychain = keychain
+        self.directoryURL = directoryURL
         self.postDarwinNotification = postDarwinNotification
     }
 
@@ -297,42 +312,101 @@ public actor AutoFillEventInbox {
         !id.isEmpty && id.count <= 128 && id.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }
     }
 
-    public static func accountPrefix(for accountID: String) -> String {
-        "\(keyPrefix)\(CredentialRecordIdentifier.accountTag(for: accountID))."
+    public static func inboxFileURL(in directoryURL: URL, accountID: String) -> URL {
+        directoryURL.appendingPathComponent(
+            "\(CredentialRecordIdentifier.accountTag(for: accountID)).\(fileExtension)",
+            isDirectory: false
+        )
     }
 
-    public static func itemKey(accountID: String, eventID: String) -> String {
-        "\(accountPrefix(for: accountID))\(eventID)"
-    }
-
-    /// Appends a single staged event to the shared Data Protection Keychain without requiring
-    /// biometrics, and broadcasts a Darwin notification so the macOS host wakes up promptly.
+    /// Appends (or coalesces in-place) a staged event in `accountID`'s encrypted inbox file and
+    /// broadcasts a Darwin notification so the macOS host wakes up promptly.
     public func append(_ event: AutoFillInboxEvent) async throws {
         guard event.isValid else {
             throw SecurityBridgeError.invalidHandoffEnvelope
         }
 
-        let existing = try await keychain.listAccounts(prefix: Self.accountPrefix(for: event.accountID))
-        guard existing.count < Self.maximumPendingEventsPerAccount else {
-            throw SecurityBridgeError.storageUnavailable
+        let key = try await loadOrCreateInboxKey()
+        let now = Date()
+
+        try withAccountLock(accountID: event.accountID) {
+            var events = readEventsLocked(accountID: event.accountID, key: key, deleteIfCorrupt: true)
+            Self.pruneExpiredDrafts(&events, now: now)
+
+            switch event {
+            case .passkeySignCount(let incoming):
+                let targetKey = AutoFillInboxSnapshot.signCountKey(
+                    cipherID: incoming.cipherID,
+                    credentialID: incoming.credentialID
+                )
+                var mergedSignCount = incoming.signCount
+                events.removeAll { existing in
+                    guard case .passkeySignCount(let sc) = existing,
+                          AutoFillInboxSnapshot.signCountKey(cipherID: sc.cipherID, credentialID: sc.credentialID) == targetKey else {
+                        return false
+                    }
+                    mergedSignCount = max(mergedSignCount, sc.signCount)
+                    return true
+                }
+                guard events.count < Self.maximumPendingEventsPerAccount else {
+                    throw SecurityBridgeError.storageUnavailable
+                }
+                let coalesced = StagedPasskeySignCount(
+                    id: incoming.id,
+                    accountID: incoming.accountID,
+                    cipherID: incoming.cipherID,
+                    credentialID: incoming.credentialID,
+                    signCount: mergedSignCount,
+                    updatedAt: incoming.updatedAt
+                )
+                events.append(.passkeySignCount(coalesced))
+
+            case .passwordSaved(let incoming):
+                if incoming.state == .confirmed {
+                    // Immediately supersede any draft save for the same AutoFill session.
+                    events.removeAll { existing in
+                        guard case .passwordSaved(let save) = existing else { return false }
+                        return save.state == .draft && save.sessionID == incoming.sessionID
+                    }
+                }
+                guard events.count < Self.maximumPendingEventsPerAccount else {
+                    throw SecurityBridgeError.storageUnavailable
+                }
+                events.append(event)
+
+            case .passkeyRegistered, .credentialUpdated:
+                guard events.count < Self.maximumPendingEventsPerAccount else {
+                    throw SecurityBridgeError.storageUnavailable
+                }
+                events.append(event)
+            }
+
+            try writeEventsLocked(events, accountID: event.accountID, key: key)
         }
 
-        let encoded = try JSONEncoder().encode(event)
-        let key = Self.itemKey(accountID: event.accountID, eventID: event.id)
-        try await keychain.addSecret(encoded, account: key, biometryGated: false)
         postDarwinNotification()
     }
 
-    /// Returns the number of staged pending events for `accountID` without decoding payloads.
+    /// Returns the number of staged pending events for `accountID`.
     public func pendingCount(accountID: String) async throws -> Int {
         guard !accountID.isEmpty else { return 0 }
-        return try await keychain.listAccounts(prefix: Self.accountPrefix(for: accountID)).count
+        guard let key = try await loadExistingInboxKey() else { return 0 }
+        return try withAccountLock(accountID: accountID) {
+            readEventsLocked(accountID: accountID, key: key, deleteIfCorrupt: false).count
+        }
     }
 
-    /// Returns `true` when any account currently has staged pending events in the shared Keychain.
+    /// Returns `true` when any account currently has an encrypted inbox file with pending events.
     public func hasAnyPendingEvents() async throws -> Bool {
-        let keys = try await keychain.listAccounts(prefix: Self.keyPrefix)
-        return !keys.isEmpty
+        guard FileManager.default.fileExists(atPath: directoryURL.path),
+              let entries = try? FileManager.default.contentsOfDirectory(
+                at: directoryURL,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+              ) else {
+            return false
+        }
+        return entries.contains { $0.pathExtension == Self.fileExtension }
     }
 
     /// Extension-side read-only snapshot of pending events for `accountID`.
@@ -340,7 +414,7 @@ public actor AutoFillEventInbox {
         try await readPendingSnapshot(accountID: accountID, allowMutations: false)
     }
 
-    /// Host-side snapshot that also removes corrupt entries and drafts superseded by confirmed saves.
+    /// Host-side snapshot that also prunes corrupt files, expired drafts, and superseded drafts.
     public func drainSnapshot(accountID: String) async throws -> AutoFillInboxSnapshot {
         try await readPendingSnapshot(accountID: accountID, allowMutations: true)
     }
@@ -350,64 +424,72 @@ public actor AutoFillEventInbox {
         guard Self.isValidID(id), !accountID.isEmpty else {
             throw SecurityBridgeError.invalidHandoffEnvelope
         }
-        try await keychain.removeSecret(account: Self.itemKey(accountID: accountID, eventID: id))
+        await acknowledge(ids: [id], accountID: accountID)
     }
 
-    /// Best-effort batch acknowledgement of multiple imported events.
+    /// Best-effort batch acknowledgement of multiple imported events in a single atomic rewrite.
     public func acknowledge(ids: [String], accountID: String) async {
-        for id in ids {
-            try? await acknowledge(id: id, accountID: accountID)
+        guard !ids.isEmpty, !accountID.isEmpty else { return }
+        guard let key = try? await loadExistingInboxKey() else { return }
+        let removeSet = Set(ids)
+        _ = try? withAccountLock(accountID: accountID) {
+            var events = readEventsLocked(accountID: accountID, key: key, deleteIfCorrupt: true)
+            let before = events.count
+            events.removeAll { removeSet.contains($0.id) }
+            if events.count != before {
+                try writeEventsLocked(events, accountID: accountID, key: key)
+            }
         }
     }
 
     /// Deletes all staged events for `accountID` (called on sign-out).
     public func clearAccount(accountID: String) async {
         guard !accountID.isEmpty else { return }
-        guard let keys = try? await keychain.listAccounts(prefix: Self.accountPrefix(for: accountID)) else {
-            return
-        }
-        for key in keys {
-            try? await keychain.removeSecret(account: key)
+        _ = try? withAccountLock(accountID: accountID) {
+            let fileURL = Self.inboxFileURL(in: directoryURL, accountID: accountID)
+            try? FileManager.default.removeItem(at: fileURL)
         }
     }
 
-    // MARK: - Private
+    // MARK: - Private Storage & Crypto
 
     private func readPendingSnapshot(accountID: String, allowMutations: Bool) async throws -> AutoFillInboxSnapshot {
         guard !accountID.isEmpty else {
             throw SecurityBridgeError.invalidHandoffEnvelope
         }
+        guard let key = try await loadExistingInboxKey() else {
+            return AutoFillInboxSnapshot()
+        }
 
-        let prefix = Self.accountPrefix(for: accountID)
-        let keys = try await keychain.listAccounts(prefix: prefix)
-        guard !keys.isEmpty else { return AutoFillInboxSnapshot() }
+        let now = Date()
+        let events: [AutoFillInboxEvent] = try withAccountLock(accountID: accountID) {
+            var loaded = readEventsLocked(accountID: accountID, key: key, deleteIfCorrupt: allowMutations)
+            if allowMutations {
+                let before = loaded.count
+                Self.pruneExpiredDrafts(&loaded, now: now)
+                let confirmedSessionIDs = Set(loaded.compactMap { event -> String? in
+                    guard case .passwordSaved(let save) = event, save.state == .confirmed else { return nil }
+                    return save.sessionID
+                })
+                loaded.removeAll { event in
+                    guard case .passwordSaved(let save) = event, save.state == .draft else { return false }
+                    return confirmedSessionIDs.contains(save.sessionID)
+                }
+                if loaded.count != before {
+                    try? writeEventsLocked(loaded, accountID: accountID, key: key)
+                }
+            }
+            return loaded
+        }
 
-        let decoder = JSONDecoder()
+        guard !events.isEmpty else { return AutoFillInboxSnapshot() }
+
         var passkeys: [StagedPasskeyRegistration] = []
         var signCountUpdates: [StagedPasskeySignCount] = []
         var rawPasswordSaves: [StagedPasswordSave] = []
         var credentialUpdates: [StagedCredentialUpdate] = []
 
-        for key in keys {
-            let expectedID = String(key.dropFirst(prefix.count))
-            let raw: Data?
-            do {
-                raw = try await keychain.getSecret(account: key)
-            } catch SecurityBridgeError.notFound {
-                continue
-            }
-            guard let raw else { continue }
-
-            guard let event = try? decoder.decode(AutoFillInboxEvent.self, from: raw),
-                  event.isValid,
-                  event.accountID == accountID,
-                  event.id == expectedID else {
-                if allowMutations {
-                    try? await keychain.removeSecret(account: key)
-                }
-                continue
-            }
-
+        for event in events {
             switch event {
             case .passkeyRegistered(let reg): passkeys.append(reg)
             case .passkeySignCount(let sc): signCountUpdates.append(sc)
@@ -440,11 +522,6 @@ public actor AutoFillEventInbox {
             }
         }
         drafts.sort { $0.updatedAt < $1.updatedAt }
-        if allowMutations {
-            for obsoleteID in supersededDraftIDs {
-                try? await acknowledge(id: obsoleteID, accountID: accountID)
-            }
-        }
 
         return AutoFillInboxSnapshot(
             passkeyRegistrations: passkeys,
@@ -456,6 +533,137 @@ public actor AutoFillEventInbox {
             supersededDraftEventIDs: supersededDraftIDs,
             credentialUpdates: credentialUpdates
         )
+    }
+
+    private static func pruneExpiredDrafts(_ events: inout [AutoFillInboxEvent], now: Date) {
+        events.removeAll { event in
+            guard case .passwordSaved(let save) = event, save.state == .draft else { return false }
+            return now.timeIntervalSince(save.updatedAt) > draftExpirationInterval
+        }
+    }
+
+    private func loadExistingInboxKey() async throws -> SymmetricKey? {
+        guard var raw = try await keychain.getSecret(account: Self.inboxKeyAccount) else {
+            return nil
+        }
+        defer { raw.withUnsafeMutableBytes(SecureBytes.erase) }
+        guard raw.count == 32 else { return nil }
+        return SymmetricKey(data: raw)
+    }
+
+    private func loadOrCreateInboxKey() async throws -> SymmetricKey {
+        if let existing = try await loadExistingInboxKey() {
+            return existing
+        }
+        var generated = try SecureRandom.bytes(32)
+        defer { generated.withUnsafeMutableBytes(SecureBytes.erase) }
+        do {
+            try await keychain.addSecret(generated, account: Self.inboxKeyAccount, biometryGated: false)
+            return SymmetricKey(data: generated)
+        } catch {
+            // Concurrent process may have created the key first; re-read before failing.
+            if let existing = try await loadExistingInboxKey() {
+                return existing
+            }
+            throw error
+        }
+    }
+
+    private static func makeAAD(accountID: String) -> Data {
+        var aad = Data(capacity: fileMagic.count + accountID.utf8.count)
+        aad.append(fileMagic)
+        aad.append(contentsOf: accountID.utf8)
+        return aad
+    }
+
+    private func readEventsLocked(
+        accountID: String,
+        key: SymmetricKey,
+        deleteIfCorrupt: Bool
+    ) -> [AutoFillInboxEvent] {
+        let fileURL = Self.inboxFileURL(in: directoryURL, accountID: accountID)
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            return []
+        }
+        guard let raw = try? Data(contentsOf: fileURL),
+              raw.count >= Self.fileMagic.count + 28,
+              raw.prefix(Self.fileMagic.count) == Self.fileMagic,
+              let box = try? AES.GCM.SealedBox(combined: raw.dropFirst(Self.fileMagic.count)),
+              let plaintext = try? AES.GCM.open(box, using: key, authenticating: Self.makeAAD(accountID: accountID)),
+              let payload = try? JSONDecoder().decode(InboxFilePayload.self, from: plaintext),
+              payload.accountID == accountID else {
+            if deleteIfCorrupt {
+                try? FileManager.default.removeItem(at: fileURL)
+            }
+            return []
+        }
+        return payload.events.filter { $0.isValid && $0.accountID == accountID }
+    }
+
+    private func writeEventsLocked(
+        _ events: [AutoFillInboxEvent],
+        accountID: String,
+        key: SymmetricKey
+    ) throws {
+        var fileURL = Self.inboxFileURL(in: directoryURL, accountID: accountID)
+        if events.isEmpty {
+            try? FileManager.default.removeItem(at: fileURL)
+            return
+        }
+
+        try ensureInboxDirectory()
+        let payload = InboxFilePayload(accountID: accountID, events: events)
+        let plaintext = try JSONEncoder().encode(payload)
+        let sealed = try AES.GCM.seal(plaintext, using: key, authenticating: Self.makeAAD(accountID: accountID))
+        guard let combined = sealed.combined else {
+            throw SecurityBridgeError.invalidHandoffEnvelope
+        }
+
+        var fileBytes = Data(capacity: Self.fileMagic.count + combined.count)
+        fileBytes.append(Self.fileMagic)
+        fileBytes.append(combined)
+
+        var options: Data.WritingOptions = [.atomic]
+        #if os(iOS)
+        options.insert(.completeFileProtection)
+        #endif
+        try fileBytes.write(to: fileURL, options: options)
+        try? FileManager.default.setAttributes(
+            [.posixPermissions: NSNumber(value: 0o600)],
+            ofItemAtPath: fileURL.path
+        )
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? fileURL.setResourceValues(values)
+    }
+
+    private func ensureInboxDirectory() throws {
+        try FileManager.default.createDirectory(
+            at: directoryURL,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: NSNumber(value: 0o700)]
+        )
+    }
+
+    private func withAccountLock<T>(accountID: String, _ body: () throws -> T) throws -> T {
+        try ensureInboxDirectory()
+        let lockURL = directoryURL.appendingPathComponent(
+            "\(CredentialRecordIdentifier.accountTag(for: accountID)).lock",
+            isDirectory: false
+        )
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        var coordError: NSError?
+        var bodyResult: Result<T, Error>?
+        coordinator.coordinate(writingItemAt: lockURL, options: [], error: &coordError) { _ in
+            bodyResult = Result { try body() }
+        }
+        if let coordError {
+            throw SecurityBridgeError.storageUnavailable
+        }
+        guard let bodyResult else {
+            throw SecurityBridgeError.storageUnavailable
+        }
+        return try bodyResult.get()
     }
 
     public static func defaultPostDarwinNotification() {

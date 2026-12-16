@@ -33,8 +33,9 @@ actor AutoFillExtensionEnvironment {
         ConditionalPasskeyUpgradeTicketStore(keychain: sharedKeychain())
     }
 
-    func makeEventInbox() -> AutoFillEventInbox {
-        AutoFillEventInbox(keychain: sharedKeychain())
+    func makeEventInbox() throws -> AutoFillEventInbox {
+        let inboxDir = try sharedGroupURL().appendingPathComponent("inbox", isDirectory: true)
+        return AutoFillEventInbox(keychain: sharedKeychain(), directoryURL: inboxDir)
     }
 
     func makeReader() async throws -> VaultReader {
@@ -45,7 +46,8 @@ actor AutoFillExtensionEnvironment {
         let snapshotsDir = groupURL.appendingPathComponent("snapshots", isDirectory: true)
         let snapshotStore = AutoFillSnapshotStore(directoryURL: snapshotsDir)
         let accessState = AutoFillAccessStateStore(keychain: keychain)
-        let inbox = AutoFillEventInbox(keychain: keychain)
+        let inboxDir = groupURL.appendingPathComponent("inbox", isDirectory: true)
+        let inbox = AutoFillEventInbox(keychain: keychain, directoryURL: inboxDir)
 
         let created = VaultReader(
             snapshotStore: snapshotStore,

@@ -338,7 +338,13 @@ extension VaultSession {
             throw VaultCoreError.map(error)
         }
 
-        try await completeUnlock(account: account)
+        do {
+            try await completeUnlock(account: account)
+        } catch {
+            await keyring.lockAll()
+            unlockedAccountID = nil
+            throw error
+        }
         return await buildAccountInfo(for: account, activeID: account.id)
     }
 
@@ -381,7 +387,13 @@ extension VaultSession {
             throw VaultCoreError.map(error)
         }
 
-        try await completeUnlock(account: account)
+        do {
+            try await completeUnlock(account: account)
+        } catch {
+            await keyring.lockAll()
+            unlockedAccountID = nil
+            throw error
+        }
         return await buildAccountInfo(for: account, activeID: account.id)
     }
 
@@ -425,6 +437,7 @@ extension VaultSession {
     }
 
     public func signOut(accountID: String) async throws {
+        let wasActive = (await currentActiveAccountID() == accountID)
         let wasUnlocked = (unlockedAccountID == accountID)
         if wasUnlocked {
             await lockAll()
@@ -439,7 +452,9 @@ extension VaultSession {
         if let activeState = try? await autoFillAccessState?.currentState(), activeState.accountID == accountID {
             await autoFillAccessState?.clear()
         }
-        await identityPublisher.removeAll()
+        if wasActive {
+            await identityPublisher.removeAll()
+        }
         try await fileStore.deleteAccount(id: accountID)
         activeAccountID = try await fileStore.activeAccountID()
         emit(.sessionChanged)
@@ -581,15 +596,16 @@ extension VaultSession {
     func refreshAccessToken(accountID: String, generation expectedGen: UInt64) async throws -> AccessGrant {
         guard generation == expectedGen,
               unlockedAccountID == accountID,
-              var account = try await fileStore.account(id: accountID) else {
+              let account = try await fileStore.account(id: accountID) else {
             throw NetworkingError.accessTokenUnavailable
         }
         guard let currentRefresh = try await sessionTokenStore.refreshToken(
             accountID: account.id,
             sessionID: account.sessionID
         ) else {
-            account.sessionStatus = .reauthenticationRequired
-            try? await fileStore.upsertAccount(account, setActive: false)
+            _ = try? await fileStore.mutateAccount(id: account.id) { stored in
+                stored.sessionStatus = .reauthenticationRequired
+            }
             emit(.sessionChanged)
             throw NetworkingError.accessTokenUnavailable
         }
@@ -606,15 +622,17 @@ extension VaultSession {
                 )
             }
             if account.sessionStatus != .active {
-                account.sessionStatus = .active
-                try? await fileStore.upsertAccount(account, setActive: false)
+                _ = try? await fileStore.mutateAccount(id: account.id) { stored in
+                    stored.sessionStatus = .active
+                }
                 emit(.sessionChanged)
             }
             return AccessGrant(token: token.accessToken, expiresIn: TimeInterval(token.expiresIn))
         } catch let error as NetworkingError {
             if case .unauthorized = error {
-                account.sessionStatus = .reauthenticationRequired
-                try? await fileStore.upsertAccount(account, setActive: false)
+                _ = try? await fileStore.mutateAccount(id: account.id) { stored in
+                    stored.sessionStatus = .reauthenticationRequired
+                }
                 emit(.sessionChanged)
             }
             throw error

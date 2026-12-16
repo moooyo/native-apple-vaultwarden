@@ -222,6 +222,12 @@ extension VaultSession {
             throw VaultCoreError.invalidInput("Send name is required.")
         }
 
+        // Populate `cachedSends` on cold cache so `existingEncryptedKey` is never silently rotated
+        // (which would invalidate existing share URLs and render uploaded file Sends undecryptable).
+        if cachedSends[id] == nil {
+            _ = try? await listSends()
+            try requireGeneration(expectedGen, accountID: account.id)
+        }
         let existing = cachedSends[id]
         let keyringDraft = SendDraft(
             type: existing?.type ?? draft.type,

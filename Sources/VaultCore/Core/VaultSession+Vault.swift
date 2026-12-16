@@ -343,23 +343,31 @@ extension VaultSession {
 
     @discardableResult
     public func toggleFavorite(id: String) async throws -> CipherSummary {
-        let (account, _) = try await requireUnlockedAccount()
+        let (account, expectedGen) = try await requireUnlockedAccount()
         let cache = try await fileStore.loadVaultCache(accountID: account.id)
+        try requireGeneration(expectedGen, accountID: account.id)
         guard let existing = cache.ciphers[id] else {
             throw VaultCoreError.itemNotFound
         }
         let record = try CipherRecordInput(accountID: account.id, response: existing)
         var detail = try await keyring.decryptDetail(accountID: account.id, record: record)
+        try requireGeneration(expectedGen, accountID: account.id)
         detail.favorite.toggle()
-        return try await updateCipherWithoutReprompt(detail, existing: existing, account: account)
+        return try await updateCipherWithoutReprompt(
+            detail,
+            existing: existing,
+            account: account,
+            expectedGeneration: expectedGen
+        )
     }
 
     private func updateCipherWithoutReprompt(
         _ plaintext: PlaintextCipher,
         existing: CipherResponse,
-        account: StoredAccount
+        account: StoredAccount,
+        expectedGeneration expectedGen: UInt64
     ) async throws -> CipherSummary {
-        let expectedGen = generation
+        try requireGeneration(expectedGen, accountID: account.id)
         let encrypted = try await keyring.encryptCipher(
             accountID: account.id,
             plaintext: plaintext,
