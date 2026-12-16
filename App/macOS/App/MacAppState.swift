@@ -42,18 +42,6 @@ enum MacSidebarDestination: Hashable {
     }
 }
 
-extension VaultSortOrder {
-    var macDisplayTitle: LocalizedStringKey {
-        switch self {
-        case .nameAscending: "Name (A–Z)"
-        case .nameDescending: "Name (Z–A)"
-        case .recentlyUsed: "Recently Used"
-        case .recentlyModified: "Modified Date"
-        case .recentlyCreated: "Created Date"
-        }
-    }
-}
-
 // MARK: - Shared App Composition Root
 
 @MainActor

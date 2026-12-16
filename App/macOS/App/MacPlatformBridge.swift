@@ -204,30 +204,13 @@ final class MacPlatformBridge: PlatformBridge {
     func performWebAuthnTwoFactorAssertion(
         _ challenge: WebAuthnTwoFactorChallenge
     ) async throws -> String? {
-        activeWebAuthnSession?.cancel()
-        activeWebAuthnSession = nil
-
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                do {
-                    let session = try WebAuthnTwoFactorAssertionSession(
-                        challenge: challenge,
-                        anchorProvider: { NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first }
-                    ) { [weak self] result in
-                        self?.activeWebAuthnSession = nil
-                        continuation.resume(with: result)
-                    }
-                    self.activeWebAuthnSession = session
-                    session.start()
-                } catch {
-                    continuation.resume(throwing: error)
-                }
+        try await WebAuthnTwoFactorAssertionSession.perform(
+            challenge: challenge,
+            anchorProvider: { NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first },
+            onSessionChanged: { [weak self] session in
+                if session == nil { self?.activeWebAuthnSession?.cancel() }
+                self?.activeWebAuthnSession = session
             }
-        } onCancel: {
-            Task { @MainActor [weak self] in
-                self?.activeWebAuthnSession?.cancel()
-                self?.activeWebAuthnSession = nil
-            }
-        }
+        )
     }
 }

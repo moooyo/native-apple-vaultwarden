@@ -82,6 +82,57 @@ extension TwoFactorProvider {
     var labelText: Text { Text(localizationKey, bundle: .module) }
 }
 
+public extension VaultSortOrder {
+    var displayTitleKey: LocalizedStringKey {
+        switch self {
+        case .nameAscending: "Name (A–Z)"
+        case .nameDescending: "Name (Z–A)"
+        case .recentlyUsed: "Recently Used"
+        case .recentlyModified: "Modified Date"
+        case .recentlyCreated: "Created Date"
+        }
+    }
+}
+
+/// Shared signed-out custom server endpoints form section used by macOS and iOS host shells.
+public struct CustomServerEndpointsSection: View {
+    @Binding var identityURL: String
+    @Binding var apiURL: String
+
+    public init(identityURL: Binding<String>, apiURL: Binding<String>) {
+        self._identityURL = identityURL
+        self._apiURL = apiURL
+    }
+
+    public var body: some View {
+        Section {
+            endpointField("Identity URL", text: $identityURL, prompt: "Identity URL (Optional)")
+            endpointField("API URL", text: $apiURL, prompt: "API URL (Optional)")
+        } header: {
+            Text("Custom Server Endpoints", bundle: .module)
+        } footer: {
+            Text(
+                "Optional overrides for split-host Bitwarden or self-hosted deployments. Leave blank to derive endpoints from the server URL.",
+                bundle: .module
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func endpointField(_ label: LocalizedStringKey, text: Binding<String>, prompt: LocalizedStringKey) -> some View {
+        let base = TextField(label, text: text, prompt: Text(prompt, bundle: .module))
+            .textContentType(.URL)
+            .autocorrectionDisabled()
+        #if os(iOS)
+        base
+            .textInputAutocapitalization(.never)
+            .keyboardType(.URL)
+        #else
+        base
+        #endif
+    }
+}
+
 extension UriMatchType {
     var localizationKey: LocalizedStringKey {
         switch self {

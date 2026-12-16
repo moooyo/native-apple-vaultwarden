@@ -68,7 +68,6 @@ public final class VaultListViewModel {
         store.queryCiphers(filter: currentFilter, sort: sortOrder)
     }
 
-    public var isLoading: Bool { false }
     public var folders: [FolderSummary] { store.folders }
     public var pinnedSummaries: [CipherSummary] { store.activeSummaries.filter(\.favorite) }
     public var activeCount: Int { store.activeCount }

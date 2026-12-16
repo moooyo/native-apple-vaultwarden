@@ -74,7 +74,7 @@ struct MacVaultListColumnView: View {
                     Menu {
                         Picker("Sort By", selection: $vaultListModel.sortOrder) {
                             ForEach(VaultSortOrder.allCases, id: \.self) { order in
-                                Text(order.macDisplayTitle).tag(order)
+                                Text(order.displayTitleKey).tag(order)
                             }
                         }
                     } label: {
@@ -93,9 +93,7 @@ struct MacVaultListColumnView: View {
 
     @ViewBuilder
     private func listEmptyOverlay(vaultListModel: VaultListViewModel) -> some View {
-        if vaultListModel.isLoading && vaultListModel.items.isEmpty {
-            ProgressView("Loading items…")
-        } else if appState.store.isSyncing && vaultListModel.items.isEmpty {
+        if appState.store.isSyncing && vaultListModel.items.isEmpty {
             ProgressView("Syncing vault…")
         } else if let error = vaultListModel.errorMessage, vaultListModel.items.isEmpty {
             ErrorBannerView(message: error) { Task { await vaultListModel.reload() } }

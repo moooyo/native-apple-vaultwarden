@@ -84,9 +84,6 @@ struct MacMainWorkspaceView: View {
         .onChange(of: appState.store.vaultRevision) { _, _ in
             appState.reconcileSidebarSelectionAfterVaultReload()
         }
-        .task(id: account.id) {
-            await appState.applySidebarSelection(appState.sidebarSelection ?? .allItems, accountID: account.id)
-        }
     }
 }
 

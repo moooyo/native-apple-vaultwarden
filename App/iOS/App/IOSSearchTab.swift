@@ -13,7 +13,9 @@ struct IOSSearchTab: View {
     @Bindable var searchModel: VaultListViewModel
     let vaultListModel: VaultListViewModel
     let commandCoordinator: WorkspaceCommandCoordinator
+    let detailReloadToken: Int
     @Binding var isSearchPresented: Bool
+    let onPresentEdit: (IOSEditPresentation) -> Void
     let onOpenSettings: () -> Void
     let onActivity: () -> Void
 
@@ -21,10 +23,8 @@ struct IOSSearchTab: View {
     @Environment(\.platformBridge) private var platformBridge
     @Environment(\.vaultToastCoordinator) private var toastCoordinator
     @State private var searchPath: [String] = []
-    @State private var editPresentation: IOSEditPresentation?
     @State private var chipHapticTrigger = 0
     @State private var trashHapticTrigger = 0
-    @State private var detailReloadToken = 0
 
     var body: some View {
         NavigationStack(path: $searchPath) {
@@ -48,7 +48,7 @@ struct IOSSearchTab: View {
                         clipboardLifetime: settingsModel.clipboardLifetime.timeInterval,
                         folders: vaultListModel.folders,
                         reloadToken: detailReloadToken,
-                        onEdit: { editPresentation = .edit($0, repromptPassword: $1) },
+                        onEdit: { onPresentEdit(.edit($0, repromptPassword: $1)) },
                         onTrash: {
                             trashHapticTrigger &+= 1
                             if !searchPath.isEmpty { searchPath.removeLast() }
@@ -65,21 +65,6 @@ struct IOSSearchTab: View {
                     )
                 }
                 .onChange(of: searchModel.searchQuery) { _, _ in onActivity() }
-                .sheet(item: $editPresentation) { presentation in
-                    IOSItemEditHost(
-                        session: session,
-                        accountID: account.id,
-                        folders: vaultListModel.folders,
-                        presentation: presentation,
-                        onSaved: { _ in
-                            editPresentation = nil
-                            detailReloadToken &+= 1
-                            Task { await store.refreshVaultProjections() }
-                        },
-                        onCancel: { editPresentation = nil }
-                    )
-                    .presentationSizing(.form)
-                }
         }
     }
 
@@ -106,8 +91,6 @@ struct IOSSearchTab: View {
                     description: Text("Search by item name, username, or website.")
                 )
                 .listRowBackground(Color.clear)
-            } else if searchModel.isLoading && searchModel.items.isEmpty {
-                ProgressView().frame(maxWidth: .infinity)
             } else if let error = searchModel.errorMessage, searchModel.items.isEmpty {
                 ErrorBannerView(message: error) {
                     onActivity()

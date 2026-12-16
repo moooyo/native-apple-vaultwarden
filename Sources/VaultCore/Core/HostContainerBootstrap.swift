@@ -166,6 +166,7 @@ public enum HostContainerBootstrap {
     public static func cleanupTemporaryStagingDirectories() {
         let tempDir = FileManager.default.temporaryDirectory
         for directoryName in [
+            "openvault-attachment-staging",
             "openvault-export-staging",
             "openvault-multipart-staging",
         ] {
