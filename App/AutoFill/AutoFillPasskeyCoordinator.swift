@@ -168,101 +168,97 @@ final class AutoFillPasskeyCoordinator {
         input: ConditionalPasskeyInput,
         environment: AutoFillExtensionEnvironment
     ) async -> ConditionalPasskeyOutcome {
+        guard !Task.isCancelled else { return .cancelled(.failed) }
+        guard let activeAccountID = await environment.activeAccountID() else {
+            return .cancelled(.failed)
+        }
+        guard !Task.isCancelled else {
+            return .cancelled(.failed)
+        }
+
+        let ticketStore = await environment.makeConditionalTicketStore()
+        let consumption = await ticketStore.claimMatching(
+            accountID: activeAccountID,
+            rpID: input.normalizedRPID,
+            userName: input.userName,
+            excludedCredentialIDs: input.excludedCredentialIDs
+        )
+
+        let ticket: ConditionalPasskeyUpgradeTicket
+        switch consumption {
+        case .matched(let matchedTicket):
+            ticket = matchedTicket
+        case .matchedExcludedCredential:
+            return .cancelled(.matchedExcludedCredential)
+        case .rejected:
+            return .cancelled(.failed)
+        }
+
         do {
-            guard !Task.isCancelled else { return .cancelled(.failed) }
-            guard let activeAccountID = await environment.activeAccountID() else {
-                return .cancelled(.failed)
-            }
-            guard !Task.isCancelled else {
-                return .cancelled(.failed)
-            }
-
-            let ticketStore = await environment.makeConditionalTicketStore()
-            let consumption = await ticketStore.claimMatching(
-                accountID: activeAccountID,
-                rpID: input.normalizedRPID,
-                userName: input.userName,
-                excludedCredentialIDs: input.excludedCredentialIDs
-            )
-
-            let ticket: ConditionalPasskeyUpgradeTicket
-            switch consumption {
-            case .matched(let matchedTicket):
-                ticket = matchedTicket
-            case .matchedExcludedCredential:
-                return .cancelled(.matchedExcludedCredential)
-            case .rejected:
-                return .cancelled(.failed)
-            }
-
-            do {
-                let supportedByAuthenticator = Set(COSEAlgorithm.supportedSigningAlgorithms)
-                let requestedAlgorithms = input.supportedAlgorithmRawValues
-                    .compactMap { COSEAlgorithm(rawValue: $0) }
-                    .filter { supportedByAuthenticator.contains($0) }
-                if !input.supportedAlgorithmRawValues.isEmpty && requestedAlgorithms.isEmpty {
-                    await ticketStore.restore(ticket)
-                    return .cancelled(.failed)
-                }
-                let selectedAlgorithm = requestedAlgorithms.first ?? .es256
-
-                let credentialID = try SecureRandom.bytes(32)
-                let regResult = try Fido2Authenticator.register(
-                    RegistrationRequest(
-                        rpId: input.normalizedRPID,
-                        clientDataHash: input.clientDataHash,
-                        credentialId: credentialID,
-                        algorithm: selectedAlgorithm,
-                        userVerified: false,
-                        backupEligible: true,
-                        backupState: true,
-                        signCount: 0
-                    )
-                )
-
-                var pkcs8Bytes = regResult.credentialKey.pkcs8Representation
-                defer { pkcs8Bytes.withUnsafeMutableBytes(SecureBytes.erase) }
-
-                let staged = StagedPasskeyRegistration(
-                    id: UUID().uuidString.lowercased(),
-                    accountID: activeAccountID,
-                    cipherID: ticket.cipherID,
-                    rpId: input.normalizedRPID,
-                    rpName: input.normalizedRPID,
-                    userName: input.userName,
-                    userHandle: input.userHandle,
-                    userDisplayName: input.userName,
-                    credentialID: regResult.credentialId,
-                    algorithm: selectedAlgorithm.rawValue,
-                    pkcs8PrivateKeyBase64URL: Base64URL.encode(pkcs8Bytes),
-                    creationDate: Date()
-                )
-
-                guard !Task.isCancelled else {
-                    await ticketStore.restore(ticket)
-                    return .cancelled(.failed)
-                }
-
-                // Durably stage in encrypted SQLite outbox BEFORE returning attestationObject.
-                let eventStore = try await environment.makeEventStore()
-                try await eventStore.append(.passkeyRegistered(staged))
-
-                let passkeyRecordID = CredentialRecordIdentifier.encode(
-                    accountID: activeAccountID,
-                    cipherID: ticket.cipherID
-                )
-                return .registered(
-                    ConditionalPasskeyResult(
-                        credentialID: regResult.credentialId,
-                        attestationObject: regResult.attestationObject,
-                        recordIdentifier: passkeyRecordID
-                    )
-                )
-            } catch {
+            let supportedByAuthenticator = Set(COSEAlgorithm.supportedSigningAlgorithms)
+            let requestedAlgorithms = input.supportedAlgorithmRawValues
+                .compactMap { COSEAlgorithm(rawValue: $0) }
+                .filter { supportedByAuthenticator.contains($0) }
+            if !input.supportedAlgorithmRawValues.isEmpty && requestedAlgorithms.isEmpty {
                 await ticketStore.restore(ticket)
                 return .cancelled(.failed)
             }
+            let selectedAlgorithm = requestedAlgorithms.first ?? .es256
+
+            let credentialID = try SecureRandom.bytes(32)
+            let regResult = try Fido2Authenticator.register(
+                RegistrationRequest(
+                    rpId: input.normalizedRPID,
+                    clientDataHash: input.clientDataHash,
+                    credentialId: credentialID,
+                    algorithm: selectedAlgorithm,
+                    userVerified: false,
+                    backupEligible: true,
+                    backupState: true,
+                    signCount: 0
+                )
+            )
+
+            var pkcs8Bytes = regResult.credentialKey.pkcs8Representation
+            defer { pkcs8Bytes.withUnsafeMutableBytes(SecureBytes.erase) }
+
+            let staged = StagedPasskeyRegistration(
+                id: UUID().uuidString.lowercased(),
+                accountID: activeAccountID,
+                cipherID: ticket.cipherID,
+                rpId: input.normalizedRPID,
+                rpName: input.normalizedRPID,
+                userName: input.userName,
+                userHandle: input.userHandle,
+                userDisplayName: input.userName,
+                credentialID: regResult.credentialId,
+                algorithm: selectedAlgorithm.rawValue,
+                pkcs8PrivateKeyBase64URL: Base64URL.encode(pkcs8Bytes),
+                creationDate: Date()
+            )
+
+            guard !Task.isCancelled else {
+                await ticketStore.restore(ticket)
+                return .cancelled(.failed)
+            }
+
+            // Durably stage in encrypted SQLite outbox BEFORE returning attestationObject.
+            let eventStore = try await environment.makeEventStore()
+            try await eventStore.append(.passkeyRegistered(staged))
+
+            let passkeyRecordID = CredentialRecordIdentifier.encode(
+                accountID: activeAccountID,
+                cipherID: ticket.cipherID
+            )
+            return .registered(
+                ConditionalPasskeyResult(
+                    credentialID: regResult.credentialId,
+                    attestationObject: regResult.attestationObject,
+                    recordIdentifier: passkeyRecordID
+                )
+            )
         } catch {
+            await ticketStore.restore(ticket)
             return .cancelled(.failed)
         }
     }
