@@ -488,6 +488,9 @@ public actor SSHAgentServer {
         }
 
         let approved: Bool
+        var ephemeralUserKey: SymmetricCryptoKey?
+        defer { ephemeralUserKey?.erase() }
+
         if cachedApproval {
             approved = true
         } else {
@@ -506,6 +509,9 @@ public actor SSHAgentServer {
             switch decision {
             case .denied:
                 approved = false
+            case .approvedWithEphemeralKey(let key):
+                approved = true
+                ephemeralUserKey = key
             case .approved(let requestedDuration):
                 approved = true
                 let effective = clampDuration(requestedDuration, to: approvalPolicy)
@@ -521,34 +527,61 @@ public actor SSHAgentServer {
             }
         }
 
-        guard approved else { return .failure }
-
         let response: SSHAgentResponse
-        if await keyring.isUnlocked(accountID: accountID),
-           let cipher = try? await fileStore.cipher(accountID: accountID, id: matched.cipherID),
-           cipher.organizationId == nil,
-           cipher.type == .sshKey,
-           cipher.deletedDate == nil,
-           cipher.archivedDate == nil,
-           let detail = try? await keyring.decryptDetail(accountID: accountID, cipher: cipher),
-           let pem = detail.sshKey?.privateKey,
-           let signingKey = try? SSHSigningKey.parse(privateKeyPEM: pem),
-           signingKey.publicKey.wireBlob == keyBlob,
-           let signature = try? signingKey.sign(data, flags: flags) {
-            response = .signResponse(signature: signature)
+        if approved {
+            let signingKeyring: VaultKeyring
+            let ownsEphemeralKeyring: Bool
+            if let ephemeralUserKey {
+                let tempKeyring = VaultKeyring()
+                if (try? await tempKeyring.unlock(accountID: accountID, userKey: ephemeralUserKey)) != nil {
+                    signingKeyring = tempKeyring
+                    ownsEphemeralKeyring = true
+                } else {
+                    await tempKeyring.lockAll()
+                    signingKeyring = keyring
+                    ownsEphemeralKeyring = false
+                }
+            } else {
+                signingKeyring = keyring
+                ownsEphemeralKeyring = false
+            }
+
+            if await signingKeyring.isUnlocked(accountID: accountID),
+               let cipher = try? await fileStore.cipher(accountID: accountID, id: matched.cipherID),
+               cipher.organizationId == nil,
+               cipher.type == .sshKey,
+               cipher.deletedDate == nil,
+               cipher.archivedDate == nil,
+               let detail = try? await signingKeyring.decryptDetail(accountID: accountID, cipher: cipher),
+               let pem = detail.sshKey?.privateKey,
+               let signingKey = try? SSHSigningKey.parse(privateKeyPEM: pem),
+               signingKey.publicKey.wireBlob == keyBlob,
+               let signature = try? signingKey.sign(data, flags: flags) {
+                response = .signResponse(signature: signature)
+            } else {
+                response = .failure
+            }
+
+            if ownsEphemeralKeyring {
+                await signingKeyring.lockAll()
+                await fileStore.closeConnection()
+            }
         } else {
             response = .failure
         }
 
-        // Relock synchronously before returning so a rapid follow-up SIGN_REQUEST
-        // never races against an unstructured background relock task.
-        if wasLocked {
-            if let relock = ephemeralRelockHandler {
-                await relock(accountID)
-            } else {
-                await keyring.lock(accountID: accountID)
-                await fileStore.closeConnection()
+        // Relock synchronously on BOTH approved and denied/timed-out paths whenever the vault
+        // started locked and an ephemeral single-use key wasn't used, so a late-completing
+        // prompter can NEVER leave the shared keyring or host VaultSession unlocked.
+        if wasLocked && ephemeralUserKey == nil {
+            if await keyring.isUnlocked(accountID: accountID) {
+                if let relock = ephemeralRelockHandler {
+                    await relock(accountID)
+                } else {
+                    await keyring.lock(accountID: accountID)
+                }
             }
+            await fileStore.closeConnection()
         }
         return response
     }
@@ -600,6 +633,10 @@ public actor SSHAgentServer {
             }
             let first = await group.next() ?? .denied
             group.cancelAll()
+            // Drain and erase any ephemeral key produced by a trailing cancelled prompter task.
+            for await trailing in group {
+                trailing.eraseEphemeralKeyIfNeeded()
+            }
             return first
         }
     }

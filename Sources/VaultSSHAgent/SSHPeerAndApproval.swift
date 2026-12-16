@@ -140,9 +140,19 @@ public struct SSHApprovalRequest: Sendable {
     }
 }
 
-public enum SSHApprovalDecision: Sendable, Equatable {
+public enum SSHApprovalDecision: Sendable {
     case approved(duration: SSHApprovalDuration)
+    /// Approved while the host vault was locked, carrying a single-use unwrapped `UserKey`
+    /// isolated from the host `VaultSession` and `VaultKeyring`.
+    case approvedWithEphemeralKey(SymmetricCryptoKey)
     case denied
+
+    /// Erases any attached ephemeral `UserKey` if this decision is discarded (e.g. after timeout/cancellation).
+    public func eraseEphemeralKeyIfNeeded() {
+        if case .approvedWithEphemeralKey(let key) = self {
+            key.erase()
+        }
+    }
 }
 
 public protocol SSHApprovalPrompter: Sendable {

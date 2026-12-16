@@ -439,5 +439,112 @@ struct SSHAgentServerIntegrationTests {
             }
         }
     }
+
+    @Test("Security regression: locked SSH sign timeout still relocks late-unlocking prompter, and ephemeral key signs without unlocking shared keyring")
+    func securityRegressionLockedTimeoutRelockAndEphemeralKeyIsolation() async throws {
+        let ctx = try await TestContext.make()
+        defer { ctx.cleanup() }
+
+        let key = SSHTestKeyFixtures.generateEd25519(comment: "sec-reg")
+        try await ctx.insertSSHKey(id: "k-sec", name: "Sec Key", fixture: key)
+
+        // Seed cached public identities while unlocked, then lock the shared keyring.
+        let seedServer = SSHAgentServer(
+            configuration: SSHAgentConfiguration(socketPath: ctx.socketPath),
+            fileStore: ctx.fileStore,
+            keyring: ctx.keyring,
+            prompter: MockPrompter(decision: .denied),
+            approvalPolicy: .askEveryTime
+        )
+        try await seedServer.start()
+        let seedClient = try POSIXAgentClient(socketPath: ctx.socketPath)
+        _ = try seedClient.send(.requestIdentities)
+        seedClient.close()
+        await seedServer.stop()
+        await ctx.keyring.lockAll()
+        #expect(await ctx.keyring.isUnlocked(accountID: ctx.accountID) == false)
+
+        // 1. Late-unlocking prompter after approvalTimeout MUST still trigger synchronous relock on `.failure`.
+        let relockCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let keyring = ctx.keyring
+        let userKey = ctx.userKey
+        let accountID = ctx.accountID
+        let lateUnlockPrompter = MockPrompter(decision: .approved(duration: .once)) { _ in
+            // Sleep past the 120ms deadline using non-cancellable delay, then unlock shared keyring.
+            usleep(220_000)
+            _ = try? await keyring.unlock(accountID: accountID, userKey: userKey)
+        }
+        let server1 = SSHAgentServer(
+            configuration: SSHAgentConfiguration(socketPath: ctx.socketPath, approvalTimeout: .milliseconds(120)),
+            fileStore: ctx.fileStore,
+            keyring: ctx.keyring,
+            prompter: lateUnlockPrompter,
+            approvalPolicy: .askEveryTime,
+            ephemeralRelockHandler: { acct in
+                relockCount.withLock { $0 += 1 }
+                await keyring.lock(accountID: acct)
+            }
+        )
+        try await server1.start()
+        let client1 = try POSIXAgentClient(socketPath: ctx.socketPath)
+        let resp1 = try client1.send(.signRequest(keyBlob: key.publicKeyBlob, data: Data("late-unlock".utf8), flags: 0))
+        client1.close()
+        await server1.stop()
+
+        #expect(resp1 == .failure)
+        #expect(relockCount.withLock { $0 } == 1)
+        #expect(await ctx.keyring.isUnlocked(accountID: ctx.accountID) == false)
+
+        // 2. `.approvedWithEphemeralKey` signs validly while NEVER unlocking shared keyring, and erases ephemeral key.
+        let clonedKey1 = try SymmetricCryptoKey(combined: try ctx.userKey.withLiveCombinedBytes { Data($0) })
+        let ephemeralPrompter = MockPrompter(decision: .approvedWithEphemeralKey(clonedKey1))
+        let server2 = SSHAgentServer(
+            configuration: SSHAgentConfiguration(socketPath: ctx.socketPath),
+            fileStore: ctx.fileStore,
+            keyring: ctx.keyring,
+            prompter: ephemeralPrompter,
+            approvalPolicy: .askEveryTime
+        )
+        try await server2.start()
+        let client2 = try POSIXAgentClient(socketPath: ctx.socketPath)
+        let payload = Data("ephemeral-sign-payload".utf8)
+        let resp2 = try client2.send(.signRequest(keyBlob: key.publicKeyBlob, data: payload, flags: 0))
+        client2.close()
+        await server2.stop()
+
+        guard case .signResponse(let sig) = resp2 else {
+            Issue.record("Expected valid signResponse using ephemeral UserKey")
+            return
+        }
+        #expect(try SSHSigningKey.verify(signatureBlob: sig, over: payload, publicKeyBlob: key.publicKeyBlob))
+        #expect(await ctx.keyring.isUnlocked(accountID: ctx.accountID) == false)
+        #expect(throws: CryptoError.keyErased) {
+            _ = try clonedKey1.withLiveCombinedBytes { Data($0) }
+        }
+
+        // 3. Trailing `.approvedWithEphemeralKey` after timeout is drained and immediately erased.
+        let clonedKey2 = try SymmetricCryptoKey(combined: try ctx.userKey.withLiveCombinedBytes { Data($0) })
+        let slowEphemeralPrompter = MockPrompter(decision: .approvedWithEphemeralKey(clonedKey2)) { _ in
+            usleep(220_000)
+        }
+        let server3 = SSHAgentServer(
+            configuration: SSHAgentConfiguration(socketPath: ctx.socketPath, approvalTimeout: .milliseconds(120)),
+            fileStore: ctx.fileStore,
+            keyring: ctx.keyring,
+            prompter: slowEphemeralPrompter,
+            approvalPolicy: .askEveryTime
+        )
+        try await server3.start()
+        let client3 = try POSIXAgentClient(socketPath: ctx.socketPath)
+        let resp3 = try client3.send(.signRequest(keyBlob: key.publicKeyBlob, data: Data("late-ephemeral".utf8), flags: 0))
+        client3.close()
+        await server3.stop()
+
+        #expect(resp3 == .failure)
+        #expect(await ctx.keyring.isUnlocked(accountID: ctx.accountID) == false)
+        #expect(throws: CryptoError.keyErased) {
+            _ = try clonedKey2.withLiveCombinedBytes { Data($0) }
+        }
+    }
 }
 #endif

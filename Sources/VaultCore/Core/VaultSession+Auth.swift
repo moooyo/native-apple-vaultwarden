@@ -431,6 +431,8 @@ extension VaultSession {
         }
         defer { userKey.erase() }
 
+        try Task.checkCancellation()
+
         if unlockedAccountID != nil && unlockedAccountID != targetID {
             await lockAll()
         }
@@ -442,10 +444,10 @@ extension VaultSession {
         }
 
         do {
+            try Task.checkCancellation()
             try await completeUnlock(account: account)
         } catch {
-            await keyring.lockAll()
-            unlockedAccountID = nil
+            await lockAll()
             throw error
         }
         return await buildAccountInfo(for: account, activeID: account.id)
