@@ -4,8 +4,6 @@ import VaultPrimitives
 /// Single-account/key-hierarchy actor owning in-memory decrypted personal `UserKey` material,
 /// lifecycle lock/unlock events, and cipher/folder/Send cryptography.
 public actor VaultKeyring {
-    public static let autoFillSnapshotHKDFInfo = "OpenVault.AutoFill.v1"
-
     package struct AccountKeyContext {
         package let userKey: SymmetricCryptoKey
         package var generation: UInt64
@@ -278,12 +276,6 @@ public actor VaultKeyring {
         return try Self.wrapSymmetricKey(cipherKey, using: wrappingKey)
     }
 
-    /// Derives a dedicated 32-byte HKDF-SHA256 encryption key from `accountID`'s `UserKey`
-    /// for encrypting and decrypting `OVS2` AutoFill snapshots. Caller MUST erase when done.
-    public func deriveAutoFillSnapshotKey(accountID: String) throws -> ErasableBuffer {
-        try derivePurposeKey(accountID: accountID, info: Self.autoFillSnapshotHKDFInfo)
-    }
-
     /// Derives a domain-separated 32-byte HKDF-SHA256 key from `accountID`'s unlocked `UserKey`
     /// (used for offline outbox sealing and sealed SQLite display indexes). Caller MUST erase when done.
     public func derivePurposeKey(accountID: String, info: String) throws -> ErasableBuffer {
@@ -394,13 +386,26 @@ public actor VaultKeyring {
         _ protectedKey: EncString,
         using wrappingKey: SymmetricCryptoKey
     ) throws -> SymmetricCryptoKey {
-        var raw = try decryptData(protectedKey, using: wrappingKey)
-        defer { raw.withUnsafeMutableBytes(SecureBytes.erase) }
-        guard raw.count == 64 else {
+        guard protectedKey.type == .aesCbc256_HmacSha256_B64 else {
+            throw VaultKeyringError.unsupportedEncryptionType(protectedKey.type.rawValue)
+        }
+        let rawBox: SecretBox
+        do {
+            rawBox = try SymmetricCrypto.decryptToSecretBox(protectedKey, using: wrappingKey)
+        } catch let cryptoError as CryptoError {
+            switch cryptoError {
+            case .unsupportedEncStringType(let raw): throw VaultKeyringError.unsupportedEncryptionType(raw)
+            case .keyErased: throw VaultKeyringError.locked
+            default: throw VaultKeyringError.decryptionFailed
+            }
+        } catch {
+            throw VaultKeyringError.decryptionFailed
+        }
+        guard rawBox.count == 64 else {
             throw VaultKeyringError.decryptionFailed
         }
         do {
-            return try SymmetricCryptoKey(combined: raw)
+            return try SymmetricCryptoKey(combined: rawBox)
         } catch {
             throw VaultKeyringError.decryptionFailed
         }
@@ -410,15 +415,10 @@ public actor VaultKeyring {
         _ key: SymmetricCryptoKey,
         using wrappingKey: SymmetricCryptoKey
     ) throws -> EncString {
-        var raw: Data
         do {
-            raw = try key.withLiveCombinedBytes { Data($0) }
-        } catch {
-            throw VaultKeyringError.encryptionFailed
-        }
-        defer { raw.withUnsafeMutableBytes(SecureBytes.erase) }
-        do {
-            return try SymmetricCrypto.encrypt(raw, using: wrappingKey)
+            return try key.withLiveCombinedSpan { span in
+                try SymmetricCrypto.encrypt(span, using: wrappingKey)
+            }
         } catch {
             throw VaultKeyringError.encryptionFailed
         }

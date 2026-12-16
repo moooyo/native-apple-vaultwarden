@@ -154,26 +154,22 @@ struct SSHAgentServerIntegrationTests {
             deletedDate: Date? = nil,
             archivedDate: Date? = nil
         ) async throws {
-            let encrypted = try await keyring.encryptCipher(
+            let request = try await keyring.encryptCipher(
                 accountID: accountID,
                 plaintext: PlaintextCipher(
                     id: id,
-                    type: .sshKey,
-                    name: name,
-                    sshKey: PlaintextSshKey(
+                    body: .sshKey(PlaintextSshKey(
                         privateKey: fixture.openSSHPEM,
                         publicKey: fixture.authorizedPublicKeyLine,
                         keyFingerprint: fixture.fingerprint
-                    )
+                    )),
+                    name: name
                 )
             )
             let response = CipherResponse(
                 id: id,
-                type: .sshKey,
-                name: encrypted.encName,
-                sshKey: encrypted.payload.sshKey,
-                key: encrypted.encCipherKey,
-                revisionDate: Date(),
+                request: request,
+                revision: RevisionTimestamp(date: Date()),
                 deletedDate: deletedDate,
                 archivedDate: archivedDate
             )

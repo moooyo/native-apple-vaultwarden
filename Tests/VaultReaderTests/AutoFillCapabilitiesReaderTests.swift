@@ -75,7 +75,7 @@ struct AutoFillV3ReaderTests {
             uris: [PlaintextUri(uri: "https://work.example", match: .domain)]
         )
 
-        let recIDA = CredentialRecordIdentifier.encode(accountID: "acct-A", cipherID: "cipher-a-1", kind: .password)
+        let recIDA = CredentialRecordIdentifier.encode(accountID: "acct-A", cipherID: "cipher-a-1")
 
         let unlockedID = try await fixture.reader.unlockWithBiometrics(reason: "Fill Work Login", targetAccountID: "acct-A")
         #expect(unlockedID == "acct-A")

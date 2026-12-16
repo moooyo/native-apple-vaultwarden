@@ -136,7 +136,7 @@ public struct AssertionResult: Sendable, Equatable {
 
 // MARK: - Stateless Software WebAuthn Authenticator
 
-/// Stateless WebAuthn Level 3 software authenticator supporting ES256, EdDSA, and RS256.
+/// Stateless WebAuthn Level 3 software authenticator supporting ES256 and EdDSA.
 public enum Fido2Authenticator {
     /// Computes the next signature counter according to WebAuthn Level 3 semantics:
     /// - If `storedSignCount == 0`, returns `0` (counter unsupported / synced passkey).

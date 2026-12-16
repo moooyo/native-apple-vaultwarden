@@ -91,15 +91,8 @@ extension VaultReader {
                 }
 
                 if let bestMatch {
-                    let effectiveUser = Self.effectiveUser(username: display.username, title: display.title)
+                    let recordID = CredentialRecordIdentifier.encode(accountID: accountID, cipherID: display.id)
                     if (kind == nil || kind == .password) && display.hasPassword {
-                        let recordID = CredentialRecordIdentifier.encode(
-                            accountID: accountID,
-                            cipherID: display.id,
-                            kind: .password,
-                            serviceIdentifier: bestMatch.host,
-                            user: effectiveUser
-                        )
                         ranked.append(
                             RankedCandidate(
                                 candidate: CredentialCandidate(
@@ -121,13 +114,6 @@ extension VaultReader {
                         )
                     }
                     if (kind == nil || kind == .oneTimeCode) && display.hasTOTP {
-                        let recordID = CredentialRecordIdentifier.encode(
-                            accountID: accountID,
-                            cipherID: display.id,
-                            kind: .oneTimeCode,
-                            serviceIdentifier: bestMatch.host,
-                            user: effectiveUser
-                        )
                         ranked.append(
                             RankedCandidate(
                                 candidate: CredentialCandidate(
@@ -156,14 +142,7 @@ extension VaultReader {
                 for pk in display.passkeys where queriedRPIDs.contains(pk.rpID) {
                     let dedupKey = "\(pk.rpID)|\(Base64URL.encode(pk.credentialID))"
                     guard seenPasskeyKeys.insert(dedupKey).inserted else { continue }
-                    let user = pk.userName ?? pk.userDisplayName ?? display.username ?? display.title
-                    let recordID = CredentialRecordIdentifier.encode(
-                        accountID: accountID,
-                        cipherID: display.id,
-                        kind: .passkey,
-                        serviceIdentifier: pk.rpID,
-                        user: user
-                    )
+                    let recordID = CredentialRecordIdentifier.encode(accountID: accountID, cipherID: display.id)
                     ranked.append(
                         RankedCandidate(
                             candidate: CredentialCandidate(
@@ -214,11 +193,7 @@ extension VaultReader {
                 guard matchedAny else { continue }
 
                 let title = staged.title.isEmpty ? stagedNorm.host : staged.title
-                let recordID = CredentialRecordIdentifier.encode(
-                    accountID: accountID,
-                    cipherID: backingID,
-                    kind: .password
-                )
+                let recordID = CredentialRecordIdentifier.encode(accountID: accountID, cipherID: backingID)
                 ranked.append(
                     RankedCandidate(
                         candidate: CredentialCandidate(
@@ -250,11 +225,7 @@ extension VaultReader {
                 let dedupKey = "\(stagedRP)|\(Base64URL.encode(staged.credentialID))"
                 guard seenPasskeyKeys.insert(dedupKey).inserted else { continue }
                 let backingID = staged.cipherID ?? staged.id
-                let recordID = CredentialRecordIdentifier.encode(
-                    accountID: accountID,
-                    cipherID: backingID,
-                    kind: .passkey
-                )
+                let recordID = CredentialRecordIdentifier.encode(accountID: accountID, cipherID: backingID)
                 ranked.append(
                     RankedCandidate(
                         candidate: CredentialCandidate(
@@ -335,7 +306,7 @@ extension VaultReader {
                 ranked.append(
                     RankedCandidate(
                         candidate: CredentialCandidate(
-                            id: CredentialRecordIdentifier.encode(accountID: accountID, cipherID: display.id, kind: .password),
+                            id: CredentialRecordIdentifier.encode(accountID: accountID, cipherID: display.id),
                             cipherID: display.id,
                             accountID: accountID,
                             kind: .password,
@@ -357,7 +328,7 @@ extension VaultReader {
                 ranked.append(
                     RankedCandidate(
                         candidate: CredentialCandidate(
-                            id: CredentialRecordIdentifier.encode(accountID: accountID, cipherID: display.id, kind: .oneTimeCode),
+                            id: CredentialRecordIdentifier.encode(accountID: accountID, cipherID: display.id),
                             cipherID: display.id,
                             accountID: accountID,
                             kind: .oneTimeCode,
@@ -382,7 +353,7 @@ extension VaultReader {
                     ranked.append(
                         RankedCandidate(
                             candidate: CredentialCandidate(
-                                id: CredentialRecordIdentifier.encode(accountID: accountID, cipherID: display.id, kind: .passkey),
+                                id: CredentialRecordIdentifier.encode(accountID: accountID, cipherID: display.id),
                                 cipherID: display.id,
                                 accountID: accountID,
                                 kind: .passkey,
@@ -430,7 +401,7 @@ extension VaultReader {
                 ranked.append(
                     RankedCandidate(
                         candidate: CredentialCandidate(
-                            id: CredentialRecordIdentifier.encode(accountID: accountID, cipherID: backingID, kind: .passkey),
+                            id: CredentialRecordIdentifier.encode(accountID: accountID, cipherID: backingID),
                             cipherID: backingID,
                             accountID: accountID,
                             kind: .passkey,
@@ -658,10 +629,7 @@ extension VaultReader {
         }
         let detail: PlaintextCipher
         do {
-            detail = try await keyring.decryptDetail(
-                accountID: accountID,
-                record: CipherRecordInput(accountID: accountID, response: cipher)
-            )
+            detail = try await keyring.decryptDetail(accountID: accountID, cipher: cipher)
         } catch VaultKeyringError.locked {
             throw VaultReaderError.locked
         } catch {

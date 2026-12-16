@@ -56,8 +56,11 @@ public struct SymmetricCryptoKey: Sendable, Equatable {
     }
 
     public static func random() throws -> SymmetricCryptoKey {
-        let box = try SecureRandom.secretBox(64)
-        return try SymmetricCryptoKey(combined: box)
+        let buffer = ErasableBuffer(count: 64)
+        try buffer.withMutableSpan { span in
+            try SecureRandom.fill(&span)
+        }
+        return SymmetricCryptoKey(storage: buffer)
     }
 
     package func isZeroizedForTesting() -> Bool {

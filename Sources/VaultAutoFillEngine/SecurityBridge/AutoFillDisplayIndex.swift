@@ -368,8 +368,7 @@ public enum AutoFillDisplayIndex {
                     passkeys: pre.passkeys
                 )
             } else {
-                let input = CipherRecordInput(accountID: accountID, response: cipher)
-                guard let detail = try? await keyring.decryptDetail(accountID: accountID, record: input) else {
+                guard let detail = try? await keyring.decryptDetail(accountID: accountID, cipher: cipher) else {
                     continue
                 }
                 record = makeRecord(id: cipher.id, revisionDate: cipher.revisionDate, plaintext: detail)
@@ -414,10 +413,7 @@ public enum AutoFillDisplayIndex {
         if let plaintext {
             resolvedDetail = plaintext
         } else {
-            resolvedDetail = try await keyring.decryptDetail(
-                accountID: accountID,
-                record: CipherRecordInput(accountID: accountID, response: cipher)
-            )
+            resolvedDetail = try await keyring.decryptDetail(accountID: accountID, cipher: cipher)
         }
         let record = makeRecord(id: cipher.id, revisionDate: cipher.revisionDate, plaintext: resolvedDetail)
         return try seal(record: record, accountID: accountID, keys: keys)

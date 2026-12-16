@@ -169,13 +169,12 @@ extension VaultSession {
                     savedCipherID = try await updateCipher(existing).id
                 } else {
                     let draft = PlaintextCipher(
-                        type: .login,
-                        name: (registration.rpName?.isEmpty == false) ? registration.rpName! : registration.rpId,
-                        login: PlaintextLogin(
+                        body: .login(PlaintextLogin(
                             username: registration.userName,
                             uris: [PlaintextUri(uri: "https://\(registration.rpId)", match: .domain)],
                             passkeys: [passkey]
-                        )
+                        )),
+                        name: (registration.rpName?.isEmpty == false) ? registration.rpName! : registration.rpId
                     )
                     savedCipherID = try await createCipher(draft).id
                 }
@@ -282,13 +281,12 @@ extension VaultSession {
                         ? save.serviceIdentifier
                         : "https://\(save.serviceIdentifier)"
                     let draft = PlaintextCipher(
-                        type: .login,
-                        name: save.title.isEmpty ? save.serviceIdentifier : save.title,
-                        login: PlaintextLogin(
+                        body: .login(PlaintextLogin(
                             username: save.username,
                             password: save.password,
                             uris: [PlaintextUri(uri: uri, match: .domain)]
-                        )
+                        )),
+                        name: save.title.isEmpty ? save.serviceIdentifier : save.title
                     )
                     _ = try await createCipher(draft)
                 }

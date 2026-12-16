@@ -1,10 +1,53 @@
 #include "ov_argon2.h"
 #include "argon2.h"
+#include "core.h"
 
 #include <limits.h>
 #include <stdint.h>
 #include <string.h>
 #include <unistd.h>
+
+static int ov_argon2_ctx(argon2_context *context, argon2_type type) {
+    int result = validate_inputs(context);
+    if (result != ARGON2_OK) {
+        return result;
+    }
+    if (type != Argon2_d && type != Argon2_i && type != Argon2_id) {
+        return ARGON2_INCORRECT_TYPE;
+    }
+
+    uint32_t memory_blocks = context->m_cost;
+    if (memory_blocks < 2 * ARGON2_SYNC_POINTS * context->lanes) {
+        memory_blocks = 2 * ARGON2_SYNC_POINTS * context->lanes;
+    }
+
+    uint32_t segment_length = memory_blocks / (context->lanes * ARGON2_SYNC_POINTS);
+    memory_blocks = segment_length * (context->lanes * ARGON2_SYNC_POINTS);
+
+    argon2_instance_t instance;
+    instance.version = context->version;
+    instance.memory = NULL;
+    instance.passes = context->t_cost;
+    instance.memory_blocks = memory_blocks;
+    instance.segment_length = segment_length;
+    instance.lane_length = segment_length * ARGON2_SYNC_POINTS;
+    instance.lanes = context->lanes;
+    instance.threads = context->threads > context->lanes ? context->lanes : context->threads;
+    instance.type = type;
+
+    result = initialize(&instance, context);
+    if (result != ARGON2_OK) {
+        return result;
+    }
+
+    result = fill_memory_blocks(&instance);
+    if (result != ARGON2_OK) {
+        return result;
+    }
+
+    finalize(context, &instance);
+    return ARGON2_OK;
+}
 
 static uint32_t ov_capped_threads(uint32_t parallelism) {
     long online = sysconf(_SC_NPROCESSORS_ONLN);
@@ -71,7 +114,7 @@ int ov_argon2id_hash_raw_ext(
      * caller owns and erases pwd/secret buffers. */
     ctx.flags = ARGON2_DEFAULT_FLAGS;
 
-    int rc = argon2_ctx(&ctx, Argon2_id);
+    int rc = ov_argon2_ctx(&ctx, Argon2_id);
     if (rc == ARGON2_OK) {
         return OV_ARGON2_OK;
     }

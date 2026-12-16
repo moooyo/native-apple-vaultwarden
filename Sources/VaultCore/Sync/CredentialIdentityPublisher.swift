@@ -95,12 +95,12 @@ public final class SystemCredentialIdentityPublisher: CredentialIdentityPublishi
             let domains = extractPublishableServices(from: projection.uris)
             let userLabel = (projection.username?.isEmpty == false) ? projection.username! : projection.name
 
+            let recordID = CredentialRecordIdentifier.encode(
+                accountID: accountID,
+                cipherID: projection.cipherID
+            )
+
             if projection.hasPassword {
-                let recordID = CredentialRecordIdentifier.encode(
-                    accountID: accountID,
-                    cipherID: projection.cipherID,
-                    kind: .password
-                )
                 for service in domains {
                     let item = PublishedCredentialIdentity(
                         recordIdentifier: recordID,
@@ -114,11 +114,6 @@ public final class SystemCredentialIdentityPublisher: CredentialIdentityPublishi
             }
 
             if projection.hasValidTOTP {
-                let recordID = CredentialRecordIdentifier.encode(
-                    accountID: accountID,
-                    cipherID: projection.cipherID,
-                    kind: .oneTimeCode
-                )
                 for service in domains {
                     let item = PublishedCredentialIdentity(
                         recordIdentifier: recordID,
@@ -147,11 +142,6 @@ public final class SystemCredentialIdentityPublisher: CredentialIdentityPublishi
                 } else {
                     userHandleBytes = Data()
                 }
-                let recordID = CredentialRecordIdentifier.encode(
-                    accountID: accountID,
-                    cipherID: projection.cipherID,
-                    kind: .passkey
-                )
                 let pkUser = passkey.userName ?? passkey.userDisplayName ?? userLabel
                 let item = PublishedCredentialIdentity(
                     recordIdentifier: recordID,

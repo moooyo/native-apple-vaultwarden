@@ -140,10 +140,7 @@ extension VaultSession {
         snapshots.reserveCapacity(totpSummaries.count)
         for summary in totpSummaries {
             guard let response = cache.ciphers[summary.id],
-                  let rawSeed = try? await keyring.decryptLoginTOTP(
-                      accountID: account.id,
-                      record: CipherRecordInput(accountID: account.id, response: response)
-                  ),
+                  let rawSeed = try? await keyring.decryptLoginTOTP(accountID: account.id, cipher: response),
                   let config = try? TOTP.parse(rawSeed) else {
                 continue
             }
@@ -167,10 +164,7 @@ extension VaultSession {
     public func totpCode(cipherID: String, at date: Date = Date()) async throws -> TOTPCodeSnapshot? {
         let (account, _) = try await requireUnlockedAccount()
         guard let response = try await fileStore.cipher(accountID: account.id, id: cipherID),
-              let rawSeed = try? await keyring.decryptLoginTOTP(
-                  accountID: account.id,
-                  record: CipherRecordInput(accountID: account.id, response: response)
-              ),
+              let rawSeed = try? await keyring.decryptLoginTOTP(accountID: account.id, cipher: response),
               let config = try? TOTP.parse(rawSeed) else {
             return nil
         }
@@ -216,9 +210,8 @@ extension VaultSession {
         response: CipherResponse,
         accountID: String
     ) async throws -> PlaintextCipher {
-        let record = CipherRecordInput(accountID: accountID, response: response)
         do {
-            return try await keyring.decryptDetail(accountID: accountID, record: record)
+            return try await keyring.decryptDetail(accountID: accountID, cipher: response)
         } catch {
             throw VaultCoreError.map(error)
         }
@@ -232,9 +225,9 @@ extension VaultSession {
             throw VaultCoreError.invalidInput("Item name is required.")
         }
 
-        let encrypted: EncryptedCipherResult
+        var request: CipherRequest
         do {
-            encrypted = try await keyring.encryptCipher(
+            request = try await keyring.encryptCipher(
                 accountID: account.id,
                 plaintext: plaintext,
                 generatePerItemKey: true
@@ -242,18 +235,7 @@ extension VaultSession {
         } catch {
             throw VaultCoreError.map(error)
         }
-
-        let request = CipherRequest(
-            type: plaintext.type,
-            name: encrypted.encName,
-            notes: encrypted.encNotes,
-            folderId: plaintext.folderID,
-            favorite: plaintext.favorite,
-            reprompt: plaintext.reprompt,
-            key: encrypted.encCipherKey,
-            payload: encrypted.payload,
-            encryptedFor: account.id
-        )
+        request.encryptedFor = account.id
 
         let client = try await apiClient(for: account)
         let created: CipherResponse
@@ -297,9 +279,8 @@ extension VaultSession {
 
         // Append previous login password to password history if changed.
         var effectivePlaintext = plaintext
-        let existingRecord = CipherRecordInput(accountID: account.id, response: existing)
         if plaintext.type == .login,
-           let previousDetail = try? await keyring.decryptDetail(accountID: account.id, record: existingRecord),
+           let previousDetail = try? await keyring.decryptDetail(accountID: account.id, cipher: existing),
            let oldPassword = previousDetail.login?.password,
            !oldPassword.isEmpty,
            oldPassword != plaintext.login?.password {
@@ -310,31 +291,20 @@ extension VaultSession {
             effectivePlaintext.login?.passwordRevisionDate = Date()
         }
 
-        let encrypted: EncryptedCipherResult
+        var request: CipherRequest
         do {
-            encrypted = try await keyring.encryptCipher(
+            request = try await keyring.encryptCipher(
                 accountID: account.id,
                 plaintext: effectivePlaintext,
                 generatePerItemKey: existing.key != nil,
                 existingEncCipherKey: existing.key,
-                existingAttachments: existing.attachments
+                existingAttachments: existing.attachments,
+                lastKnownRevision: plaintext.revision ?? existing.revision
             )
         } catch {
             throw VaultCoreError.map(error)
         }
-
-        let request = CipherRequest(
-            type: effectivePlaintext.type,
-            name: encrypted.encName,
-            notes: encrypted.encNotes,
-            folderId: effectivePlaintext.folderID,
-            favorite: effectivePlaintext.favorite,
-            reprompt: effectivePlaintext.reprompt,
-            key: encrypted.encCipherKey,
-            payload: encrypted.payload,
-            lastKnownRevision: plaintext.revision ?? existing.revision,
-            encryptedFor: account.id
-        )
+        request.encryptedFor = account.id
 
         let client = try await apiClient(for: account)
         let updated: CipherResponse
@@ -371,7 +341,6 @@ extension VaultSession {
         detail.attachments = []
         detail.login?.passkeys = []
         detail.revision = nil
-        detail.revisionDate = nil
         detail.creationDate = nil
         detail.deletedDate = nil
         detail.archivedDate = nil
@@ -385,8 +354,7 @@ extension VaultSession {
             throw VaultCoreError.itemNotFound
         }
         try requireGeneration(expectedGen, accountID: account.id)
-        let record = CipherRecordInput(accountID: account.id, response: existing)
-        var detail = try await keyring.decryptDetail(accountID: account.id, record: record)
+        var detail = try await keyring.decryptDetail(accountID: account.id, cipher: existing)
         try requireGeneration(expectedGen, accountID: account.id)
         detail.favorite.toggle()
         return try await updateCipherWithoutReprompt(
@@ -404,25 +372,15 @@ extension VaultSession {
         expectedGeneration expectedGen: UInt64
     ) async throws -> CipherSummary {
         try requireGeneration(expectedGen, accountID: account.id)
-        let encrypted = try await keyring.encryptCipher(
+        var request = try await keyring.encryptCipher(
             accountID: account.id,
             plaintext: plaintext,
             generatePerItemKey: existing.key != nil,
             existingEncCipherKey: existing.key,
-            existingAttachments: existing.attachments
+            existingAttachments: existing.attachments,
+            lastKnownRevision: existing.revision
         )
-        let request = CipherRequest(
-            type: plaintext.type,
-            name: encrypted.encName,
-            notes: encrypted.encNotes,
-            folderId: plaintext.folderID,
-            favorite: plaintext.favorite,
-            reprompt: plaintext.reprompt,
-            key: encrypted.encCipherKey,
-            payload: encrypted.payload,
-            lastKnownRevision: existing.revision,
-            encryptedFor: account.id
-        )
+        request.encryptedFor = account.id
         let client = try await apiClient(for: account)
         let updated: CipherResponse
         do {

@@ -18,36 +18,4 @@ public enum EncryptionType: Int, Sendable, CaseIterable, Codable {
     case rsa2048_OaepSha1_HmacSha256_B64 = 6
     /// Bitwarden v2/v3 COSE_Encrypt0 envelope.
     case coseEncrypt0_B64 = 7
-
-    public var isSymmetric: Bool {
-        switch self {
-        case .aesCbc256_B64, .aesCbc128_HmacSha256_B64, .aesCbc256_HmacSha256_B64, .coseEncrypt0_B64:
-            return true
-        case .rsa2048_OaepSha256_B64, .rsa2048_OaepSha1_B64,
-             .rsa2048_OaepSha256_HmacSha256_B64, .rsa2048_OaepSha1_HmacSha256_B64:
-            return false
-        }
-    }
-
-    public var isRSA: Bool {
-        switch self {
-        case .rsa2048_OaepSha256_B64, .rsa2048_OaepSha1_B64,
-             .rsa2048_OaepSha256_HmacSha256_B64, .rsa2048_OaepSha1_HmacSha256_B64:
-            return true
-        case .aesCbc256_B64, .aesCbc128_HmacSha256_B64, .aesCbc256_HmacSha256_B64,
-             .coseEncrypt0_B64:
-            return false
-        }
-    }
-
-    public var hasHMAC: Bool {
-        switch self {
-        case .aesCbc128_HmacSha256_B64, .aesCbc256_HmacSha256_B64,
-             .rsa2048_OaepSha256_HmacSha256_B64, .rsa2048_OaepSha1_HmacSha256_B64:
-            return true
-        case .aesCbc256_B64, .rsa2048_OaepSha256_B64, .rsa2048_OaepSha1_B64,
-             .coseEncrypt0_B64:
-            return false
-        }
-    }
 }

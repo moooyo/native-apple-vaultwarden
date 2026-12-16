@@ -11,6 +11,13 @@ public enum SymmetricCrypto {
         }
     }
 
+    /// Encrypts a byte `Span` directly without allocating an intermediate `Data` copy.
+    public static func encrypt(_ plaintext: Span<UInt8>, using key: SymmetricCryptoKey) throws -> EncString {
+        try plaintext.withUnsafeBytes { rawPlaintext in
+            try encryptBytes(rawPlaintext, using: key)
+        }
+    }
+
     /// Encrypts a UTF-8 string using AES-256-CBC + HMAC-SHA256 (type `2`).
     public static func encrypt(_ plaintext: String, using key: SymmetricCryptoKey) throws -> EncString {
         if let encrypted = try plaintext.utf8.withContiguousStorageIfAvailable({ buf in
@@ -121,6 +128,14 @@ public enum SymmetricCrypto {
                 destination[i] = bytes[unchecked: i]
             }
         }
+    }
+
+    /// Decrypts a type `2` `EncString` directly into a `~Copyable SecretBox` so unwrapped
+    /// key material never resides in an unguarded heap `Data` buffer.
+    public static func decryptToSecretBox(_ encString: EncString, using key: SymmetricCryptoKey) throws -> SecretBox {
+        var data = try decrypt(encString, using: key)
+        defer { data.withUnsafeMutableBytes(SecureBytes.erase) }
+        return SecretBox(copying: data)
     }
 
     /// Decrypts a type `2` `EncString` and decodes it as UTF-8.

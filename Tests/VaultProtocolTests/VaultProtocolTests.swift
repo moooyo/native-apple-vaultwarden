@@ -280,55 +280,10 @@ struct CipherPayloadTests {
         #expect(fromPascal.login?.fido2Credentials?.count == 1)
     }
 
-    @Test("CipherPayload round-trips through canonical JSON and normalizes empty vs nil arrays")
-    func cipherPayloadRoundTripAndNormalization() throws {
-        let encUser = try sampleEnc("user")
-        let encPass = try sampleEnc("pass")
-        let encPub = try sampleEnc("sshpub")
-
-        let withEmpties = CipherPayload(
-            login: LoginModel(
-                username: encUser,
-                password: encPass,
-                uris: [],
-                fido2Credentials: []
-            ),
-            sshKey: SshKeyModel(publicKey: encPub),
-            fields: [],
-            attachments: [],
-            passwordHistory: []
-        )
-
-        let withNils = CipherPayload(
-            login: LoginModel(
-                username: encUser,
-                password: encPass,
-                uris: nil,
-                fido2Credentials: nil
-            ),
-            sshKey: SshKeyModel(publicKey: encPub),
-            fields: nil,
-            attachments: nil,
-            passwordHistory: nil
-        )
-
-        #expect(withEmpties != withNils)
-
-        // Canonical JSON round-trip preserves everything identically.
-        let json = try withEmpties.encodedJSON()
-        #expect(json.contains("\"fido2Credentials\""))
-        #expect(json.contains("\"sshKey\""))
-        let decoded = try CipherPayload.decode(from: json)
-        #expect(decoded == withEmpties)
-    }
-
-    @Test("CipherRequest shares canonical CipherPayload and emits camelCase JSON")
+    @Test("CipherRequest emits camelCase JSON and preserves lastKnownRevisionDate")
     func cipherRequestAndDeviceApproval() throws {
         let encName = try sampleEnc("item")
         let encUser = try sampleEnc("alice")
-        let payload = CipherPayload(
-            login: LoginModel(username: encUser, uris: [])
-        )
 
         let revision = Date(timeIntervalSince1970: 1_773_584_551.25)
         let request = CipherRequest(
@@ -336,7 +291,7 @@ struct CipherPayloadTests {
             name: encName,
             folderId: "f-1",
             favorite: true,
-            payload: payload,
+            login: LoginModel(username: encUser, uris: []),
             lastKnownRevision: RevisionTimestamp(date: revision)
         )
         let requestData = try BitwardenJSON.encoder().encode(request)
@@ -546,10 +501,7 @@ struct AppConstantsAndSecurityTests {
     func credentialRecordIdentifierV4() {
         let encoded = CredentialRecordIdentifier.encode(
             accountID: "acct-1",
-            cipherID: "cipher-uuid-42",
-            kind: .password,
-            serviceIdentifier: "example.com",
-            user: "alice@example.com"
+            cipherID: "cipher-uuid-42"
         )
 
         #expect(encoded.hasPrefix("ov1|"))
@@ -652,15 +604,15 @@ struct AppConstantsAndSecurityTests {
 
         let plaintext = PlaintextCipher(
             id: "c1",
-            type: .sshKey,
-            name: "Prod Bastion",
-            usesPerItemKey: true,
-            sshKey: PlaintextSshKey(
+            body: .sshKey(PlaintextSshKey(
                 privateKey: "-----BEGIN OPENSSH PRIVATE KEY-----",
                 publicKey: "ssh-ed25519 AAAA",
                 keyFingerprint: "SHA256:abc"
-            )
+            )),
+            name: "Prod Bastion",
+            usesPerItemKey: true
         )
+        #expect(plaintext.type == .sshKey)
         #expect(plaintext.sshKey?.isComplete == true)
         #expect(plaintext.usesPerItemKey == true)
         let encodedPlaintext = try BitwardenJSON.encoder().encode(plaintext)
@@ -668,7 +620,7 @@ struct AppConstantsAndSecurityTests {
         #expect(decodedPlaintext == plaintext)
     }
 
-    @Test("All CipherType sub-payloads (card, identity, secureNote, sshKey) decode and round-trip via CipherPayload")
+    @Test("All CipherType sub-payloads (card, identity, secureNote, sshKey) decode and round-trip via CipherResponse")
     func allCipherSubPayloadsRoundTrip() throws {
         let enc = try sampleEnc("field")
 
@@ -735,12 +687,12 @@ struct AppConstantsAndSecurityTests {
         """
 
         let decoder = BitwardenJSON.decoder()
+        let encoder = BitwardenJSON.encoder(sortedKeys: true)
         for raw in [cardJSON, identityJSON, noteJSON, sshJSON] {
             let response = try decoder.decode(CipherResponse.self, from: Data(raw.utf8))
-            let payload = CipherPayload(from: response)
-            let encoded = try payload.encodedJSON()
-            let decoded = try CipherPayload.decode(from: encoded)
-            #expect(decoded == payload)
+            let encoded = try encoder.encode(response)
+            let decoded = try decoder.decode(CipherResponse.self, from: encoded)
+            #expect(decoded == response)
         }
     }
 
@@ -774,20 +726,43 @@ struct AppConstantsAndSecurityTests {
         let attachDecoded = try BitwardenJSON.decoder().decode(AttachmentUploadRequest.self, from: attachData)
         #expect(attachDecoded == attachReq)
 
-        // Reject empty cipher ID and non-base64url padding characters in CredentialRecordIdentifier.
+        // Reject empty cipher ID in CredentialRecordIdentifier.
         let emptyEncoded = CredentialRecordIdentifier.encode(
             accountID: "acct",
-            cipherID: "",
-            kind: .password,
-            serviceIdentifier: "example.com",
-            user: "u"
+            cipherID: ""
         )
         #expect(CredentialRecordIdentifier.decode(
             emptyEncoded,
-            expectedAccountID: "acct",
-            expectedKind: .password,
-            expectedServiceIdentifier: "example.com",
-            expectedUser: "u"
+            expectedAccountID: "acct"
         ) == nil)
+    }
+
+    @Test("PlaintextCipher.body keeps type and payload consistent, computes revisionDate from revision, and Casing folds Bitwarden acronyms")
+    func cipherBodyAndAcronymFolding() throws {
+        let rev = RevisionTimestamp(rawValue: "2026-12-17T08:09:10.1234567Z")!
+        var item = PlaintextCipher(
+            id: "c-body",
+            body: .login(PlaintextLogin(username: "alice")),
+            name: "Example",
+            revision: rev
+        )
+        #expect(item.type == .login)
+        #expect(item.login?.username == "alice")
+        #expect(item.card == nil)
+        #expect(item.revisionDate == rev.date)
+
+        // Switching `type` atomically switches `body` so type/payload mismatch is impossible.
+        item.type = .card
+        #expect(item.type == .card)
+        #expect(item.login == nil)
+        #expect(item.card != nil)
+
+        // Acronym folding in BitwardenJSON.foldPascalToCamel
+        #expect(BitwardenJSON.foldPascalToCamel("URIs") == "uris")
+        #expect(BitwardenJSON.foldPascalToCamel("RPID") == "rpId")
+        #expect(BitwardenJSON.foldPascalToCamel("IDs") == "ids")
+        #expect(BitwardenJSON.foldPascalToCamel("URLs") == "urls")
+        #expect(BitwardenJSON.foldPascalToCamel("IPAddress") == "ipAddress")
+        #expect(BitwardenJSON.foldPascalToCamel("FIDO2Credentials") == "fido2Credentials")
     }
 }

@@ -24,7 +24,7 @@ extension VaultSession {
         try requireGeneration(expectedGeneration, accountID: accountID)
         let tempID = "offline-\(UUID().uuidString.lowercased())"
         let now = Date()
-        let optimistic = Self.makeOptimisticCipherResponse(
+        let optimistic = CipherResponse(
             id: tempID,
             request: request,
             revision: RevisionTimestamp(date: now),
@@ -67,14 +67,14 @@ extension VaultSession {
         expectedGeneration: UInt64
     ) async throws -> CipherSummary {
         try requireGeneration(expectedGeneration, accountID: accountID)
-        let optimistic = Self.makeOptimisticCipherResponse(
+        let optimistic = CipherResponse(
             id: id,
             request: request,
+            attachments: existing.attachments,
             revision: existing.revision,
             creationDate: existing.creationDate,
             deletedDate: existing.deletedDate,
-            archivedDate: existing.archivedDate,
-            attachments: existing.attachments
+            archivedDate: existing.archivedDate
         )
         let sealed = try await sealOutboxRequest(request, accountID: accountID)
         let mutation = OutboxMutation(
@@ -354,42 +354,5 @@ extension VaultSession {
         let box = try AES.GCM.SealedBox(combined: sealed)
         let plaintext = try AES.GCM.open(box, using: symKey, authenticating: aad)
         return try BitwardenJSON.decoder().decode(type, from: plaintext)
-    }
-
-    private static func makeOptimisticCipherResponse(
-        id: String,
-        request: CipherRequest,
-        revision: RevisionTimestamp,
-        creationDate: Date? = nil,
-        deletedDate: Date? = nil,
-        archivedDate: Date? = nil,
-        attachments: [AttachmentModel]? = nil
-    ) -> CipherResponse {
-        CipherResponse(
-            id: id,
-            organizationId: nil,
-            folderId: request.folderId,
-            type: request.type,
-            name: request.name,
-            notes: request.notes,
-            favorite: request.favorite,
-            reprompt: request.reprompt,
-            edit: true,
-            viewPassword: true,
-            login: request.login,
-            card: request.card,
-            identity: request.identity,
-            secureNote: request.secureNote,
-            sshKey: request.sshKey,
-            fields: request.fields,
-            attachments: attachments,
-            collectionIds: nil,
-            passwordHistory: request.passwordHistory,
-            key: request.key,
-            revisionDate: revision.date,
-            creationDate: creationDate,
-            deletedDate: deletedDate,
-            archivedDate: archivedDate
-        )
     }
 }

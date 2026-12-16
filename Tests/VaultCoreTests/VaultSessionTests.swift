@@ -442,17 +442,16 @@ struct VaultSessionTests {
         // 4. Create login with TOTP + search + TOTP generation + clone + archive + trash + restore
         let created = try await session.createCipher(
             PlaintextCipher(
-                type: .login,
-                name: "GitHub Enterprise",
-                notes: "Primary developer portal",
-                folderID: renamedFolder.id,
-                favorite: true,
-                login: PlaintextLogin(
+                body: .login(PlaintextLogin(
                     username: "octocat",
                     password: "s3cr3t-password",
                     totp: "JBSWY3DPEHPK3PXP",
                     uris: [PlaintextUri(uri: "https://github.com/login")]
-                )
+                )),
+                name: "GitHub Enterprise",
+                notes: "Primary developer portal",
+                folderID: renamedFolder.id,
+                favorite: true
             )
         )
         #expect(created.name == "GitHub Enterprise")
@@ -662,7 +661,7 @@ struct VaultSessionTests {
             email: server.email,
             masterPassword: server.password
         )
-        _ = try await session.createCipher(PlaintextCipher(type: .login, name: "Recovered Item"))
+        _ = try await session.createCipher(PlaintextCipher(name: "Recovered Item"))
 
         // 1. Lock, wipe rebuildable mirror rows in SQLite, and verify unlock + sync rebuilds cleanly
         await session.lockAll()
@@ -713,7 +712,7 @@ struct VaultSessionTests {
             email: server.email,
             masterPassword: server.password
         )
-        let created = try await session.createCipher(PlaintextCipher(type: .login, name: "Original Name"))
+        let created = try await session.createCipher(PlaintextCipher(name: "Original Name"))
 
         // Open editor snapshot at revision R1
         var staleDraft = try await session.cipherDetail(id: created.id)
@@ -778,12 +777,12 @@ struct VaultSessionTests {
             email: server.email,
             masterPassword: server.password
         )
-        let baseSummary = try await session.createCipher(PlaintextCipher(type: .login, name: "Shared Item"))
+        let baseSummary = try await session.createCipher(PlaintextCipher(name: "Shared Item"))
         var openedAtR1 = try await session.cipherDetail(id: baseSummary.id)
 
         // 1. Go offline and create a new cipher + edit an existing cipher
         server.simulateOffline = true
-        let offlineCreated = try await session.createCipher(PlaintextCipher(type: .login, name: "Offline Created"))
+        let offlineCreated = try await session.createCipher(PlaintextCipher(name: "Offline Created"))
         #expect(offlineCreated.id.hasPrefix("offline-"))
         #expect(await session.pendingOutboxCount() == 1)
 
@@ -843,7 +842,7 @@ struct VaultSessionTests {
             email: server.email,
             masterPassword: server.password
         )
-        let baseSummary = try await session.createCipher(PlaintextCipher(type: .login, name: "Multi-Edit Login"))
+        let baseSummary = try await session.createCipher(PlaintextCipher(name: "Multi-Edit Login"))
         var edit1 = try await session.cipherDetail(id: baseSummary.id)
 
         // 1. Go offline and queue TWO sequential edits to the SAME cipher + ONE offline passkey cipher
@@ -858,9 +857,7 @@ struct VaultSessionTests {
         let credID = Base64URL.encode(credRawID)
         let offlinePasskey = try await session.createCipher(
             PlaintextCipher(
-                type: .login,
-                name: "Offline Passkey Login",
-                login: PlaintextLogin(
+                body: .login(PlaintextLogin(
                     username: "alice",
                     passkeys: [
                         PlaintextPasskey(
@@ -879,7 +876,8 @@ struct VaultSessionTests {
                             creationDate: Date()
                         )
                     ]
-                )
+                )),
+                name: "Offline Passkey Login"
             )
         )
         #expect(offlinePasskey.id.hasPrefix("offline-"))

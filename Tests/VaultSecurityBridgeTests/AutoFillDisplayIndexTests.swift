@@ -36,9 +36,7 @@ struct AutoFillDisplayIndexTests {
         )
         let plaintext = PlaintextCipher(
             id: "c-gh",
-            type: .login,
-            name: "GitHub Personal",
-            login: PlaintextLogin(
+            body: .login(PlaintextLogin(
                 username: "octocat",
                 password: "SuperSecretPassword!99",
                 totp: "JBSWY3DPEHPK3PXP",
@@ -47,17 +45,14 @@ struct AutoFillDisplayIndexTests {
                     PlaintextUri(uri: "^https://.*\\.internal\\.home$", match: .regex),
                 ],
                 passkeys: [pk]
-            )
+            )),
+            name: "GitHub Personal"
         )
-        let encrypted = try await keyring.encryptCipher(accountID: "acct-1", plaintext: plaintext)
+        let request = try await keyring.encryptCipher(accountID: "acct-1", plaintext: plaintext)
         let response = CipherResponse(
             id: "c-gh",
-            type: .login,
-            name: encrypted.encName,
-            notes: encrypted.encNotes,
-            login: encrypted.payload.login,
-            key: encrypted.encCipherKey,
-            revisionDate: Date()
+            request: request,
+            revision: RevisionTimestamp(date: Date())
         )
 
         try await store.upsertCipher(response, accountID: "acct-1")

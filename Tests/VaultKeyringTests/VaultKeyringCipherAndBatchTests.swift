@@ -2,6 +2,7 @@ import Foundation
 import Testing
 import VaultCore
 import VaultPrimitives
+import VaultStorage
 @testable import VaultAutoFillEngine
 
 @Suite("VaultKeyring Ciphers, Summaries, Blind Indexes & Sends")
@@ -15,28 +16,21 @@ struct VaultKeyringCipherAndBatchTests {
         return (keyring, userKey)
     }
 
-    private static func makeRecord(
+    private static func makeCipher(
         id: String,
-        accountID: String = "acct-1",
         plaintext: PlaintextCipher,
-        encrypted: EncryptedCipherResult,
+        request: CipherRequest,
+        attachments: [AttachmentModel]? = nil,
         revisionDate: Date = Date(timeIntervalSince1970: 1_700_000_000)
-    ) throws -> CipherRecordInput {
-        CipherRecordInput(
+    ) -> CipherResponse {
+        CipherResponse(
             id: id,
-            accountID: accountID,
-            type: plaintext.type,
-            folderID: plaintext.folderID,
-            favorite: plaintext.favorite,
-            reprompt: plaintext.reprompt,
-            revisionDate: revisionDate,
+            request: request,
+            attachments: attachments,
+            revision: plaintext.revision ?? RevisionTimestamp(date: revisionDate),
             creationDate: plaintext.creationDate,
             deletedDate: plaintext.deletedDate,
-            archivedDate: plaintext.archivedDate,
-            encName: encrypted.encName,
-            encNotes: encrypted.encNotes,
-            encBlob: try encrypted.payload.encodedJSON(),
-            encCipherKey: encrypted.encCipherKey
+            archivedDate: plaintext.archivedDate
         )
     }
 
@@ -48,19 +42,13 @@ struct VaultKeyringCipherAndBatchTests {
         defer { userKey.erase() }
 
         let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let nowRev = RevisionTimestamp(date: now)
         let earlier = Date(timeIntervalSince1970: 1_690_000_000)
 
         // 1. Login (with URIs + checksum verification, FIDO2 passkey, password history, custom fields, per-item key)
         let loginPlain = PlaintextCipher(
             id: "cipher-login",
-            type: .login,
-            name: "GitHub",
-            notes: "Work account notes",
-            folderID: "folder-dev",
-            favorite: true,
-            reprompt: 1,
-            usesPerItemKey: true,
-            login: PlaintextLogin(
+            body: .login(PlaintextLogin(
                 username: "octocat",
                 password: "super-secret-password!",
                 totp: "otpauth://totp/GitHub:octocat?secret=JBSWY3DPEHPK3PXP",
@@ -86,7 +74,13 @@ struct VaultKeyringCipherAndBatchTests {
                     ),
                 ],
                 passwordRevisionDate: earlier
-            ),
+            )),
+            name: "GitHub",
+            notes: "Work account notes",
+            folderID: "folder-dev",
+            favorite: true,
+            reprompt: 1,
+            usesPerItemKey: true,
             fields: [
                 PlaintextField(type: .text, name: "Recovery Email", value: "backup@example.com"),
                 PlaintextField(type: .hidden, name: "PIN", value: "9876"),
@@ -96,75 +90,70 @@ struct VaultKeyringCipherAndBatchTests {
             passwordHistory: [
                 PlaintextPasswordHistory(password: "old-pass-1", lastUsedDate: earlier),
             ],
-            revisionDate: now,
+            revision: nowRev,
             creationDate: earlier
         )
 
-        let loginEnc = try await keyring.encryptCipher(
+        let loginReq = try await keyring.encryptCipher(
             accountID: "acct-1",
             plaintext: loginPlain,
             generatePerItemKey: true
         )
-        #expect(loginEnc.encCipherKey != nil)
+        #expect(loginReq.key != nil)
 
         // Verify URI checksum was computed and encrypted with the per-item key.
-        let unwrappedKey = try await keyring.unwrapCipherKey(loginEnc.encCipherKey!, accountID: "acct-1")
+        let unwrappedKey = try await keyring.unwrapCipherKey(loginReq.key!, accountID: "acct-1")
         defer { unwrappedKey.erase() }
-        let encChecksum = try #require(loginEnc.payload.login?.uris?.first?.uriChecksum)
+        let encChecksum = try #require(loginReq.login?.uris?.first?.uriChecksum)
         let decryptedChecksum = try SymmetricCrypto.decryptString(encChecksum, using: unwrappedKey)
         #expect(decryptedChecksum == LoginURIChecksum.encoded("https://github.com/login"))
 
-        let loginRecord = try Self.makeRecord(id: "cipher-login", plaintext: loginPlain, encrypted: loginEnc, revisionDate: now)
-        let loginRoundTrip = try await keyring.decryptDetail(accountID: "acct-1", record: loginRecord)
+        let loginCipher = Self.makeCipher(id: "cipher-login", plaintext: loginPlain, request: loginReq, revisionDate: now)
+        let loginRoundTrip = try await keyring.decryptDetail(accountID: "acct-1", cipher: loginCipher)
         #expect(loginRoundTrip == loginPlain)
 
         // 2. Secure Note (without per-item key)
         let notePlain = PlaintextCipher(
             id: "cipher-note",
-            type: .secureNote,
+            body: .secureNote(PlaintextSecureNote(type: .generic)),
             name: "Recovery Codes",
             notes: "1111-2222\n3333-4444",
             usesPerItemKey: false,
-            secureNote: PlaintextSecureNote(type: .generic),
-            revisionDate: now
+            revision: nowRev
         )
-        let noteEnc = try await keyring.encryptCipher(
+        let noteReq = try await keyring.encryptCipher(
             accountID: "acct-1",
             plaintext: notePlain,
             generatePerItemKey: false
         )
-        #expect(noteEnc.encCipherKey == nil)
-        let noteRecord = try Self.makeRecord(id: "cipher-note", plaintext: notePlain, encrypted: noteEnc, revisionDate: now)
-        #expect(try await keyring.decryptDetail(accountID: "acct-1", record: noteRecord) == notePlain)
+        #expect(noteReq.key == nil)
+        let noteCipher = Self.makeCipher(id: "cipher-note", plaintext: notePlain, request: noteReq, revisionDate: now)
+        #expect(try await keyring.decryptDetail(accountID: "acct-1", cipher: noteCipher) == notePlain)
 
         // 3. Payment Card
         let cardPlain = PlaintextCipher(
             id: "cipher-card",
-            type: .card,
-            name: "Corporate Card",
-            notes: "Travel expenses only",
-            usesPerItemKey: true,
-            card: PlaintextCard(
+            body: .card(PlaintextCard(
                 cardholderName: "Jane Doe",
                 brand: "Visa",
                 number: "4111 1111 1111 4242",
                 expMonth: "12",
                 expYear: "2030",
                 code: "789"
-            ),
-            revisionDate: now
+            )),
+            name: "Corporate Card",
+            notes: "Travel expenses only",
+            usesPerItemKey: true,
+            revision: nowRev
         )
-        let cardEnc = try await keyring.encryptCipher(accountID: "acct-1", plaintext: cardPlain)
-        let cardRecord = try Self.makeRecord(id: "cipher-card", plaintext: cardPlain, encrypted: cardEnc, revisionDate: now)
-        #expect(try await keyring.decryptDetail(accountID: "acct-1", record: cardRecord) == cardPlain)
+        let cardReq = try await keyring.encryptCipher(accountID: "acct-1", plaintext: cardPlain)
+        let cardCipher = Self.makeCipher(id: "cipher-card", plaintext: cardPlain, request: cardReq, revisionDate: now)
+        #expect(try await keyring.decryptDetail(accountID: "acct-1", cipher: cardCipher) == cardPlain)
 
         // 4. Identity (all 18 fields)
         let identityPlain = PlaintextCipher(
             id: "cipher-identity",
-            type: .identity,
-            name: "Personal Profile",
-            usesPerItemKey: true,
-            identity: PlaintextIdentity(
+            body: .identity(PlaintextIdentity(
                 title: "Dr",
                 firstName: "Ada",
                 middleName: "Augusta",
@@ -183,30 +172,31 @@ struct VaultKeyringCipherAndBatchTests {
                 username: "adalovelace",
                 passportNumber: "P1234567",
                 licenseNumber: "DL-998877"
-            ),
-            revisionDate: now
+            )),
+            name: "Personal Profile",
+            usesPerItemKey: true,
+            revision: nowRev
         )
-        let identityEnc = try await keyring.encryptCipher(accountID: "acct-1", plaintext: identityPlain)
-        let identityRecord = try Self.makeRecord(id: "cipher-identity", plaintext: identityPlain, encrypted: identityEnc, revisionDate: now)
-        #expect(try await keyring.decryptDetail(accountID: "acct-1", record: identityRecord) == identityPlain)
+        let identityReq = try await keyring.encryptCipher(accountID: "acct-1", plaintext: identityPlain)
+        let identityCipher = Self.makeCipher(id: "cipher-identity", plaintext: identityPlain, request: identityReq, revisionDate: now)
+        #expect(try await keyring.decryptDetail(accountID: "acct-1", cipher: identityCipher) == identityPlain)
 
         // 5. SSH Key
         let sshPlain = PlaintextCipher(
             id: "cipher-ssh",
-            type: .sshKey,
-            name: "Production Bastion",
-            notes: "Rotated Q4",
-            usesPerItemKey: true,
-            sshKey: PlaintextSshKey(
+            body: .sshKey(PlaintextSshKey(
                 privateKey: "-----BEGIN OPENSSH PRIVATE KEY-----\nSECRET\n-----END OPENSSH PRIVATE KEY-----",
                 publicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey user@host",
                 keyFingerprint: "SHA256:abcdef1234567890"
-            ),
-            revisionDate: now
+            )),
+            name: "Production Bastion",
+            notes: "Rotated Q4",
+            usesPerItemKey: true,
+            revision: nowRev
         )
-        let sshEnc = try await keyring.encryptCipher(accountID: "acct-1", plaintext: sshPlain)
-        let sshRecord = try Self.makeRecord(id: "cipher-ssh", plaintext: sshPlain, encrypted: sshEnc, revisionDate: now)
-        #expect(try await keyring.decryptDetail(accountID: "acct-1", record: sshRecord) == sshPlain)
+        let sshReq = try await keyring.encryptCipher(accountID: "acct-1", plaintext: sshPlain)
+        let sshCipher = Self.makeCipher(id: "cipher-ssh", plaintext: sshPlain, request: sshReq, revisionDate: now)
+        #expect(try await keyring.decryptDetail(accountID: "acct-1", cipher: sshCipher) == sshPlain)
     }
 
     // MARK: - Summary-Only Invariant (Never Decrypts Secrets)
@@ -225,7 +215,14 @@ struct VaultKeyringCipherAndBatchTests {
         let poisoned = try SymmetricCrypto.encrypt("poison-secret-must-not-be-decrypted", using: wrongKey)
 
         // 1. Login with poisoned password, totp, notes, and passkey private key
-        let loginPayload = CipherPayload(
+        let loginRec = CipherResponse(
+            id: "rec-login",
+            folderId: "f-1",
+            type: .login,
+            name: try SymmetricCrypto.encrypt("GitHub", using: userKey),
+            notes: poisoned,
+            favorite: true,
+            reprompt: 1,
             login: LoginModel(
                 username: try SymmetricCrypto.encrypt("alice@example.com", using: userKey),
                 password: poisoned,
@@ -251,23 +248,16 @@ struct VaultKeyringCipherAndBatchTests {
                     size: "1024",
                     sizeName: "1 KB"
                 ),
-            ]
-        )
-        let loginRec = CipherRecordInput(
-            id: "rec-login",
-            accountID: "acct-1",
-            type: .login,
-            folderID: "f-1",
-            favorite: true,
-            reprompt: 1,
-            revisionDate: now,
-            encName: try SymmetricCrypto.encrypt("GitHub", using: userKey),
-            encNotes: poisoned,
-            encBlob: try loginPayload.encodedJSON()
+            ],
+            revisionDate: now
         )
 
         // 2. Card with poisoned CVV and notes
-        let cardPayload = CipherPayload(
+        let cardRec = CipherResponse(
+            id: "rec-card",
+            type: .card,
+            name: try SymmetricCrypto.encrypt("Personal Visa", using: userKey),
+            notes: poisoned,
             card: CardModel(
                 cardholderName: try SymmetricCrypto.encrypt("Alice", using: userKey),
                 brand: try SymmetricCrypto.encrypt("Visa", using: userKey),
@@ -275,20 +265,16 @@ struct VaultKeyringCipherAndBatchTests {
                 expMonth: poisoned,
                 expYear: poisoned,
                 code: poisoned
-            )
-        )
-        let cardRec = CipherRecordInput(
-            id: "rec-card",
-            accountID: "acct-1",
-            type: .card,
-            revisionDate: now,
-            encName: try SymmetricCrypto.encrypt("Personal Visa", using: userKey),
-            encNotes: poisoned,
-            encBlob: try cardPayload.encodedJSON()
+            ),
+            revisionDate: now
         )
 
         // 3. Identity with poisoned SSN, passport, license; email present
-        let identityEmailPayload = CipherPayload(
+        let identityEmailRec = CipherResponse(
+            id: "rec-id-email",
+            type: .identity,
+            name: try SymmetricCrypto.encrypt("Work Identity", using: userKey),
+            notes: poisoned,
             identity: IdentityModel(
                 firstName: poisoned,
                 lastName: poisoned,
@@ -296,68 +282,51 @@ struct VaultKeyringCipherAndBatchTests {
                 ssn: poisoned,
                 passportNumber: poisoned,
                 licenseNumber: poisoned
-            )
-        )
-        let identityEmailRec = CipherRecordInput(
-            id: "rec-id-email",
-            accountID: "acct-1",
-            type: .identity,
-            revisionDate: now,
-            encName: try SymmetricCrypto.encrypt("Work Identity", using: userKey),
-            encNotes: poisoned,
-            encBlob: try identityEmailPayload.encodedJSON()
+            ),
+            revisionDate: now
         )
 
         // 4. Identity with no email -> falls back to full name, poisoned SSN
-        let identityNamePayload = CipherPayload(
+        let identityNameRec = CipherResponse(
+            id: "rec-id-name",
+            type: .identity,
+            name: try SymmetricCrypto.encrypt("Home Identity", using: userKey),
+            notes: poisoned,
             identity: IdentityModel(
                 firstName: try SymmetricCrypto.encrypt("Grace", using: userKey),
                 lastName: try SymmetricCrypto.encrypt("Hopper", using: userKey),
                 ssn: poisoned
-            )
-        )
-        let identityNameRec = CipherRecordInput(
-            id: "rec-id-name",
-            accountID: "acct-1",
-            type: .identity,
-            revisionDate: now,
-            encName: try SymmetricCrypto.encrypt("Home Identity", using: userKey),
-            encNotes: poisoned,
-            encBlob: try identityNamePayload.encodedJSON()
+            ),
+            revisionDate: now
         )
 
         // 5. Secure note with poisoned notes
-        let noteRec = CipherRecordInput(
+        let noteRec = CipherResponse(
             id: "rec-note",
-            accountID: "acct-1",
             type: .secureNote,
-            revisionDate: now,
-            encName: try SymmetricCrypto.encrypt("Top Secret Note", using: userKey),
-            encNotes: poisoned,
-            encBlob: try CipherPayload(secureNote: SecureNoteModel(type: .generic)).encodedJSON()
+            name: try SymmetricCrypto.encrypt("Top Secret Note", using: userKey),
+            notes: poisoned,
+            secureNote: SecureNoteModel(type: .generic),
+            revisionDate: now
         )
 
         // 6. SSH key with poisoned privateKey
-        let sshPayload = CipherPayload(
+        let sshRec = CipherResponse(
+            id: "rec-ssh",
+            type: .sshKey,
+            name: try SymmetricCrypto.encrypt("Build Server SSH", using: userKey),
+            notes: poisoned,
             sshKey: SshKeyModel(
                 privateKey: poisoned,
                 publicKey: poisoned,
                 keyFingerprint: try SymmetricCrypto.encrypt("SHA256:xyz987", using: userKey)
-            )
-        )
-        let sshRec = CipherRecordInput(
-            id: "rec-ssh",
-            accountID: "acct-1",
-            type: .sshKey,
-            revisionDate: now,
-            encName: try SymmetricCrypto.encrypt("Build Server SSH", using: userKey),
-            encNotes: poisoned,
-            encBlob: try sshPayload.encodedJSON()
+            ),
+            revisionDate: now
         )
 
         let summaries = try await keyring.decryptSummaries(
             accountID: "acct-1",
-            records: [loginRec, cardRec, identityEmailRec, identityNameRec, noteRec, sshRec],
+            ciphers: [loginRec, cardRec, identityEmailRec, identityNameRec, noteRec, sshRec],
             onMissingKey: .fail
         )
         #expect(summaries.count == 6)
@@ -386,10 +355,10 @@ struct VaultKeyringCipherAndBatchTests {
 
         // Confirm that decryptDetail DOES fail on poisoned records (proving secrets really were poisoned).
         await #expect(throws: VaultKeyringError.decryptionFailed) {
-            _ = try await keyring.decryptDetail(accountID: "acct-1", record: loginRec)
+            _ = try await keyring.decryptDetail(accountID: "acct-1", cipher: loginRec)
         }
         await #expect(throws: VaultKeyringError.decryptionFailed) {
-            _ = try await keyring.decryptDetail(accountID: "acct-1", record: sshRec)
+            _ = try await keyring.decryptDetail(accountID: "acct-1", cipher: sshRec)
         }
     }
 
@@ -410,38 +379,33 @@ struct VaultKeyringCipherAndBatchTests {
         let poisonedNotes = try SymmetricCrypto.encrypt(String(repeating: "N", count: 512), using: wrongKey)
         let poisonedTotp = try SymmetricCrypto.encrypt("JBSWY3DPEHPK3PXP", using: wrongKey)
 
-        var records: [CipherRecordInput] = []
-        records.reserveCapacity(1_000)
+        var ciphers: [CipherResponse] = []
+        ciphers.reserveCapacity(1_000)
 
         for i in 0..<1_000 {
             let itemKey = try SymmetricCryptoKey.random()
             defer { itemKey.erase() }
-            let rawItemKey = try itemKey.withLiveCombinedBytes { Data($0) }
-            let encCipherKey = try SymmetricCrypto.encrypt(rawItemKey, using: userKey)
+            let encCipherKey = try itemKey.withLiveCombinedSpan { try SymmetricCrypto.encrypt($0, using: userKey) }
 
-            let payload = CipherPayload(
-                login: LoginModel(
-                    username: try SymmetricCrypto.encrypt("user\(i)@example.com", using: itemKey),
-                    password: poisonedPassword,
-                    totp: (i % 3 == 0) ? poisonedTotp : nil,
-                    uris: [
-                        LoginUriModel(
-                            uri: try SymmetricCrypto.encrypt("https://app\(i).service.example.com/login", using: itemKey)
-                        ),
-                    ]
-                )
-            )
-            records.append(
-                CipherRecordInput(
+            ciphers.append(
+                CipherResponse(
                     id: "item-\(i)",
-                    accountID: "acct-1",
                     type: .login,
+                    name: try SymmetricCrypto.encrypt("Service #\(i)", using: itemKey),
+                    notes: poisonedNotes,
                     favorite: i % 10 == 0,
-                    revisionDate: now,
-                    encName: try SymmetricCrypto.encrypt("Service #\(i)", using: itemKey),
-                    encNotes: poisonedNotes,
-                    encBlob: try payload.encodedJSON(),
-                    encCipherKey: encCipherKey
+                    login: LoginModel(
+                        username: try SymmetricCrypto.encrypt("user\(i)@example.com", using: itemKey),
+                        password: poisonedPassword,
+                        totp: (i % 3 == 0) ? poisonedTotp : nil,
+                        uris: [
+                            LoginUriModel(
+                                uri: try SymmetricCrypto.encrypt("https://app\(i).service.example.com/login", using: itemKey)
+                            ),
+                        ]
+                    ),
+                    key: encCipherKey,
+                    revisionDate: now
                 )
             )
         }
@@ -450,7 +414,7 @@ struct VaultKeyringCipherAndBatchTests {
         let start = clock.now
         let summaries = try await keyring.decryptSummaries(
             accountID: "acct-1",
-            records: records,
+            ciphers: ciphers,
             onMissingKey: .fail
         )
         let elapsed = start.duration(to: clock.now)
@@ -500,12 +464,12 @@ struct VaultKeyringCipherAndBatchTests {
         let now = Date(timeIntervalSince1970: 1_700_000_000)
         let attKey = try SymmetricCryptoKey.random()
         defer { attKey.erase() }
-        let wrappedAttKey = try SymmetricCrypto.encrypt(
-            try attKey.withLiveCombinedBytes { Data($0) },
-            using: userKey
-        )
+        let wrappedAttKey = try attKey.withLiveCombinedSpan { try SymmetricCrypto.encrypt($0, using: userKey) }
 
-        let payload = CipherPayload(
+        let cipher = CipherResponse(
+            id: "cipher-att",
+            type: .secureNote,
+            name: try SymmetricCrypto.encrypt("Travel Docs", using: userKey),
             secureNote: SecureNoteModel(type: .generic),
             attachments: [
                 AttachmentModel(
@@ -516,19 +480,11 @@ struct VaultKeyringCipherAndBatchTests {
                     size: "2048",
                     sizeName: "2 KB"
                 ),
-            ]
+            ],
+            revisionDate: now
         )
 
-        let record = CipherRecordInput(
-            id: "cipher-att",
-            accountID: "acct-1",
-            type: .secureNote,
-            revisionDate: now,
-            encName: try SymmetricCrypto.encrypt("Travel Docs", using: userKey),
-            encBlob: try payload.encodedJSON()
-        )
-
-        let detail = try await keyring.decryptDetail(accountID: "acct-1", record: record)
+        let detail = try await keyring.decryptDetail(accountID: "acct-1", cipher: cipher)
         #expect(detail.attachments == [
             PlaintextAttachment(
                 id: "att-1",
@@ -548,18 +504,18 @@ struct VaultKeyringCipherAndBatchTests {
         // 1. Cipher with an existing per-item key and an attachment encrypted under that key.
         let initialPlain = PlaintextCipher(
             id: "c-att",
-            type: .login,
-            name: "Initial Login",
-            login: PlaintextLogin(username: "alice", password: "old-password")
+            body: .login(PlaintextLogin(username: "alice", password: "old-password")),
+            name: "Initial Login"
         )
-        let initialEncrypted = try await keyring.encryptCipher(
+        let initialRequest = try await keyring.encryptCipher(
             accountID: "acct-att",
             plaintext: initialPlain,
             generatePerItemKey: true
         )
-        let originalEncKey = try #require(initialEncrypted.encCipherKey)
-        let rawItemKey = try SymmetricCrypto.decrypt(originalEncKey, using: userKey)
-        let itemKey = try SymmetricCryptoKey(combined: rawItemKey)
+        let originalEncKey = try #require(initialRequest.key)
+        let rawBox = try SymmetricCrypto.decryptToSecretBox(originalEncKey, using: userKey)
+        let itemKey = try SymmetricCryptoKey(combined: rawBox)
+        defer { itemKey.erase() }
         let encFileName = try SymmetricCrypto.encrypt("recovery.txt", using: itemKey)
         let existingAttachment = AttachmentModel(
             id: "att-1",
@@ -572,7 +528,7 @@ struct VaultKeyringCipherAndBatchTests {
         updatedPlain.name = "Updated Login"
         updatedPlain.login?.password = "new-password"
 
-        let updatedEncrypted = try await keyring.encryptCipher(
+        let updatedRequest = try await keyring.encryptCipher(
             accountID: "acct-att",
             plaintext: updatedPlain,
             generatePerItemKey: true,
@@ -580,16 +536,15 @@ struct VaultKeyringCipherAndBatchTests {
             existingAttachments: [existingAttachment]
         )
 
-        #expect(updatedEncrypted.encCipherKey == originalEncKey)
-        #expect(updatedEncrypted.payload.attachments?.count == 1)
+        #expect(updatedRequest.key == originalEncKey)
 
-        let record = try Self.makeRecord(
+        let cipher = Self.makeCipher(
             id: "c-att",
-            accountID: "acct-att",
             plaintext: updatedPlain,
-            encrypted: updatedEncrypted
+            request: updatedRequest,
+            attachments: [existingAttachment]
         )
-        let detail = try await keyring.decryptDetail(accountID: "acct-att", record: record)
+        let detail = try await keyring.decryptDetail(accountID: "acct-att", cipher: cipher)
         #expect(detail.name == "Updated Login")
         #expect(detail.login?.password == "new-password")
         #expect(detail.attachments.map { $0.fileName } == ["recovery.txt"])
@@ -609,14 +564,14 @@ struct VaultKeyringCipherAndBatchTests {
             existingEncCipherKey: nil,
             existingAttachments: [legacyAttachment]
         )
-        #expect(legacyUpdated.encCipherKey == nil)
-        let legacyRecord = try Self.makeRecord(
+        #expect(legacyUpdated.key == nil)
+        let legacyCipher = Self.makeCipher(
             id: "c-legacy",
-            accountID: "acct-att",
             plaintext: updatedPlain,
-            encrypted: legacyUpdated
+            request: legacyUpdated,
+            attachments: [legacyAttachment]
         )
-        let legacyDetail = try await keyring.decryptDetail(accountID: "acct-att", record: legacyRecord)
+        let legacyDetail = try await keyring.decryptDetail(accountID: "acct-att", cipher: legacyCipher)
         #expect(legacyDetail.attachments.map { $0.fileName } == ["legacy.pdf"])
     }
 
@@ -635,49 +590,44 @@ struct VaultKeyringCipherAndBatchTests {
         let poisonedSecret = try SymmetricCrypto.encrypt("NEVER-DECRYPT-SECRET", using: wrongKey)
 
         let totalRecords = 1_050
-        var records: [CipherRecordInput] = []
-        records.reserveCapacity(totalRecords)
+        var ciphers: [CipherResponse] = []
+        ciphers.reserveCapacity(totalRecords)
 
         for i in 0..<totalRecords {
             let usePerItemKey = (i % 2 == 0)
             let itemKey: SymmetricCryptoKey? = usePerItemKey ? try SymmetricCryptoKey.random() : nil
             defer { itemKey?.erase() }
             let encCipherKey: EncString? = try itemKey.map { key in
-                try SymmetricCrypto.encrypt(try key.withLiveCombinedBytes { Data($0) }, using: userKey)
+                try key.withLiveCombinedSpan { try SymmetricCrypto.encrypt($0, using: userKey) }
             }
             let effectiveKey = itemKey ?? userKey
 
-            let payload = CipherPayload(
-                login: LoginModel(
-                    username: try SymmetricCrypto.encrypt("u\(i)@example.com", using: effectiveKey),
-                    password: poisonedSecret,
-                    totp: (i % 5 == 0) ? poisonedSecret : nil,
-                    uris: [
-                        LoginUriModel(
-                            uri: try SymmetricCrypto.encrypt("https://s\(i).example.org/login", using: effectiveKey)
-                        ),
-                    ]
-                )
-            )
-
-            records.append(
-                CipherRecordInput(
+            ciphers.append(
+                CipherResponse(
                     id: "rec-\(i)",
-                    accountID: "acct-concurrent",
                     type: .login,
+                    name: try SymmetricCrypto.encrypt("Item-\(i)", using: effectiveKey),
+                    notes: poisonedSecret,
                     favorite: i % 7 == 0,
-                    revisionDate: now,
-                    encName: try SymmetricCrypto.encrypt("Item-\(i)", using: effectiveKey),
-                    encNotes: poisonedSecret,
-                    encBlob: try payload.encodedJSON(),
-                    encCipherKey: encCipherKey
+                    login: LoginModel(
+                        username: try SymmetricCrypto.encrypt("u\(i)@example.com", using: effectiveKey),
+                        password: poisonedSecret,
+                        totp: (i % 5 == 0) ? poisonedSecret : nil,
+                        uris: [
+                            LoginUriModel(
+                                uri: try SymmetricCrypto.encrypt("https://s\(i).example.org/login", using: effectiveKey)
+                            ),
+                        ]
+                    ),
+                    key: encCipherKey,
+                    revisionDate: now
                 )
             )
         }
 
         let summaries = try await keyring.decryptSummaries(
             accountID: "acct-concurrent",
-            records: records,
+            ciphers: ciphers,
             onMissingKey: .fail
         )
         #expect(summaries.count == totalRecords)
@@ -702,31 +652,27 @@ struct VaultKeyringCipherAndBatchTests {
         }
 
         let now = Date(timeIntervalSince1970: 1_700_000_000)
-        var mutableRecords: [CipherRecordInput] = []
-        mutableRecords.reserveCapacity(2_500)
+        var mutableCiphers: [CipherResponse] = []
+        mutableCiphers.reserveCapacity(2_500)
         for i in 0..<2_500 {
-            let payload = CipherPayload(
-                login: LoginModel(
-                    username: try SymmetricCrypto.encrypt("race\(i)@example.com", using: userKey),
-                    uris: [
-                        LoginUriModel(
-                            uri: try SymmetricCrypto.encrypt("https://race\(i).example.com", using: userKey)
-                        ),
-                    ]
-                )
-            )
-            mutableRecords.append(
-                CipherRecordInput(
+            mutableCiphers.append(
+                CipherResponse(
                     id: "race-\(i)",
-                    accountID: "acct-race",
                     type: .login,
-                    revisionDate: now,
-                    encName: try SymmetricCrypto.encrypt("RaceItem-\(i)", using: userKey),
-                    encBlob: try payload.encodedJSON()
+                    name: try SymmetricCrypto.encrypt("RaceItem-\(i)", using: userKey),
+                    login: LoginModel(
+                        username: try SymmetricCrypto.encrypt("race\(i)@example.com", using: userKey),
+                        uris: [
+                            LoginUriModel(
+                                uri: try SymmetricCrypto.encrypt("https://race\(i).example.com", using: userKey)
+                            ),
+                        ]
+                    ),
+                    revisionDate: now
                 )
             )
         }
-        let records = mutableRecords
+        let ciphers = mutableCiphers
 
         // Phase A: Race decryptSummaries against lock().
         var observedLockedError = false
@@ -735,7 +681,7 @@ struct VaultKeyringCipherAndBatchTests {
             let batchTask = Task {
                 try await keyring.decryptSummaries(
                     accountID: "acct-race",
-                    records: records,
+                    ciphers: ciphers,
                     onMissingKey: .placeholder(name: "[POISON-PLACEHOLDER]")
                 )
             }
@@ -750,9 +696,7 @@ struct VaultKeyringCipherAndBatchTests {
 
             do {
                 let summaries = try await batchTask.value
-                // If decryptSummaries finished strictly before lock() executed, every single
-                // summary must be intact and NEVER a placeholder from an erased-key race.
-                #expect(summaries.count == records.count)
+                #expect(summaries.count == ciphers.count)
                 #expect(summaries.allSatisfy { $0.name != "[POISON-PLACEHOLDER]" })
             } catch let error as VaultKeyringError {
                 #expect(error == .locked)
@@ -772,7 +716,7 @@ struct VaultKeyringCipherAndBatchTests {
             let batchTask = Task {
                 try await keyring.decryptSummaries(
                     accountID: "acct-race",
-                    records: records,
+                    ciphers: ciphers,
                     onMissingKey: .placeholder(name: "[POISON-PLACEHOLDER]")
                 )
             }
@@ -788,7 +732,7 @@ struct VaultKeyringCipherAndBatchTests {
 
             do {
                 let summaries = try await batchTask.value
-                #expect(summaries.count == records.count)
+                #expect(summaries.count == ciphers.count)
                 #expect(summaries.allSatisfy { $0.name != "[POISON-PLACEHOLDER]" })
             } catch let error as VaultKeyringError {
                 #expect(error == .locked)
@@ -814,9 +758,7 @@ struct VaultKeyringCipherAndBatchTests {
 
         let validLogin = PlaintextCipher(
             id: "c-valid-proj",
-            type: .login,
-            name: "Valid Projection",
-            login: PlaintextLogin(
+            body: .login(PlaintextLogin(
                 username: "alice@example.com",
                 password: "pw",
                 totp: "  otpauth://totp/Example:alice?secret=JBSWY3DPEHPK3PXP&digits=6&period=30  ",
@@ -847,29 +789,29 @@ struct VaultKeyringCipherAndBatchTests {
                         discoverable: "true"
                     ),
                 ]
-            )
+            )),
+            name: "Valid Projection"
         )
         let invalidTOTPLogin = PlaintextCipher(
             id: "c-invalid-totp",
-            type: .login,
-            name: "Invalid TOTP",
-            login: PlaintextLogin(
+            body: .login(PlaintextLogin(
                 username: "bob@example.com",
                 password: "",
                 totp: "otpauth://totp/Broken?secret=INVALID0189&digits=99",
                 uris: [PlaintextUri(uri: "https://broken.example.com")]
-            )
+            )),
+            name: "Invalid TOTP"
         )
 
-        let encValid = try await keyring.encryptCipher(accountID: "acct-zero-secret", plaintext: validLogin)
-        let encInvalid = try await keyring.encryptCipher(accountID: "acct-zero-secret", plaintext: invalidTOTPLogin)
+        let reqValid = try await keyring.encryptCipher(accountID: "acct-zero-secret", plaintext: validLogin)
+        let reqInvalid = try await keyring.encryptCipher(accountID: "acct-zero-secret", plaintext: invalidTOTPLogin)
 
-        let recValid = try Self.makeRecord(id: "c-valid-proj", accountID: "acct-zero-secret", plaintext: validLogin, encrypted: encValid)
-        let recInvalid = try Self.makeRecord(id: "c-invalid-totp", accountID: "acct-zero-secret", plaintext: invalidTOTPLogin, encrypted: encInvalid)
+        let cipherValid = Self.makeCipher(id: "c-valid-proj", plaintext: validLogin, request: reqValid)
+        let cipherInvalid = Self.makeCipher(id: "c-invalid-totp", plaintext: invalidTOTPLogin, request: reqInvalid)
 
         let projections = try await keyring.decryptIdentityProjections(
             accountID: "acct-zero-secret",
-            records: [recValid, recInvalid]
+            ciphers: [cipherValid, cipherInvalid]
         )
         #expect(projections.count == 2)
 
@@ -883,7 +825,7 @@ struct VaultKeyringCipherAndBatchTests {
         #expect(pInvalid.hasValidTOTP == false)
     }
 
-    @Test("Single-pass decryptVaultProjections produces consistent summaries, search docs, identity projections, and precomputed OVS1 displays across all 5 cipher types")
+    @Test("Single-pass decryptVaultProjections produces consistent summaries, search docs, identity projections, and precomputed SQLite display_index across all 5 cipher types")
     func singlePassVaultProjectionsParityAndPrecomputedSnapshot() async throws {
         let (keyring, userKey) = try await Self.makeUnlockedKeyring(accountID: "acct-single-pass")
         defer { userKey.erase() }
@@ -893,11 +835,7 @@ struct VaultKeyringCipherAndBatchTests {
         let credID = Base64URL.encode(Data([0xAA, 0xBB, 0xCC, 0xDD]))
 
         let login = PlaintextCipher(
-            type: .login,
-            name: "GitHub",
-            notes: "Work account",
-            favorite: true,
-            login: PlaintextLogin(
+            body: .login(PlaintextLogin(
                 username: "alice@example.com",
                 password: "super-secret-password",
                 totp: "JBSWY3DPEHPK3PXP",
@@ -918,33 +856,32 @@ struct VaultKeyringCipherAndBatchTests {
                         discoverable: "true"
                     ),
                 ]
-            )
+            )),
+            name: "GitHub",
+            notes: "Work account",
+            favorite: true
         )
         let card = PlaintextCipher(
-            type: .card,
-            name: "Corporate Card",
-            card: PlaintextCard(cardholderName: "Alice Doe", brand: "Visa", number: "4111-1111-1111-4242", code: "123")
+            body: .card(PlaintextCard(cardholderName: "Alice Doe", brand: "Visa", number: "4111-1111-1111-4242", code: "123")),
+            name: "Corporate Card"
         )
         let identity = PlaintextCipher(
-            type: .identity,
-            name: "Personal ID",
-            identity: PlaintextIdentity(firstName: "Alice", lastName: "Doe", company: "Acme", email: "alice@acme.test", ssn: "123-45-6789")
+            body: .identity(PlaintextIdentity(firstName: "Alice", lastName: "Doe", company: "Acme", email: "alice@acme.test", ssn: "123-45-6789")),
+            name: "Personal ID"
         )
         let note = PlaintextCipher(
-            type: .secureNote,
+            body: .secureNote(PlaintextSecureNote(type: .generic)),
             name: "Recovery Note",
             notes: "Reprompted note",
-            reprompt: 1,
-            secureNote: PlaintextSecureNote(type: .generic)
+            reprompt: 1
         )
         let ssh = PlaintextCipher(
-            type: .sshKey,
-            name: "Prod SSH",
-            sshKey: PlaintextSshKey(
+            body: .sshKey(PlaintextSshKey(
                 privateKey: "-----BEGIN OPENSSH PRIVATE KEY-----\nsecret\n-----END OPENSSH PRIVATE KEY-----",
                 publicKey: "ssh-ed25519 AAAA alice@prod",
                 keyFingerprint: "SHA256:abcdef"
-            )
+            )),
+            name: "Prod SSH"
         )
 
         let pairs: [(String, PlaintextCipher)] = [
@@ -954,36 +891,15 @@ struct VaultKeyringCipherAndBatchTests {
             ("c-note", note),
             ("c-ssh", ssh),
         ]
-        var records: [CipherRecordInput] = []
         var cipherResponses: [CipherResponse] = []
         for (id, plain) in pairs {
-            let enc = try await keyring.encryptCipher(accountID: "acct-single-pass", plaintext: plain)
-            let rec = try Self.makeRecord(id: id, accountID: "acct-single-pass", plaintext: plain, encrypted: enc)
-            records.append(rec)
-            cipherResponses.append(
-                CipherResponse(
-                    id: id,
-                    type: plain.type,
-                    name: enc.encName,
-                    notes: enc.encNotes,
-                    reprompt: plain.reprompt,
-                    login: enc.payload.login,
-                    card: enc.payload.card,
-                    identity: enc.payload.identity,
-                    secureNote: enc.payload.secureNote,
-                    sshKey: enc.payload.sshKey,
-                    fields: enc.payload.fields,
-                    attachments: enc.payload.attachments,
-                    passwordHistory: enc.payload.passwordHistory,
-                    key: enc.encCipherKey,
-                    revisionDate: rec.revisionDate
-                )
-            )
+            let req = try await keyring.encryptCipher(accountID: "acct-single-pass", plaintext: plain)
+            cipherResponses.append(Self.makeCipher(id: id, plaintext: plain, request: req))
         }
 
         let unified = try await keyring.decryptVaultProjections(
             accountID: "acct-single-pass",
-            records: records,
+            ciphers: cipherResponses,
             scope: .all,
             onMissingKey: .placeholder()
         )

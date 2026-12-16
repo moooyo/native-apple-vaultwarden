@@ -175,41 +175,41 @@ public struct AuthenticatorData: Sendable, Equatable {
 
     /// Parses raw WebAuthn `authenticatorData` bytes back into a structured `AuthenticatorData`.
     public static func parse(_ data: Data, strictCanonical: Bool = false) throws -> AuthenticatorData {
-        let bytes = Array(data)
-        guard bytes.count >= 37 else {
+        let count = data.count
+        guard count >= 37 else {
             throw Fido2Error.invalidAuthenticatorData
         }
 
-        let rpIdHash = Data(bytes[0..<32])
-        let flags = Flags(rawValue: bytes[32])
+        let start = data.startIndex
+        let rpIdHash = Data(data[start..<(start + 32)])
+        let flags = Flags(rawValue: data[start + 32])
         if flags.contains(.backupState) && !flags.contains(.backupEligible) {
             throw Fido2Error.invalidFlags
         }
 
         let signCount: UInt32 =
-            (UInt32(bytes[33]) << 24) |
-            (UInt32(bytes[34]) << 16) |
-            (UInt32(bytes[35]) << 8) |
-            UInt32(bytes[36])
+            (UInt32(data[start + 33]) << 24) |
+            (UInt32(data[start + 34]) << 16) |
+            (UInt32(data[start + 35]) << 8) |
+            UInt32(data[start + 36])
 
         var offset = 37
         var attested: AttestedCredentialData?
         if flags.contains(.attestedCredentialData) {
-            guard bytes.count - offset >= 18 else {
+            guard count - offset >= 18 else {
                 throw Fido2Error.invalidAuthenticatorData
             }
-            let aaguid = Data(bytes[offset..<(offset + 16)])
+            let aaguid = Data(data[(start + offset)..<(start + offset + 16)])
             offset += 16
-            let credIdLength = Int((UInt16(bytes[offset]) << 8) | UInt16(bytes[offset + 1]))
+            let credIdLength = Int((UInt16(data[start + offset]) << 8) | UInt16(data[start + offset + 1]))
             offset += 2
-            guard credIdLength > 0, credIdLength <= bytes.count - offset else {
+            guard credIdLength > 0, credIdLength <= count - offset else {
                 throw Fido2Error.invalidAuthenticatorData
             }
-            let credentialId = Data(bytes[offset..<(offset + credIdLength)])
+            let credentialId = Data(data[(start + offset)..<(start + offset + credIdLength)])
             offset += credIdLength
 
-            let remaining = Data(bytes[offset...])
-            let (coseCBOR, consumed) = try CBOR.decodePrefix(remaining, strictCanonical: strictCanonical)
+            let (coseCBOR, consumed) = try CBOR.decodePrefix(data[(start + offset)...], strictCanonical: strictCanonical)
             let coseKey = try COSEKey(cbor: coseCBOR)
             offset += consumed
 
@@ -222,11 +222,10 @@ public struct AuthenticatorData: Sendable, Equatable {
 
         var extensions: [CBOR: CBOR]?
         if flags.contains(.extensionDataIncluded) {
-            guard offset < bytes.count else {
+            guard offset < count else {
                 throw Fido2Error.invalidAuthenticatorData
             }
-            let remaining = Data(bytes[offset...])
-            let (extCBOR, consumed) = try CBOR.decodePrefix(remaining, strictCanonical: strictCanonical)
+            let (extCBOR, consumed) = try CBOR.decodePrefix(data[(start + offset)...], strictCanonical: strictCanonical)
             guard case .map(let extMap) = extCBOR, !extMap.isEmpty else {
                 throw Fido2Error.invalidExtensions
             }
@@ -234,7 +233,7 @@ public struct AuthenticatorData: Sendable, Equatable {
             extensions = extMap
         }
 
-        guard offset == bytes.count else {
+        guard offset == count else {
             throw Fido2Error.invalidAuthenticatorData
         }
 
