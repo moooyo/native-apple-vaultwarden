@@ -11,14 +11,10 @@ struct IOSDismissibleDetailWrapper<Content: View>: View {
     @ViewBuilder let content: (@escaping () -> Void) -> Content
 
     var body: some View {
-        content {
-            dismiss()
-        }
-        .onChange(of: dismissTrigger) { _, newValue in
-            if newValue > 0 {
-                dismiss()
+        content { dismiss() }
+            .onChange(of: dismissTrigger) { _, newValue in
+                if newValue > 0 { dismiss() }
             }
-        }
     }
 }
 
@@ -84,9 +80,7 @@ struct IOSItemDetailHost: View {
             folders: folders,
             reloadToken: reloadToken,
             editCommandTrigger: editCommandTrigger,
-            onEdit: { cipher in
-                onEdit(cipher, viewModel.consumePendingEditRepromptPassword())
-            },
+            onEdit: { onEdit($0, viewModel.consumePendingEditRepromptPassword()) },
             onTrash: onTrash,
             onArchive: onArchive,
             onToggleFavorite: onToggleFavorite,
@@ -96,9 +90,7 @@ struct IOSItemDetailHost: View {
             onPasskeyDeleted: onPasskeyDeleted
         )
         .onChange(of: scenePhase) { _, newPhase in
-            if newPhase != .active {
-                viewModel.hideAllSecrets()
-            }
+            if newPhase != .active { viewModel.hideAllSecrets() }
         }
     }
 }
@@ -120,21 +112,9 @@ struct IOSItemEditHost: View {
     ) {
         switch presentation {
         case .create(let type, let folderID):
-            _viewModel = State(
-                initialValue: ItemEditViewModel(
-                    session: session,
-                    type: type,
-                    folderID: folderID
-                )
-            )
+            _viewModel = State(initialValue: ItemEditViewModel(session: session, type: type, folderID: folderID))
         case .edit(let cipher, let repromptPassword):
-            _viewModel = State(
-                initialValue: ItemEditViewModel(
-                    session: session,
-                    existing: cipher,
-                    repromptPassword: repromptPassword
-                )
-            )
+            _viewModel = State(initialValue: ItemEditViewModel(session: session, existing: cipher, repromptPassword: repromptPassword))
         }
         self.accountID = accountID
         self.folders = folders
@@ -156,13 +136,90 @@ struct IOSItemEditHost: View {
                 onCancel()
             }
         )
-        .onDisappear {
-            viewModel.clear()
+        .onDisappear { viewModel.clear() }
+    }
+}
+
+// MARK: - Shared Row Actions & Password Copy Helper
+
+@MainActor
+enum IOSVaultRowHelper {
+    static func copyPassword(
+        summary: CipherSummary,
+        session: VaultSession,
+        platformBridge: any PlatformBridge,
+        clipboardLifetime: TimeInterval?,
+        commandCoordinator: WorkspaceCommandCoordinator,
+        toastCoordinator: VaultToastCoordinator?,
+        locale: Locale
+    ) {
+        let toast = IOSLocalized.text("Copied password", locale: locale)
+        if summary.reprompt != 0 {
+            commandCoordinator.pendingRepromptAction = .copySecret(
+                cipherID: summary.id,
+                field: .password,
+                toastMessage: toast
+            )
+            return
+        }
+        Task {
+            if let detail = try? await session.cipherDetail(id: summary.id),
+               let password = detail.login?.password, !password.isEmpty {
+                platformBridge.copySecret(password, lifetime: clipboardLifetime)
+                await session.recordItemUse(id: summary.id)
+                toastCoordinator?.show(message: toast)
+            }
         }
     }
 }
 
-// MARK: - Supporting Controls
+extension View {
+    func iosVaultRowActions(
+        summary: CipherSummary,
+        enabled: Bool = true,
+        onCopyPassword: @escaping () -> Void,
+        onTrash: @escaping () -> Void,
+        onArchive: @escaping () -> Void
+    ) -> some View {
+        self
+            .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                if enabled, summary.type == .login {
+                    Button(action: onCopyPassword) {
+                        Label("Copy Password", systemImage: "key.fill")
+                    }
+                    .tint(.blue)
+                }
+            }
+            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                if enabled {
+                    Button(role: .destructive, action: onTrash) {
+                        Label("Trash", systemImage: "trash")
+                    }
+                    Button(action: onArchive) {
+                        Label("Archive", systemImage: "archivebox")
+                    }
+                    .tint(.orange)
+                }
+            }
+            .contextMenu {
+                if enabled {
+                    if summary.type == .login {
+                        Button(action: onCopyPassword) {
+                            Label("Copy Password", systemImage: "key.fill")
+                        }
+                    }
+                    Button(role: .destructive, action: onTrash) {
+                        Label("Move to Trash", systemImage: "trash")
+                    }
+                    Button(action: onArchive) {
+                        Label("Archive", systemImage: "archivebox")
+                    }
+                }
+            }
+    }
+}
+
+// MARK: - Type Filter Strip
 
 struct IOSTypeFilterStrip: View {
     @Environment(\.colorScheme) private var colorScheme
@@ -170,6 +227,14 @@ struct IOSTypeFilterStrip: View {
 
     let vaultListModel: VaultListViewModel
     let onChipChanged: () -> Void
+
+    private static let chipTypes: [(type: CipherType, title: LocalizedStringKey, symbol: String)] = [
+        (.login, "Logins", "key.fill"),
+        (.card, "Cards", "creditcard.fill"),
+        (.identity, "Identities", "person.text.rectangle.fill"),
+        (.secureNote, "Notes", "note.text"),
+        (.sshKey, "SSH", "terminal.fill"),
+    ]
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -198,20 +263,10 @@ struct IOSTypeFilterStrip: View {
                     systemImage: "star.fill",
                     isSelected: vaultListModel.onlyFavorites
                 ) {
-                    let next = !vaultListModel.onlyFavorites
                     vaultListModel.typeFilter = nil
-                    vaultListModel.onlyFavorites = next
+                    vaultListModel.onlyFavorites.toggle()
                     vaultListModel.onlyWithTOTP = false
                     onChipChanged()
-                }
-
-                chip(
-                    title: "Logins",
-                    count: vaultListModel.count(for: .login),
-                    systemImage: "key.fill",
-                    isSelected: vaultListModel.typeFilter == .login
-                ) {
-                    toggle(.login)
                 }
 
                 chip(
@@ -220,59 +275,29 @@ struct IOSTypeFilterStrip: View {
                     systemImage: "timer",
                     isSelected: vaultListModel.onlyWithTOTP
                 ) {
-                    let next = !vaultListModel.onlyWithTOTP
                     vaultListModel.typeFilter = nil
                     vaultListModel.onlyFavorites = false
-                    vaultListModel.onlyWithTOTP = next
+                    vaultListModel.onlyWithTOTP.toggle()
                     onChipChanged()
                 }
 
-                chip(
-                    title: "Cards",
-                    count: vaultListModel.count(for: .card),
-                    systemImage: "creditcard.fill",
-                    isSelected: vaultListModel.typeFilter == .card
-                ) {
-                    toggle(.card)
-                }
-
-                chip(
-                    title: "Identities",
-                    count: vaultListModel.count(for: .identity),
-                    systemImage: "person.text.rectangle.fill",
-                    isSelected: vaultListModel.typeFilter == .identity
-                ) {
-                    toggle(.identity)
-                }
-
-                chip(
-                    title: "Notes",
-                    count: vaultListModel.count(for: .secureNote),
-                    systemImage: "note.text",
-                    isSelected: vaultListModel.typeFilter == .secureNote
-                ) {
-                    toggle(.secureNote)
-                }
-
-                chip(
-                    title: "SSH",
-                    count: vaultListModel.count(for: .sshKey),
-                    systemImage: "terminal.fill",
-                    isSelected: vaultListModel.typeFilter == .sshKey
-                ) {
-                    toggle(.sshKey)
+                ForEach(Self.chipTypes, id: \.type) { item in
+                    chip(
+                        title: item.title,
+                        count: vaultListModel.count(for: item.type),
+                        systemImage: item.symbol,
+                        isSelected: vaultListModel.typeFilter == item.type
+                    ) {
+                        vaultListModel.typeFilter = (vaultListModel.typeFilter == item.type) ? nil : item.type
+                        vaultListModel.onlyFavorites = false
+                        vaultListModel.onlyWithTOTP = false
+                        onChipChanged()
+                    }
                 }
             }
             .padding(.horizontal, VaultTokens.Spacing.lg)
         }
         .scrollEdgeEffectStyle(.soft, for: .horizontal)
-    }
-
-    private func toggle(_ type: CipherType) {
-        vaultListModel.typeFilter = (vaultListModel.typeFilter == type) ? nil : type
-        vaultListModel.onlyFavorites = false
-        vaultListModel.onlyWithTOTP = false
-        onChipChanged()
     }
 
     private func chip(
@@ -282,21 +307,15 @@ struct IOSTypeFilterStrip: View {
         isSelected: Bool,
         action: @escaping () -> Void
     ) -> some View {
-        let selectedFg = VaultTokens.Colors.onAccentForeground(
-            colorScheme: colorScheme,
-            contrast: contrast
-        )
-        let unselectedFill: Color = colorScheme == .dark
-            ? VaultTokens.Colors.subtleFill
-            : VaultTokens.Colors.cardBackground
+        let selectedFg = VaultTokens.Colors.onAccentForeground(colorScheme: colorScheme, contrast: contrast)
+        let unselectedFill: Color = colorScheme == .dark ? VaultTokens.Colors.subtleFill : VaultTokens.Colors.cardBackground
 
         return Button(action: action) {
             HStack(spacing: 5) {
                 Image(systemName: systemImage)
                     .font(.caption.weight(.semibold))
                     .accessibilityHidden(true)
-                Text(title)
-                    .font(VaultTokens.Typography.footnote.weight(.semibold))
+                Text(title).font(VaultTokens.Typography.footnote.weight(.semibold))
                 if count > 0 {
                     Text("\(count)")
                         .font(VaultTokens.Typography.caption.weight(.semibold))
@@ -306,18 +325,13 @@ struct IOSTypeFilterStrip: View {
             }
             .padding(.horizontal, VaultTokens.Spacing.md)
             .padding(.vertical, VaultTokens.Spacing.sm)
-            .background(
-                isSelected ? Color.accentColor : unselectedFill,
-                in: Capsule()
-            )
+            .background(isSelected ? Color.accentColor : unselectedFill, in: Capsule())
             .overlay {
                 if !isSelected {
                     if contrast == .increased {
-                        Capsule()
-                            .strokeBorder(VaultTokens.Colors.highContrastBorder, lineWidth: 1)
+                        Capsule().strokeBorder(VaultTokens.Colors.highContrastBorder, lineWidth: 1)
                     } else if colorScheme == .dark {
-                        Capsule()
-                            .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
+                        Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
                     }
                 }
             }

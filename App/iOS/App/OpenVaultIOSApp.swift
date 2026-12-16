@@ -2,8 +2,8 @@ import SwiftUI
 import UIKit
 import UIKit.UIGestureRecognizerSubclass
 import VaultCore
-import VaultUI
 import VaultPrimitives
+import VaultUI
 
 // MARK: - App Entry Point
 
@@ -14,15 +14,11 @@ struct OpenVaultIOSApp: App {
     var body: some Scene {
         WindowGroup("OpenVault", id: "main") {
             IOSRootView(root: root)
-                .optionalLocale(resolvedLocale)
+                .optionalLocale(root.settingsModel?.language.localeOverride)
         }
         .commands {
             OpenVaultIOSCommands()
         }
-    }
-
-    private var resolvedLocale: Locale? {
-        root.settingsModel?.language.localeOverride
     }
 }
 
@@ -68,136 +64,70 @@ private extension FocusedValues {
 }
 
 private struct OpenVaultIOSCommands: Commands {
-    @FocusedValue(\.iosWorkspaceCommands) private var workspaceCommands
-    @FocusedValue(\.iosAuthSettingsCommand) private var authSettingsCommand
+    @FocusedValue(\.iosWorkspaceCommands) private var commands
+    @FocusedValue(\.iosAuthSettingsCommand) private var authSettings
     @Environment(\.openWindow) private var openWindow
 
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
-            Button("New Item") {
-                workspaceCommands?.newItem()
-            }
-            .keyboardShortcut("n", modifiers: .command)
-            .disabled(workspaceCommands == nil)
-
-            Button("New Folder") {
-                workspaceCommands?.newFolder()
-            }
-            .keyboardShortcut("n", modifiers: [.shift, .command])
-            .disabled(workspaceCommands == nil)
-
-            Button("New Send") {
-                workspaceCommands?.newSend()
-            }
-            .keyboardShortcut("n", modifiers: [.option, .command])
-            .disabled(workspaceCommands == nil)
-
+            Button("New Item") { commands?.newItem() }
+                .keyboardShortcut("n", modifiers: .command)
+                .disabled(commands == nil)
+            Button("New Folder") { commands?.newFolder() }
+                .keyboardShortcut("n", modifiers: [.shift, .command])
+                .disabled(commands == nil)
+            Button("New Send") { commands?.newSend() }
+                .keyboardShortcut("n", modifiers: [.option, .command])
+                .disabled(commands == nil)
             Divider()
-
-            Button("New Window") {
-                openWindow(id: "main")
-            }
-            .keyboardShortcut("n", modifiers: [.control, .command])
+            Button("New Window") { openWindow(id: "main") }
+                .keyboardShortcut("n", modifiers: [.control, .command])
         }
 
         CommandGroup(replacing: .appSettings) {
             Button("Settings") {
-                if let workspaceCommands {
-                    workspaceCommands.openSettings()
-                } else {
-                    authSettingsCommand?.openSettings()
-                }
+                if let commands { commands.openSettings() } else { authSettings?.openSettings() }
             }
             .keyboardShortcut(",", modifiers: .command)
-            .disabled(workspaceCommands == nil && authSettingsCommand == nil)
+            .disabled(commands == nil && authSettings == nil)
         }
 
         CommandMenu("Vault") {
-            Button("Sync Vault") {
-                workspaceCommands?.syncVault()
-            }
-            .keyboardShortcut("r", modifiers: .command)
-            .disabled(workspaceCommands == nil)
-
-            Button("Search Vault") {
-                workspaceCommands?.focusSearch()
-            }
-            .keyboardShortcut("k", modifiers: .command)
-            .disabled(workspaceCommands == nil)
-
-            Button("Find") {
-                workspaceCommands?.focusSearch()
-            }
-            .keyboardShortcut("f", modifiers: .command)
-            .disabled(workspaceCommands == nil)
-
+            Button("Sync Vault") { commands?.syncVault() }
+                .keyboardShortcut("r", modifiers: .command)
+                .disabled(commands == nil)
+            Button("Search Vault") { commands?.focusSearch() }
+                .keyboardShortcut("k", modifiers: .command)
+                .disabled(commands == nil)
+            Button("Find") { commands?.focusSearch() }
+                .keyboardShortcut("f", modifiers: .command)
+                .disabled(commands == nil)
             Divider()
-
-            Button("Edit") {
-                workspaceCommands?.editSelectedItem()
-            }
-            .keyboardShortcut("e", modifiers: .command)
-            .disabled(!(workspaceCommands?.hasSelectedItem ?? false))
-
+            Button("Edit") { commands?.editSelectedItem() }
+                .keyboardShortcut("e", modifiers: .command)
+                .disabled(!(commands?.hasSelectedItem ?? false))
             Divider()
-
-            Button("Copy Username") {
-                workspaceCommands?.copyUsername()
-            }
-            .keyboardShortcut("u", modifiers: [.shift, .command])
-            .disabled(!(workspaceCommands?.canCopyUsername ?? false))
-
-            Button("Copy Password") {
-                workspaceCommands?.copyPassword()
-            }
-            .keyboardShortcut("c", modifiers: [.shift, .command])
-            .disabled(!(workspaceCommands?.canCopyPassword ?? false))
-
-            Button("Copy Verification Code") {
-                workspaceCommands?.copyVerificationCode()
-            }
-            .keyboardShortcut("c", modifiers: [.option, .command])
-            .disabled(!(workspaceCommands?.canCopyTOTP ?? false))
-
+            Button("Copy Username") { commands?.copyUsername() }
+                .keyboardShortcut("u", modifiers: [.shift, .command])
+                .disabled(!(commands?.canCopyUsername ?? false))
+            Button("Copy Password") { commands?.copyPassword() }
+                .keyboardShortcut("c", modifiers: [.shift, .command])
+                .disabled(!(commands?.canCopyPassword ?? false))
+            Button("Copy Verification Code") { commands?.copyVerificationCode() }
+                .keyboardShortcut("c", modifiers: [.option, .command])
+                .disabled(!(commands?.canCopyTOTP ?? false))
             Divider()
-
-            Button("Lock Vault") {
-                workspaceCommands?.lockVault()
-            }
-            .keyboardShortcut("l", modifiers: .command)
-            .disabled(workspaceCommands == nil)
+            Button("Lock Vault") { commands?.lockVault() }
+                .keyboardShortcut("l", modifiers: .command)
+                .disabled(commands == nil)
         }
 
         CommandGroup(after: .toolbar) {
-            Button("Vault") {
-                workspaceCommands?.selectTab(.vault)
-            }
-            .keyboardShortcut("1", modifiers: .command)
-            .disabled(workspaceCommands == nil)
-
-            Button("Codes") {
-                workspaceCommands?.selectTab(.codes)
-            }
-            .keyboardShortcut("2", modifiers: .command)
-            .disabled(workspaceCommands == nil)
-
-            Button("Send") {
-                workspaceCommands?.selectTab(.send)
-            }
-            .keyboardShortcut("3", modifiers: .command)
-            .disabled(workspaceCommands == nil)
-
-            Button("Generator") {
-                workspaceCommands?.selectTab(.generator)
-            }
-            .keyboardShortcut("4", modifiers: .command)
-            .disabled(workspaceCommands == nil)
-
-            Button("Search") {
-                workspaceCommands?.focusSearch()
-            }
-            .keyboardShortcut("5", modifiers: .command)
-            .disabled(workspaceCommands == nil)
+            Button("Vault") { commands?.selectTab(.vault) }.keyboardShortcut("1", modifiers: .command).disabled(commands == nil)
+            Button("Codes") { commands?.selectTab(.codes) }.keyboardShortcut("2", modifiers: .command).disabled(commands == nil)
+            Button("Send") { commands?.selectTab(.send) }.keyboardShortcut("3", modifiers: .command).disabled(commands == nil)
+            Button("Generator") { commands?.selectTab(.generator) }.keyboardShortcut("4", modifiers: .command).disabled(commands == nil)
+            Button("Search") { commands?.focusSearch() }.keyboardShortcut("5", modifiers: .command).disabled(commands == nil)
         }
     }
 }
@@ -229,24 +159,12 @@ private struct IOSRootView: View {
 
             IOSPrivacyShield(isVisible: showPrivacyShield)
         }
-        .background(
-            IOSWindowPrivacyShieldOverlay(isVisible: showPrivacyShield)
-                .allowsHitTesting(false)
-        )
-        .background(
-            IOSWindowActivityObserver {
-                root.recordUserActivity()
-            }
-            .allowsHitTesting(false)
-        )
+        .background(IOSWindowPrivacyShieldOverlay(isVisible: showPrivacyShield).allowsHitTesting(false))
+        .background(IOSWindowActivityObserver { root.recordUserActivity() }.allowsHitTesting(false))
         .environment(\.platformBridge, platformBridge)
-        .onAppear {
-            screenCaptureMonitor.refresh()
-        }
+        .onAppear { screenCaptureMonitor.refresh() }
         .onChange(of: scenePhase, initial: true) { _, newPhase in
-            if newPhase == .active {
-                screenCaptureMonitor.refresh()
-            }
+            if newPhase == .active { screenCaptureMonitor.refresh() }
             root.updateScenePhase(newPhase, for: sceneID)
         }
         .onDisappear {
@@ -258,11 +176,23 @@ private struct IOSRootView: View {
     @ViewBuilder
     private var content: some View {
         if let error = root.bootstrapError {
-            IOSBootstrapErrorView(message: error) {
-                Task {
-                    await root.retryBootstrap()
+            VStack(spacing: VaultTokens.Spacing.lg) {
+                OpenVaultAppIconTile(size: 64)
+                Text("Unable to Open Vault")
+                    .font(VaultTokens.Typography.title)
+                    .accessibilityAddTraits(.isHeader)
+                Text(error)
+                    .font(VaultTokens.Typography.body)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 360)
+                ProminentActionButton("Retry", systemImage: "arrow.clockwise", fullWidth: false) {
+                    Task { await root.retryBootstrap() }
                 }
             }
+            .padding(VaultTokens.Spacing.xl)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
         } else if let session = root.session,
                   let store = root.store,
                   let settingsModel = root.settingsModel,
@@ -278,53 +208,21 @@ private struct IOSRootView: View {
                 syncModel: syncModel
             )
         } else {
-            IOSLaunchLoadingView()
+            loadingView
         }
     }
-}
 
-private struct IOSLaunchLoadingView: View {
-    var body: some View {
+    private var loadingView: some View {
         VStack(spacing: VaultTokens.Spacing.lg) {
             OpenVaultAppIconTile(size: 72)
-            ProgressView()
-                .controlSize(.regular)
-                .accessibilityLabel("Loading OpenVault")
+            ProgressView().accessibilityLabel("Loading OpenVault")
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
     }
 }
 
-private struct IOSBootstrapErrorView: View {
-    let message: String
-    let onRetry: () -> Void
-
-    var body: some View {
-        VStack(spacing: VaultTokens.Spacing.lg) {
-            OpenVaultAppIconTile(size: 64)
-
-            Text("Unable to Open Vault")
-                .font(VaultTokens.Typography.title)
-                .accessibilityAddTraits(.isHeader)
-
-            Text(message)
-                .font(VaultTokens.Typography.body)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 360)
-
-            ProminentActionButton("Retry", systemImage: "arrow.clockwise", fullWidth: false) {
-                onRetry()
-            }
-        }
-        .padding(VaultTokens.Spacing.xl)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
-    }
-}
-
-// MARK: - Reactive Session Router (Interruptible Zoom-Blur Unlock Exit §3.4)
+// MARK: - Reactive Session Router
 
 private struct IOSSessionRouterView: View {
     let root: IOSCompositionRoot
@@ -337,71 +235,42 @@ private struct IOSSessionRouterView: View {
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var displayedPhase: SessionPhase?
-    @State private var unlockDelayTask: Task<Void, Never>?
-    @State private var isShowingSignedOutSettings: Bool = false
-
-    init(
-        root: IOSCompositionRoot,
-        session: VaultSession,
-        store: VaultStore,
-        scenePlatformBridge: IOSPlatformBridge,
-        settingsModel: SettingsViewModel,
-        generatorModel: GeneratorViewModel,
-        syncModel: SyncStatusViewModel
-    ) {
-        self.root = root
-        self.session = session
-        self.store = store
-        self.scenePlatformBridge = scenePlatformBridge
-        self.settingsModel = settingsModel
-        self.generatorModel = generatorModel
-        self.syncModel = syncModel
-    }
-
-    private var activePhase: SessionPhase {
-        displayedPhase ?? store.phase
-    }
+    @State private var isShowingSignedOutSettings = false
 
     var body: some View {
         ZStack {
-            switch activePhase {
+            switch store.phase {
             case .loading:
-                IOSLaunchLoadingView()
-                    .transition(.opacity)
+                VStack(spacing: VaultTokens.Spacing.lg) {
+                    OpenVaultAppIconTile(size: 72)
+                    ProgressView().accessibilityLabel("Loading OpenVault")
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
 
             case .signedOut:
-                IOSCenteredAuthContainer(maxWidth: horizontalSizeClass == .regular ? 420 : .infinity) {
+                ZStack {
+                    VaultTokens.Colors.groupedBackground.ignoresSafeArea()
                     IOSLoginHostView(session: session) {
                         root.recordUserActivity()
-                        Task {
-                            await store.refreshAll()
-                        }
+                        Task { await store.refreshAll() }
                     }
+                    .frame(maxWidth: horizontalSizeClass == .regular ? 420 : .infinity)
                 }
-                .focusedSceneValue(
-                    \.iosAuthSettingsCommand,
-                    IOSAuthSettingsCommandAction {
-                        isShowingSignedOutSettings = true
-                    }
-                )
+                .focusedSceneValue(\.iosAuthSettingsCommand, IOSAuthSettingsCommandAction {
+                    isShowingSignedOutSettings = true
+                })
                 .sheet(isPresented: $isShowingSignedOutSettings) {
-                    IOSSignedOutSettingsSheet(settingsModel: settingsModel) {
-                        isShowingSignedOutSettings = false
-                    }
+                    signedOutSettingsSheet
                 }
-                .transition(.opacity)
 
             case .locked(let account):
                 IOSUnlockHostView(
                     session: session,
                     account: account,
-                    isBiometricAutoTriggerPaused: !root.foregroundReady
-                ) {
-                    Task {
-                        await store.signOut(accountID: account.id)
-                    }
-                }
+                    isBiometricAutoTriggerPaused: !root.foregroundReady,
+                    onSignOut: { Task { await store.signOut(accountID: account.id) } }
+                )
                 .safeAreaInset(edge: .bottom) {
                     if let message = root.pendingAutoFillPromptMessage {
                         Label(message, systemImage: "tray.and.arrow.down")
@@ -427,41 +296,14 @@ private struct IOSSessionRouterView: View {
                 )
                 .id(store.contentGeneration)
                 .zIndex(1)
-                .transition(.opacity)
             }
         }
-        .animation(VaultMotion.unlockExit(reduceMotion: reduceMotion), value: activePhase)
-        .onAppear {
-            if displayedPhase == nil {
-                displayedPhase = store.phase
-            }
-        }
+        .animation(VaultMotion.unlockExit(reduceMotion: reduceMotion), value: store.phase.isUnlocked)
         .onChange(of: store.phase) { oldPhase, newPhase in
-            // Metadata-only refreshes for the same unlocked account must not restart transitions.
             if case (.unlocked(let oldAccount), .unlocked(let newAccount)) = (oldPhase, newPhase),
                oldAccount.id == newAccount.id {
-                if displayedPhase == nil || displayedPhase?.isUnlocked == true {
-                    displayedPhase = newPhase
-                }
                 return
             }
-
-            unlockDelayTask?.cancel()
-            switch (oldPhase, newPhase) {
-            case (.locked, .unlocked):
-                if reduceMotion {
-                    displayedPhase = newPhase
-                } else {
-                    unlockDelayTask = Task { @MainActor in
-                        try? await Task.sleep(for: VaultMotion.unlockExitDelay)
-                        guard !Task.isCancelled else { return }
-                        displayedPhase = newPhase
-                    }
-                }
-            default:
-                displayedPhase = newPhase
-            }
-
             switch newPhase {
             case .locked, .signedOut:
                 scenePlatformBridge.cancelPendingDocumentOperations()
@@ -483,24 +325,37 @@ private struct IOSSessionRouterView: View {
             scenePlatformBridge.cancelPendingDocumentOperations()
         }
     }
-}
 
-private struct IOSCenteredAuthContainer<Content: View>: View {
-    let maxWidth: CGFloat
-    let content: Content
-
-    init(maxWidth: CGFloat, @ViewBuilder content: () -> Content) {
-        self.maxWidth = maxWidth
-        self.content = content()
-    }
-
-    var body: some View {
-        ZStack {
-            VaultTokens.Colors.groupedBackground
-                .ignoresSafeArea()
-            content
-                .frame(maxWidth: maxWidth)
+    private var signedOutSettingsSheet: some View {
+        @Bindable var settings = settingsModel
+        return NavigationStack {
+            Form {
+                Section {
+                    TextField("Identity URL", text: $settings.customIdentityURL, prompt: Text("Identity URL (Optional)"))
+                        .textContentType(.URL)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .keyboardType(.URL)
+                    TextField("API URL", text: $settings.customAPIURL, prompt: Text("API URL (Optional)"))
+                        .textContentType(.URL)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .keyboardType(.URL)
+                } header: {
+                    Text("Custom Server Endpoints")
+                } footer: {
+                    Text("Optional overrides for split-host Bitwarden or self-hosted deployments. Leave blank to derive endpoints from the server URL.")
+                }
+            }
+            .formStyle(.grouped)
+            .navigationTitle("Settings")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { isShowingSignedOutSettings = false }
+                }
+            }
         }
+        .presentationSizing(.form)
     }
 }
 
@@ -515,51 +370,6 @@ private struct IOSLoginHostView: View {
 
     var body: some View {
         LoginScreen(viewModel: viewModel, onAuthenticated: onAuthenticated)
-    }
-}
-
-private struct IOSSignedOutSettingsSheet: View {
-    @Bindable var settingsModel: SettingsViewModel
-    let onDismiss: () -> Void
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    TextField(
-                        "Identity URL",
-                        text: $settingsModel.customIdentityURL,
-                        prompt: Text("Identity URL (Optional)")
-                    )
-                    .textContentType(.URL)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                    .keyboardType(.URL)
-
-                    TextField(
-                        "API URL",
-                        text: $settingsModel.customAPIURL,
-                        prompt: Text("API URL (Optional)")
-                    )
-                    .textContentType(.URL)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                    .keyboardType(.URL)
-                } header: {
-                    Text("Custom Server Endpoints")
-                } footer: {
-                    Text("Optional overrides for split-host Bitwarden or self-hosted deployments. Leave blank to derive endpoints from the server URL.")
-                }
-            }
-            .formStyle(.grouped)
-            .navigationTitle("Settings")
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done", action: onDismiss)
-                }
-            }
-        }
-        .presentationSizing(.form)
     }
 }
 
@@ -591,8 +401,7 @@ private struct IOSUnlockHostView: View {
 // MARK: - Non-Interfering Window Touch & Key Activity Monitor
 
 /// Installs a non-interfering `UITapGestureRecognizer` subclass on the hosting `UIWindow` so
-/// taps, scrolls, drag starts, and external keyboard presses anywhere in the window (including
-/// inside presented `.sheet` editors like `ItemEditSheet`) reset the foreground auto-lock timer.
+/// touches and external keyboard presses anywhere in the window reset the foreground auto-lock timer.
 private struct IOSWindowActivityObserver: UIViewRepresentable {
     let onActivity: @MainActor () -> Void
 
@@ -602,9 +411,7 @@ private struct IOSWindowActivityObserver: UIViewRepresentable {
         weak var attachedWindow: UIWindow?
         var recognizer: ActivityTapGestureRecognizer?
 
-        init(onActivity: @escaping @MainActor () -> Void) {
-            self.onActivity = onActivity
-        }
+        init(onActivity: @escaping @MainActor () -> Void) { self.onActivity = onActivity }
 
         func attach(to window: UIWindow?) {
             guard attachedWindow !== window else {
@@ -622,82 +429,51 @@ private struct IOSWindowActivityObserver: UIViewRepresentable {
             tap.delegate = self
             tap.onActivity = onActivity
             window.addGestureRecognizer(tap)
-
             attachedWindow = window
             recognizer = tap
         }
 
-        @MainActor
         func detach() {
-            if let recognizer, let attachedWindow {
-                attachedWindow.removeGestureRecognizer(recognizer)
-            }
+            if let recognizer, let attachedWindow { attachedWindow.removeGestureRecognizer(recognizer) }
             recognizer?.onActivity = nil
             recognizer = nil
             attachedWindow = nil
         }
 
-        @objc private func handleTap() {
-            onActivity()
-        }
+        @objc private func handleTap() { onActivity() }
 
-        func gestureRecognizer(
-            _ gestureRecognizer: UIGestureRecognizer,
-            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
-        ) -> Bool {
-            true
-        }
-
-        func gestureRecognizer(
-            _ gestureRecognizer: UIGestureRecognizer,
-            shouldReceive touch: UITouch
-        ) -> Bool {
-            true
-        }
+        func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
+        func gestureRecognizer(_ g: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool { true }
     }
 
     final class ActivityTapGestureRecognizer: UITapGestureRecognizer {
         var onActivity: (@MainActor () -> Void)?
-
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
-            onActivity?()
-            super.touchesBegan(touches, with: event)
+            onActivity?(); super.touchesBegan(touches, with: event)
         }
-
         override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent) {
-            onActivity?()
-            super.pressesBegan(presses, with: event)
+            onActivity?(); super.pressesBegan(presses, with: event)
         }
     }
 
     final class WindowAnchorView: UIView {
         var onWindowChanged: ((UIWindow?) -> Void)?
-
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            onWindowChanged?(window)
-        }
+        override func didMoveToWindow() { super.didMoveToWindow(); onWindowChanged?(window) }
     }
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(onActivity: onActivity)
-    }
+    func makeCoordinator() -> Coordinator { Coordinator(onActivity: onActivity) }
 
     func makeUIView(context: Context) -> WindowAnchorView {
         let view = WindowAnchorView()
         view.backgroundColor = .clear
         view.isUserInteractionEnabled = false
-        view.onWindowChanged = { [weak coordinator = context.coordinator] window in
-            coordinator?.attach(to: window)
-        }
+        view.onWindowChanged = { [weak coordinator = context.coordinator] in coordinator?.attach(to: $0) }
         return view
     }
 
     func updateUIView(_ uiView: WindowAnchorView, context: Context) {
         context.coordinator.onActivity = onActivity
-        uiView.onWindowChanged = { [weak coordinator = context.coordinator] window in
-            coordinator?.attach(to: window)
-        }
+        uiView.onWindowChanged = { [weak coordinator = context.coordinator] in coordinator?.attach(to: $0) }
         context.coordinator.attach(to: uiView.window)
     }
 

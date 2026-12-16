@@ -19,10 +19,8 @@ enum IOSEditPresentation: Identifiable {
 
     var id: String {
         switch self {
-        case .create(let type, let folderID):
-            return "create-\(type.rawValue)-\(folderID ?? "none")"
-        case .edit(let cipher, _):
-            return "edit-\(cipher.id ?? "new")"
+        case .create(let type, let folderID): "create-\(type.rawValue)-\(folderID ?? "none")"
+        case .edit(let cipher, _): "edit-\(cipher.id ?? "new")"
         }
     }
 }
@@ -41,13 +39,11 @@ struct IOSVaultTab: View {
     var editCommandTrigger: Int = 0
     var deletedFolderID: String? = nil
     var permanentlyDeletedCipherIDs: Set<String> = []
-    var onSwitchToVaultTab: (() -> Void)? = nil
     let onOpenSettings: () -> Void
     let onActivity: () -> Void
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.locale) private var locale
     @Environment(\.platformBridge) private var platformBridge
     @Environment(\.vaultToastCoordinator) private var toastCoordinator
@@ -55,17 +51,23 @@ struct IOSVaultTab: View {
     @Namespace private var pinnedZoomNamespace
     @State private var availableWidth: CGFloat = 0
     @State private var navigationPath: [IOSVaultRoute] = []
-    @State private var hasExplicitSelection: Bool = false
+    @State private var hasExplicitSelection = false
     @State private var editPresentation: IOSEditPresentation?
-    @State private var trashHapticTrigger: Int = 0
-    @State private var chipHapticTrigger: Int = 0
-    @State private var detailReloadToken: Int = 0
+    @State private var trashHapticTrigger = 0
+    @State private var chipHapticTrigger = 0
+    @State private var detailReloadToken = 0
+
+    private static let creatableTypes: [(type: CipherType, title: LocalizedStringKey, symbol: String)] = [
+        (.login, "Login", "key.fill"),
+        (.card, "Card", "creditcard.fill"),
+        (.identity, "Identity", "person.text.rectangle.fill"),
+        (.secureNote, "Secure Note", "note.text"),
+        (.sshKey, "SSH Key", "terminal.fill"),
+    ]
 
     private var usesPadSplitLayout: Bool {
         let minSplitWidth: CGFloat = dynamicTypeSize.isAccessibilitySize ? 960 : 680
-        let meetsWidth = availableWidth == 0
-            ? !dynamicTypeSize.isAccessibilitySize
-            : availableWidth >= minSplitWidth
+        let meetsWidth = availableWidth == 0 ? !dynamicTypeSize.isAccessibilitySize : availableWidth >= minSplitWidth
         return horizontalSizeClass == .regular && meetsWidth
     }
 
@@ -95,9 +97,7 @@ struct IOSVaultTab: View {
                             max: dynamicTypeSize.isAccessibilitySize ? 440 : 400
                         )
                         .toolbar(removing: .sidebarToggle)
-                        .navigationDestination(for: IOSVaultRoute.self) { route in
-                            routeDestination(route, popOnMutate: false)
-                        }
+                        .navigationDestination(for: IOSVaultRoute.self) { routeDestination($0, popOnMutate: false) }
                 } detail: {
                     if let selectedID = vaultListModel.selectedCipherID {
                         itemDetailDestination(cipherID: selectedID, popOnMutate: false)
@@ -113,40 +113,30 @@ struct IOSVaultTab: View {
             } else {
                 NavigationStack(path: $navigationPath) {
                     vaultListContent(isSplitView: false)
-                        .navigationDestination(for: IOSVaultRoute.self) { route in
-                            routeDestination(route, popOnMutate: true)
-                        }
+                        .navigationDestination(for: IOSVaultRoute.self) { routeDestination($0, popOnMutate: true) }
                 }
             }
         }
-        .onGeometryChange(for: CGFloat.self) { proxy in
-            proxy.size.width
-        } action: { newWidth in
-            availableWidth = newWidth
-        }
+        .onGeometryChange(for: CGFloat.self, of: \.size.width) { availableWidth = $0 }
         .vaultHaptic(.mediumImpact, trigger: trashHapticTrigger)
         .vaultHaptic(.selection, trigger: chipHapticTrigger)
         .onChange(of: usesPadSplitLayout) { wasSplit, isSplit in
-            if !wasSplit, isSplit {
-                if let topRoute = navigationPath.last {
-                    switch topRoute {
-                    case .item(let id), .pinnedItem(let id):
-                        vaultListModel.selectedCipherID = id
-                        hasExplicitSelection = true
-                    case .folder(let folderID):
-                        vaultListModel.folderFilter = folderID
-                    case .hidden, .combinedHidden:
-                        break
-                    }
-                    navigationPath.removeAll()
+            if !wasSplit, isSplit, let topRoute = navigationPath.last {
+                switch topRoute {
+                case .item(let id), .pinnedItem(let id):
+                    vaultListModel.selectedCipherID = id
+                    hasExplicitSelection = true
+                case .folder(let folderID):
+                    vaultListModel.folderFilter = folderID
+                case .hidden, .combinedHidden:
+                    break
                 }
+                navigationPath.removeAll()
             } else if wasSplit, !isSplit {
                 if let pendingScope = pendingCompactHiddenRoute.wrappedValue {
                     navigationPath = [.hidden(pendingScope)]
                     pendingCompactHiddenRoute.wrappedValue = nil
-                } else if hasExplicitSelection,
-                          let selectedID = vaultListModel.selectedCipherID,
-                          navigationPath.isEmpty {
+                } else if hasExplicitSelection, let selectedID = vaultListModel.selectedCipherID, navigationPath.isEmpty {
                     navigationPath = [.item(selectedID)]
                 }
             }
@@ -157,12 +147,12 @@ struct IOSVaultTab: View {
             pendingCompactHiddenRoute.wrappedValue = nil
         }
         .onChange(of: navigationPath) { _, newPath in
-            if case .item(let id) = newPath.last {
+            switch newPath.last {
+            case .item(let id), .pinnedItem(let id):
                 vaultListModel.selectedCipherID = id
                 hasExplicitSelection = true
-            } else if case .pinnedItem(let id) = newPath.last {
-                vaultListModel.selectedCipherID = id
-                hasExplicitSelection = true
+            default:
+                break
             }
         }
         .sheet(item: $editPresentation) { presentation in
@@ -175,31 +165,22 @@ struct IOSVaultTab: View {
                     editPresentation = nil
                     vaultListModel.selectedCipherID = saved.id
                     detailReloadToken &+= 1
-                    Task {
-                        await store.refreshVaultProjections()
-                    }
+                    Task { await store.refreshVaultProjections() }
                 },
-                onCancel: {
-                    editPresentation = nil
-                }
+                onCancel: { editPresentation = nil }
             )
             .presentationSizing(.form)
         }
-        .onChange(of: deletedFolderID) { _, removedFolderID in
-            guard let removedFolderID else { return }
-            navigationPath.removeAll { route in
-                if case .folder(let id) = route { return id == removedFolderID }
-                return false
-            }
+        .onChange(of: deletedFolderID) { _, removedID in
+            guard let removedID else { return }
+            navigationPath.removeAll { if case .folder(let id) = $0 { return id == removedID }; return false }
         }
         .onChange(of: permanentlyDeletedCipherIDs) { _, deletedIDs in
             guard !deletedIDs.isEmpty else { return }
-            navigationPath.removeAll { route in
-                switch route {
-                case .item(let id), .pinnedItem(let id):
-                    return deletedIDs.contains(id)
-                default:
-                    return false
+            navigationPath.removeAll {
+                switch $0 {
+                case .item(let id), .pinnedItem(let id): deletedIDs.contains(id)
+                default: false
                 }
             }
         }
@@ -223,61 +204,39 @@ struct IOSVaultTab: View {
                 folderID: folderID,
                 settingsModel: settingsModel,
                 vaultListModel: vaultListModel,
-                onCopyPassword: { summary in
-                    copyPasswordFromList(summary: summary)
-                },
-                onNewItemInFolder: {
-                    editPresentation = .create(type: .login, folderID: folderID)
-                },
-                onRenameFolder: { folder in
-                    commandCoordinator.beginRenameFolder(folder)
-                },
+                onCopyPassword: { copyPasswordFromList(summary: $0) },
+                onNewItemInFolder: { editPresentation = .create(type: .login, folderID: folderID) },
+                onRenameFolder: { commandCoordinator.beginRenameFolder($0) },
                 onDeleteFolder: { folder in
                     commandCoordinator.beginDeleteFolder(folder)
-                    if folder.itemCount == 0 && !navigationPath.isEmpty {
-                        navigationPath.removeLast()
-                    }
+                    if folder.itemCount == 0 && !navigationPath.isEmpty { navigationPath.removeLast() }
                 }
             )
 
         case .hidden(let scope):
-            IOSHiddenItemsView(
-                session: session,
-                store: store,
-                accountID: account.id,
-                scope: scope,
-                includeArchivedSection: false,
-                clipboardLifetime: settingsModel.clipboardLifetime.timeInterval,
-                folders: vaultListModel.folders,
-                showUsername: settingsModel.showUsernamesInList,
-                onSelectCipher: { cipherID in
-                    vaultListModel.selectedCipherID = cipherID
-                    hasExplicitSelection = true
-                    if !usesPadSplitLayout {
-                        navigationPath.append(.item(cipherID))
-                    }
-                }
-            )
+            hiddenDestinationView(scope: scope, includeArchivedSection: false)
 
         case .combinedHidden:
-            IOSHiddenItemsView(
-                session: session,
-                store: store,
-                accountID: account.id,
-                scope: .trashed,
-                includeArchivedSection: true,
-                clipboardLifetime: settingsModel.clipboardLifetime.timeInterval,
-                folders: vaultListModel.folders,
-                showUsername: settingsModel.showUsernamesInList,
-                onSelectCipher: { cipherID in
-                    vaultListModel.selectedCipherID = cipherID
-                    hasExplicitSelection = true
-                    if !usesPadSplitLayout {
-                        navigationPath.append(.item(cipherID))
-                    }
-                }
-            )
+            hiddenDestinationView(scope: .trashed, includeArchivedSection: true)
         }
+    }
+
+    private func hiddenDestinationView(scope: VaultScope, includeArchivedSection: Bool) -> some View {
+        IOSHiddenItemsView(
+            session: session,
+            store: store,
+            accountID: account.id,
+            scope: scope,
+            includeArchivedSection: includeArchivedSection,
+            clipboardLifetime: settingsModel.clipboardLifetime.timeInterval,
+            folders: vaultListModel.folders,
+            showUsername: settingsModel.showUsernamesInList,
+            onSelectCipher: { cipherID in
+                vaultListModel.selectedCipherID = cipherID
+                hasExplicitSelection = true
+                if !usesPadSplitLayout { navigationPath.append(.item(cipherID)) }
+            }
+        )
     }
 
     private func itemDetailDestination(cipherID: String, popOnMutate: Bool) -> some View {
@@ -289,52 +248,37 @@ struct IOSVaultTab: View {
             folders: vaultListModel.folders,
             reloadToken: detailReloadToken,
             editCommandTrigger: editCommandTrigger,
-            onEdit: { cipher, repromptPassword in
-                editPresentation = .edit(cipher, repromptPassword: repromptPassword)
-            },
+            onEdit: { editPresentation = .edit($0, repromptPassword: $1) },
             onTrash: {
                 trashHapticTrigger &+= 1
-                if popOnMutate && !navigationPath.isEmpty {
-                    navigationPath.removeLast()
-                }
-                Task {
-                    try? await vaultListModel.softDeleteCipher(cipherID: cipherID)
-                }
+                if popOnMutate && !navigationPath.isEmpty { navigationPath.removeLast() }
+                Task { try? await vaultListModel.softDeleteCipher(cipherID: cipherID) }
             },
             onArchive: {
                 trashHapticTrigger &+= 1
-                if popOnMutate && !navigationPath.isEmpty {
-                    navigationPath.removeLast()
-                }
+                if popOnMutate && !navigationPath.isEmpty { navigationPath.removeLast() }
                 Task {
-                    let summary = store.allSummaries.first(where: { $0.id == cipherID })
-                    if summary?.isArchived == true {
+                    if store.allSummaries.first(where: { $0.id == cipherID })?.isArchived == true {
                         do {
                             let unarchived = try await vaultListModel.unarchiveCipher(cipherID: cipherID)
-                            showResultToast(IOSLocalized.text("Unarchived \"\(unarchived.name)\"", locale: locale))
+                            toastCoordinator?.show(message: IOSLocalized.text("Unarchived \"\(unarchived.name)\"", locale: locale))
                         } catch {
-                            showResultToast(VaultCoreError.map(error).localizedDescription)
+                            toastCoordinator?.show(message: VaultCoreError.map(error).localizedDescription)
                         }
                     } else {
                         _ = try? await vaultListModel.archiveCipher(cipherID: cipherID)
                     }
                 }
             },
-            onToggleFavorite: {
-                Task {
-                    _ = try? await vaultListModel.toggleFavorite(cipherID: cipherID)
-                }
-            },
+            onToggleFavorite: { Task { _ = try? await vaultListModel.toggleFavorite(cipherID: cipherID) } },
             onRestore: {
-                if popOnMutate && !navigationPath.isEmpty {
-                    navigationPath.removeLast()
-                }
+                if popOnMutate && !navigationPath.isEmpty { navigationPath.removeLast() }
                 Task {
                     do {
                         _ = try await vaultListModel.restoreCipher(cipherID: cipherID)
-                        showResultToast(IOSLocalized.text("Restored item", locale: locale))
+                        toastCoordinator?.show(message: IOSLocalized.text("Restored item", locale: locale))
                     } catch {
-                        showResultToast(VaultCoreError.map(error).localizedDescription)
+                        toastCoordinator?.show(message: VaultCoreError.map(error).localizedDescription)
                     }
                 }
             },
@@ -348,9 +292,7 @@ struct IOSVaultTab: View {
                 }
                 vaultListModel.selectedCipherID = cloned.id
                 hasExplicitSelection = true
-                if !usesPadSplitLayout {
-                    navigationPath = [.item(cloned.id)]
-                }
+                if !usesPadSplitLayout { navigationPath = [.item(cloned.id)] }
                 Task {
                     await store.refreshVaultProjections()
                     await vaultListModel.reload()
@@ -367,7 +309,7 @@ struct IOSVaultTab: View {
 
     @ViewBuilder
     private func vaultListContent(isSplitView: Bool) -> some View {
-        let isScopedSidebarView = (forcedTitleKey != nil || forcedVerbatimTitle != nil)
+        let isScopedSidebarView = forcedTitleKey != nil || forcedVerbatimTitle != nil
         let splitSelection = Binding<String?>(
             get: { vaultListModel.selectedCipherID },
             set: { newID in
@@ -385,22 +327,16 @@ struct IOSVaultTab: View {
                 }
                 .listStyle(.sidebar)
             } else if isSplitView {
-                List {
-                    vaultListSections(isSplitView: true, isScopedSidebarView: isScopedSidebarView)
-                }
-                .listStyle(.sidebar)
+                List { vaultListSections(isSplitView: true, isScopedSidebarView: isScopedSidebarView) }
+                    .listStyle(.sidebar)
             } else {
-                List {
-                    vaultListSections(isSplitView: false, isScopedSidebarView: isScopedSidebarView)
-                }
-                .listStyle(.insetGrouped)
+                List { vaultListSections(isSplitView: false, isScopedSidebarView: isScopedSidebarView) }
+                    .listStyle(.insetGrouped)
             }
         }
         .navigationTitle(resolvedNavigationTitle)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if vaultListModel.isMultiSelectMode {
-                iosBulkActionBar
-            }
+            if vaultListModel.isMultiSelectMode { iosBulkActionBar }
         }
         .refreshable {
             onActivity()
@@ -409,14 +345,12 @@ struct IOSVaultTab: View {
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
                 if vaultListModel.isMultiSelectMode {
-                    Button {
+                    Button(vaultListModel.areAllDisplayedSelected ? "Deselect All" : "Select All") {
                         if vaultListModel.areAllDisplayedSelected {
                             vaultListModel.selectedCipherIDs.removeAll()
                         } else {
                             vaultListModel.selectAllDisplayed()
                         }
-                    } label: {
-                        Text(vaultListModel.areAllDisplayedSelected ? "Deselect All" : "Select All")
                     }
                     .disabled(vaultListModel.isMutating)
                 } else {
@@ -428,79 +362,43 @@ struct IOSVaultTab: View {
                             Text("Modified Date").tag(VaultSortOrder.recentlyModified)
                             Text("Created Date").tag(VaultSortOrder.recentlyCreated)
                         }
-
                         Divider()
-
                         if !vaultListModel.items.isEmpty {
                             Button {
                                 vaultListModel.selectedCipherIDs.removeAll()
                                 vaultListModel.isMultiSelectMode = true
-                            } label: {
-                                Label("Select Items", systemImage: "checkmark.circle")
-                            }
+                            } label: { Label("Select Items", systemImage: "checkmark.circle") }
                         }
-
-                        Button {
-                            commandCoordinator.beginCreateFolder()
-                        } label: {
+                        Button { commandCoordinator.beginCreateFolder() } label: {
                             Label("New Folder", systemImage: "folder.badge.plus")
                         }
-
                         Button {
                             Task {
                                 do {
                                     _ = try await syncModel.sync(forceFullSync: false)
-                                    showResultToast(IOSLocalized.text("Vault synced", locale: locale))
+                                    toastCoordinator?.show(message: IOSLocalized.text("Vault synced", locale: locale))
                                 } catch {
-                                    showResultToast(VaultCoreError.map(error).localizedDescription)
+                                    toastCoordinator?.show(message: VaultCoreError.map(error).localizedDescription)
                                 }
                             }
-                        } label: {
-                            Label("Sync Vault", systemImage: "arrow.triangle.2.circlepath")
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis")
-                    }
+                        } label: { Label("Sync Vault", systemImage: "arrow.triangle.2.circlepath") }
+                    } label: { Image(systemName: "ellipsis") }
                     .accessibilityLabel("Vault Options")
                 }
             }
 
             ToolbarItemGroup(placement: .topBarTrailing) {
                 if vaultListModel.isMultiSelectMode {
-                    Button("Done") {
-                        vaultListModel.exitMultiSelectMode()
-                    }
-                    .disabled(vaultListModel.isMutating)
+                    Button("Done") { vaultListModel.exitMultiSelectMode() }
+                        .disabled(vaultListModel.isMutating)
                 } else {
                     Menu {
-                        Button {
-                            editPresentation = makeCreatePresentation(type: .login)
-                        } label: {
-                            Label("Login", systemImage: "key.fill")
+                        ForEach(Self.creatableTypes, id: \.type) { entry in
+                            Button { editPresentation = makeCreatePresentation(type: entry.type) } label: {
+                                Label(entry.title, systemImage: entry.symbol)
+                            }
                         }
-                        Button {
-                            editPresentation = makeCreatePresentation(type: .card)
-                        } label: {
-                            Label("Card", systemImage: "creditcard.fill")
-                        }
-                        Button {
-                            editPresentation = makeCreatePresentation(type: .identity)
-                        } label: {
-                            Label("Identity", systemImage: "person.text.rectangle.fill")
-                        }
-                        Button {
-                            editPresentation = makeCreatePresentation(type: .secureNote)
-                        } label: {
-                            Label("Secure Note", systemImage: "note.text")
-                        }
-                        Button {
-                            editPresentation = makeCreatePresentation(type: .sshKey)
-                        } label: {
-                            Label("SSH Key", systemImage: "terminal.fill")
-                        }
-                    } label: {
-                        Image(systemName: "plus")
-                    }
+                    } label: { Image(systemName: "plus") }
                     .accessibilityLabel("New Item")
                     .accessibilityIdentifier("new-item-menu-button")
 
@@ -512,280 +410,203 @@ struct IOSVaultTab: View {
 
     @ViewBuilder
     private func vaultListSections(isSplitView: Bool, isScopedSidebarView: Bool) -> some View {
-            if !isScopedSidebarView {
-                Section {
-                    IOSTypeFilterStrip(
-                        vaultListModel: vaultListModel,
-                        onChipChanged: {
-                            chipHapticTrigger &+= 1
-                            onActivity()
-                        }
-                    )
-                    .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
-                    .listRowBackground(Color.clear)
+        if !isScopedSidebarView {
+            Section {
+                IOSTypeFilterStrip(vaultListModel: vaultListModel) {
+                    chipHapticTrigger &+= 1
+                    onActivity()
                 }
+                .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
+                .listRowBackground(Color.clear)
             }
+        }
 
-            if let error = vaultListModel.errorMessage {
-                Section {
-                    Label(error, systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.red)
-                        .font(VaultTokens.Typography.footnote)
-                }
+        if let error = vaultListModel.errorMessage {
+            Section {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.red)
+                    .font(VaultTokens.Typography.footnote)
             }
+        }
 
-            if showPinnedOverview {
-                let pinnedColumns = dynamicTypeSize.isAccessibilitySize ? 2 : 4
-                Section("Pinned") {
-                    LazyVGrid(
-                        columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: pinnedColumns),
-                        spacing: 12
-                    ) {
-                        ForEach(vaultListModel.pinnedSummaries.prefix(4)) { pinned in
-                            NavigationLink(value: IOSVaultRoute.pinnedItem(pinned.id)) {
-                                VStack(spacing: 7) {
-                                    ItemTileBadge(
-                                        symbolName: pinned.type.symbolName,
-                                        monogram: pinned.name,
-                                        accentColor: pinned.type.accentColor,
-                                        size: 52
-                                    )
-                                    Text(pinned.name)
-                                        .font(VaultTokens.Typography.footnote.weight(.medium))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
-                                        .multilineTextAlignment(.center)
-                                }
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 4)
-                            }
-                            .buttonStyle(VaultPressButtonStyle(pressedScale: 0.95))
-                            .matchedTransitionSource(id: pinned.id, in: pinnedZoomNamespace)
-                        }
-                    }
-                    .padding(.vertical, 6)
-                }
-            }
-
-            if !isScopedSidebarView && (!isSplitView || !vaultListModel.folders.isEmpty || vaultListModel.folderFilter != nil || vaultListModel.unfiledOnly) {
-                Section {
-                    if vaultListModel.folderFilter != nil || vaultListModel.unfiledOnly {
-                        Button {
-                            vaultListModel.folderFilter = nil
-                            vaultListModel.unfiledOnly = false
-                            onActivity()
-                        } label: {
-                            Label("All Folders", systemImage: "folder")
-                        }
-                    }
-
-                    if vaultListModel.folders.isEmpty && !isSplitView {
-                        Text("No folders yet")
-                            .font(VaultTokens.Typography.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    ForEach(vaultListModel.folders) { folder in
-                        Group {
-                            if isSplitView {
-                                Button {
-                                    vaultListModel.folderFilter = (vaultListModel.folderFilter == folder.id) ? nil : folder.id
-                                    onActivity()
-                                } label: {
-                                    HStack {
-                                        Label(
-                                            folder.name,
-                                            systemImage: vaultListModel.folderFilter == folder.id ? "folder.fill" : "folder"
-                                        )
-                                        Spacer()
-                                        Text("\(folder.itemCount)")
-                                            .font(VaultTokens.Typography.footnote)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                                .tint(.primary)
-                                .accessibilityAddTraits(vaultListModel.folderFilter == folder.id ? .isSelected : [])
-                            } else {
-                                NavigationLink(value: IOSVaultRoute.folder(folder.id)) {
-                                    HStack {
-                                        Label(folder.name, systemImage: "folder")
-                                        Spacer()
-                                        Text("\(folder.itemCount)")
-                                            .font(VaultTokens.Typography.footnote)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                            }
-                        }
-                        .contextMenu {
-                            Button {
-                                editPresentation = .create(type: .login, folderID: folder.id)
-                            } label: {
-                                Label("New Item in Folder", systemImage: "plus")
-                            }
-                            Button {
-                                commandCoordinator.beginRenameFolder(folder)
-                            } label: {
-                                Label("Rename Folder", systemImage: "pencil")
-                            }
-                            Button(role: .destructive) {
-                                commandCoordinator.beginDeleteFolder(folder)
-                            } label: {
-                                Label("Delete Folder", systemImage: "trash")
-                            }
-                        }
-                    }
-
-                    if vaultListModel.unfiledCount > 0 {
-                        Button {
-                            vaultListModel.unfiledOnly.toggle()
-                            onActivity()
-                        } label: {
-                            HStack {
-                                Label(
-                                    "Unfiled",
-                                    systemImage: vaultListModel.unfiledOnly ? "tray.fill" : "tray"
+        if showPinnedOverview {
+            let columns = dynamicTypeSize.isAccessibilitySize ? 2 : 4
+            Section("Pinned") {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: columns), spacing: 12) {
+                    ForEach(vaultListModel.pinnedSummaries.prefix(4)) { pinned in
+                        NavigationLink(value: IOSVaultRoute.pinnedItem(pinned.id)) {
+                            VStack(spacing: 7) {
+                                ItemTileBadge(
+                                    symbolName: pinned.type.symbolName,
+                                    monogram: pinned.name,
+                                    accentColor: pinned.type.accentColor,
+                                    size: 52
                                 )
-                                .foregroundStyle(vaultListModel.unfiledOnly ? Color.accentColor : .primary)
-                                Spacer()
-                                if vaultListModel.unfiledOnly {
-                                    Image(systemName: "checkmark")
-                                        .font(.footnote.weight(.semibold))
-                                        .foregroundStyle(Color.accentColor)
-                                        .accessibilityHidden(true)
-                                }
-                                Text("\(vaultListModel.unfiledCount)")
-                                    .font(VaultTokens.Typography.footnote)
-                                    .foregroundStyle(vaultListModel.unfiledOnly ? Color.accentColor : .secondary)
+                                Text(pinned.name)
+                                    .font(VaultTokens.Typography.footnote.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                                    .multilineTextAlignment(.center)
                             }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 4)
+                        }
+                        .buttonStyle(VaultPressButtonStyle(pressedScale: 0.95))
+                        .matchedTransitionSource(id: pinned.id, in: pinnedZoomNamespace)
+                    }
+                }
+                .padding(.vertical, 6)
+            }
+        }
+
+        if !isScopedSidebarView && (!isSplitView || !vaultListModel.folders.isEmpty || vaultListModel.folderFilter != nil || vaultListModel.unfiledOnly) {
+            foldersSection(isSplitView: isSplitView)
+        }
+
+        Section {
+            if (vaultListModel.isLoading || syncModel.isSyncing) && vaultListModel.items.isEmpty {
+                ProgressView().frame(maxWidth: .infinity)
+            } else if vaultListModel.items.isEmpty {
+                ContentUnavailableView(
+                    "No Vault Items",
+                    systemImage: "lock.fill",
+                    description: Text("Create a new item or clear active filters to view your vault.")
+                )
+                .listRowBackground(Color.clear)
+            } else {
+                ForEach(vaultListModel.items) { summary in
+                    vaultItemRowLink(summary: summary, isSplitView: isSplitView)
+                        .accessibilityIdentifier("vault-item-\(summary.id)")
+                        .iosVaultRowActions(
+                            summary: summary,
+                            enabled: !vaultListModel.isMultiSelectMode,
+                            onCopyPassword: { copyPasswordFromList(summary: summary) },
+                            onTrash: {
+                                trashHapticTrigger &+= 1
+                                Task { try? await vaultListModel.softDeleteCipher(cipherID: summary.id) }
+                            },
+                            onArchive: {
+                                trashHapticTrigger &+= 1
+                                Task { _ = try? await vaultListModel.archiveCipher(cipherID: summary.id) }
+                            }
+                        )
+                        .tag(summary.id)
+                }
+            }
+        } header: {
+            itemsSectionHeaderView
+        }
+
+        if !isScopedSidebarView {
+            Section("Hidden Items") {
+                NavigationLink(value: isSplitView ? IOSVaultRoute.hidden(.archived) : IOSVaultRoute.combinedHidden) {
+                    countRow(title: "Archived", systemImage: "archivebox", count: store.archivedCount)
+                }
+                NavigationLink(value: isSplitView ? IOSVaultRoute.hidden(.trashed) : IOSVaultRoute.combinedHidden) {
+                    countRow(title: "Trash", systemImage: "trash", count: store.trashedCount)
+                }
+                .accessibilityIdentifier("hidden-trash-row")
+            }
+        }
+    }
+
+    private func foldersSection(isSplitView: Bool) -> some View {
+        Section {
+            if vaultListModel.folderFilter != nil || vaultListModel.unfiledOnly {
+                Button {
+                    vaultListModel.folderFilter = nil
+                    vaultListModel.unfiledOnly = false
+                    onActivity()
+                } label: { Label("All Folders", systemImage: "folder") }
+            }
+
+            if vaultListModel.folders.isEmpty && !isSplitView {
+                Text("No folders yet").font(VaultTokens.Typography.subheadline).foregroundStyle(.secondary)
+            }
+
+            ForEach(vaultListModel.folders) { folder in
+                Group {
+                    if isSplitView {
+                        let isSelected = vaultListModel.folderFilter == folder.id
+                        Button {
+                            vaultListModel.folderFilter = isSelected ? nil : folder.id
+                            onActivity()
+                        } label: {
+                            countRow(title: folder.name, systemImage: isSelected ? "folder.fill" : "folder", count: folder.itemCount)
                         }
                         .tint(.primary)
-                        .accessibilityAddTraits(vaultListModel.unfiledOnly ? .isSelected : [])
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    } else {
+                        NavigationLink(value: IOSVaultRoute.folder(folder.id)) {
+                            countRow(title: folder.name, systemImage: "folder", count: folder.itemCount)
+                        }
                     }
-                } header: {
+                }
+                .contextMenu {
+                    Button { editPresentation = .create(type: .login, folderID: folder.id) } label: {
+                        Label("New Item in Folder", systemImage: "plus")
+                    }
+                    Button { commandCoordinator.beginRenameFolder(folder) } label: {
+                        Label("Rename Folder", systemImage: "pencil")
+                    }
+                    Button(role: .destructive) { commandCoordinator.beginDeleteFolder(folder) } label: {
+                        Label("Delete Folder", systemImage: "trash")
+                    }
+                }
+            }
+
+            if vaultListModel.unfiledCount > 0 {
+                let active = vaultListModel.unfiledOnly
+                Button {
+                    vaultListModel.unfiledOnly.toggle()
+                    onActivity()
+                } label: {
                     HStack {
-                        Text("Folders")
+                        Label("Unfiled", systemImage: active ? "tray.fill" : "tray")
+                            .foregroundStyle(active ? Color.accentColor : .primary)
                         Spacer()
-                        Button {
-                            commandCoordinator.beginCreateFolder()
-                        } label: {
-                            Image(systemName: "plus")
-                                .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: 28, alignment: .trailing)
-                                .contentShape(Rectangle().inset(by: -8))
+                        if active {
+                            Image(systemName: "checkmark")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(Color.accentColor)
+                                .accessibilityHidden(true)
                         }
-                        .accessibilityLabel("New Folder")
+                        Text("\(vaultListModel.unfiledCount)")
+                            .font(VaultTokens.Typography.footnote)
+                            .foregroundStyle(active ? Color.accentColor : .secondary)
                     }
                 }
+                .tint(.primary)
+                .accessibilityAddTraits(active ? .isSelected : [])
             }
-
-            Section {
-                if vaultListModel.isLoading && vaultListModel.items.isEmpty {
-                    ProgressView()
-                        .frame(maxWidth: .infinity, alignment: .center)
-                } else if syncModel.isSyncing && vaultListModel.items.isEmpty {
-                    ProgressView()
-                        .frame(maxWidth: .infinity, alignment: .center)
-                } else if vaultListModel.items.isEmpty {
-                    ContentUnavailableView(
-                        "No Vault Items",
-                        systemImage: "lock.fill",
-                        description: Text("Create a new item or clear active filters to view your vault.")
-                    )
-                    .listRowBackground(Color.clear)
-                } else {
-                    ForEach(vaultListModel.items) { summary in
-                        vaultItemRowLink(summary: summary, isSplitView: isSplitView)
-                            .accessibilityIdentifier("vault-item-\(summary.id)")
-                            .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                                if !vaultListModel.isMultiSelectMode, summary.type == .login {
-                                    Button {
-                                        copyPasswordFromList(summary: summary)
-                                    } label: {
-                                        Label("Copy Password", systemImage: "key.fill")
-                                    }
-                                    .tint(.blue)
-                                }
-                            }
-                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                if !vaultListModel.isMultiSelectMode {
-                                    Button(role: .destructive) {
-                                        trashHapticTrigger &+= 1
-                                        Task {
-                                            try? await vaultListModel.softDeleteCipher(cipherID: summary.id)
-                                        }
-                                    } label: {
-                                        Label("Trash", systemImage: "trash")
-                                    }
-
-                                    Button {
-                                        trashHapticTrigger &+= 1
-                                        Task {
-                                            _ = try? await vaultListModel.archiveCipher(cipherID: summary.id)
-                                        }
-                                    } label: {
-                                        Label("Archive", systemImage: "archivebox")
-                                    }
-                                    .tint(.orange)
-                                }
-                            }
-                            .contextMenu {
-                                if !vaultListModel.isMultiSelectMode {
-                                    if summary.type == .login {
-                                        Button {
-                                            copyPasswordFromList(summary: summary)
-                                        } label: {
-                                            Label("Copy Password", systemImage: "key.fill")
-                                        }
-                                    }
-                                    Button(role: .destructive) {
-                                        trashHapticTrigger &+= 1
-                                        Task {
-                                            try? await vaultListModel.softDeleteCipher(cipherID: summary.id)
-                                        }
-                                    } label: {
-                                        Label("Move to Trash", systemImage: "trash")
-                                    }
-                                    Button {
-                                        trashHapticTrigger &+= 1
-                                        Task {
-                                            _ = try? await vaultListModel.archiveCipher(cipherID: summary.id)
-                                        }
-                                    } label: {
-                                        Label("Archive", systemImage: "archivebox")
-                                    }
-                                }
-                            }
-                            .tag(summary.id)
-                    }
+        } header: {
+            HStack {
+                Text("Folders")
+                Spacer()
+                Button { commandCoordinator.beginCreateFolder() } label: {
+                    Image(systemName: "plus")
+                        .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: 28, alignment: .trailing)
+                        .contentShape(Rectangle().inset(by: -8))
                 }
-            } header: {
-                itemsSectionHeaderView
+                .accessibilityLabel("New Folder")
             }
+        }
+    }
 
-            if !isScopedSidebarView {
-                Section("Hidden Items") {
-                    NavigationLink(value: isSplitView ? IOSVaultRoute.hidden(.archived) : IOSVaultRoute.combinedHidden) {
-                        HStack {
-                            Label("Archived", systemImage: "archivebox")
-                            Spacer()
-                            Text("\(store.archivedCount)")
-                                .font(VaultTokens.Typography.footnote)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
+    private func countRow(title: LocalizedStringKey, systemImage: String, count: Int) -> some View {
+        HStack {
+            Label(title, systemImage: systemImage)
+            Spacer()
+            Text("\(count)").font(VaultTokens.Typography.footnote).foregroundStyle(.secondary)
+        }
+    }
 
-                    NavigationLink(value: isSplitView ? IOSVaultRoute.hidden(.trashed) : IOSVaultRoute.combinedHidden) {
-                        HStack {
-                            Label("Trash", systemImage: "trash")
-                            Spacer()
-                            Text("\(store.trashedCount)")
-                                .font(VaultTokens.Typography.footnote)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .accessibilityIdentifier("hidden-trash-row")
-                }
-            }
+    private func countRow(title: String, systemImage: String, count: Int) -> some View {
+        HStack {
+            Label(title, systemImage: systemImage)
+            Spacer()
+            Text("\(count)").font(VaultTokens.Typography.footnote).foregroundStyle(.secondary)
+        }
     }
 
     @ViewBuilder
@@ -802,37 +623,15 @@ struct IOSVaultTab: View {
             Spacer()
 
             Menu {
-                Button("Unfiled") {
-                    Task {
-                        let result = await vaultListModel.bulkMoveToFolder(
-                            cipherIDs: selected,
-                            folderID: nil
-                        )
-                        showResultToast(
-                            VaultFeedbackFormatter.bulkToast(action: .moved, result: result, locale: locale)
-                        )
-                    }
-                }
+                Button("Unfiled") { runBulkMove(ids: selected, folderID: nil) }
                 if !vaultListModel.folders.isEmpty {
                     Divider()
                     ForEach(vaultListModel.folders) { folder in
-                        Button(folder.name) {
-                            Task {
-                                let result = await vaultListModel.bulkMoveToFolder(
-                                    cipherIDs: selected,
-                                    folderID: folder.id
-                                )
-                                showResultToast(
-                                    VaultFeedbackFormatter.bulkToast(action: .moved, result: result, locale: locale)
-                                )
-                            }
-                        }
+                        Button(folder.name) { runBulkMove(ids: selected, folderID: folder.id) }
                     }
                 }
             } label: {
-                Label("Folder", systemImage: "folder")
-                    .labelStyle(.iconOnly)
-                    .frame(minWidth: 36, minHeight: 36)
+                Label("Folder", systemImage: "folder").labelStyle(.iconOnly).frame(minWidth: 36, minHeight: 36)
             }
             .disabled(disabled)
             .accessibilityLabel("Move to Folder")
@@ -841,14 +640,9 @@ struct IOSVaultTab: View {
                 trashHapticTrigger &+= 1
                 Task {
                     let result = await vaultListModel.bulkArchive(cipherIDs: selected)
-                    showResultToast(
-                        VaultFeedbackFormatter.bulkToast(action: .archived, result: result, locale: locale)
-                    )
+                    toastCoordinator?.show(message: VaultFeedbackFormatter.bulkToast(action: .archived, result: result, locale: locale))
                 }
-            } label: {
-                Image(systemName: "archivebox")
-                    .frame(minWidth: 36, minHeight: 36)
-            }
+            } label: { Image(systemName: "archivebox").frame(minWidth: 36, minHeight: 36) }
             .disabled(disabled)
             .accessibilityLabel("Archive Selected")
 
@@ -856,22 +650,22 @@ struct IOSVaultTab: View {
                 trashHapticTrigger &+= 1
                 Task {
                     let result = await vaultListModel.bulkSoftDelete(cipherIDs: selected)
-                    showResultToast(
-                        VaultFeedbackFormatter.bulkToast(action: .trashed, result: result, locale: locale)
-                    )
+                    toastCoordinator?.show(message: VaultFeedbackFormatter.bulkToast(action: .trashed, result: result, locale: locale))
                 }
-            } label: {
-                Image(systemName: "trash")
-                    .frame(minWidth: 36, minHeight: 36)
-            }
+            } label: { Image(systemName: "trash").frame(minWidth: 36, minHeight: 36) }
             .disabled(disabled)
             .accessibilityLabel("Trash Selected")
         }
         .padding(.horizontal, VaultTokens.Spacing.lg)
         .padding(.vertical, VaultTokens.Spacing.sm)
         .background(.bar)
-        .overlay(alignment: .top) {
-            Divider()
+        .overlay(alignment: .top) { Divider() }
+    }
+
+    private func runBulkMove(ids: Set<String>, folderID: String?) {
+        Task {
+            let result = await vaultListModel.bulkMoveToFolder(cipherIDs: ids, folderID: folderID)
+            toastCoordinator?.show(message: VaultFeedbackFormatter.bulkToast(action: .moved, result: result, locale: locale))
         }
     }
 
@@ -881,20 +675,14 @@ struct IOSVaultTab: View {
             let isChecked = vaultListModel.selectedCipherIDs.contains(summary.id)
             Button {
                 chipHapticTrigger &+= 1
-                if isChecked {
-                    vaultListModel.selectedCipherIDs.remove(summary.id)
-                } else {
-                    vaultListModel.selectedCipherIDs.insert(summary.id)
-                }
+                if isChecked { vaultListModel.selectedCipherIDs.remove(summary.id) }
+                else { vaultListModel.selectedCipherIDs.insert(summary.id) }
             } label: {
                 HStack(spacing: VaultTokens.Spacing.sm) {
                     Image(systemName: isChecked ? "checkmark.circle.fill" : "circle")
                         .font(.title3)
                         .foregroundStyle(isChecked ? Color.accentColor : .secondary)
-                    VaultItemRow(
-                        summary: summary,
-                        showUsername: settingsModel.showUsernamesInList
-                    )
+                    VaultItemRow(summary: summary, showUsername: settingsModel.showUsernamesInList)
                 }
             }
             .tint(.primary)
@@ -908,21 +696,14 @@ struct IOSVaultTab: View {
             }
         } else {
             NavigationLink(value: IOSVaultRoute.item(summary.id)) {
-                VaultItemRow(
-                    summary: summary,
-                    showUsername: settingsModel.showUsernamesInList
-                )
+                VaultItemRow(summary: summary, showUsername: settingsModel.showUsernamesInList)
             }
         }
     }
 
     private var resolvedNavigationTitle: Text {
-        if let forcedVerbatimTitle {
-            return Text(verbatim: forcedVerbatimTitle)
-        }
-        if let forcedTitleKey {
-            return Text(forcedTitleKey)
-        }
+        if let forcedVerbatimTitle { return Text(verbatim: forcedVerbatimTitle) }
+        if let forcedTitleKey { return Text(forcedTitleKey) }
         return Text("Vault")
     }
 
@@ -945,26 +726,14 @@ struct IOSVaultTab: View {
     }
 
     private func copyPasswordFromList(summary: CipherSummary) {
-        let toast = IOSLocalized.text("Copied password", locale: locale)
-        if summary.reprompt != 0 {
-            commandCoordinator.pendingRepromptAction = .copySecret(
-                cipherID: summary.id,
-                field: .password,
-                toastMessage: toast
-            )
-            return
-        }
-        Task {
-            if let detail = try? await session.cipherDetail(id: summary.id),
-               let password = detail.login?.password, !password.isEmpty {
-                platformBridge.copySecret(password, lifetime: settingsModel.clipboardLifetime.timeInterval)
-                await session.recordItemUse(id: summary.id)
-                showResultToast(toast)
-            }
-        }
-    }
-
-    private func showResultToast(_ message: String) {
-        toastCoordinator?.show(message:message)
+        IOSVaultRowHelper.copyPassword(
+            summary: summary,
+            session: session,
+            platformBridge: platformBridge,
+            clipboardLifetime: settingsModel.clipboardLifetime.timeInterval,
+            commandCoordinator: commandCoordinator,
+            toastCoordinator: toastCoordinator,
+            locale: locale
+        )
     }
 }
