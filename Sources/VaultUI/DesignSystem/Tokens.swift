@@ -70,16 +70,6 @@ public enum VaultTokens: Sendable {
         public static let secretDigit: Color = .indigo
         public static let secretSymbol: Color = .pink
 
-        // MARK: High-contrast foreground on accent fill
-        /// Returns black text over accent fills in dark high-contrast mode (9.76:1),
-        /// and white otherwise.
-        public static func onAccentForeground(
-            colorScheme: ColorScheme,
-            contrast: ColorSchemeContrast
-        ) -> Color {
-            (colorScheme == .dark && contrast == .increased) ? .black : .white
-        }
-
         // MARK: Adaptive surfaces (semantic system materials & colors)
         public static var cardBackground: Color {
             #if os(macOS)

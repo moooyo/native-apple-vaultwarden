@@ -134,87 +134,87 @@ struct CBORTests {
     @Test("Rejects malformed, non-canonical, and malicious CBOR inputs")
     func invalidCBORInputsRejected() throws {
         // Empty input.
-        #expect(throws: Fido2Error.cborUnexpectedEndOfInput) {
+        #expect(throws: TestCBORDecodeError.unexpectedEndOfInput) {
             _ = try CBOR.decode(Data())
         }
 
         // Truncated integer argument.
-        #expect(throws: Fido2Error.cborUnexpectedEndOfInput) {
+        #expect(throws: TestCBORDecodeError.unexpectedEndOfInput) {
             _ = try CBOR.decode(Data([0x19, 0x01]))
         }
 
         // Truncated byte string.
-        #expect(throws: Fido2Error.cborUnexpectedEndOfInput) {
+        #expect(throws: TestCBORDecodeError.unexpectedEndOfInput) {
             _ = try CBOR.decode(Data([0x44, 0x01, 0x02]))
         }
 
         // Malicious huge array count must not allocate or trap.
-        #expect(throws: Fido2Error.cborUnexpectedEndOfInput) {
+        #expect(throws: TestCBORDecodeError.unexpectedEndOfInput) {
             _ = try CBOR.decode(Data([0x9A, 0xFF, 0xFF, 0xFF, 0xFF]))
         }
 
         // Malicious huge map count must not allocate or trap.
-        #expect(throws: Fido2Error.cborUnexpectedEndOfInput) {
+        #expect(throws: TestCBORDecodeError.unexpectedEndOfInput) {
             _ = try CBOR.decode(Data([0xBA, 0xFF, 0xFF, 0xFF, 0xFF]))
         }
 
         // Indefinite-length array.
-        #expect(throws: Fido2Error.cborUnsupportedAdditionalInfo(31)) {
+        #expect(throws: TestCBORDecodeError.unsupportedAdditionalInfo(31)) {
             _ = try CBOR.decode(Data([0x9F, 0xFF]))
         }
 
         // Reserved additional info 28.
-        #expect(throws: Fido2Error.cborUnsupportedAdditionalInfo(28)) {
+        #expect(throws: TestCBORDecodeError.unsupportedAdditionalInfo(28)) {
             _ = try CBOR.decode(Data([0x1C]))
         }
 
         // Unsupported major type 6 (tag) and unsupported simple/float values (null, undefined, float16).
-        #expect(throws: Fido2Error.cborUnsupportedMajorType(6)) {
+        #expect(throws: TestCBORDecodeError.unsupportedMajorType(6)) {
             _ = try CBOR.decode(Data([0xC0, 0x60]))
         }
-        #expect(throws: Fido2Error.cborUnsupportedAdditionalInfo(22)) {
+        #expect(throws: TestCBORDecodeError.unsupportedAdditionalInfo(22)) {
             _ = try CBOR.decode(Data([0xF6]))
         }
-        #expect(throws: Fido2Error.cborUnsupportedAdditionalInfo(23)) {
+        #expect(throws: TestCBORDecodeError.unsupportedAdditionalInfo(23)) {
             _ = try CBOR.decode(Data([0xF7]))
         }
-        #expect(throws: Fido2Error.cborUnsupportedAdditionalInfo(25)) {
+        #expect(throws: TestCBORDecodeError.unsupportedAdditionalInfo(25)) {
             _ = try CBOR.decode(Data([0xF9, 0x3C, 0x00]))
         }
 
         // Invalid UTF-8 bytes in text string.
-        #expect(throws: Fido2Error.cborInvalidUTF8) {
+        #expect(throws: TestCBORDecodeError.invalidUTF8) {
             _ = try CBOR.decode(Data([0x62, 0xFF, 0xFE]))
         }
 
         // Duplicate map keys.
-        #expect(throws: Fido2Error.cborDuplicateMapKey) {
+        #expect(throws: TestCBORDecodeError.duplicateMapKey) {
             // {1: 1, 1: 2}
             _ = try CBOR.decode(Data([0xA2, 0x01, 0x01, 0x01, 0x02]))
         }
 
         // Trailing bytes.
-        #expect(throws: Fido2Error.cborTrailingBytes) {
+        #expect(throws: TestCBORDecodeError.trailingBytes) {
             _ = try CBOR.decode(Data([0x01, 0x02]))
         }
 
         // Non-minimal integer encoding rejected under strictCanonical.
         let nonMinimalInt = Data([0x18, 0x05]) // 5 encoded with 1-byte argument instead of 0x05
         #expect(try CBOR.decode(nonMinimalInt, strictCanonical: false) == .unsigned(5))
-        #expect(throws: Fido2Error.cborNonCanonicalEncoding) {
+        #expect(throws: TestCBORDecodeError.nonCanonicalEncoding) {
             _ = try CBOR.decode(nonMinimalInt, strictCanonical: true)
         }
 
         // Unsorted map keys rejected under strictCanonical.
         let unsortedMap = Data([0xA2, 0x02, 0x00, 0x01, 0x00]) // {2: 0, 1: 0}
         #expect(try CBOR.decode(unsortedMap, strictCanonical: false) == .map([.int(1): .int(0), .int(2): .int(0)]))
-        #expect(throws: Fido2Error.cborNonCanonicalEncoding) {
+        #expect(throws: TestCBORDecodeError.nonCanonicalEncoding) {
             _ = try CBOR.decode(unsortedMap, strictCanonical: true)
         }
 
         // Excessive nesting depth (> 64).
         let deepArrays = Data(repeating: 0x81, count: 66) + Data([0x00])
-        #expect(throws: Fido2Error.cborDepthLimitExceeded) {
+        #expect(throws: TestCBORDecodeError.depthLimitExceeded) {
             _ = try CBOR.decode(deepArrays)
         }
     }

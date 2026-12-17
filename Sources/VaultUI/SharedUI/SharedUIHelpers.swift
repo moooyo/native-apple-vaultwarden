@@ -3,6 +3,13 @@ import SwiftUI
 import VaultBase
 import VaultCore
 
+// MARK: - Unified Localization Bundle
+
+public extension Bundle {
+    /// Single shared localization catalog for all OpenVault app & extension targets.
+    static var vaultUI: Bundle { .module }
+}
+
 // MARK: - Custom Header Parser (Single Source of Truth via ServerEnvironment)
 
 func parseCustomHeadersText(_ text: String) throws -> [String: String] {
@@ -141,10 +148,6 @@ extension TwoFactorProvider {
     var labelText: Text { Text(localizationKey, bundle: .module) }
 }
 
-public extension VaultSortOrder {
-    var displayTitleKey: LocalizedStringKey { titleKey }
-}
-
 extension UriMatchType {
     var localizationKey: LocalizedStringKey {
         switch self {
@@ -231,7 +234,6 @@ extension KdfParameters {
 // MARK: - Banners & Badges
 
 public struct ErrorBannerView: View {
-    @Environment(\.locale) private var locale
     public let message: String
     public var onRetry: (() -> Void)?
 
@@ -264,7 +266,6 @@ public struct ErrorBannerView: View {
 }
 
 public struct StatusNoticeBannerView: View {
-    @Environment(\.locale) private var locale
     public let message: String
     public var onDismiss: (() -> Void)?
 

@@ -7,12 +7,72 @@ import VaultBase
 // parsing attestation objects, authenticator data, and verifying COSE signatures
 // exists solely to verify our encoder/signer outputs in unit tests.
 
+enum TestCBORDecodeError: Error, Sendable, Equatable {
+    case unexpectedEndOfInput
+    case unsupportedAdditionalInfo(UInt8)
+    case unsupportedMajorType(UInt8)
+    case invalidUTF8
+    case duplicateMapKey
+    case nonCanonicalEncoding
+    case trailingBytes
+    case depthLimitExceeded
+    case integerOverflow
+}
+
 extension CBOR {
+    var intValue: Int? {
+        switch self {
+        case .unsigned(let value): return Int(exactly: value)
+        case .negative(let value):
+            guard let signed = Int(exactly: value) else { return nil }
+            return ~signed
+        default: return nil
+        }
+    }
+
+    var uint64Value: UInt64? {
+        guard case .unsigned(let value) = self else { return nil }
+        return value
+    }
+
+    var bytesValue: Data? {
+        guard case .bytes(let data) = self else { return nil }
+        return data
+    }
+
+    var boolValue: Bool? {
+        guard case .bool(let value) = self else { return nil }
+        return value
+    }
+
+    var arrayValue: [CBOR]? {
+        guard case .array(let elements) = self else { return nil }
+        return elements
+    }
+
+    var mapValue: [CBOR: CBOR]? {
+        guard case .map(let entries) = self else { return nil }
+        return entries
+    }
+
+    subscript(_ key: CBOR) -> CBOR? {
+        guard case .map(let entries) = self else { return nil }
+        return entries[key]
+    }
+
+    subscript(_ key: String) -> CBOR? {
+        self[.text(key)]
+    }
+
+    subscript(_ key: Int) -> CBOR? {
+        self[.int(key)]
+    }
+
     /// Decodes a single complete CBOR value from `data`.
     public static func decode(_ data: Data, strictCanonical: Bool = false) throws -> CBOR {
         let (value, bytesRead) = try decodePrefix(data, strictCanonical: strictCanonical)
         guard bytesRead == data.count else {
-            throw Fido2Error.cborTrailingBytes
+            throw TestCBORDecodeError.trailingBytes
         }
         return value
     }
@@ -42,7 +102,7 @@ private struct TestCBORDecoder {
 
     mutating func decodeItem(depth: Int) throws -> CBOR {
         guard depth <= Self.maxDepth else {
-            throw Fido2Error.cborDepthLimitExceeded
+            throw TestCBORDecodeError.depthLimitExceeded
         }
         let initialByte = try readByte()
         let majorType = initialByte >> 5
@@ -66,14 +126,14 @@ private struct TestCBORDecoder {
             let length = try readLength(additionalInfo: additionalInfo)
             let slice = try readSlice(count: length)
             guard let string = String(validating: slice, as: UTF8.self) else {
-                throw Fido2Error.cborInvalidUTF8
+                throw TestCBORDecodeError.invalidUTF8
             }
             return .text(string)
 
         case 4:
             let count = try readLength(additionalInfo: additionalInfo)
             guard count <= remaining else {
-                throw Fido2Error.cborUnexpectedEndOfInput
+                throw TestCBORDecodeError.unexpectedEndOfInput
             }
             var elements: [CBOR] = []
             elements.reserveCapacity(count)
@@ -85,7 +145,7 @@ private struct TestCBORDecoder {
         case 5:
             let count = try readLength(additionalInfo: additionalInfo)
             guard count <= remaining / 2 else {
-                throw Fido2Error.cborUnexpectedEndOfInput
+                throw TestCBORDecodeError.unexpectedEndOfInput
             }
             var entries: [CBOR: CBOR] = Dictionary(minimumCapacity: count)
             var previousKeyBytes: ArraySlice<UInt8>?
@@ -96,16 +156,16 @@ private struct TestCBORDecoder {
 
                 if let previous = previousKeyBytes {
                     if previous.elementsEqual(keyBytes) {
-                        throw Fido2Error.cborDuplicateMapKey
+                        throw TestCBORDecodeError.duplicateMapKey
                     }
                     if strictCanonical && !previous.lexicographicallyPrecedes(keyBytes) {
-                        throw Fido2Error.cborNonCanonicalEncoding
+                        throw TestCBORDecodeError.nonCanonicalEncoding
                     }
                 }
                 previousKeyBytes = keyBytes
 
                 guard entries[key] == nil else {
-                    throw Fido2Error.cborDuplicateMapKey
+                    throw TestCBORDecodeError.duplicateMapKey
                 }
                 let value = try decodeItem(depth: depth + 1)
                 entries[key] = value
@@ -119,17 +179,17 @@ private struct TestCBORDecoder {
             case 21:
                 return .bool(true)
             default:
-                throw Fido2Error.cborUnsupportedAdditionalInfo(additionalInfo)
+                throw TestCBORDecodeError.unsupportedAdditionalInfo(additionalInfo)
             }
 
         default:
-            throw Fido2Error.cborUnsupportedMajorType(majorType)
+            throw TestCBORDecodeError.unsupportedMajorType(majorType)
         }
     }
 
     private mutating func readByte() throws -> UInt8 {
         guard offset < bytes.count else {
-            throw Fido2Error.cborUnexpectedEndOfInput
+            throw TestCBORDecodeError.unexpectedEndOfInput
         }
         let byte = bytes[offset]
         offset += 1
@@ -138,7 +198,7 @@ private struct TestCBORDecoder {
 
     private mutating func readSlice(count: Int) throws -> ArraySlice<UInt8> {
         guard count >= 0, count <= remaining else {
-            throw Fido2Error.cborUnexpectedEndOfInput
+            throw TestCBORDecodeError.unexpectedEndOfInput
         }
         let end = offset + count
         let slice = bytes[offset..<end]
@@ -149,7 +209,7 @@ private struct TestCBORDecoder {
     private mutating func readLength(additionalInfo: UInt8) throws -> Int {
         let arg = try readArgument(additionalInfo: additionalInfo)
         guard let length = Int(exactly: arg) else {
-            throw Fido2Error.cborIntegerOverflow
+            throw TestCBORDecodeError.integerOverflow
         }
         return length
     }
@@ -162,7 +222,7 @@ private struct TestCBORDecoder {
         case 24:
             let value = UInt64(try readByte())
             if strictCanonical && value < 24 {
-                throw Fido2Error.cborNonCanonicalEncoding
+                throw TestCBORDecodeError.nonCanonicalEncoding
             }
             return value
 
@@ -173,7 +233,7 @@ private struct TestCBORDecoder {
                 value = (value << 8) | UInt64(byte)
             }
             if strictCanonical && value <= UInt64(UInt8.max) {
-                throw Fido2Error.cborNonCanonicalEncoding
+                throw TestCBORDecodeError.nonCanonicalEncoding
             }
             return value
 
@@ -184,7 +244,7 @@ private struct TestCBORDecoder {
                 value = (value << 8) | UInt64(byte)
             }
             if strictCanonical && value <= UInt64(UInt16.max) {
-                throw Fido2Error.cborNonCanonicalEncoding
+                throw TestCBORDecodeError.nonCanonicalEncoding
             }
             return value
 
@@ -195,12 +255,12 @@ private struct TestCBORDecoder {
                 value = (value << 8) | UInt64(byte)
             }
             if strictCanonical && value <= UInt64(UInt32.max) {
-                throw Fido2Error.cborNonCanonicalEncoding
+                throw TestCBORDecodeError.nonCanonicalEncoding
             }
             return value
 
         default:
-            throw Fido2Error.cborUnsupportedAdditionalInfo(additionalInfo)
+            throw TestCBORDecodeError.unsupportedAdditionalInfo(additionalInfo)
         }
     }
 }
@@ -347,7 +407,7 @@ extension AuthenticatorData {
             }
             let (extCBOR, consumed) = try CBOR.decodePrefix(data[(start + offset)...], strictCanonical: strictCanonical)
             guard case .map(let extMap) = extCBOR, !extMap.isEmpty else {
-                throw Fido2Error.invalidExtensions
+                throw Fido2Error.invalidAuthenticatorData
             }
             offset += consumed
         }

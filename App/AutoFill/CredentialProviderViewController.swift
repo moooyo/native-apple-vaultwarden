@@ -12,12 +12,12 @@ import AppKit
 typealias PlatformHostingController = NSHostingController
 #endif
 
-/// Single-class AutoFill credential provider supporting passwords, passkeys, TOTP, and iOS save-password.
+/// Single-class AutoFill credential provider backed by unified `VaultEngine(mode: .autoFill)`.
 @MainActor
 final class CredentialProviderViewController: ASCredentialProviderViewController {
     private let pickerModel = AutoFillPickerModel()
     private var hostingController: PlatformHostingController<AnyView>?
-    private var engine: AutoFillEngine?
+    private var engine: VaultEngine?
     private var activeTask: Task<Void, Never>?
     private var searchTask: Task<Void, Never>?
 
@@ -57,7 +57,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         runTask { [weak self] in
             guard let self else { return }
             do {
-                let engine = try await self.unlockEngine(reason: String(localized: "Authenticate to fill your credential."))
+                let engine = try await self.unlockEngine(reason: String(localized: "Authenticate to fill your credential.", bundle: .vaultUI))
                 guard !Task.isCancelled else { return }
                 let policy = await engine.policy()
 
@@ -120,7 +120,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         runTask { [weak self] in
             guard let self else { return }
             do {
-                let engine = try await self.unlockEngine(reason: String(localized: "Authenticate to save a new passkey in OpenVault."))
+                let engine = try await self.unlockEngine(reason: String(localized: "Authenticate to save a new passkey in OpenVault.", bundle: .vaultUI))
                 guard !Task.isCancelled else { return }
 
                 let algorithms = request.supportedAlgorithms.compactMap { COSEAlgorithm(rawValue: $0.rawValue) }
@@ -206,7 +206,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         runTask { [weak self] in
             guard let self else { return }
             do {
-                let engine = try await self.unlockEngine(reason: String(localized: "Unlock OpenVault to browse credentials."))
+                let engine = try await self.unlockEngine(reason: String(localized: "Unlock OpenVault to browse credentials.", bundle: .vaultUI))
                 guard !Task.isCancelled else { return }
                 let matches = try await engine.candidates(forDomains: domains, kind: kind)
                 guard !Task.isCancelled else { return }
@@ -249,7 +249,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         runTask { [weak self] in
             guard let self else { return }
             do {
-                let engine = try await self.unlockEngine(reason: String(localized: "Authenticate to fill this credential."))
+                let engine = try await self.unlockEngine(reason: String(localized: "Authenticate to fill this credential.", bundle: .vaultUI))
                 guard !Task.isCancelled else { return }
                 let policy = await engine.policy()
                 switch candidate.kind {
@@ -298,7 +298,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         runTask { [weak self] in
             guard let self else { return }
             do {
-                let engine = try await self.unlockEngine(reason: String(localized: "Authenticate to save this password in OpenVault."))
+                let engine = try await self.unlockEngine(reason: String(localized: "Authenticate to save this password in OpenVault.", bundle: .vaultUI))
                 guard !Task.isCancelled else { return }
                 let matches = (try? await engine.candidates(forDomains: [host], kind: .password)) ?? []
                 guard !Task.isCancelled else { return }
@@ -314,7 +314,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                         self.runTask { [weak self] in
                             guard let self else { return }
                             do {
-                                let active = try await self.unlockEngine(reason: String(localized: "Authenticate to save this password in OpenVault."))
+                                let active = try await self.unlockEngine(reason: String(localized: "Authenticate to save this password in OpenVault.", bundle: .vaultUI))
                                 let savedID = try await active.savePassword(
                                     domain: host,
                                     username: user,
@@ -351,7 +351,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
     // MARK: - Shared Fill Completion Helpers
 
     private func completePasswordFill(
-        engine: AutoFillEngine,
+        engine: VaultEngine,
         cipherID: String,
         expectedDomains: [String],
         policy: CorePolicySnapshot
@@ -369,14 +369,14 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         extensionContext.completeRequest(withSelectedCredential: ASPasswordCredential(user: filled.username, password: filled.password))
     }
 
-    private func completeTOTPFill(engine: AutoFillEngine, cipherID: String) async throws {
+    private func completeTOTPFill(engine: VaultEngine, cipherID: String) async throws {
         let filled = try await engine.fillTOTP(cipherID: cipherID)
         guard !Task.isCancelled else { return }
         await extensionContext.completeOneTimeCodeRequest(using: ASOneTimeCodeCredential(code: filled.code))
     }
 
     private func completePasskeyAssertion(
-        engine: AutoFillEngine,
+        engine: VaultEngine,
         cipherID: String,
         credentialID: Data,
         rpID: String,
@@ -402,38 +402,31 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
 
     // MARK: - Engine & View Embedding Helpers
 
-    private func unlockEngine(reason: String) async throws -> AutoFillEngine {
+    private func unlockEngine(reason: String) async throws -> VaultEngine {
         if let engine, await engine.isUnlocked { return engine }
-        let activeEngine: AutoFillEngine
+        let activeEngine: VaultEngine
         if let existing = engine {
             activeEngine = existing
         } else {
-            let containerURL = try HostContainerBootstrap.resolveContainerURL(
-                appGroupID: OpenVaultConstants.configuredAppGroupID,
-                failWhenConfiguredAppGroupUnavailable: true
-            )
-            let db = VaultDatabase(directoryURL: containerURL)
-            let kc = KeychainStore(configuration: .dataProtection(
-                accessGroup: OpenVaultConstants.keychainAccessGroup,
-                service: OpenVaultConstants.keychainService
-            ))
             #if os(iOS)
             let devType = DeviceMetadata.DeviceType.iOS
             #else
             let devType = DeviceMetadata.DeviceType.macOSDesktop
             #endif
-            activeEngine = AutoFillEngine(
-                database: db,
-                keychain: kc,
+            let bootstrapped = try HostContainerBootstrap.bootstrap(
                 device: DeviceMetadata(
                     type: devType,
                     identifier: OpenVaultConstants.persistentDeviceIdentifier(),
                     name: "OpenVault AutoFill"
-                )
+                ),
+                mode: .autoFill,
+                appGroupID: OpenVaultConstants.configuredAppGroupID,
+                failWhenConfiguredAppGroupUnavailable: true
             )
+            activeEngine = bootstrapped.engine
             engine = activeEngine
         }
-        try await activeEngine.unlockWithBiometrics(reason: reason)
+        _ = try await activeEngine.unlockWithBiometrics(reason: reason, fallbackTitle: nil)
         return activeEngine
     }
 
@@ -442,7 +435,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         pickerModel.kind = kind
         pickerModel.candidates = []
         pickerModel.statusKind = .loading
-        pickerModel.statusMessage = String(localized: "Unlocking OpenVault…")
+        pickerModel.statusMessage = String(localized: "Unlocking OpenVault…", bundle: .vaultUI)
         pickerModel.canRetryUnlock = false
         embedRootView(AutoFillPickerView(model: pickerModel))
     }
@@ -483,6 +476,12 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         if let af = error as? AutoFillError {
             switch af {
             case .cancelled: code = .userCanceled
+            case .itemNotFound: code = .credentialIdentityNotFound
+            default: code = .failed
+            }
+        } else if let core = error as? VaultCoreError {
+            switch core {
+            case .cancelled, .securityBridge(.userCancelled): code = .userCanceled
             case .itemNotFound: code = .credentialIdentityNotFound
             default: code = .failed
             }

@@ -33,6 +33,7 @@ public struct CodesScreen: View {
     @State private var isLoading = false
     @State private var errorMessage: String?
     @State private var copiedCipherID: String?
+    @State private var copyBadgeTask: Task<Void, Never>?
     @State private var copyTrigger = 0
     @State private var selectedEntryID: String?
 
@@ -42,11 +43,9 @@ public struct CodesScreen: View {
     }
 
     private var filteredEntries: [TOTPEntry] {
-        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !trimmed.isEmpty else { return entries }
-        return entries.filter { entry in
-            entry.item.searchTerms.contains { $0.contains(trimmed) }
-        }
+        let tokens = VaultStore.searchTokens(from: searchQuery)
+        guard !tokens.isEmpty else { return entries }
+        return entries.filter { VaultStore.matchesSearch($0.item, tokens: tokens) }
     }
 
     public var body: some View {
@@ -181,7 +180,7 @@ public struct CodesScreen: View {
                             size: 56
                         )
                         VStack(spacing: 4) {
-                            Text(selected.item.name).font(.title2.weight(.bold))
+                            Text(selected.item.name).font(VaultTokens.Typography.title)
                             if let sub = selected.item.subtitle, !sub.isEmpty {
                                 Text(sub).font(VaultTokens.Typography.subheadline).foregroundStyle(.secondary)
                             }
@@ -191,22 +190,25 @@ public struct CodesScreen: View {
                             VStack(spacing: VaultTokens.Spacing.md) {
                                 HStack(spacing: VaultTokens.Spacing.md) {
                                     if let code = selected.snapshot.code {
-                                        Text(OTPRingMath.formattedCode(code))
-                                            .font(.system(size: 36, weight: .bold, design: .monospaced))
-                                            .monospacedDigit()
-                                            .privacySensitive()
-                                            .foregroundStyle(OTPRingMath.isExpiring(secondsRemaining: remaining) ? .orange : .primary)
+                                        TOTPLiveCodeDisplay(
+                                            code: code,
+                                            remainingSeconds: remaining,
+                                            period: TimeInterval(selected.snapshot.period),
+                                            font: .system(size: 36, weight: .bold, design: .monospaced),
+                                            ringSize: 32
+                                        )
+                                        .privacySensitive()
                                     } else {
                                         Label("••• •••", systemImage: "lock.fill")
                                             .font(.system(size: 30, weight: .bold, design: .monospaced))
                                             .foregroundStyle(.secondary)
+                                        OTPRingCountdown(secondsRemaining: remaining, period: TimeInterval(selected.snapshot.period), size: 32)
                                     }
-                                    OTPRingCountdown(secondsRemaining: remaining, period: TimeInterval(selected.snapshot.period), size: 32)
                                 }
                                 HStack {
                                     Text("\(Int(ceil(remaining)))s", bundle: .module)
                                         .font(VaultTokens.Typography.caption)
-                                        .foregroundStyle(OTPRingMath.isExpiring(secondsRemaining: remaining) ? .orange : .secondary)
+                                        .foregroundStyle(OTPRingMath.isExpiring(secondsRemaining: remaining) ? VaultTokens.Colors.expiring : .secondary)
                                         .monospacedDigit()
                                     Spacer()
                                     Button { copy(selected) } label: {
@@ -291,7 +293,7 @@ public struct CodesScreen: View {
                         .font(.system(compact ? Font.TextStyle.body : Font.TextStyle.title3, design: .monospaced).weight(.semibold))
                         .monospacedDigit()
                         .privacySensitive()
-                        .foregroundStyle(expiring ? .orange : .primary)
+                        .foregroundStyle(expiring ? VaultTokens.Colors.expiring : .primary)
                 } else {
                     Label("••• •••", systemImage: "lock.fill")
                         .font(.system(compact ? Font.TextStyle.body : Font.TextStyle.title3, design: .monospaced).weight(.semibold))
@@ -323,8 +325,10 @@ public struct CodesScreen: View {
             copiedCipherID = entry.id
             copyTrigger &+= 1
             let targetID = entry.id
-            Task {
+            copyBadgeTask?.cancel()
+            copyBadgeTask = Task {
                 try? await Task.sleep(for: VaultMotion.copyBadgeDuration)
+                guard !Task.isCancelled else { return }
                 if copiedCipherID == targetID { copiedCipherID = nil }
             }
         } else {

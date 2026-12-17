@@ -1,7 +1,7 @@
 import Foundation
 import VaultBase
 
-/// Shared single-account container bootstrap for macOS and iOS host apps.
+/// Shared single-account container bootstrap for macOS, iOS, and AutoFill targets.
 public enum HostContainerBootstrap {
     public enum BootstrapError: Error, LocalizedError, Sendable {
         case sharedAppGroupUnavailable(String)
@@ -44,9 +44,9 @@ public enum HostContainerBootstrap {
 
     public static func bootstrap(
         device: DeviceMetadata,
+        mode: VaultEngine.Mode = .app,
         appGroupID: String? = OpenVaultConstants.configuredAppGroupID,
-        failWhenConfiguredAppGroupUnavailable: Bool = false,
-        sshAgentManager: (any SSHAgentManaging)? = nil,
+        failWhenConfiguredAppGroupUnavailable: Bool = true,
         identityPublisher: (any CredentialIdentityPublishing)? = nil
     ) throws -> Result {
         let containerURL = try resolveContainerURL(
@@ -64,12 +64,18 @@ public enum HostContainerBootstrap {
             : .unavailable
         let keychain = KeychainStore(configuration: keychainConfig)
 
+        let publisher: any CredentialIdentityPublishing = identityPublisher
+            ?? (mode == .app && hasSignedGroup ? SystemCredentialIdentityPublisher() : NoopCredentialIdentityPublisher())
+
         let engine = VaultEngine(
             database: database,
             keychain: keychain,
-            identityPublisher: identityPublisher ?? (hasSignedGroup ? SystemCredentialIdentityPublisher() : NoopCredentialIdentityPublisher()),
-            sshAgentManager: sshAgentManager ?? NoopSSHAgentManager(),
-            configuration: VaultEngine.Configuration(device: device)
+            identityPublisher: publisher,
+            configuration: VaultEngine.Configuration(
+                mode: mode,
+                device: device,
+                enableAutomaticBackgroundSync: mode == .app
+            )
         )
 
         return Result(

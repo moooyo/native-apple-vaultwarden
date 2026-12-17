@@ -8,7 +8,6 @@ public enum SSHAgentError: Error, Sendable, Equatable, LocalizedError {
     case unsupportedKeyFormat(String)
     case encryptedPrivateKeyNotSupported
     case malformedKey(String)
-    case signingFailed(String)
     case malformedWireFrame(String)
     case frameTooLarge(Int)
     case socketPathTooLong(Int)
@@ -23,8 +22,6 @@ public enum SSHAgentError: Error, Sendable, Equatable, LocalizedError {
             return "Passphrase-encrypted SSH private keys are not supported."
         case .malformedKey(let detail):
             return "Malformed SSH key: \(detail)"
-        case .signingFailed(let detail):
-            return "SSH signing failed: \(detail)"
         case .malformedWireFrame(let detail):
             return "Malformed SSH agent frame: \(detail)"
         case .frameTooLarge(let size):
@@ -47,10 +44,6 @@ public struct SSHWireReader {
 
     public init(data: Data) {
         self.bytes = Array(data)
-    }
-
-    public init(bytes: [UInt8]) {
-        self.bytes = bytes
     }
 
     /// Wipes the internal byte copy in place via `memset_s` (required when parsing private keys).
@@ -185,6 +178,10 @@ public struct SSHPublicKey: Sendable, Equatable, Hashable {
     }
 
     public var sha256Fingerprint: String {
+        Self.sha256Fingerprint(for: wireBlob)
+    }
+
+    public static func sha256Fingerprint(for wireBlob: Data) -> String {
         let digest = SHA256.hash(data: wireBlob)
         let b64 = Data(digest).base64EncodedString().replacingOccurrences(of: "=", with: "")
         return "SHA256:\(b64)"
@@ -211,19 +208,55 @@ public enum SSHKeyEncoding {
         return SSHPublicKey(keyType: blobType, wireBlob: blob, comment: comment)
     }
 
-    public static func extractPEMBlock(_ pem: String, expectedLabel: String) throws -> Data {
-        let beginMarker = "-----BEGIN \(expectedLabel)-----"
-        let endMarker = "-----END \(expectedLabel)-----"
-        guard let beginRange = pem.range(of: beginMarker),
-              let endRange = pem.range(of: endMarker, range: beginRange.upperBound..<pem.endIndex) else {
-            throw SSHAgentError.unsupportedKeyFormat("Expected \(beginMarker)")
+    public static func extractPEMBlock(_ pemBytes: UnsafeRawBufferPointer, expectedLabel: String) throws -> Data {
+        let beginMarker = Array("-----BEGIN \(expectedLabel)-----".utf8)
+        let endMarker = Array("-----END \(expectedLabel)-----".utf8)
+        guard let beginIdx = indexOfSubsequence(beginMarker, in: pemBytes, from: 0) else {
+            throw SSHAgentError.unsupportedKeyFormat("Expected -----BEGIN \(expectedLabel)-----")
         }
-        let body = pem[beginRange.upperBound..<endRange.lowerBound]
-            .filter { !$0.isWhitespace }
-        guard !body.isEmpty, let decoded = Data(base64Encoded: String(body)) else {
+        let bodyStart = beginIdx + beginMarker.count
+        guard let endIdx = indexOfSubsequence(endMarker, in: pemBytes, from: bodyStart) else {
+            throw SSHAgentError.unsupportedKeyFormat("Expected -----END \(expectedLabel)-----")
+        }
+        var filtered = Data()
+        filtered.reserveCapacity(endIdx - bodyStart)
+        defer { filtered.withUnsafeMutableBytes(SecureBytes.erase) }
+        for i in bodyStart..<endIdx {
+            let b = pemBytes[i]
+            if b != 0x20 && b != 0x09 && b != 0x0A && b != 0x0D {
+                filtered.append(b)
+            }
+        }
+        guard !filtered.isEmpty, let decoded = Data(base64Encoded: filtered) else {
             throw SSHAgentError.malformedKey("Invalid base64 in PEM body")
         }
         return decoded
+    }
+
+    public static func extractPEMBlock(_ pem: String, expectedLabel: String) throws -> Data {
+        var copy = Data(pem.utf8)
+        defer { copy.withUnsafeMutableBytes(SecureBytes.erase) }
+        return try copy.withUnsafeBytes { try extractPEMBlock($0, expectedLabel: expectedLabel) }
+    }
+
+    static func containsASCII(_ needle: [UInt8], in haystack: UnsafeRawBufferPointer) -> Bool {
+        indexOfSubsequence(needle, in: haystack, from: 0) != nil
+    }
+
+    private static func indexOfSubsequence(_ needle: [UInt8], in haystack: UnsafeRawBufferPointer, from start: Int) -> Int? {
+        guard !needle.isEmpty, haystack.count >= start + needle.count else { return nil }
+        let last = haystack.count - needle.count
+        for i in start...last {
+            var matched = true
+            for j in 0..<needle.count {
+                if haystack[i + j] != needle[j] {
+                    matched = false
+                    break
+                }
+            }
+            if matched { return i }
+        }
+        return nil
     }
 }
 
@@ -245,14 +278,23 @@ public struct SSHSigningKey: ~Copyable, @unchecked Sendable {
         self.publicKey = publicKey
     }
 
-    /// Parses an unencrypted OpenSSH private key (`openssh-key-v1`) for Ed25519 or ECDSA.
-    public static func parse(privateKeyPEM: String) throws -> SSHSigningKey {
-        if privateKeyPEM.contains("BEGIN ENCRYPTED PRIVATE KEY") || privateKeyPEM.contains("Proc-Type: 4,ENCRYPTED") {
+    /// Parses an unencrypted OpenSSH private key (`openssh-key-v1`) directly from raw bytes (e.g. `SecretBox`)
+    /// without materializing an ARC-managed `String`.
+    public static func parse(privateKeyPEMBytes pemBytes: UnsafeRawBufferPointer) throws -> SSHSigningKey {
+        if SSHKeyEncoding.containsASCII(Array("BEGIN ENCRYPTED PRIVATE KEY".utf8), in: pemBytes)
+            || SSHKeyEncoding.containsASCII(Array("Proc-Type: 4,ENCRYPTED".utf8), in: pemBytes) {
             throw SSHAgentError.encryptedPrivateKeyNotSupported
         }
-        var raw = try SSHKeyEncoding.extractPEMBlock(privateKeyPEM, expectedLabel: "OPENSSH PRIVATE KEY")
+        var raw = try SSHKeyEncoding.extractPEMBlock(pemBytes, expectedLabel: "OPENSSH PRIVATE KEY")
         defer { raw.withUnsafeMutableBytes(SecureBytes.erase) }
         return try parseDecodedOpenSSHKey(&raw)
+    }
+
+    /// Parses an unencrypted OpenSSH private key (`openssh-key-v1`) for Ed25519 or ECDSA.
+    public static func parse(privateKeyPEM: String) throws -> SSHSigningKey {
+        var copy = Data(privateKeyPEM.utf8)
+        defer { copy.withUnsafeMutableBytes(SecureBytes.erase) }
+        return try copy.withUnsafeBytes { try parse(privateKeyPEMBytes: $0) }
     }
 
     private static func parseDecodedOpenSSHKey(_ raw: inout Data) throws -> SSHSigningKey {
@@ -385,8 +427,7 @@ public struct SSHSigningKey: ~Copyable, @unchecked Sendable {
     }
 
     /// Signs `payload` and returns an RFC 4253 OpenSSH wire-encoded signature blob (Ed25519 / ECDSA).
-    public borrowing func sign(_ payload: Data, flags: UInt32 = 0) throws -> Data {
-        _ = flags
+    public borrowing func sign(_ payload: Data) throws -> Data {
         var outer = SSHWireWriter()
         switch storage {
         case .ed25519(let key):
@@ -421,7 +462,6 @@ public struct SSHSigningKey: ~Copyable, @unchecked Sendable {
 
 public enum SSHAgentMessageType {
     public static let failure: UInt8 = 5
-    public static let success: UInt8 = 6
     public static let requestIdentities: UInt8 = 11
     public static let identitiesAnswer: UInt8 = 12
     public static let signRequest: UInt8 = 13
@@ -449,7 +489,6 @@ public enum SSHAgentRequest: Sendable, Equatable {
 
 public enum SSHAgentResponse: Sendable, Equatable {
     case failure
-    case success
     case identitiesAnswer([SSHAgentIdentity])
     case signResponse(signature: Data)
     case extensionFailure
@@ -521,7 +560,6 @@ public enum SSHAgentProtocol {
         var writer = SSHWireWriter()
         switch response {
         case .failure: writer.writeByte(SSHAgentMessageType.failure)
-        case .success: writer.writeByte(SSHAgentMessageType.success)
         case .extensionFailure: writer.writeByte(SSHAgentMessageType.extensionFailure)
         case .identitiesAnswer(let identities):
             writer.writeByte(SSHAgentMessageType.identitiesAnswer)

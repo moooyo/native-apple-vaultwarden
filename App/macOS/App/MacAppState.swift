@@ -1,8 +1,10 @@
 import AppKit
 import Observation
+import OSLog
 import SwiftUI
 import VaultBase
 import VaultCore
+import VaultSSHAgent
 import VaultUI
 
 // MARK: - Sidebar Navigation Model
@@ -40,67 +42,130 @@ enum MacSidebarDestination: Hashable {
         case .trash: "Trash"
         }
     }
+
+    func vaultQuery(searchQuery: String, sortOrder: VaultSortOrder) -> VaultQuery {
+        switch self {
+        case .allItems:
+            VaultQuery(scope: .active, searchQuery: searchQuery, sortOrder: sortOrder)
+        case .favorites:
+            VaultQuery(scope: .active, favoritesOnly: true, searchQuery: searchQuery, sortOrder: sortOrder)
+        case .type(let cipherType):
+            VaultQuery(scope: .active, type: cipherType, searchQuery: searchQuery, sortOrder: sortOrder)
+        case .folder(let folderID):
+            VaultQuery(scope: .active, folder: .folder(folderID), searchQuery: searchQuery, sortOrder: sortOrder)
+        case .unfiled:
+            VaultQuery(scope: .active, folder: .unfiled, searchQuery: searchQuery, sortOrder: sortOrder)
+        case .archive:
+            VaultQuery(scope: .archived, searchQuery: searchQuery, sortOrder: sortOrder)
+        case .trash:
+            VaultQuery(scope: .trashed, searchQuery: searchQuery, sortOrder: sortOrder)
+        case .codes, .generator, .sync:
+            VaultQuery(scope: .active, searchQuery: searchQuery, sortOrder: sortOrder)
+        }
+    }
 }
 
-// MARK: - Store-First macOS App State
+// MARK: - Unified macOS Composition Root & App State
 
 @MainActor
 @Observable
 final class MacAppState {
-    let compositionRoot: MacCompositionRoot
-    let engine: VaultEngine
-    let store: VaultStore
-    let generatorModel: GeneratorViewModel
-    let timeoutCoordinator: SessionTimeoutCoordinator
-    let activityAdapter: MacSystemActivityAdapter
+    private static let logger = Logger(subsystem: "dev.moooyo.openvault.macos", category: "MacAppState")
+    private static let deviceIdentifierKey = "dev.moooyo.openvault.macos.device-identifier"
+
+    private(set) var database: VaultDatabase?
+    private(set) var engine: VaultEngine?
+    private(set) var store: VaultStore?
+    private(set) var timeoutCoordinator: SessionTimeoutCoordinator?
+    private(set) var activityAdapter: MacSystemActivityAdapter?
     let globalHotKeyManager = MacGlobalHotKeyManager()
 
-    @ObservationIgnored private var hasStarted = false
+    private(set) var bootstrapError: String?
+    @ObservationIgnored private var isBootstrapping = false
 
     var sidebarSelection: MacSidebarDestination? = .allItems
+    var searchQuery: String = ""
     var isSearchPresented = false
-    var activeEditModel: ItemEditViewModel?
-    var detailReloadToken = 0
-    var editCommandTrigger = 0
+    var editSheetToken: EditSheetToken?
     var infoCommandTrigger = 0
 
-    var toastCoordinator: VaultToastCoordinator { store.toastCoordinator }
-    var clipboardLifetime: TimeInterval? { store.clipboardLifetime }
+    var currentQuery: VaultQuery {
+        let dest = sidebarSelection ?? .allItems
+        return dest.vaultQuery(searchQuery: searchQuery, sortOrder: store?.sortOrder ?? .nameAscending)
+    }
 
     var selectedItem: VaultItemIndex? {
-        guard let selectedID = store.selectedCipherID else { return nil }
+        guard let store, let selectedID = store.selectedCipherID else { return nil }
         return store.item(for: selectedID)
     }
 
-    init(compositionRoot: MacCompositionRoot) {
-        let engine = compositionRoot.engine
-        let store = VaultStore(engine: engine)
+    // MARK: - Bootstrap & Termination
 
-        self.compositionRoot = compositionRoot
-        self.engine = engine
-        self.store = store
-        self.generatorModel = GeneratorViewModel(engine: engine)
-        self.timeoutCoordinator = SessionTimeoutCoordinator(
-            store: store,
-            systemIdleSeconds: { MacSystemActivityAdapter.systemIdleSeconds() }
-        )
-        self.activityAdapter = MacSystemActivityAdapter(coordinator: self.timeoutCoordinator)
+    func bootstrapIfNeeded(appDelegate: OpenVaultAppDelegate) async {
+        guard store == nil, !isBootstrapping else { return }
+        isBootstrapping = true
+        defer { isBootstrapping = false }
+
+        do {
+            let sshSocketPath = OpenVaultConstants.defaultSSHAgentSocketPath()
+            let device = DeviceMetadata(
+                type: DeviceMetadata.DeviceType.macOSDesktop,
+                identifier: OpenVaultConstants.persistentDeviceIdentifier(key: Self.deviceIdentifierKey),
+                name: Host.current().localizedName ?? "OpenVault macOS"
+            )
+            let result = try HostContainerBootstrap.bootstrap(
+                device: device,
+                appGroupID: OpenVaultConstants.configuredAppGroupID,
+                failWhenConfiguredAppGroupUnavailable: true
+            )
+            let sshServer = SSHAgentServer(
+                configuration: SSHAgentConfiguration(socketPath: sshSocketPath),
+                database: result.database,
+                engine: result.engine
+            )
+            await result.engine.setSSHAgentManager(sshServer)
+            await result.engine.restoreSSHAgentIfPersisted()
+
+            let store = VaultStore(engine: result.engine)
+            let timeout = SessionTimeoutCoordinator(
+                store: store,
+                systemIdleSeconds: { MacSystemActivityAdapter.systemIdleSeconds() }
+            )
+            let activity = MacSystemActivityAdapter(coordinator: timeout)
+
+            self.database = result.database
+            self.engine = result.engine
+            self.store = store
+            self.timeoutCoordinator = timeout
+            self.activityAdapter = activity
+            self.bootstrapError = nil
+
+            appDelegate.activityAdapter = activity
+            appDelegate.globalHotKeyManager = globalHotKeyManager
+            appDelegate.onShutdownForTermination = { [weak self] in
+                await self?.shutdownForTermination()
+            }
+
+            activity.start()
+            await store.bootstrap()
+            await handlePhaseChanged()
+            Self.logger.notice("OpenVault macOS composition root initialized.")
+        } catch {
+            Self.logger.error("OpenVault macOS bootstrap failed: \(error.localizedDescription, privacy: .public)")
+            self.bootstrapError = error.localizedDescription
+        }
     }
 
-    func startIfNeeded(appDelegate: OpenVaultAppDelegate) async {
-        appDelegate.activityAdapter = activityAdapter
-        appDelegate.globalHotKeyManager = globalHotKeyManager
-        appDelegate.compositionRoot = compositionRoot
-
-        guard !hasStarted else { return }
-        hasStarted = true
-
-        activityAdapter.start()
-        await store.bootstrap()
-        await handlePhaseChanged()
+    func shutdownForTermination() async {
+        await engine?.stopSSHAgentForTeardown()
+        await engine?.lock()
+        await database?.closeConnection()
     }
+
+    // MARK: - State Reconciliation & Lifecycle
 
     func reconcileSidebarSelectionAfterVaultReload() {
+        guard let store else { return }
         if case .folder(let folderID) = sidebarSelection,
            !store.folders.contains(where: { $0.id == folderID }) {
             sidebarSelection = .allItems
@@ -108,11 +173,12 @@ final class MacAppState {
     }
 
     func syncGlobalHotKeyRegistration() {
+        guard let store else { return }
         if store.isUnlocked && store.policy.globalLockHotKeyEnabled {
             if !globalHotKeyManager.isRegistered {
                 globalHotKeyManager.registerLockVaultHotKey { [weak self] in
-                    guard let self, self.store.isUnlocked else { return }
-                    Task { await self.store.lock() }
+                    guard let self, let store = self.store, store.isUnlocked else { return }
+                    Task { await store.lock() }
                 }
             }
         } else {
@@ -125,69 +191,33 @@ final class MacAppState {
         VaultClipboard.shared.clearIfOwned()
         globalHotKeyManager.unregister()
 
-        activeEditModel?.clear()
-        activeEditModel = nil
+        editSheetToken?.viewModel.clear()
+        editSheetToken = nil
+        searchQuery = ""
         isSearchPresented = false
-        generatorModel.clear()
     }
 
     func handlePhaseChanged() async {
+        guard let store else { return }
         syncGlobalHotKeyRegistration()
         switch store.phase {
         case .unlocked(let account):
-            await applySidebarSelection(sidebarSelection ?? .allItems)
             if account.lastSyncDate == nil {
                 _ = await store.sync(forceFullSync: false)
             }
-
         case .locked:
             globalHotKeyManager.unregister()
-
         case .signedOut:
             sidebarSelection = .allItems
+            searchQuery = ""
             globalHotKeyManager.unregister()
-        }
-    }
-
-    func applySidebarSelection(_ destination: MacSidebarDestination) async {
-        store.typeFilter = nil
-        store.folderFilter = .all
-        store.favoritesOnly = false
-
-        switch destination {
-        case .allItems:
-            store.scope = .active
-        case .favorites:
-            store.scope = .active
-            store.favoritesOnly = true
-        case .type(let cipherType):
-            store.scope = .active
-            store.typeFilter = cipherType
-        case .folder(let folderID):
-            store.scope = .active
-            store.folderFilter = .folder(folderID)
-        case .unfiled:
-            store.scope = .active
-            store.folderFilter = .unfiled
-        case .archive:
-            store.scope = .archived
-        case .trash:
-            store.scope = .trashed
-        case .codes:
-            store.clearSelection()
-        case .generator:
-            store.clearSelection()
-            await generatorModel.loadHistory()
-        case .sync:
-            store.clearSelection()
-            await store.refreshSyncStatus()
         }
     }
 
     // MARK: - Workspace Actions
 
     func beginCreatingNewItem() {
-        guard store.isUnlocked else { return }
+        guard let store, store.isUnlocked else { return }
         var type: CipherType = .login
         var folderID: String?
         var favorite = false
@@ -197,24 +227,25 @@ final class MacAppState {
         case .favorites: favorite = true
         default: break
         }
-        activeEditModel?.clear()
-        activeEditModel = ItemEditViewModel(store: store, type: type, folderID: folderID, favorite: favorite)
+        editSheetToken?.viewModel.clear()
+        editSheetToken = EditSheetToken(viewModel: ItemEditViewModel(store: store, type: type, folderID: folderID, favorite: favorite))
     }
 
     func beginEditing(cipher: PlaintextCipher, repromptPassword: String? = nil) {
-        activeEditModel?.clear()
-        activeEditModel = ItemEditViewModel(store: store, existing: cipher, repromptPassword: repromptPassword)
+        guard let store else { return }
+        editSheetToken?.viewModel.clear()
+        editSheetToken = EditSheetToken(viewModel: ItemEditViewModel(store: store, existing: cipher, repromptPassword: repromptPassword))
     }
 
     func beginEditingItem(_ item: VaultItemIndex) {
-        guard !item.isTrashed else { return }
+        guard let store, let engine, !item.isTrashed else { return }
         store.selectedCipherID = item.id
         store.runWithRepromptIfNeeded(
             reprompt: item.reprompt,
-            reason: String(localized: "Confirm your master password to edit this protected item.", bundle: .main)
+            reason: String(localized: "Confirm your master password to edit this protected item.", bundle: .vaultUI)
         ) { [weak self] password in
             guard let self else { return }
-            let detail = try await self.engine.cipherDetail(id: item.id, repromptPassword: password)
+            let detail = try await engine.cipherDetail(id: item.id, repromptPassword: password)
             self.beginEditing(cipher: detail, repromptPassword: password)
         }
     }
@@ -223,24 +254,19 @@ final class MacAppState {
         if sidebarSelection == .archive || sidebarSelection == .favorites {
             sidebarSelection = .allItems
         }
-        store.selectedCipherID = cipherID
-    }
-
-    func dismissEditSheet() {
-        activeEditModel?.clear()
-        activeEditModel = nil
+        store?.selectedCipherID = cipherID
     }
 
     func navigateToCipher(id cipherID: String) {
-        guard store.isUnlocked else { return }
+        guard let store, store.isUnlocked else { return }
         isSearchPresented = false
+        searchQuery = ""
         sidebarSelection = .allItems
-        store.resetFilters()
         store.selectedCipherID = cipherID
     }
 
     func focusSearch() {
-        guard store.isUnlocked else { return }
+        guard store?.isUnlocked == true else { return }
         if sidebarSelection?.isWorkspaceOnly == true {
             sidebarSelection = .allItems
             Task { @MainActor [weak self] in
@@ -254,15 +280,16 @@ final class MacAppState {
 
     @discardableResult
     func generateAndCopyPassword(showToast: Bool) -> Bool {
-        guard store.isUnlocked,
+        guard let store, let engine, store.isUnlocked,
               let generated = try? PasswordGenerator.generate(options: PasswordOptions(length: 20)) else {
             return false
         }
-        if showToast {
-            store.copyPlaintext(generated, label: String(localized: "Password", bundle: .main), isSensitive: true)
-        } else {
-            VaultClipboard.shared.copySecret(generated, lifetime: clipboardLifetime)
-        }
+        store.copyPlaintext(
+            generated,
+            label: String(localized: "Password", bundle: .vaultUI),
+            isSensitive: true,
+            showToast: showToast
+        )
         Task { _ = try? await engine.recordGeneratedPassword(generated) }
         return true
     }

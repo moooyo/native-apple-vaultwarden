@@ -1,6 +1,6 @@
 import Foundation
 
-/// A CBOR value supporting RFC 8949 core deterministic encoding and decoding
+/// A CBOR value supporting RFC 8949 core deterministic encoding
 /// for WebAuthn / COSE types (integers, byte/text strings, arrays, maps, and booleans).
 public enum CBOR: Sendable, Equatable, Hashable {
     /// Major type 0: unsigned integer (`0 ... 2^64 - 1`).
@@ -31,67 +31,6 @@ public enum CBOR: Sendable, Equatable, Hashable {
             return .unsigned(UInt64(value))
         }
         return .negative(UInt64(bitPattern: ~value))
-    }
-
-    // MARK: - Convenience Accessors
-
-    /// Returns the integer value if this item fits in a signed `Int`.
-    public var intValue: Int? {
-        switch self {
-        case .unsigned(let value):
-            return Int(exactly: value)
-        case .negative(let value):
-            guard let signed = Int(exactly: value) else { return nil }
-            return ~signed
-        default:
-            return nil
-        }
-    }
-
-    /// Returns the unsigned 64-bit integer value if this item is `.unsigned`.
-    public var uint64Value: UInt64? {
-        guard case .unsigned(let value) = self else { return nil }
-        return value
-    }
-
-    /// Returns the byte string payload if this item is `.bytes`.
-    public var bytesValue: Data? {
-        guard case .bytes(let data) = self else { return nil }
-        return data
-    }
-
-    /// Returns the boolean value if this item is `.bool`.
-    public var boolValue: Bool? {
-        guard case .bool(let value) = self else { return nil }
-        return value
-    }
-
-    /// Returns the elements if this item is `.array`.
-    public var arrayValue: [CBOR]? {
-        guard case .array(let elements) = self else { return nil }
-        return elements
-    }
-
-    /// Returns the dictionary if this item is `.map`.
-    public var mapValue: [CBOR: CBOR]? {
-        guard case .map(let entries) = self else { return nil }
-        return entries
-    }
-
-    /// Looks up a key if this item is `.map`.
-    public subscript(_ key: CBOR) -> CBOR? {
-        guard case .map(let entries) = self else { return nil }
-        return entries[key]
-    }
-
-    /// Looks up a UTF-8 text key if this item is `.map`.
-    public subscript(_ key: String) -> CBOR? {
-        self[.text(key)]
-    }
-
-    /// Looks up an integer key if this item is `.map`.
-    public subscript(_ key: Int) -> CBOR? {
-        self[.int(key)]
     }
 
     // MARK: - Deterministic Encoding (RFC 8949 Section 4.2.1)

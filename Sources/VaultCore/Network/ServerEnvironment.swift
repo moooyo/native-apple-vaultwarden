@@ -61,10 +61,6 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
         !value.unicodeScalars.contains { $0 == "\r" || $0 == "\n" || $0.value == 0x00 }
     }
 
-    public static func applyCustomHeaders(_ headers: [String: String], to request: inout URLRequest) {
-        applySanitizedCustomHeaders(sanitizeCustomHeaders(headers), to: &request)
-    }
-
     static func applySanitizedCustomHeaders(_ headers: [String: String], to request: inout URLRequest) {
         for (name, value) in headers where request.value(forHTTPHeaderField: name) == nil {
             request.setValue(value, forHTTPHeaderField: name)

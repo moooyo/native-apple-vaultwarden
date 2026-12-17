@@ -7,56 +7,58 @@ import VaultUI
 
 struct MacVaultListColumnView: View {
     let appState: MacAppState
+    @Bindable var store: VaultStore
     let account: AccountInfo
 
     var body: some View {
-        @Bindable var store = appState.store
-        let displayed = store.filteredItems()
+        let displayed = store.items(matching: appState.currentQuery)
         let showHiddenSubtitles = appState.sidebarSelection == .trash || appState.sidebarSelection == .archive
 
-        return List(selection: $store.selectedCipherIDs) {
+        List(selection: $store.selectedCipherIDs) {
             ForEach(displayed) { item in
-                listRowView(item: item, store: store, showHiddenSubtitles: showHiddenSubtitles)
+                listRowView(item: item, showHiddenSubtitles: showHiddenSubtitles)
             }
         }
         .listStyle(.inset)
-        .overlay { listEmptyOverlay(store: store, displayedCount: displayed.count) }
+        .overlay { listEmptyOverlay(displayedCount: displayed.count) }
         .navigationTitle(listColumnTitle)
         .toolbar {
             if appState.sidebarSelection == .trash {
                 ToolbarItemGroup(placement: .primaryAction) {
-                    Text("\(displayed.count) items")
-                        .font(.system(size: 12))
+                    Text("\(displayed.count) items", bundle: .vaultUI)
+                        .font(VaultTokens.Typography.caption)
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 4)
 
                     Button(role: .destructive) {
                         store.activeDialog = .emptyTrash(count: store.trashedCount)
                     } label: {
-                        Text("Empty Trash…")
+                        Text("Empty Trash…", bundle: .vaultUI)
                             .foregroundStyle(displayed.isEmpty ? Color.secondary : VaultTokens.Colors.weak)
                     }
                     .tint(VaultTokens.Colors.weak)
                     .disabled(displayed.isEmpty)
-                    .help("Empty Trash")
+                    .help(Text("Empty Trash", bundle: .vaultUI))
                 }
             } else {
                 ToolbarItemGroup(placement: .primaryAction) {
                     Menu {
-                        Picker("Sort By", selection: $store.sortOrder) {
+                        Picker(selection: $store.sortOrder) {
                             ForEach(VaultSortOrder.allCases) { order in
-                                Text(order.displayTitleKey).tag(order)
+                                Text(order.titleKey, bundle: .vaultUI).tag(order)
                             }
+                        } label: {
+                            Text("Sort By", bundle: .vaultUI)
                         }
                     } label: {
-                        Label("Sort", systemImage: "arrow.up.arrow.down")
+                        Label { Text("Sort", bundle: .vaultUI) } icon: { Image(systemName: "arrow.up.arrow.down") }
                     }
-                    .help("Sort Items")
+                    .help(Text("Sort Items", bundle: .vaultUI))
 
                     Button { appState.beginCreatingNewItem() } label: {
-                        Label("New Item", systemImage: "plus")
+                        Label { Text("New Item", bundle: .vaultUI) } icon: { Image(systemName: "plus") }
                     }
-                    .help("New Item (⌘N)")
+                    .help(Text("New Item (⌘N)", bundle: .vaultUI))
                 }
             }
         }
@@ -65,7 +67,6 @@ struct MacVaultListColumnView: View {
     @ViewBuilder
     private func listRowView(
         item: VaultItemIndex,
-        store: VaultStore,
         showHiddenSubtitles: Bool
     ) -> some View {
         let subtitle = showHiddenSubtitles ? item.hiddenSubtitle(folderNamesByID: store.folderNamesByID) : nil
@@ -86,12 +87,16 @@ struct MacVaultListColumnView: View {
     }
 
     @ViewBuilder
-    private func listEmptyOverlay(store: VaultStore, displayedCount: Int) -> some View {
+    private func listEmptyOverlay(displayedCount: Int) -> some View {
         if store.isSyncing && displayedCount == 0 {
-            ProgressView("Syncing vault…")
+            ProgressView { Text("Syncing vault…", bundle: .vaultUI) }
         } else if displayedCount == 0 {
-            let empty = emptyStateContent(isSearching: !store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            ContentUnavailableView(empty.title, systemImage: empty.symbol, description: Text(empty.description))
+            let empty = emptyStateContent(isSearching: !appState.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            ContentUnavailableView {
+                Label { Text(empty.title, bundle: .vaultUI) } icon: { Image(systemName: empty.symbol) }
+            } description: {
+                Text(empty.description, bundle: .vaultUI)
+            }
         }
     }
 
@@ -111,30 +116,30 @@ struct MacVaultListColumnView: View {
     private var listColumnTitle: Text {
         switch appState.sidebarSelection {
         case .folder(let folderID):
-            Text(appState.store.folderNamesByID[folderID] ?? "Folder")
+            if let name = store.folderNamesByID[folderID] { Text(verbatim: name) }
+            else { Text("Folder", bundle: .vaultUI) }
         case .some(let destination):
-            destination.isWorkspaceOnly ? Text("Vault") : Text(destination.title)
+            destination.isWorkspaceOnly ? Text("Vault", bundle: .vaultUI) : Text(destination.title, bundle: .vaultUI)
         case .none:
-            Text("All Items")
+            Text("All Items", bundle: .vaultUI)
         }
     }
 
     @ViewBuilder
     private func bulkContextMenu(ids: Set<String>) -> some View {
-        let store = appState.store
         let count = ids.count
         let busy = store.isMutating
         if appState.sidebarSelection == .trash {
-            Button("Restore \(count) Items") { Task { await store.bulkRestore(ids: ids) } }
+            Button { Task { await store.bulkRestore(ids: ids) } } label: { Text("Restore \(count) Items", bundle: .vaultUI) }
                 .disabled(busy)
-            Button("Delete \(count) Items Permanently…", role: .destructive) {
+            Button(role: .destructive) {
                 let items = ids.compactMap { store.item(for: $0) }
                 if !items.isEmpty { store.activeDialog = .bulkPermanentDelete(items) }
-            }
+            } label: { Text("Delete \(count) Items Permanently…", bundle: .vaultUI) }
             .disabled(busy)
         } else {
-            Menu("Move \(count) Items to Folder") {
-                Button("Unfiled") { Task { await store.bulkMove(ids: ids, toFolderID: nil) } }
+            Menu {
+                Button { Task { await store.bulkMove(ids: ids, toFolderID: nil) } } label: { Text("Unfiled", bundle: .vaultUI) }
                     .disabled(busy)
                 if !store.folders.isEmpty {
                     Divider()
@@ -143,67 +148,66 @@ struct MacVaultListColumnView: View {
                             .disabled(busy)
                     }
                 }
-            }
+            } label: { Text("Move \(count) Items to Folder", bundle: .vaultUI) }
             .disabled(busy)
 
             if appState.sidebarSelection == .archive {
-                Button("Unarchive \(count) Items") { Task { await store.bulkArchive(ids: ids, archived: false) } }
+                Button { Task { await store.bulkArchive(ids: ids, archived: false) } } label: { Text("Unarchive \(count) Items", bundle: .vaultUI) }
                     .disabled(busy)
             } else {
-                Button("Archive \(count) Items") { Task { await store.bulkArchive(ids: ids, archived: true) } }
+                Button { Task { await store.bulkArchive(ids: ids, archived: true) } } label: { Text("Archive \(count) Items", bundle: .vaultUI) }
                     .disabled(busy)
             }
 
             Divider()
 
-            Button("Move \(count) Items to Trash", role: .destructive) { Task { await store.bulkTrash(ids: ids) } }
+            Button(role: .destructive) { Task { await store.bulkTrash(ids: ids) } } label: { Text("Move \(count) Items to Trash", bundle: .vaultUI) }
                 .disabled(busy)
         }
     }
 
     @ViewBuilder
     private func rowContextMenu(for item: VaultItemIndex) -> some View {
-        let store = appState.store
         if item.isTrashed {
-            Button("Restore") { Task { await store.restore(id: item.id) } }
-            Button("Delete Permanently…", role: .destructive) {
+            Button { Task { await store.restore(id: item.id) } } label: { Text("Restore", bundle: .vaultUI) }
+            Button(role: .destructive) {
                 store.activeDialog = .permanentDelete(item)
-            }
+            } label: { Text("Delete Permanently…", bundle: .vaultUI) }
         } else {
             if item.type == .login, let username = item.subtitle, !username.isEmpty {
-                Button("Copy Username") {
+                Button {
                     store.copyPlaintext(
                         username,
-                        label: String(localized: "Username", bundle: .main),
+                        label: String(localized: "Username", bundle: .vaultUI),
                         cipherID: item.id,
                         isSensitive: false
                     )
-                }
+                } label: { Text("Copy Username", bundle: .vaultUI) }
             }
             if item.type == .login {
-                Button("Copy Password") { store.copyPassword(for: item) }
+                Button { store.copyPassword(for: item) } label: { Text("Copy Password", bundle: .vaultUI) }
             }
             if item.hasValidTOTP {
-                Button("Copy Verification Code") { store.copyTOTP(for: item) }
+                Button { store.copyTOTP(for: item) } label: { Text("Copy Verification Code", bundle: .vaultUI) }
             }
 
             Divider()
 
-            Button("Edit…") { appState.beginEditingItem(item) }
-            Button(item.favorite ? "Unpin" : "Pin") { Task { await store.toggleFavorite(id: item.id) } }
-            Button("Clone Item") {
+            Button { appState.beginEditingItem(item) } label: { Text("Edit…", bundle: .vaultUI) }
+            Button { Task { await store.toggleFavorite(id: item.id) } } label: { Text(item.favorite ? "Unpin" : "Pin", bundle: .vaultUI) }
+            Button {
                 store.clone(item: item) { clonedID in appState.selectClonedItem(clonedID) }
-            }
+            } label: { Text("Clone Item", bundle: .vaultUI) }
 
             Divider()
 
-            Button("Move to Trash", role: .destructive) { store.softDelete(item: item) }
-            Button(item.isArchived ? "Unarchive" : "Archive") {
+            Button(role: .destructive) { store.softDelete(item: item) } label: { Text("Move to Trash", bundle: .vaultUI) }
+            Button {
                 Task {
                     if item.isArchived { await store.unarchive(id: item.id) }
                     else { await store.archive(id: item.id) }
                 }
-            }
+            } label: { Text(item.isArchived ? "Unarchive" : "Archive", bundle: .vaultUI) }
         }
     }
 }
@@ -212,11 +216,10 @@ struct MacVaultListColumnView: View {
 
 struct MacVaultDetailColumnView: View {
     let appState: MacAppState
+    let store: VaultStore
     let account: AccountInfo
 
     var body: some View {
-        let store = appState.store
-
         switch appState.sidebarSelection {
         case .codes:
             CodesScreen(
@@ -224,18 +227,16 @@ struct MacVaultDetailColumnView: View {
                 onAddCodeLogin: { appState.beginCreatingNewItem() }
             )
         case .generator:
-            GeneratorScreen(viewModel: appState.generatorModel, clipboardLifetime: appState.clipboardLifetime)
+            GeneratorScreen(store: store)
         case .sync:
             SyncStatusScreen(store: store)
         default:
             if store.selectedCipherIDs.count > 1 {
-                MacBulkSelectionDetailView(appState: appState, selectedIDs: store.selectedCipherIDs)
+                MacBulkSelectionDetailView(appState: appState, store: store, selectedIDs: store.selectedCipherIDs)
             } else if let selectedID = store.selectedCipherID {
                 ItemDetailScreen(
                     store: store,
                     cipherID: selectedID,
-                    reloadToken: appState.detailReloadToken,
-                    editCommandTrigger: appState.editCommandTrigger,
                     infoCommandTrigger: appState.infoCommandTrigger,
                     onEdit: { cipher, repromptPassword in
                         appState.beginEditing(cipher: cipher, repromptPassword: repromptPassword)
@@ -245,11 +246,11 @@ struct MacVaultDetailColumnView: View {
                     }
                 )
             } else {
-                ContentUnavailableView(
-                    "Select an Item",
-                    systemImage: "key.viewfinder",
-                    description: Text("Choose an item from the list to inspect details or copy credentials.")
-                )
+                ContentUnavailableView {
+                    Label { Text("Select an Item", bundle: .vaultUI) } icon: { Image(systemName: "key.viewfinder") }
+                } description: {
+                    Text("Choose an item from the list to inspect details or copy credentials.", bundle: .vaultUI)
+                }
             }
         }
     }
@@ -257,32 +258,33 @@ struct MacVaultDetailColumnView: View {
 
 private struct MacBulkSelectionDetailView: View {
     let appState: MacAppState
+    let store: VaultStore
     let selectedIDs: Set<String>
 
     private var isTrashScope: Bool { appState.sidebarSelection == .trash }
     private var isArchiveScope: Bool { appState.sidebarSelection == .archive }
 
     var body: some View {
-        let store = appState.store
         VStack(spacing: VaultTokens.Spacing.lg) {
             Image(systemName: "checklist")
                 .font(.system(size: 40))
                 .foregroundStyle(Color.accentColor)
 
             VStack(spacing: VaultTokens.Spacing.xs) {
-                Text("\(selectedIDs.count) Items Selected").font(VaultTokens.Typography.title)
-                Text("Apply a bulk action to all selected vault items.")
+                Text("\(selectedIDs.count) Items Selected", bundle: .vaultUI).font(VaultTokens.Typography.title)
+                Text("Apply a bulk action to all selected vault items.", bundle: .vaultUI)
                     .font(VaultTokens.Typography.subheadline)
                     .foregroundStyle(.secondary)
             }
 
             if store.isMutating {
-                ProgressView("Applying bulk action…")
+                ProgressView { Text("Applying bulk action…", bundle: .vaultUI) }
             } else {
                 VStack(spacing: VaultTokens.Spacing.sm) {
                     if isTrashScope {
                         Button { Task { await store.bulkRestore(ids: selectedIDs) } } label: {
-                            Label("Restore Selected Items", systemImage: "arrow.uturn.backward").frame(maxWidth: 260)
+                            Label { Text("Restore Selected Items", bundle: .vaultUI) } icon: { Image(systemName: "arrow.uturn.backward") }
+                                .frame(maxWidth: 260)
                         }
                         .buttonStyle(.borderedProminent)
 
@@ -290,12 +292,13 @@ private struct MacBulkSelectionDetailView: View {
                             let items = selectedIDs.compactMap { store.item(for: $0) }
                             if !items.isEmpty { store.activeDialog = .bulkPermanentDelete(items) }
                         } label: {
-                            Label("Delete Permanently…", systemImage: "trash.slash").frame(maxWidth: 260)
+                            Label { Text("Delete Permanently…", bundle: .vaultUI) } icon: { Image(systemName: "trash.slash") }
+                                .frame(maxWidth: 260)
                         }
                         .buttonStyle(.bordered)
                     } else {
                         Menu {
-                            Button("Unfiled") { Task { await store.bulkMove(ids: selectedIDs, toFolderID: nil) } }
+                            Button { Task { await store.bulkMove(ids: selectedIDs, toFolderID: nil) } } label: { Text("Unfiled", bundle: .vaultUI) }
                             if !store.folders.isEmpty {
                                 Divider()
                                 ForEach(store.folders) { folder in
@@ -303,14 +306,15 @@ private struct MacBulkSelectionDetailView: View {
                                 }
                             }
                         } label: {
-                            Label("Move to Folder…", systemImage: "folder").frame(maxWidth: 260)
+                            Label { Text("Move to Folder…", bundle: .vaultUI) } icon: { Image(systemName: "folder") }
+                                .frame(maxWidth: 260)
                         }
                         .buttonStyle(.borderedProminent)
 
                         Button {
                             Task { await store.bulkArchive(ids: selectedIDs, archived: !isArchiveScope) }
                         } label: {
-                            Label(isArchiveScope ? "Unarchive Selected" : "Archive Selected", systemImage: "archivebox")
+                            Label { Text(isArchiveScope ? "Unarchive Selected" : "Archive Selected", bundle: .vaultUI) } icon: { Image(systemName: "archivebox") }
                                 .frame(maxWidth: 260)
                         }
                         .buttonStyle(.bordered)
@@ -318,12 +322,13 @@ private struct MacBulkSelectionDetailView: View {
                         Button(role: .destructive) {
                             Task { await store.bulkTrash(ids: selectedIDs) }
                         } label: {
-                            Label("Move to Trash", systemImage: "trash").frame(maxWidth: 260)
+                            Label { Text("Move to Trash", bundle: .vaultUI) } icon: { Image(systemName: "trash") }
+                                .frame(maxWidth: 260)
                         }
                         .buttonStyle(.bordered)
                     }
 
-                    Button("Clear Selection") { store.clearSelection() }
+                    Button { store.clearSelection() } label: { Text("Clear Selection", bundle: .vaultUI) }
                         .buttonStyle(.plain)
                         .foregroundStyle(.secondary)
                         .padding(.top, VaultTokens.Spacing.xs)
@@ -333,9 +338,4 @@ private struct MacBulkSelectionDetailView: View {
         .padding(VaultTokens.Spacing.xl)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
-}
-
-struct EditSheetToken: Identifiable {
-    var id: ObjectIdentifier { ObjectIdentifier(viewModel) }
-    let viewModel: ItemEditViewModel
 }

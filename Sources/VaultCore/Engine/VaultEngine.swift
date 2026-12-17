@@ -2,9 +2,16 @@ import CryptoKit
 import Foundation
 import VaultBase
 
-/// Single-entry serialized personal vault engine.
+/// Unified single-entry serialized personal vault engine serving both host apps (`.app`)
+/// and the memory-constrained AutoFill extension (`.autoFill`).
 public actor VaultEngine {
+    public enum Mode: Sendable, Equatable {
+        case app
+        case autoFill
+    }
+
     public struct Configuration: Sendable {
+        public var mode: Mode
         public var device: DeviceMetadata
         public var allowLoopbackHTTPPort: Int?
         public var urlSessionConfiguration: URLSessionConfiguration?
@@ -12,6 +19,7 @@ public actor VaultEngine {
         public var enableAutomaticBackgroundSync: Bool
 
         public init(
+            mode: Mode = .app,
             device: DeviceMetadata = DeviceMetadata(
                 type: DeviceMetadata.DeviceType.macOSDesktop,
                 identifier: UUID().uuidString.lowercased(),
@@ -22,11 +30,12 @@ public actor VaultEngine {
             maximumAttachmentBytes: Int = 100 * 1024 * 1024,
             enableAutomaticBackgroundSync: Bool = true
         ) {
+            self.mode = mode
             self.device = device
             self.allowLoopbackHTTPPort = allowLoopbackHTTPPort
             self.urlSessionConfiguration = urlSessionConfiguration
             self.maximumAttachmentBytes = maximumAttachmentBytes
-            self.enableAutomaticBackgroundSync = enableAutomaticBackgroundSync
+            self.enableAutomaticBackgroundSync = (mode == .app) ? enableAutomaticBackgroundSync : false
         }
     }
 
@@ -44,6 +53,12 @@ public actor VaultEngine {
     var cachedItemsByID: [String: VaultItemIndex] = [:]
     var cachedFolders: [FolderSummary] = []
     var projectionRevision: UInt64 = 0
+    var lastLoadedDBRevision: UInt64 = 0
+
+    // Lazy AutoFill state (used strictly in `.autoFill` mode or AutoFill calls)
+    var cachedAutoFillLoginItems: [VaultItemIndex]?
+    var equivalentMatcher = EquivalentDomainMatcher()
+    var recentUseCache: [String: Date] = [:]
 
     var cachedAPIClient: BitwardenAPIClient?
     var pendingInitialGrant: AccessGrant?
@@ -53,7 +68,7 @@ public actor VaultEngine {
     var periodicSyncTask: Task<Void, Never>?
 
     private var barrierBusy = false
-    private var barrierWaiters: [CheckedContinuation<Void, Never>] = []
+    private var barrierWaiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
     private var eventContinuations: [UUID: AsyncStream<VaultEvent>.Continuation] = [:]
 
     public init(
@@ -74,6 +89,10 @@ public actor VaultEngine {
         periodicSyncTask?.cancel()
         unlockedUserKey?.erase()
         cachedAPIClient?.invalidateAndCancel()
+        for waiter in barrierWaiters {
+            waiter.continuation.resume(throwing: CancellationError())
+        }
+        barrierWaiters.removeAll()
         for cont in eventContinuations.values { cont.finish() }
     }
 
@@ -101,18 +120,40 @@ public actor VaultEngine {
         for cont in eventContinuations.values { cont.yield(event) }
     }
 
-    // MARK: - Serial Barrier
+    // MARK: - Cancellation-Aware Serial Barrier
+
+    private func cancelBarrierWaiter(id: UUID) {
+        if let idx = barrierWaiters.firstIndex(where: { $0.id == id }) {
+            let waiter = barrierWaiters.remove(at: idx)
+            waiter.continuation.resume(throwing: CancellationError())
+        }
+    }
 
     func withSerialBarrier<T: Sendable>(_ operation: () async throws -> T) async throws -> T {
+        try Task.checkCancellation()
         if barrierBusy {
-            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                barrierWaiters.append(cont)
+            let waiterID = UUID()
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                    if Task.isCancelled {
+                        cont.resume(throwing: CancellationError())
+                    } else if !barrierBusy {
+                        barrierBusy = true
+                        cont.resume()
+                    } else {
+                        barrierWaiters.append((id: waiterID, continuation: cont))
+                    }
+                }
+            } onCancel: {
+                Task { await self.cancelBarrierWaiter(id: waiterID) }
             }
+        } else {
+            barrierBusy = true
         }
-        barrierBusy = true
         defer {
             if !barrierWaiters.isEmpty {
-                barrierWaiters.removeFirst().resume()
+                let next = barrierWaiters.removeFirst()
+                next.continuation.resume()
             } else {
                 barrierBusy = false
             }
@@ -150,7 +191,7 @@ public actor VaultEngine {
         update(&current)
         try await database.savePolicy(current)
         emit(.policyChanged(current))
-        if isUnlocked {
+        if isUnlocked && configuration.mode == .app {
             restartBackgroundSyncLoopIfEnabled(policy: current)
         }
         return current
@@ -193,6 +234,7 @@ public actor VaultEngine {
 
     public func stopSSHAgentForTeardown() async {
         await sshAgentManager.stopForTeardown()
+        sshAgentManager = NoopSSHAgentManager()
     }
 
     public func pauseBackgroundWork() {
@@ -201,8 +243,32 @@ public actor VaultEngine {
     }
 
     public func resumeBackgroundWork() async {
-        guard isUnlocked else { return }
+        guard isUnlocked, configuration.mode == .app else { return }
+        await reloadFromDatabaseIfStale()
         restartBackgroundSyncLoopIfEnabled(policy: await policy())
+    }
+
+    /// Detects cross-process SQLite writes (e.g., passwords or passkeys saved in AutoFill)
+    /// and rebuilds in-memory projections only when the shared database revision has advanced.
+    @discardableResult
+    public func reloadFromDatabaseIfStale() async -> Bool {
+        guard configuration.mode == .app,
+              let (_, userKey, expectedEpoch) = try? requireUnlocked() else {
+            return false
+        }
+        guard let currentRev = try? await database.localMutationRevision(),
+              currentRev != lastLoadedDBRevision else {
+            return false
+        }
+        do {
+            try await rebuildInMemoryProjections(userKey: userKey, expectedEpoch: expectedEpoch)
+            emit(.vaultChanged)
+            await publishCredentialIdentities()
+            await sshAgentManager.refreshPublicIdentities()
+            return true
+        } catch {
+            return false
+        }
     }
 
     // MARK: - Internal Helpers
@@ -255,14 +321,11 @@ public actor VaultEngine {
         cachedAPIClient = nil
     }
 
-    func rebuildInMemoryProjections(userKey: SymmetricCryptoKey, expectedEpoch: UInt64) async throws {
-        let ciphers = try await database.allCiphers()
-        let folders = try await database.allFolders()
-        try requireEpoch(expectedEpoch)
-
-        let items = try VaultCrypto.buildItemIndices(from: ciphers, using: userKey)
-        try requireEpoch(expectedEpoch)
-
+    func applyProjections(
+        items: [VaultItemIndex],
+        folders: [FolderResponse],
+        userKey: SymmetricCryptoKey
+    ) {
         var map: [String: VaultItemIndex] = Dictionary(minimumCapacity: items.count)
         var folderCounts: [String: Int] = [:]
         for item in items {
@@ -278,6 +341,19 @@ public actor VaultEngine {
         projectionRevision &+= 1
     }
 
+    func rebuildInMemoryProjections(userKey: SymmetricCryptoKey, expectedEpoch: UInt64) async throws {
+        let dbRev = (try? await database.localMutationRevision()) ?? 0
+        let ciphers = try await database.allCiphers()
+        let folders = try await database.allFolders()
+        try requireEpoch(expectedEpoch)
+
+        let items = try await VaultCrypto.buildItemIndicesOffloaded(from: ciphers, using: userKey)
+        try requireEpoch(expectedEpoch)
+
+        applyProjections(items: items, folders: folders, userKey: userKey)
+        lastLoadedDBRevision = dbRev
+    }
+
     func recalculateFolderCounts() {
         var counts: [String: Int] = [:]
         for item in cachedItemsByID.values where item.isActive {
@@ -289,6 +365,7 @@ public actor VaultEngine {
     }
 
     func publishCredentialIdentities() async {
+        guard configuration.mode == .app else { return }
         let local = (try? await database.loadLocalState()) ?? AccountLocalState()
         let identities = SystemCredentialIdentityPublisher.buildIdentities(
             items: Array(cachedItemsByID.values),
@@ -300,7 +377,7 @@ public actor VaultEngine {
     func restartBackgroundSyncLoopIfEnabled(policy: CorePolicySnapshot) {
         periodicSyncTask?.cancel()
         periodicSyncTask = nil
-        guard configuration.enableAutomaticBackgroundSync, isUnlocked else { return }
+        guard configuration.mode == .app, configuration.enableAutomaticBackgroundSync, isUnlocked else { return }
         let interval = max(30, policy.syncIntervalSeconds)
         periodicSyncTask = Task { [weak self] in
             while !Task.isCancelled {

@@ -552,9 +552,8 @@ struct AppConstantsAndSecurityTests {
         #expect(plaintext.type == .sshKey)
         #expect(plaintext.sshKey?.isComplete == true)
         #expect(plaintext.usesPerItemKey == true)
-        let encodedPlaintext = try BitwardenJSON.encoder().encode(plaintext)
-        let decodedPlaintext = try BitwardenJSON.decoder().decode(PlaintextCipher.self, from: encodedPlaintext)
-        #expect(decodedPlaintext == plaintext)
+        let mappedSsh = plaintext.sshKey?.mapFields { $0?.uppercased() }
+        #expect(mappedSsh?.keyFingerprint == "SHA256:ABC")
     }
 
     @Test("All CipherType sub-payloads (card, identity, secureNote, sshKey) decode and round-trip via CipherResponse")

@@ -31,7 +31,7 @@ public actor SSHAgentServer: SSHAgentManaging {
 
     public let configuration: SSHAgentConfiguration
     private let database: VaultDatabase
-    private let engine: VaultEngine
+    private weak var engine: VaultEngine?
     private let authorizeUnlockedOverride: (@Sendable (String) async -> Bool)?
 
     private var approvalPolicy: SSHApprovalPolicyPreference
@@ -40,10 +40,12 @@ public actor SSHAgentServer: SSHAgentManaging {
     private let ioQueue = DispatchQueue(label: "dev.moooyo.openvault.ssh-agent.io", attributes: .concurrent)
 
     private var listenFD: Int32 = -1
+    private var didBindSocket = false
     private var acceptSource: (any DispatchSourceRead)?
     private var connections: [Int32: Task<Void, Never>] = [:]
     private var approvals: [ApprovalKey: ContinuousClock.Instant?] = [:]
     private var promptInFlight = false
+    private var didIndexEmptyVault = false
 
     public var isRunning: Bool { listenFD >= 0 }
 
@@ -86,8 +88,9 @@ public actor SSHAgentServer: SSHAgentManaging {
         }
         do {
             try await start()
-            if await engine.isUnlocked {
-                _ = await Self.indexUnlockedIdentities(database: database, engine: engine)
+            if let engine, await engine.isUnlocked {
+                let indexed = await Self.indexUnlockedIdentities(database: database, engine: engine)
+                didIndexEmptyVault = indexed.isEmpty
             }
             lastErrorMessage = nil
             return await status(approvalPolicy: approvalPolicy)
@@ -104,6 +107,7 @@ public actor SSHAgentServer: SSHAgentManaging {
 
     public func clearApprovals() async {
         approvals.removeAll()
+        didIndexEmptyVault = false
     }
 
     public func stopForTeardown() async {
@@ -111,8 +115,10 @@ public actor SSHAgentServer: SSHAgentManaging {
     }
 
     public func refreshPublicIdentities() async {
-        guard await engine.isUnlocked else { return }
-        _ = await Self.indexUnlockedIdentities(database: database, engine: engine)
+        didIndexEmptyVault = false
+        guard let engine, await engine.isUnlocked else { return }
+        let indexed = await Self.indexUnlockedIdentities(database: database, engine: engine)
+        didIndexEmptyVault = indexed.isEmpty
     }
 
     // MARK: - Socket Lifecycle
@@ -121,6 +127,7 @@ public actor SSHAgentServer: SSHAgentManaging {
         guard listenFD < 0 else { return }
         let fd = try createListeningSocket(at: configuration.socketPath)
         listenFD = fd
+        didBindSocket = true
 
         let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: acceptQueue)
         source.setEventHandler { [weak self] in
@@ -163,6 +170,8 @@ public actor SSHAgentServer: SSHAgentManaging {
     }
 
     public func stop() async {
+        let shouldUnlink = didBindSocket
+        didBindSocket = false
         let source = acceptSource
         acceptSource = nil
         listenFD = -1
@@ -177,7 +186,10 @@ public actor SSHAgentServer: SSHAgentManaging {
         for task in active.values { await task.value }
 
         approvals.removeAll()
-        _ = Darwin.unlink(configuration.socketPath)
+        didIndexEmptyVault = false
+        if shouldUnlink {
+            _ = Darwin.unlink(configuration.socketPath)
+        }
     }
 
     // MARK: - Public Identity Indexing (Never Decrypts Private Keys)
@@ -208,7 +220,10 @@ public actor SSHAgentServer: SSHAgentManaging {
         }
         indexed.sort { $0.itemName.localizedCaseInsensitiveCompare($1.itemName) == .orderedAscending }
         let snapshot = indexed
-        _ = try? await database.mutateLocalState { $0.sshPublicIdentities = snapshot }
+        let current = (try? await database.loadLocalState().sshPublicIdentities) ?? []
+        if current != snapshot {
+            _ = try? await database.mutateLocalState { $0.sshPublicIdentities = snapshot }
+        }
         return snapshot
     }
 
@@ -221,9 +236,11 @@ public actor SSHAgentServer: SSHAgentManaging {
 
     private func loadIdentities() async -> [SSHPublicIdentityRecord] {
         let cached = (try? await database.loadLocalState().sshPublicIdentities) ?? []
-        if !cached.isEmpty { return cached }
-        guard await engine.isUnlocked else { return cached }
-        return await Self.indexUnlockedIdentities(database: database, engine: engine)
+        if !cached.isEmpty || didIndexEmptyVault { return cached }
+        guard let engine, await engine.isUnlocked else { return cached }
+        let indexed = await Self.indexUnlockedIdentities(database: database, engine: engine)
+        didIndexEmptyVault = indexed.isEmpty
+        return indexed
     }
 
     // MARK: - Connection Loop
@@ -322,8 +339,8 @@ public actor SSHAgentServer: SSHAgentManaging {
             }
             return .identitiesAnswer(identities)
 
-        case .signRequest(let keyBlob, let data, let flags):
-            return await handleSignRequest(keyBlob: keyBlob, data: data, flags: flags, peer: peer)
+        case .signRequest(let keyBlob, let data, _):
+            return await handleSignRequest(keyBlob: keyBlob, data: data, peer: peer)
 
         case .extensionRequest:
             // Standard OpenSSH PROTOCOL.agent response for unsupported extensions (including session-bind).
@@ -337,9 +354,9 @@ public actor SSHAgentServer: SSHAgentManaging {
     private func handleSignRequest(
         keyBlob: Data,
         data: Data,
-        flags: UInt32,
         peer: SSHPeerIdentity
     ) async -> SSHAgentResponse {
+        guard let engine else { return .failure }
         let wasLocked = !(await engine.isUnlocked)
         let records = await loadIdentities()
 
@@ -350,7 +367,7 @@ public actor SSHAgentServer: SSHAgentManaging {
 
         let summary = SSHSignSummary.describe(data)
         let approvalKey = ApprovalKey(cipherID: matched.cipherID, peerIdentityKey: peer.peerIdentityKey, contextKey: summary.cacheKey)
-        let fingerprint = SSHPublicKey(keyType: "", wireBlob: keyBlob).sha256Fingerprint
+        let fingerprint = SSHPublicKey.sha256Fingerprint(for: keyBlob)
 
         var ephemeralUserKey: SymmetricCryptoKey?
         defer { ephemeralUserKey?.erase() }
@@ -364,7 +381,7 @@ public actor SSHAgentServer: SSHAgentManaging {
             let reason = "Sign \(summary.label) for \(peer.displayName) using \"\(matched.itemName)\" (\(fingerprint))"
             if wasLocked {
                 guard await engine.isBiometricUnlockAvailable() else { return .failure }
-                guard let unwrapped = await authorizeLockedWithTimeout(reason: reason) else { return .failure }
+                guard let unwrapped = await authorizeLockedWithTimeout(engine: engine, reason: reason) else { return .failure }
                 ephemeralUserKey = unwrapped
             } else {
                 guard await authorizeUnlockedWithTimeout(reason: reason) else { return .failure }
@@ -389,11 +406,14 @@ public actor SSHAgentServer: SSHAgentManaging {
               cipher.type == .sshKey,
               cipher.deletedDate == nil,
               cipher.archivedDate == nil,
-              let detail = try? VaultCrypto.decryptCipher(cipher, using: signingKey),
-              let pem = detail.sshKey?.privateKey,
-              let parsedKey = try? SSHSigningKey.parse(privateKeyPEM: pem),
+              let privBox = try? VaultCrypto.decryptSSHPrivateKey(cipher, using: signingKey) else {
+            return .failure
+        }
+        defer { privBox.erase() }
+
+        guard let parsedKey = try? privBox.withLiveBytes({ try SSHSigningKey.parse(privateKeyPEMBytes: $0) }),
               parsedKey.publicKey.wireBlob == keyBlob,
-              let signature = try? parsedKey.sign(data, flags: flags) else {
+              let signature = try? parsedKey.sign(data) else {
             return .failure
         }
         return .signResponse(signature: signature)
@@ -434,11 +454,11 @@ public actor SSHAgentServer: SSHAgentManaging {
         }
     }
 
-    private func authorizeLockedWithTimeout(reason: String) async -> SymmetricCryptoKey? {
+    private func authorizeLockedWithTimeout(engine: VaultEngine, reason: String) async -> SymmetricCryptoKey? {
         let timeout = configuration.approvalTimeout
         let keychain = engine.keychain
         return await withTaskGroup(of: SymmetricCryptoKey?.self) { group in
-            group.addTask { try? await keychain.unlockWithBiometrics(reason: reason) }
+            group.addTask { try? await keychain.unlockWithBiometrics(reason: reason, fallbackTitle: nil) }
             group.addTask {
                 try? await Task.sleep(for: timeout)
                 return nil
@@ -455,6 +475,7 @@ public actor SSHAgentServer: SSHAgentManaging {
     private func createListeningSocket(at path: String) throws -> Int32 {
         let dir = URL(fileURLWithPath: path).deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        _ = Darwin.chmod(dir.path, 0o700)
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
@@ -482,7 +503,12 @@ public actor SSHAgentServer: SSHAgentManaging {
             Darwin.close(fd)
             throw SSHAgentError.socketSetupFailed("bind() failed (errno=\(err))")
         }
-        _ = Darwin.chmod(path, 0o600)
+        guard Darwin.chmod(path, 0o600) == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            _ = Darwin.unlink(path)
+            throw SSHAgentError.socketSetupFailed("chmod(0600) failed (errno=\(err))")
+        }
         guard Darwin.listen(fd, 16) == 0 else {
             let err = errno
             Darwin.close(fd)

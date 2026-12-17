@@ -6,16 +6,19 @@ import VaultCore
 /// create/rename/delete alerts, destructive confirmations, and error alerts directly from `VaultStore`.
 public struct WorkspaceAlertsAndRepromptModifier: ViewModifier {
     @Bindable var store: VaultStore
+    let isActive: Bool
     let onFolderDeleted: (@MainActor () -> Void)?
 
-    public init(store: VaultStore, onFolderDeleted: (@MainActor () -> Void)? = nil) {
+    public init(store: VaultStore, isActive: Bool = true, onFolderDeleted: (@MainActor () -> Void)? = nil) {
         self.store = store
+        self.isActive = isActive
         self.onFolderDeleted = onFolderDeleted
     }
 
     private var isTextFolderDialogPresented: Binding<Bool> {
         Binding(
             get: {
+                guard isActive else { return false }
                 switch store.activeDialog {
                 case .createFolder, .renameFolder: return true
                 default: return false
@@ -27,7 +30,11 @@ public struct WorkspaceAlertsAndRepromptModifier: ViewModifier {
 
     private var isDeleteFolderPresented: Binding<Bool> {
         Binding(
-            get: { if case .deleteFolder = store.activeDialog { return true }; return false },
+            get: {
+                guard isActive else { return false }
+                if case .deleteFolder = store.activeDialog { return true }
+                return false
+            },
             set: { if !$0 { store.activeDialog = nil } }
         )
     }
@@ -35,6 +42,7 @@ public struct WorkspaceAlertsAndRepromptModifier: ViewModifier {
     private var isDestructivePresented: Binding<Bool> {
         Binding(
             get: {
+                guard isActive else { return false }
                 switch store.activeDialog {
                 case .permanentDelete, .bulkPermanentDelete, .emptyTrash: return true
                 default: return false
@@ -46,8 +54,15 @@ public struct WorkspaceAlertsAndRepromptModifier: ViewModifier {
 
     private var isErrorPresented: Binding<Bool> {
         Binding(
-            get: { store.errorMessage != nil },
+            get: { isActive && store.errorMessage != nil },
             set: { if !$0 { store.errorMessage = nil } }
+        )
+    }
+
+    private var activeRepromptBinding: Binding<PendingReprompt?> {
+        Binding(
+            get: { isActive ? store.pendingReprompt : nil },
+            set: { store.pendingReprompt = $0 }
         )
     }
 
@@ -56,7 +71,7 @@ public struct WorkspaceAlertsAndRepromptModifier: ViewModifier {
         let trimmedName = store.folderNameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
 
         content
-            .sheet(item: $store.pendingReprompt) { pending in
+            .sheet(item: activeRepromptBinding) { pending in
                 RepromptPasswordSheet(
                     message: Text(verbatim: pending.reason),
                     onVerify: { pw in try await store.confirmReprompt(password: pw) },
@@ -141,8 +156,9 @@ public struct WorkspaceAlertsAndRepromptModifier: ViewModifier {
 public extension View {
     func workspaceAlertsAndReprompt(
         store: VaultStore,
+        isActive: Bool = true,
         onFolderDeleted: (@MainActor () -> Void)? = nil
     ) -> some View {
-        modifier(WorkspaceAlertsAndRepromptModifier(store: store, onFolderDeleted: onFolderDeleted))
+        modifier(WorkspaceAlertsAndRepromptModifier(store: store, isActive: isActive, onFolderDeleted: onFolderDeleted))
     }
 }

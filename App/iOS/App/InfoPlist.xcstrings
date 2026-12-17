@@ -1,6 +1,22 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "NSCameraUsageDescription" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scan QR codes to add two-factor authentication (TOTP) keys to your vault."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "扫描二维码以将两步验证（TOTP）密钥添加到你的保险库。"
+          }
+        }
+      }
+    },
     "NSFaceIDUsageDescription" : {
       "localizations" : {
         "en" : {

@@ -17,23 +17,21 @@ struct IOSFolderDetailView: View {
     }
 
     private var items: [VaultItemIndex] {
-        store.filteredItems(
+        store.items(matching: VaultQuery(
             scope: .active,
-            typeFilter: .some(nil),
-            folderFilter: .folder(folderID),
-            favoritesOnly: false,
-            searchQuery: ""
-        )
+            folder: .folder(folderID),
+            sortOrder: store.sortOrder
+        ))
     }
 
     var body: some View {
         List {
             if items.isEmpty {
-                ContentUnavailableView(
-                    "Empty Folder",
-                    systemImage: "folder",
-                    description: Text("Add an item to this folder using the + button.")
-                )
+                ContentUnavailableView {
+                    Label { Text("Empty Folder", bundle: .vaultUI) } icon: { Image(systemName: "folder") }
+                } description: {
+                    Text("Add an item to this folder using the + button.", bundle: .vaultUI)
+                }
                 .listRowBackground(Color.clear)
             } else {
                 ForEach(items) { item in
@@ -56,32 +54,34 @@ struct IOSFolderDetailView: View {
             }
         }
         .listStyle(.insetGrouped)
-        .navigationTitle(folder.map { Text(verbatim: $0.name) } ?? Text("Folder"))
+        .navigationTitle(folder.map { Text(verbatim: $0.name) } ?? Text("Folder", bundle: .vaultUI))
         .navigationBarTitleDisplayMode(.large)
         .sensoryFeedback(.impact(weight: .medium), trigger: trashHapticTrigger)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 if let folder {
                     Menu {
-                        Button { store.beginRenameFolder(folder) } label: { Label("Rename Folder", systemImage: "pencil") }
-                        Button(role: .destructive) { store.beginDeleteFolder(folder) } label: { Label("Delete Folder", systemImage: "trash") }
+                        Button { store.beginRenameFolder(folder) } label: {
+                            Label { Text("Rename Folder", bundle: .vaultUI) } icon: { Image(systemName: "pencil") }
+                        }
+                        Button(role: .destructive) { store.beginDeleteFolder(folder) } label: {
+                            Label { Text("Delete Folder", bundle: .vaultUI) } icon: { Image(systemName: "trash") }
+                        }
                     } label: { Image(systemName: "ellipsis") }
-                    .accessibilityLabel("Folder Actions")
+                    .accessibilityLabel(Text("Folder Actions", bundle: .vaultUI))
                 }
                 Button(action: onNewItemInFolder) { Image(systemName: "plus") }
-                    .accessibilityLabel("New Item")
+                    .accessibilityLabel(Text("New Item", bundle: .vaultUI))
             }
         }
     }
 }
 
-// MARK: - Hidden Items (Archived & Trash)
+// MARK: - Hidden Items (Archived or Trash)
 
 struct IOSHiddenItemsView: View {
     let store: VaultStore
     let scope: VaultScope
-    var includeArchivedSection: Bool = false
-    let detailReloadToken: Int
     let onPresentEdit: (IOSEditPresentation) -> Void
 
     @State private var warningHapticTrigger = 0
@@ -89,39 +89,34 @@ struct IOSHiddenItemsView: View {
     @State private var successHapticTrigger = 0
 
     private var primaryItems: [VaultItemIndex] {
-        store.allItems
-            .filter { scope == .trashed ? $0.isTrashed : $0.isArchived }
-            .sorted { $0.revisionDate > $1.revisionDate }
-    }
-
-    private var archivedItems: [VaultItemIndex] {
-        store.allItems
-            .filter(\.isArchived)
-            .sorted { $0.revisionDate > $1.revisionDate }
+        store.items(matching: VaultQuery(scope: scope, sortOrder: .modifiedDescending))
     }
 
     var body: some View {
+        let isTrash = scope == .trashed
         List {
-            if includeArchivedSection {
-                hiddenSection(title: "Trash", emptyText: "Trash is empty", isTrashed: true, items: primaryItems)
-                hiddenSection(title: "Archived", emptyText: "No archived items", isTrashed: false, items: archivedItems)
-            } else if primaryItems.isEmpty {
-                ContentUnavailableView(
-                    scope == .trashed ? "Trash Is Empty" : "No Archived Items",
-                    systemImage: scope == .trashed ? "trash" : "archivebox",
-                    description: Text(
-                        scope == .trashed
+            if primaryItems.isEmpty {
+                ContentUnavailableView {
+                    Label {
+                        Text(isTrash ? "Trash Is Empty" : "No Archived Items", bundle: .vaultUI)
+                    } icon: {
+                        Image(systemName: isTrash ? "trash" : "archivebox")
+                    }
+                } description: {
+                    Text(
+                        isTrash
                             ? "Deleted items appear here before permanent removal."
-                            : "Archived items are hidden from your main vault list and search."
+                            : "Archived items are hidden from your main vault list and search.",
+                        bundle: .vaultUI
                     )
-                )
+                }
                 .listRowBackground(Color.clear)
             } else {
-                ForEach(primaryItems) { hiddenRow(item: $0, isTrashed: scope == .trashed) }
+                ForEach(primaryItems) { hiddenRow(item: $0, isTrashed: isTrash) }
             }
         }
         .listStyle(.insetGrouped)
-        .navigationTitle(includeArchivedSection ? "Trash & Archive" : (scope == .trashed ? "Trash" : "Archived"))
+        .navigationTitle(Text(isTrash ? "Trash" : "Archived", bundle: .vaultUI))
         .sensoryFeedback(.warning, trigger: warningHapticTrigger)
         .sensoryFeedback(.impact(weight: .medium), trigger: trashHapticTrigger)
         .sensoryFeedback(.success, trigger: successHapticTrigger)
@@ -129,34 +124,20 @@ struct IOSHiddenItemsView: View {
             ItemDetailScreen(
                 store: store,
                 cipherID: cipherID,
-                reloadToken: detailReloadToken,
                 dismissOnDelete: true,
                 onEdit: { onPresentEdit(.edit($0, repromptPassword: $1)) }
             )
         }
         .toolbar {
-            if (scope == .trashed || includeArchivedSection) && !primaryItems.isEmpty {
+            if isTrash && !primaryItems.isEmpty {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Empty", role: .destructive) {
+                    Button(role: .destructive) {
                         warningHapticTrigger &+= 1
                         store.activeDialog = .emptyTrash(count: store.trashedCount)
+                    } label: {
+                        Text("Empty", bundle: .vaultUI)
                     }
                 }
-            }
-        }
-    }
-
-    private func hiddenSection(
-        title: LocalizedStringKey,
-        emptyText: LocalizedStringKey,
-        isTrashed: Bool,
-        items: [VaultItemIndex]
-    ) -> some View {
-        Section(title) {
-            if items.isEmpty {
-                Text(emptyText).font(VaultTokens.Typography.subheadline).foregroundStyle(.secondary)
-            } else {
-                ForEach(items) { hiddenRow(item: $0, isTrashed: isTrashed) }
             }
         }
     }
@@ -178,7 +159,7 @@ struct IOSHiddenItemsView: View {
                     else { await store.unarchive(id: item.id) }
                 }
             } label: {
-                Label(isTrashed ? "Restore" : "Unarchive", systemImage: "arrow.uturn.backward")
+                Label { Text(isTrashed ? "Restore" : "Unarchive", bundle: .vaultUI) } icon: { Image(systemName: "arrow.uturn.backward") }
             }
             .tint(.blue)
         }
@@ -187,12 +168,16 @@ struct IOSHiddenItemsView: View {
                 Button(role: .destructive) {
                     warningHapticTrigger &+= 1
                     store.activeDialog = .permanentDelete(item)
-                } label: { Label("Delete", systemImage: "trash.slash") }
+                } label: {
+                    Label { Text("Delete", bundle: .vaultUI) } icon: { Image(systemName: "trash.slash") }
+                }
             } else {
                 Button(role: .destructive) {
                     trashHapticTrigger &+= 1
                     store.softDelete(item: item)
-                } label: { Label("Trash", systemImage: "trash") }
+                } label: {
+                    Label { Text("Trash", bundle: .vaultUI) } icon: { Image(systemName: "trash") }
+                }
             }
         }
         .contextMenu {
@@ -203,18 +188,22 @@ struct IOSHiddenItemsView: View {
                     else { await store.unarchive(id: item.id) }
                 }
             } label: {
-                Label(isTrashed ? "Restore" : "Unarchive", systemImage: "arrow.uturn.backward")
+                Label { Text(isTrashed ? "Restore" : "Unarchive", bundle: .vaultUI) } icon: { Image(systemName: "arrow.uturn.backward") }
             }
             if isTrashed {
                 Button(role: .destructive) {
                     warningHapticTrigger &+= 1
                     store.activeDialog = .permanentDelete(item)
-                } label: { Label("Delete Permanently", systemImage: "trash.slash") }
+                } label: {
+                    Label { Text("Delete Permanently", bundle: .vaultUI) } icon: { Image(systemName: "trash.slash") }
+                }
             } else {
                 Button(role: .destructive) {
                     trashHapticTrigger &+= 1
                     store.softDelete(item: item)
-                } label: { Label("Move to Trash", systemImage: "trash") }
+                } label: {
+                    Label { Text("Move to Trash", bundle: .vaultUI) } icon: { Image(systemName: "trash") }
+                }
             }
         }
     }

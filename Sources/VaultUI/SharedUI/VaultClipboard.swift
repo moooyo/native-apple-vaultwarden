@@ -1,8 +1,6 @@
 import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
-import VaultBase
-import VaultCore
 
 #if canImport(AppKit)
 import AppKit
@@ -97,81 +95,20 @@ public final class VaultClipboard {
     #endif
 }
 
-/// Lightweight `FileDocument` for native SwiftUI `.fileExporter` attachment saves.
-public struct ExportedBinaryDocument: FileDocument {
+/// File-backed `FileDocument` for native SwiftUI `.fileExporter` attachment saves without buffering large files in RAM.
+public struct ExportedFileDocument: FileDocument {
     public static var readableContentTypes: [UTType] { [.data] }
-    public var data: Data
+    public let fileURL: URL
 
-    public init(data: Data = Data()) {
-        self.data = data
+    public init(fileURL: URL) {
+        self.fileURL = fileURL
     }
 
     public init(configuration: ReadConfiguration) throws {
-        self.data = configuration.file.regularFileContents ?? Data()
+        throw CocoaError(.fileReadUnknown)
     }
 
     public func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
-        FileWrapper(regularFileWithContents: data)
-    }
-}
-
-/// Shared root session phase router used by both macOS and iOS host apps.
-public struct VaultSessionRouterView<UnlockedContent: View>: View {
-    private let store: VaultStore
-    private let isBiometricAutoTriggerPaused: Bool
-    private let onAuthenticated: () -> Void
-    private let onUnlocked: () -> Void
-    private let onSignOut: () -> Void
-    @ViewBuilder private let unlockedContent: (AccountInfo) -> UnlockedContent
-
-    @State private var loginViewModel: LoginViewModel?
-
-    public init(
-        store: VaultStore,
-        isBiometricAutoTriggerPaused: Bool = false,
-        onAuthenticated: @escaping () -> Void = {},
-        onUnlocked: @escaping () -> Void = {},
-        onSignOut: @escaping () -> Void,
-        @ViewBuilder unlockedContent: @escaping (AccountInfo) -> UnlockedContent
-    ) {
-        self.store = store
-        self.isBiometricAutoTriggerPaused = isBiometricAutoTriggerPaused
-        self.onAuthenticated = onAuthenticated
-        self.onUnlocked = onUnlocked
-        self.onSignOut = onSignOut
-        self.unlockedContent = unlockedContent
-    }
-
-    public var body: some View {
-        Group {
-            switch store.phase {
-            case .signedOut:
-                if let vm = loginViewModel {
-                    LoginScreen(viewModel: vm, onAuthenticated: onAuthenticated)
-                } else {
-                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .task { loginViewModel = LoginViewModel(store: store) }
-                }
-
-            case .locked(let account):
-                UnlockScreen(
-                    store: store,
-                    account: account,
-                    isBiometricAutoTriggerPaused: isBiometricAutoTriggerPaused,
-                    onSignOut: onSignOut,
-                    onUnlocked: onUnlocked
-                )
-
-            case .unlocked(let account):
-                unlockedContent(account)
-            }
-        }
-        .onChange(of: store.phase) { _, newPhase in
-            if case .signedOut = newPhase {
-                loginViewModel = LoginViewModel(store: store)
-            } else {
-                loginViewModel = nil
-            }
-        }
+        try FileWrapper(url: fileURL, options: [])
     }
 }

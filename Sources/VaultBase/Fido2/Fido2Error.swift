@@ -25,29 +25,6 @@ public enum Fido2Error: Error, Sendable, Equatable {
     case invalidFlags
     /// Authenticator data is truncated, malformed, or inconsistent with its flags.
     case invalidAuthenticatorData
-    /// Extension map is empty or not a valid CBOR map.
-    case invalidExtensions
     /// Incrementing the signature counter would overflow `UInt32.max`.
     case signCountOverflow
-
-    // MARK: - CBOR
-
-    /// Input ended unexpectedly while decoding CBOR.
-    case cborUnexpectedEndOfInput
-    /// Encountered an unsupported or reserved CBOR additional information value.
-    case cborUnsupportedAdditionalInfo(UInt8)
-    /// Encountered an unsupported CBOR major type.
-    case cborUnsupportedMajorType(UInt8)
-    /// Encountered invalid UTF-8 bytes in a CBOR text string.
-    case cborInvalidUTF8
-    /// Encountered duplicate keys in a CBOR map.
-    case cborDuplicateMapKey
-    /// Input is not in RFC 8949 core deterministic encoding.
-    case cborNonCanonicalEncoding
-    /// Trailing bytes remained after decoding a complete CBOR item.
-    case cborTrailingBytes
-    /// CBOR nesting depth exceeded the safety limit.
-    case cborDepthLimitExceeded
-    /// CBOR length or count overflowed integer bounds.
-    case cborIntegerOverflow
 }

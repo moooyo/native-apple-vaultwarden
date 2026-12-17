@@ -143,16 +143,6 @@ public struct StoredAccount: Identifiable, Codable, Sendable, Equatable {
     }
 }
 
-public struct VaultSyncState: Codable, Sendable, Equatable {
-    public var lastSyncDate: Date?
-    public var lastRevisionDate: String?
-
-    public init(lastSyncDate: Date? = nil, lastRevisionDate: String? = nil) {
-        self.lastSyncDate = lastSyncDate
-        self.lastRevisionDate = lastRevisionDate
-    }
-}
-
 /// E2EE encrypted password generator history entry (encrypted under `UserKey`).
 public struct EncryptedGeneratorHistoryItem: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let id: String

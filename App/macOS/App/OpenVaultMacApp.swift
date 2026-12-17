@@ -10,7 +10,7 @@ import VaultUI
 final class OpenVaultAppDelegate: NSObject, NSApplicationDelegate {
     weak var activityAdapter: MacSystemActivityAdapter?
     weak var globalHotKeyManager: MacGlobalHotKeyManager?
-    var compositionRoot: MacCompositionRoot?
+    var onShutdownForTermination: (@MainActor () async -> Void)?
     private var isTerminatingAsync = false
     private var hasCompletedTerminationShutdown = false
 
@@ -20,7 +20,7 @@ final class OpenVaultAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard !hasCompletedTerminationShutdown, let compositionRoot else {
+        guard !hasCompletedTerminationShutdown, let onShutdown = onShutdownForTermination else {
             return .terminateNow
         }
         guard !isTerminatingAsync else {
@@ -29,12 +29,8 @@ final class OpenVaultAppDelegate: NSObject, NSApplicationDelegate {
         isTerminatingAsync = true
         Task { @MainActor [weak self] in
             await withTaskGroup(of: Void.self) { group in
-                group.addTask {
-                    await compositionRoot.shutdownForTermination()
-                }
-                group.addTask {
-                    try? await Task.sleep(for: .milliseconds(1500))
-                }
+                group.addTask { await onShutdown() }
+                group.addTask { try? await Task.sleep(for: .milliseconds(1500)) }
                 _ = await group.next()
                 group.cancelAll()
             }
@@ -51,44 +47,18 @@ final class OpenVaultAppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-// MARK: - In-Process Bootstrap Coordinator
-
-@MainActor
-@Observable
-final class MacBootstrapController {
-    var appState: MacAppState?
-    var bootstrapError: String?
-    @ObservationIgnored private var isBootstrapping = false
-
-    func bootstrapIfNeeded(appDelegate: OpenVaultAppDelegate) async {
-        guard appState == nil, !isBootstrapping else { return }
-        isBootstrapping = true
-        defer { isBootstrapping = false }
-
-        do {
-            let root = try await MacCompositionRoot.bootstrap()
-            let state = MacAppState(compositionRoot: root)
-            self.appState = state
-            self.bootstrapError = nil
-            await state.startIfNeeded(appDelegate: appDelegate)
-        } catch {
-            self.bootstrapError = error.localizedDescription
-        }
-    }
-}
-
 // MARK: - App Entry Point
 
 @main
 struct OpenVaultMacApp: App {
     @NSApplicationDelegateAdaptor(OpenVaultAppDelegate.self) private var appDelegate
-    @State private var bootstrap = MacBootstrapController()
+    @State private var appState = MacAppState()
 
     private var menuBarBinding: Binding<Bool> {
         Binding(
-            get: { bootstrap.appState?.store.policy.showInMenuBar ?? true },
+            get: { appState.store?.policy.showInMenuBar ?? true },
             set: { newValue in
-                guard let store = bootstrap.appState?.store else { return }
+                guard let store = appState.store else { return }
                 Task { await store.updatePolicy { $0.showInMenuBar = newValue } }
             }
         )
@@ -97,21 +67,23 @@ struct OpenVaultMacApp: App {
     var body: some Scene {
         Window("OpenVault", id: "main") {
             Group {
-                if let appState = bootstrap.appState {
-                    MacRootSceneView(appState: appState)
-                        .preferredColorScheme(appState.store.colorSchemeOverride)
-                } else if let error = bootstrap.bootstrapError {
+                if let store = appState.store {
+                    MacRootSceneView(appState: appState, store: store)
+                        .preferredColorScheme(store.colorSchemeOverride)
+                } else if let error = appState.bootstrapError {
                     VStack(spacing: VaultTokens.Spacing.lg) {
                         OpenVaultAppIconTile(size: 64)
                         VStack(spacing: VaultTokens.Spacing.sm) {
-                            Text("Unable to Open Vault Storage").font(.title2.weight(.semibold))
+                            Text("Unable to Open Vault Storage", bundle: .vaultUI).font(VaultTokens.Typography.title)
                             Text(error)
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.center)
                                 .frame(maxWidth: 420)
                         }
-                        Button("Retry") {
-                            Task { await bootstrap.bootstrapIfNeeded(appDelegate: appDelegate) }
+                        Button {
+                            Task { await appState.bootstrapIfNeeded(appDelegate: appDelegate) }
+                        } label: {
+                            Text("Retry", bundle: .vaultUI)
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.large)
@@ -121,39 +93,39 @@ struct OpenVaultMacApp: App {
                 } else {
                     VStack(spacing: VaultTokens.Spacing.md) {
                         OpenVaultAppIconTile(size: 64)
-                        ProgressView("Loading OpenVault…")
+                        ProgressView { Text("Loading OpenVault…", bundle: .vaultUI) }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
-            .task { await bootstrap.bootstrapIfNeeded(appDelegate: appDelegate) }
+            .task { await appState.bootstrapIfNeeded(appDelegate: appDelegate) }
         }
         .defaultSize(width: 1280, height: 800)
         .commands {
-            if let appState = bootstrap.appState {
-                OpenVaultCommands(appState: appState)
+            if let store = appState.store {
+                OpenVaultCommands(appState: appState, store: store)
             }
         }
 
         Settings {
-            if let appState = bootstrap.appState {
-                MacSettingsHostView(appState: appState)
-                    .preferredColorScheme(appState.store.colorSchemeOverride)
+            if let store = appState.store {
+                MacSettingsHostView(store: store)
+                    .preferredColorScheme(store.colorSchemeOverride)
             } else {
-                ProgressView("Loading Settings…")
+                ProgressView { Text("Loading Settings…", bundle: .vaultUI) }
                     .frame(width: 480, height: 320)
-                    .task { await bootstrap.bootstrapIfNeeded(appDelegate: appDelegate) }
+                    .task { await appState.bootstrapIfNeeded(appDelegate: appDelegate) }
             }
         }
 
         MenuBarExtra("OpenVault", image: "OpenVaultMenuBar", isInserted: menuBarBinding) {
-            if let appState = bootstrap.appState {
-                MacMenuBarPopoverView(appState: appState)
-                    .preferredColorScheme(appState.store.colorSchemeOverride)
+            if let store = appState.store {
+                MacMenuBarPopoverView(appState: appState, store: store)
+                    .preferredColorScheme(store.colorSchemeOverride)
             } else {
-                ProgressView("Starting OpenVault…")
+                ProgressView { Text("Starting OpenVault…", bundle: .vaultUI) }
                     .padding(VaultTokens.Spacing.lg)
-                    .task { await bootstrap.bootstrapIfNeeded(appDelegate: appDelegate) }
+                    .task { await appState.bootstrapIfNeeded(appDelegate: appDelegate) }
             }
         }
         .menuBarExtraStyle(.window)
@@ -165,6 +137,7 @@ struct OpenVaultMacApp: App {
 private struct OpenVaultCommands: Commands {
     @Environment(\.openWindow) private var openWindow
     let appState: MacAppState
+    let store: VaultStore
 
     private func revealMainWindow() {
         NSApp.activate(ignoringOtherApps: true)
@@ -172,41 +145,40 @@ private struct OpenVaultCommands: Commands {
     }
 
     var body: some Commands {
-        let store = appState.store
         let isUnlocked = store.isUnlocked
 
         CommandGroup(replacing: .newItem) {
-            Button("New Item") {
+            Button {
                 revealMainWindow()
                 appState.beginCreatingNewItem()
-            }
+            } label: { Text("New Item", bundle: .vaultUI) }
             .keyboardShortcut("n", modifiers: .command)
             .disabled(!isUnlocked)
 
-            Button("New Folder") {
+            Button {
                 revealMainWindow()
                 store.beginCreateFolder()
-            }
+            } label: { Text("New Folder", bundle: .vaultUI) }
             .keyboardShortcut("n", modifiers: [.shift, .command])
             .disabled(!isUnlocked)
         }
 
-        CommandMenu("Vault") {
-            Button("Sync Vault") { Task { _ = await store.sync(forceFullSync: true) } }
+        CommandMenu(Text("Vault", bundle: .vaultUI)) {
+            Button { Task { _ = await store.sync(forceFullSync: true) } } label: { Text("Sync Vault", bundle: .vaultUI) }
                 .keyboardShortcut("r", modifiers: .command)
                 .disabled(!isUnlocked)
 
-            Button("Search Vault") {
+            Button {
                 revealMainWindow()
                 appState.focusSearch()
-            }
+            } label: { Text("Search Vault", bundle: .vaultUI) }
             .keyboardShortcut("k", modifiers: .command)
             .disabled(!isUnlocked)
 
-            Button("Sync Status") {
+            Button {
                 revealMainWindow()
                 appState.sidebarSelection = .sync
-            }
+            } label: { Text("Sync Status", bundle: .vaultUI) }
             .disabled(!isUnlocked)
 
             Divider()
@@ -215,86 +187,88 @@ private struct OpenVaultCommands: Commands {
             let isTrashSelection = appState.sidebarSelection == .trash || selected?.isTrashed == true
             let hasActiveSelection = isUnlocked && selected != nil && !isTrashSelection
 
-            Button("Edit") {
-                revealMainWindow()
-                appState.editCommandTrigger &+= 1
-            }
+            Button {
+                if let item = selected {
+                    revealMainWindow()
+                    appState.beginEditingItem(item)
+                }
+            } label: { Text("Edit", bundle: .vaultUI) }
             .keyboardShortcut("e", modifiers: .command)
             .disabled(!hasActiveSelection)
 
-            Button(selected?.favorite == true ? "Unpin" : "Pin") {
+            Button {
                 if let item = selected, !item.isTrashed {
                     Task { await store.toggleFavorite(id: item.id) }
                 }
-            }
+            } label: { Text(selected?.favorite == true ? "Unpin" : "Pin", bundle: .vaultUI) }
             .disabled(!hasActiveSelection)
 
-            Button("Item Info") {
+            Button {
                 revealMainWindow()
                 appState.infoCommandTrigger &+= 1
-            }
+            } label: { Text("Item Info", bundle: .vaultUI) }
             .keyboardShortcut("i", modifiers: .command)
             .disabled(!isUnlocked || store.selectedCipherID == nil)
 
             Divider()
 
-            Button("Copy Username") {
+            Button {
                 if let item = selected, item.type == .login, let username = item.subtitle, !username.isEmpty {
                     store.copyPlaintext(
                         username,
-                        label: String(localized: "Username", bundle: .main),
+                        label: String(localized: "Username", bundle: .vaultUI),
                         cipherID: item.id,
                         isSensitive: false
                     )
                 }
-            }
+            } label: { Text("Copy Username", bundle: .vaultUI) }
             .keyboardShortcut("u", modifiers: [.shift, .command])
             .disabled(!hasActiveSelection || selected?.type != .login || (selected?.subtitle?.isEmpty ?? true))
 
-            Button("Copy Password") {
+            Button {
                 if let item = selected, item.type == .login {
                     store.copyPassword(for: item)
                 }
-            }
+            } label: { Text("Copy Password", bundle: .vaultUI) }
             .keyboardShortcut("c", modifiers: [.shift, .command])
             .disabled(!hasActiveSelection || selected?.type != .login)
 
-            Button("Copy Verification Code") {
+            Button {
                 if let item = selected, item.hasValidTOTP {
                     store.copyTOTP(for: item)
                 }
-            }
+            } label: { Text("Copy Verification Code", bundle: .vaultUI) }
             .keyboardShortcut("c", modifiers: [.option, .command])
             .disabled(!hasActiveSelection || selected?.hasValidTOTP != true)
 
-            Button("Generate & Copy Password") {
+            Button {
                 _ = appState.generateAndCopyPassword(showToast: true)
-            }
+            } label: { Text("Generate & Copy Password", bundle: .vaultUI) }
             .keyboardShortcut("g", modifiers: [.option, .command])
             .disabled(!isUnlocked)
 
             Divider()
 
-            Button(selected?.isArchived == true ? "Unarchive" : "Archive") {
+            Button {
                 if let item = selected, !item.isTrashed {
                     Task {
                         if item.isArchived { await store.unarchive(id: item.id) }
                         else { await store.archive(id: item.id) }
                     }
                 }
-            }
+            } label: { Text(selected?.isArchived == true ? "Unarchive" : "Archive", bundle: .vaultUI) }
             .disabled(!hasActiveSelection)
 
-            Button("Move to Trash", role: .destructive) {
+            Button(role: .destructive) {
                 if let item = selected, !item.isTrashed {
                     store.softDelete(item: item)
                 }
-            }
+            } label: { Text("Move to Trash", bundle: .vaultUI) }
             .disabled(!hasActiveSelection)
 
             Divider()
 
-            Button("Lock Vault") { Task { await store.lock() } }
+            Button { Task { await store.lock() } } label: { Text("Lock Vault", bundle: .vaultUI) }
                 .keyboardShortcut("l", modifiers: .command)
                 .disabled(!isUnlocked)
         }
@@ -305,29 +279,35 @@ private struct OpenVaultCommands: Commands {
 
 private struct MacRootSceneView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     @Bindable var appState: MacAppState
+    let store: VaultStore
 
     var body: some View {
         VaultSessionRouterView(
-            store: appState.store,
-            onAuthenticated: { Task { await appState.store.refreshAll() } },
-            onSignOut: { Task { await appState.store.signOut() } }
+            store: store,
+            onSignOut: { Task { await store.signOut() } }
         ) { account in
-            MacMainWorkspaceView(appState: appState, account: account)
+            MacMainWorkspaceView(appState: appState, store: store, account: account)
         }
         .frame(minWidth: 560, minHeight: 500)
         .animation(
             VaultMotion.smooth(reduceMotion: reduceMotion),
-            value: appState.store.isUnlocked
+            value: store.isUnlocked
         )
         .macScreenCaptureProtected()
-        .onChange(of: appState.store.contentGeneration) { _, _ in
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active, store.isUnlocked {
+                Task { _ = await store.engine.reloadFromDatabaseIfStale() }
+            }
+        }
+        .onChange(of: store.contentGeneration) { _, _ in
             appState.handleContentGenerationChanged()
         }
-        .onChange(of: appState.store.policy.globalLockHotKeyEnabled) { _, _ in
+        .onChange(of: store.policy.globalLockHotKeyEnabled) { _, _ in
             appState.syncGlobalHotKeyRegistration()
         }
-        .onChange(of: appState.store.phase) { oldPhase, newPhase in
+        .onChange(of: store.phase) { oldPhase, newPhase in
             if case (.unlocked(let oldAccount), .unlocked(let newAccount)) = (oldPhase, newPhase),
                oldAccount.id == newAccount.id {
                 return
@@ -340,20 +320,24 @@ private struct MacRootSceneView: View {
 // MARK: - Settings Host
 
 private struct MacSettingsHostView: View {
-    @Bindable var appState: MacAppState
+    @Environment(\.controlActiveState) private var controlActiveState
+    let store: VaultStore
 
     var body: some View {
         NavigationStack {
-            if appState.store.activeAccount != nil {
-                SettingsScreen(store: appState.store)
-                    .workspaceAlertsAndReprompt(store: appState.store)
-                    .frame(width: 620, height: 540)
-            } else {
-                ContentUnavailableView(
-                    "Sign In to Manage Settings",
-                    systemImage: "gearshape",
-                    description: Text("Sign in to your Vaultwarden account to configure security, AutoFill, and SSH agent settings.")
+            if store.activeAccount != nil {
+                SettingsScreen(
+                    store: store,
+                    onLockVault: { Task { await store.lock() } }
                 )
+                .workspaceAlertsAndReprompt(store: store, isActive: controlActiveState == .key)
+                .frame(width: 620, height: 540)
+            } else {
+                ContentUnavailableView {
+                    Label { Text("Sign In to Manage Settings", bundle: .vaultUI) } icon: { Image(systemName: "gearshape") }
+                } description: {
+                    Text("Sign in to your Vaultwarden account to configure security, AutoFill, and SSH agent settings.", bundle: .vaultUI)
+                }
                 .frame(width: 480, height: 280)
             }
         }

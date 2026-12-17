@@ -47,42 +47,27 @@ extension VaultEngine {
 
                 let personalCiphers = response.ciphers.filter { $0.organizationId == nil }
                 let personalFolders = response.folders
-                let items = try VaultCrypto.buildItemIndices(from: personalCiphers, using: userKey)
+                let items = try await VaultCrypto.buildItemIndicesOffloaded(from: personalCiphers, using: userKey)
                 try requireEpoch(expectedEpoch)
 
                 let equivalentDomains = Self.extractEquivalentDomains(from: response.domains)
                 let now = Date()
-                let syncState = VaultSyncState(lastSyncDate: now, lastRevisionDate: preSyncRevision)
 
-                try await database.saveVaultSync(
+                let syncResult = try await database.saveVaultSync(
                     ciphers: personalCiphers,
                     folders: personalFolders,
                     equivalentDomains: equivalentDomains,
-                    syncState: syncState
+                    lastSyncDate: now,
+                    lastRevisionDate: preSyncRevision,
+                    accountName: response.profile.name,
+                    securityStamp: response.profile.securityStamp
                 )
                 try requireEpoch(expectedEpoch)
 
-                var map: [String: VaultItemIndex] = Dictionary(minimumCapacity: items.count)
-                var folderCounts: [String: Int] = [:]
-                for item in items {
-                    map[item.id] = item
-                    if item.isActive, let fid = item.folderID {
-                        folderCounts[fid, default: 0] += 1
-                    }
-                }
-                cachedItemsByID = map
-                cachedFolders = personalFolders
-                    .map { VaultCrypto.decryptFolder($0, itemCount: folderCounts[$0.id] ?? 0, using: userKey) }
-                    .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-                projectionRevision &+= 1
-
-                if var acct = unlockedAccount {
-                    acct.lastSyncDate = now
-                    acct.lastRevisionDate = preSyncRevision
-                    if let name = response.profile.name { acct.name = name }
-                    if let stamp = response.profile.securityStamp { acct.securityStamp = stamp }
-                    try? await database.saveAccount(acct)
-                    unlockedAccount = acct
+                applyProjections(items: items, folders: personalFolders, userKey: userKey)
+                lastLoadedDBRevision = syncResult.mutationRevision
+                if let updatedAccount = syncResult.account {
+                    unlockedAccount = updatedAccount
                 }
 
                 let outcome = SyncOutcome(
@@ -99,7 +84,7 @@ extension VaultEngine {
                 await sshAgentManager.refreshPublicIdentities()
                 return outcome
             } catch {
-                let mapped = VaultCoreError.map(error)
+                let mapped = VaultCoreError.map(error, maximumAttachmentBytes: configuration.maximumAttachmentBytes)
                 if mapped != .cancelled { lastSyncError = mapped.localizedDescription }
                 throw mapped
             }

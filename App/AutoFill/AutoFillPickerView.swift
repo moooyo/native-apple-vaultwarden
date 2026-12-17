@@ -34,9 +34,13 @@ struct AutoFillPickerView: View {
                     statusPlaceholder(message: status)
                 } else if model.candidates.isEmpty {
                     ContentUnavailableView {
-                        Label("No Matching Items", systemImage: emptySymbol)
+                        Label { Text("No Matching Items", bundle: .vaultUI) } icon: { Image(systemName: emptySymbol) }
                     } description: {
-                        Text(model.searchText.isEmpty ? "Search your vault to pick a credential." : "No items match \"\(model.searchText)\".")
+                        if model.searchText.isEmpty {
+                            Text("Search your vault to pick a credential.", bundle: .vaultUI)
+                        } else {
+                            Text("No items match \"\(model.searchText)\".", bundle: .vaultUI)
+                        }
                     }
                 } else {
                     List(model.candidates) { candidate in
@@ -59,7 +63,7 @@ struct AutoFillPickerView: View {
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
-            .searchable(text: $model.searchText, prompt: "Search vault…")
+            .searchable(text: $model.searchText, prompt: Text("Search vault…", bundle: .vaultUI))
             .task(id: model.searchText) {
                 let trimmed = model.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {
@@ -70,7 +74,7 @@ struct AutoFillPickerView: View {
             }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel", action: model.onCancel)
+                    Button(action: model.onCancel) { Text("Cancel", bundle: .vaultUI) }
                 }
             }
             .sensoryFeedback(.selection, trigger: selectionTrigger)
@@ -100,7 +104,7 @@ struct AutoFillPickerView: View {
             } else {
                 Image(systemName: model.statusKind == .error ? "exclamationmark.triangle.fill" : "lock.fill")
                     .font(.largeTitle)
-                    .foregroundStyle(model.statusKind == .error ? .orange : .secondary)
+                    .foregroundStyle(model.statusKind == .error ? VaultTokens.Colors.expiring : .secondary)
             }
             Text(message)
                 .font(VaultTokens.Typography.subheadline)
@@ -108,8 +112,10 @@ struct AutoFillPickerView: View {
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, VaultTokens.Spacing.xl)
             if model.canRetryUnlock {
-                Button("Unlock with Biometrics", action: model.onRetryUnlock)
-                    .buttonStyle(.borderedProminent)
+                Button(action: model.onRetryUnlock) {
+                    Text("Unlock with Biometrics", bundle: .vaultUI)
+                }
+                .buttonStyle(.borderedProminent)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -136,7 +142,7 @@ struct AutoFillPickerView: View {
             }
             Spacer(minLength: 8)
             if candidate.reprompt != 0 {
-                Image(systemName: "lock.fill").font(.caption).foregroundStyle(.orange)
+                Image(systemName: "lock.fill").font(.caption).foregroundStyle(VaultTokens.Colors.expiring)
             }
         }
         .contentShape(Rectangle())

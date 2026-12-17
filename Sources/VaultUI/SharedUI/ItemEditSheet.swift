@@ -285,6 +285,7 @@ public struct ItemEditSheet: View {
                 TextField(text: b(\.licenseNumber)) { Text("License Number", bundle: .module) }
                 TextField(text: b(\.address1)) { Text("Address 1", bundle: .module) }
                 TextField(text: b(\.address2)) { Text("Address 2", bundle: .module) }
+                TextField(text: b(\.address3)) { Text("Address 3", bundle: .module) }
                 TextField(text: b(\.city)) { Text("City", bundle: .module) }
                 TextField(text: b(\.state)) { Text("State / Province", bundle: .module) }
                 TextField(text: b(\.postalCode)) { Text("Postal Code", bundle: .module) }
@@ -335,6 +336,13 @@ public struct ItemEditSheet: View {
                     }
                     if field.type == .hidden {
                         SecureField(text: $field.value, prompt: Text("Value", bundle: .module)) { Text("Value", bundle: .module) }
+                    } else if field.type == .boolean {
+                        Toggle(isOn: Binding(
+                            get: { field.value.lowercased() == "true" },
+                            set: { field.value = $0 ? "true" : "false" }
+                        )) {
+                            Text("Value", bundle: .module)
+                        }
                     } else {
                         TextField(text: $field.value, prompt: Text("Value", bundle: .module)) { Text("Value", bundle: .module) }
                     }

@@ -4,6 +4,33 @@ import VaultBase
 extension VaultEngine {
     // MARK: - Sign In & Account Lifecycle
 
+    private func withTemporaryClient<T>(
+        serverURL: String,
+        customHeaders: [String: String],
+        _ body: (ServerEnvironment, BitwardenAPIClient) async throws -> T
+    ) async throws -> T {
+        guard let baseURL = URL(string: serverURL.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            throw VaultCoreError.invalidInput("Enter a valid HTTPS server URL.")
+        }
+        let sanitizedHeaders = ServerEnvironment.sanitizeCustomHeaders(customHeaders)
+        let environment: ServerEnvironment
+        do {
+            environment = try ServerEnvironment(
+                baseURL: baseURL,
+                allowLoopbackHTTPPort: configuration.allowLoopbackHTTPPort,
+                customHeaders: sanitizedHeaders
+            )
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+        let client = BitwardenAPIClient(
+            environment: environment,
+            transport: HTTPTransport(environment: environment, baseConfiguration: configuration.urlSessionConfiguration)
+        )
+        defer { client.invalidateAndCancel() }
+        return try await body(environment, client)
+    }
+
     @discardableResult
     public func signIn(
         serverURL: String,
@@ -16,155 +43,134 @@ extension VaultEngine {
         guard !trimmedEmail.isEmpty, !password.isEmpty else {
             throw VaultCoreError.invalidInput("Email and master password are required.")
         }
-        guard let baseURL = URL(string: serverURL.trimmingCharacters(in: .whitespacesAndNewlines)) else {
-            throw VaultCoreError.invalidInput("Enter a valid HTTPS server URL.")
-        }
 
         let sanitizedHeaders = ServerEnvironment.sanitizeCustomHeaders(customHeaders)
-        let environment: ServerEnvironment
-        do {
-            environment = try ServerEnvironment(
-                baseURL: baseURL,
-                allowLoopbackHTTPPort: configuration.allowLoopbackHTTPPort,
-                customHeaders: sanitizedHeaders
-            )
-        } catch {
-            throw VaultCoreError.map(error)
-        }
+        return try await withTemporaryClient(serverURL: serverURL, customHeaders: sanitizedHeaders) { environment, tempClient in
+            let prelogin: PreloginResponse
+            do { prelogin = try await tempClient.prelogin(email: trimmedEmail) }
+            catch { throw VaultCoreError.map(error) }
 
-        let tempClient = BitwardenAPIClient(
-            environment: environment,
-            transport: HTTPTransport(environment: environment, baseConfiguration: configuration.urlSessionConfiguration)
-        )
-        defer { tempClient.invalidateAndCancel() }
-
-        let prelogin: PreloginResponse
-        do { prelogin = try await tempClient.prelogin(email: trimmedEmail) }
-        catch { throw VaultCoreError.map(error) }
-
-        let kdfConfig = KdfParameters.fromWire(
-            kdf: prelogin.kdf,
-            iterations: prelogin.kdfIterations,
-            memory: prelogin.kdfMemory,
-            parallelism: prelogin.kdfParallelism
-        ) ?? .pbkdf2(iterations: prelogin.kdfIterations)
-
-        let (masterKey, authHash): (SecretBox, String) = try await offloadBlocking {
-            let mk = try KDF.deriveMasterKey(password: password, email: trimmedEmail, parameters: kdfConfig)
-            do {
-                return (mk, try KDF.masterPasswordHash(masterKey: mk, password: password))
-            } catch {
-                mk.erase()
-                throw error
+            guard let kdfConfig = prelogin.kdfParameters else {
+                throw VaultCoreError.crypto("Server requested unsupported KDF type (\(prelogin.kdf)).")
             }
-        }
-        defer { masterKey.erase() }
 
-        var effectiveTwoFactor = twoFactor
-        var usedRememberedDevice = false
-        if effectiveTwoFactor == nil,
-           let remembered = try? await keychain.rememberedDevice(),
-           !remembered.isEmpty {
-            effectiveTwoFactor = TwoFactorLoginRequest(provider: .remember, token: remembered, remember: true)
-            usedRememberedDevice = true
-        }
-
-        let tokenResponse: TokenResponse
-        do {
-            tokenResponse = try await tempClient.passwordToken(
-                email: trimmedEmail,
-                masterPasswordHash: authHash,
-                device: configuration.device,
-                twoFactor: effectiveTwoFactor
-            )
-        } catch let netError as NetworkingError {
-            if usedRememberedDevice {
-                switch netError {
-                case .twoFactorRequired, .unauthorized, .httpStatus(400, _, _):
-                    try? await keychain.setRememberedDevice(nil)
-                default: break
+            let (masterKey, authHash): (SecretBox, String) = try await offloadBlocking {
+                let mk = try KDF.deriveMasterKey(password: password, email: trimmedEmail, parameters: kdfConfig)
+                do {
+                    return (mk, try KDF.masterPasswordHash(masterKey: mk, password: password))
+                } catch {
+                    mk.erase()
+                    throw error
                 }
             }
-            if case .httpStatus(400, let msg, _) = netError,
-               msg?.localizedCaseInsensitiveContains("invalid") == true || msg?.localizedCaseInsensitiveContains("username") == true {
+            defer { masterKey.erase() }
+
+            var effectiveTwoFactor = twoFactor
+            var usedRememberedDevice = false
+            if effectiveTwoFactor == nil,
+               let remembered = try? await keychain.rememberedDevice(),
+               !remembered.isEmpty {
+                effectiveTwoFactor = TwoFactorLoginRequest(provider: .remember, token: remembered, remember: true)
+                usedRememberedDevice = true
+            }
+
+            let tokenResponse: TokenResponse
+            do {
+                tokenResponse = try await tempClient.passwordToken(
+                    email: trimmedEmail,
+                    masterPasswordHash: authHash,
+                    device: configuration.device,
+                    twoFactor: effectiveTwoFactor
+                )
+            } catch let netError as NetworkingError {
+                if usedRememberedDevice {
+                    switch netError {
+                    case .twoFactorRequired, .unauthorized, .httpStatus(400, _, _):
+                        try? await keychain.setRememberedDevice(nil)
+                    default: break
+                    }
+                }
+                if case .httpStatus(400, let msg, _) = netError,
+                   msg?.localizedCaseInsensitiveContains("invalid") == true || msg?.localizedCaseInsensitiveContains("username") == true {
+                    throw VaultCoreError.invalidCredentials
+                }
+                throw VaultCoreError.map(netError)
+            } catch {
+                throw VaultCoreError.map(error)
+            }
+
+            let grant = AccessGrant(token: tokenResponse.accessToken, expiresIn: TimeInterval(tokenResponse.expiresIn))
+            await tempClient.installGrant(grant)
+            let profile: ProfileResponse
+            do { profile = try await tempClient.profile() }
+            catch { throw VaultCoreError.map(error) }
+
+            let protectedUserKey = tokenResponse.key
+                ?? tokenResponse.userDecryptionOptions?.masterPasswordUnlock?.masterKeyEncryptedUserKey
+                ?? profile.key
+            guard let protectedUserKey else {
+                throw VaultCoreError.crypto("Server response did not include a protected UserKey.")
+            }
+
+            let effectiveSalt = tokenResponse.userDecryptionOptions?.masterPasswordUnlock?.salt
+                ?? (profile.email.isEmpty ? trimmedEmail : profile.email)
+
+            let userKey: SymmetricCryptoKey
+            do {
+                if effectiveSalt.lowercased() == trimmedEmail.lowercased() {
+                    let stretched = try KeyStretch.stretchMasterKey(masterKey)
+                    defer { stretched.erase() }
+                    let box = try SymmetricCrypto.decryptToSecretBox(protectedUserKey, using: stretched)
+                    userKey = try SymmetricCryptoKey(combined: box)
+                } else {
+                    let (unwrapped, _) = try await VaultCrypto.unwrapUserKey(
+                        password: password,
+                        kdfSalt: effectiveSalt,
+                        kdfConfig: kdfConfig,
+                        protectedUserKey: protectedUserKey.stringValue
+                    )
+                    userKey = unwrapped
+                }
+            } catch {
                 throw VaultCoreError.invalidCredentials
             }
-            throw VaultCoreError.map(netError)
-        } catch {
-            throw VaultCoreError.map(error)
-        }
 
-        let grant = AccessGrant(token: tokenResponse.accessToken, expiresIn: TimeInterval(tokenResponse.expiresIn))
-        await tempClient.installGrant(grant)
-        let profile: ProfileResponse
-        do { profile = try await tempClient.profile() }
-        catch { throw VaultCoreError.map(error) }
-
-        let protectedUserKey = tokenResponse.key
-            ?? tokenResponse.userDecryptionOptions?.masterPasswordUnlock?.masterKeyEncryptedUserKey
-            ?? profile.key
-        guard let protectedUserKey else {
-            throw VaultCoreError.crypto("Server response did not include a protected UserKey.")
-        }
-
-        let effectiveSalt = tokenResponse.userDecryptionOptions?.masterPasswordUnlock?.salt
-            ?? (profile.email.isEmpty ? trimmedEmail : profile.email)
-
-        let userKey: SymmetricCryptoKey
-        do {
-            if effectiveSalt.lowercased() == trimmedEmail.lowercased() {
-                let stretched = try KeyStretch.stretchMasterKey(masterKey)
-                defer { stretched.erase() }
-                let box = try SymmetricCrypto.decryptToSecretBox(protectedUserKey, using: stretched)
-                userKey = try SymmetricCryptoKey(combined: box)
-            } else {
-                let (unwrapped, _) = try await VaultCrypto.unwrapUserKey(
-                    password: password,
-                    kdfSalt: effectiveSalt,
-                    kdfConfig: kdfConfig,
-                    protectedUserKey: protectedUserKey.stringValue
-                )
-                userKey = unwrapped
+            let existingAccount = try? await database.loadAccount()
+            let isSameUser = existingAccount?.id == profile.id && existingAccount?.serverURL == environment.baseURL.absoluteString
+            if !isSameUser {
+                await keychain.disableBiometricUnlock()
+                try await database.clearAccountAndVault()
+                await identityPublisher.removeAll()
             }
-        } catch {
-            throw VaultCoreError.invalidCredentials
-        }
 
-        let existingAccount = try? await database.loadAccount()
-        let isSameUser = existingAccount?.id == profile.id && existingAccount?.serverURL == environment.baseURL.absoluteString
-        if !isSameUser {
-            await keychain.disableBiometricUnlock()
-            try await database.clearAccountAndVault()
-            await identityPublisher.removeAll()
-        }
+            let stored = StoredAccount(
+                id: profile.id,
+                email: profile.email.isEmpty ? trimmedEmail : profile.email,
+                name: profile.name,
+                serverURL: environment.baseURL.absoluteString,
+                kdfConfig: kdfConfig,
+                kdfSalt: effectiveSalt,
+                protectedUserKey: protectedUserKey.stringValue,
+                securityStamp: profile.securityStamp,
+                biometricUnlockEnabled: isSameUser ? (existingAccount?.biometricUnlockEnabled ?? false) : false,
+                sessionStatus: .active,
+                createdAt: isSameUser ? (existingAccount?.createdAt ?? Date()) : Date(),
+                lastSyncDate: isSameUser ? existingAccount?.lastSyncDate : nil,
+                lastRevisionDate: isSameUser ? existingAccount?.lastRevisionDate : nil
+            )
 
-        let stored = StoredAccount(
-            id: profile.id,
-            email: profile.email.isEmpty ? trimmedEmail : profile.email,
-            name: profile.name,
-            serverURL: environment.baseURL.absoluteString,
-            kdfConfig: kdfConfig,
-            kdfSalt: effectiveSalt,
-            protectedUserKey: protectedUserKey.stringValue,
-            securityStamp: profile.securityStamp,
-            biometricUnlockEnabled: isSameUser ? (existingAccount?.biometricUnlockEnabled ?? false) : false,
-            sessionStatus: .active,
-            createdAt: isSameUser ? (existingAccount?.createdAt ?? Date()) : Date(),
-            lastSyncDate: isSameUser ? existingAccount?.lastSyncDate : nil,
-            lastRevisionDate: isSameUser ? existingAccount?.lastRevisionDate : nil
-        )
+            if let refresh = tokenResponse.refreshToken, !refresh.isEmpty {
+                try await keychain.setRefreshToken(refresh)
+            }
+            if let newRemembered = tokenResponse.twoFactorToken, !newRemembered.isEmpty {
+                try await keychain.setRememberedDevice(newRemembered)
+            }
+            try await keychain.setCustomHeaders(sanitizedHeaders)
+            try await database.saveAccount(stored)
 
-        if let refresh = tokenResponse.refreshToken, !refresh.isEmpty {
-            try await keychain.setRefreshToken(refresh)
+            try await installUnlockedState(account: stored, userKey: userKey, initialGrant: grant)
+            return AccountInfo(from: stored)
         }
-        if let newRemembered = tokenResponse.twoFactorToken, !newRemembered.isEmpty {
-            try await keychain.setRememberedDevice(newRemembered)
-        }
-        try await keychain.setCustomHeaders(sanitizedHeaders)
-        try await database.saveAccount(stored)
-
-        try await installUnlockedState(account: stored, userKey: userKey, initialGrant: grant)
-        return AccountInfo(from: stored)
     }
 
     public func sendTwoFactorEmail(
@@ -174,36 +180,23 @@ extension VaultEngine {
         customHeaders: [String: String] = [:]
     ) async throws {
         let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedEmail.isEmpty, !password.isEmpty,
-              let baseURL = URL(string: serverURL.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+        guard !trimmedEmail.isEmpty, !password.isEmpty else {
             throw VaultCoreError.invalidInput("Server URL, email, and master password are required.")
         }
-        let env = try ServerEnvironment(
-            baseURL: baseURL,
-            allowLoopbackHTTPPort: configuration.allowLoopbackHTTPPort,
-            customHeaders: customHeaders
-        )
-        let client = BitwardenAPIClient(
-            environment: env,
-            transport: HTTPTransport(environment: env, baseConfiguration: configuration.urlSessionConfiguration)
-        )
-        defer { client.invalidateAndCancel() }
+        try await withTemporaryClient(serverURL: serverURL, customHeaders: customHeaders) { _, client in
+            let prelogin = try await client.prelogin(email: trimmedEmail)
+            guard let kdf = prelogin.kdfParameters else {
+                throw VaultCoreError.crypto("Server requested unsupported KDF type (\(prelogin.kdf)).")
+            }
 
-        let prelogin = try await client.prelogin(email: trimmedEmail)
-        let kdf = KdfParameters.fromWire(
-            kdf: prelogin.kdf,
-            iterations: prelogin.kdfIterations,
-            memory: prelogin.kdfMemory,
-            parallelism: prelogin.kdfParallelism
-        ) ?? .pbkdf2(iterations: prelogin.kdfIterations)
-
-        let authHash: String = try await offloadBlocking {
-            let mk = try KDF.deriveMasterKey(password: password, email: trimmedEmail, parameters: kdf)
-            defer { mk.erase() }
-            return try KDF.masterPasswordHash(masterKey: mk, password: password)
+            let authHash: String = try await offloadBlocking {
+                let mk = try KDF.deriveMasterKey(password: password, email: trimmedEmail, parameters: kdf)
+                defer { mk.erase() }
+                return try KDF.masterPasswordHash(masterKey: mk, password: password)
+            }
+            do { try await client.sendTwoFactorEmailLogin(email: trimmedEmail, masterPasswordHash: authHash) }
+            catch { throw VaultCoreError.map(error) }
         }
-        do { try await client.sendTwoFactorEmailLogin(email: trimmedEmail, masterPasswordHash: authHash) }
-        catch { throw VaultCoreError.map(error) }
     }
 
     public func requestPasswordHint(
@@ -212,22 +205,13 @@ extension VaultEngine {
         customHeaders: [String: String] = [:]
     ) async throws {
         let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedEmail.isEmpty,
-              let baseURL = URL(string: serverURL.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+        guard !trimmedEmail.isEmpty else {
             throw VaultCoreError.invalidInput("Server URL and email are required.")
         }
-        let env = try ServerEnvironment(
-            baseURL: baseURL,
-            allowLoopbackHTTPPort: configuration.allowLoopbackHTTPPort,
-            customHeaders: customHeaders
-        )
-        let client = BitwardenAPIClient(
-            environment: env,
-            transport: HTTPTransport(environment: env, baseConfiguration: configuration.urlSessionConfiguration)
-        )
-        defer { client.invalidateAndCancel() }
-        do { try await client.passwordHint(email: trimmedEmail) }
-        catch { throw VaultCoreError.map(error) }
+        try await withTemporaryClient(serverURL: serverURL, customHeaders: customHeaders) { _, client in
+            do { try await client.passwordHint(email: trimmedEmail) }
+            catch { throw VaultCoreError.map(error) }
+        }
     }
 
     // MARK: - Unlock, Lock & Sign Out
@@ -256,11 +240,14 @@ extension VaultEngine {
     }
 
     @discardableResult
-    public func unlockWithBiometrics(reason: String = "Unlock your OpenVault vault") async throws -> AccountInfo {
+    public func unlockWithBiometrics(
+        reason: String = "Unlock your OpenVault vault",
+        fallbackTitle: String? = nil
+    ) async throws -> AccountInfo {
         guard let account = try await database.loadAccount() else { throw VaultCoreError.noAccount }
         let userKey: SymmetricCryptoKey
         do {
-            userKey = try await keychain.unlockWithBiometrics(reason: reason)
+            userKey = try await keychain.unlockWithBiometrics(reason: reason, fallbackTitle: fallbackTitle)
         } catch SecurityBridgeError.biometricInvalidated {
             _ = try? await database.mutateAccount { $0.biometricUnlockEnabled = false }
             throw VaultCoreError.securityBridge(.biometricInvalidated)
@@ -317,6 +304,9 @@ extension VaultEngine {
         unlockedAccount = nil
         cachedItemsByID.removeAll()
         cachedFolders.removeAll()
+        cachedAutoFillLoginItems = nil
+        equivalentMatcher = EquivalentDomainMatcher()
+        recentUseCache = [:]
         projectionRevision &+= 1
 
         await sshAgentManager.clearApprovals()
@@ -326,6 +316,12 @@ extension VaultEngine {
 
     public func signOut() async {
         await lock()
+        await sshAgentManager.stopForTeardown()
+        _ = try? await database.savePolicy({
+            var p = (try? await database.loadPolicy()) ?? CorePolicySnapshot()
+            p.sshAgentEnabled = false
+            return p
+        }())
         await keychain.disableBiometricUnlock()
         await keychain.clearSessionSecrets()
         try? await database.clearAccountAndVault()
@@ -336,12 +332,12 @@ extension VaultEngine {
 
     // MARK: - Homelab Custom Headers
 
-    public func homelabNetworkConfig() async -> HomelabNetworkConfig {
-        HomelabNetworkConfig(customHeaders: (try? await keychain.customHeaders()) ?? [:])
+    public func customHeaders() async -> [String: String] {
+        (try? await keychain.customHeaders()) ?? [:]
     }
 
-    public func updateHomelabNetworkConfig(_ config: HomelabNetworkConfig) async throws {
-        try await keychain.setCustomHeaders(config.customHeaders)
+    public func updateCustomHeaders(_ headers: [String: String]) async throws {
+        try await keychain.setCustomHeaders(headers)
         invalidateAPIClient()
     }
 
@@ -361,6 +357,14 @@ extension VaultEngine {
         unlockedUserKey = userKey
         unlockedAccount = account
         pendingInitialGrant = initialGrant
+        cachedAutoFillLoginItems = nil
+
+        if configuration.mode == .autoFill {
+            let local = (try? await database.loadLocalState()) ?? AccountLocalState()
+            equivalentMatcher = EquivalentDomainMatcher(groups: local.equivalentDomains)
+            recentUseCache = local.recentUse
+            return
+        }
 
         do {
             try await rebuildInMemoryProjections(userKey: userKey, expectedEpoch: targetEpoch)
@@ -376,6 +380,7 @@ extension VaultEngine {
 
         Task { [weak self] in
             await self?.sshAgentManager.refreshPublicIdentities()
+            await self?.emit(.vaultChanged)
         }
     }
 }

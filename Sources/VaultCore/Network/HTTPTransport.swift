@@ -7,6 +7,7 @@ final class DirectHTTPDelegate: NSObject, URLSessionDataDelegate, URLSessionDown
     private struct State {
         var didBlockRedirect = false
         var didExceedLimit = false
+        var receivedBytes: Int64 = 0
     }
 
     private let state = OSAllocatedUnfairLock<State>(initialState: State())
@@ -41,6 +42,38 @@ final class DirectHTTPDelegate: NSObject, URLSessionDataDelegate, URLSessionDown
             completionHandler(.performDefaultHandling, nil)
         } else {
             completionHandler(.cancelAuthenticationChallenge, nil)
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+    ) {
+        if response.expectedContentLength > 0 && response.expectedContentLength > maximumResponseBytes {
+            state.withLock { $0.didExceedLimit = true }
+            completionHandler(.cancel)
+            return
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive data: Data
+    ) {
+        let exceeded = state.withLock { s -> Bool in
+            s.receivedBytes += Int64(data.count)
+            if s.receivedBytes > maximumResponseBytes {
+                s.didExceedLimit = true
+                return true
+            }
+            return false
+        }
+        if exceeded {
+            dataTask.cancel()
         }
     }
 

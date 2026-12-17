@@ -52,29 +52,35 @@ struct AutoFillSavePasswordView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Destination") {
-                    Picker("Action", selection: $selectedTargetCipherID) {
-                        Text("Create New Login").tag(String?.none)
+                Section {
+                    Picker(selection: $selectedTargetCipherID) {
+                        Text("Create New Login", bundle: .vaultUI).tag(String?.none)
                         ForEach(existingMatches) { match in
                             let detail = match.username.flatMap { $0.isEmpty ? nil : " (\($0))" } ?? ""
-                            Text("Update \(match.title)\(detail)").tag(Optional(match.cipherID))
+                            Text("Update \(match.title)\(detail)", bundle: .vaultUI).tag(Optional(match.cipherID))
                         }
+                    } label: {
+                        Text("Action", bundle: .vaultUI)
                     }
+                } header: {
+                    Text("Destination", bundle: .vaultUI)
                 }
 
-                Section("Credential Details") {
-                    LabeledContent("Website") {
+                Section {
+                    LabeledContent {
                         Text(serviceIdentifier)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                    } label: {
+                        Text("Website", bundle: .vaultUI)
                     }
 
                     if selectedTargetCipherID == nil {
-                        TextField("Title", text: $title)
+                        TextField(text: $title) { Text("Title", bundle: .vaultUI) }
                             .autocorrectionDisabled()
                     }
 
-                    TextField("Username", text: $username)
+                    TextField(text: $username) { Text("Username", bundle: .vaultUI) }
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
 
@@ -106,18 +112,20 @@ struct AutoFillSavePasswordView: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel(revealPassword ? "Hide password" : "Show password")
+                        .accessibilityLabel(Text(revealPassword ? "Hide password" : "Show password", bundle: .vaultUI))
                     }
+                } header: {
+                    Text("Credential Details", bundle: .vaultUI)
                 }
             }
-            .navigationTitle(selectedTargetCipherID == nil ? "Save Password" : "Update Password")
+            .navigationTitle(Text(selectedTargetCipherID == nil ? "Save Password" : "Update Password", bundle: .vaultUI))
             .navigationBarTitleDisplayMode(.inline)
             .interactiveDismissDisabled(isSaving)
             .sensoryFeedback(.selection, trigger: revealHapticTrigger)
             .sensoryFeedback(.success, trigger: saveHapticTrigger)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel", action: onCancel)
+                    Button(action: onCancel) { Text("Cancel", bundle: .vaultUI) }
                         .disabled(isSaving)
                 }
                 ToolbarItem(placement: .confirmationAction) {
@@ -132,7 +140,7 @@ struct AutoFillSavePasswordView: View {
                             ProgressView()
                                 .controlSize(.small)
                         } else {
-                            Text("Save")
+                            Text("Save", bundle: .vaultUI)
                                 .fontWeight(.semibold)
                         }
                     }

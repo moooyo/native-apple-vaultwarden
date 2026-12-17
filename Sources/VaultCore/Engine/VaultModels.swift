@@ -11,7 +11,6 @@ public enum VaultCoreError: Error, LocalizedError, Sendable, Equatable {
     case twoFactorRequired(TwoFactorChallenge)
     case repromptRequired
     case itemNotFound
-    case folderNotFound
     case invalidInput(String)
     case offline
     case network(String)
@@ -31,7 +30,6 @@ public enum VaultCoreError: Error, LocalizedError, Sendable, Equatable {
         case .twoFactorRequired: return "Two-factor authentication is required."
         case .repromptRequired: return "Master password confirmation is required for this item."
         case .itemNotFound: return "The requested vault item could not be found."
-        case .folderNotFound: return "The requested folder could not be found."
         case .invalidInput(let msg): return msg
         case .offline: return "You appear to be offline. Connect to your server to make changes."
         case .network(let msg): return msg
@@ -45,9 +43,12 @@ public enum VaultCoreError: Error, LocalizedError, Sendable, Equatable {
         }
     }
 
-    public static func map(_ error: Error) -> VaultCoreError {
+    public static func map(_ error: Error, maximumAttachmentBytes: Int = 100 * 1024 * 1024) -> VaultCoreError {
         if let core = error as? VaultCoreError { return core }
         if error is CancellationError { return .cancelled }
+        if let cocoa = error as? CocoaError, cocoa.code == .fileReadTooLarge {
+            return .attachmentTooLarge(maximumBytes: maximumAttachmentBytes)
+        }
         if let bridge = error as? SecurityBridgeError { return .securityBridge(bridge) }
         if let storage = error as? VaultStorageError { return .storage(storage.localizedDescription) }
         if let crypto = error as? CryptoError { return .crypto(crypto.localizedDescription) }
@@ -127,11 +128,6 @@ public struct AccountInfo: Identifiable, Sendable, Equatable, Hashable {
         self.lastSyncDate = lastSyncDate
         self.lastRevisionDate = lastRevisionDate
     }
-}
-
-public struct HomelabNetworkConfig: Sendable, Equatable {
-    public var customHeaders: [String: String]
-    public init(customHeaders: [String: String] = [:]) { self.customHeaders = customHeaders }
 }
 
 // MARK: - Sync & Projection Models

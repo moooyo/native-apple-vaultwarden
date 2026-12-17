@@ -6,73 +6,54 @@ import VaultUI
 // MARK: - 3-Column Native macOS Workspace
 
 struct MacMainWorkspaceView: View {
+    @Environment(\.controlActiveState) private var controlActiveState
     @Bindable var appState: MacAppState
+    let store: VaultStore
     let account: AccountInfo
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
 
     var body: some View {
-        @Bindable var store = appState.store
-
         Group {
             if appState.sidebarSelection?.isWorkspaceOnly == true {
                 NavigationSplitView(columnVisibility: $columnVisibility) {
-                    MacSidebarColumnView(appState: appState)
+                    MacSidebarColumnView(appState: appState, store: store)
                         .navigationSplitViewColumnWidth(min: 232, ideal: 260, max: 310)
                 } detail: {
-                    MacVaultDetailColumnView(appState: appState, account: account)
+                    MacVaultDetailColumnView(appState: appState, store: store, account: account)
                         .navigationSplitViewColumnWidth(min: 540, ideal: 960)
                 }
             } else {
                 NavigationSplitView(columnVisibility: $columnVisibility) {
-                    MacSidebarColumnView(appState: appState)
+                    MacSidebarColumnView(appState: appState, store: store)
                         .navigationSplitViewColumnWidth(min: 232, ideal: 260, max: 310)
                 } content: {
-                    MacVaultListColumnView(appState: appState, account: account)
+                    MacVaultListColumnView(appState: appState, store: store, account: account)
                         .navigationSplitViewColumnWidth(min: 270, ideal: 300, max: 420)
                 } detail: {
-                    MacVaultDetailColumnView(appState: appState, account: account)
+                    MacVaultDetailColumnView(appState: appState, store: store, account: account)
                         .navigationSplitViewColumnWidth(min: 420, ideal: 620)
                         .searchable(
-                            text: $store.searchQuery,
+                            text: $appState.searchQuery,
                             isPresented: $appState.isSearchPresented,
                             placement: .toolbar,
-                            prompt: Text("Search")
+                            prompt: Text("Search", bundle: .vaultUI)
                         )
                 }
             }
         }
-        .environment(\.vaultToastCoordinator, appState.toastCoordinator)
-        .vaultToastHost(coordinator: appState.toastCoordinator)
-        .workspaceAlertsAndReprompt(store: appState.store)
-        .sheet(item: Binding(
-            get: { appState.activeEditModel.map(EditSheetToken.init) },
-            set: { if $0 == nil { appState.dismissEditSheet() } }
-        )) { token in
-            ItemEditSheet(
-                viewModel: token.viewModel,
-                onSaved: { savedCipher in
-                    appState.dismissEditSheet()
-                    if let savedID = savedCipher.id {
-                        appState.store.selectedCipherID = savedID
-                        if appState.sidebarSelection?.isWorkspaceOnly == true {
-                            appState.sidebarSelection = .allItems
-                        }
-                        Task {
-                            await appState.store.refreshProjections()
-                            appState.detailReloadToken &+= 1
-                        }
-                    }
-                },
-                onCancel: { appState.dismissEditSheet() }
-            )
-            .onDisappear { token.viewModel.clear() }
-            .frame(width: 560, height: 614)
+        .vaultToastHost(coordinator: store.toastCoordinator)
+        .workspaceAlertsAndReprompt(store: store, isActive: controlActiveState == .key)
+        .vaultItemEditSheet(token: $appState.editSheetToken, store: store) { _ in
+            if appState.sidebarSelection?.isWorkspaceOnly == true {
+                appState.sidebarSelection = .allItems
+            }
         }
         .onChange(of: appState.sidebarSelection) { _, newValue in
-            guard let destination = newValue else { return }
-            Task { await appState.applySidebarSelection(destination) }
+            if newValue?.isWorkspaceOnly == true {
+                store.clearSelection()
+            }
         }
-        .onChange(of: appState.store.vaultRevision) { _, _ in
+        .onChange(of: store.vaultRevision) { _, _ in
             appState.reconcileSidebarSelectionAfterVaultReload()
         }
     }
@@ -82,34 +63,36 @@ struct MacMainWorkspaceView: View {
 
 private struct MacSidebarColumnView: View {
     @Bindable var appState: MacAppState
+    let store: VaultStore
 
     var body: some View {
-        let store = appState.store
         List(selection: $appState.sidebarSelection) {
             Section {
-                Label("All Items", systemImage: "tray.full.fill")
+                Label { Text("All Items", bundle: .vaultUI) } icon: { Image(systemName: "tray.full.fill") }
                     .badge(store.activeCount())
                     .tag(MacSidebarDestination.allItems)
 
                 Label {
-                    Text("Pinned")
+                    Text("Pinned", bundle: .vaultUI)
                 } icon: {
                     Image(systemName: "star.fill").foregroundStyle(VaultTokens.Colors.pinned)
                 }
                 .badge(store.activeCount(favoritesOnly: true))
                 .tag(MacSidebarDestination.favorites)
 
-                Label("Codes", systemImage: "clock.badge.checkmark.fill")
+                Label { Text("Codes", bundle: .vaultUI) } icon: { Image(systemName: "clock.badge.checkmark.fill") }
                     .badge(store.totpItemCount)
                     .tag(MacSidebarDestination.codes)
             }
 
-            Section("Types") {
-                ForEach([CipherType.login, .card, .identity, .secureNote, .sshKey], id: \.self) { cipherType in
-                    Label(cipherType.pluralLocalizationKey, systemImage: cipherType.symbolName)
+            Section {
+                ForEach(CipherType.allCases, id: \.self) { cipherType in
+                    Label { cipherType.pluralLabelText } icon: { Image(systemName: cipherType.symbolName) }
                         .badge(store.activeCount(for: cipherType))
                         .tag(MacSidebarDestination.type(cipherType))
                 }
+            } header: {
+                Text("Types", bundle: .vaultUI)
             }
 
             Section {
@@ -118,50 +101,54 @@ private struct MacSidebarColumnView: View {
                         .badge(folder.itemCount)
                         .tag(MacSidebarDestination.folder(folder.id))
                         .contextMenu {
-                            Button("Rename Folder…") { store.beginRenameFolder(folder) }
-                            Button("Delete Folder", role: .destructive) { store.beginDeleteFolder(folder) }
+                            Button { store.beginRenameFolder(folder) } label: { Text("Rename Folder…", bundle: .vaultUI) }
+                            Button(role: .destructive) { store.beginDeleteFolder(folder) } label: { Text("Delete Folder", bundle: .vaultUI) }
                         }
                 }
                 if store.unfiledCount > 0 {
-                    Label("Unfiled", systemImage: "tray")
+                    Label { Text("Unfiled", bundle: .vaultUI) } icon: { Image(systemName: "tray") }
                         .badge(store.unfiledCount)
                         .tag(MacSidebarDestination.unfiled)
                 }
             } header: {
                 HStack {
-                    Text("Folders")
+                    Text("Folders", bundle: .vaultUI)
                     Spacer()
                     Button { store.beginCreateFolder() } label: {
                         Image(systemName: "plus").font(.caption)
                     }
                     .buttonStyle(.plain)
-                    .help("New Folder")
-                    .accessibilityLabel("New Folder")
+                    .help(Text("New Folder", bundle: .vaultUI))
+                    .accessibilityLabel(Text("New Folder", bundle: .vaultUI))
                 }
             }
 
-            Section("Tools") {
-                Label("Generator", systemImage: "wand.and.stars")
+            Section {
+                Label { Text("Generator", bundle: .vaultUI) } icon: { Image(systemName: "wand.and.stars") }
                     .tag(MacSidebarDestination.generator)
 
                 let hasSyncError = store.syncStatus.lastError != nil
                 Label {
-                    Text("Sync Status")
+                    Text("Sync Status", bundle: .vaultUI)
                 } icon: {
                     Image(systemName: hasSyncError ? "exclamationmark.triangle.fill" : "arrow.triangle.2.circlepath")
                         .foregroundStyle(hasSyncError ? VaultTokens.Colors.weak : Color.secondary)
                 }
                 .tag(MacSidebarDestination.sync)
+            } header: {
+                Text("Tools", bundle: .vaultUI)
             }
 
-            Section("Hidden Items") {
-                Label("Archive", systemImage: "archivebox.fill")
+            Section {
+                Label { Text("Archive", bundle: .vaultUI) } icon: { Image(systemName: "archivebox.fill") }
                     .badge(store.archivedCount)
                     .tag(MacSidebarDestination.archive)
 
-                Label("Trash", systemImage: "trash.fill")
+                Label { Text("Trash", bundle: .vaultUI) } icon: { Image(systemName: "trash.fill") }
                     .badge(store.trashedCount)
                     .tag(MacSidebarDestination.trash)
+            } header: {
+                Text("Hidden Items", bundle: .vaultUI)
             }
         }
         .listStyle(.sidebar)

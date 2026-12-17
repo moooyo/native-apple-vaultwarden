@@ -65,11 +65,15 @@ struct VaultDatabaseAndSecurityTests {
             ciphers: [cipher],
             folders: [],
             equivalentDomains: [["apple.com", "icloud.com"]],
-            syncState: VaultSyncState(lastSyncDate: Date(), lastRevisionDate: "rev-1")
+            lastSyncDate: Date(),
+            lastRevisionDate: "rev-1"
         )
 
         let logins = try await db.ciphers(ofType: .login)
         #expect(logins.count == 1)
+        let targeted = try await db.ciphers(ids: ["c1", "missing-id"])
+        #expect(targeted.count == 1)
+        #expect(targeted[0].id == "c1")
         let rebuilt = try #require(try VaultCrypto.buildItemIndex(from: logins[0], using: userKey))
         #expect(rebuilt.name == "GitHub")
         #expect(rebuilt.domains == ["com.github.storm"])
@@ -134,5 +138,10 @@ struct VaultDatabaseAndSecurityTests {
         #expect(identities.allSatisfy { $0.recordIdentifier == "raw-cipher-uuid-42" })
         #expect(identities.contains { $0.kind == .password && $0.serviceIdentifier == "example.com" })
         #expect(identities.contains { $0.kind == .oneTimeCode && $0.serviceIdentifier == "example.com" })
+
+        // Reprompt-protected items are excluded from QuickType so AutoFill never offers an unfillable entry.
+        let repromptCipher = CipherResponse(id: "reprompt-1", type: .login, name: req.name, reprompt: 1, login: req.login, revisionDate: Date())
+        let repromptItem = try #require(try VaultCrypto.buildItemIndex(from: repromptCipher, using: userKey))
+        #expect(SystemCredentialIdentityPublisher.buildIdentities(items: [repromptItem], recentUse: [:]).isEmpty)
     }
 }

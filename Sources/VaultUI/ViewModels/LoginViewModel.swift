@@ -24,7 +24,6 @@ public final class LoginViewModel {
     public var errorMessage: String?
     public private(set) var emailCodeSentMessage: String?
     public private(set) var passwordHintMessage: String?
-    public private(set) var authenticatedAccount: AccountInfo?
     public private(set) var hasPendingTwoFactorPassword: Bool = false
 
     @ObservationIgnored private let store: VaultStore
@@ -158,7 +157,6 @@ public final class LoginViewModel {
             twoFactorChallenge = nil
             twoFactorProvider = nil
             twoFactorCode = ""
-            authenticatedAccount = account
             await store.refreshAll()
             _ = await store.sync(forceFullSync: true)
             return account
@@ -195,7 +193,7 @@ public final class LoginViewModel {
         errorMessage = nil
         emailCodeSentMessage = nil
 
-        let headers = (try? parseCustomHeadersText(customHeadersText)) ?? pendingCustomHeaders
+        let headers = resolvedActiveCustomHeaders()
         do {
             try await store.engine.sendTwoFactorEmail(
                 serverURL: trimmedServer,
@@ -220,7 +218,7 @@ public final class LoginViewModel {
         errorMessage = nil
         passwordHintMessage = nil
 
-        let headers = (try? parseCustomHeadersText(customHeadersText)) ?? pendingCustomHeaders
+        let headers = resolvedActiveCustomHeaders()
         do {
             try await store.engine.requestPasswordHint(
                 serverURL: trimmedServer,
@@ -231,6 +229,14 @@ public final class LoginViewModel {
         } catch {
             errorMessage = VaultCoreError.map(error).localizedDescription
         }
+    }
+
+    private func resolvedActiveCustomHeaders() -> [String: String] {
+        if !customHeadersText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let parsed = try? parseCustomHeadersText(customHeadersText) {
+            return parsed
+        }
+        return pendingCustomHeaders
     }
 
     private static func preferredProvider(from providers: [TwoFactorProvider]) -> TwoFactorProvider? {

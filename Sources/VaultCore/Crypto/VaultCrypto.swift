@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 import VaultBase
 
-/// Offloads blocking KDF or streaming attachment file crypto off Swift's cooperative thread pool.
+/// Offloads blocking KDF, bulk indexing, or streaming attachment file crypto off Swift's cooperative thread pool.
 public func offloadBlocking<T: Sendable>(
     _ work: @escaping @Sendable () throws -> T
 ) async throws -> T {
@@ -51,9 +51,6 @@ public enum VaultCrypto {
         maximumMemoryKiB: Int = KDF.defaultMaximumMemoryKiB
     ) async throws -> (userKey: SymmetricCryptoKey, masterPasswordHash: String) {
         let encUserKey = try EncString(parsing: protectedUserKey)
-        guard encUserKey.type == .aesCbc256_HmacSha256_B64 else {
-            throw CryptoError.unsupportedEncStringType(encUserKey.type.rawValue)
-        }
 
         return try await offloadBlocking {
             let masterKey = try KDF.deriveMasterKey(
@@ -106,9 +103,6 @@ public enum VaultCrypto {
         guard let enc = encCipherKey else {
             return (userKey, false)
         }
-        guard enc.type == .aesCbc256_HmacSha256_B64 else {
-            throw CryptoError.unsupportedEncStringType(enc.type.rawValue)
-        }
         let unwrapped = try SymmetricCrypto.decryptToSecretBox(enc, using: userKey)
         return (try SymmetricCryptoKey(combined: unwrapped), true)
     }
@@ -156,7 +150,7 @@ public enum VaultCrypto {
             if seenTerms.insert(low).inserted { searchTerms.append(low) }
         }
 
-        let name = nonEmpty(try? decryptString(cipher.name, using: key)) ?? "Untitled"
+        let name = nonEmpty(try? SymmetricCrypto.decryptString(cipher.name, using: key)) ?? "Untitled"
         addTerm(name)
 
         var subtitle: String?
@@ -203,9 +197,9 @@ public enum VaultCrypto {
                 }
 
                 for pk in login.fido2Credentials ?? [] {
-                    guard let rawRP = try? decryptOptional(pk.rpId, using: key),
+                    guard let rawRP = try? decryptOptional(pk.rpID, using: key),
                           let normalizedRP = DomainNormalizer.normalizeRPID(rawRP),
-                          let rawCredID = try? decryptOptional(pk.credentialId, using: key),
+                          let rawCredID = try? decryptOptional(pk.credentialID, using: key),
                           let credBytes = CredentialIDCodec.decode(rawCredID),
                           !credBytes.isEmpty else {
                         continue
@@ -215,7 +209,9 @@ public enum VaultCrypto {
                     let userName = nonEmpty(try? decryptOptional(pk.userName, using: key))
                     let userDisplayName = nonEmpty(try? decryptOptional(pk.userDisplayName, using: key))
                     let disc = (try? decryptOptional(pk.discoverable, using: key))?.lowercased() ?? "true"
-                    let validKey = pk.keyValue.flatMap { try? isValidPKCS8KeyBytes($0, using: key) } ?? false
+                    // Avoid expensive ASN.1/CryptoKit DER key parsing during bulk indexing;
+                    // verify non-empty Base64/Base64URL key material here and parse DER on assertion.
+                    let validKey = pk.keyValue.flatMap { try? hasNonEmptyKeyMaterial($0, using: key) } ?? false
 
                     indexedPasskeys.append(
                         IndexedPasskey(
@@ -332,6 +328,19 @@ public enum VaultCrypto {
         return result
     }
 
+    /// Runs bulk item indexing off Swift's cooperative thread pool using an isolated key copy.
+    public static func buildItemIndicesOffloaded(
+        from ciphers: [CipherResponse],
+        using userKey: SymmetricCryptoKey
+    ) async throws -> [VaultItemIndex] {
+        guard !ciphers.isEmpty else { return [] }
+        let keyCopy = userKey.isolatedCopy()
+        return try await offloadBlocking {
+            defer { keyCopy.erase() }
+            return try buildItemIndices(from: ciphers, using: keyCopy)
+        }
+    }
+
     // MARK: - Full Cipher Decrypt & Encrypt
 
     public static func decryptCipher(
@@ -342,38 +351,24 @@ public enum VaultCrypto {
         let key = resolved.key
         defer { if resolved.ownsKey { key.erase() } }
 
-        let name = try decryptString(cipher.name, using: key)
-        let notes = try decryptOptional(cipher.notes, using: key)
+        let dec: (EncString?) throws -> String? = { try decryptOptional($0, using: key) }
+
+        let name = try SymmetricCrypto.decryptString(cipher.name, using: key)
+        let notes = try dec(cipher.notes)
 
         let body: CipherBody
         switch cipher.type {
         case .login:
             let l = cipher.login
             let uris: [PlaintextUri] = try (l?.uris ?? []).compactMap { u in
-                guard let dec = try decryptOptional(u.uri, using: key) else { return nil }
-                return PlaintextUri(uri: dec, match: u.match)
+                guard let uri = try dec(u.uri) else { return nil }
+                return PlaintextUri(uri: uri, match: u.match)
             }
-            let passkeys: [PlaintextPasskey] = try (l?.fido2Credentials ?? []).map { pk in
-                PlaintextPasskey(
-                    credentialID: try decryptOptional(pk.credentialId, using: key),
-                    keyType: try decryptOptional(pk.keyType, using: key),
-                    keyAlgorithm: try decryptOptional(pk.keyAlgorithm, using: key),
-                    keyCurve: try decryptOptional(pk.keyCurve, using: key),
-                    keyValue: try decryptOptional(pk.keyValue, using: key),
-                    rpID: try decryptOptional(pk.rpId, using: key),
-                    rpName: try decryptOptional(pk.rpName, using: key),
-                    userHandle: try decryptOptional(pk.userHandle, using: key),
-                    userName: try decryptOptional(pk.userName, using: key),
-                    userDisplayName: try decryptOptional(pk.userDisplayName, using: key),
-                    counter: try decryptOptional(pk.counter, using: key),
-                    discoverable: try decryptOptional(pk.discoverable, using: key),
-                    creationDate: pk.creationDate
-                )
-            }
+            let passkeys: [PlaintextPasskey] = try (l?.fido2Credentials ?? []).map { try $0.mapFields(dec) }
             body = .login(PlaintextLogin(
-                username: try decryptOptional(l?.username, using: key),
-                password: try decryptOptional(l?.password, using: key),
-                totp: try decryptOptional(l?.totp, using: key),
+                username: try dec(l?.username),
+                password: try dec(l?.password),
+                totp: try dec(l?.totp),
                 uris: uris,
                 passkeys: passkeys,
                 passwordRevisionDate: l?.passwordRevisionDate
@@ -383,73 +378,28 @@ public enum VaultCrypto {
             body = .secureNote(PlaintextSecureNote(type: cipher.secureNote?.type ?? .generic))
 
         case .card:
-            let c = cipher.card
-            body = .card(PlaintextCard(
-                cardholderName: try decryptOptional(c?.cardholderName, using: key),
-                brand: try decryptOptional(c?.brand, using: key),
-                number: try decryptOptional(c?.number, using: key),
-                expMonth: try decryptOptional(c?.expMonth, using: key),
-                expYear: try decryptOptional(c?.expYear, using: key),
-                code: try decryptOptional(c?.code, using: key)
-            ))
+            body = .card(try (cipher.card ?? CardModel()).mapFields(dec))
 
         case .identity:
-            let id = cipher.identity
-            body = .identity(PlaintextIdentity(
-                title: try decryptOptional(id?.title, using: key),
-                firstName: try decryptOptional(id?.firstName, using: key),
-                middleName: try decryptOptional(id?.middleName, using: key),
-                lastName: try decryptOptional(id?.lastName, using: key),
-                address1: try decryptOptional(id?.address1, using: key),
-                address2: try decryptOptional(id?.address2, using: key),
-                address3: try decryptOptional(id?.address3, using: key),
-                city: try decryptOptional(id?.city, using: key),
-                state: try decryptOptional(id?.state, using: key),
-                postalCode: try decryptOptional(id?.postalCode, using: key),
-                country: try decryptOptional(id?.country, using: key),
-                company: try decryptOptional(id?.company, using: key),
-                email: try decryptOptional(id?.email, using: key),
-                phone: try decryptOptional(id?.phone, using: key),
-                ssn: try decryptOptional(id?.ssn, using: key),
-                username: try decryptOptional(id?.username, using: key),
-                passportNumber: try decryptOptional(id?.passportNumber, using: key),
-                licenseNumber: try decryptOptional(id?.licenseNumber, using: key)
-            ))
+            body = .identity(try (cipher.identity ?? IdentityModel()).mapFields(dec))
 
         case .sshKey:
-            let s = cipher.sshKey
-            body = .sshKey(PlaintextSshKey(
-                privateKey: try decryptOptional(s?.privateKey, using: key),
-                publicKey: try decryptOptional(s?.publicKey, using: key),
-                keyFingerprint: try decryptOptional(s?.keyFingerprint, using: key)
-            ))
+            body = .sshKey(try (cipher.sshKey ?? SshKeyModel()).mapFields(dec))
         }
 
-        let fields: [PlaintextField] = try (cipher.fields ?? []).map { f in
-            PlaintextField(
-                type: f.type,
-                name: try decryptOptional(f.name, using: key),
-                value: try decryptOptional(f.value, using: key),
-                linkedID: f.linkedId
-            )
-        }
-
+        let fields: [PlaintextField] = try (cipher.fields ?? []).map { try $0.mapFields(dec) }
         let attachments: [PlaintextAttachment] = try (cipher.attachments ?? []).compactMap { a in
             guard let attID = a.id else { return nil }
             return PlaintextAttachment(
                 id: attID,
-                fileName: try decryptOptional(a.fileName, using: key) ?? "attachment",
+                fileName: try dec(a.fileName) ?? "attachment",
                 size: a.size,
                 sizeName: a.sizeName,
                 url: a.url
             )
         }
-
-        let history: [PlaintextPasswordHistory] = try (cipher.passwordHistory ?? []).map { h in
-            PlaintextPasswordHistory(
-                password: try decryptString(h.password, using: key),
-                lastUsedDate: h.lastUsedDate
-            )
+        let history: [PlaintextPasswordHistory] = try (cipher.passwordHistory ?? []).map {
+            try $0.mapField { try SymmetricCrypto.decryptString($0, using: key) }
         }
 
         return PlaintextCipher(
@@ -478,7 +428,7 @@ public enum VaultCrypto {
         guard cipher.type == .login, let encTOTP = cipher.login?.totp else { return nil }
         let resolved = try resolveCipherKey(encCipherKey: cipher.key, userKey: userKey)
         defer { if resolved.ownsKey { resolved.key.erase() } }
-        return nonEmpty(try decryptString(encTOTP, using: resolved.key))
+        return nonEmpty(try SymmetricCrypto.decryptString(encTOTP, using: resolved.key))
     }
 
     public static func encryptCipher(
@@ -499,9 +449,7 @@ public enum VaultCrypto {
         } else if plaintext.id == nil && plaintext.attachments.isEmpty && plaintext.usesPerItemKey {
             let fresh = try SymmetricCryptoKey.random()
             let wrapped = try fresh.withLiveCombinedBytes { bytes in
-                var copy = Data(bytes)
-                defer { copy.withUnsafeMutableBytes(SecureBytes.erase) }
-                return try SymmetricCrypto.encrypt(copy, using: userKey)
+                try SymmetricCrypto.encrypt(bytes, using: userKey)
             }
             key = fresh
             ownsKey = true
@@ -513,8 +461,10 @@ public enum VaultCrypto {
         }
         defer { if ownsKey { key.erase() } }
 
+        let enc: (String?) throws -> EncString? = { try encryptOptional($0, using: key) }
+
         let encName = try SymmetricCrypto.encrypt(plaintext.name, using: key)
-        let encNotes = try encryptOptional(plaintext.notes, using: key)
+        let encNotes = try enc(plaintext.notes)
 
         var encLogin: LoginModel?
         var encSecureNote: SecureNoteModel?
@@ -529,27 +479,11 @@ public enum VaultCrypto {
                 let encChecksum = try SymmetricCrypto.encrypt(LoginURIChecksum.encoded(u.uri), using: key)
                 return LoginUriModel(uri: encURI, match: u.match, uriChecksum: encChecksum)
             }
-            let fido2: [Fido2CredentialModel]? = try l.passkeys.isEmpty ? nil : l.passkeys.map { pk in
-                Fido2CredentialModel(
-                    credentialId: try encryptOptional(pk.credentialID, using: key),
-                    keyType: try encryptOptional(pk.keyType, using: key),
-                    keyAlgorithm: try encryptOptional(pk.keyAlgorithm, using: key),
-                    keyCurve: try encryptOptional(pk.keyCurve, using: key),
-                    keyValue: try encryptOptional(pk.keyValue, using: key),
-                    rpId: try encryptOptional(pk.rpID, using: key),
-                    rpName: try encryptOptional(pk.rpName, using: key),
-                    userHandle: try encryptOptional(pk.userHandle, using: key),
-                    userName: try encryptOptional(pk.userName, using: key),
-                    userDisplayName: try encryptOptional(pk.userDisplayName, using: key),
-                    counter: try encryptOptional(pk.counter, using: key),
-                    discoverable: try encryptOptional(pk.discoverable, using: key),
-                    creationDate: pk.creationDate
-                )
-            }
+            let fido2: [Fido2CredentialModel]? = try l.passkeys.isEmpty ? nil : l.passkeys.map { try $0.mapFields(enc) }
             encLogin = LoginModel(
-                username: try encryptOptional(l.username, using: key),
-                password: try encryptOptional(l.password, using: key),
-                totp: try encryptOptional(l.totp, using: key),
+                username: try enc(l.username),
+                password: try enc(l.password),
+                totp: try enc(l.totp),
                 uris: uris,
                 fido2Credentials: fido2,
                 passwordRevisionDate: l.passwordRevisionDate
@@ -559,59 +493,18 @@ public enum VaultCrypto {
             encSecureNote = SecureNoteModel(type: n.type)
 
         case .card(let c):
-            encCard = CardModel(
-                cardholderName: try encryptOptional(c.cardholderName, using: key),
-                brand: try encryptOptional(c.brand, using: key),
-                number: try encryptOptional(c.number, using: key),
-                expMonth: try encryptOptional(c.expMonth, using: key),
-                expYear: try encryptOptional(c.expYear, using: key),
-                code: try encryptOptional(c.code, using: key)
-            )
+            encCard = try c.mapFields(enc)
 
         case .identity(let id):
-            encIdentity = IdentityModel(
-                title: try encryptOptional(id.title, using: key),
-                firstName: try encryptOptional(id.firstName, using: key),
-                middleName: try encryptOptional(id.middleName, using: key),
-                lastName: try encryptOptional(id.lastName, using: key),
-                address1: try encryptOptional(id.address1, using: key),
-                address2: try encryptOptional(id.address2, using: key),
-                address3: try encryptOptional(id.address3, using: key),
-                city: try encryptOptional(id.city, using: key),
-                state: try encryptOptional(id.state, using: key),
-                postalCode: try encryptOptional(id.postalCode, using: key),
-                country: try encryptOptional(id.country, using: key),
-                company: try encryptOptional(id.company, using: key),
-                email: try encryptOptional(id.email, using: key),
-                phone: try encryptOptional(id.phone, using: key),
-                ssn: try encryptOptional(id.ssn, using: key),
-                username: try encryptOptional(id.username, using: key),
-                passportNumber: try encryptOptional(id.passportNumber, using: key),
-                licenseNumber: try encryptOptional(id.licenseNumber, using: key)
-            )
+            encIdentity = try id.mapFields(enc)
 
         case .sshKey(let s):
-            encSshKey = SshKeyModel(
-                privateKey: try encryptOptional(s.privateKey, using: key),
-                publicKey: try encryptOptional(s.publicKey, using: key),
-                keyFingerprint: try encryptOptional(s.keyFingerprint, using: key)
-            )
+            encSshKey = try s.mapFields(enc)
         }
 
-        let encFields: [FieldModel]? = try plaintext.fields.isEmpty ? nil : plaintext.fields.map { f in
-            FieldModel(
-                type: f.type,
-                name: try encryptOptional(f.name, using: key),
-                value: try encryptOptional(f.value, using: key),
-                linkedId: f.linkedID
-            )
-        }
-
-        let encHistory: [PasswordHistoryModel]? = try plaintext.passwordHistory.isEmpty ? nil : plaintext.passwordHistory.map { h in
-            PasswordHistoryModel(
-                password: try SymmetricCrypto.encrypt(h.password, using: key),
-                lastUsedDate: h.lastUsedDate
-            )
+        let encFields: [FieldModel]? = try plaintext.fields.isEmpty ? nil : plaintext.fields.map { try $0.mapFields(enc) }
+        let encHistory: [PasswordHistoryModel]? = try plaintext.passwordHistory.isEmpty ? nil : plaintext.passwordHistory.map {
+            try $0.mapField { try SymmetricCrypto.encrypt($0, using: key) }
         }
 
         return CipherRequest(
@@ -633,7 +526,7 @@ public enum VaultCrypto {
         )
     }
 
-    // MARK: - Folders & Attachments
+    // MARK: - SSH Keys, Folders & Attachments
 
     /// Decrypts ONLY the item name and SSH public key without touching `sshKey.privateKey`.
     public static func decryptSSHPublicKeyAndName(
@@ -646,8 +539,24 @@ public enum VaultCrypto {
         guard let pubKey = try decryptOptional(pubEnc, using: resolved.key), !pubKey.isEmpty else {
             return nil
         }
-        let name = (try? decryptString(cipher.name, using: resolved.key))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = (try? SymmetricCrypto.decryptString(cipher.name, using: resolved.key))?.trimmingCharacters(in: .whitespacesAndNewlines)
         return (name?.isEmpty == false ? name! : "SSH Key", pubKey)
+    }
+
+    /// Decrypts ONLY `sshKey.privateKey` directly into an erasable `SecretBox` (never materializing an ARC `String`).
+    public static func decryptSSHPrivateKey(
+        _ cipher: CipherResponse,
+        using userKey: SymmetricCryptoKey
+    ) throws -> SecretBox? {
+        guard cipher.type == .sshKey, let privEnc = cipher.sshKey?.privateKey else { return nil }
+        let resolved = try resolveCipherKey(encCipherKey: cipher.key, userKey: userKey)
+        defer { if resolved.ownsKey { resolved.key.erase() } }
+        let box = try SymmetricCrypto.decryptToSecretBox(privEnc, using: resolved.key)
+        guard !box.isEmpty else {
+            box.erase()
+            return nil
+        }
+        return box
     }
 
     public static func decryptFolder(
@@ -655,7 +564,7 @@ public enum VaultCrypto {
         itemCount: Int = 0,
         using userKey: SymmetricCryptoKey
     ) -> FolderSummary {
-        let name = (try? decryptString(folder.name, using: userKey)) ?? "[Unreadable Folder]"
+        let name = (try? SymmetricCrypto.decryptString(folder.name, using: userKey)) ?? "[Unreadable Folder]"
         return FolderSummary(
             id: folder.id,
             name: name,
@@ -678,9 +587,7 @@ public enum VaultCrypto {
 
         let contentKey = try SymmetricCryptoKey.random()
         let wrapped = try contentKey.withLiveCombinedBytes { bytes in
-            var copy = Data(bytes)
-            defer { copy.withUnsafeMutableBytes(SecureBytes.erase) }
-            return try SymmetricCrypto.encrypt(copy, using: resolved.key)
+            try SymmetricCrypto.encrypt(bytes, using: resolved.key)
         }
         let encFileName = try SymmetricCrypto.encrypt(fileName, using: resolved.key)
         return PreparedAttachmentUpload(
@@ -712,16 +619,9 @@ public enum VaultCrypto {
 
     // MARK: - Low-Level Helpers
 
-    public static func decryptString(_ enc: EncString, using key: SymmetricCryptoKey) throws -> String {
-        guard enc.type == .aesCbc256_HmacSha256_B64 else {
-            throw CryptoError.unsupportedEncStringType(enc.type.rawValue)
-        }
-        return try SymmetricCrypto.decryptString(enc, using: key)
-    }
-
     public static func decryptOptional(_ enc: EncString?, using key: SymmetricCryptoKey) throws -> String? {
         guard let enc else { return nil }
-        return try decryptString(enc, using: key)
+        return try SymmetricCrypto.decryptString(enc, using: key)
     }
 
     public static func encryptOptional(_ raw: String?, using key: SymmetricCryptoKey) throws -> EncString? {
@@ -729,21 +629,14 @@ public enum VaultCrypto {
         return try SymmetricCrypto.encrypt(raw, using: key)
     }
 
-    private static func decryptData(_ enc: EncString, using key: SymmetricCryptoKey) throws -> Data {
-        guard enc.type == .aesCbc256_HmacSha256_B64 else {
-            throw CryptoError.unsupportedEncStringType(enc.type.rawValue)
-        }
-        return try SymmetricCrypto.decrypt(enc, using: key)
-    }
-
     private static func hasNonEmptySecretBytes(_ enc: EncString, using key: SymmetricCryptoKey) throws -> Bool {
-        var bytes = try decryptData(enc, using: key)
+        var bytes = try SymmetricCrypto.decrypt(enc, using: key)
         defer { bytes.withUnsafeMutableBytes(SecureBytes.erase) }
         return bytes.contains { !isASCIIWhitespace($0) }
     }
 
     private static func validateTOTPSecretBytes(_ enc: EncString, using key: SymmetricCryptoKey) throws -> (nonEmpty: Bool, valid: Bool) {
-        var bytes = try decryptData(enc, using: key)
+        var bytes = try SymmetricCrypto.decrypt(enc, using: key)
         defer { bytes.withUnsafeMutableBytes(SecureBytes.erase) }
         let nonEmpty = bytes.contains { !isASCIIWhitespace($0) }
         guard nonEmpty else { return (false, false) }
@@ -752,7 +645,7 @@ public enum VaultCrypto {
     }
 
     private static func decryptCardLastFourDigits(_ enc: EncString, using key: SymmetricCryptoKey) throws -> String? {
-        var bytes = try decryptData(enc, using: key)
+        var bytes = try SymmetricCrypto.decrypt(enc, using: key)
         defer { bytes.withUnsafeMutableBytes(SecureBytes.erase) }
         var lastFour: [UInt8] = []
         for byte in bytes.reversed() where byte >= UInt8(ascii: "0") && byte <= UInt8(ascii: "9") {
@@ -764,23 +657,25 @@ public enum VaultCrypto {
         return String(decoding: lastFour, as: UTF8.self)
     }
 
-    private static func isValidPKCS8KeyBytes(_ enc: EncString, using key: SymmetricCryptoKey) throws -> Bool {
-        var bytes = try decryptData(enc, using: key)
+    /// Lightweight check that passkey `keyValue` decrypts to non-empty Base64/Base64URL bytes
+    /// without paying full PKCS#8 ASN.1 + CryptoKit key instantiation during bulk indexing.
+    private static func hasNonEmptyKeyMaterial(_ enc: EncString, using key: SymmetricCryptoKey) throws -> Bool {
+        var bytes = try SymmetricCrypto.decrypt(enc, using: key)
         defer { bytes.withUnsafeMutableBytes(SecureBytes.erase) }
         var start = bytes.startIndex
         var end = bytes.endIndex
         while start < end && isASCIIWhitespace(bytes[start]) { start += 1 }
         while end > start && isASCIIWhitespace(bytes[end - 1]) { end -= 1 }
-        guard start < end else { return false }
-        var trimmed = Data(bytes[start..<end])
-        defer { trimmed.withUnsafeMutableBytes(SecureBytes.erase) }
-        guard let str = String(data: trimmed, encoding: .utf8),
-              var der = Base64URL.decode(str) ?? Data(base64Encoded: trimmed),
-              !der.isEmpty else {
-            return false
+        guard end - start >= 16 else { return false }
+        for b in bytes[start..<end] {
+            let valid = (b >= 0x41 && b <= 0x5A) // A-Z
+                || (b >= 0x61 && b <= 0x7A) // a-z
+                || (b >= 0x30 && b <= 0x39) // 0-9
+                || b == 0x2B || b == 0x2F || b == 0x3D // + / =
+                || b == 0x2D || b == 0x5F // - _
+            if !valid { return false }
         }
-        defer { der.withUnsafeMutableBytes(SecureBytes.erase) }
-        return (try? CredentialKey(pkcs8Representation: der)) != nil
+        return true
     }
 
     private static func isASCIIWhitespace(_ byte: UInt8) -> Bool {

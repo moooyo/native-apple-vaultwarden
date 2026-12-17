@@ -90,8 +90,8 @@ struct HomelabNetworkSheet: View {
             .task {
                 switch mode {
                 case .accountSettings(let store):
-                    let cfg = await store.engine.homelabNetworkConfig()
-                    activeHeaderNames = cfg.customHeaders.keys.sorted()
+                    let headers = await store.engine.customHeaders()
+                    activeHeaderNames = headers.keys.sorted()
                 case .preLogin(let loginVM):
                     if let parsed = try? parseCustomHeadersText(loginVM.customHeadersText) {
                         activeHeaderNames = parsed.keys.sorted()
@@ -131,7 +131,7 @@ struct HomelabNetworkSheet: View {
             isSaving = true
             defer { isSaving = false }
             do {
-                try await store.engine.updateHomelabNetworkConfig(HomelabNetworkConfig(customHeaders: headersPatch))
+                try await store.engine.updateCustomHeaders(headersPatch)
                 onDismiss()
             } catch {
                 localError = VaultCoreError.map(error).localizedDescription

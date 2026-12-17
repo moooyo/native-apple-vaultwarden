@@ -49,7 +49,13 @@ public protocol SecureEnclaveKeyStore: Sendable {
     func hasKey(tag: String, accessGroup: String) async -> Bool
     func deleteKey(tag: String, accessGroup: String) async
     func wrap(_ plaintext: Data, tag: String, accessGroup: String) async throws -> Data
-    func unwrap(_ ciphertext: Data, tag: String, accessGroup: String, reason: String) async throws -> Data
+    func unwrap(_ ciphertext: Data, tag: String, accessGroup: String, reason: String, fallbackTitle: String?) async throws -> Data
+}
+
+extension SecureEnclaveKeyStore {
+    public func unwrap(_ ciphertext: Data, tag: String, accessGroup: String, reason: String) async throws -> Data {
+        try await unwrap(ciphertext, tag: tag, accessGroup: accessGroup, reason: reason, fallbackTitle: nil)
+    }
 }
 
 // MARK: - Data Protection Keychain Backend (Off Cooperative Pool)
@@ -63,7 +69,8 @@ private let keychainIOQueue = DispatchQueue(
 private func runKeychainBlocking<T: Sendable>(
     _ work: @escaping @Sendable () throws -> T
 ) async throws -> T {
-    try await withCheckedThrowingContinuation { continuation in
+    try Task.checkCancellation()
+    return try await withCheckedThrowingContinuation { continuation in
         keychainIOQueue.async {
             do {
                 continuation.resume(returning: try work())
@@ -261,10 +268,18 @@ public final class DataProtectionSecureEnclaveKeyStore: SecureEnclaveKeyStore, S
         }
     }
 
-    public func unwrap(_ ciphertext: Data, tag: String, accessGroup: String, reason: String) async throws -> Data {
+    public func unwrap(
+        _ ciphertext: Data,
+        tag: String,
+        accessGroup: String,
+        reason: String,
+        fallbackTitle: String? = nil
+    ) async throws -> Data {
+        struct UncheckedLAContext: @unchecked Sendable { let value: LAContext }
         let context = LAContext()
         context.touchIDAuthenticationAllowableReuseDuration = 0
-        context.localizedFallbackTitle = String(localized: "Use Master Password")
+        context.localizedFallbackTitle = fallbackTitle ?? ""
+        let boxedContext = UncheckedLAContext(value: context)
 
         var evalError: NSError?
         guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &evalError) else {
@@ -272,7 +287,11 @@ public final class DataProtectionSecureEnclaveKeyStore: SecureEnclaveKeyStore, S
         }
 
         do {
-            let ok = try await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason)
+            let ok = try await withTaskCancellationHandler {
+                try await boxedContext.value.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason)
+            } onCancel: {
+                boxedContext.value.invalidate()
+            }
             guard ok else { throw SecurityBridgeError.authenticationFailed }
         } catch let laError as LAError {
             switch laError.code {
@@ -289,8 +308,6 @@ public final class DataProtectionSecureEnclaveKeyStore: SecureEnclaveKeyStore, S
 
         context.interactionNotAllowed = true
         defer { context.invalidate() }
-        struct UncheckedLAContext: @unchecked Sendable { let value: LAContext }
-        let boxedContext = UncheckedLAContext(value: context)
 
         return try await runKeychainBlocking {
             let privateKey = try Self.copyPrivateKeyRef(tag: tag, accessGroup: accessGroup, context: boxedContext.value)
@@ -356,13 +373,14 @@ private struct UnavailableKeychainItemStore: KeychainItemStore {
 // MARK: - Single-Account Shared KeychainStore
 
 /// Single-account Data Protection Keychain & Secure Enclave biometric store shared by host and AutoFill.
-public actor KeychainStore {
+/// Stateless `Sendable` wrapper so independent keychain reads/writes do not serialize behind an unnecessary actor.
+public final class KeychainStore: Sendable {
     public enum Configuration: Sendable, Equatable {
         case dataProtection(accessGroup: String, service: String)
         case unavailable
     }
 
-    public nonisolated let configuration: Configuration
+    public let configuration: Configuration
 
     private let itemStore: any KeychainItemStore
     private let secureEnclave: (any SecureEnclaveKeyStore)?
@@ -482,7 +500,7 @@ public actor KeychainStore {
         }
     }
 
-    public func unlockWithBiometrics(reason: String) async throws -> SymmetricCryptoKey {
+    public func unlockWithBiometrics(reason: String, fallbackTitle: String? = nil) async throws -> SymmetricCryptoKey {
         guard let secureEnclave else { throw SecurityBridgeError.unavailable }
         let tag = OpenVaultConstants.KeychainItem.biometricSEKeyTag
         let item = OpenVaultConstants.KeychainItem.biometricWrappedKey
@@ -496,7 +514,13 @@ public actor KeychainStore {
 
         var rawKey: Data
         do {
-            rawKey = try await secureEnclave.unwrap(ciphertext, tag: tag, accessGroup: accessGroup, reason: reason)
+            rawKey = try await secureEnclave.unwrap(
+                ciphertext,
+                tag: tag,
+                accessGroup: accessGroup,
+                reason: reason,
+                fallbackTitle: fallbackTitle
+            )
         } catch SecurityBridgeError.notFound {
             throw SecurityBridgeError.biometricInvalidated
         } catch let error as SecurityBridgeError where error == .unavailable || error == .authenticationFailed {
