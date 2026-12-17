@@ -68,7 +68,13 @@ With Xcode, XcodeGen, `jq`, and an installed iOS simulator runtime:
 
 This runs XCUITest against a simulator-only fixture app that uses the production SwiftUI workspace, vault engine, and encrypted SQLite storage. It verifies editing and reopening after relaunch, moving an item to Trash, and restoring it with an Undo banner that leaves the navigation controls usable. The fixture uses synthetic data, an in-memory Keychain, and intercepted API responses. It does not need signing credentials or contact Vaultwarden, and does not exercise system AutoFill.
 
-The script creates and deletes its own simulator. To choose another device or runtime, pass the identifiers from `xcrun simctl list devicetypes` and `xcrun simctl list runtimes`. To retain the test report and screenshot, set `OPENVAULT_SIM_RESULT` to a new `.xcresult` path before running.
+The script creates and deletes its own simulator. To choose another device or runtime, pass the identifiers from `xcrun simctl list devicetypes` and `xcrun simctl list runtimes`. Set `OPENVAULT_SIM_LANDSCAPE=1` with an iPad device type to verify the workflow in landscape:
+
+```sh
+OPENVAULT_SIM_LANDSCAPE=1 ./Scripts/test-simulator.sh com.apple.CoreSimulator.SimDeviceType.iPad-Pro-13-inch-M5-12GB
+```
+
+To retain the test report and screenshots, set `OPENVAULT_SIM_RESULT` to a new `.xcresult` path before running.
 
 ### System AutoFill Acceptance
 
