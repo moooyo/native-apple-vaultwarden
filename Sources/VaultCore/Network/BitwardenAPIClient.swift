@@ -74,15 +74,18 @@ public final class BitwardenAPIClient: Sendable {
     public let transport: HTTPTransport
     private let tokenCache = TokenCache()
     private let refreshHandler: TokenRefreshHandler?
+    private let accountID: String?
 
     public init(
         environment: ServerEnvironment,
         transport: HTTPTransport? = nil,
+        accountID: String? = nil,
         initialGrant: AccessGrant? = nil,
         refreshHandler: TokenRefreshHandler? = nil
     ) {
         self.environment = environment
         self.transport = transport ?? HTTPTransport(environment: environment)
+        self.accountID = accountID
         self.refreshHandler = refreshHandler
         if let initialGrant {
             let cache = self.tokenCache
@@ -126,6 +129,7 @@ public final class BitwardenAPIClient: Sendable {
         let client = BitwardenAPIClient(
             environment: environment,
             transport: transport,
+            accountID: account.id,
             refreshHandler: {
                 guard let storedRefresh = try await keychain.refreshToken(), !storedRefresh.isEmpty else {
                     _ = try? await database.mutateAccount { $0.sessionStatus = .reauthenticationRequired }
@@ -269,18 +273,22 @@ public final class BitwardenAPIClient: Sendable {
     }
 
     public func createCipher(_ requestBody: CipherRequest) async throws -> CipherResponse {
-        try await performAuthenticatedJSON(
+        var payload = requestBody
+        if payload.encryptedFor == nil { payload.encryptedFor = accountID }
+        return try await performAuthenticatedJSON(
             url: try environment.apiURL(pathComponents: ["ciphers"]),
             method: "POST",
-            body: try encodeJSON(requestBody)
+            body: try encodeJSON(payload)
         )
     }
 
     public func updateCipher(id: String, request requestBody: CipherRequest) async throws -> CipherResponse {
-        try await performAuthenticatedJSON(
+        var payload = requestBody
+        if payload.encryptedFor == nil { payload.encryptedFor = accountID }
+        return try await performAuthenticatedJSON(
             url: try environment.apiURL(pathComponents: ["ciphers", id]),
             method: "PUT",
-            body: try encodeJSON(requestBody)
+            body: try encodeJSON(payload)
         )
     }
 
