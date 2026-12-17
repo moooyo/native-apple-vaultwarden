@@ -113,7 +113,7 @@ public final class InMemorySecureEnclaveKeyStore: SecureEnclaveKeyStore, @unchec
 }
 
 public enum TempTestDirectory {
-    public static func make(prefix: String = "OpenVaultV9Tests") throws -> URL {
+    public static func make(prefix: String = "OpenVaultTests") throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("\(prefix)-\(UUID().uuidString.lowercased())", isDirectory: true)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)

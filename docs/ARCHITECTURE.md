@@ -27,7 +27,7 @@ flowchart LR
 | --- | --- |
 | `CArgon2` | Audited upstream `phc-winner-argon2` reference C (`ref.c`) + pthreads with hardware thread cap and secure error-path cleanup. |
 | `VaultBase` | **Strictly zero I/O** (no `Bundle.main`, `UserDefaults`, `FileHandle`, or `URLSession`). `SecretBox` (`memset_s`), `SymmetricCrypto`, `KDF` (PBKDF2/Argon2id with DoS ceilings), RFC 6238 `TOTP` + Steam Guard, lazy-evictable Mozilla PSL + IDNA `DomainNormalizer` (including `iosapp://` and `androidapp://`), software FIDO2/WebAuthn (`CBOR`, `COSEKey`, `CredentialKey`, `Fido2Authenticator`), password/passphrase/username generators, Bitwarden DTOs (`CipherResponse`/`CipherRequest`, `PlaintextCipher`), and `VaultItemIndex`. |
-| `VaultCore` | Single-account 3-table GRDB `VaultDatabase` (`openvault-v10.sqlite3`, `0o600`, `journal_mode=DELETE`, `synchronous=FULL`, `busyMode = .timeout(5.0)`, explicit `closeConnection()`), shared Data Protection `KeychainStore` (offloading `SecItem*` IPC off Swift's cooperative pool), `VaultCrypto`, single-origin `ServerEnvironment` (with Homelab / Cloudflare custom HTTP headers in Keychain), redirect-blocking streaming `HTTPTransport`, consolidated `BitwardenAPIClient` with built-in single-flight `TokenCache`, serialized `VaultEngine`, and direct-network `AutoFillEngine`. |
+| `VaultCore` | Single-account 3-table GRDB `VaultDatabase` (`openvault.sqlite3`, `0o600`, `journal_mode=DELETE`, `synchronous=FULL`, `busyMode = .timeout(5.0)`, explicit `closeConnection()`), shared Data Protection `KeychainStore` (offloading `SecItem*` IPC off Swift's cooperative pool), `VaultCrypto`, single-origin `ServerEnvironment` (with Homelab / Cloudflare custom HTTP headers in Keychain), redirect-blocking streaming `HTTPTransport`, consolidated `BitwardenAPIClient` with built-in single-flight `TokenCache`, serialized `VaultEngine`, and direct-network `AutoFillEngine`. |
 | `VaultSSHAgent` | Pure Apple CryptoKit in-process macOS SSH Agent (`Ed25519` + `ECDSA` P-256/P-384/P-521). `SSHAgentServer` directly implements `SSHAgentManaging`, serves `~/.openvault/agent.sock` with `LOCAL_PEERTOKEN` peer checks, indexes SSH public keys without decrypting private keys, returns `SSH_AGENT_EXTENSION_FAILURE` (28) for unsupported extensions so OpenSSH falls back cleanly, and performs Touch ID presence + ephemeral Keychain biometric unwrap when locked. |
 | `VaultUI` | OS 26 DesignSystem tokens/components, unified `#if os` `VaultClipboard`, shared `VaultSessionRouterView`, and Store-First `@MainActor @Observable VaultStore` owning session phase, projections, O(1) lookup caches (`itemsByID`, `folderNamesByID`), filter/sort, CRUD, unified Copy+Toast, error alerts, and the Master Password Reprompt pipeline. |
 
@@ -35,7 +35,7 @@ flowchart LR
 
 ## 2. Shared App Group SQLite Schema (`VaultDatabase`)
 
-Single database (`openvault-v10.sqlite3`, `0o600`, `journal_mode=DELETE`, `synchronous=FULL`, excluded from iCloud backup):
+Single database (`openvault.sqlite3`, `0o600`, `journal_mode=DELETE`, `synchronous=FULL`, excluded from iCloud backup):
 
 | Table | Purpose | Security |
 | --- | --- | --- |

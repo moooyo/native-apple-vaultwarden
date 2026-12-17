@@ -44,11 +44,11 @@ public enum OpenVaultConstants {
 
     /// Canonical single-account Keychain generic-password item names.
     public enum KeychainItem {
-        public static let refreshToken = "openvault.v10.refresh-token"
-        public static let rememberedDevice = "openvault.v10.remembered-device"
-        public static let homelabHeaders = "openvault.v10.homelab-headers"
-        public static let biometricWrappedKey = "openvault.v10.biometric-userkey"
-        public static let biometricSEKeyTag = "openvault.v10.biometric-sekey"
+        public static let refreshToken = "openvault.refresh-token"
+        public static let rememberedDevice = "openvault.remembered-device"
+        public static let homelabHeaders = "openvault.homelab-headers"
+        public static let biometricWrappedKey = "openvault.biometric-userkey"
+        public static let biometricSEKeyTag = "openvault.biometric-sekey"
     }
 
     public enum Preference {
@@ -61,7 +61,7 @@ public enum OpenVaultConstants {
         }
     }
 
-    public static func persistentDeviceIdentifier(key: String = "openvault.v10.device-identifier") -> String {
+    public static func persistentDeviceIdentifier(key: String = "openvault.device-identifier") -> String {
         let defaults = Preference.defaults
         if let existing = defaults.string(forKey: key), !existing.isEmpty {
             return existing

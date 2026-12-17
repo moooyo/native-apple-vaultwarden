@@ -7,7 +7,7 @@ import VaultCore
 struct VaultDatabaseAndSecurityTests {
     private func makeTempDB() throws -> (URL, VaultDatabase) {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ov10-db-\(UUID().uuidString.lowercased())", isDirectory: true)
+            .appendingPathComponent("ov-db-\(UUID().uuidString.lowercased())", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return (dir, VaultDatabase(directoryURL: dir))
     }

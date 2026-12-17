@@ -34,7 +34,7 @@ struct AutoFillEngineTests {
     }
 
     private func makeFixture() async throws -> (URL, VaultDatabase, KeychainStore, AutoFillEngine, SymmetricCryptoKey) {
-        let dir = try TempTestDirectory.make(prefix: "ov10-autofill")
+        let dir = try TempTestDirectory.make(prefix: "ov-autofill")
         let db = VaultDatabase(directoryURL: dir)
         let items = InMemoryKeychainItemStore()
         let se = InMemorySecureEnclaveKeyStore()

@@ -81,7 +81,7 @@ struct SSHAgentTests {
 
     @Test("session-bind@openssh.com and unknown extensions return SSH_AGENT_EXTENSION_FAILURE (28) for clean OpenSSH fallback")
     func extensionsReturnExtensionFailure() async throws {
-        let dir = URL(fileURLWithPath: "/tmp/ov10-ssh-\(UUID().uuidString.prefix(8).lowercased())", isDirectory: true)
+        let dir = URL(fileURLWithPath: "/tmp/ov-ssh-\(UUID().uuidString.prefix(8).lowercased())", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 

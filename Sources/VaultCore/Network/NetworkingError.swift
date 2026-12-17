@@ -11,7 +11,6 @@ public enum NetworkingError: Error, Equatable, Sendable {
     case unauthorized(message: String?)
     case twoFactorRequired(
         providers: [TwoFactorProvider],
-        details: [String: String],
         webAuthn: WebAuthnTwoFactorChallenge? = nil
     )
     case httpStatus(Int, message: String?, retryAfter: TimeInterval?)
@@ -34,7 +33,7 @@ extension NetworkingError: LocalizedError {
         case .unauthorized(let message):
             if let message, !message.isEmpty { return "Unauthorized: \(LogRedaction.redact(message))" }
             return "Unauthorized."
-        case .twoFactorRequired(let providers, _, _):
+        case .twoFactorRequired(let providers, _):
             let rawList = providers.map { String($0.rawValue) }.joined(separator: ", ")
             return "Two-factor authentication required (providers: \(rawList))."
         case .httpStatus(let code, let message, _):

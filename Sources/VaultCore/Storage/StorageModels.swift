@@ -56,13 +56,8 @@ public struct CorePolicySnapshot: Codable, Sendable, Equatable {
     public var showInMenuBar: Bool
     public var showUsernamesInList: Bool
 
-    public var autoLockMinutes: Int {
-        Self.minutes(for: autoLockPolicy)
-    }
-
     public init(
-        autoLockPolicy: AutoLockPolicy? = nil,
-        autoLockMinutes: Int = 15,
+        autoLockPolicy: AutoLockPolicy = .minutes(15),
         timeoutAction: TimeoutAction = .lock,
         lockOnSleep: Bool = true,
         lockOnScreenLock: Bool = true,
@@ -76,12 +71,7 @@ public struct CorePolicySnapshot: Codable, Sendable, Equatable {
         showInMenuBar: Bool = true,
         showUsernamesInList: Bool = true
     ) {
-        if let autoLockPolicy {
-            self.autoLockPolicy = autoLockPolicy
-        } else {
-            let clamped = max(0, autoLockMinutes)
-            self.autoLockPolicy = clamped == 0 ? .never : .minutes(clamped)
-        }
+        self.autoLockPolicy = autoLockPolicy
         self.timeoutAction = timeoutAction
         self.lockOnSleep = lockOnSleep
         self.lockOnScreenLock = lockOnScreenLock
@@ -94,13 +84,6 @@ public struct CorePolicySnapshot: Codable, Sendable, Equatable {
         self.globalLockHotKeyEnabled = globalLockHotKeyEnabled
         self.showInMenuBar = showInMenuBar
         self.showUsernamesInList = showUsernamesInList
-    }
-
-    public static func minutes(for policy: AutoLockPolicy) -> Int {
-        switch policy {
-        case .minutes(let m), .onSystemIdle(let m): return max(1, m)
-        case .immediately, .onSleep, .onScreenLock, .onRestart, .never: return 0
-        }
     }
 }
 

@@ -486,40 +486,14 @@ public final class BitwardenAPIClient: Sendable {
         }
         guard !providers.isEmpty else { return nil }
 
-        var details: [String: String] = [:]
         var webAuthn: WebAuthnTwoFactorChallenge?
-        if let providers2 = folded["twofactorproviders2"] as? [String: Any] {
-            for providerKey in providers2.keys.sorted() {
-                guard let rawValue = providers2[providerKey] else { continue }
-                if providerKey == String(TwoFactorProvider.webAuthn.rawValue),
-                   JSONSerialization.isValidJSONObject(rawValue),
-                   let rawData = try? JSONSerialization.data(withJSONObject: rawValue) {
-                    webAuthn = WebAuthnTwoFactorChallenge.parse(jsonData: rawData, fallbackServerURL: serverURL)
-                }
-                if let dict = rawValue as? [String: Any] {
-                    for k in dict.keys.sorted() {
-                        if let v = dict[k], let str = stringifyJSONValue(v) {
-                            details["\(providerKey).\(k)"] = str
-                            if details[k] == nil { details[k] = str }
-                        }
-                    }
-                } else if let str = stringifyJSONValue(rawValue) {
-                    details[providerKey] = str
-                }
-            }
+        if let providers2 = folded["twofactorproviders2"] as? [String: Any],
+           let rawValue = providers2[String(TwoFactorProvider.webAuthn.rawValue)],
+           JSONSerialization.isValidJSONObject(rawValue),
+           let rawData = try? JSONSerialization.data(withJSONObject: rawValue) {
+            webAuthn = WebAuthnTwoFactorChallenge.parse(jsonData: rawData, fallbackServerURL: serverURL)
         }
-        return .twoFactorRequired(providers: providers, details: details, webAuthn: webAuthn)
-    }
-
-    private static func stringifyJSONValue(_ value: Any) -> String? {
-        if value is NSNull { return nil }
-        if let str = value as? String { return str }
-        if let num = value as? NSNumber { return num.stringValue }
-        if JSONSerialization.isValidJSONObject(value),
-           let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]) {
-            return String(data: data, encoding: .utf8)
-        }
-        return nil
+        return .twoFactorRequired(providers: providers, webAuthn: webAuthn)
     }
 
     private static func isInvalidGrantError(from data: Data) -> Bool {
