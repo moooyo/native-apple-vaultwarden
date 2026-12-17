@@ -17,7 +17,6 @@ public enum HostContainerBootstrap {
     public struct Result: Sendable {
         public let database: VaultDatabase
         public let keychain: KeychainStore
-        public let tokenStore: KeychainSessionTokenStore
         public let engine: VaultEngine
         public let containerURL: URL
     }
@@ -64,12 +63,10 @@ public enum HostContainerBootstrap {
             )
             : .unavailable
         let keychain = KeychainStore(configuration: keychainConfig)
-        let tokenStore = KeychainSessionTokenStore(keychain: keychain)
 
         let engine = VaultEngine(
             database: database,
             keychain: keychain,
-            tokenStore: tokenStore,
             identityPublisher: identityPublisher ?? (hasSignedGroup ? SystemCredentialIdentityPublisher() : NoopCredentialIdentityPublisher()),
             sshAgentManager: sshAgentManager ?? NoopSSHAgentManager(),
             configuration: VaultEngine.Configuration(device: device)
@@ -78,7 +75,6 @@ public enum HostContainerBootstrap {
         return Result(
             database: database,
             keychain: keychain,
-            tokenStore: tokenStore,
             engine: engine,
             containerURL: containerURL
         )

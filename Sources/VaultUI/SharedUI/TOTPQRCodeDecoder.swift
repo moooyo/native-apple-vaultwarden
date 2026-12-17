@@ -2,7 +2,14 @@ import CoreGraphics
 import CoreImage
 import Foundation
 import ImageIO
+import SwiftUI
 import VaultBase
+#if canImport(AppKit)
+import AppKit
+#elseif canImport(UIKit)
+import UIKit
+import VisionKit
+#endif
 
 /// Errors produced when decoding or validating a TOTP QR code from a camera frame or image.
 public enum TOTPQRCodeError: Error, Equatable, Sendable, LocalizedError {
@@ -152,4 +159,100 @@ public enum TOTPQRCodeDecoder: Sendable {
 
         throw firstValidationError ?? TOTPQRCodeError.unsupportedQRPayload
     }
+
+    @MainActor
+    public static func readClipboardImageData() -> Data? {
+        #if os(macOS)
+        let pb = NSPasteboard.general
+        for type in [NSPasteboard.PasteboardType.png, .tiff] {
+            if let data = pb.data(forType: type), !data.isEmpty { return data }
+        }
+        return nil
+        #elseif os(iOS)
+        return UIPasteboard.general.image?.pngData()
+        #else
+        return nil
+        #endif
+    }
+
+    @MainActor
+    public static var isCameraQRScanningSupported: Bool {
+        #if os(iOS)
+        DataScannerViewController.isSupported && DataScannerViewController.isAvailable
+        #else
+        false
+        #endif
+    }
 }
+
+#if os(iOS)
+/// Native VisionKit QR code scanner sheet for iOS/iPadOS `otpauth://` / `steam://` import.
+struct TOTPQRCodeScannerSheet: UIViewControllerRepresentable {
+    let onScanned: (String) -> Void
+    let onError: (String) -> Void
+    let onCancel: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
+
+    func makeUIViewController(context: Context) -> UINavigationController {
+        let scanner = DataScannerViewController(
+            recognizedDataTypes: [.barcode(symbologies: [.qr])],
+            qualityLevel: .balanced,
+            recognizesMultipleItems: false,
+            isHighFrameRateTrackingEnabled: false,
+            isPinchToZoomEnabled: true,
+            isGuidanceEnabled: true,
+            isHighlightingEnabled: true
+        )
+        scanner.delegate = context.coordinator
+        scanner.title = String(localized: "Scan QR Code", bundle: .module)
+        scanner.navigationItem.leftBarButtonItem = UIBarButtonItem(
+            barButtonSystemItem: .cancel,
+            target: context.coordinator,
+            action: #selector(Coordinator.cancel)
+        )
+        let nav = UINavigationController(rootViewController: scanner)
+        Task { @MainActor in
+            do { try scanner.startScanning() }
+            catch { onError(error.localizedDescription) }
+        }
+        return nav
+    }
+
+    func updateUIViewController(_ uiViewController: UINavigationController, context: Context) {}
+
+    @MainActor
+    final class Coordinator: NSObject, DataScannerViewControllerDelegate {
+        let parent: TOTPQRCodeScannerSheet
+        private var finished = false
+        init(parent: TOTPQRCodeScannerSheet) { self.parent = parent }
+
+        @objc func cancel() {
+            guard !finished else { return }
+            finished = true
+            parent.onCancel()
+        }
+
+        func dataScanner(_ dataScanner: DataScannerViewController, didAdd addedItems: [RecognizedItem], allItems _: [RecognizedItem]) {
+            handle(addedItems, scanner: dataScanner)
+        }
+
+        func dataScanner(_ dataScanner: DataScannerViewController, didTapOn item: RecognizedItem) {
+            handle([item], scanner: dataScanner)
+        }
+
+        private func handle(_ items: [RecognizedItem], scanner: DataScannerViewController) {
+            guard !finished else { return }
+            for item in items {
+                guard case .barcode(let barcode) = item, let payload = barcode.payloadStringValue else { continue }
+                if let validated = try? TOTPQRCodeDecoder.validateScannedPayload(payload) {
+                    finished = true
+                    scanner.stopScanning()
+                    parent.onScanned(validated.uri)
+                    return
+                }
+            }
+        }
+    }
+}
+#endif

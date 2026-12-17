@@ -2,6 +2,11 @@ import AuthenticationServices
 import Foundation
 import VaultBase
 import VaultCore
+#if canImport(AppKit)
+import AppKit
+#elseif canImport(UIKit)
+import UIKit
+#endif
 
 /// Shared `ASAuthorizationController` session handling WebAuthn security-key 2FA assertions
 /// across macOS and iOS/iPadOS.
@@ -129,8 +134,29 @@ public final class WebAuthnTwoFactorAssertionSession: NSObject,
             : mapped
     }
 
-    /// Runs a cancellable WebAuthn 2FA assertion session against `anchorProvider`, invoking
-    /// `onSessionChanged` so host bridges retain the live session and can cancel it on teardown.
+    private static var activeSession: WebAuthnTwoFactorAssertionSession?
+
+    public static func perform(challenge: WebAuthnTwoFactorChallenge) async throws -> String? {
+        try await perform(
+            challenge: challenge,
+            anchorProvider: { defaultPresentationAnchor() },
+            onSessionChanged: { activeSession = $0 }
+        )
+    }
+
+    private static func defaultPresentationAnchor() -> ASPresentationAnchor? {
+        #if os(macOS)
+        NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first(where: \.isVisible)
+        #elseif os(iOS)
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+            .first(where: \.isKeyWindow)
+        #else
+        nil
+        #endif
+    }
+
     public static func perform(
         challenge: WebAuthnTwoFactorChallenge,
         anchorProvider: @escaping @MainActor () -> ASPresentationAnchor?,

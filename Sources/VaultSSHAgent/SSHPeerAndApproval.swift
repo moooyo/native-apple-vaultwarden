@@ -2,12 +2,8 @@
 import Darwin
 import Foundation
 import LocalAuthentication
-import VaultBase
-import VaultCore
 
-// MARK: - Peer Identity (UID + Process Path, Homebrew/Nix Compatible)
-
-/// Authenticated local Unix-domain socket peer identity.
+/// Authenticated local Unix-domain socket peer identity (UID + executable path).
 public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
     public let uid: uid_t
     public let gid: gid_t
@@ -50,11 +46,10 @@ public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
         var tokenSize = socklen_t(MemoryLayout<audit_token_t>.size)
         if getsockopt(socketFD, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &tokenSize) == 0,
            tokenSize == socklen_t(MemoryLayout<audit_token_t>.size) {
-            let tokenEUID = uid_t(token.val.1)
-            let tokenPID = pid_t(bitPattern: token.val.5)
-            guard tokenEUID == peerUID else {
+            guard uid_t(token.val.1) == peerUID else {
                 throw SSHAgentError.peerAuthenticationFailed("Audit token UID mismatch")
             }
+            let tokenPID = pid_t(bitPattern: token.val.5)
             if tokenPID > 0 { pid = tokenPID }
         } else {
             var peerPID: pid_t = 0
@@ -74,76 +69,6 @@ public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
         }
         return SSHPeerIdentity(uid: peerUID, gid: peerGID, pid: pid, executablePath: execPath)
     }
-}
-
-// MARK: - Approval Policy & Cache (Single Account)
-
-public enum SSHApprovalDuration: Sendable, Equatable {
-    case once
-    case minutes(Int)
-    case untilLock
-}
-
-public struct SSHApprovalRequest: Sendable {
-    public let requestID: UUID
-    public let cipherID: String
-    public let itemName: String
-    public let publicKeyFingerprint: String
-    public let peer: SSHPeerIdentity
-    public let signContext: SSHSignContext
-    public let isVaultLocked: Bool
-    public let deadline: ContinuousClock.Instant
-
-    public init(
-        requestID: UUID = UUID(),
-        cipherID: String,
-        itemName: String,
-        publicKeyFingerprint: String,
-        peer: SSHPeerIdentity,
-        signContext: SSHSignContext = SSHSignContext(),
-        isVaultLocked: Bool,
-        deadline: ContinuousClock.Instant
-    ) {
-        self.requestID = requestID
-        self.cipherID = cipherID
-        self.itemName = itemName
-        self.publicKeyFingerprint = publicKeyFingerprint
-        self.peer = peer
-        self.signContext = signContext
-        self.isVaultLocked = isVaultLocked
-        self.deadline = deadline
-    }
-
-    public var localizedPromptReason: String {
-        let peerLabel: String
-        if let path = peer.executablePath, !path.isEmpty {
-            peerLabel = "\(peer.displayName) (\(path))"
-        } else {
-            peerLabel = peer.displayName
-        }
-        return "Sign \(signContext.displaySummary) for \(peerLabel) using \"\(itemName)\" (\(publicKeyFingerprint))"
-    }
-}
-
-public enum SSHApprovalDecision: Sendable {
-    case approved(duration: SSHApprovalDuration)
-    case approvedWithEphemeralKey(SymmetricCryptoKey)
-    case denied
-
-    public func eraseEphemeralKeyIfNeeded() {
-        if case .approvedWithEphemeralKey(let key) = self {
-            key.erase()
-        }
-    }
-}
-
-public protocol SSHApprovalPrompter: Sendable {
-    func requestApproval(_ request: SSHApprovalRequest) async -> SSHApprovalDecision
-}
-
-public struct DenyAllSSHApprovalPrompter: SSHApprovalPrompter, Sendable {
-    public init() {}
-    public func requestApproval(_ request: SSHApprovalRequest) async -> SSHApprovalDecision { .denied }
 }
 
 /// Hardware-presence authentication helper (Touch ID, Apple Watch, or macOS login password).
@@ -170,78 +95,11 @@ public enum SSHDeviceOwnerAuth {
         }
 
         return await withTaskCancellationHandler {
-            do {
-                return try await box.raw.evaluatePolicy(policy, localizedReason: reason)
-            } catch {
-                return false
-            }
+            do { return try await box.raw.evaluatePolicy(policy, localizedReason: reason) }
+            catch { return false }
         } onCancel: {
             box.raw.invalidate()
         }
-    }
-}
-
-/// In-memory cache of approved SSH signing authorizations scoped to `(cipherID, peer, destination)`.
-public actor SSHApprovalCache {
-    private struct CacheKey: Hashable, Sendable {
-        let cipherID: String
-        let peerIdentityKey: String
-        let destinationKey: String
-    }
-
-    private struct CacheEntry: Sendable {
-        let expiresAt: ContinuousClock.Instant?
-    }
-
-    private var entries: [CacheKey: CacheEntry] = [:]
-
-    public init() {}
-
-    public func isApproved(
-        cipherID: String,
-        peer: SSHPeerIdentity,
-        destinationKey: String = "",
-        now: ContinuousClock.Instant = .now
-    ) -> Bool {
-        let key = CacheKey(cipherID: cipherID, peerIdentityKey: peer.peerIdentityKey, destinationKey: destinationKey)
-        guard let entry = entries[key] else { return false }
-        if let expiresAt = entry.expiresAt, expiresAt <= now {
-            entries.removeValue(forKey: key)
-            return false
-        }
-        return true
-    }
-
-    public func recordApproval(
-        cipherID: String,
-        peer: SSHPeerIdentity,
-        destinationKey: String = "",
-        duration: SSHApprovalDuration,
-        now: ContinuousClock.Instant = .now
-    ) {
-        let key = CacheKey(cipherID: cipherID, peerIdentityKey: peer.peerIdentityKey, destinationKey: destinationKey)
-        switch duration {
-        case .once:
-            return
-        case .minutes(let mins) where mins > 0:
-            entries[key] = CacheEntry(expiresAt: now + .seconds(mins * 60))
-        case .minutes:
-            return
-        case .untilLock:
-            entries[key] = CacheEntry(expiresAt: nil)
-        }
-    }
-
-    public func activeCount(now: ContinuousClock.Instant = .now) -> Int {
-        entries = entries.filter { _, entry in
-            guard let exp = entry.expiresAt else { return true }
-            return exp > now
-        }
-        return entries.count
-    }
-
-    public func clearAll() {
-        entries.removeAll(keepingCapacity: false)
     }
 }
 #endif

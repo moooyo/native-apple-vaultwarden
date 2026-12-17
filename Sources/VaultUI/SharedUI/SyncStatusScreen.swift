@@ -2,7 +2,7 @@ import SwiftUI
 import VaultBase
 import VaultCore
 
-/// Store-first synchronization and headless Safari AutoFill queue diagnostics screen.
+/// Store-first synchronization status screen.
 public struct SyncStatusScreen: View {
     @Environment(\.scenePhase) private var scenePhase
 
@@ -66,26 +66,6 @@ public struct SyncStatusScreen: View {
                     .disabled(store.isSyncing)
                 }
             } header: { Text("Vault Sync", bundle: .module) }
-
-            Section {
-                LabeledContent {
-                    Text("\(store.syncStatus.pendingHeadlessEvents)").foregroundStyle(.secondary)
-                } label: { Text("Pending Safari Background Updates", bundle: .module) }
-
-                if store.syncStatus.pendingHeadlessEvents > 0 {
-                    Button {
-                        Task {
-                            if ((try? await store.engine.drainHeadlessEvents()) ?? 0) > 0 {
-                                await store.refreshAll()
-                                syncHapticTrigger &+= 1
-                            }
-                        }
-                    } label: {
-                        Label { Text("Sync Pending Safari Updates", bundle: .module) } icon: { Image(systemName: "icloud.and.arrow.up") }
-                    }
-                    .disabled(store.isSyncing)
-                }
-            } header: { Text("AutoFill", bundle: .module) }
         }
         .formStyle(.grouped)
         .navigationTitle(showsNavigationTitle ? Text("Sync Status", bundle: .module) : Text(""))

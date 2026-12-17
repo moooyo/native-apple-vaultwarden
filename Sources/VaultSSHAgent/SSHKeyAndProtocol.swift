@@ -194,11 +194,6 @@ public struct SSHPublicKey: Sendable, Equatable, Hashable {
         let b64 = Data(digest).base64EncodedString().replacingOccurrences(of: "=", with: "")
         return "SHA256:\(b64)"
     }
-
-    public var authorizedKeysLine: String {
-        let b64 = wireBlob.base64EncodedString()
-        return comment.isEmpty ? "\(keyType) \(b64)" : "\(keyType) \(b64) \(comment)"
-    }
 }
 
 public enum SSHKeyEncoding {
@@ -419,74 +414,11 @@ public struct SSHSigningKey: ~Copyable, @unchecked Sendable {
         return outer.data
     }
 
-    /// Verifies an OpenSSH wire signature blob against a wire public key blob and payload.
-    public static func verify(
-        signatureBlob: Data,
-        over payload: Data,
-        publicKeyBlob: Data
-    ) throws -> Bool {
-        var pubReader = SSHWireReader(data: publicKeyBlob)
-        let pubType = try pubReader.readString()
-        var sigReader = SSHWireReader(data: signatureBlob)
-        let sigType = try sigReader.readString()
-        let sigBytes = try sigReader.readLengthPrefixedData()
-        guard sigReader.isAtEnd else { return false }
-
-        switch pubType {
-        case "ssh-ed25519":
-            guard sigType == pubType else { return false }
-            let rawPub = try pubReader.readLengthPrefixedData()
-            guard pubReader.isAtEnd else { return false }
-            let key = try Curve25519.Signing.PublicKey(rawRepresentation: rawPub)
-            return key.isValidSignature(sigBytes, for: payload)
-        case "ecdsa-sha2-nistp256":
-            guard sigType == pubType else { return false }
-            let curve = try pubReader.readString()
-            let point = try pubReader.readLengthPrefixedData()
-            guard curve == "nistp256", pubReader.isAtEnd else { return false }
-            let key = try P256.Signing.PublicKey(x963Representation: point)
-            let sig = try P256.Signing.ECDSASignature(rawRepresentation: decodeECDSASig(sigBytes, half: 32))
-            return key.isValidSignature(sig, for: payload)
-        case "ecdsa-sha2-nistp384":
-            guard sigType == pubType else { return false }
-            let curve = try pubReader.readString()
-            let point = try pubReader.readLengthPrefixedData()
-            guard curve == "nistp384", pubReader.isAtEnd else { return false }
-            let key = try P384.Signing.PublicKey(x963Representation: point)
-            let sig = try P384.Signing.ECDSASignature(rawRepresentation: decodeECDSASig(sigBytes, half: 48))
-            return key.isValidSignature(sig, for: payload)
-        case "ecdsa-sha2-nistp521":
-            guard sigType == pubType else { return false }
-            let curve = try pubReader.readString()
-            let point = try pubReader.readLengthPrefixedData()
-            guard curve == "nistp521", pubReader.isAtEnd else { return false }
-            let key = try P521.Signing.PublicKey(x963Representation: point)
-            let sig = try P521.Signing.ECDSASignature(rawRepresentation: decodeECDSASig(sigBytes, half: 66))
-            return key.isValidSignature(sig, for: payload)
-        default:
-            return false
-        }
-    }
-
     private static func encodeECDSASig(_ raw: Data, half: Int) -> Data {
         var inner = SSHWireWriter()
         inner.writeMPIntUnsigned(raw.prefix(half))
         inner.writeMPIntUnsigned(raw.suffix(half))
         return inner.data
-    }
-
-    private static func decodeECDSASig(_ blob: Data, half: Int) throws -> Data {
-        var r = SSHWireReader(data: blob)
-        let rBytes = try r.readMPIntUnsignedBytes()
-        let sBytes = try r.readMPIntUnsignedBytes()
-        guard r.isAtEnd, rBytes.count <= half, sBytes.count <= half else {
-            throw SSHAgentError.malformedWireFrame("Invalid ECDSA signature blob")
-        }
-        var out = Data(repeating: 0, count: half - rBytes.count)
-        out.append(rBytes)
-        out.append(Data(repeating: 0, count: half - sBytes.count))
-        out.append(sBytes)
-        return out
     }
 }
 
@@ -528,155 +460,23 @@ public enum SSHAgentResponse: Sendable, Equatable {
     case extensionFailure
 }
 
-/// Verified OpenSSH `session-bind@openssh.com` connection binding.
-public struct SSHSessionBinding: Sendable, Equatable, Hashable {
-    public let hostKeyBlob: Data
-    public let hostKeyFingerprint: String
-    public let sessionIdentifier: Data
-    public let isForwarding: Bool
-
-    public init(
-        hostKeyBlob: Data,
-        sessionIdentifier: Data,
-        isForwarding: Bool
-    ) {
-        self.hostKeyBlob = hostKeyBlob
-        self.hostKeyFingerprint = SSHPublicKey(keyType: "", wireBlob: hostKeyBlob).sha256Fingerprint
-        self.sessionIdentifier = sessionIdentifier
-        self.isForwarding = isForwarding
-    }
-
-    /// Parses and cryptographically verifies a `session-bind@openssh.com` extension payload.
-    public static func parseAndVerify(contents: Data) throws -> SSHSessionBinding {
-        var reader = SSHWireReader(data: contents)
-        let hostKeyBlob = try reader.readLengthPrefixedData(maxLength: 16 * 1024)
-        let sessionID = try reader.readLengthPrefixedData(maxLength: 1024)
-        let signature = try reader.readLengthPrefixedData(maxLength: 16 * 1024)
-        let isForwarding = (try reader.readByte()) != 0
-        guard reader.isAtEnd else {
-            throw SSHAgentError.malformedWireFrame("Unexpected trailing bytes in session-bind@openssh.com")
-        }
-        guard try SSHSigningKey.verify(signatureBlob: signature, over: sessionID, publicKeyBlob: hostKeyBlob) else {
-            throw SSHAgentError.peerAuthenticationFailed("Invalid host key signature in session-bind@openssh.com")
-        }
-        return SSHSessionBinding(
-            hostKeyBlob: hostKeyBlob,
-            sessionIdentifier: sessionID,
-            isForwarding: isForwarding
-        )
-    }
-}
-
-/// Parsed destination & purpose metadata extracted from a `SIGN_REQUEST` payload
-/// (`SSH_MSG_USERAUTH_REQUEST` per RFC 4252 §7 or `SSHSIG` for git signing) and active
-/// `session-bind@openssh.com` bindings.
-public struct SSHSignContext: Sendable, Equatable, Hashable {
-    public enum Purpose: Sendable, Equatable, Hashable {
-        case sshUserAuth(username: String, service: String)
-        case sshSig(namespace: String)
-        case generic
-    }
-
-    public let purpose: Purpose
-    public let hostKeyFingerprint: String?
-    public let isForwarded: Bool
-
-    public init(
-        purpose: Purpose = .generic,
-        hostKeyFingerprint: String? = nil,
-        isForwarded: Bool = false
-    ) {
-        self.purpose = purpose
-        self.hostKeyFingerprint = hostKeyFingerprint
-        self.isForwarded = isForwarded
-    }
-
-    /// Stable approval-cache destination scope key so approvals are isolated per `(peer, destination, key)`.
-    public var destinationCacheKey: String {
-        let hostPart = hostKeyFingerprint ?? "unbound"
-        let fwdPart = isForwarded ? "fwd" : "direct"
-        switch purpose {
-        case .sshUserAuth(let username, _):
-            return "auth:\(username)@\(hostPart):\(fwdPart)"
-        case .sshSig(let namespace):
-            return "sshsig:\(namespace):\(hostPart)"
-        case .generic:
-            return "generic:\(hostPart):\(fwdPart)"
-        }
-    }
-
-    /// Human-readable destination label shown in Touch ID / login-password approval prompts.
-    public var displaySummary: String {
-        let hostSuffix: String = {
-            guard let fp = hostKeyFingerprint else { return "" }
-            let shortFP = fp.count > 22 ? String(fp.prefix(22)) + "…" : fp
-            return isForwarded ? " (forwarded via \(shortFP))" : " (host \(shortFP))"
-        }()
-        switch purpose {
-        case .sshUserAuth(let username, _):
-            return "user \"\(username)\"\(hostSuffix)"
-        case .sshSig(let namespace):
-            return "\(namespace) signature\(hostSuffix)"
-        case .generic:
-            return hostSuffix.isEmpty ? "SSH operation" : "SSH operation\(hostSuffix)"
-        }
-    }
-
-    /// Parses an OpenSSH `SIGN_REQUEST` data payload, enriching with connection `sessionBindings`.
-    public static func parse(signData: Data, sessionBindings: [SSHSessionBinding] = []) -> SSHSignContext {
-        let lastBinding = sessionBindings.last
-        let anyForwarded = sessionBindings.contains(where: \.isForwarding)
-
-        // 1. Check `SSHSIG` format (git commit/tag signing): 6-byte magic "SSHSIG" + string namespace.
-        let sshSigMagic = Data("SSHSIG".utf8)
-        if signData.starts(with: sshSigMagic) {
-            var r = SSHWireReader(data: signData.dropFirst(sshSigMagic.count))
-            if let namespace = try? r.readString(maxLength: 256), !namespace.isEmpty {
-                return SSHSignContext(
-                    purpose: .sshSig(namespace: namespace),
-                    hostKeyFingerprint: lastBinding?.hostKeyFingerprint,
-                    isForwarded: anyForwarded
-                )
+/// Lightweight human-readable summary extracted from OpenSSH `SIGN_REQUEST` payload for Touch ID prompts.
+public enum SSHSignSummary {
+    public static func describe(_ signData: Data) -> (label: String, cacheKey: String) {
+        if signData.starts(with: Data("SSHSIG".utf8)) {
+            var r = SSHWireReader(data: Data(signData.dropFirst(6)))
+            if let ns = try? r.readString(maxLength: 256), !ns.isEmpty {
+                return ("\(ns) signature", "sshsig:\(ns)")
             }
+            return ("SSHSIG signature", "sshsig")
         }
-
-        // 2. Check RFC 4252 §7 `SSH_MSG_USERAUTH_REQUEST` (byte 50):
-        //    string session_id, byte 50, string username, string service, string method,
-        //    bool TRUE, string alg, string pubkey [, string hostkey for hostbound]
         var r = SSHWireReader(data: signData)
-        if let sessionID = try? r.readLengthPrefixedData(maxLength: 1024),
-           let msgType = try? r.readByte(),
-           msgType == 50,
-           let username = try? r.readString(maxLength: 256),
-           let service = try? r.readString(maxLength: 256),
-           let method = try? r.readString(maxLength: 256),
-           let hasSig = try? r.readByte(),
-           hasSig == 1,
-           (try? r.readString(maxLength: 256)) != nil,
-           (try? r.readLengthPrefixedData(maxLength: 16 * 1024)) != nil {
-            var hostFP = sessionBindings.first(where: { $0.sessionIdentifier == sessionID })?.hostKeyFingerprint
-            if method == "publickey-hostbound-v00@openssh.com",
-               let hostKeyBlob = try? r.readLengthPrefixedData(maxLength: 16 * 1024),
-               !hostKeyBlob.isEmpty {
-                let candidateFP = SSHPublicKey(keyType: "", wireBlob: hostKeyBlob).sha256Fingerprint
-                if sessionBindings.isEmpty || sessionBindings.contains(where: { $0.hostKeyFingerprint == candidateFP }) {
-                    hostFP = candidateFP
-                }
-            }
-            if r.isAtEnd {
-                return SSHSignContext(
-                    purpose: .sshUserAuth(username: username, service: service),
-                    hostKeyFingerprint: hostFP,
-                    isForwarded: anyForwarded
-                )
-            }
+        if (try? r.readLengthPrefixedData(maxLength: 1024)) != nil,
+           (try? r.readByte()) == 50,
+           let user = try? r.readString(maxLength: 256), !user.isEmpty {
+            return ("SSH login as \"\(user)\"", "userauth:\(user)")
         }
-
-        return SSHSignContext(
-            purpose: .generic,
-            hostKeyFingerprint: lastBinding?.hostKeyFingerprint,
-            isForwarded: anyForwarded
-        )
+        return ("SSH request", "generic")
     }
 }
 
@@ -684,17 +484,11 @@ public enum SSHAgentProtocol {
     public static let maxFrameBytes = 256 * 1024
 
     public static func decodeFrameHeader(_ header: Data) throws -> Int {
-        guard header.count == 4 else {
-            throw SSHAgentError.malformedWireFrame("Frame header must be 4 bytes")
-        }
+        guard header.count == 4 else { throw SSHAgentError.malformedWireFrame("Frame header must be 4 bytes") }
         var reader = SSHWireReader(data: header)
         let length = Int(try reader.readUInt32())
-        guard length > 0 else {
-            throw SSHAgentError.malformedWireFrame("Empty SSH agent frame")
-        }
-        guard length <= maxFrameBytes else {
-            throw SSHAgentError.frameTooLarge(length)
-        }
+        guard length > 0 else { throw SSHAgentError.malformedWireFrame("Empty SSH agent frame") }
+        guard length <= maxFrameBytes else { throw SSHAgentError.frameTooLarge(length) }
         return length
     }
 
@@ -712,54 +506,28 @@ public enum SSHAgentProtocol {
         let type = try reader.readByte()
         switch type {
         case SSHAgentMessageType.requestIdentities:
-            guard reader.isAtEnd else {
-                throw SSHAgentError.malformedWireFrame("Unexpected trailing bytes on REQUEST_IDENTITIES")
-            }
+            guard reader.isAtEnd else { throw SSHAgentError.malformedWireFrame("Trailing bytes on REQUEST_IDENTITIES") }
             return .requestIdentities
         case SSHAgentMessageType.signRequest:
             let keyBlob = try reader.readLengthPrefixedData()
             let data = try reader.readLengthPrefixedData()
             let flags = try reader.readUInt32()
-            guard reader.isAtEnd else {
-                throw SSHAgentError.malformedWireFrame("Unexpected trailing bytes on SIGN_REQUEST")
-            }
+            guard reader.isAtEnd else { throw SSHAgentError.malformedWireFrame("Trailing bytes on SIGN_REQUEST") }
             return .signRequest(keyBlob: keyBlob, data: data, flags: flags)
         case SSHAgentMessageType.extensionRequest:
             let name = try reader.readString(maxLength: 256)
-            let contents = reader.remainingBytes()
-            return .extensionRequest(name: name, contents: contents)
+            return .extensionRequest(name: name, contents: reader.remainingBytes())
         default:
             return .unsupported(type: type)
         }
     }
 
-    public static func encodeRequest(_ request: SSHAgentRequest) throws -> Data {
-        var writer = SSHWireWriter()
-        switch request {
-        case .requestIdentities:
-            writer.writeByte(SSHAgentMessageType.requestIdentities)
-        case .signRequest(let keyBlob, let data, let flags):
-            writer.writeByte(SSHAgentMessageType.signRequest)
-            writer.writeLengthPrefixed(keyBlob)
-            writer.writeLengthPrefixed(data)
-            writer.writeUInt32(flags)
-        case .extensionRequest(let name, let contents):
-            writer.writeByte(SSHAgentMessageType.extensionRequest)
-            writer.writeString(name)
-            writer.writeRawBytes(contents)
-        case .unsupported(let type):
-            writer.writeByte(type)
-        }
-        return try encodeFrame(payload: writer.data)
-    }
-
     public static func encodeResponse(_ response: SSHAgentResponse) throws -> Data {
         var writer = SSHWireWriter()
         switch response {
-        case .failure:
-            writer.writeByte(SSHAgentMessageType.failure)
-        case .success:
-            writer.writeByte(SSHAgentMessageType.success)
+        case .failure: writer.writeByte(SSHAgentMessageType.failure)
+        case .success: writer.writeByte(SSHAgentMessageType.success)
+        case .extensionFailure: writer.writeByte(SSHAgentMessageType.extensionFailure)
         case .identitiesAnswer(let identities):
             writer.writeByte(SSHAgentMessageType.identitiesAnswer)
             writer.writeUInt32(UInt32(identities.count))
@@ -770,40 +538,7 @@ public enum SSHAgentProtocol {
         case .signResponse(let signature):
             writer.writeByte(SSHAgentMessageType.signResponse)
             writer.writeLengthPrefixed(signature)
-        case .extensionFailure:
-            writer.writeByte(SSHAgentMessageType.extensionFailure)
         }
         return try encodeFrame(payload: writer.data)
-    }
-
-    public static func decodeResponsePayload(_ payload: Data) throws -> SSHAgentResponse {
-        var reader = SSHWireReader(data: payload)
-        let type = try reader.readByte()
-        switch type {
-        case SSHAgentMessageType.failure:
-            return .failure
-        case SSHAgentMessageType.success:
-            return .success
-        case SSHAgentMessageType.extensionFailure:
-            return .extensionFailure
-        case SSHAgentMessageType.identitiesAnswer:
-            let count = Int(try reader.readUInt32())
-            guard count <= 1024 else {
-                throw SSHAgentError.malformedWireFrame("Too many identities: \(count)")
-            }
-            var items: [SSHAgentIdentity] = []
-            items.reserveCapacity(count)
-            for _ in 0..<count {
-                let blob = try reader.readLengthPrefixedData()
-                let comment = try reader.readString()
-                items.append(SSHAgentIdentity(keyBlob: blob, comment: comment))
-            }
-            return .identitiesAnswer(items)
-        case SSHAgentMessageType.signResponse:
-            let sig = try reader.readLengthPrefixedData()
-            return .signResponse(signature: sig)
-        default:
-            throw SSHAgentError.malformedWireFrame("Unexpected response type \(type)")
-        }
     }
 }

@@ -22,7 +22,7 @@ public struct CipherResponse: Codable, Sendable, Equatable {
     public let revision: RevisionTimestamp
     public var revisionDate: Date { revision.date }
     public let creationDate: Date?
-    public let deletedDate: Date?
+    public package(set) var deletedDate: Date?
     public let archivedDate: Date?
 
     public init(
@@ -129,28 +129,28 @@ public struct CipherResponse: Codable, Sendable, Equatable {
     }
 
     public init(from decoder: any Decoder) throws {
-        let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
-        self.id = try container.decode(String.self, forKey: CodingKeys.id)
-        self.organizationId = try container.decodeIfPresent(String.self, forKey: CodingKeys.organizationId)
-        self.folderId = try container.decodeIfPresent(String.self, forKey: CodingKeys.folderId)
-        self.type = try container.decode(CipherType.self, forKey: CodingKeys.type)
-        self.name = try container.decode(EncString.self, forKey: CodingKeys.name)
-        self.notes = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.notes)
-        self.favorite = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.favorite) ?? false
-        self.reprompt = try container.decodeIfPresent(Int.self, forKey: CodingKeys.reprompt) ?? 0
-        self.login = try container.decodeIfPresent(LoginModel.self, forKey: CodingKeys.login)
-        self.card = try container.decodeIfPresent(CardModel.self, forKey: CodingKeys.card)
-        self.identity = try container.decodeIfPresent(IdentityModel.self, forKey: CodingKeys.identity)
-        self.secureNote = try container.decodeIfPresent(SecureNoteModel.self, forKey: CodingKeys.secureNote)
-        self.sshKey = try container.decodeIfPresent(SshKeyModel.self, forKey: CodingKeys.sshKey)
-        self.fields = try container.decodeIfPresent([FieldModel].self, forKey: CodingKeys.fields)
-        self.attachments = try container.decodeIfPresent([AttachmentModel].self, forKey: CodingKeys.attachments)
-        self.passwordHistory = try container.decodeIfPresent([PasswordHistoryModel].self, forKey: CodingKeys.passwordHistory)
-        self.key = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.key)
-        self.revision = try container.decode(RevisionTimestamp.self, forKey: CodingKeys.revision)
-        self.creationDate = try container.decodeIfPresent(Date.self, forKey: CodingKeys.creationDate)
-        self.deletedDate = try container.decodeIfPresent(Date.self, forKey: CodingKeys.deletedDate)
-        self.archivedDate = try container.decodeIfPresent(Date.self, forKey: CodingKeys.archivedDate)
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.organizationId = try container.decodeIfPresent(String.self, forKey: .organizationId)
+        self.folderId = try container.decodeIfPresent(String.self, forKey: .folderId)
+        self.type = try container.decode(CipherType.self, forKey: .type)
+        self.name = try container.decode(EncString.self, forKey: .name)
+        self.notes = try container.decodeIfPresent(EncString.self, forKey: .notes)
+        self.favorite = try container.decodeIfPresent(Bool.self, forKey: .favorite) ?? false
+        self.reprompt = try container.decodeIfPresent(Int.self, forKey: .reprompt) ?? 0
+        self.login = try container.decodeIfPresent(LoginModel.self, forKey: .login)
+        self.card = try container.decodeIfPresent(CardModel.self, forKey: .card)
+        self.identity = try container.decodeIfPresent(IdentityModel.self, forKey: .identity)
+        self.secureNote = try container.decodeIfPresent(SecureNoteModel.self, forKey: .secureNote)
+        self.sshKey = try container.decodeIfPresent(SshKeyModel.self, forKey: .sshKey)
+        self.fields = try container.decodeIfPresent([FieldModel].self, forKey: .fields)
+        self.attachments = try container.decodeIfPresent([AttachmentModel].self, forKey: .attachments)
+        self.passwordHistory = try container.decodeIfPresent([PasswordHistoryModel].self, forKey: .passwordHistory)
+        self.key = try container.decodeIfPresent(EncString.self, forKey: .key)
+        self.revision = try container.decode(RevisionTimestamp.self, forKey: .revision)
+        self.creationDate = try container.decodeIfPresent(Date.self, forKey: .creationDate)
+        self.deletedDate = try container.decodeIfPresent(Date.self, forKey: .deletedDate)
+        self.archivedDate = try container.decodeIfPresent(Date.self, forKey: .archivedDate)
     }
 }
 
@@ -177,25 +177,6 @@ public struct LoginModel: Codable, Sendable, Equatable {
         self.uris = uris
         self.fido2Credentials = fido2Credentials
         self.passwordRevisionDate = passwordRevisionDate
-    }
-
-    enum CodingKeys: String, CodingKey, CaseIterable {
-        case username
-        case password
-        case totp
-        case uris
-        case fido2Credentials
-        case passwordRevisionDate
-    }
-
-    public init(from decoder: any Decoder) throws {
-        let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
-        self.username = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.username)
-        self.password = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.password)
-        self.totp = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.totp)
-        self.uris = try container.decodeIfPresent([LoginUriModel].self, forKey: CodingKeys.uris)
-        self.fido2Credentials = try container.decodeIfPresent([Fido2CredentialModel].self, forKey: CodingKeys.fido2Credentials)
-        self.passwordRevisionDate = try container.decodeIfPresent(Date.self, forKey: CodingKeys.passwordRevisionDate)
     }
 }
 

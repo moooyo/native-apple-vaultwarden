@@ -3,7 +3,6 @@ import Security
 import Testing
 import VaultBase
 import VaultCore
-import VaultTestSupport
 
 private enum LiveIntegrationEnv {
     static var serverURL: URL? {

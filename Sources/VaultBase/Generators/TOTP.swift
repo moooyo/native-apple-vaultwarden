@@ -167,24 +167,19 @@ public enum TOTP: Sendable {
     public static func secondsRemaining(for configuration: TOTPConfiguration, at date: Date = Date()) -> Int {
         let safePeriod = clampPeriod(configuration.period)
         let seconds = date.timeIntervalSince1970
-        guard seconds.isFinite else {
-            return safePeriod
+        guard seconds.isFinite else { return safePeriod }
+        let flooredSec = floor(seconds)
+        if abs(flooredSec) < Double(Int.max) {
+            let whole = Int(flooredSec)
+            var rem = whole % safePeriod
+            if rem < 0 { rem += safePeriod }
+            return safePeriod - rem
         }
-
         let periodDouble = Double(safePeriod)
-        let remainder = seconds.truncatingRemainder(dividingBy: periodDouble)
-        let normalizedRemainder = remainder < 0 ? remainder + periodDouble : remainder
-        let floored = floor(normalizedRemainder)
-        let elapsed: Int
-        if floored <= 0 {
-            elapsed = 0
-        } else if floored >= periodDouble || floored >= Double(Int.max) {
-            elapsed = safePeriod - 1
-        } else {
-            elapsed = Int(floored)
-        }
-        let remaining = safePeriod - elapsed
-        return min(max(remaining, 1), safePeriod)
+        let rem = seconds.truncatingRemainder(dividingBy: periodDouble)
+        let floored = floor(rem < 0 ? rem + periodDouble : rem)
+        guard floored >= 0, floored < periodDouble else { return safePeriod }
+        return safePeriod - Int(floored)
     }
 
     // MARK: - Private Helpers

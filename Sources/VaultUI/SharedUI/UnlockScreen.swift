@@ -5,7 +5,6 @@ import VaultCore
 /// Unified cross-platform vault lock screen backed directly by `VaultStore`.
 public struct UnlockScreen: View {
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.locale) private var locale
     #if os(macOS)
     @Environment(\.controlActiveState) private var controlActiveState
     #endif
@@ -65,21 +64,27 @@ public struct UnlockScreen: View {
 
             VStack(spacing: VaultTokens.Spacing.md) {
                 if !showPasswordInput && canUseBiometrics {
-                    #if os(macOS)
-                    ProminentActionButton(
-                        title: VaultSharedStrings.localized("Unlock with Touch ID", locale: locale),
-                        systemImage: "touchid",
-                        isLoading: isUnlocking,
-                        action: { triggerBiometricUnlock() }
-                    )
-                    #else
-                    ProminentActionButton(
-                        title: VaultSharedStrings.localized("Unlock with Face ID", locale: locale),
-                        systemImage: "faceid",
-                        isLoading: isUnlocking,
-                        action: { triggerBiometricUnlock() }
-                    )
-                    #endif
+                    Button(action: triggerBiometricUnlock) {
+                        HStack(spacing: VaultTokens.Spacing.sm) {
+                            if isUnlocking { ProgressView().controlSize(.small) }
+                            else {
+                                #if os(macOS)
+                                Image(systemName: "touchid")
+                                #else
+                                Image(systemName: "faceid")
+                                #endif
+                            }
+                            #if os(macOS)
+                            Text("Unlock with Touch ID", bundle: .module).fontWeight(.semibold)
+                            #else
+                            Text("Unlock with Face ID", bundle: .module).fontWeight(.semibold)
+                            #endif
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .disabled(isUnlocking)
 
                     Button {
                         showPasswordInput = true
@@ -115,11 +120,15 @@ public struct UnlockScreen: View {
                     .padding(12)
                     .background(VaultTokens.Colors.cardBackground, in: RoundedRectangle(cornerRadius: 12))
 
-                    ProminentActionButton(
-                        title: VaultSharedStrings.localized("Unlock", locale: locale),
-                        isLoading: isUnlocking,
-                        action: { submitPassword() }
-                    )
+                    Button(action: submitPassword) {
+                        HStack(spacing: VaultTokens.Spacing.sm) {
+                            if isUnlocking { ProgressView().controlSize(.small) }
+                            Text("Unlock", bundle: .module).fontWeight(.semibold)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
                     .disabled(password.isEmpty || isUnlocking)
 
                     if canUseBiometrics {
@@ -154,8 +163,8 @@ public struct UnlockScreen: View {
         .padding(VaultTokens.Spacing.xl)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
-        .vaultHaptic(.success, trigger: successCount)
-        .vaultHaptic(.error, trigger: failCount)
+        .sensoryFeedback(.success, trigger: successCount)
+        .sensoryFeedback(.error, trigger: failCount)
         .confirmationDialog(Text("Sign Out of OpenVault?", bundle: .module), isPresented: $showSignOutConfirmation, titleVisibility: .visible) {
             Button(role: .destructive, action: onSignOut) { Text("Sign Out", bundle: .module) }
             Button(role: .cancel) {} label: { Text("Cancel", bundle: .module) }
@@ -197,7 +206,7 @@ public struct UnlockScreen: View {
                 isPasswordFieldFocused = true
             } catch {
                 failCount &+= 1
-                errorMessage = VaultFeedbackFormatter.message(for: error)
+                errorMessage = VaultCoreError.map(error).localizedDescription
                 showPasswordInput = true
                 isPasswordFieldFocused = true
             }
@@ -218,7 +227,7 @@ public struct UnlockScreen: View {
                 onUnlocked?()
             } catch {
                 failCount &+= 1
-                errorMessage = VaultFeedbackFormatter.message(for: error)
+                errorMessage = VaultCoreError.map(error).localizedDescription
                 isPasswordFieldFocused = true
             }
         }

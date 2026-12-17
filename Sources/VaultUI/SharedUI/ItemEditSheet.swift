@@ -1,34 +1,30 @@
 import SwiftUI
+import UniformTypeIdentifiers
 import VaultBase
 import VaultCore
 
 /// Unified cross-platform cipher editor supporting all 5 Bitwarden cipher types,
 /// login URIs, TOTP QR import, custom fields, folder assignment, and reprompt.
 public struct ItemEditSheet: View {
-    @Environment(\.platformBridge) private var platformBridge
-    @Environment(\.locale) private var locale
-
     private let viewModel: ItemEditViewModel
-    private let folders: [FolderSummary]
     private let onSaved: (PlaintextCipher) -> Void
     private let onCancel: () -> Void
 
     @State private var showLoginPassword = false
     @State private var showCardCode = false
-    @State private var isPresentingRepromptForSave = false
     @State private var isConfirmingDiscard = false
+    @State private var isImportingQRImage = false
+    @State private var isScanningQRCamera = false
     @State private var qrScanErrorMessage: String?
     @State private var saveSuccessTrigger = 0
     @State private var saveErrorTrigger = 0
 
     public init(
         viewModel: ItemEditViewModel,
-        folders: [FolderSummary],
         onSaved: @escaping (PlaintextCipher) -> Void,
         onCancel: @escaping () -> Void
     ) {
         self.viewModel = viewModel
-        self.folders = folders
         self.onSaved = onSaved
         self.onCancel = onCancel
     }
@@ -55,7 +51,7 @@ public struct ItemEditSheet: View {
                     }
                     Picker(selection: $viewModel.folderID) {
                         Text("No Folder", bundle: .module).tag(String?.none)
-                        ForEach(folders) { folder in
+                        ForEach(viewModel.store.folders) { folder in
                             Text(folder.name).tag(Optional(folder.id))
                         }
                     } label: { Text("Folder", bundle: .module) }
@@ -67,19 +63,14 @@ public struct ItemEditSheet: View {
                 case .login:
                     loginSection(viewModel: viewModel)
                     loginURIsSection(viewModel: viewModel)
-                case .card:
-                    cardSection(viewModel: viewModel)
-                case .identity:
-                    identitySection(viewModel: viewModel)
-                case .sshKey:
-                    sshKeySection(viewModel: viewModel)
-                case .secureNote:
-                    EmptyView()
+                case .card: cardSection(viewModel: viewModel)
+                case .identity: identitySection(viewModel: viewModel)
+                case .sshKey: sshKeySection(viewModel: viewModel)
+                case .secureNote: EmptyView()
                 }
 
                 Section {
-                    TextEditor(text: $viewModel.notes)
-                        .frame(minHeight: 88)
+                    TextEditor(text: $viewModel.notes).frame(minHeight: 88)
                 } header: { Text("Notes", bundle: .module) }
 
                 customFieldsSection(viewModel: viewModel)
@@ -96,31 +87,49 @@ public struct ItemEditSheet: View {
                     } label: { Text("Cancel", bundle: .module) }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button { attemptSave() } label: {
+                    Button { Task { await performSave() } } label: {
                         if viewModel.isSaving { ProgressView().controlSize(.small) } else { Text("Save", bundle: .module) }
                     }
                     .disabled(viewModel.validationError != nil || viewModel.isSaving)
                 }
             }
             .interactiveDismissDisabled(viewModel.hasUnsavedChanges)
-            .vaultHaptic(.success, trigger: saveSuccessTrigger)
-            .vaultHaptic(.error, trigger: saveErrorTrigger)
+            .sensoryFeedback(.success, trigger: saveSuccessTrigger)
+            .sensoryFeedback(.error, trigger: saveErrorTrigger)
             .confirmationDialog(Text("Discard Changes?", bundle: .module), isPresented: $isConfirmingDiscard, titleVisibility: .visible) {
                 Button(role: .destructive, action: onCancel) { Text("Discard Changes", bundle: .module) }
                 Button(role: .cancel) {} label: { Text("Keep Editing", bundle: .module) }
             }
-            .sheet(isPresented: $isPresentingRepromptForSave) {
-                RepromptPasswordSheet(
-                    onVerify: { pw in
-                        let valid = try await viewModel.engine.verifyMasterPassword(pw)
-                        guard valid else { throw VaultCoreError.invalidCredentials }
-                        viewModel.setRepromptPassword(pw)
-                        isPresentingRepromptForSave = false
-                        await performSave()
+            .fileImporter(isPresented: $isImportingQRImage, allowedContentTypes: [.image]) { result in
+                qrScanErrorMessage = nil
+                if case .success(let url) = result {
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    do {
+                        let data = try Data(contentsOf: url)
+                        let uri = try TOTPQRCodeDecoder.decodeOTPURI(from: data)
+                        try viewModel.applyScannedTOTP(uri)
+                    } catch {
+                        qrScanErrorMessage = error.localizedDescription
+                    }
+                }
+            }
+            #if os(iOS)
+            .sheet(isPresented: $isScanningQRCamera) {
+                TOTPQRCodeScannerSheet(
+                    onScanned: { uri in
+                        isScanningQRCamera = false
+                        do { try viewModel.applyScannedTOTP(uri) }
+                        catch { qrScanErrorMessage = error.localizedDescription }
                     },
-                    onCancel: { isPresentingRepromptForSave = false }
+                    onError: { msg in
+                        isScanningQRCamera = false
+                        qrScanErrorMessage = msg
+                    },
+                    onCancel: { isScanningQRCamera = false }
                 )
             }
+            #endif
         }
         #if os(macOS)
         .frame(minWidth: 520, idealWidth: 560, minHeight: 540, idealHeight: 680)
@@ -141,9 +150,12 @@ public struct ItemEditSheet: View {
     // MARK: - Type Sections
 
     private func loginSection(viewModel: ItemEditViewModel) -> some View {
-        @Bindable var viewModel = viewModel
+        let username = viewModel.textBinding(\.login, default: PlaintextLogin(), \.username)
+        let password = viewModel.textBinding(\.login, default: PlaintextLogin(), \.password)
+        let totp = viewModel.textBinding(\.login, default: PlaintextLogin(), \.totp)
+
         return Section {
-            TextField(text: $viewModel.loginUsername, prompt: Text("Username or email", bundle: .module)) {
+            TextField(text: username, prompt: Text("Username or email", bundle: .module)) {
                 Text("Username", bundle: .module)
             }
             .autocorrectionDisabled()
@@ -153,14 +165,10 @@ public struct ItemEditSheet: View {
 
             HStack {
                 if showLoginPassword {
-                    TextField(text: $viewModel.loginPassword, prompt: Text("Password", bundle: .module)) {
-                        Text("Password", bundle: .module)
-                    }
-                    .font(VaultTokens.Typography.monospacedSecret)
+                    TextField(text: password, prompt: Text("Password", bundle: .module)) { Text("Password", bundle: .module) }
+                        .font(VaultTokens.Typography.monospacedSecret)
                 } else {
-                    SecureField(text: $viewModel.loginPassword, prompt: Text("Password", bundle: .module)) {
-                        Text("Password", bundle: .module)
-                    }
+                    SecureField(text: password, prompt: Text("Password", bundle: .module)) { Text("Password", bundle: .module) }
                 }
                 Button { showLoginPassword.toggle() } label: {
                     Image(systemName: showLoginPassword ? "eye.slash" : "eye").foregroundStyle(.secondary)
@@ -174,7 +182,7 @@ public struct ItemEditSheet: View {
             }
 
             HStack {
-                TextField(text: $viewModel.loginTOTP, prompt: Text("otpauth:// or Base32 secret", bundle: .module)) {
+                TextField(text: totp, prompt: Text("otpauth:// or Base32 secret", bundle: .module)) {
                     Text("Authenticator Key", bundle: .module)
                 }
                 .font(VaultTokens.Typography.monospacedSecret)
@@ -184,20 +192,18 @@ public struct ItemEditSheet: View {
                 #endif
 
                 Menu {
-                    if platformBridge.supportsCameraQRScanning {
-                        Button { scanTOTP(source: .camera) } label: {
+                    if TOTPQRCodeDecoder.isCameraQRScanningSupported {
+                        Button { isScanningQRCamera = true } label: {
                             Label { Text("Scan QR Code", bundle: .module) } icon: { Image(systemName: "qrcode.viewfinder") }
                         }
                     }
-                    Button { scanTOTP(source: .imageFile) } label: {
+                    Button { isImportingQRImage = true } label: {
                         Label { Text("Choose QR Image…", bundle: .module) } icon: { Image(systemName: "photo") }
                     }
-                    Button { scanTOTP(source: .clipboard) } label: {
+                    Button { pasteQRFromClipboard() } label: {
                         Label { Text("Paste QR from Clipboard", bundle: .module) } icon: { Image(systemName: "doc.on.clipboard") }
                     }
-                } label: {
-                    Image(systemName: "qrcode")
-                }
+                } label: { Image(systemName: "qrcode") }
             }
 
             if let qrErr = qrScanErrorMessage {
@@ -238,19 +244,18 @@ public struct ItemEditSheet: View {
     }
 
     private func cardSection(viewModel: ItemEditViewModel) -> some View {
-        @Bindable var viewModel = viewModel
+        let b = { (kp: WritableKeyPath<PlaintextCard, String?>) in viewModel.textBinding(\.card, default: PlaintextCard(), kp) }
         return Section {
-            TextField(text: $viewModel.cardholderName) { Text("Cardholder Name", bundle: .module) }
-            TextField(text: $viewModel.cardBrand) { Text("Brand", bundle: .module) }
-            TextField(text: $viewModel.cardNumber) { Text("Number", bundle: .module) }
-                .font(VaultTokens.Typography.monospacedSecret)
-            TextField(text: $viewModel.cardExpMonth, prompt: Text("MM", bundle: .module)) { Text("Expiration Month", bundle: .module) }
-            TextField(text: $viewModel.cardExpYear, prompt: Text("YYYY", bundle: .module)) { Text("Expiration Year", bundle: .module) }
+            TextField(text: b(\.cardholderName)) { Text("Cardholder Name", bundle: .module) }
+            TextField(text: b(\.brand)) { Text("Brand", bundle: .module) }
+            TextField(text: b(\.number)) { Text("Number", bundle: .module) }.font(VaultTokens.Typography.monospacedSecret)
+            TextField(text: b(\.expMonth), prompt: Text("MM", bundle: .module)) { Text("Expiration Month", bundle: .module) }
+            TextField(text: b(\.expYear), prompt: Text("YYYY", bundle: .module)) { Text("Expiration Year", bundle: .module) }
             HStack {
                 if showCardCode {
-                    TextField(text: $viewModel.cardCode) { Text("Security Code", bundle: .module) }
+                    TextField(text: b(\.code)) { Text("Security Code", bundle: .module) }
                 } else {
-                    SecureField(text: $viewModel.cardCode) { Text("Security Code", bundle: .module) }
+                    SecureField(text: b(\.code)) { Text("Security Code", bundle: .module) }
                 }
                 Button { showCardCode.toggle() } label: {
                     Image(systemName: showCardCode ? "eye.slash" : "eye").foregroundStyle(.secondary)
@@ -261,47 +266,45 @@ public struct ItemEditSheet: View {
     }
 
     private func identitySection(viewModel: ItemEditViewModel) -> some View {
-        @Bindable var viewModel = viewModel
+        let b = { (kp: WritableKeyPath<PlaintextIdentity, String?>) in viewModel.textBinding(\.identity, default: PlaintextIdentity(), kp) }
         return Group {
             Section {
-                TextField(text: $viewModel.identityTitle) { Text("Title", bundle: .module) }
-                TextField(text: $viewModel.identityFirstName) { Text("First Name", bundle: .module) }
-                TextField(text: $viewModel.identityMiddleName) { Text("Middle Name", bundle: .module) }
-                TextField(text: $viewModel.identityLastName) { Text("Last Name", bundle: .module) }
-                TextField(text: $viewModel.identityUsername) { Text("Username", bundle: .module) }
-                TextField(text: $viewModel.identityCompany) { Text("Company", bundle: .module) }
-                TextField(text: $viewModel.identityEmail) { Text("Email", bundle: .module) }
-                TextField(text: $viewModel.identityPhone) { Text("Phone", bundle: .module) }
+                TextField(text: b(\.title)) { Text("Title", bundle: .module) }
+                TextField(text: b(\.firstName)) { Text("First Name", bundle: .module) }
+                TextField(text: b(\.middleName)) { Text("Middle Name", bundle: .module) }
+                TextField(text: b(\.lastName)) { Text("Last Name", bundle: .module) }
+                TextField(text: b(\.username)) { Text("Username", bundle: .module) }
+                TextField(text: b(\.company)) { Text("Company", bundle: .module) }
+                TextField(text: b(\.email)) { Text("Email", bundle: .module) }
+                TextField(text: b(\.phone)) { Text("Phone", bundle: .module) }
             } header: { Text("Identity", bundle: .module) }
 
             Section {
-                TextField(text: $viewModel.identitySSN) { Text("SSN", bundle: .module) }
-                TextField(text: $viewModel.identityPassportNumber) { Text("Passport Number", bundle: .module) }
-                TextField(text: $viewModel.identityLicenseNumber) { Text("License Number", bundle: .module) }
-                TextField(text: $viewModel.identityAddress1) { Text("Address 1", bundle: .module) }
-                TextField(text: $viewModel.identityAddress2) { Text("Address 2", bundle: .module) }
-                TextField(text: $viewModel.identityCity) { Text("City", bundle: .module) }
-                TextField(text: $viewModel.identityState) { Text("State / Province", bundle: .module) }
-                TextField(text: $viewModel.identityPostalCode) { Text("Postal Code", bundle: .module) }
-                TextField(text: $viewModel.identityCountry) { Text("Country", bundle: .module) }
+                TextField(text: b(\.ssn)) { Text("SSN", bundle: .module) }
+                TextField(text: b(\.passportNumber)) { Text("Passport Number", bundle: .module) }
+                TextField(text: b(\.licenseNumber)) { Text("License Number", bundle: .module) }
+                TextField(text: b(\.address1)) { Text("Address 1", bundle: .module) }
+                TextField(text: b(\.address2)) { Text("Address 2", bundle: .module) }
+                TextField(text: b(\.city)) { Text("City", bundle: .module) }
+                TextField(text: b(\.state)) { Text("State / Province", bundle: .module) }
+                TextField(text: b(\.postalCode)) { Text("Postal Code", bundle: .module) }
+                TextField(text: b(\.country)) { Text("Country", bundle: .module) }
             } header: { Text("Identification & Address", bundle: .module) }
         }
     }
 
     private func sshKeySection(viewModel: ItemEditViewModel) -> some View {
-        @Bindable var viewModel = viewModel
+        let b = { (kp: WritableKeyPath<PlaintextSshKey, String?>) in viewModel.textBinding(\.sshKey, default: PlaintextSshKey(), kp) }
         return Section {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Private Key", bundle: .module).font(VaultTokens.Typography.caption).foregroundStyle(.secondary)
-                TextEditor(text: $viewModel.sshPrivateKey)
-                    .font(VaultTokens.Typography.monospacedSecret)
-                    .frame(minHeight: 96)
+                TextEditor(text: b(\.privateKey)).font(VaultTokens.Typography.monospacedSecret).frame(minHeight: 96)
             }
-            TextField(text: $viewModel.sshPublicKey, prompt: Text("ssh-ed25519 AAAA...", bundle: .module)) {
+            TextField(text: b(\.publicKey), prompt: Text("ssh-ed25519 AAAA...", bundle: .module)) {
                 Text("Public Key", bundle: .module)
             }
             .font(VaultTokens.Typography.monospacedSecret)
-            TextField(text: $viewModel.sshKeyFingerprint, prompt: Text("SHA256:...", bundle: .module)) {
+            TextField(text: b(\.keyFingerprint), prompt: Text("SHA256:...", bundle: .module)) {
                 Text("Fingerprint", bundle: .module)
             }
             .font(VaultTokens.Typography.monospacedSecret)
@@ -318,9 +321,7 @@ public struct ItemEditSheet: View {
             ForEach($viewModel.fields) { $field in
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        TextField(text: $field.name, prompt: Text("Field name", bundle: .module)) {
-                            Text("Name", bundle: .module)
-                        }
+                        TextField(text: $field.name, prompt: Text("Field name", bundle: .module)) { Text("Name", bundle: .module) }
                         Picker(selection: $field.type) {
                             Text("Text", bundle: .module).tag(FieldType.text)
                             Text("Hidden", bundle: .module).tag(FieldType.hidden)
@@ -345,40 +346,15 @@ public struct ItemEditSheet: View {
         } header: { Text("Custom Fields", bundle: .module) }
     }
 
-    // MARK: - Actions
-
-    private enum QRSource { case camera, imageFile, clipboard }
-
-    private func scanTOTP(source: QRSource) {
+    private func pasteQRFromClipboard() {
         qrScanErrorMessage = nil
-        Task {
-            do {
-                let raw: String?
-                switch source {
-                case .camera:
-                    raw = try await platformBridge.scanTOTPQRCodeWithCamera()
-                case .imageFile:
-                    if let data = try await platformBridge.pickTOTPQRCodeImageData() {
-                        raw = try TOTPQRCodeDecoder.decodeOTPURI(from: data)
-                    } else { raw = nil }
-                case .clipboard:
-                    if let data = platformBridge.readClipboardImageData() {
-                        raw = try TOTPQRCodeDecoder.decodeOTPURI(from: data)
-                    } else { throw TOTPQRCodeError.noQRCodeFound }
-                }
-                if let raw { try viewModel.applyScannedTOTP(raw) }
-            } catch {
-                qrScanErrorMessage = error.localizedDescription
-            }
+        do {
+            guard let data = TOTPQRCodeDecoder.readClipboardImageData() else { throw TOTPQRCodeError.noQRCodeFound }
+            let uri = try TOTPQRCodeDecoder.decodeOTPURI(from: data)
+            try viewModel.applyScannedTOTP(uri)
+        } catch {
+            qrScanErrorMessage = error.localizedDescription
         }
-    }
-
-    private func attemptSave() {
-        if viewModel.requiresRepromptForSave {
-            isPresentingRepromptForSave = true
-            return
-        }
-        Task { await performSave() }
     }
 
     private func performSave() async {

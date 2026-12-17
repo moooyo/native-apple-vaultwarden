@@ -2,20 +2,11 @@ import Foundation
 
 /// Canonical JSON coding utilities for Bitwarden (PascalCase) and Vaultwarden (camelCase) wire payloads.
 public enum BitwardenJSON {
-    /// Returns a `JSONDecoder` configured for Bitwarden/Vaultwarden wire payloads.
-    ///
-    /// Handles PascalCase and camelCase coding keys as well as ISO-8601 timestamps
-    /// with or without fractional seconds (including high-precision .NET / Chrono sub-second digits).
-    public static func decoder(preservingSyncScopes: Bool = false) -> JSONDecoder {
+    public static func decoder() -> JSONDecoder {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .custom { codingPath in
             guard let last = codingPath.last else {
                 return AnyCodingKey(stringValue: "")
-            }
-            // Folding before a keyed container sees both spellings can turn
-            // conflicting inventories into a seemingly authoritative empty one.
-            if preservingSyncScopes, codingPath.count == 1 || (codingPath.count == 2 && codingPath[0].stringValue.lowercased() == "profile") {
-                return AnyCodingKey(stringValue: last.stringValue)
             }
             return AnyCodingKey(stringValue: foldPascalToCamel(last.stringValue))
         }
@@ -33,8 +24,6 @@ public enum BitwardenJSON {
         return decoder
     }
 
-    /// Returns a `JSONEncoder` producing canonical camelCase keys and ISO-8601 timestamps
-    /// with fractional seconds.
     public static func encoder(sortedKeys: Bool = false) -> JSONEncoder {
         let encoder = JSONEncoder()
         if sortedKeys {
@@ -49,9 +38,6 @@ public enum BitwardenJSON {
 
     /// Formats a `Date` as an ISO-8601 UTC timestamp with millisecond precision.
     public static func formatISO8601Date(_ date: Date) -> String {
-        // Foundation can truncate an exact millisecond to its predecessor after
-        // a Date round trip. Split the second before formatting and absorb only
-        // floating-point representation error at a millisecond boundary.
         let epoch = date.timeIntervalSince1970
         let whole = epoch.rounded(.down)
         let fraction = (epoch - whole) * 1000
@@ -80,8 +66,7 @@ public enum BitwardenJSON {
     }
 
     /// Converts leading PascalCase prefixes to camelCase while leaving snake_case and
-    /// already-camelCase keys untouched. Handles common Bitwarden acronyms (`URIs` -> `uris`,
-    /// `RPID` -> `rpId`, `IPAddress` -> `ipAddress`, `FIDO2Credentials` -> `fido2Credentials`).
+    /// already-camelCase keys untouched.
     static func foldPascalToCamel(_ key: String) -> String {
         guard let first = key.first, first.isASCII, first.isUppercase else {
             return key
@@ -104,11 +89,9 @@ public enum BitwardenJSON {
         if upperRunEnd == 1 {
             return key.prefix(1).lowercased() + key.dropFirst()
         }
-        // Pluralized trailing 's' directly after an acronym (e.g. "IDs" -> "ids", "URLs" -> "urls").
         if upperRunEnd == scalars.count - 1, scalars[upperRunEnd] == "s" {
             return key.lowercased()
         }
-        // Leading acronym followed by another word (e.g. "IPAddress" -> "ipAddress", "URLPath" -> "urlPath").
         let nextScalar = scalars[upperRunEnd]
         let lowerCount = (nextScalar.isASCII && Character(nextScalar).isLowercase) ? (upperRunEnd - 1) : upperRunEnd
         let prefix = String(String.UnicodeScalarView(scalars[..<lowerCount])).lowercased()
@@ -116,7 +99,6 @@ public enum BitwardenJSON {
         return prefix + suffix
     }
 
-    /// Truncates or pads fractional-second digits to 3 digits so parsers with millisecond precision succeed.
     private static func normalizeFractionalSeconds(_ raw: String) -> String? {
         guard let dotIndex = raw.firstIndex(of: ".") else { return nil }
         let afterDot = raw.index(after: dotIndex)
@@ -138,7 +120,7 @@ public enum BitwardenJSON {
     }
 }
 
-/// Type-erased `CodingKey` used for dynamic and case-insensitive JSON decoding.
+/// Type-erased `CodingKey` used for dynamic JSON decoding.
 public struct AnyCodingKey: CodingKey, Sendable, Equatable, Hashable {
     public let stringValue: String
     public let intValue: Int?
@@ -187,82 +169,12 @@ extension Failable: Sendable where T: Sendable {}
 extension Failable: Equatable where T: Equatable {}
 extension Failable: Hashable where T: Hashable {}
 
-/// Case-insensitive keyed decoding wrapper used by `VaultProtocol` DTOs so arbitrary wire
-/// casings (PascalCase, camelCase, lowercase, acronym variations) decode cleanly while
-/// `CodingKeys` remain canonical camelCase for encoding.
-struct CaseInsensitiveDecodingContainer {
-    private let container: KeyedDecodingContainer<AnyCodingKey>
-    private let keyMap: [String: AnyCodingKey]
-
-    init(decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: AnyCodingKey.self)
-        var map: [String: AnyCodingKey] = [:]
-        map.reserveCapacity(container.allKeys.count)
-        // Sort deterministically (preferring lowercase/camelCase ASCII keys over PascalCase)
-        // so case-collision resolution never depends on Dictionary hash-seed iteration order.
-        let sortedKeys = container.allKeys.sorted { $0.stringValue > $1.stringValue }
-        for key in sortedKeys {
-            let folded = key.stringValue.lowercased()
-            if map[folded] == nil {
-                map[folded] = key
-            }
-        }
-        self.container = container
-        self.keyMap = map
-    }
-
-    private func resolvedKey(for name: String) -> AnyCodingKey? {
-        keyMap[name.lowercased()]
-    }
-
-    func presence(of key: some CodingKey) throws -> FieldPresence {
-        guard let actual = resolvedKey(for: key.stringValue) else { return .missing }
-        guard container.allKeys.lazy.filter({ $0.stringValue.lowercased() == actual.stringValue.lowercased() }).count == 1 else {
-            throw DecodingError.dataCorruptedError(forKey: actual, in: container, debugDescription: "Ambiguous field casing")
-        }
-        return try container.decodeNil(forKey: actual) ? .null : .present
-    }
-
-    func decode<T: Decodable>(_ type: T.Type, forKey key: some CodingKey) throws -> T {
-        guard let actualKey = resolvedKey(for: key.stringValue) else {
-            throw DecodingError.keyNotFound(
-                key,
-                DecodingError.Context(
-                    codingPath: container.codingPath,
-                    debugDescription: "Missing required key '\(key.stringValue)'"
-                )
-            )
-        }
-        return try container.decode(T.self, forKey: actualKey)
-    }
-
-    func decodeIfPresent<T: Decodable>(_ type: T.Type, forKey key: some CodingKey) throws -> T? {
-        guard let actualKey = resolvedKey(for: key.stringValue) else {
-            return nil
-        }
-        return try container.decodeIfPresent(T.self, forKey: actualKey)
-    }
-
-    func decodeLossyString(forKey key: some CodingKey) throws -> String? {
-        guard let actualKey = resolvedKey(for: key.stringValue) else {
-            return nil
-        }
-        return try container.decodeLossyString(forKey: actualKey)
-    }
-}
-
 extension KeyedDecodingContainer {
     func decodeLossyString(forKey key: Key) throws -> String? {
         guard contains(key) else { return nil }
-        if (try? decodeNil(forKey: key)) == true {
-            return nil
-        }
-        if let string = try? decode(String.self, forKey: key) {
-            return string
-        }
-        if let intValue = try? decode(Int64.self, forKey: key) {
-            return String(intValue)
-        }
+        if (try? decodeNil(forKey: key)) == true { return nil }
+        if let string = try? decode(String.self, forKey: key) { return string }
+        if let intValue = try? decode(Int64.self, forKey: key) { return String(intValue) }
         return try decodeIfPresent(String.self, forKey: key)
     }
 }

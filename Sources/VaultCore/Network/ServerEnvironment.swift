@@ -1,81 +1,25 @@
-#if canImport(Darwin)
-import Darwin
-#endif
 import Foundation
 
-/// Validated Bitwarden / Vaultwarden server environment supporting both single-origin
-/// self-hosted deployments and split-origin Bitwarden Cloud deployments.
+/// Validated single-origin Vaultwarden server environment with optional Homelab / Cloudflare custom HTTP headers.
 public struct ServerEnvironment: Sendable, Equatable, Hashable {
     public let baseURL: URL
     public let identityBaseURL: URL
     public let apiBaseURL: URL
     public let allowLoopbackHTTPPort: Int?
-    /// Per-account sanitized custom HTTP headers injected onto outgoing server requests
-    /// (for example, Cloudflare Access or homelab reverse-proxy headers). Never overrides
-    /// `Authorization` or `Content-Type`.
     public let customHeaders: [String: String]
 
-    /// Initializes a single-origin Vaultwarden / self-hosted Bitwarden environment.
-    ///
-    /// Routes:
-    /// - Identity: `<baseURL>/identity`
-    /// - API: `<baseURL>/api`
     public init(
         baseURL: URL,
-        allowLoopbackHTTPPort: Int? = nil,
-        customHeaders: [String: String] = [:]
-    ) throws {
-        try self.init(
-            baseURL: baseURL,
-            identityURL: nil,
-            apiURL: nil,
-            allowLoopbackHTTPPort: allowLoopbackHTTPPort,
-            customHeaders: customHeaders
-        )
-    }
-
-    /// Initializes a split-origin Bitwarden environment (or single-origin with selective overrides).
-    ///
-    /// Any omitted service URL defaults to the standard single-origin path derived from `baseURL`.
-    public init(
-        baseURL: URL,
-        identityURL: URL?,
-        apiURL: URL?,
         allowLoopbackHTTPPort: Int? = nil,
         customHeaders: [String: String] = [:]
     ) throws {
         if let port = allowLoopbackHTTPPort, !(1...65535).contains(port) {
             throw NetworkingError.invalidServerURL
         }
-
-        let normalizedBase = try Self.validateBaseURL(
-            baseURL,
-            allowLoopbackHTTPPort: allowLoopbackHTTPPort
-        )
-
-        let normalizedIdentity: URL
-        if let identityURL {
-            normalizedIdentity = try Self.validateBaseURL(
-                identityURL,
-                allowLoopbackHTTPPort: allowLoopbackHTTPPort
-            )
-        } else {
-            normalizedIdentity = try Self.appendValidatedComponents(["identity"], to: normalizedBase)
-        }
-
-        let normalizedAPI: URL
-        if let apiURL {
-            normalizedAPI = try Self.validateBaseURL(
-                apiURL,
-                allowLoopbackHTTPPort: allowLoopbackHTTPPort
-            )
-        } else {
-            normalizedAPI = try Self.appendValidatedComponents(["api"], to: normalizedBase)
-        }
-
+        let normalizedBase = try Self.validateBaseURL(baseURL, allowLoopbackHTTPPort: allowLoopbackHTTPPort)
         self.baseURL = normalizedBase
-        self.identityBaseURL = normalizedIdentity
-        self.apiBaseURL = normalizedAPI
+        self.identityBaseURL = try Self.appendValidatedComponents(["identity"], to: normalizedBase)
+        self.apiBaseURL = try Self.appendValidatedComponents(["api"], to: normalizedBase)
         self.allowLoopbackHTTPPort = allowLoopbackHTTPPort
         self.customHeaders = Self.sanitizeCustomHeaders(customHeaders)
     }
@@ -83,103 +27,60 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
     // MARK: - Custom Header Helpers
 
     public static let forbiddenCustomHeaderNames: Set<String> = [
-        "authorization",
-        "content-type",
-        "host",
-        "content-length",
-        "transfer-encoding",
-        "cookie",
+        "authorization", "content-type", "host", "content-length", "transfer-encoding", "cookie",
     ]
 
-    /// Sanitizes user-configured custom headers by trimming names, skipping empty or malformed
-    /// names/values (including CR/LF header-injection attempts), and stripping protected headers
-    /// (`Authorization`, `Content-Type`, `Host`, `Content-Length`, `Transfer-Encoding`, `Cookie`).
     public static func sanitizeCustomHeaders(_ headers: [String: String]) -> [String: String] {
         var sanitized: [String: String] = [:]
-        sanitized.reserveCapacity(headers.count)
         var seenLower = Set<String>()
         for (rawName, rawValue) in headers {
             let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !name.isEmpty else { continue }
             let lower = name.lowercased()
-            guard !forbiddenCustomHeaderNames.contains(lower) else { continue }
-            guard isValidHeaderName(name), isValidHeaderValue(rawValue) else { continue }
-            if seenLower.insert(lower).inserted {
-                sanitized[name] = rawValue
-            }
+            guard !forbiddenCustomHeaderNames.contains(lower),
+                  isValidHeaderName(name),
+                  isValidHeaderValue(rawValue),
+                  seenLower.insert(lower).inserted else { continue }
+            sanitized[name] = rawValue
         }
         return sanitized
     }
 
-    /// Injects sanitized custom headers onto `request` without overwriting headers already set
-    /// explicitly on the request and never overriding protected headers.
+    public static func isValidHeaderName(_ name: String) -> Bool {
+        guard !name.isEmpty else { return false }
+        return name.unicodeScalars.allSatisfy { s in
+            let v = s.value
+            if (v >= 0x30 && v <= 0x39) || (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A) {
+                return true
+            }
+            return "!#$%&'*+-.^_`|~".unicodeScalars.contains(s)
+        }
+    }
+
+    public static func isValidHeaderValue(_ value: String) -> Bool {
+        !value.unicodeScalars.contains { $0 == "\r" || $0 == "\n" || $0.value == 0x00 }
+    }
+
     public static func applyCustomHeaders(_ headers: [String: String], to request: inout URLRequest) {
-        guard !headers.isEmpty else { return }
         applySanitizedCustomHeaders(sanitizeCustomHeaders(headers), to: &request)
     }
 
-    /// Injects already-sanitized custom headers onto `request` without re-running sanitization.
     static func applySanitizedCustomHeaders(_ headers: [String: String], to request: inout URLRequest) {
-        guard !headers.isEmpty else { return }
-        for (name, value) in headers {
-            if request.value(forHTTPHeaderField: name) == nil {
-                request.setValue(value, forHTTPHeaderField: name)
-            }
+        for (name, value) in headers where request.value(forHTTPHeaderField: name) == nil {
+            request.setValue(value, forHTTPHeaderField: name)
         }
-    }
-
-    private static func isValidHeaderName(_ name: String) -> Bool {
-        // RFC 7230 §3.2.6 tchar: "!" / "#" / "$" / "%" / "&" / "'" / "*" / "+" / "-" / "." /
-        // "^" / "_" / "`" / "|" / "~" / DIGIT / ALPHA
-        guard !name.isEmpty else { return false }
-        for scalar in name.unicodeScalars {
-            let v = scalar.value
-            let isAlphaNum = (v >= 0x30 && v <= 0x39) || (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A)
-            if isAlphaNum { continue }
-            switch scalar {
-            case "!", "#", "$", "%", "&", "'", "*", "+", "-", ".", "^", "_", "`", "|", "~":
-                continue
-            default:
-                return false
-            }
-        }
-        return true
-    }
-
-    private static func isValidHeaderValue(_ value: String) -> Bool {
-        for scalar in value.unicodeScalars {
-            if scalar == "\r" || scalar == "\n" || scalar.value == 0x00 {
-                return false
-            }
-        }
-        return true
     }
 
     // MARK: - Safe URL Builders
 
-    /// Builds an API endpoint URL after validating every path component.
-    public func apiURL(
-        pathComponents: [String],
-        queryItems: [URLQueryItem] = []
-    ) throws -> URL {
-        try Self.appendValidatedComponents(
-            pathComponents,
-            queryItems: queryItems,
-            to: apiBaseURL
-        )
+    public func apiURL(pathComponents: [String], queryItems: [URLQueryItem] = []) throws -> URL {
+        try Self.appendValidatedComponents(pathComponents, queryItems: queryItems, to: apiBaseURL)
     }
 
-    /// Builds an Identity endpoint URL after validating every path component.
     public func identityURL(pathComponents: [String]) throws -> URL {
-        try Self.appendValidatedComponents(
-            pathComponents,
-            queryItems: [],
-            to: identityBaseURL
-        )
+        try Self.appendValidatedComponents(pathComponents, to: identityBaseURL)
     }
 
-    /// Validates an attachment download URL (which may be relative to `baseURL`, same-origin
-    /// with a homelab/loopback server, or a separate homelab/cloud storage host such as MinIO/S3/Azure).
     public func validateDownloadURL(_ rawURL: URL) throws -> (url: URL, isSameOrigin: Bool) {
         let resolved: URL
         if rawURL.scheme == nil {
@@ -192,190 +93,92 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
         }
 
         guard let components = URLComponents(url: resolved, resolvingAgainstBaseURL: true),
-              let rawScheme = components.scheme?.lowercased(),
-              !rawScheme.isEmpty,
-              let host = components.host,
-              !host.isEmpty,
-              components.user == nil,
-              components.password == nil else {
+              let rawScheme = components.scheme?.lowercased(), !rawScheme.isEmpty,
+              let host = components.host, !host.isEmpty,
+              components.user == nil, components.password == nil else {
             throw NetworkingError.invalidServerURL
         }
-
-        try Self.validateScheme(
-            rawScheme,
-            host: host,
-            port: components.port,
-            allowLoopbackHTTPPort: allowLoopbackHTTPPort
-        )
-
+        try Self.validateScheme(rawScheme, host: host, port: components.port, allowLoopbackHTTPPort: allowLoopbackHTTPPort)
         let sameOrigin = Self.matchesOrigin(components, base: baseURL)
-            || Self.matchesOrigin(components, base: apiBaseURL)
         return (resolved, sameOrigin)
     }
 
-    private static func matchesOrigin(_ candidate: URLComponents, base: URL) -> Bool {
-        guard let baseComponents = URLComponents(url: base, resolvingAgainstBaseURL: true),
-              let candidateScheme = candidate.scheme?.lowercased(),
-              let baseScheme = baseComponents.scheme?.lowercased(),
-              candidateScheme == baseScheme,
-              var candidateHost = candidate.host?.lowercased(),
-              var baseHost = baseComponents.host?.lowercased() else {
-            return false
-        }
-        if candidateHost.hasSuffix(".") { candidateHost.removeLast() }
-        if baseHost.hasSuffix(".") { baseHost.removeLast() }
-        guard !candidateHost.isEmpty, candidateHost == baseHost else {
-            return false
-        }
-        let defaultPort = candidateScheme == "https" ? 443 : 80
-        let candidatePort = candidate.port ?? defaultPort
-        let basePort = baseComponents.port ?? defaultPort
-        return candidatePort == basePort
-    }
-
-    // MARK: - Path Component Validation
-
-    /// Validates a single dynamic URL path component against traversal, separators,
-    /// percent-encoding smuggling, whitespace, and control characters.
     @discardableResult
     public static func validatePathComponent(_ component: String) throws -> String {
-        guard !component.isEmpty else {
-            throw NetworkingError.invalidPathComponent(component)
-        }
-        guard component != ".", !component.contains("..") else {
+        guard !component.isEmpty, component != ".", !component.contains("..") else {
             throw NetworkingError.invalidPathComponent(component)
         }
         for scalar in component.unicodeScalars {
-            // Reject ASCII control chars (0x00...0x1F), space (0x20), DEL (0x7F),
-            // Unicode whitespace / control characters, and URL structural / encoding delimiters.
-            if scalar.value <= 0x20 || scalar.value == 0x7F {
+            if scalar.value <= 0x20 || scalar.value == 0x7F
+                || CharacterSet.whitespacesAndNewlines.contains(scalar)
+                || CharacterSet.controlCharacters.contains(scalar)
+                || "/\\%?#".unicodeScalars.contains(scalar) {
                 throw NetworkingError.invalidPathComponent(component)
-            }
-            if CharacterSet.whitespacesAndNewlines.contains(scalar)
-                || CharacterSet.controlCharacters.contains(scalar) {
-                throw NetworkingError.invalidPathComponent(component)
-            }
-            switch scalar {
-            case "/", "\\", "%", "?", "#":
-                throw NetworkingError.invalidPathComponent(component)
-            default:
-                break
             }
         }
         return component
     }
 
-    // MARK: - Internal Validation Helpers
+    private static func matchesOrigin(_ candidate: URLComponents, base: URL) -> Bool {
+        guard let baseComp = URLComponents(url: base, resolvingAgainstBaseURL: true),
+              let cs = candidate.scheme?.lowercased(), let bs = baseComp.scheme?.lowercased(), cs == bs,
+              var ch = candidate.host?.lowercased(), var bh = baseComp.host?.lowercased() else {
+            return false
+        }
+        if ch.hasSuffix(".") { ch.removeLast() }
+        if bh.hasSuffix(".") { bh.removeLast() }
+        let defaultPort = cs == "https" ? 443 : 80
+        return !ch.isEmpty && ch == bh && (candidate.port ?? defaultPort) == (baseComp.port ?? defaultPort)
+    }
 
-    private static func validateBaseURL(
-        _ url: URL,
-        allowLoopbackHTTPPort: Int?
-    ) throws -> URL {
+    private static func validateBaseURL(_ url: URL, allowLoopbackHTTPPort: Int?) throws -> URL {
         guard var components = URLComponents(url: url, resolvingAgainstBaseURL: true),
-              let rawScheme = components.scheme?.lowercased(),
-              !rawScheme.isEmpty else {
+              let rawScheme = components.scheme?.lowercased(), !rawScheme.isEmpty,
+              let host = components.host, !host.isEmpty,
+              components.user == nil, components.password == nil,
+              components.query == nil, components.percentEncodedQuery == nil,
+              components.fragment == nil, components.percentEncodedFragment == nil else {
             throw NetworkingError.invalidServerURL
         }
-        guard let host = components.host, !host.isEmpty else {
-            throw NetworkingError.invalidServerURL
-        }
-        guard components.user == nil,
-              components.password == nil,
-              components.query == nil,
-              components.percentEncodedQuery == nil,
-              components.fragment == nil,
-              components.percentEncodedFragment == nil else {
-            throw NetworkingError.invalidServerURL
-        }
-
-        try validateScheme(
-            rawScheme,
-            host: host,
-            port: components.port,
-            allowLoopbackHTTPPort: allowLoopbackHTTPPort
-        )
-
-        // Normalize scheme to lowercase and trim trailing slashes on path.
+        try validateScheme(rawScheme, host: host, port: components.port, allowLoopbackHTTPPort: allowLoopbackHTTPPort)
         components.scheme = rawScheme
         var path = components.percentEncodedPath
-        if path.contains("..") || components.path.contains("..") {
-            throw NetworkingError.invalidServerURL
-        }
-        while path.hasSuffix("/") {
-            path.removeLast()
-        }
+        if path.contains("..") || components.path.contains("..") { throw NetworkingError.invalidServerURL }
+        while path.hasSuffix("/") { path.removeLast() }
         components.percentEncodedPath = path
-
-        guard let normalized = components.url else {
-            throw NetworkingError.invalidServerURL
-        }
+        guard let normalized = components.url else { throw NetworkingError.invalidServerURL }
         return normalized
     }
 
-    private static func validateScheme(
-        _ lowercasedScheme: String,
-        host: String,
-        port: Int?,
-        allowLoopbackHTTPPort: Int?
-    ) throws {
-        if lowercasedScheme == "https" {
-            return
-        }
-        if lowercasedScheme == "http",
-           let allowedPort = allowLoopbackHTTPPort,
-           port == allowedPort,
-           isLoopbackHost(host) {
-            return
+    private static func validateScheme(_ scheme: String, host: String, port: Int?, allowLoopbackHTTPPort: Int?) throws {
+        if scheme == "https" { return }
+        if scheme == "http", let allowedPort = allowLoopbackHTTPPort, port == allowedPort {
+            let lower = host.lowercased()
+            if lower == "127.0.0.1" || lower == "localhost" || lower == "::1" || lower == "[::1]" { return }
         }
         throw NetworkingError.insecureScheme
     }
 
-    private static func isLoopbackHost(_ host: String) -> Bool {
-        let lower = host.lowercased()
-        return lower == "127.0.0.1"
-            || lower == "localhost"
-            || lower == "::1"
-            || lower == "[::1]"
-    }
+    private static let pathSegmentAllowed = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+    )
 
     private static func appendValidatedComponents(
         _ pathComponents: [String],
         queryItems: [URLQueryItem] = [],
         to base: URL
     ) throws -> URL {
-        for component in pathComponents {
-            _ = try validatePathComponent(component)
-        }
+        for component in pathComponents { _ = try validatePathComponent(component) }
         guard var components = URLComponents(url: base, resolvingAgainstBaseURL: false) else {
             throw NetworkingError.invalidServerURL
         }
-
-        var segments: [String] = []
-        let existingPath = components.path
-        if !existingPath.isEmpty {
-            segments.append(contentsOf: existingPath.split(separator: "/").map(String.init))
-        }
+        var segments = components.path.split(separator: "/").map(String.init)
         segments.append(contentsOf: pathComponents)
-
-        let encodedPath = "/" + segments.map { encodePathSegment($0) }.joined(separator: "/")
-        components.percentEncodedPath = segments.isEmpty ? "" : encodedPath
-
-        if !queryItems.isEmpty {
-            components.queryItems = queryItems
-        }
-
-        guard let url = components.url else {
-            throw NetworkingError.invalidServerURL
-        }
+        components.percentEncodedPath = segments.isEmpty
+            ? ""
+            : "/" + segments.map { $0.addingPercentEncoding(withAllowedCharacters: pathSegmentAllowed) ?? $0 }.joined(separator: "/")
+        if !queryItems.isEmpty { components.queryItems = queryItems }
+        guard let url = components.url else { throw NetworkingError.invalidServerURL }
         return url
-    }
-
-    /// Strictly RFC 3986 ASCII unreserved characters (`ALPHA / DIGIT / "-" / "." / "_" / "~"`).
-    private static let pathSegmentAllowed = CharacterSet(
-        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
-    )
-
-    private static func encodePathSegment(_ segment: String) -> String {
-        segment.addingPercentEncoding(withAllowedCharacters: pathSegmentAllowed) ?? segment
     }
 }

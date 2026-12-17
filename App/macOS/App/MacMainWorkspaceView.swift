@@ -50,7 +50,6 @@ struct MacMainWorkspaceView: View {
         )) { token in
             ItemEditSheet(
                 viewModel: token.viewModel,
-                folders: appState.store.folders,
                 onSaved: { savedCipher in
                     appState.dismissEditSheet()
                     if let savedID = savedCipher.id {
@@ -60,7 +59,7 @@ struct MacMainWorkspaceView: View {
                         }
                         Task {
                             await appState.store.refreshProjections()
-                            await appState.itemDetailModel.load(cipherID: savedID)
+                            appState.detailReloadToken &+= 1
                         }
                     }
                 },
@@ -145,19 +144,13 @@ private struct MacSidebarColumnView: View {
                 Label("Generator", systemImage: "wand.and.stars")
                     .tag(MacSidebarDestination.generator)
 
-                let syncStatus = store.syncStatus
-                let needsAttention = syncStatus.lastError != nil || syncStatus.pendingHeadlessEvents > 0
+                let hasSyncError = store.syncStatus.lastError != nil
                 Label {
                     Text("Sync Status")
                 } icon: {
-                    Image(systemName: needsAttention ? "exclamationmark.triangle.fill" : "arrow.triangle.2.circlepath")
-                        .foregroundStyle(
-                            syncStatus.lastError != nil
-                                ? VaultTokens.Colors.weak
-                                : (needsAttention ? VaultTokens.Colors.expiring : Color.secondary)
-                        )
+                    Image(systemName: hasSyncError ? "exclamationmark.triangle.fill" : "arrow.triangle.2.circlepath")
+                        .foregroundStyle(hasSyncError ? VaultTokens.Colors.weak : Color.secondary)
                 }
-                .badge(syncStatus.pendingHeadlessEvents)
                 .tag(MacSidebarDestination.sync)
             }
 

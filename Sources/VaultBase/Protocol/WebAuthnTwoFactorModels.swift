@@ -3,10 +3,6 @@ import Foundation
 /// Parsed WebAuthn / FIDO2 two-factor authentication challenge from Bitwarden / Vaultwarden
 /// (`TwoFactorProviders2["7"]`).
 public struct WebAuthnTwoFactorChallenge: Codable, Sendable, Equatable {
-    /// Dedicated key in `TwoFactorChallenge.details` holding the raw JSON object of
-    /// `TwoFactorProviders2["7"]` so nested `allowCredentials` arrays are preserved intact.
-    public static let rawPayloadDetailKey = "__webauthn_payload"
-
     public struct AllowedCredential: Codable, Sendable, Equatable, Hashable {
         public let id: Data
         public let transports: [String]
@@ -37,164 +33,98 @@ public struct WebAuthnTwoFactorChallenge: Codable, Sendable, Equatable {
         self.timeoutMilliseconds = timeoutMilliseconds
     }
 
-    /// Parses a `WebAuthnTwoFactorChallenge` from `TwoFactorChallenge.details`.
-    ///
-    /// Supports both Bitwarden official (`TwoFactorProviders2["7"]` or nested `"data"` JSON string)
-    /// and Vaultwarden flat/nested JSON payloads, decoding either Base64URL or standard Base64
-    /// challenge and credential IDs.
-    public init?(
-        fromTwoFactorDetails details: [String: String],
-        fallbackServerURL: String? = nil
-    ) {
-        let rootObject: [String: Any]
-        if let rawPayload = details[Self.rawPayloadDetailKey],
-           let parsed = Self.parseJSONObject(from: rawPayload) {
-            if let nestedDataString = Self.caseInsensitiveValue(in: parsed, key: "data") as? String,
-               let nestedParsed = Self.parseJSONObject(from: nestedDataString) {
-                rootObject = nestedParsed
-            } else if let nestedDict = Self.caseInsensitiveValue(in: parsed, key: "data") as? [String: Any] {
-                rootObject = nestedDict
-            } else {
-                rootObject = parsed
-            }
-        } else if let nestedData = details["data"] ?? details["Data"],
-                  let parsed = Self.parseJSONObject(from: nestedData) {
-            rootObject = parsed
+    /// Decodes a `WebAuthnTwoFactorChallenge` directly from the JSON bytes of `TwoFactorProviders2["7"]`
+    /// (supports both flat Vaultwarden JSON and Bitwarden `{ "data": "<json>" }` wrapper).
+    public static func parse(jsonData: Data, fallbackServerURL: String? = nil) -> WebAuthnTwoFactorChallenge? {
+        struct WireCredential: Decodable {
+            let id: String
+            let transports: [String]?
+        }
+        struct WireChallenge: Decodable {
+            let challenge: String?
+            let rpId: String?
+            let allowCredentials: [WireCredential]?
+            let userVerification: String?
+            let timeout: Int?
+        }
+        struct WrappedString: Decodable { let data: String? }
+        struct WrappedObject: Decodable { let data: WireChallenge? }
+
+        let decoder = BitwardenJSON.decoder()
+        let wire: WireChallenge?
+        if let wrapped = try? decoder.decode(WrappedString.self, from: jsonData),
+           let inner = wrapped.data,
+           let innerData = inner.data(using: .utf8),
+           let decoded = try? decoder.decode(WireChallenge.self, from: innerData),
+           decoded.challenge != nil {
+            wire = decoded
+        } else if let wrapped = try? decoder.decode(WrappedObject.self, from: jsonData),
+                  let inner = wrapped.data,
+                  inner.challenge != nil {
+            wire = inner
+        } else if let direct = try? decoder.decode(WireChallenge.self, from: jsonData),
+                  direct.challenge != nil {
+            wire = direct
         } else {
-            var flat: [String: Any] = [:]
-            for (k, v) in details {
-                if let parsedArr = Self.parseJSONArray(from: v) {
-                    flat[k] = parsedArr
-                } else {
-                    flat[k] = v
-                }
-            }
-            rootObject = flat
+            wire = nil
         }
 
-        guard let challengeStr = Self.caseInsensitiveValue(in: rootObject, key: "challenge") as? String,
-              let challengeBytes = Self.decodeBinary(challengeStr),
+        guard let wire,
+              let challengeStr = wire.challenge,
+              let challengeBytes = decodeBinary(challengeStr),
               !challengeBytes.isEmpty else {
             return nil
         }
 
-        let explicitRPID = (Self.caseInsensitiveValue(in: rootObject, key: "rpid") as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let explicitRPID = wire.rpId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let fallbackHost = fallbackServerURL.flatMap { URL(string: $0)?.host }
         let resolvedRPID: String
         if let explicitRPID, !explicitRPID.isEmpty {
-            guard let normalizedRPID = Self.normalizedValidRPID(explicitRPID) else {
-                return nil
-            }
-            // Enforce W3C WebAuthn §5.5 / §7.1: server-supplied `rpId` MUST equal or be a valid
-            // registrable suffix of the server's host so a malicious server cannot phish assertions
-            // for unrelated domains via hardware security keys.
+            guard let normalizedRPID = DomainNormalizer.normalizeRPID(explicitRPID) else { return nil }
             if let fallbackHost, !fallbackHost.isEmpty {
-                guard let normalizedHost = Self.normalizedValidRPID(fallbackHost),
-                      Self.isValidRPID(normalizedRPID, forOriginHost: normalizedHost) else {
+                guard let normalizedHost = DomainNormalizer.normalizeRPID(fallbackHost),
+                      isValidRPID(normalizedRPID, forOriginHost: normalizedHost) else {
                     return nil
                 }
             }
             resolvedRPID = normalizedRPID
-        } else if let fallbackHost,
-                  let normalizedHost = Self.normalizedValidRPID(fallbackHost) {
+        } else if let fallbackHost, let normalizedHost = DomainNormalizer.normalizeRPID(fallbackHost) {
             resolvedRPID = normalizedHost
         } else {
             return nil
         }
 
-        var credentials: [AllowedCredential] = []
-        if let rawAllowed = Self.caseInsensitiveValue(in: rootObject, key: "allowcredentials") as? [[String: Any]] {
-            for entry in rawAllowed {
-                guard let idStr = Self.caseInsensitiveValue(in: entry, key: "id") as? String,
-                      let idBytes = Self.decodeBinary(idStr),
-                      !idBytes.isEmpty else {
-                    continue
-                }
-                let transports = (Self.caseInsensitiveValue(in: entry, key: "transports") as? [String]) ?? []
-                credentials.append(AllowedCredential(id: idBytes, transports: transports))
-            }
+        let credentials: [AllowedCredential] = (wire.allowCredentials ?? []).compactMap { entry in
+            guard let idBytes = decodeBinary(entry.id), !idBytes.isEmpty else { return nil }
+            return AllowedCredential(id: idBytes, transports: entry.transports ?? [])
         }
 
-        let userVerification = (Self.caseInsensitiveValue(in: rootObject, key: "userverification") as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let timeout: Int?
-        if let intVal = Self.caseInsensitiveValue(in: rootObject, key: "timeout") as? Int {
-            timeout = intVal
-        } else if let numVal = Self.caseInsensitiveValue(in: rootObject, key: "timeout") as? NSNumber {
-            timeout = numVal.intValue
-        } else if let strVal = Self.caseInsensitiveValue(in: rootObject, key: "timeout") as? String {
-            timeout = Int(strVal)
-        } else {
-            timeout = nil
-        }
-
-        self.init(
+        return WebAuthnTwoFactorChallenge(
             challenge: challengeBytes,
             relyingPartyID: resolvedRPID,
             allowCredentials: credentials,
-            userVerification: userVerification,
-            timeoutMilliseconds: timeout
+            userVerification: wire.userVerification?.trimmingCharacters(in: .whitespacesAndNewlines),
+            timeoutMilliseconds: wire.timeout
         )
     }
 
-    private static func parseJSONObject(from raw: String) -> [String: Any]? {
-        guard let data = raw.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return nil
-        }
-        return obj
-    }
-
-    private static func parseJSONArray(from raw: String) -> [[String: Any]]? {
-        guard raw.first == "[",
-              let data = raw.data(using: .utf8),
-              let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
-            return nil
-        }
-        return arr
-    }
-
-    private static func caseInsensitiveValue(in dict: [String: Any], key: String) -> Any? {
-        let lower = key.lowercased()
-        for (k, v) in dict where k.lowercased() == lower {
-            return v
-        }
-        return nil
-    }
-
-    private static func normalizedValidRPID(_ raw: String) -> String? {
-        DomainNormalizer.normalizeRPID(raw)
-    }
-
     private static func isValidRPID(_ rpID: String, forOriginHost originHost: String) -> Bool {
-        if rpID == originHost {
-            return true
-        }
-        guard originHost.hasSuffix("." + rpID) else {
-            return false
-        }
-        // Reject bare public suffixes (e.g. "com", "co.uk") as a parent rpId.
+        if rpID == originHost { return true }
+        guard originHost.hasSuffix("." + rpID) else { return false }
         let labels = rpID.split(separator: ".").map(String.init)
         guard labels.count >= 2 else { return false }
-        let suffixCount = PublicSuffixList.publicSuffixLabelCount(for: labels)
-        return labels.count > suffixCount
+        return labels.count > PublicSuffixList.publicSuffixLabelCount(for: labels)
     }
 
     static func decodeBinary(_ raw: String) -> Data? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        if let decoded = Base64URL.decode(trimmed) {
-            return decoded
-        }
-        // Fallback for padded standard Base64 strings.
+        if let decoded = Base64URL.decode(trimmed) { return decoded }
         var padded = trimmed
             .replacingOccurrences(of: "-", with: "+")
             .replacingOccurrences(of: "_", with: "/")
-        let remainder = padded.count % 4
-        if remainder != 0 {
-            padded.append(String(repeating: "=", count: 4 - remainder))
-        }
+        let rem = padded.count % 4
+        if rem != 0 { padded.append(String(repeating: "=", count: 4 - rem)) }
         return Data(base64Encoded: padded)
     }
 }
@@ -222,8 +152,6 @@ public struct WebAuthnTwoFactorAssertion: Sendable, Equatable {
         self.userHandle = userHandle
     }
 
-    /// Encodes the canonical Bitwarden / Vaultwarden `twoFactorToken` JSON string using
-    /// unpadded Base64URL encoding for all binary WebAuthn fields.
     public func encodedBitwardenToken() throws -> String {
         struct ResponsePayload: Encodable {
             let authenticatorData: String

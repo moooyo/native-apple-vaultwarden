@@ -1,10 +1,6 @@
 import Foundation
 
-// MARK: - Cipher Requests
-
 /// Request body for cipher create (`POST /api/ciphers`) and update (`PUT /api/ciphers/{id}`).
-///
-/// Reuses canonical `VaultProtocol` sub-payload models directly with zero duplicated DTO structs.
 public struct CipherRequest: Codable, Sendable, Equatable {
     public var type: CipherType
     public var name: EncString
@@ -20,7 +16,6 @@ public struct CipherRequest: Codable, Sendable, Equatable {
     public var sshKey: SshKeyModel?
     public var fields: [FieldModel]?
     public var passwordHistory: [PasswordHistoryModel]?
-    /// Optimistic-concurrency token sent on updates; the server rejects stale writes.
     public var lastKnownRevision: RevisionTimestamp?
     public var lastKnownRevisionDate: Date? { lastKnownRevision?.date }
     public var encryptedFor: String?
@@ -61,60 +56,40 @@ public struct CipherRequest: Codable, Sendable, Equatable {
         self.encryptedFor = encryptedFor
     }
 
+    /// Creates an update request preserving all encrypted fields from an existing `CipherResponse`.
+    public init(from cipher: CipherResponse) {
+        self.init(
+            type: cipher.type,
+            name: cipher.name,
+            notes: cipher.notes,
+            folderId: cipher.folderId,
+            favorite: cipher.favorite,
+            reprompt: cipher.reprompt,
+            key: cipher.key,
+            login: cipher.login,
+            card: cipher.card,
+            identity: cipher.identity,
+            secureNote: cipher.secureNote,
+            sshKey: cipher.sshKey,
+            fields: cipher.fields,
+            passwordHistory: cipher.passwordHistory,
+            lastKnownRevision: cipher.revision
+        )
+    }
+
     enum CodingKeys: String, CodingKey {
-        case type
-        case name
-        case notes
-        case folderId
-        case favorite
-        case reprompt
-        case key
-        case login
-        case card
-        case identity
-        case secureNote
-        case sshKey
-        case fields
-        case passwordHistory
+        case type, name, notes, folderId, favorite, reprompt, key
+        case login, card, identity, secureNote, sshKey, fields, passwordHistory
         case lastKnownRevision = "lastKnownRevisionDate"
         case encryptedFor
     }
-
-    public init(from decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.type = try container.decode(CipherType.self, forKey: .type)
-        self.name = try container.decode(EncString.self, forKey: .name)
-        self.notes = try container.decodeIfPresent(EncString.self, forKey: .notes)
-        self.folderId = try container.decodeIfPresent(String.self, forKey: .folderId)
-        self.favorite = try container.decodeIfPresent(Bool.self, forKey: .favorite) ?? false
-        self.reprompt = try container.decodeIfPresent(Int.self, forKey: .reprompt) ?? 0
-        self.key = try container.decodeIfPresent(EncString.self, forKey: .key)
-        self.login = try container.decodeIfPresent(LoginModel.self, forKey: .login)
-        self.card = try container.decodeIfPresent(CardModel.self, forKey: .card)
-        self.identity = try container.decodeIfPresent(IdentityModel.self, forKey: .identity)
-        self.secureNote = try container.decodeIfPresent(SecureNoteModel.self, forKey: .secureNote)
-        self.sshKey = try container.decodeIfPresent(SshKeyModel.self, forKey: .sshKey)
-        self.fields = try container.decodeIfPresent([FieldModel].self, forKey: .fields)
-        self.passwordHistory = try container.decodeIfPresent([PasswordHistoryModel].self, forKey: .passwordHistory)
-        self.lastKnownRevision = try container.decodeIfPresent(RevisionTimestamp.self, forKey: .lastKnownRevision)
-        self.encryptedFor = try container.decodeIfPresent(String.self, forKey: .encryptedFor)
-    }
 }
 
-// MARK: - Folder Requests
-
-/// Request body for folder create/update (`POST/PUT /api/folders`).
 public struct FolderRequest: Codable, Sendable, Equatable {
     public var name: EncString
-
-    public init(name: EncString) {
-        self.name = name
-    }
+    public init(name: EncString) { self.name = name }
 }
 
-// MARK: - Attachment Requests
-
-/// Request body for attachment upload step 1 (`POST /api/ciphers/{id}/attachment/v2`).
 public struct AttachmentUploadRequest: Codable, Sendable, Equatable {
     public var key: EncString
     public var fileName: EncString
@@ -127,9 +102,6 @@ public struct AttachmentUploadRequest: Codable, Sendable, Equatable {
     }
 }
 
-// MARK: - Two-Factor Requests
-
-/// Structured 2FA credentials attached to an OAuth password-grant token request.
 public struct TwoFactorLoginRequest: Codable, Sendable, Equatable {
     public var provider: TwoFactorProvider
     public var token: String
@@ -142,15 +114,11 @@ public struct TwoFactorLoginRequest: Codable, Sendable, Equatable {
     }
 }
 
-/// Request body for requesting an email login verification code (`POST /api/two-factor/send-email-login`).
 public struct TwoFactorEmailLoginRequest: Codable, Sendable, Equatable {
     public var email: String
     public var masterPasswordHash: String
 
-    public init(
-        email: String,
-        masterPasswordHash: String
-    ) {
+    public init(email: String, masterPasswordHash: String) {
         self.email = email
         self.masterPasswordHash = masterPasswordHash
     }

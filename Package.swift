@@ -15,7 +15,7 @@ let package = Package(
         .package(url: "https://github.com/groue/GRDB.swift.git", from: "7.12.1"),
     ],
     targets: [
-        // MARK: - 1. CArgon2 (Audited upstream phc-winner-argon2 20190702 reference C + pthreads)
+        // 1. CArgon2 (Audited upstream phc-winner-argon2 20190702 reference C + pthreads)
         .target(
             name: "CArgon2",
             exclude: [
@@ -32,37 +32,19 @@ let package = Package(
             ]
         ),
 
-        // MARK: - 2. VaultBase (Pure Crypto, FIDO2, Generators, Protocol, VaultItemIndex — zero I/O)
+        // 2. VaultBase (Pure Crypto, FIDO2, Generators, Protocol, VaultItemIndex — zero I/O)
         .target(
             name: "VaultBase",
             dependencies: ["CArgon2"],
             resources: [.process("Resources")]
         ),
-        .target(
-            name: "VaultBaseTestSupport",
+        .testTarget(
+            name: "VaultBaseTests",
             dependencies: ["VaultBase"],
-            path: "Tests/VaultBaseTestSupport"
-        ),
-        .testTarget(
-            name: "VaultCryptoTests",
-            dependencies: ["VaultBase"],
-            exclude: ["Fixtures"]
-        ),
-        .testTarget(
-            name: "VaultGeneratorsTests",
-            dependencies: ["VaultBase"]
-        ),
-        .testTarget(
-            name: "VaultProtocolTests",
-            dependencies: ["VaultBase"],
-            exclude: ["Fixtures"]
-        ),
-        .testTarget(
-            name: "VaultFido2Tests",
-            dependencies: ["VaultBase", "VaultBaseTestSupport"]
+            exclude: ["Crypto/Fixtures", "Protocol/Fixtures"]
         ),
 
-        // MARK: - 3. VaultCore (GRDB Single-Account Storage, Keychain, Serialized VaultEngine, Network, Direct AutoFill)
+        // 3. VaultCore (GRDB 3-Table Storage, Keychain, Serialized VaultEngine, Single-Origin Network, Direct AutoFill)
         .target(
             name: "VaultCore",
             dependencies: [
@@ -70,39 +52,22 @@ let package = Package(
                 .product(name: "GRDB", package: "GRDB.swift"),
             ]
         ),
-        .target(
-            name: "VaultTestSupport",
-            dependencies: ["VaultCore", "VaultBase", "VaultBaseTestSupport"],
-            path: "Tests/VaultTestSupport"
-        ),
-        .testTarget(
-            name: "VaultStorageTests",
-            dependencies: ["VaultCore", "VaultBase"]
-        ),
-        .testTarget(
-            name: "VaultNetworkTests",
-            dependencies: ["VaultCore", "VaultBase"]
-        ),
         .testTarget(
             name: "VaultCoreTests",
-            dependencies: ["VaultCore", "VaultBase", "VaultBaseTestSupport", "VaultTestSupport"]
-        ),
-        .testTarget(
-            name: "VaultReaderTests",
-            dependencies: ["VaultCore", "VaultBase", "VaultBaseTestSupport", "VaultTestSupport"]
+            dependencies: ["VaultCore", "VaultBase"]
         ),
 
-        // MARK: - 4. VaultSSHAgent (macOS-only pure CryptoKit Ed25519 + ECDSA OpenSSH agent)
+        // 4. VaultSSHAgent (macOS-only pure CryptoKit Ed25519 + ECDSA OpenSSH agent)
         .target(
             name: "VaultSSHAgent",
             dependencies: ["VaultBase", "VaultCore"]
         ),
         .testTarget(
-            name: "SSHAgentCoreTests",
+            name: "VaultSSHAgentTests",
             dependencies: ["VaultSSHAgent", "VaultCore", "VaultBase"]
         ),
 
-        // MARK: - 5. VaultUI (OS 26 DesignSystem + True Store-First VaultStore + Shared SwiftUI Screens)
+        // 5. VaultUI (OS 26 DesignSystem + Store-First VaultStore + Shared SwiftUI Screens)
         .target(
             name: "VaultUI",
             dependencies: ["VaultBase", "VaultCore"],
@@ -110,7 +75,7 @@ let package = Package(
         ),
         .testTarget(
             name: "VaultUITests",
-            dependencies: ["VaultUI", "VaultCore", "VaultBase", "VaultTestSupport"]
+            dependencies: ["VaultUI", "VaultCore", "VaultBase"]
         ),
     ]
 )

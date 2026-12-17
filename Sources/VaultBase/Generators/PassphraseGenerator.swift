@@ -33,31 +33,31 @@ public enum PassphraseGenerator: Sendable {
 
     private static let cache = Mutex<Result<[String], PassphraseGeneratorError>?>(nil)
 
-    /// Returns the cached EFF large wordlist loaded lazily from `Bundle.module`.
     public static func wordlist() throws -> [String] {
         if let existing = cache.withLock({ $0 }) {
             return try existing.get()
         }
         let loaded = loadBundledWordlist()
         let result = cache.withLock { slot -> Result<[String], PassphraseGeneratorError> in
-            if let existing = slot {
-                return existing
-            }
+            if let existing = slot { return existing }
             slot = loaded
             return loaded
         }
         return try result.get()
     }
 
-    /// Releases the cached wordlist to reclaim memory under pressure (e.g. AutoFill extension).
     public static func evictCache() {
         cache.withLock { $0 = nil }
     }
 
-    /// Generates a passphrase according to `options`.
-    public static func generate(
+    public static func generate(options: PassphraseOptions = PassphraseOptions()) throws -> String {
+        var rng = SystemRandomNumberGenerator()
+        return try generate(options: options, using: &rng)
+    }
+
+    public static func generate<G: RandomNumberGenerator>(
         options: PassphraseOptions = PassphraseOptions(),
-        random: any RandomSource = SystemRandomSource()
+        using rng: inout G
     ) throws -> String {
         guard validWordCountRange.contains(options.wordCount) else {
             throw PassphraseGeneratorError.invalidWordCount(options.wordCount)
@@ -68,8 +68,7 @@ public enum PassphraseGenerator: Sendable {
         chosen.reserveCapacity(options.wordCount)
 
         for _ in 0..<options.wordCount {
-            let index = try random.nextInt(upperBound: words.count)
-            var word = words[index]
+            var word = words[Int.random(in: 0..<words.count, using: &rng)]
             if options.capitalize {
                 word = capitalizeFirstLetter(word)
             }
@@ -77,15 +76,14 @@ public enum PassphraseGenerator: Sendable {
         }
 
         if options.includeNumber {
-            let wordIndex = try random.nextInt(upperBound: chosen.count)
-            let digit = try random.nextInt(upperBound: 10)
+            let wordIndex = Int.random(in: 0..<chosen.count, using: &rng)
+            let digit = Int.random(in: 0..<10, using: &rng)
             chosen[wordIndex].append(String(digit))
         }
 
         return chosen.joined(separator: options.separator)
     }
 
-    /// Computes exact combinatorial entropy in bits for the given passphrase options.
     public static func entropyBits(for options: PassphraseOptions) throws -> Double {
         guard validWordCountRange.contains(options.wordCount) else {
             throw PassphraseGeneratorError.invalidWordCount(options.wordCount)
@@ -98,8 +96,6 @@ public enum PassphraseGenerator: Sendable {
         return bits
     }
 
-    // MARK: - Private Helpers
-
     internal static func capitalizeFirstLetter(_ word: String) -> String {
         guard let first = word.first else { return word }
         return first.uppercased() + word.dropFirst()
@@ -107,34 +103,20 @@ public enum PassphraseGenerator: Sendable {
 
     private static func loadBundledWordlist() -> Result<[String], PassphraseGeneratorError> {
         guard let url = Bundle.module.url(forResource: "eff_large_wordlist", withExtension: "txt"),
-              let contents = try? String(contentsOf: url, encoding: .utf8)
-        else {
+              let contents = try? String(contentsOf: url, encoding: .utf8) else {
             return .failure(.wordlistUnavailable)
         }
 
         var words: [String] = []
         words.reserveCapacity(7_776)
-
         for line in contents.split(whereSeparator: \.isNewline) {
             let trimmedLine = line.trimmingCharacters(in: .whitespaces)
             guard !trimmedLine.isEmpty else { continue }
-
             let columns = trimmedLine.split(separator: "\t", omittingEmptySubsequences: true)
-            let wordSubstring: Substring
-            if columns.count >= 2 {
-                wordSubstring = columns[1]
-            } else {
-                wordSubstring = columns[0]
-            }
-            let word = wordSubstring.trimmingCharacters(in: .whitespaces)
-            if !word.isEmpty {
-                words.append(word)
-            }
+            let word = (columns.count >= 2 ? columns[1] : columns[0]).trimmingCharacters(in: .whitespaces)
+            if !word.isEmpty { words.append(word) }
         }
-
-        guard !words.isEmpty else {
-            return .failure(.wordlistUnavailable)
-        }
+        guard !words.isEmpty else { return .failure(.wordlistUnavailable) }
         return .success(words)
     }
 }

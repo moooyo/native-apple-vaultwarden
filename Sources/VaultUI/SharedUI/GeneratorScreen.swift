@@ -4,8 +4,6 @@ import VaultCore
 
 /// Unified Password, Passphrase, and Username generator workspace.
 public struct GeneratorScreen: View {
-    @Environment(\.platformBridge) private var platformBridge
-    @Environment(\.locale) private var locale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private let viewModel: GeneratorViewModel
@@ -73,9 +71,9 @@ public struct GeneratorScreen: View {
         }
         .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
         .navigationTitle(Text("Generator", bundle: .module))
-        .vaultHaptic(.lightImpact, trigger: copyTrigger)
-        .vaultHaptic(.lightImpact, trigger: regenerateTrigger)
-        .vaultHaptic(.selection, trigger: modeSwitchTrigger)
+        .sensoryFeedback(.impact(weight: .light), trigger: copyTrigger)
+        .sensoryFeedback(.impact(weight: .light), trigger: regenerateTrigger)
+        .sensoryFeedback(.selection, trigger: modeSwitchTrigger)
         .task {
             if viewModel.generatedValue.isEmpty { viewModel.generate() }
             await viewModel.loadHistory()
@@ -151,18 +149,18 @@ public struct GeneratorScreen: View {
                 .frame(maxWidth: .infinity, minHeight: 68, alignment: .leading)
 
                 if viewModel.mode != .username && !viewModel.generatedValue.isEmpty {
-                    let style = PasswordStrengthStyle.resolve(score: strengthScore(viewModel.strengthLevel))
+                    let level = viewModel.strengthLevel
                     HStack(spacing: 8) {
                         HStack(spacing: 4) {
-                            ForEach(0..<PasswordStrengthStyle.totalSegments, id: \.self) { idx in
+                            ForEach(0..<4, id: \.self) { idx in
                                 Capsule()
-                                    .fill(idx < style.segmentCount ? style.color : VaultTokens.Colors.separator.opacity(0.4))
+                                    .fill(idx < level.filledSegments ? level.strengthColor : VaultTokens.Colors.separator.opacity(0.4))
                                     .frame(height: 4)
                             }
                         }
-                        Text(style.localizedLabel(locale: locale))
+                        Text(level.strengthLabelKey, bundle: .module)
                             .font(VaultTokens.Typography.caption)
-                            .foregroundStyle(style.color)
+                            .foregroundStyle(level.strengthColor)
                         Text("· \(Int(viewModel.entropyBits.rounded())) bits")
                             .font(VaultTokens.Typography.caption)
                             .foregroundStyle(.secondary)
@@ -283,9 +281,8 @@ public struct GeneratorScreen: View {
                 .textInputAutocapitalization(.never)
                 .keyboardType(.URL)
                 #endif
-                Stepper(value: $viewModel.usernameRandomLength, in: GeneratorViewModel.usernameRandomLengthRange) {
-                    Text("Random Prefix Length: \(viewModel.usernameRandomLength)", bundle: .module)
-                }
+                Toggle(isOn: $viewModel.usernameCapitalize) { Text("Capitalize Word", bundle: .module) }
+                Toggle(isOn: $viewModel.usernameIncludeNumber) { Text("Include Number", bundle: .module) }
             case .randomWord:
                 Toggle(isOn: $viewModel.usernameCapitalize) { Text("Capitalize Word", bundle: .module) }
                 Toggle(isOn: $viewModel.usernameIncludeNumber) { Text("Include Number", bundle: .module) }
@@ -321,7 +318,7 @@ public struct GeneratorScreen: View {
             } else {
                 List(viewModel.history) { item in
                     Button {
-                        platformBridge.copySecret(item.value, lifetime: clipboardLifetime)
+                        VaultClipboard.shared.copySecret(item.value, lifetime: clipboardLifetime)
                         copiedHistoryID = item.id
                         copyTrigger &+= 1
                         let id = item.id
@@ -354,23 +351,13 @@ public struct GeneratorScreen: View {
 
     private func copyGenerated(_ value: String) {
         guard !value.isEmpty else { return }
-        platformBridge.copySecret(value, lifetime: clipboardLifetime)
+        VaultClipboard.shared.copySecret(value, lifetime: clipboardLifetime)
         Task { await viewModel.recordCurrentSecret() }
         showCopiedBadge = true
         copyTrigger &+= 1
         Task {
             try? await Task.sleep(for: VaultMotion.copyBadgeDuration)
             showCopiedBadge = false
-        }
-    }
-
-    private func strengthScore(_ level: PasswordStrengthLevel) -> Int {
-        switch level {
-        case .veryWeak: return 0
-        case .weak: return 1
-        case .fair: return 2
-        case .strong: return 3
-        case .veryStrong: return 4
         }
     }
 }

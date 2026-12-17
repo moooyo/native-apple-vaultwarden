@@ -24,76 +24,35 @@ final class IOSCompositionRoot {
     private(set) var store: VaultStore?
     private(set) var timeoutCoordinator: SessionTimeoutCoordinator?
     private(set) var generatorModel: GeneratorViewModel?
-    private(set) var loginModel: LoginViewModel?
 
     private(set) var bootstrapError: String?
-    /// Remains `false` while no app scene is active or while monotonic auto-lock evaluation
-    /// is still running on foreground return.
-    private(set) var foregroundReady: Bool = false
-
-    var pendingHeadlessPromptMessage: String? {
-        let count = store?.syncStatus.pendingHeadlessEvents ?? 0
-        guard count > 0 else { return nil }
-        return String(localized: "Unlock to upload \(count) staged Safari AutoFill update(s) to Vaultwarden.")
-    }
+    /// Remains `false` while the app is inactive/backgrounded or while monotonic auto-lock
+    /// evaluation is still running on foreground return.
+    private(set) var foregroundReady = false
 
     @ObservationIgnored private let logger = Logger(subsystem: "dev.moooyo.openvault", category: "IOSCompositionRoot")
-    let clipboard = IOSClipboard()
-
-    @ObservationIgnored private var scenePhases: [UUID: ScenePhase] = [:]
+    @ObservationIgnored private var currentPhase: ScenePhase = .background
     @ObservationIgnored private var bootstrapTask: Task<Void, Never>?
     @ObservationIgnored private var lifecycleTask: Task<Void, Never>?
-    @ObservationIgnored private var notificationObservers: [any NSObjectProtocol] = []
+    @ObservationIgnored private var protectedDataObserver: (any NSObjectProtocol)?
 
     init() {
-        notificationObservers = [
-            NotificationCenter.default.addObserver(
-                forName: UIApplication.protectedDataWillBecomeUnavailableNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    await self?.handleProtectedDataUnavailable()
-                }
-            },
-            NotificationCenter.default.addObserver(
-                forName: UITextField.textDidChangeNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated { self?.recordUserActivity() }
-            },
-            NotificationCenter.default.addObserver(
-                forName: UITextView.textDidChangeNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated { self?.recordUserActivity() }
-            },
-        ]
+        protectedDataObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.protectedDataWillBecomeUnavailableNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.handleProtectedDataUnavailable()
+            }
+        }
     }
 
     isolated deinit {
         timeoutCoordinator?.stop()
-        for observer in notificationObservers {
-            NotificationCenter.default.removeObserver(observer)
+        if let protectedDataObserver {
+            NotificationCenter.default.removeObserver(protectedDataObserver)
         }
-    }
-
-    func makeScenePlatformBridge() -> IOSPlatformBridge {
-        let bridge = IOSPlatformBridge(clipboard: clipboard)
-        bridge.contentGenerationProvider = { [weak self] in
-            self?.store?.contentGeneration ?? 0
-        }
-        return bridge
-    }
-
-    private var hasActiveScene: Bool {
-        scenePhases.values.contains(.active)
-    }
-
-    private var hasForegroundScene: Bool {
-        scenePhases.values.contains { $0 == .active || $0 == .inactive }
     }
 
     // MARK: - Bootstrap
@@ -116,7 +75,7 @@ final class IOSCompositionRoot {
     func retryBootstrap() async {
         bootstrapError = nil
         await bootstrapIfNeeded()
-        if engine != nil, hasActiveScene {
+        if engine != nil, currentPhase == .active {
             let task = enqueuePrepareForeground()
             await task.value
         }
@@ -124,39 +83,20 @@ final class IOSCompositionRoot {
 
     // MARK: - Scene Phase Coordination
 
-    func updateScenePhase(_ phase: ScenePhase, for sceneID: UUID) {
-        scenePhases[sceneID] = phase
-
+    func updateScenePhase(_ phase: ScenePhase) {
+        currentPhase = phase
         switch phase {
         case .active:
             if !foregroundReady || engine == nil {
                 enqueuePrepareForeground()
             }
         case .inactive:
-            if !hasActiveScene {
-                foregroundReady = false
-            }
-        case .background:
-            if !hasActiveScene {
-                foregroundReady = false
-            }
-            if !hasForegroundScene {
-                enqueueEnterBackground()
-            }
-        @unknown default:
-            if !hasActiveScene {
-                foregroundReady = false
-            }
-        }
-    }
-
-    func removeScene(_ sceneID: UUID) {
-        scenePhases.removeValue(forKey: sceneID)
-        if !hasActiveScene {
             foregroundReady = false
-        }
-        if !hasForegroundScene {
+        case .background:
+            foregroundReady = false
             enqueueEnterBackground()
+        @unknown default:
+            foregroundReady = false
         }
     }
 
@@ -191,7 +131,7 @@ final class IOSCompositionRoot {
     }
 
     func handleEnterBackground() async {
-        guard !hasForegroundScene else { return }
+        guard currentPhase == .background else { return }
         foregroundReady = false
         await withBackgroundTask(name: "OpenVault.SQLiteBackgroundClose") {
             // Stop every timer/stream BEFORE closing SQLite so nothing can reopen the file handle
@@ -208,7 +148,7 @@ final class IOSCompositionRoot {
         await bootstrapIfNeeded()
 
         guard let store, let engine else {
-            if hasActiveScene {
+            if currentPhase == .active {
                 foregroundReady = true
             }
             return
@@ -218,12 +158,11 @@ final class IOSCompositionRoot {
         timeoutCoordinator?.start()
         await timeoutCoordinator?.evaluateIdleTimeout()
 
-        guard hasActiveScene else { return }
+        guard currentPhase == .active else { return }
         foregroundReady = true
 
         if store.isUnlocked {
             await engine.resumeBackgroundWork()
-            _ = await store.drainHeadlessEvents()
         } else if case .locked = store.phase {
             await store.refreshSyncStatus()
         }
@@ -252,13 +191,11 @@ final class IOSCompositionRoot {
     // MARK: - Unlocked Session Housekeeping
 
     func clearUnlockedViewModels() {
-        clipboard.clearIfOwned()
+        VaultClipboard.shared.clearIfOwned()
         generatorModel?.clear()
-        loginModel?.clearSecretsOnBackground()
     }
 
-    func recordUserActivity(force: Bool = false) {
-        _ = force
+    func recordUserActivity() {
         timeoutCoordinator?.recordUserActivity()
     }
 
@@ -282,20 +219,18 @@ final class IOSCompositionRoot {
             let engine = bootstrapped.engine
             let store = VaultStore(engine: engine)
             let generatorModel = GeneratorViewModel(engine: engine)
-            let loginModel = LoginViewModel(store: store)
             let timeout = SessionTimeoutCoordinator(store: store)
 
             self.database = bootstrapped.database
             self.engine = engine
             self.store = store
             self.generatorModel = generatorModel
-            self.loginModel = loginModel
             self.timeoutCoordinator = timeout
 
             timeout.start()
             await store.bootstrap()
             self.bootstrapError = nil
-            logger.notice("OpenVault iOS V9 composition root initialized.")
+            logger.notice("OpenVault iOS composition root initialized.")
         } catch {
             logger.error("OpenVault iOS bootstrap failed: \(error.localizedDescription, privacy: .public)")
             self.bootstrapError = error.localizedDescription

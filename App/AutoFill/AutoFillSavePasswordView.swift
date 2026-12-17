@@ -113,8 +113,8 @@ struct AutoFillSavePasswordView: View {
             .navigationTitle(selectedTargetCipherID == nil ? "Save Password" : "Update Password")
             .navigationBarTitleDisplayMode(.inline)
             .interactiveDismissDisabled(isSaving)
-            .vaultHaptic(.selection, trigger: revealHapticTrigger)
-            .vaultHaptic(.success, trigger: saveHapticTrigger)
+            .sensoryFeedback(.selection, trigger: revealHapticTrigger)
+            .sensoryFeedback(.success, trigger: saveHapticTrigger)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel", action: onCancel)

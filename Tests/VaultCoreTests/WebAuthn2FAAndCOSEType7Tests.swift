@@ -5,8 +5,6 @@ import VaultBase
 
 @Suite("WebAuthn 2FA")
 struct WebAuthn2FAAndCOSEType7Tests {
-    // MARK: - WebAuthn 2FA
-
     @Test("BitwardenAPIClient preserves full TwoFactorProviders2[\"7\"] WebAuthn challenge including allowCredentials")
     func bitwardenAPIClientParsesWebAuthnTwoFactorChallenge() async throws {
         let host = "webauthn-\(UUID().uuidString.lowercased()).test"
@@ -15,7 +13,7 @@ struct WebAuthn2FAAndCOSEType7Tests {
         let challengeB64 = Base64URL.encode(challengeBytes)
         let credIDB64 = Base64URL.encode(credIDBytes)
 
-        VaultEngineV9Tests.EngineMockURLProtocol.register(host: host) { _, _ in
+        VaultEngineTests.EngineMockURLProtocol.register(host: host) { _, _ in
             let body = """
             {
               "error": "invalid_grant",
@@ -37,15 +35,14 @@ struct WebAuthn2FAAndCOSEType7Tests {
             """
             return (400, Data(body.utf8))
         }
-        defer { VaultEngineV9Tests.EngineMockURLProtocol.unregister(host: host) }
+        defer { VaultEngineTests.EngineMockURLProtocol.unregister(host: host) }
 
         let env = try ServerEnvironment(baseURL: URL(string: "https://\(host)")!)
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.protocolClasses = [VaultEngineV9Tests.EngineMockURLProtocol.self]
+        cfg.protocolClasses = [VaultEngineTests.EngineMockURLProtocol.self]
         let client = BitwardenAPIClient(
             environment: env,
-            transport: HTTPTransport(baseConfiguration: cfg),
-            authMiddleware: AuthMiddleware()
+            transport: HTTPTransport(baseConfiguration: cfg)
         )
 
         do {
@@ -55,11 +52,9 @@ struct WebAuthn2FAAndCOSEType7Tests {
                 device: VaultEngine.Configuration().device
             )
             Issue.record("Expected NetworkingError.twoFactorRequired")
-        } catch let NetworkingError.twoFactorRequired(providers, details) {
+        } catch let NetworkingError.twoFactorRequired(providers, _, webAuthnChallenge) {
             #expect(providers == [.webAuthn, .authenticator])
-            let parsed = try #require(
-                WebAuthnTwoFactorChallenge(fromTwoFactorDetails: details, fallbackServerURL: "https://\(host)")
-            )
+            let parsed = try #require(webAuthnChallenge)
             #expect(parsed.challenge == challengeBytes)
             #expect(parsed.relyingPartyID == host)
             #expect(parsed.userVerification == "preferred")
@@ -77,10 +72,8 @@ struct WebAuthn2FAAndCOSEType7Tests {
         let innerJSON = """
         {"challenge":"\(Base64URL.encode(challengeBytes))","rpId":"vault.bitwarden.com","allowCredentials":[{"id":"\(Base64URL.encode(credID))","transports":["usb"]}],"userVerification":"required"}
         """
-        let wrappedDetails: [String: String] = [
-            WebAuthnTwoFactorChallenge.rawPayloadDetailKey: "{\"data\":\(String(data: try JSONEncoder().encode(innerJSON), encoding: .utf8)!)}",
-        ]
-        let parsed = try #require(WebAuthnTwoFactorChallenge(fromTwoFactorDetails: wrappedDetails))
+        let wrappedData = Data("{\"data\":\(String(data: try JSONEncoder().encode(innerJSON), encoding: .utf8)!)}".utf8)
+        let parsed = try #require(WebAuthnTwoFactorChallenge.parse(jsonData: wrappedData))
         #expect(parsed.challenge == challengeBytes)
         #expect(parsed.relyingPartyID == "vault.bitwarden.com")
         #expect(parsed.userVerification == "required")
@@ -109,40 +102,37 @@ struct WebAuthn2FAAndCOSEType7Tests {
     @Test("WebAuthnTwoFactorChallenge rejects cross-origin and public-suffix rpId phishing")
     func webAuthnRejectsCrossOriginAndPublicSuffixRPID() {
         let challengeB64 = Base64URL.encode(Data([0x01, 0x02, 0x03, 0x04]))
-        func makeDetails(rpId: String) -> [String: String] {
-            [
-                WebAuthnTwoFactorChallenge.rawPayloadDetailKey:
-                    "{\"challenge\":\"\(challengeB64)\",\"rpId\":\"\(rpId)\"}"
-            ]
+        func makeData(rpId: String) -> Data {
+            Data("{\"challenge\":\"\(challengeB64)\",\"rpId\":\"\(rpId)\"}".utf8)
         }
 
         #expect(
-            WebAuthnTwoFactorChallenge(
-                fromTwoFactorDetails: makeDetails(rpId: "vault.bitwarden.com"),
+            WebAuthnTwoFactorChallenge.parse(
+                jsonData: makeData(rpId: "vault.bitwarden.com"),
                 fallbackServerURL: "https://vault.bitwarden.com"
             )?.relyingPartyID == "vault.bitwarden.com"
         )
         #expect(
-            WebAuthnTwoFactorChallenge(
-                fromTwoFactorDetails: makeDetails(rpId: "bitwarden.com"),
+            WebAuthnTwoFactorChallenge.parse(
+                jsonData: makeData(rpId: "bitwarden.com"),
                 fallbackServerURL: "https://vault.bitwarden.com"
             )?.relyingPartyID == "bitwarden.com"
         )
         #expect(
-            WebAuthnTwoFactorChallenge(
-                fromTwoFactorDetails: makeDetails(rpId: "github.com"),
+            WebAuthnTwoFactorChallenge.parse(
+                jsonData: makeData(rpId: "github.com"),
                 fallbackServerURL: "https://vault.evil.example"
             ) == nil
         )
         #expect(
-            WebAuthnTwoFactorChallenge(
-                fromTwoFactorDetails: makeDetails(rpId: "com"),
+            WebAuthnTwoFactorChallenge.parse(
+                jsonData: makeData(rpId: "com"),
                 fallbackServerURL: "https://vault.bitwarden.com"
             ) == nil
         )
         #expect(
-            WebAuthnTwoFactorChallenge(
-                fromTwoFactorDetails: makeDetails(rpId: "co.uk"),
+            WebAuthnTwoFactorChallenge.parse(
+                jsonData: makeData(rpId: "co.uk"),
                 fallbackServerURL: "https://vault.example.co.uk"
             ) == nil
         )

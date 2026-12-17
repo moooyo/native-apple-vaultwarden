@@ -1,16 +1,16 @@
 # OpenVault
 
-OpenVault is a native Swift 6.2 personal client for self-hosted [Vaultwarden](https://github.com/dani-garcia/vaultwarden) and Bitwarden-compatible servers across **macOS 26.0**, **iOS 26.0**, and **iPadOS 26.0**. It implements the Bitwarden E2EE client protocol directly without embedding the Bitwarden SDK and relies on a single external SwiftPM dependency ([GRDB.swift](https://github.com/groue/GRDB.swift) over Apple's system `libsqlite3`).
+OpenVault is a native Swift 6.2 personal client for self-hosted [Vaultwarden](https://github.com/dani-garcia/vaultwarden) servers across **macOS 26.0**, **iOS 26.0**, and **iPadOS 26.0**. It implements the Bitwarden E2EE client protocol directly without embedding the Bitwarden SDK and relies on a single external SwiftPM dependency ([GRDB.swift](https://github.com/groue/GRDB.swift) over Apple's system `libsqlite3`).
 
-## Architecture & Capabilities (V9)
+## Architecture & Capabilities
 
-- **4-module clean topology.** `CArgon2` (vendored upstream reference C) -> `VaultBase` (strictly zero-I/O crypto, FIDO2, generators, protocol DTOs, unified `VaultItemIndex`) -> `VaultCore` (GRDB `VaultDatabase`, shared Data Protection Keychain, `VaultCrypto`, streaming `HTTPTransport`, single-entry serialized `VaultEngine`, direct-network `AutoFillEngine`, minimal write-only X25519 `HeadlessEventQueue`) -> `VaultSSHAgent` (macOS-only pure CryptoKit) & `VaultUI` (merged DesignSystem + true Store-First `VaultStore`).
-- **Single personal account · serialized `VaultEngine` with GRDB storage.** Single monotonic `epoch` and async FIFO serial barrier prevent sync-vs-CRUD clobbering. Pre-sync `/api/accounts/revision-date` short-circuits unchanged full syncs. Shared App Group SQLite (`openvault-v9.sqlite3`, `0o600`, `journal_mode=DELETE`, `synchronous=FULL`, `busyMode = .timeout(5.0)`) closes deterministically on iOS background and `protectedDataWillBecomeUnavailable` to eliminate `0xdead10cc`.
-- **Direct-network AutoFill + minimal headless Safari queue (`OpenVaultAutoFill.appex`).** Interactive AutoFill writes (saving/updating passwords, registering passkeys, monotonic `signCount` bumps) call Vaultwarden REST API directly and update GRDB `ciphers` + `item_index` atomically — zero `offline-*` fake rows and zero outbox dead-lettering. Safari headless callbacks (`SupportsConditionalPasskeyRegistration` and `SupportsCredentialUpdate`) stage into a minimal write-only X25519 `HeadlessEventQueue` drained on next unlock.
-- **Pure CryptoKit in-process macOS SSH Agent (`VaultSSHAgent`).** Served directly from menu-bar-resident `OpenVault.app` at `~/.openvault/agent.sock` supporting Ed25519 and ECDSA (P-256 / P-384 / P-521) with zero hand-rolled BigInt/RSA code, monotonic `session-bind@openssh.com`, `LOCAL_PEERTOKEN` peer checks, and isolated ephemeral Keychain biometric unwrap when locked.
-- **True Store-First OS 26 SwiftUI (`VaultUI`).** Single `@MainActor @Observable VaultStore` owns session phase, projections, filter/sort, single `selectedCipherIDs` invariant, CRUD, unified Copy+Toast, error reporting, and a single Master Password Reprompt pipeline across macOS, iOS, and iPadOS.
+- **4-library clean topology (9 SwiftPM targets).** `CArgon2` (vendored upstream reference C) -> `VaultBase` (strictly zero-I/O crypto, FIDO2, generators, protocol DTOs, `VaultItemIndex`) -> `VaultCore` (3-table GRDB `VaultDatabase`, shared Data Protection `KeychainStore`, `VaultCrypto`, single-origin `ServerEnvironment` with Homelab custom HTTP headers, redirect-blocking `HTTPTransport`, consolidated `BitwardenAPIClient`, serialized `VaultEngine`, direct-network `AutoFillEngine`) -> `VaultSSHAgent` (macOS-only pure CryptoKit) & `VaultUI` (OS 26 DesignSystem + Store-First `VaultStore`).
+- **Single personal account · serialized `VaultEngine` with 3-table GRDB storage.** Single monotonic `epoch` and async FIFO serial barrier prevent sync-vs-CRUD clobbering. Pre-sync `/api/accounts/revision-date` short-circuits unchanged full syncs. Shared App Group SQLite (`openvault-v10.sqlite3`, `0o600`, `journal_mode=DELETE`, `synchronous=FULL`, `busyMode = .timeout(5.0)`) closes deterministically on iOS background and `protectedDataWillBecomeUnavailable` to eliminate `0xdead10cc`.
+- **Direct-network AutoFill (`OpenVaultAutoFill.appex`).** Password, passkey, and TOTP fill plus iOS password save call Vaultwarden REST API directly and update GRDB `ciphers` atomically — using raw `cipherID` record identifiers for QuickType stability.
+- **Pure CryptoKit in-process macOS SSH Agent (`VaultSSHAgent`).** Served directly from menu-bar-resident `OpenVault.app` at `~/.openvault/agent.sock` supporting Ed25519 and ECDSA (P-256 / P-384 / P-521), public-key indexing without decrypting private keys, `LOCAL_PEERTOKEN` peer checks, and Touch ID presence + ephemeral Keychain biometric unwrap when locked.
+- **Store-First OS 26 SwiftUI (`VaultUI`).** Single `@MainActor @Observable VaultStore` owns session phase, projections, O(1) lookup caches, filter/sort, CRUD, unified Copy+Toast, error reporting, and Master Password Reprompt across macOS, iOS, and iPadOS.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full V9 system architecture. Historical design records are preserved under `docs/archive/`.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full system architecture.
 
 ## Build & Test
 
@@ -47,15 +47,15 @@ OpenVault uses a single XcodeGen specification (`project.yml`) targeting iOS 26.
 OPENVAULT_DEVELOPMENT_TEAM=<YOUR_TEAM_ID> xcodegen generate
 ```
 
-### Export Verified macOS & iOS Builds
+### Build & Install macOS / iOS Apps
 
 ```sh
 # macOS signed build + security boundary check + install into /Applications
-./Scripts/export-macos.sh --install
+./Scripts/build.sh macos --install
 
 # iOS / iPadOS signed device build + install onto connected iPhone/iPad
-./Scripts/build-ios.sh --destination device --install
-./Scripts/build-ios.sh --destination simulator
+./Scripts/build.sh ios --install
+./Scripts/build.sh ios --simulator
 ```
 
 ### Local Vaultwarden Integration Tests

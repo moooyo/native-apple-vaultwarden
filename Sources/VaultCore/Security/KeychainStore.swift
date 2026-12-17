@@ -367,7 +367,6 @@ public actor KeychainStore {
     private let itemStore: any KeychainItemStore
     private let secureEnclave: (any SecureEnclaveKeyStore)?
     private let accessGroup: String
-    private static let biometricEnvelopeMagic = Data("OVBK2:".utf8)
 
     public init(
         configuration: Configuration,
@@ -391,7 +390,7 @@ public actor KeychainStore {
         KeychainStore(configuration: .unavailable)
     }
 
-    // MARK: - Generic Secrets
+    // MARK: - Generic & Typed Session Secrets
 
     public func setSecret(_ data: Data, item: String) async throws {
         try await itemStore.set(data, account: item, accessGroup: accessGroup)
@@ -405,79 +404,99 @@ public actor KeychainStore {
         try await itemStore.remove(account: item, accessGroup: accessGroup)
     }
 
-    // MARK: - Biometric Unlock (Non-Destructive SE Rotation)
+    public func refreshToken() async throws -> String? {
+        guard let data = try await getSecret(item: OpenVaultConstants.KeychainItem.refreshToken) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    public func setRefreshToken(_ token: String?) async throws {
+        guard let token, !token.isEmpty else {
+            try await removeSecret(item: OpenVaultConstants.KeychainItem.refreshToken)
+            return
+        }
+        try await setSecret(Data(token.utf8), item: OpenVaultConstants.KeychainItem.refreshToken)
+    }
+
+    public func rememberedDevice() async throws -> String? {
+        guard let data = try await getSecret(item: OpenVaultConstants.KeychainItem.rememberedDevice) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    public func setRememberedDevice(_ token: String?) async throws {
+        guard let token, !token.isEmpty else {
+            try await removeSecret(item: OpenVaultConstants.KeychainItem.rememberedDevice)
+            return
+        }
+        try await setSecret(Data(token.utf8), item: OpenVaultConstants.KeychainItem.rememberedDevice)
+    }
+
+    public func customHeaders() async throws -> [String: String] {
+        guard let data = try await getSecret(item: OpenVaultConstants.KeychainItem.homelabHeaders) else { return [:] }
+        return (try? JSONDecoder().decode([String: String].self, from: data)) ?? [:]
+    }
+
+    public func setCustomHeaders(_ headers: [String: String]) async throws {
+        let sanitized = ServerEnvironment.sanitizeCustomHeaders(headers)
+        if sanitized.isEmpty {
+            try await removeSecret(item: OpenVaultConstants.KeychainItem.homelabHeaders)
+        } else {
+            let encoded = try JSONEncoder().encode(sanitized)
+            try await setSecret(encoded, item: OpenVaultConstants.KeychainItem.homelabHeaders)
+        }
+    }
+
+    public func clearSessionSecrets() async {
+        try? await removeSecret(item: OpenVaultConstants.KeychainItem.refreshToken)
+        try? await removeSecret(item: OpenVaultConstants.KeychainItem.rememberedDevice)
+        try? await removeSecret(item: OpenVaultConstants.KeychainItem.homelabHeaders)
+    }
+
+    // MARK: - Biometric Unlock (Fixed Secure Enclave Key Tag)
 
     public func enableBiometricUnlock(userKey: SymmetricCryptoKey) async throws {
         guard let secureEnclave else { throw SecurityBridgeError.unavailable }
-
-        let baseTag = OpenVaultConstants.KeychainItem.biometricSEKeyBaseTag
+        let tag = OpenVaultConstants.KeychainItem.biometricSEKeyTag
         let item = OpenVaultConstants.KeychainItem.biometricWrappedKey
 
-        let previousTag: String?
-        if let existing = try await itemStore.get(account: item, accessGroup: accessGroup) {
-            previousTag = Self.decodeBiometricEnvelope(existing, defaultTag: baseTag).tag
-        } else {
-            previousTag = nil
+        var rawKey: Data
+        do {
+            rawKey = try userKey.withLiveCombinedBytes { Data($0) }
+        } catch {
+            throw SecurityBridgeError.invalidUserKey
+        }
+        defer { rawKey.withUnsafeMutableBytes(SecureBytes.erase) }
+
+        guard rawKey.count == 64, !rawKey.allSatisfy({ $0 == 0 }) else {
+            throw SecurityBridgeError.invalidUserKey
         }
 
-        let nextTag = "\(baseTag).\(UUID().uuidString.prefix(8).lowercased())"
-        let ciphertext: Data
+        await secureEnclave.deleteKey(tag: tag, accessGroup: accessGroup)
         do {
-            var rawKey: Data
-            do {
-                rawKey = try userKey.withLiveCombinedBytes { Data($0) }
-            } catch {
-                throw SecurityBridgeError.invalidUserKey
-            }
-            defer { rawKey.withUnsafeMutableBytes(SecureBytes.erase) }
-
-            guard rawKey.count == 64, !rawKey.allSatisfy({ $0 == 0 }) else {
-                throw SecurityBridgeError.invalidUserKey
-            }
-
-            try await secureEnclave.createBiometricKey(tag: nextTag, accessGroup: accessGroup)
-            ciphertext = try await secureEnclave.wrap(rawKey, tag: nextTag, accessGroup: accessGroup)
+            try await secureEnclave.createBiometricKey(tag: tag, accessGroup: accessGroup)
+            let ciphertext = try await secureEnclave.wrap(rawKey, tag: tag, accessGroup: accessGroup)
+            try await itemStore.set(ciphertext, account: item, accessGroup: accessGroup)
         } catch {
-            await secureEnclave.deleteKey(tag: nextTag, accessGroup: accessGroup)
+            await secureEnclave.deleteKey(tag: tag, accessGroup: accessGroup)
+            try? await itemStore.remove(account: item, accessGroup: accessGroup)
             throw error
         }
-
-        let envelope = Self.encodeBiometricEnvelope(tag: nextTag, ciphertext: ciphertext)
-        do {
-            try await itemStore.set(envelope, account: item, accessGroup: accessGroup)
-        } catch {
-            await secureEnclave.deleteKey(tag: nextTag, accessGroup: accessGroup)
-            throw error
-        }
-
-        if let previousTag, previousTag != nextTag {
-            await secureEnclave.deleteKey(tag: previousTag, accessGroup: accessGroup)
-        }
-        await secureEnclave.deleteKey(tag: baseTag, accessGroup: accessGroup)
     }
 
     public func unlockWithBiometrics(reason: String) async throws -> SymmetricCryptoKey {
         guard let secureEnclave else { throw SecurityBridgeError.unavailable }
-
-        let baseTag = OpenVaultConstants.KeychainItem.biometricSEKeyBaseTag
+        let tag = OpenVaultConstants.KeychainItem.biometricSEKeyTag
         let item = OpenVaultConstants.KeychainItem.biometricWrappedKey
 
-        guard let stored = try await itemStore.get(account: item, accessGroup: accessGroup) else {
+        guard let ciphertext = try await itemStore.get(account: item, accessGroup: accessGroup) else {
             throw SecurityBridgeError.notFound
         }
-        let (tag, ciphertext) = Self.decodeBiometricEnvelope(stored, defaultTag: baseTag)
         guard await secureEnclave.hasKey(tag: tag, accessGroup: accessGroup) else {
             throw SecurityBridgeError.biometricInvalidated
         }
 
         var rawKey: Data
         do {
-            rawKey = try await secureEnclave.unwrap(
-                ciphertext,
-                tag: tag,
-                accessGroup: accessGroup,
-                reason: reason
-            )
+            rawKey = try await secureEnclave.unwrap(ciphertext, tag: tag, accessGroup: accessGroup, reason: reason)
         } catch SecurityBridgeError.notFound {
             throw SecurityBridgeError.biometricInvalidated
         } catch let error as SecurityBridgeError where error == .unavailable || error == .authenticationFailed {
@@ -500,42 +519,16 @@ public actor KeychainStore {
 
     public func isBiometricUnlockEnabled() async -> Bool {
         guard let secureEnclave else { return false }
-        let baseTag = OpenVaultConstants.KeychainItem.biometricSEKeyBaseTag
+        let tag = OpenVaultConstants.KeychainItem.biometricSEKeyTag
         let item = OpenVaultConstants.KeychainItem.biometricWrappedKey
-        guard let stored = (try? await itemStore.get(account: item, accessGroup: accessGroup)) ?? nil else {
+        guard (try? await itemStore.get(account: item, accessGroup: accessGroup)) != nil else {
             return false
         }
-        let (tag, _) = Self.decodeBiometricEnvelope(stored, defaultTag: baseTag)
         return await secureEnclave.hasKey(tag: tag, accessGroup: accessGroup)
     }
 
     public func disableBiometricUnlock() async {
-        let baseTag = OpenVaultConstants.KeychainItem.biometricSEKeyBaseTag
-        let item = OpenVaultConstants.KeychainItem.biometricWrappedKey
-        if let stored = (try? await itemStore.get(account: item, accessGroup: accessGroup)) ?? nil {
-            let (tag, _) = Self.decodeBiometricEnvelope(stored, defaultTag: baseTag)
-            await secureEnclave?.deleteKey(tag: tag, accessGroup: accessGroup)
-        }
-        await secureEnclave?.deleteKey(tag: baseTag, accessGroup: accessGroup)
-        try? await itemStore.remove(account: item, accessGroup: accessGroup)
-    }
-
-    private static func encodeBiometricEnvelope(tag: String, ciphertext: Data) -> Data {
-        var out = biometricEnvelopeMagic
-        out.append(Data(tag.utf8))
-        out.append(0x00)
-        out.append(ciphertext)
-        return out
-    }
-
-    private static func decodeBiometricEnvelope(_ data: Data, defaultTag: String) -> (tag: String, ciphertext: Data) {
-        guard data.starts(with: biometricEnvelopeMagic),
-              let separator = data[biometricEnvelopeMagic.count...].firstIndex(of: 0x00) else {
-            return (defaultTag, data)
-        }
-        let tagData = data[biometricEnvelopeMagic.count..<separator]
-        let tag = String(data: tagData, encoding: .utf8) ?? defaultTag
-        let ciphertext = Data(data[(separator + 1)...])
-        return (tag.isEmpty ? defaultTag : tag, ciphertext)
+        await secureEnclave?.deleteKey(tag: OpenVaultConstants.KeychainItem.biometricSEKeyTag, accessGroup: accessGroup)
+        try? await itemStore.remove(account: OpenVaultConstants.KeychainItem.biometricWrappedKey, accessGroup: accessGroup)
     }
 }

@@ -16,16 +16,13 @@ public struct EncString: Equatable, Hashable, Sendable {
         guard !ciphertext.isEmpty else { return false }
         switch type {
         case .aesCbc256_B64:
-            guard let iv, !iv.isEmpty, mac == nil else { return false }
-            return true
+            return iv.map { !$0.isEmpty } == true && mac == nil
         case .aesCbc128_HmacSha256_B64, .aesCbc256_HmacSha256_B64:
-            guard let iv, !iv.isEmpty, let mac, !mac.isEmpty else { return false }
-            return true
+            return iv.map { !$0.isEmpty } == true && mac.map { !$0.isEmpty } == true
         case .rsa2048_OaepSha256_B64, .rsa2048_OaepSha1_B64, .coseEncrypt0_B64:
             return iv == nil && mac == nil
         case .rsa2048_OaepSha256_HmacSha256_B64, .rsa2048_OaepSha1_HmacSha256_B64:
-            guard iv == nil, let mac, !mac.isEmpty else { return false }
-            return true
+            return iv == nil && mac.map { !$0.isEmpty } == true
         }
     }
 
@@ -40,7 +37,6 @@ public struct EncString: Equatable, Hashable, Sendable {
         self.mac = mac
     }
 
-    /// Throwing initializer that validates component invariants for untrusted inputs.
     public init(validating type: EncryptionType, iv: Data?, ciphertext: Data, mac: Data?) throws {
         guard Self.isValidComponents(type: type, iv: iv, ciphertext: ciphertext, mac: mac) else {
             throw CryptoError.invalidEncString
@@ -52,208 +48,77 @@ public struct EncString: Equatable, Hashable, Sendable {
     }
 
     public init(parsing string: String) throws {
-        if let parsed: EncString = try string.utf8.withContiguousStorageIfAvailable({ buf in
-            try EncString(parsingUTF8: buf.span)
-        }) {
-            self = parsed
-            return
+        guard let dot = string.firstIndex(of: "."), dot > string.startIndex else {
+            throw CryptoError.invalidEncString
         }
-        var copy = string
-        self = try copy.withUTF8 { buf in
-            try EncString(parsingUTF8: buf.span)
-        }
-    }
-
-    public init(parsingUTF8 span: Span<UInt8>) throws {
-        let count = span.count
-        var dotIndex = -1
-        for i in 0..<count {
-            if span[unchecked: i] == 0x2E { // '.'
-                dotIndex = i
-                break
-            }
-        }
-        guard dotIndex > 0 else { throw CryptoError.invalidEncString }
-
-        var rawType = 0
-        for i in 0..<dotIndex {
-            let byte = span[unchecked: i]
-            guard byte >= 0x30 && byte <= 0x39 else {
-                throw CryptoError.invalidEncString
-            }
-            let (mul, overflow1) = rawType.multipliedReportingOverflow(by: 10)
-            let (add, overflow2) = mul.addingReportingOverflow(Int(byte - 0x30))
-            guard !overflow1 && !overflow2 else {
-                throw CryptoError.invalidEncString
-            }
-            rawType = add
+        let typePart = string[..<dot]
+        guard typePart.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
+              let rawType = Int(typePart) else {
+            throw CryptoError.invalidEncString
         }
         guard let type = EncryptionType(rawValue: rawType) else {
             throw CryptoError.unsupportedEncStringType(rawType)
         }
 
-        let bodyStart = dotIndex + 1
-        var parts = InlineArray<3, Range<Int>>(repeating: 0..<0)
-        var partCount = 0
-        var segmentStart = bodyStart
-        for i in bodyStart..<count {
-            if span[unchecked: i] == 0x7C { // '|'
-                guard partCount < 3 else { throw CryptoError.invalidEncString }
-                parts[partCount] = segmentStart..<i
-                partCount += 1
-                segmentStart = i + 1
-            }
-        }
-        guard partCount < 3 else { throw CryptoError.invalidEncString }
-        parts[partCount] = segmentStart..<count
-        partCount += 1
-
+        let parts = string[string.index(after: dot)...].split(separator: "|", omittingEmptySubsequences: false)
         switch type {
         case .aesCbc256_B64:
-            guard partCount == 2 else { throw CryptoError.invalidEncString }
+            guard parts.count == 2 else { throw CryptoError.invalidEncString }
             try self.init(
                 validating: type,
-                iv: try Self.decodeBase64Part(span.extracting(parts[0])),
-                ciphertext: try Self.decodeBase64Part(span.extracting(parts[1])),
+                iv: try Self.decodeBase64Part(parts[0]),
+                ciphertext: try Self.decodeBase64Part(parts[1]),
                 mac: nil
             )
         case .aesCbc128_HmacSha256_B64, .aesCbc256_HmacSha256_B64:
-            guard partCount == 3 else { throw CryptoError.invalidEncString }
+            guard parts.count == 3 else { throw CryptoError.invalidEncString }
             try self.init(
                 validating: type,
-                iv: try Self.decodeBase64Part(span.extracting(parts[0])),
-                ciphertext: try Self.decodeBase64Part(span.extracting(parts[1])),
-                mac: try Self.decodeBase64Part(span.extracting(parts[2]))
+                iv: try Self.decodeBase64Part(parts[0]),
+                ciphertext: try Self.decodeBase64Part(parts[1]),
+                mac: try Self.decodeBase64Part(parts[2])
             )
         case .rsa2048_OaepSha256_B64, .rsa2048_OaepSha1_B64, .coseEncrypt0_B64:
-            guard partCount == 1 else { throw CryptoError.invalidEncString }
+            guard parts.count == 1 else { throw CryptoError.invalidEncString }
             try self.init(
                 validating: type,
                 iv: nil,
-                ciphertext: try Self.decodeBase64Part(span.extracting(parts[0])),
+                ciphertext: try Self.decodeBase64Part(parts[0]),
                 mac: nil
             )
         case .rsa2048_OaepSha256_HmacSha256_B64, .rsa2048_OaepSha1_HmacSha256_B64:
-            guard partCount == 2 else { throw CryptoError.invalidEncString }
+            guard parts.count == 2 else { throw CryptoError.invalidEncString }
             try self.init(
                 validating: type,
                 iv: nil,
-                ciphertext: try Self.decodeBase64Part(span.extracting(parts[0])),
-                mac: try Self.decodeBase64Part(span.extracting(parts[1]))
+                ciphertext: try Self.decodeBase64Part(parts[0]),
+                mac: try Self.decodeBase64Part(parts[1])
             )
         }
     }
 
     public var stringValue: String {
-        let prefixLen = Self.asciiDecimalLength(type.rawValue) + 1 // "<type>."
-        let ctLen = Base64Codec.standardEncodedLength(byteCount: ciphertext.count)
-        let ivLen = Base64Codec.standardEncodedLength(byteCount: iv?.count ?? 0)
-        let macLen = Base64Codec.standardEncodedLength(byteCount: mac?.count ?? 0)
-
-        let totalCapacity: Int
         switch type {
         case .aesCbc256_B64:
-            totalCapacity = prefixLen + ivLen + 1 + ctLen
+            return "\(type.rawValue).\((iv ?? Data()).base64EncodedString())|\(ciphertext.base64EncodedString())"
         case .aesCbc128_HmacSha256_B64, .aesCbc256_HmacSha256_B64:
-            totalCapacity = prefixLen + ivLen + 1 + ctLen + 1 + macLen
+            return "\(type.rawValue).\((iv ?? Data()).base64EncodedString())|\(ciphertext.base64EncodedString())|\((mac ?? Data()).base64EncodedString())"
         case .rsa2048_OaepSha256_B64, .rsa2048_OaepSha1_B64, .coseEncrypt0_B64:
-            totalCapacity = prefixLen + ctLen
+            return "\(type.rawValue).\(ciphertext.base64EncodedString())"
         case .rsa2048_OaepSha256_HmacSha256_B64, .rsa2048_OaepSha1_HmacSha256_B64:
-            totalCapacity = prefixLen + ctLen + 1 + macLen
-        }
-
-        return String(unsafeUninitializedCapacity: totalCapacity) { buffer in
-            var offset = 0
-            Self.writeASCIIDecimal(type.rawValue, into: buffer, at: &offset)
-            buffer[offset] = 0x2E // '.'
-            offset += 1
-
-            switch type {
-            case .aesCbc256_B64:
-                Self.encodeBase64(iv, into: buffer, at: &offset)
-                buffer[offset] = 0x7C
-                offset += 1
-                Self.encodeBase64(ciphertext, into: buffer, at: &offset)
-            case .aesCbc128_HmacSha256_B64, .aesCbc256_HmacSha256_B64:
-                Self.encodeBase64(iv, into: buffer, at: &offset)
-                buffer[offset] = 0x7C
-                offset += 1
-                Self.encodeBase64(ciphertext, into: buffer, at: &offset)
-                buffer[offset] = 0x7C
-                offset += 1
-                Self.encodeBase64(mac, into: buffer, at: &offset)
-            case .rsa2048_OaepSha256_B64, .rsa2048_OaepSha1_B64, .coseEncrypt0_B64:
-                Self.encodeBase64(ciphertext, into: buffer, at: &offset)
-            case .rsa2048_OaepSha256_HmacSha256_B64, .rsa2048_OaepSha1_HmacSha256_B64:
-                Self.encodeBase64(ciphertext, into: buffer, at: &offset)
-                buffer[offset] = 0x7C
-                offset += 1
-                Self.encodeBase64(mac, into: buffer, at: &offset)
-            }
-
-            return offset
+            return "\(type.rawValue).\(ciphertext.base64EncodedString())|\((mac ?? Data()).base64EncodedString())"
         }
     }
 
-    private static func decodeBase64Part(_ span: Span<UInt8>) throws -> Data {
-        guard let decoded = Base64Codec.decodeStandard(span), !decoded.isEmpty else {
+    private static func decodeBase64Part(_ part: Substring) throws -> Data {
+        let str = String(part)
+        guard !str.isEmpty,
+              let decoded = Data(base64Encoded: str),
+              !decoded.isEmpty,
+              decoded.base64EncodedString() == str else {
             throw CryptoError.invalidEncString
         }
         return decoded
-    }
-
-    /// Encodes `raw` directly into a standard Base64 `String` without allocating an intermediate `Data` copy.
-    package static func encodeBase64String(_ raw: UnsafeRawBufferPointer) -> String {
-        Base64Codec.encodeStandardString(raw)
-    }
-
-    private static func encodeBase64(
-        _ data: Data?,
-        into dst: UnsafeMutableBufferPointer<UInt8>,
-        at offset: inout Int
-    ) {
-        guard let data, !data.isEmpty else { return }
-        data.withUnsafeBytes { raw in
-            Base64Codec.encodeStandard(raw, into: dst, at: &offset)
-        }
-    }
-
-    @inline(__always)
-    private static func asciiDecimalLength(_ value: Int) -> Int {
-        if value < 10 { return 1 }
-        var n = value
-        var digits = 0
-        while n > 0 {
-            digits += 1
-            n /= 10
-        }
-        return digits
-    }
-
-    private static func writeASCIIDecimal(
-        _ value: Int,
-        into dst: UnsafeMutableBufferPointer<UInt8>,
-        at offset: inout Int
-    ) {
-        if value < 10 {
-            dst[offset] = 0x30 + UInt8(value)
-            offset += 1
-            return
-        }
-        var digits = InlineArray<20, UInt8>(repeating: 0)
-        var n = value
-        var count = 0
-        while n > 0 {
-            digits[count] = 0x30 + UInt8(n % 10)
-            n /= 10
-            count += 1
-        }
-        var i = count - 1
-        while i >= 0 {
-            dst[offset] = digits[i]
-            offset += 1
-            i -= 1
-        }
     }
 }
 

@@ -2,11 +2,8 @@ import SwiftUI
 import VaultBase
 import VaultCore
 
-/// Shared sheet for configuring split server endpoints (`identityURL` / `apiURL`) and custom
-/// HTTP headers (e.g. Cloudflare Access) using the single unified `HomelabNetworkValidation`.
+/// Sheet for configuring Homelab / reverse-proxy custom HTTP headers (e.g. Cloudflare Access).
 struct HomelabNetworkSheet: View {
-    @Environment(\.locale) private var locale
-
     private enum Mode {
         case accountSettings(VaultStore)
         case preLogin(LoginViewModel)
@@ -15,8 +12,6 @@ struct HomelabNetworkSheet: View {
     private let mode: Mode
     private let onDismiss: () -> Void
 
-    @State private var identityURL = ""
-    @State private var apiURL = ""
     @State private var activeHeaderNames: [String] = []
     @State private var replacementHeadersText = ""
     @State private var shouldReplaceHeaders = false
@@ -34,37 +29,11 @@ struct HomelabNetworkSheet: View {
         self.onDismiss = onDismiss
     }
 
-    private var isPreLogin: Bool { if case .preLogin = mode { true } else { false } }
-
     var body: some View {
         NavigationStack {
             Form {
                 if let error = localError {
                     Section { ErrorBannerView(message: error) }
-                }
-
-                if isPreLogin {
-                    Section {
-                        TextField(text: $identityURL, prompt: Text("https://identity.example.com", bundle: .module)) {
-                            Text("Identity URL", bundle: .module)
-                        }
-                        .autocorrectionDisabled()
-                        #if os(iOS)
-                        .textInputAutocapitalization(.never)
-                        .keyboardType(.URL)
-                        #endif
-
-                        TextField(text: $apiURL, prompt: Text("https://api.example.com", bundle: .module)) {
-                            Text("API URL", bundle: .module)
-                        }
-                        .autocorrectionDisabled()
-                        #if os(iOS)
-                        .textInputAutocapitalization(.never)
-                        .keyboardType(.URL)
-                        #endif
-                    } header: { Text("Split Endpoints", bundle: .module) } footer: {
-                        Text("Leave blank to derive identity and API endpoints from the server URL.", bundle: .module)
-                    }
                 }
 
                 Section {
@@ -124,9 +93,7 @@ struct HomelabNetworkSheet: View {
                     let cfg = await store.engine.homelabNetworkConfig()
                     activeHeaderNames = cfg.customHeaders.keys.sorted()
                 case .preLogin(let loginVM):
-                    identityURL = loginVM.customIdentityURL
-                    apiURL = loginVM.customAPIURL
-                    if let parsed = try? HomelabNetworkValidation.validateCustomHeadersText(loginVM.customHeadersText) {
+                    if let parsed = try? parseCustomHeadersText(loginVM.customHeadersText) {
                         activeHeaderNames = parsed.keys.sorted()
                     }
                 }
@@ -135,28 +102,18 @@ struct HomelabNetworkSheet: View {
         }
         #if os(macOS)
         .macScreenCaptureProtected()
-        .frame(minWidth: 440, minHeight: isPreLogin ? 420 : 320)
+        .frame(minWidth: 440, minHeight: 320)
         #endif
     }
 
     private func saveChanges() async {
         localError = nil
-        let trimmedIdentity = identityURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedAPI = apiURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        if isPreLogin && (!HomelabNetworkValidation.isValidOptionalEndpointURL(trimmedIdentity) || !HomelabNetworkValidation.isValidOptionalEndpointURL(trimmedAPI)) {
-            localError = HomelabNetworkValidationError.invalidEndpointURL.localizedMessage(locale: locale)
-            return
-        }
-
         let headersPatch: [String: String]?
         if shouldClearHeaders {
             headersPatch = [:]
         } else if shouldReplaceHeaders {
             do {
-                headersPatch = try HomelabNetworkValidation.validateCustomHeadersText(replacementHeadersText)
-            } catch let e as HomelabNetworkValidationError {
-                localError = e.localizedMessage(locale: locale)
-                return
+                headersPatch = try parseCustomHeadersText(replacementHeadersText)
             } catch {
                 localError = error.localizedDescription
                 return
@@ -177,17 +134,12 @@ struct HomelabNetworkSheet: View {
                 try await store.engine.updateHomelabNetworkConfig(HomelabNetworkConfig(customHeaders: headersPatch))
                 onDismiss()
             } catch {
-                localError = VaultFeedbackFormatter.message(for: error)
+                localError = VaultCoreError.map(error).localizedDescription
             }
 
         case .preLogin(let loginVM):
-            loginVM.customIdentityURL = trimmedIdentity
-            loginVM.customAPIURL = trimmedAPI
-            if shouldClearHeaders {
-                loginVM.customHeadersText = ""
-            } else if shouldReplaceHeaders {
-                loginVM.customHeadersText = rawText
-            }
+            if shouldClearHeaders { loginVM.customHeadersText = "" }
+            else if shouldReplaceHeaders { loginVM.customHeadersText = rawText }
             onDismiss()
         }
     }
