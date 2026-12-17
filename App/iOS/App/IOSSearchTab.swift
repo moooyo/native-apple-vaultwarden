@@ -42,6 +42,7 @@ struct IOSSearchTab: View {
         NavigationStack(path: $searchPath) {
             searchListContent
                 .listStyle(.insetGrouped)
+                .vaultToastHost(coordinator: store.toastCoordinator)
                 .scrollDismissesKeyboard(.interactively)
                 .navigationTitle(Text("Search", bundle: .vaultUI))
                 .searchable(text: $searchQuery, prompt: Text("Search vault", bundle: .vaultUI))
@@ -59,6 +60,7 @@ struct IOSSearchTab: View {
                         dismissOnDelete: true,
                         onEdit: { onPresentEdit(.edit($0, repromptPassword: $1)) }
                     )
+                    .vaultToastHost(coordinator: store.toastCoordinator)
                 }
                 .onChange(of: searchQuery) { _, _ in onActivity() }
         }

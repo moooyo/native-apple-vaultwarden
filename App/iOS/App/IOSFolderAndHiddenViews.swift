@@ -44,6 +44,7 @@ struct IOSFolderDetailView: View {
             )
         }
         .listStyle(.insetGrouped)
+        .vaultToastHost(coordinator: store.toastCoordinator)
         .overlay {
             if items.isEmpty {
                 ContentUnavailableView {
@@ -103,6 +104,7 @@ struct IOSHiddenItemsView: View {
             hiddenRow(item: item, isTrashed: isTrash)
         }
         .listStyle(.insetGrouped)
+        .vaultToastHost(coordinator: store.toastCoordinator)
         .overlay {
             if items.isEmpty {
                 ContentUnavailableView {
@@ -132,6 +134,7 @@ struct IOSHiddenItemsView: View {
                 dismissOnDelete: true,
                 onEdit: { onPresentEdit(.edit($0, repromptPassword: $1)) }
             )
+            .vaultToastHost(coordinator: store.toastCoordinator)
         }
         .toolbar {
             if isTrash && !primaryItems.isEmpty {

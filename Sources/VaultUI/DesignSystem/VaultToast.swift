@@ -149,6 +149,7 @@ public final class VaultToastCoordinator {
             onDismiss: onDismiss
         )
         activeToast = request
+        VaultAccessibility.announce(message)
         let resolvedDuration: Duration = if let duration {
             duration
         } else if onUndo != nil {
@@ -177,54 +178,48 @@ public final class VaultToastCoordinator {
 }
 
 public extension View {
-    func vaultToastHost(
-        coordinator: VaultToastCoordinator,
-        isActive: Bool = true
-    ) -> some View {
-        modifier(VaultToastHostModifier(coordinator: coordinator, isActive: isActive))
+    /// On iOS, attach this to a screen inside its navigation stack, not to the stack itself.
+    func vaultToastHost(coordinator: VaultToastCoordinator) -> some View {
+        modifier(VaultToastHostModifier(coordinator: coordinator))
     }
 }
 
 private struct VaultToastHostModifier: ViewModifier {
     let coordinator: VaultToastCoordinator
-    let isActive: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
-        let toast = isActive ? coordinator.activeToast : nil
         #if os(macOS)
-        let alignment: Alignment = .bottom
+        content.overlay(alignment: .bottom) { banner }
         #else
-        let alignment: Alignment = .top
+        content.safeAreaInset(edge: .top, spacing: 0) { banner }
         #endif
-        content
-            .overlay(alignment: alignment) {
-                GlassEffectContainer {
-                    if let toast {
-                        VaultToastBanner(
-                            message: toast.message,
-                            undoTitle: toast.undoTitle,
-                            onUndo: toast.onUndo.map { action in
-                                {
-                                    coordinator.dismiss(id: toast.id)
-                                    action()
-                                }
-                            },
-                            onDismiss: { coordinator.dismiss(id: toast.id) }
-                        )
-                        .padding(.horizontal, VaultTokens.Spacing.lg)
-                        #if os(macOS)
-                        .padding(.bottom, VaultTokens.Spacing.xl)
-                        #else
-                        .padding(.top, VaultTokens.Spacing.sm)
-                        #endif
-                        .transition(VaultMotion.toastTransition(reduceMotion: reduceMotion))
-                    }
-                }
-                .animation(VaultMotion.feedback(reduceMotion: reduceMotion), value: toast != nil)
+    }
+
+    private var banner: some View {
+        let toast = coordinator.activeToast
+        return GlassEffectContainer {
+            if let toast {
+                VaultToastBanner(
+                    message: toast.message,
+                    undoTitle: toast.undoTitle,
+                    onUndo: toast.onUndo.map { action in
+                        {
+                            coordinator.dismiss(id: toast.id)
+                            action()
+                        }
+                    },
+                    onDismiss: { coordinator.dismiss(id: toast.id) }
+                )
+                .padding(.horizontal, VaultTokens.Spacing.lg)
+                #if os(macOS)
+                .padding(.bottom, VaultTokens.Spacing.xl)
+                #else
+                .padding(.vertical, VaultTokens.Spacing.sm)
+                #endif
+                .transition(VaultMotion.toastTransition(reduceMotion: reduceMotion))
             }
-            .onChange(of: toast?.id, initial: true) { _, _ in
-                if let toast { VaultAccessibility.announce(toast.message) }
-            }
+        }
+        .animation(VaultMotion.feedback(reduceMotion: reduceMotion), value: toast != nil)
     }
 }

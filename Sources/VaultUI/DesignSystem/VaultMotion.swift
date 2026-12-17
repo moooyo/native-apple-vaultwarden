@@ -31,7 +31,7 @@ public enum VaultMotion: Sendable {
         #if os(macOS)
         reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity)
         #else
-        reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity)
+        .opacity
         #endif
     }
 }

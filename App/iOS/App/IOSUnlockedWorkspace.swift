@@ -35,7 +35,6 @@ struct IOSUnlockedWorkspace: View {
     }
 
     private func vaultTabContent(
-        destination: IOSDestination,
         scopedQuery: VaultQuery? = nil,
         forcedTitleKey: LocalizedStringKey? = nil,
         forcedVerbatimTitle: String? = nil
@@ -49,10 +48,9 @@ struct IOSUnlockedWorkspace: View {
             onOpenSettings: { isShowingSettings = true },
             onActivity: { root.recordUserActivity() }
         )
-        .vaultToastHost(coordinator: store.toastCoordinator, isActive: selectedTab == destination)
     }
 
-    private func hiddenTabContent(scope: VaultScope, destination: IOSDestination) -> some View {
+    private func hiddenTabContent(scope: VaultScope) -> some View {
         NavigationStack {
             IOSHiddenItemsView(
                 store: store,
@@ -65,13 +63,12 @@ struct IOSUnlockedWorkspace: View {
                 }
             }
         }
-        .vaultToastHost(coordinator: store.toastCoordinator, isActive: selectedTab == destination)
     }
 
     var body: some View {
         TabView(selection: $selectedTab) {
             Tab(value: IOSDestination.vault) {
-                vaultTabContent(destination: .vault)
+                vaultTabContent()
             } label: {
                 Label { Text("Vault", bundle: .vaultUI) } icon: { Image(systemName: "lock") }
             }
@@ -82,11 +79,11 @@ struct IOSUnlockedWorkspace: View {
                         store: store,
                         onAddCodeLogin: { presentEdit(.create(type: .login, folderID: nil)) }
                     )
+                    .vaultToastHost(coordinator: store.toastCoordinator)
                     .toolbar {
                         ToolbarItem(placement: .topBarTrailing) { IOSSettingsGearButton { isShowingSettings = true } }
                     }
                 }
-                .vaultToastHost(coordinator: store.toastCoordinator, isActive: selectedTab == .codes)
             } label: {
                 Label { Text("Codes", bundle: .vaultUI) } icon: { Image(systemName: "number.square") }
             }
@@ -94,11 +91,11 @@ struct IOSUnlockedWorkspace: View {
             Tab(value: IOSDestination.generator) {
                 NavigationStack {
                     GeneratorScreen(store: store)
+                        .vaultToastHost(coordinator: store.toastCoordinator)
                         .toolbar {
                             ToolbarItem(placement: .topBarTrailing) { IOSSettingsGearButton { isShowingSettings = true } }
                         }
                 }
-                .vaultToastHost(coordinator: store.toastCoordinator, isActive: selectedTab == .generator)
             } label: {
                 Label { Text("Generator", bundle: .vaultUI) } icon: { Image(systemName: "key") }
             }
@@ -110,14 +107,12 @@ struct IOSUnlockedWorkspace: View {
                     onOpenSettings: { isShowingSettings = true },
                     onActivity: { root.recordUserActivity() }
                 )
-                .vaultToastHost(coordinator: store.toastCoordinator, isActive: selectedTab == .search)
             }
 
             TabSection {
                 ForEach(CipherType.allCases, id: \.self) { cipherType in
                     Tab(value: IOSDestination.type(cipherType)) {
                         vaultTabContent(
-                            destination: .type(cipherType),
                             scopedQuery: VaultQuery(scope: .active, type: cipherType),
                             forcedTitleKey: cipherType.pluralLocalizationKey
                         )
@@ -136,7 +131,6 @@ struct IOSUnlockedWorkspace: View {
                 ForEach(store.folders) { folder in
                     Tab(folder.name, systemImage: "folder", value: IOSDestination.folder(folder.id)) {
                         vaultTabContent(
-                            destination: .folder(folder.id),
                             scopedQuery: VaultQuery(scope: .active, folder: .folder(folder.id)),
                             forcedVerbatimTitle: folder.name
                         )
@@ -156,7 +150,7 @@ struct IOSUnlockedWorkspace: View {
 
             TabSection {
                 Tab(value: IOSDestination.archived) {
-                    hiddenTabContent(scope: .archived, destination: .archived)
+                    hiddenTabContent(scope: .archived)
                 } label: {
                     Label { Text("Archived", bundle: .vaultUI) } icon: { Image(systemName: "archivebox") }
                 }
@@ -164,7 +158,7 @@ struct IOSUnlockedWorkspace: View {
                 .tabPlacement(.sidebarOnly)
 
                 Tab(value: IOSDestination.trashed) {
-                    hiddenTabContent(scope: .trashed, destination: .trashed)
+                    hiddenTabContent(scope: .trashed)
                 } label: {
                     Label { Text("Trash", bundle: .vaultUI) } icon: { Image(systemName: "trash") }
                 }

@@ -181,6 +181,7 @@ struct IOSVaultTab: View {
                 }
             }
             .listStyle(.insetGrouped)
+            .vaultToastHost(coordinator: store.toastCoordinator)
             .navigationTitle(resolvedNavigationTitle)
             .refreshable {
                 onActivity()
@@ -298,6 +299,7 @@ struct IOSVaultTab: View {
                 navigationPath = [.item(clonedID)]
             }
         )
+        .vaultToastHost(coordinator: store.toastCoordinator)
     }
 
     private var foldersSection: some View {
