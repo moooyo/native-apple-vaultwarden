@@ -4,8 +4,6 @@ import VaultCore
 
 /// Unified cross-platform Store-First Settings screen backed directly by `VaultStore`.
 public struct SettingsScreen: View {
-    @Environment(\.platformBridge) private var platformBridge
-
     @Bindable private var store: VaultStore
     private let onLockVault: (() -> Void)?
 
@@ -26,12 +24,10 @@ public struct SettingsScreen: View {
                 accountSection(account)
             }
             securitySection
-            if platformBridge.supportsSystemAutoFill {
-                autoFillSection
-            }
-            if platformBridge.supportsSSHAgent {
-                sshAgentSection
-            }
+            autoFillSection
+            #if os(macOS)
+            sshAgentSection
+            #endif
             displaySection
             if store.isUnlocked {
                 foldersSection
@@ -98,7 +94,7 @@ public struct SettingsScreen: View {
 
             Picker(selection: Binding(
                 get: { store.policy.autoLockPolicy },
-                set: { next in Task { await store.updatePolicy { $0.autoLockPolicy = next; $0.autoLockMinutes = CorePolicySnapshot.minutes(for: next) } } }
+                set: { next in Task { await store.updatePolicy { $0.autoLockPolicy = next } } }
             )) {
                 ForEach(AutoLockPolicy.standardPresets, id: \.self) { preset in preset.labelText.tag(preset) }
             } label: { Text("Auto-Lock", bundle: .module) }
@@ -148,15 +144,10 @@ public struct SettingsScreen: View {
             )) {
                 Text("Copy Verification Code After AutoFill", bundle: .module)
             }
-            Toggle(isOn: Binding(
-                get: { store.policy.conditionalPasskeyUpgradeEnabled },
-                set: { next in Task { await store.updatePolicy { $0.conditionalPasskeyUpgradeEnabled = next } } }
-            )) {
-                Text("Allow Automatic Passkey Upgrades", bundle: .module)
-            }
         } header: { Text("AutoFill & Passkeys", bundle: .module) }
     }
 
+    #if os(macOS)
     private var sshAgentSection: some View {
         let status = store.sshAgentStatus
         return Section {
@@ -197,7 +188,7 @@ public struct SettingsScreen: View {
                         .truncationMode(.middle)
                     Spacer()
                     Button {
-                        platformBridge.copyPlaintext(status.socketPath)
+                        VaultClipboard.shared.copyPlaintext(status.socketPath)
                         copiedSocketPath = true
                         Task {
                             try? await Task.sleep(for: VaultMotion.copyBadgeDuration)
@@ -218,6 +209,7 @@ public struct SettingsScreen: View {
             Text("Supports Ed25519 and ECDSA keys. Add `IdentityAgent \"\(status.socketPath)\"` to `~/.ssh/config`.")
         }
     }
+    #endif
 
     private var displaySection: some View {
         Section {
@@ -229,12 +221,6 @@ public struct SettingsScreen: View {
                 Text("Light", bundle: .module).tag(VaultAppearanceMode.light)
                 Text("Dark", bundle: .module).tag(VaultAppearanceMode.dark)
             } label: { Text("Appearance", bundle: .module) }
-
-            Picker(selection: $store.localeOverride) {
-                Text("System Default", bundle: .module).tag("")
-                Text("English").tag("en")
-                Text("简体中文").tag("zh-Hans")
-            } label: { Text("Language", bundle: .module) }
         } header: { Text("Display", bundle: .module) }
     }
 

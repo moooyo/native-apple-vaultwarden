@@ -3,22 +3,18 @@ import Observation
 import VaultBase
 import VaultCore
 
-/// Generator workspace mode.
 public enum GeneratorMode: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
     case password
     case passphrase
     case username
 }
 
-/// Username generation strategy presented in `GeneratorViewModel`.
 public enum UsernameStrategy: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
     case plusAddressedEmail
     case catchAllEmail
     case randomWord
 }
 
-/// Password, passphrase, and username generator ViewModel backed by `VaultGenerators`
-/// with an injectable `RandomSource` for deterministic testing and encrypted core history.
 @MainActor
 @Observable
 public final class GeneratorViewModel {
@@ -39,9 +35,7 @@ public final class GeneratorViewModel {
                 let usedByDigits = clamped.includeDigits ? clamped.minDigits : 0
                 clamped.minSymbols = min(max(0, clamped.minSymbols), max(0, length - usedByDigits))
             }
-            if clamped != passwordOptions {
-                passwordOptions = clamped
-            }
+            if clamped != passwordOptions { passwordOptions = clamped }
         }
     }
     public var passphraseOptions: PassphraseOptions = PassphraseOptions()
@@ -62,22 +56,13 @@ public final class GeneratorViewModel {
     public var errorMessage: String?
 
     @ObservationIgnored private let engine: VaultEngine?
-    @ObservationIgnored private let random: any RandomSource
     @ObservationIgnored private var lastPlusTag: String?
     @ObservationIgnored private var lastCatchAllLocalPart: String?
-    @ObservationIgnored private var requestID: UInt64 = 0
 
-    public init(
-        engine: VaultEngine? = nil,
-        random: any RandomSource = SystemRandomSource()
-    ) {
+    public init(engine: VaultEngine? = nil) {
         self.engine = engine
-        self.random = random
     }
 
-    /// Updates the rendered username live when editing the base email or catch-all domain
-    /// while preserving the previously generated random suffix/local part (§5.9, §7.7).
-    /// Also rewrites the latest matching history entry in place without adding duplicates.
     public func refreshUsernamePreservingRandomPart() {
         guard mode == .username else { return }
         errorMessage = nil
@@ -86,72 +71,40 @@ public final class GeneratorViewModel {
         switch usernameStrategy {
         case .plusAddressedEmail:
             let trimmed = usernameBaseEmail.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let atIndex = trimmed.firstIndex(of: "@") else {
-                generatedValue = ""
-                return
-            }
+            guard let atIndex = trimmed.firstIndex(of: "@") else { generatedValue = ""; return }
             let local = String(trimmed[..<atIndex])
             let domain = String(trimmed[trimmed.index(after: atIndex)...])
-            guard !local.isEmpty, !domain.isEmpty else {
-                generatedValue = ""
-                return
-            }
-            if let tag = lastPlusTag, !tag.isEmpty {
-                generatedValue = "\(local)+\(tag)@\(domain)"
-            } else if domain.contains(".") {
-                _ = generate()
-            } else {
-                generatedValue = "\(local)@\(domain)"
-            }
+            guard !local.isEmpty, !domain.isEmpty else { generatedValue = ""; return }
+            if let tag = lastPlusTag, !tag.isEmpty { generatedValue = "\(local)+\(tag)@\(domain)" }
+            else if domain.contains(".") { _ = generate() }
+            else { generatedValue = "\(local)@\(domain)" }
 
         case .catchAllEmail:
             let domain = usernameCatchAllDomain
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .trimmingCharacters(in: CharacterSet(charactersIn: "@"))
-            guard !domain.isEmpty else {
-                generatedValue = ""
-                return
-            }
-            if let local = lastCatchAllLocalPart, !local.isEmpty {
-                generatedValue = "\(local)@\(domain)"
-            } else if domain.contains(".") {
-                _ = generate()
-            } else {
-                generatedValue = ""
-            }
+            guard !domain.isEmpty else { generatedValue = ""; return }
+            if let local = lastCatchAllLocalPart, !local.isEmpty { generatedValue = "\(local)@\(domain)" }
+            else if domain.contains(".") { _ = generate() }
+            else { generatedValue = "" }
 
         case .randomWord:
             break
         }
 
-        if !generatedValue.isEmpty,
-           !previousValue.isEmpty,
-           generatedValue != previousValue,
-           let first = history.first,
-           first.value == previousValue {
-            history[0] = GeneratorHistoryItem(
-                id: first.id,
-                value: generatedValue,
-                createdAt: first.createdAt
-            )
+        if !generatedValue.isEmpty, !previousValue.isEmpty, generatedValue != previousValue,
+           let first = history.first, first.value == previousValue {
+            history[0] = GeneratorHistoryItem(id: first.id, value: generatedValue, createdAt: first.createdAt)
         }
     }
 
-    /// Generates a password using the current `passwordOptions` without mutating `mode` or
-    /// overwriting the currently displayed `generatedValue` (for quick-generate commands).
-    public func generatePasswordWithoutMutatingMode() -> String {
-        (try? PasswordGenerator.generate(options: passwordOptions, random: random)) ?? ""
-    }
-
-    /// Generates a new value for the active `mode` and updates live `entropyBits` and `strengthLevel`.
     @discardableResult
     public func generate() -> String {
         errorMessage = nil
-
         do {
             switch mode {
             case .password:
-                let value = try PasswordGenerator.generate(options: passwordOptions, random: random)
+                let value = try PasswordGenerator.generate(options: passwordOptions)
                 generatedValue = value
                 let bits = PasswordGenerator.entropyBits(for: value)
                 entropyBits = bits
@@ -159,7 +112,7 @@ public final class GeneratorViewModel {
                 return value
 
             case .passphrase:
-                let value = try PassphraseGenerator.generate(options: passphraseOptions, random: random)
+                let value = try PassphraseGenerator.generate(options: passphraseOptions)
                 generatedValue = value
                 let bits = (try? PassphraseGenerator.entropyBits(for: passphraseOptions))
                     ?? PasswordGenerator.entropyBits(for: value)
@@ -168,23 +121,15 @@ public final class GeneratorViewModel {
                 return value
 
             case .username:
-                // Gracefully avoid throwing raw enum errors before the user enters a base email/domain.
                 if usernameStrategy == .plusAddressedEmail,
                    usernameBaseEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    generatedValue = ""
-                    entropyBits = 0
-                    strengthLevel = .veryWeak
-                    return ""
+                    generatedValue = ""; entropyBits = 0; strengthLevel = .veryWeak; return ""
                 }
                 if usernameStrategy == .catchAllEmail,
                    usernameCatchAllDomain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    generatedValue = ""
-                    entropyBits = 0
-                    strengthLevel = .veryWeak
-                    return ""
+                    generatedValue = ""; entropyBits = 0; strengthLevel = .veryWeak; return ""
                 }
-                let usernameMode = buildUsernameMode()
-                let value = try UsernameGenerator.generate(usernameMode, random: random)
+                let value = try UsernameGenerator.generate(buildUsernameMode())
                 generatedValue = value
                 entropyBits = 0
                 strengthLevel = .veryWeak
@@ -203,15 +148,11 @@ public final class GeneratorViewModel {
     private func captureUsernameRandomPart(from value: String) {
         switch usernameStrategy {
         case .plusAddressedEmail:
-            if let plus = value.firstIndex(of: "+"),
-               let at = value.firstIndex(of: "@"),
-               plus < at {
+            if let plus = value.firstIndex(of: "+"), let at = value.firstIndex(of: "@"), plus < at {
                 lastPlusTag = String(value[value.index(after: plus)..<at])
             }
         case .catchAllEmail:
-            if let at = value.firstIndex(of: "@") {
-                lastCatchAllLocalPart = String(value[..<at])
-            }
+            if let at = value.firstIndex(of: "@") { lastCatchAllLocalPart = String(value[..<at]) }
         case .randomWord:
             break
         }
@@ -219,20 +160,11 @@ public final class GeneratorViewModel {
 
     public func loadHistory() async {
         guard let engine else { return }
-        requestID &+= 1
-        let currentRequestID = requestID
         isLoadingHistory = true
         errorMessage = nil
-        do {
-            let loaded = try await engine.generatorHistory()
-            guard currentRequestID == requestID else { return }
-            history = loaded
-            isLoadingHistory = false
-        } catch {
-            guard currentRequestID == requestID else { return }
-            isLoadingHistory = false
-            errorMessage = error.localizedDescription
-        }
+        do { history = try await engine.generatorHistory() }
+        catch { errorMessage = error.localizedDescription }
+        isLoadingHistory = false
     }
 
     public func recordCurrentSecret() async {
@@ -242,40 +174,23 @@ public final class GeneratorViewModel {
 
     public func recordSecret(_ value: String) async {
         guard let engine, !value.isEmpty else { return }
-        requestID &+= 1
-        let currentRequestID = requestID
         errorMessage = nil
-        do {
-            let loaded = try await engine.recordGeneratedPassword(value)
-            guard currentRequestID == requestID else { return }
-            history = loaded
-        } catch {
-            guard currentRequestID == requestID else { return }
-            errorMessage = error.localizedDescription
-        }
+        do { history = try await engine.recordGeneratedPassword(value) }
+        catch { errorMessage = error.localizedDescription }
     }
 
     public func clearHistory() async {
-        requestID &+= 1
-        let currentRequestID = requestID
-        guard let engine else {
-            history = []
-            return
-        }
+        guard let engine else { history = []; return }
         errorMessage = nil
         do {
             try await engine.clearGeneratorHistory()
-            guard currentRequestID == requestID else { return }
             history = []
         } catch {
-            guard currentRequestID == requestID else { return }
             errorMessage = error.localizedDescription
         }
     }
 
-    /// Clears transient generated output, username inputs, and cached history (e.g. on vault lock/account switch).
     public func clear() {
-        requestID &+= 1
         generatedValue = ""
         entropyBits = 0
         strengthLevel = .veryWeak
@@ -288,27 +203,14 @@ public final class GeneratorViewModel {
         lastCatchAllLocalPart = nil
     }
 
-    // MARK: - Private Helpers
-
     private func buildUsernameMode() -> UsernameMode {
         switch usernameStrategy {
         case .plusAddressedEmail:
-            return .plusAddressedEmail(
-                baseEmail: usernameBaseEmail,
-                randomLength: usernameRandomLength
-            )
+            return .plusAddressedEmail(baseEmail: usernameBaseEmail, randomLength: usernameRandomLength)
         case .catchAllEmail:
-            return .catchAllEmail(
-                domain: usernameCatchAllDomain,
-                capitalize: usernameCapitalize,
-                includeNumber: usernameIncludeNumber
-            )
+            return .catchAllEmail(domain: usernameCatchAllDomain, capitalize: usernameCapitalize, includeNumber: usernameIncludeNumber)
         case .randomWord:
-            return .randomWord(
-                capitalize: usernameCapitalize,
-                includeNumber: usernameIncludeNumber,
-                digitCount: usernameDigitCount
-            )
+            return .randomWord(capitalize: usernameCapitalize, includeNumber: usernameIncludeNumber, digitCount: usernameDigitCount)
         }
     }
 }

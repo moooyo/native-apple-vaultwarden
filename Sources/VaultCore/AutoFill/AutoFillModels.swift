@@ -1,8 +1,6 @@
 import Foundation
 import VaultBase
 
-// MARK: - AutoFill Errors
-
 public enum AutoFillError: Error, LocalizedError, Sendable, Equatable {
     case noAccount
     case locked
@@ -18,35 +16,22 @@ public enum AutoFillError: Error, LocalizedError, Sendable, Equatable {
 
     public var errorDescription: String? {
         switch self {
-        case .noAccount:
-            return "Sign in to OpenVault first."
-        case .locked:
-            return "Unlock OpenVault to continue."
-        case .itemNotFound:
-            return "Matching credential was not found."
-        case .invalidCredentialMaterial:
-            return "Stored credential material is invalid or incomplete."
-        case .domainMismatch:
-            return "Credential does not match the requested site or app."
-        case .unsupportedAlgorithm:
-            return "Requested passkey algorithm is not supported."
-        case .excludedCredentialMatch:
-            return "A passkey for this account already exists."
-        case .repromptRequired:
-            return "Master password confirmation is required for this item."
-        case .offline:
-            return "Connect to your server to save or register credentials."
-        case .network(let detail):
-            return detail
-        case .cancelled:
-            return "Operation was cancelled."
+        case .noAccount: return "Sign in to OpenVault first."
+        case .locked: return "Unlock OpenVault to continue."
+        case .itemNotFound: return "Matching credential was not found."
+        case .invalidCredentialMaterial: return "Stored credential material is invalid or incomplete."
+        case .domainMismatch: return "Credential does not match the requested site or app."
+        case .unsupportedAlgorithm: return "Requested passkey algorithm is not supported."
+        case .excludedCredentialMatch: return "A passkey for this account already exists."
+        case .repromptRequired: return "Master password confirmation is required for this item."
+        case .offline: return "Connect to your server to save or register credentials."
+        case .network(let detail): return detail
+        case .cancelled: return "Operation was cancelled."
         }
     }
 }
 
-// MARK: - AutoFill Candidate & Fill Result Models
-
-public enum CredentialKind: String, Sendable, Equatable, Hashable, CaseIterable {
+public enum CredentialKind: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
     case password
     case oneTimeCode
     case passkey
@@ -128,32 +113,6 @@ public struct RegisteredPasskeyResult: Sendable, Equatable {
     public let attestationObject: Data
 }
 
-public struct TextInsertableItemSummary: Identifiable, Sendable, Equatable, Hashable {
-    public let id: String
-    public let type: CipherType
-    public let title: String
-    public let subtitle: String?
-    public let matchedHost: String?
-}
-
-public struct TextInsertableField: Identifiable, Sendable, Equatable, Hashable {
-    public let id: String
-    public let label: String
-    public let value: String
-    public let displayValue: String
-    public let isSensitive: Bool
-
-    public init(id: String, label: String, value: String, displayValue: String? = nil, isSensitive: Bool = false) {
-        self.id = id
-        self.label = label
-        self.value = value
-        self.displayValue = displayValue ?? (isSensitive ? "••••••••" : value)
-        self.isSensitive = isSensitive
-    }
-}
-
-// MARK: - Equivalent Domain & URI Matching
-
 public struct EquivalentDomainMatcher: Sendable, Equatable {
     private let domainToGroupID: [String: Int]
 
@@ -200,56 +159,41 @@ public enum AutoFillURIMatcher {
             switch matchType {
             case .never:
                 continue
-
             case .domain:
                 guard let host = entry.host, let reg = entry.registrableDomain else { continue }
-                if host == queryNormalized.host {
-                    return URIMatchResult(host: host, isExactHost: true)
-                }
-                if reg == queryNormalized.registrableDomain, registrableMatch == nil {
-                    registrableMatch = URIMatchResult(host: host, isExactHost: false)
-                } else if equivalentDomains.areEquivalent(reg, queryNormalized.registrableDomain), registrableMatch == nil {
+                if host == queryNormalized.host { return URIMatchResult(host: host, isExactHost: true) }
+                if (reg == queryNormalized.registrableDomain || equivalentDomains.areEquivalent(reg, queryNormalized.registrableDomain)),
+                   registrableMatch == nil {
                     registrableMatch = URIMatchResult(host: host, isExactHost: false)
                 }
-
             case .host:
-                guard let host = entry.host, host == queryNormalized.host else { continue }
-                if explicitNonDefaultPort(of: entry.rawURI) != explicitNonDefaultPort(of: queryRaw) { continue }
+                guard let host = entry.host, host == queryNormalized.host,
+                      explicitNonDefaultPort(of: entry.rawURI) == explicitNonDefaultPort(of: queryRaw) else { continue }
                 return URIMatchResult(host: host, isExactHost: true)
-
             case .startsWith:
                 guard let host = entry.host, host == queryNormalized.host else { continue }
                 if queryHasScheme {
-                    if explicitNonDefaultPort(of: entry.rawURI) != explicitNonDefaultPort(of: queryRaw) { continue }
-                    if !entry.rawURI.isEmpty && queryRaw.hasPrefix(entry.rawURI) {
+                    if explicitNonDefaultPort(of: entry.rawURI) == explicitNonDefaultPort(of: queryRaw),
+                       !entry.rawURI.isEmpty, queryRaw.hasPrefix(entry.rawURI) {
                         return URIMatchResult(host: host, isExactHost: true)
                     }
                 } else if explicitNonDefaultPort(of: entry.rawURI) == nil && explicitNonDefaultPort(of: queryRaw) == nil {
                     return URIMatchResult(host: host, isExactHost: true)
                 }
-
             case .exact:
                 guard let host = entry.host else { continue }
                 if queryHasScheme {
-                    if queryRaw == entry.rawURI {
-                        return URIMatchResult(host: host, isExactHost: host == queryNormalized.host)
-                    }
+                    if queryRaw == entry.rawURI { return URIMatchResult(host: host, isExactHost: host == queryNormalized.host) }
                 } else if host == queryNormalized.host,
                           explicitNonDefaultPort(of: entry.rawURI) == nil,
                           explicitNonDefaultPort(of: queryRaw) == nil {
                     return URIMatchResult(host: host, isExactHost: true)
                 }
-
             case .regex:
-                guard queryRaw.count <= 2048,
-                      !entry.rawURI.isEmpty,
-                      entry.rawURI.count <= 128,
-                      let regex = try? Regex(entry.rawURI).ignoresCase() else {
-                    continue
-                }
-                if (try? regex.firstMatch(in: queryRaw)) != nil {
-                    return URIMatchResult(host: entry.host ?? queryNormalized.host, isExactHost: true)
-                }
+                guard queryRaw.count <= 2048, !entry.rawURI.isEmpty, entry.rawURI.count <= 128,
+                      let regex = try? Regex(entry.rawURI).ignoresCase(),
+                      (try? regex.firstMatch(in: queryRaw)) != nil else { continue }
+                return URIMatchResult(host: entry.host ?? queryNormalized.host, isExactHost: true)
             }
         }
         return registrableMatch

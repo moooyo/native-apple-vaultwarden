@@ -6,7 +6,7 @@ import VaultBase
 /// Value-type representation of a credential identity published to `ASCredentialIdentityStore`.
 public struct PublishedCredentialIdentity: Sendable, Equatable, Hashable, Codable {
     public let recordIdentifier: String
-    public let kind: CredentialRecordIdentifier.Kind
+    public let kind: CredentialKind
     public let serviceIdentifier: String
     public let user: String
     public let rpID: String?
@@ -16,7 +16,7 @@ public struct PublishedCredentialIdentity: Sendable, Equatable, Hashable, Codabl
 
     public init(
         recordIdentifier: String,
-        kind: CredentialRecordIdentifier.Kind,
+        kind: CredentialKind,
         serviceIdentifier: String,
         user: String,
         rpID: String? = nil,
@@ -53,9 +53,7 @@ public final class SystemCredentialIdentityPublisher: CredentialIdentityPublishi
 
     public func replaceAll(_ identities: [PublishedCredentialIdentity]) async {
         let store = ASCredentialIdentityStore.shared
-        let state = await store.state()
-        guard state.isEnabled else { return }
-
+        guard (await store.state()).isEnabled else { return }
         let converted = identities.compactMap(Self.makeASIdentity)
         do {
             try await store.replaceCredentialIdentities(converted)
@@ -67,8 +65,7 @@ public final class SystemCredentialIdentityPublisher: CredentialIdentityPublishi
 
     public func removeAll() async {
         let store = ASCredentialIdentityStore.shared
-        let state = await store.state()
-        guard state.isEnabled else { return }
+        guard (await store.state()).isEnabled else { return }
         do {
             try await store.removeAllCredentialIdentities()
             logger.notice("Cleared all AutoFill credential identities.")
@@ -77,9 +74,24 @@ public final class SystemCredentialIdentityPublisher: CredentialIdentityPublishi
         }
     }
 
-    /// Builds deduplicated OS AutoFill identities directly from the unified `VaultItemIndex` list.
+    public static func saveBestEffort(_ identities: [PublishedCredentialIdentity]) async {
+        let store = ASCredentialIdentityStore.shared
+        let state = await store.state()
+        guard state.isEnabled, state.supportsIncrementalUpdates else { return }
+        let converted = identities.compactMap(makeASIdentity)
+        guard !converted.isEmpty else { return }
+        try? await store.saveCredentialIdentities(converted)
+    }
+
+    public static func removeStaleBestEffort(_ identity: any ASCredentialIdentity) async {
+        let store = ASCredentialIdentityStore.shared
+        let state = await store.state()
+        guard state.isEnabled, state.supportsIncrementalUpdates else { return }
+        try? await store.removeCredentialIdentities([identity])
+    }
+
+    /// Builds deduplicated OS AutoFill identities using raw `cipherID` (`item.id`) as `recordIdentifier`.
     public static func buildIdentities(
-        userID: String,
         items: [VaultItemIndex],
         recentUse: [String: Date]
     ) -> [PublishedCredentialIdentity] {
@@ -90,7 +102,7 @@ public final class SystemCredentialIdentityPublisher: CredentialIdentityPublishi
             let baseRank = (item.favorite ? 100 : 0) + (recentUse[item.id] != nil ? 20 : 0)
             let services = extractPublishableServices(from: item.uris)
             let userLabel = (item.username?.isEmpty == false) ? item.username! : item.name
-            let recordID = CredentialRecordIdentifier.encode(accountID: userID, cipherID: item.id)
+            let recordID = item.id
 
             if item.hasPassword {
                 for service in services {
@@ -148,9 +160,7 @@ public final class SystemCredentialIdentityPublisher: CredentialIdentityPublishi
         var seen = Set<String>()
         for entry in uris where entry.matchType != .never {
             guard let host = entry.host, !host.isEmpty else { continue }
-            if seen.insert(host).inserted {
-                services.append(host)
-            }
+            if seen.insert(host).inserted { services.append(host) }
         }
         return services
     }
@@ -160,9 +170,8 @@ public final class SystemCredentialIdentityPublisher: CredentialIdentityPublishi
         case .password:
             let serviceType: ASCredentialServiceIdentifier.IdentifierType =
                 identity.serviceIdentifier.contains("://") ? .URL : .domain
-            let serviceID = ASCredentialServiceIdentifier(identifier: identity.serviceIdentifier, type: serviceType)
             let item = ASPasswordCredentialIdentity(
-                serviceIdentifier: serviceID,
+                serviceIdentifier: ASCredentialServiceIdentifier(identifier: identity.serviceIdentifier, type: serviceType),
                 user: identity.user,
                 recordIdentifier: identity.recordIdentifier
             )
@@ -172,9 +181,8 @@ public final class SystemCredentialIdentityPublisher: CredentialIdentityPublishi
         case .oneTimeCode:
             let serviceType: ASCredentialServiceIdentifier.IdentifierType =
                 identity.serviceIdentifier.contains("://") ? .URL : .domain
-            let serviceID = ASCredentialServiceIdentifier(identifier: identity.serviceIdentifier, type: serviceType)
             let item = ASOneTimeCodeCredentialIdentity(
-                serviceIdentifier: serviceID,
+                serviceIdentifier: ASCredentialServiceIdentifier(identifier: identity.serviceIdentifier, type: serviceType),
                 label: identity.user,
                 recordIdentifier: identity.recordIdentifier
             )

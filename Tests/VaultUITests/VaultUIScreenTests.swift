@@ -3,17 +3,24 @@ import SwiftUI
 import Testing
 import VaultBase
 import VaultCore
-import VaultTestSupport
 @testable import VaultUI
 
-@Suite("VaultUI V9 Store & Screens")
+private final class UIStubKeychainItemStore: KeychainItemStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [String: Data] = [:]
+    func set(_ data: Data, account: String, accessGroup: String) async throws { lock.withLock { storage[account] = data } }
+    func get(account: String, accessGroup: String) async throws -> Data? { lock.withLock { storage[account] } }
+    func remove(account: String, accessGroup: String) async throws { _ = lock.withLock { storage.removeValue(forKey: account) } }
+}
+
+@Suite("VaultUI Store & Screens")
 @MainActor
 struct VaultUIScreenTests {
     private func makeEngine(rootDir: URL) -> VaultEngine {
         let database = VaultDatabase(directoryURL: rootDir)
         let keychain = KeychainStore(
             configuration: .dataProtection(accessGroup: "test.ui", service: "dev.openvault.test.ui"),
-            itemStore: InMemoryKeychainItemStore()
+            itemStore: UIStubKeychainItemStore()
         )
         return VaultEngine(
             database: database,
@@ -22,17 +29,16 @@ struct VaultUIScreenTests {
         )
     }
 
-    @Test("All V9 SharedUI screens instantiate cleanly with VaultEngine & Store-First VaultStore")
+    @Test("All SharedUI screens instantiate cleanly with VaultEngine & Store-First VaultStore")
     func sharedScreensInstantiate() throws {
         let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ov9-ui-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("ov10-ui-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
 
         let engine = makeEngine(rootDir: root)
         let store = VaultStore(engine: engine)
         let generatorVM = GeneratorViewModel(engine: engine)
-        let detailVM = ItemDetailViewModel(store: store)
         let editVM = ItemEditViewModel(store: store, type: .login)
         let loginVM = LoginViewModel(store: store)
 
@@ -49,26 +55,21 @@ struct VaultUIScreenTests {
         _ = SyncStatusScreen(store: store)
         _ = SettingsScreen(store: store)
         _ = ItemDetailScreen(
-            viewModel: detailVM,
+            store: store,
             cipherID: "c-1",
-            clipboardLifetime: 30,
-            folders: [],
-            onEdit: { _ in },
-            onTrash: {},
-            onArchive: {}
+            onEdit: { _, _ in }
         )
         _ = ItemEditSheet(
             viewModel: editVM,
-            folders: [],
             onSaved: { _ in },
             onCancel: {}
         )
     }
 
-    @Test("VaultFeedbackFormatter & ItemEditViewModel dirty detection work cleanly")
-    func feedbackAndEditDirtyDetection() throws {
+    @Test("ItemEditViewModel dirty detection, LoginViewModel secret clearing, and hiddenSubtitle work cleanly")
+    func editDirtyDetectionAndHiddenSubtitle() throws {
         let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ov9-ui-fmt-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("ov10-ui-fmt-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
 
@@ -98,12 +99,7 @@ struct VaultUIScreenTests {
             revisionDate: Date(),
             archivedDate: Date()
         )
-        let subtitle = VaultFeedbackFormatter.hiddenSubtitle(
-            for: item,
-            folderNamesByID: ["f-1": "Work"],
-            locale: Locale(identifier: "en")
-        )
-        #expect(subtitle != nil)
-        #expect(subtitle?.isEmpty == false)
+        let subtitle = item.hiddenSubtitle(folderNamesByID: ["f-1": "Work"])
+        #expect(!subtitle.isEmpty)
     }
 }

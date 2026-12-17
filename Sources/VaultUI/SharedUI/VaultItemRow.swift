@@ -4,7 +4,6 @@ import VaultBase
 /// Summary-first vault list row consuming ONLY zero-secret `VaultItemIndex`.
 public struct VaultItemRow: View, Equatable {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @Environment(\.locale) private var locale
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
     #if os(macOS)
@@ -164,18 +163,15 @@ public struct VaultItemRow: View, Equatable {
             }
             return summary.type.labelText
         case .identity:
-            let identityLabel = VaultSharedStrings.localized("Identity", locale: locale)
+            let identityLabel = String(localized: "Identity", bundle: .module)
             if let sub = summary.subtitle, !sub.isEmpty {
-                if sub.hasPrefix(identityLabel) {
-                    return Text(sub)
-                }
-                return Text("\(identityLabel) · \(sub)", bundle: .module)
+                return Text(sub.hasPrefix(identityLabel) ? sub : "\(identityLabel) · \(sub)")
             }
-            return Text("\(identityLabel) · \(summary.name)", bundle: .module)
+            return Text("\(identityLabel) · \(summary.name)")
         case .sshKey:
-            let sshLabel = VaultSharedStrings.localized("SSH Key", locale: locale)
+            let sshLabel = String(localized: "SSH Key", bundle: .module)
             if let algo = inferredSSHAlgorithm {
-                return Text("\(sshLabel) · \(algo)", bundle: .module)
+                return Text("\(sshLabel) · \(algo)")
             }
             return Text(sshLabel)
         }

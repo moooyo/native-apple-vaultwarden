@@ -3,19 +3,78 @@ import SwiftUI
 import VaultBase
 import VaultCore
 
-// MARK: - Localization Helpers
+// MARK: - Custom Header Parser (Single Source of Truth via ServerEnvironment)
 
-enum VaultSharedStrings: Sendable {
-    static func localized(_ key: String, locale: Locale? = nil) -> String {
-        if let locale {
-            var resource = LocalizedStringResource(
-                String.LocalizationValue(key),
-                bundle: .atURL(Bundle.module.bundleURL)
-            )
-            resource.locale = locale
-            return String(localized: resource)
+func parseCustomHeadersText(_ text: String) throws -> [String: String] {
+    var result: [String: String] = [:]
+    var seenLower = Set<String>()
+    for rawLine in text.split(whereSeparator: \.isNewline) {
+        let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !line.isEmpty else { continue }
+        guard let colon = line.firstIndex(of: ":") else {
+            throw VaultCoreError.invalidInput("Each custom header must use \"Name: Value\" format.")
         }
-        return String(localized: String.LocalizationValue(key), bundle: .module)
+        let name = String(line[..<colon]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let value = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, ServerEnvironment.isValidHeaderName(name), ServerEnvironment.isValidHeaderValue(value) else {
+            throw VaultCoreError.invalidInput("Invalid HTTP header name or value.")
+        }
+        let lower = name.lowercased()
+        guard !ServerEnvironment.forbiddenCustomHeaderNames.contains(lower) else {
+            throw VaultCoreError.invalidInput("Header \"\(name)\" is reserved and cannot be overridden.")
+        }
+        guard seenLower.insert(lower).inserted else {
+            throw VaultCoreError.invalidInput("Duplicate custom header \"\(name)\".")
+        }
+        result[name] = value
+    }
+    return result
+}
+
+public extension VaultItemIndex {
+    func hiddenSubtitle(folderNamesByID: [String: String]) -> String {
+        var parts: [String] = []
+        if isTrashed {
+            parts.append(String(localized: "Trash", bundle: .module))
+        } else if isArchived {
+            parts.append(String(localized: "Archive", bundle: .module))
+        }
+        if let folderID, let folderName = folderNamesByID[folderID], !folderName.isEmpty {
+            parts.append(folderName)
+        }
+        if let subtitle, !subtitle.isEmpty {
+            parts.append(subtitle)
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
+public extension PasswordStrengthLevel {
+    var strengthColor: Color {
+        switch self {
+        case .veryWeak, .weak: VaultTokens.Colors.weak
+        case .fair: VaultTokens.Colors.fair
+        case .strong: VaultTokens.Colors.good
+        case .veryStrong: VaultTokens.Colors.strong
+        }
+    }
+
+    var filledSegments: Int {
+        switch self {
+        case .veryWeak, .weak: 1
+        case .fair: 2
+        case .strong: 3
+        case .veryStrong: 4
+        }
+    }
+
+    var strengthLabelKey: LocalizedStringKey {
+        switch self {
+        case .veryWeak, .weak: "Weak"
+        case .fair: "Fair"
+        case .strong: "Good"
+        case .veryStrong: "Strong"
+        }
     }
 }
 
@@ -84,45 +143,6 @@ extension TwoFactorProvider {
 
 public extension VaultSortOrder {
     var displayTitleKey: LocalizedStringKey { titleKey }
-}
-
-/// Shared signed-out custom server endpoints form section used by macOS and iOS host shells.
-public struct CustomServerEndpointsSection: View {
-    @Binding var identityURL: String
-    @Binding var apiURL: String
-
-    public init(identityURL: Binding<String>, apiURL: Binding<String>) {
-        self._identityURL = identityURL
-        self._apiURL = apiURL
-    }
-
-    public var body: some View {
-        Section {
-            endpointField("Identity URL", text: $identityURL, prompt: "Identity URL (Optional)")
-            endpointField("API URL", text: $apiURL, prompt: "API URL (Optional)")
-        } header: {
-            Text("Custom Server Endpoints", bundle: .module)
-        } footer: {
-            Text(
-                "Optional overrides for split-host Bitwarden or self-hosted deployments. Leave blank to derive endpoints from the server URL.",
-                bundle: .module
-            )
-        }
-    }
-
-    @ViewBuilder
-    private func endpointField(_ label: LocalizedStringKey, text: Binding<String>, prompt: LocalizedStringKey) -> some View {
-        let base = TextField(label, text: text, prompt: Text(prompt, bundle: .module))
-            .textContentType(.URL)
-            .autocorrectionDisabled()
-        #if os(iOS)
-        base
-            .textInputAutocapitalization(.never)
-            .keyboardType(.URL)
-        #else
-        base
-        #endif
-    }
 }
 
 extension UriMatchType {
@@ -221,7 +241,7 @@ public struct ErrorBannerView: View {
     }
 
     public var body: some View {
-        let localizedMessage = VaultSharedStrings.localized(message, locale: locale)
+        let localizedMessage = Bundle.module.localizedString(forKey: message, value: message, table: nil)
         HStack(alignment: .top, spacing: VaultTokens.Spacing.sm) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(VaultTokens.Colors.weak)
@@ -254,7 +274,7 @@ public struct StatusNoticeBannerView: View {
     }
 
     public var body: some View {
-        let localizedMessage = VaultSharedStrings.localized(message, locale: locale)
+        let localizedMessage = Bundle.module.localizedString(forKey: message, value: message, table: nil)
         HStack(alignment: .top, spacing: VaultTokens.Spacing.sm) {
             Image(systemName: "info.circle.fill")
                 .foregroundStyle(VaultTokens.Colors.fair)
@@ -303,26 +323,19 @@ extension EnvironmentValues {
 
 // MARK: - Unified CopyableFieldRow
 
-/// Tap-to-copy row displaying a labeled value, optional secret reveal, hover reveal on macOS,
-/// and 1.6s `InlineCopyBadge`.
+/// Tap-to-copy row displaying a labeled value, optional secret reveal, and 1.6s `InlineCopyBadge`.
 struct CopyableFieldRow: View {
     @Environment(\.vaultDetailResetToken) private var detailResetToken
     @State private var isCopied = false
     @State private var copyTrigger = 0
     @State private var isHovering = false
-    @State private var isTruncated = false
-    @State private var showLargeType = false
-    @State private var hoverDelayTask: Task<Void, Never>?
-    @State private var copyResetTask: Task<Void, Never>?
 
     let label: Text
     let value: String
     var isSecret: Bool = false
     var isRevealed: Bool = true
-    var requiresReprompt: Bool = false
     var monospaced: Bool = false
     var onCopy: () -> Void = {}
-    var onCopyAsync: (() async -> Bool)? = nil
     var onToggleReveal: (() -> Void)? = nil
     var onBeginHoverReveal: (() -> Void)? = nil
     var onEndHoverReveal: (() -> Void)? = nil
@@ -334,18 +347,15 @@ struct CopyableFieldRow: View {
                     .font(VaultTokens.Typography.caption)
                     .foregroundStyle(.secondary)
                 if isSecret {
-                    FadingLongSecretText(
-                        value,
+                    ColoredSecretText(
+                        value.replacingOccurrences(of: "\n", with: " "),
                         font: VaultTokens.Typography.monospacedSecret,
                         isRevealed: isRevealed,
-                        onTruncationChanged: { truncated in
-                            isTruncated = truncated
-                            if !truncated {
-                                hoverDelayTask?.cancel()
-                                showLargeType = false
-                            }
-                        }
+                        lineLimit: 1
                     )
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .environment(\.layoutDirection, .leftToRight)
                 } else {
                     Text(value)
                         .font(monospaced ? VaultTokens.Typography.monospacedSecret : VaultTokens.Typography.body)
@@ -372,74 +382,19 @@ struct CopyableFieldRow: View {
         .padding(.horizontal, 8)
         .background(isHovering ? VaultTokens.Colors.subtleFill : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .contentShape(Rectangle())
-        .onTapGesture { performCopy() }
+        .onTapGesture {
+            onCopy()
+            copyTrigger &+= 1
+            isCopied = true
+        }
         #if os(macOS)
         .onHover { hovering in
             isHovering = hovering
-            hoverDelayTask?.cancel()
-            if hovering {
-                onBeginHoverReveal?()
-                if isSecret && isTruncated && !requiresReprompt {
-                    hoverDelayTask = Task {
-                        try? await Task.sleep(for: VaultMotion.largeTypeHoverDelay)
-                        if !Task.isCancelled && isHovering && isRevealed { showLargeType = true }
-                    }
-                }
-            } else {
-                showLargeType = false
-                onEndHoverReveal?()
-            }
-        }
-        .popover(isPresented: $showLargeType, arrowEdge: .bottom) {
-            LargeTypePasswordPopover(secret: value)
+            if hovering { onBeginHoverReveal?() } else { onEndHoverReveal?() }
         }
         #endif
-        .vaultHaptic(.lightImpact, trigger: copyTrigger)
-        .onChange(of: detailResetToken) { _, _ in
-            copyResetTask?.cancel()
-            isCopied = false
-            showLargeType = false
-        }
-        .onChange(of: value) { _, _ in
-            copyResetTask?.cancel()
-            isCopied = false
-        }
-        .onDisappear {
-            hoverDelayTask?.cancel()
-            copyResetTask?.cancel()
-        }
-    }
-
-    private func performCopy() {
-        if let onCopyAsync {
-            Task {
-                if await onCopyAsync() { triggerCopiedFeedback() }
-            }
-        } else {
-            onCopy()
-            triggerCopiedFeedback()
-        }
-    }
-
-    private func triggerCopiedFeedback() {
-        // InlineCopyBadge owns its own single auto-dismiss timer keyed by `copyTrigger`.
-        copyTrigger &+= 1
-        isCopied = true
-    }
-}
-
-// MARK: - Shared View Modifiers
-
-private struct OptionalLocaleModifier: ViewModifier {
-    @Environment(\.locale) private var systemLocale
-    let locale: Locale?
-    func body(content: Content) -> some View {
-        content.environment(\.locale, locale ?? systemLocale)
-    }
-}
-
-public extension View {
-    func optionalLocale(_ locale: Locale?) -> some View {
-        modifier(OptionalLocaleModifier(locale: locale))
+        .sensoryFeedback(.impact(weight: .light), trigger: copyTrigger)
+        .onChange(of: detailResetToken) { _, _ in isCopied = false }
+        .onChange(of: value) { _, _ in isCopied = false }
     }
 }

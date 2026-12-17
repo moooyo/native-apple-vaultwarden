@@ -140,51 +140,6 @@ public enum VaultTokens: Sendable {
     public static var resourceBundle: Bundle { .module }
 }
 
-/// Localization lookup helpers backed by `VaultDesignSystem`'s `Bundle.module`.
-public enum VaultDesignStrings: Sendable {
-    public static let copiedKey = "Copied"
-    public static let copyKey = "Copy"
-    public static let revealSecretKey = "Reveal secret"
-    public static let hideSecretKey = "Hide secret"
-    public static let verificationCodeKey = "Verification code"
-    public static let timeRemainingKey = "Time remaining"
-    public static let undoKey = "Undo"
-    public static let dismissKey = "Dismiss"
-
-    /// Resolves a design-system localization key from `Bundle.module`.
-    public static func localized(
-        _ key: String,
-        locale: Locale? = nil
-    ) -> String {
-        if let locale {
-            var resource = LocalizedStringResource(
-                String.LocalizationValue(key),
-                bundle: .atURL(Bundle.module.bundleURL)
-            )
-            resource.locale = locale
-            return String(localized: resource)
-        }
-        return String(localized: String.LocalizationValue(key), bundle: .module)
-    }
-
-    /// Resolves a formatted countdown accessibility value from `Bundle.module`.
-    public static func secondsRemaining(
-        _ seconds: Int,
-        locale: Locale? = nil
-    ) -> String {
-        let clamped = max(0, seconds)
-        if let locale {
-            var resource = LocalizedStringResource(
-                "\(clamped) seconds remaining",
-                bundle: .atURL(Bundle.module.bundleURL)
-            )
-            resource.locale = locale
-            return String(localized: resource)
-        }
-        return String(localized: "\(clamped) seconds remaining", bundle: .module)
-    }
-}
-
 /// Brand mark image helper loading `"OpenVaultMark"` from `Bundle.module`.
 public struct OpenVaultMark: View {
     nonisolated public static let assetName = "OpenVaultMark"

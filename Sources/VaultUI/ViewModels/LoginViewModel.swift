@@ -3,22 +3,17 @@ import Observation
 import VaultBase
 import VaultCore
 
-/// Lean sign-in + 2FA form state backed directly by `VaultStore` and `VaultEngine`.
-/// Uses the single unified `HomelabNetworkValidation` and clears passwords on backgrounding.
+/// Lean single-server Vaultwarden sign-in + 2FA form state backed by `VaultStore`.
 @MainActor
 @Observable
 public final class LoginViewModel {
-    private static let recentServersKey = "openvault.login.recentServers"
-    private static let maxRecentServers = 8
+    private static let lastServerURLKey = "openvault.login.lastServerURL"
 
     public var serverURL: String
     public var email: String = ""
     public var password: String = ""
-    public var customIdentityURL: String = ""
-    public var customAPIURL: String = ""
     public var customHeadersText: String = ""
 
-    public private(set) var recentServers: [String]
     public private(set) var twoFactorChallenge: TwoFactorChallenge?
     public var twoFactorProvider: TwoFactorProvider?
     public var twoFactorCode: String = ""
@@ -40,18 +35,13 @@ public final class LoginViewModel {
     @ObservationIgnored private var pendingCustomHeaders: [String: String] = [:]
 
     public var hasHomelabOverrides: Bool {
-        !customIdentityURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || !customAPIURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || !customHeadersText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || !pendingCustomHeaders.isEmpty
+        !customHeadersText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingCustomHeaders.isEmpty
     }
 
     public var canSubmit: Bool {
         guard !isSubmitting else { return false }
         guard !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              !serverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return false
-        }
+              !serverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         if twoFactorChallenge != nil {
             let hasPassword = !password.isEmpty || hasPendingTwoFactorPassword
             guard hasPassword, let provider = twoFactorProvider else { return false }
@@ -69,11 +59,8 @@ public final class LoginViewModel {
     }
 
     public var activeWebAuthnChallenge: WebAuthnTwoFactorChallenge? {
-        guard isWebAuthnTwoFactorActive, let details = twoFactorChallenge?.details else { return nil }
-        return WebAuthnTwoFactorChallenge(
-            fromTwoFactorDetails: details,
-            fallbackServerURL: serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        )
+        guard isWebAuthnTwoFactorActive else { return nil }
+        return twoFactorChallenge?.webAuthnChallenge
     }
 
     public init(
@@ -83,14 +70,9 @@ public final class LoginViewModel {
     ) {
         self.store = store
         self.preferences = preferences
-        let stored = preferences.stringArray(forKey: Self.recentServersKey) ?? []
-        self.recentServers = stored
-        self.serverURL = initialServerURL.isEmpty ? (stored.first ?? "") : initialServerURL
-        self.customIdentityURL = preferences.string(forKey: OpenVaultConstants.Preference.customIdentityURL) ?? ""
-        self.customAPIURL = preferences.string(forKey: OpenVaultConstants.Preference.customAPIURL) ?? ""
+        self.serverURL = initialServerURL.isEmpty ? (preferences.string(forKey: Self.lastServerURLKey) ?? "") : initialServerURL
     }
 
-    /// Wipes plaintext master password & headers from memory on backgrounding / teardown.
     public func clearSecretsOnBackground() {
         password = ""
         pendingTwoFactorPassword = nil
@@ -130,16 +112,10 @@ public final class LoginViewModel {
         let is2FA = twoFactorChallenge != nil
         let capturedPassword = !password.isEmpty ? password : (is2FA ? (pendingTwoFactorPassword ?? "") : "")
 
-        guard HomelabNetworkValidation.isValidOptionalEndpointURL(customIdentityURL),
-              HomelabNetworkValidation.isValidOptionalEndpointURL(customAPIURL) else {
-            errorMessage = HomelabNetworkValidationError.invalidEndpointURL.localizedDescription
-            return nil
-        }
-
         let headers: [String: String]
         do {
             if !customHeadersText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                headers = try HomelabNetworkValidation.validateCustomHeadersText(customHeadersText)
+                headers = try parseCustomHeadersText(customHeadersText)
             } else if is2FA {
                 headers = pendingCustomHeaders
             } else {
@@ -165,9 +141,6 @@ public final class LoginViewModel {
             twoFactorRequest = TwoFactorLoginRequest(provider: provider, token: code, remember: rememberTwoFactor)
         }
 
-        let trimmedIdentity = customIdentityURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedAPI = customAPIURL.trimmingCharacters(in: .whitespacesAndNewlines)
-
         isSubmitting = true
         defer { isSubmitting = false }
 
@@ -176,15 +149,10 @@ public final class LoginViewModel {
                 serverURL: trimmedServer,
                 email: trimmedEmail,
                 password: capturedPassword,
-                identityURL: trimmedIdentity.isEmpty ? nil : trimmedIdentity,
-                apiURL: trimmedAPI.isEmpty ? nil : trimmedAPI,
                 customHeaders: headers,
                 twoFactor: twoFactorRequest
             )
-            recordRecentServer(trimmedServer)
-            preferences.set(trimmedIdentity.isEmpty ? nil : trimmedIdentity, forKey: OpenVaultConstants.Preference.customIdentityURL)
-            preferences.set(trimmedAPI.isEmpty ? nil : trimmedAPI, forKey: OpenVaultConstants.Preference.customAPIURL)
-
+            preferences.set(trimmedServer, forKey: Self.lastServerURLKey)
             pendingTwoFactorPassword = nil
             pendingCustomHeaders = [:]
             twoFactorChallenge = nil
@@ -210,7 +178,7 @@ public final class LoginViewModel {
                 pendingTwoFactorPassword = nil
                 pendingCustomHeaders = [:]
             }
-            errorMessage = VaultFeedbackFormatter.message(for: error)
+            errorMessage = VaultCoreError.map(error).localizedDescription
             return nil
         }
     }
@@ -227,19 +195,17 @@ public final class LoginViewModel {
         errorMessage = nil
         emailCodeSentMessage = nil
 
-        let headers = (try? HomelabNetworkValidation.validateCustomHeadersText(customHeadersText)) ?? pendingCustomHeaders
+        let headers = (try? parseCustomHeadersText(customHeadersText)) ?? pendingCustomHeaders
         do {
             try await store.engine.sendTwoFactorEmail(
                 serverURL: trimmedServer,
                 email: trimmedEmail,
                 password: pw,
-                identityURL: customIdentityURL.isEmpty ? nil : customIdentityURL,
-                apiURL: customAPIURL.isEmpty ? nil : customAPIURL,
                 customHeaders: headers
             )
-            emailCodeSentMessage = String(localized: "Verification code sent to your email.")
+            emailCodeSentMessage = String(localized: "Verification code sent to your email.", bundle: .module)
         } catch {
-            errorMessage = VaultFeedbackFormatter.message(for: error)
+            errorMessage = VaultCoreError.map(error).localizedDescription
         }
     }
 
@@ -254,27 +220,17 @@ public final class LoginViewModel {
         errorMessage = nil
         passwordHintMessage = nil
 
-        let headers = (try? HomelabNetworkValidation.validateCustomHeadersText(customHeadersText)) ?? pendingCustomHeaders
+        let headers = (try? parseCustomHeadersText(customHeadersText)) ?? pendingCustomHeaders
         do {
             try await store.engine.requestPasswordHint(
                 serverURL: trimmedServer,
                 email: trimmedEmail,
-                identityURL: customIdentityURL.isEmpty ? nil : customIdentityURL,
-                apiURL: customAPIURL.isEmpty ? nil : customAPIURL,
                 customHeaders: headers
             )
-            passwordHintMessage = String(localized: "If a hint exists for this account, it has been emailed.")
+            passwordHintMessage = String(localized: "If a hint exists for this account, it has been emailed.", bundle: .module)
         } catch {
-            errorMessage = VaultFeedbackFormatter.message(for: error)
+            errorMessage = VaultCoreError.map(error).localizedDescription
         }
-    }
-
-    private func recordRecentServer(_ server: String) {
-        var next = recentServers.filter { $0.caseInsensitiveCompare(server) != .orderedSame }
-        next.insert(server, at: 0)
-        if next.count > Self.maxRecentServers { next = Array(next.prefix(Self.maxRecentServers)) }
-        recentServers = next
-        preferences.set(next, forKey: Self.recentServersKey)
     }
 
     private static func preferredProvider(from providers: [TwoFactorProvider]) -> TwoFactorProvider? {

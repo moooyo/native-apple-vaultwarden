@@ -8,10 +8,7 @@ import VaultUI
 struct IOSFolderDetailView: View {
     let store: VaultStore
     let folderID: String
-    let onCopyPassword: (VaultItemIndex) -> Void
     let onNewItemInFolder: () -> Void
-    let onRenameFolder: (FolderSummary) -> Void
-    let onDeleteFolder: (FolderSummary) -> Void
 
     @State private var trashHapticTrigger = 0
 
@@ -45,7 +42,7 @@ struct IOSFolderDetailView: View {
                     }
                     .iosVaultRowActions(
                         item: item,
-                        onCopyPassword: { onCopyPassword(item) },
+                        onCopyPassword: { store.copyPassword(for: item) },
                         onTrash: {
                             trashHapticTrigger &+= 1
                             store.softDelete(item: item)
@@ -61,13 +58,13 @@ struct IOSFolderDetailView: View {
         .listStyle(.insetGrouped)
         .navigationTitle(folder.map { Text(verbatim: $0.name) } ?? Text("Folder"))
         .navigationBarTitleDisplayMode(.large)
-        .vaultHaptic(.mediumImpact, trigger: trashHapticTrigger)
+        .sensoryFeedback(.impact(weight: .medium), trigger: trashHapticTrigger)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 if let folder {
                     Menu {
-                        Button { onRenameFolder(folder) } label: { Label("Rename Folder", systemImage: "pencil") }
-                        Button(role: .destructive) { onDeleteFolder(folder) } label: { Label("Delete Folder", systemImage: "trash") }
+                        Button { store.beginRenameFolder(folder) } label: { Label("Rename Folder", systemImage: "pencil") }
+                        Button(role: .destructive) { store.beginDeleteFolder(folder) } label: { Label("Delete Folder", systemImage: "trash") }
                     } label: { Image(systemName: "ellipsis") }
                     .accessibilityLabel("Folder Actions")
                 }
@@ -84,13 +81,9 @@ struct IOSHiddenItemsView: View {
     let store: VaultStore
     let scope: VaultScope
     var includeArchivedSection: Bool = false
-    let clipboardLifetime: TimeInterval?
-    let showUsername: Bool
     let detailReloadToken: Int
     let onPresentEdit: (IOSEditPresentation) -> Void
-    var onSelectCipher: ((String) -> Void)? = nil
 
-    @Environment(\.locale) private var locale
     @State private var warningHapticTrigger = 0
     @State private var trashHapticTrigger = 0
     @State private var successHapticTrigger = 0
@@ -129,11 +122,17 @@ struct IOSHiddenItemsView: View {
         }
         .listStyle(.insetGrouped)
         .navigationTitle(includeArchivedSection ? "Trash & Archive" : (scope == .trashed ? "Trash" : "Archived"))
-        .vaultHaptic(.warning, trigger: warningHapticTrigger)
-        .vaultHaptic(.mediumImpact, trigger: trashHapticTrigger)
-        .vaultHaptic(.success, trigger: successHapticTrigger)
+        .sensoryFeedback(.warning, trigger: warningHapticTrigger)
+        .sensoryFeedback(.impact(weight: .medium), trigger: trashHapticTrigger)
+        .sensoryFeedback(.success, trigger: successHapticTrigger)
         .navigationDestination(for: String.self) { cipherID in
-            hiddenDetailDestination(cipherID: cipherID)
+            ItemDetailScreen(
+                store: store,
+                cipherID: cipherID,
+                reloadToken: detailReloadToken,
+                dismissOnDelete: true,
+                onEdit: { onPresentEdit(.edit($0, repromptPassword: $1)) }
+            )
         }
         .toolbar {
             if (scope == .trashed || includeArchivedSection) && !primaryItems.isEmpty {
@@ -162,61 +161,14 @@ struct IOSHiddenItemsView: View {
         }
     }
 
-    private func hiddenDetailDestination(cipherID: String) -> some View {
-        let targetItem = store.item(for: cipherID)
-        let isTrashedItem = targetItem?.isTrashed == true
-
-        return IOSDismissibleDetailWrapper(dismissTrigger: targetItem == nil ? 1 : 0) { dismiss in
-            IOSItemDetailHost(
-                store: store,
-                cipherID: cipherID,
-                clipboardLifetime: clipboardLifetime,
-                folders: store.folders,
-                reloadToken: detailReloadToken,
-                onEdit: { onPresentEdit(.edit($0, repromptPassword: $1)) },
-                onTrash: {
-                    guard let targetItem else { return }
-                    dismiss()
-                    trashHapticTrigger &+= 1
-                    store.softDelete(item: targetItem)
-                },
-                onArchive: {
-                    dismiss()
-                    if !isTrashedItem {
-                        successHapticTrigger &+= 1
-                        Task { await store.unarchive(id: cipherID) }
-                    }
-                },
-                onToggleFavorite: nil,
-                onRestore: isTrashedItem ? {
-                    dismiss()
-                    successHapticTrigger &+= 1
-                    Task { await store.restore(id: cipherID) }
-                } : nil,
-                onDeletePermanently: isTrashedItem ? {
-                    if let targetItem {
-                        warningHapticTrigger &+= 1
-                        store.activeDialog = .permanentDelete(targetItem)
-                    }
-                } : nil
-            )
-        }
-    }
-
-    @ViewBuilder
     private func hiddenRow(item: VaultItemIndex, isTrashed: Bool) -> some View {
-        let folderNamesByID = Dictionary(uniqueKeysWithValues: store.folders.map { ($0.id, $0.name) })
-        let row = VaultItemRow(
-            summary: item,
-            showUsername: showUsername,
-            subtitleOverride: VaultFeedbackFormatter.hiddenSubtitle(for: item, folderNamesByID: folderNamesByID, locale: locale)
-        )
-        Group {
-            if let onSelectCipher {
-                Button { onSelectCipher(item.id) } label: { row }.tint(.primary)
-            } else {
-                NavigationLink(value: item.id) { row }
-            }
+        let subtitle = item.hiddenSubtitle(folderNamesByID: store.folderNamesByID)
+        return NavigationLink(value: item.id) {
+            VaultItemRow(
+                summary: item,
+                showUsername: store.policy.showUsernamesInList,
+                subtitleOverride: subtitle
+            )
         }
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
             Button {

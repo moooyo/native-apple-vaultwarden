@@ -103,10 +103,34 @@ public struct OpenVaultLockBadgeIcon: View {
     }
 }
 
-// MARK: - OTPRingCountdown
+// MARK: - OTPRingMath & OTPRingCountdown
 
-/// Compact circular OTP countdown ring that turns orange at `<= 5s`
-/// and steps discretely once per second under Reduce Motion.
+public enum OTPRingMath: Sendable {
+    public static let expiringThreshold: TimeInterval = 5
+
+    public static func effectiveSecondsRemaining(_ raw: TimeInterval, reduceMotion: Bool) -> TimeInterval {
+        guard raw.isFinite, raw > 0 else { return 0 }
+        return reduceMotion ? ceil(raw) : raw
+    }
+
+    public static func fraction(secondsRemaining: TimeInterval, period: TimeInterval) -> Double {
+        guard secondsRemaining.isFinite, period.isFinite, period > 0 else { return 0 }
+        return min(max(secondsRemaining / period, 0), 1)
+    }
+
+    public static func isExpiring(secondsRemaining: TimeInterval) -> Bool {
+        secondsRemaining.isFinite && secondsRemaining <= expiringThreshold
+    }
+
+    public static func formattedCode(_ raw: String) -> String {
+        let compact = raw.filter { !$0.isWhitespace }
+        guard compact.count >= 6, compact.allSatisfy(\.isASCII) else { return raw }
+        let mid = compact.count / 2
+        return "\(compact.prefix(mid)) \(compact.dropFirst(mid))"
+    }
+}
+
+/// Compact circular OTP countdown ring that turns orange at `<= 5s`.
 public struct OTPRingCountdown: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var lastFraction: Double?
@@ -188,37 +212,35 @@ public struct VaultToastBanner: View {
     public var body: some View {
         Group {
             if dynamicTypeSize.isAccessibilitySize {
-                GlassScrim(in: RoundedRectangle(cornerRadius: 20, style: .continuous), interactive: true) {
-                    VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
-                        Text(message)
-                            .font(VaultTokens.Typography.subheadline)
-                            .foregroundStyle(.primary)
-                            .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
+                    Text(message)
+                        .font(VaultTokens.Typography.subheadline)
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
 
-                        HStack(spacing: VaultTokens.Spacing.sm) {
-                            undoButton
-                            Spacer(minLength: 0)
-                            dismissButton
-                        }
-                    }
-                    .padding(.horizontal, VaultTokens.Spacing.lg)
-                    .padding(.vertical, VaultTokens.Spacing.sm)
-                }
-            } else {
-                GlassScrim(in: Capsule(), interactive: true) {
-                    HStack(spacing: VaultTokens.Spacing.xs) {
-                        Text(message)
-                            .font(VaultTokens.Typography.subheadline)
-                            .foregroundStyle(.primary)
-                            .lineLimit(2)
-                            .padding(.leading, VaultTokens.Spacing.lg)
-                            .padding(.vertical, VaultTokens.Spacing.sm + 2)
-
+                    HStack(spacing: VaultTokens.Spacing.sm) {
                         undoButton
+                        Spacer(minLength: 0)
                         dismissButton
                     }
-                    .padding(.trailing, VaultTokens.Spacing.xs)
                 }
+                .padding(.horizontal, VaultTokens.Spacing.lg)
+                .padding(.vertical, VaultTokens.Spacing.sm)
+                .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            } else {
+                HStack(spacing: VaultTokens.Spacing.xs) {
+                    Text(message)
+                        .font(VaultTokens.Typography.subheadline)
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .padding(.leading, VaultTokens.Spacing.lg)
+                        .padding(.vertical, VaultTokens.Spacing.sm + 2)
+
+                    undoButton
+                    dismissButton
+                }
+                .padding(.trailing, VaultTokens.Spacing.xs)
+                .glassEffect(.regular.interactive(), in: Capsule())
             }
         }
         .onAppear { VaultAccessibility.announce(message) }
@@ -435,130 +457,5 @@ public struct AccountInitialsAvatar: View {
             }
         }
         .accessibilityHidden(true)
-    }
-}
-
-// MARK: - LargeTypePasswordPopover & FadingLongSecretText
-
-/// Large-type character-grouped password inspector for long secrets.
-public struct LargeTypePasswordPopover: View {
-    public let secret: String
-
-    public init(secret: String) {
-        self.secret = secret
-    }
-
-    private struct IndexedCharacter: Identifiable {
-        let id: Int
-        let character: Character
-    }
-
-    private var groups: [[IndexedCharacter]] {
-        let indexed = secret.enumerated().map { IndexedCharacter(id: $0.offset + 1, character: $0.element) }
-        return stride(from: 0, to: indexed.count, by: 4).map {
-            Array(indexed[$0..<min($0 + 4, indexed.count)])
-        }
-    }
-
-    nonisolated private static let maxGroupedCharacters = 128
-
-    public var body: some View {
-        Group {
-            if secret.count > Self.maxGroupedCharacters || secret.contains("\n") {
-                ScrollView {
-                    Text(secret)
-                        .font(.system(size: 13, weight: .medium, design: .monospaced))
-                        .foregroundStyle(.primary)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .frame(width: 420, height: 220)
-            } else {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 94), spacing: 12, alignment: .leading)], alignment: .leading, spacing: 10) {
-                    ForEach(Array(groups.enumerated()), id: \.offset) { _, group in
-                        HStack(spacing: 2) {
-                            ForEach(group) { cell in
-                                VStack(spacing: 1) {
-                                    Text(String(cell.character))
-                                        .font(.system(size: 20, weight: .semibold, design: .monospaced))
-                                        .foregroundStyle(color(for: cell.character))
-                                    Text("\(cell.id)")
-                                        .font(.system(size: 10))
-                                        .monospacedDigit()
-                                        .foregroundStyle(.secondary)
-                                }
-                                .frame(width: 22)
-                                .accessibilityElement(children: .ignore)
-                                .accessibilityLabel(
-                                    Text("Position \(cell.id): \(String(cell.character))", bundle: .module)
-                                )
-                            }
-                        }
-                    }
-                }
-                .frame(maxWidth: 440, alignment: .leading)
-            }
-        }
-        .environment(\.layoutDirection, .leftToRight)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .privacySensitive()
-        #if os(macOS)
-        .macScreenCaptureProtected()
-        #endif
-    }
-
-    private func color(for character: Character) -> Color {
-        switch ColoredSecretText.classify(character) {
-        case .digit: VaultTokens.Colors.secretDigit
-        case .symbol: VaultTokens.Colors.secretSymbol
-        case .letter: VaultTokens.Colors.secretLetter
-        }
-    }
-}
-
-/// Single-line secret preview with native SwiftUI truncation.
-public struct FadingLongSecretText: View {
-    public let secret: String
-    public let font: Font
-    public let isRevealed: Bool
-    public let onTruncationChanged: ((Bool) -> Void)?
-
-    public init(
-        _ secret: String,
-        font: Font = VaultTokens.Typography.monospacedSecret,
-        isRevealed: Bool = true,
-        onTruncationChanged: ((Bool) -> Void)? = nil
-    ) {
-        self.secret = secret
-        self.font = font
-        self.isRevealed = isRevealed
-        self.onTruncationChanged = onTruncationChanged
-    }
-
-    private var singleLinePreview: String {
-        let bounded = secret.count > 160 ? String(secret.prefix(160)) : secret
-        return bounded
-            .replacingOccurrences(of: "\r\n", with: " ")
-            .replacingOccurrences(of: "\n", with: " ")
-            .replacingOccurrences(of: "\r", with: " ")
-    }
-
-    public var body: some View {
-        ColoredSecretText(
-            singleLinePreview,
-            font: font,
-            isRevealed: isRevealed,
-            lineLimit: 1
-        )
-        .truncationMode(.tail)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .environment(\.layoutDirection, .leftToRight)
-        .onAppear {
-            onTruncationChanged?(secret.count > 24 || secret.contains("\n"))
-        }
-        .onChange(of: secret) { _, newValue in
-            onTruncationChanged?(newValue.count > 24 || newValue.contains("\n"))
-        }
     }
 }

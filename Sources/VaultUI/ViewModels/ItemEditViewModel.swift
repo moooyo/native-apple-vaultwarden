@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import SwiftUI
 import VaultBase
 import VaultCore
 
@@ -98,53 +99,21 @@ public final class ItemEditViewModel {
         get { draft.reprompt != 0 }
         set { draft.reprompt = newValue ? 1 : 0 }
     }
-    private func loginText(_ kp: WritableKeyPath<PlaintextLogin, String?>) -> String { draft.login?[keyPath: kp] ?? "" }
-    private func setLoginText(_ kp: WritableKeyPath<PlaintextLogin, String?>, _ v: String) {
-        var l = draft.login ?? PlaintextLogin(); l[keyPath: kp] = v; draft.login = l
-    }
-    private func cardText(_ kp: WritableKeyPath<PlaintextCard, String?>) -> String { draft.card?[keyPath: kp] ?? "" }
-    private func setCardText(_ kp: WritableKeyPath<PlaintextCard, String?>, _ v: String) {
-        var c = draft.card ?? PlaintextCard(); c[keyPath: kp] = v; draft.card = c
-    }
-    private func identityText(_ kp: WritableKeyPath<PlaintextIdentity, String?>) -> String { draft.identity?[keyPath: kp] ?? "" }
-    private func setIdentityText(_ kp: WritableKeyPath<PlaintextIdentity, String?>, _ v: String) {
-        var i = draft.identity ?? PlaintextIdentity(); i[keyPath: kp] = v; draft.identity = i
-    }
-    private func sshText(_ kp: WritableKeyPath<PlaintextSshKey, String?>) -> String { draft.sshKey?[keyPath: kp] ?? "" }
-    private func setSSHText(_ kp: WritableKeyPath<PlaintextSshKey, String?>, _ v: String) {
-        var s = draft.sshKey ?? PlaintextSshKey(); s[keyPath: kp] = v; draft.sshKey = s
-    }
 
-    public var loginUsername: String { get { loginText(\.username) } set { setLoginText(\.username, newValue) } }
-    public var loginPassword: String { get { loginText(\.password) } set { setLoginText(\.password, newValue) } }
-    public var loginTOTP: String { get { loginText(\.totp) } set { setLoginText(\.totp, newValue) } }
-    public var cardholderName: String { get { cardText(\.cardholderName) } set { setCardText(\.cardholderName, newValue) } }
-    public var cardBrand: String { get { cardText(\.brand) } set { setCardText(\.brand, newValue) } }
-    public var cardNumber: String { get { cardText(\.number) } set { setCardText(\.number, newValue) } }
-    public var cardExpMonth: String { get { cardText(\.expMonth) } set { setCardText(\.expMonth, newValue) } }
-    public var cardExpYear: String { get { cardText(\.expYear) } set { setCardText(\.expYear, newValue) } }
-    public var cardCode: String { get { cardText(\.code) } set { setCardText(\.code, newValue) } }
-    public var identityTitle: String { get { identityText(\.title) } set { setIdentityText(\.title, newValue) } }
-    public var identityFirstName: String { get { identityText(\.firstName) } set { setIdentityText(\.firstName, newValue) } }
-    public var identityMiddleName: String { get { identityText(\.middleName) } set { setIdentityText(\.middleName, newValue) } }
-    public var identityLastName: String { get { identityText(\.lastName) } set { setIdentityText(\.lastName, newValue) } }
-    public var identityUsername: String { get { identityText(\.username) } set { setIdentityText(\.username, newValue) } }
-    public var identityCompany: String { get { identityText(\.company) } set { setIdentityText(\.company, newValue) } }
-    public var identitySSN: String { get { identityText(\.ssn) } set { setIdentityText(\.ssn, newValue) } }
-    public var identityPassportNumber: String { get { identityText(\.passportNumber) } set { setIdentityText(\.passportNumber, newValue) } }
-    public var identityLicenseNumber: String { get { identityText(\.licenseNumber) } set { setIdentityText(\.licenseNumber, newValue) } }
-    public var identityEmail: String { get { identityText(\.email) } set { setIdentityText(\.email, newValue) } }
-    public var identityPhone: String { get { identityText(\.phone) } set { setIdentityText(\.phone, newValue) } }
-    public var identityAddress1: String { get { identityText(\.address1) } set { setIdentityText(\.address1, newValue) } }
-    public var identityAddress2: String { get { identityText(\.address2) } set { setIdentityText(\.address2, newValue) } }
-    public var identityAddress3: String { get { identityText(\.address3) } set { setIdentityText(\.address3, newValue) } }
-    public var identityCity: String { get { identityText(\.city) } set { setIdentityText(\.city, newValue) } }
-    public var identityState: String { get { identityText(\.state) } set { setIdentityText(\.state, newValue) } }
-    public var identityPostalCode: String { get { identityText(\.postalCode) } set { setIdentityText(\.postalCode, newValue) } }
-    public var identityCountry: String { get { identityText(\.country) } set { setIdentityText(\.country, newValue) } }
-    public var sshPrivateKey: String { get { sshText(\.privateKey) } set { setSSHText(\.privateKey, newValue) } }
-    public var sshPublicKey: String { get { sshText(\.publicKey) } set { setSSHText(\.publicKey, newValue) } }
-    public var sshKeyFingerprint: String { get { sshText(\.keyFingerprint) } set { setSSHText(\.keyFingerprint, newValue) } }
+    public func textBinding<Sub>(
+        _ sub: WritableKeyPath<PlaintextCipher, Sub?>,
+        default defaultSub: @autoclosure @escaping () -> Sub,
+        _ field: WritableKeyPath<Sub, String?>
+    ) -> Binding<String> {
+        Binding(
+            get: { self.draft[keyPath: sub]?[keyPath: field] ?? "" },
+            set: { newValue in
+                var current = self.draft[keyPath: sub] ?? defaultSub()
+                current[keyPath: field] = newValue
+                self.draft[keyPath: sub] = current
+            }
+        )
+    }
 
     public private(set) var isSaving: Bool = false
     public var errorMessage: String?
@@ -154,16 +123,8 @@ public final class ItemEditViewModel {
     @ObservationIgnored
     private var repromptPassword: String?
 
-    public var requiresRepromptForSave: Bool {
-        isEditing && initialSnapshot.reprompt != 0 && repromptPassword == nil
-    }
-
     public var hasUnsavedChanges: Bool {
         materializedCipher() != initialSnapshot
-    }
-
-    public var loginPasswordStrength: PasswordStrengthLevel {
-        PasswordGenerator.strengthLevel(for: draft.login?.password ?? "")
     }
 
     public var validationError: ValidationError? {
@@ -187,10 +148,6 @@ public final class ItemEditViewModel {
             }
         }
         return nil
-    }
-
-    public var isValid: Bool {
-        validationError == nil
     }
 
     public init(

@@ -6,63 +6,38 @@ public enum SymmetricCrypto {
     /// Encrypts `plaintext` with AES-256-CBC (PKCS#7) and authenticates `(iv || ciphertext)`
     /// with HMAC-SHA256 (`EncryptionType.aesCbc256_HmacSha256_B64`, type `2`).
     public static func encrypt(_ plaintext: Data, using key: SymmetricCryptoKey) throws -> EncString {
-        try plaintext.withUnsafeBytes { rawPlaintext in
-            try encryptBytes(rawPlaintext, using: key)
-        }
-    }
-
-    /// Encrypts a byte `Span` directly without allocating an intermediate `Data` copy.
-    public static func encrypt(_ plaintext: Span<UInt8>, using key: SymmetricCryptoKey) throws -> EncString {
-        try plaintext.withUnsafeBytes { rawPlaintext in
-            try encryptBytes(rawPlaintext, using: key)
-        }
+        try plaintext.withUnsafeBytes { try encryptBytes($0, using: key) }
     }
 
     /// Encrypts a UTF-8 string using AES-256-CBC + HMAC-SHA256 (type `2`).
     public static func encrypt(_ plaintext: String, using key: SymmetricCryptoKey) throws -> EncString {
-        if let encrypted = try plaintext.utf8.withContiguousStorageIfAvailable({ buf in
-            try encryptBytes(UnsafeRawBufferPointer(buf), using: key)
-        }) {
-            return encrypted
-        }
-        var copy = plaintext
-        return try copy.withUTF8 { buf in
-            try encryptBytes(UnsafeRawBufferPointer(buf), using: key)
-        }
+        var copy = Data(plaintext.utf8)
+        defer { copy.withUnsafeMutableBytes(SecureBytes.erase) }
+        return try encrypt(copy, using: key)
     }
 
     private static func encryptBytes(
         _ plaintext: UnsafeRawBufferPointer,
         using key: SymmetricCryptoKey
     ) throws -> EncString {
-        var ivInline = InlineArray<16, UInt8>(repeating: 0)
-        var ivMutableSpan = ivInline.mutableSpan
-        try SecureRandom.fill(&ivMutableSpan)
-
-        // Hold the key mutex only long enough to copy the 64-byte combined key onto
-        // the stack, then release it immediately so AES-CBC and HMAC-SHA256 run lock-free.
-        var keyCopy = InlineArray<64, UInt8>(repeating: 0)
-        defer {
-            var keySpan = keyCopy.mutableSpan
-            SecureBytes.erase(&keySpan)
-        }
+        let iv = try SecureRandom.bytes(kCCBlockSizeAES128)
+        var keyCopy = Data(count: 64)
+        defer { keyCopy.withUnsafeMutableBytes(SecureBytes.erase) }
         try copyLiveCombinedKey(key, into: &keyCopy)
 
-        let (ciphertext, mac) = try keyCopy.span.withUnsafeBytes { bytes -> (Data, Data) in
+        let (ciphertext, mac) = try keyCopy.withUnsafeBytes { bytes -> (Data, Data) in
             let encBytes = UnsafeRawBufferPointer(rebasing: bytes[..<32])
             let macBytes = UnsafeRawBufferPointer(rebasing: bytes[32...])
-            let ciphertext = try ivInline.span.withUnsafeBytes { ivBuf in
+            let ciphertext = try iv.withUnsafeBytes { ivBuf in
                 try aesCBC(.encrypt, data: plaintext, key: encBytes, iv: ivBuf)
             }
             var hmac = HMAC<SHA256>(key: SymmetricKey(data: macBytes))
-            ivInline.span.withUnsafeBytes { hmac.update(data: $0) }
+            hmac.update(data: iv)
             hmac.update(data: ciphertext)
-            let digest = hmac.finalize()
-            let mac = digest.withUnsafeBytes { Data($0) }
+            let mac = hmac.finalize().withUnsafeBytes { Data($0) }
             return (ciphertext, mac)
         }
 
-        let iv = ivInline.span.withUnsafeBytes { Data($0) }
         return EncString(
             type: .aesCbc256_HmacSha256_B64,
             iv: iv,
@@ -81,16 +56,11 @@ public enum SymmetricCrypto {
             throw CryptoError.invalidEncString
         }
 
-        // Hold the key mutex only long enough to copy the 64-byte combined key onto
-        // the stack, then release it immediately so HMAC-SHA256 and AES-CBC run lock-free.
-        var keyCopy = InlineArray<64, UInt8>(repeating: 0)
-        defer {
-            var keySpan = keyCopy.mutableSpan
-            SecureBytes.erase(&keySpan)
-        }
+        var keyCopy = Data(count: 64)
+        defer { keyCopy.withUnsafeMutableBytes(SecureBytes.erase) }
         try copyLiveCombinedKey(key, into: &keyCopy)
 
-        return try keyCopy.span.withUnsafeBytes { bytes in
+        return try keyCopy.withUnsafeBytes { bytes in
             let encBytes = UnsafeRawBufferPointer(rebasing: bytes[..<32])
             let macBytes = UnsafeRawBufferPointer(rebasing: bytes[32...])
 
@@ -104,9 +74,7 @@ public enum SymmetricCrypto {
                     SecureBytes.constantTimeEqual(providedRaw, computedRaw)
                 }
             }
-            guard isValid else {
-                throw CryptoError.macMismatch
-            }
+            guard isValid else { throw CryptoError.macMismatch }
 
             return try encString.ciphertext.withUnsafeBytes { ctBuf in
                 try iv.withUnsafeBytes { ivBuf in
@@ -118,20 +86,15 @@ public enum SymmetricCrypto {
 
     private static func copyLiveCombinedKey(
         _ key: SymmetricCryptoKey,
-        into destination: inout InlineArray<64, UInt8>
+        into destination: inout Data
     ) throws {
-        try key.withLiveCombinedSpan { bytes in
-            guard bytes.count == 64 else {
-                throw CryptoError.invalidKeyLength
-            }
-            for i in 0..<64 {
-                destination[i] = bytes[unchecked: i]
-            }
+        try key.withLiveCombinedBytes { bytes in
+            guard bytes.count == 64 else { throw CryptoError.invalidKeyLength }
+            destination.withUnsafeMutableBytes { $0.copyMemory(from: bytes) }
         }
     }
 
-    /// Decrypts a type `2` `EncString` into an erasable `SecretBox` and wipes the
-    /// intermediate plaintext buffer immediately.
+    /// Decrypts a type `2` `EncString` into an erasable `SecretBox`.
     public static func decryptToSecretBox(_ encString: EncString, using key: SymmetricCryptoKey) throws -> SecretBox {
         var data = try decrypt(encString, using: key)
         defer { data.withUnsafeMutableBytes(SecureBytes.erase) }
@@ -148,10 +111,7 @@ public enum SymmetricCrypto {
         return string
     }
 
-    private enum Operation {
-        case encrypt
-        case decrypt
-    }
+    private enum Operation { case encrypt, decrypt }
 
     private static func aesCBC(
         _ op: Operation,
@@ -189,16 +149,13 @@ public enum SymmetricCrypto {
         }
 
         guard status == kCCSuccess else {
-            if op == .decrypt {
-                out.withUnsafeMutableBytes(SecureBytes.erase)
-            }
+            if op == .decrypt { out.withUnsafeMutableBytes(SecureBytes.erase) }
             throw (op == .encrypt) ? CryptoError.encryptionFailed : CryptoError.decryptionFailed
         }
 
         if op == .decrypt && moved < outCapacity {
             out.withUnsafeMutableBytes { outPtr in
-                let trailing = UnsafeMutableRawBufferPointer(rebasing: outPtr[moved..<outCapacity])
-                SecureBytes.erase(trailing)
+                SecureBytes.erase(UnsafeMutableRawBufferPointer(rebasing: outPtr[moved..<outCapacity]))
             }
         }
 

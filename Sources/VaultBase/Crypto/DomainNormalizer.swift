@@ -240,42 +240,6 @@ public enum DomainNormalizer {
     }
 
     static func isIPAddress(_ host: String) -> Bool {
-        guard !host.isEmpty,
-              !host.utf8.contains(0),
-              !host.contains(where: \.isWhitespace) else {
-            return false
-        }
-
-        let isIPv4OrIPv6 = host.withCString { cString -> Bool in
-            var addr4 = in_addr()
-            if inet_pton(AF_INET, cString, &addr4) == 1 {
-                return true
-            }
-            var addr6 = in6_addr()
-            if inet_pton(AF_INET6, cString, &addr6) == 1 {
-                return true
-            }
-            // Also detect legacy BSD/POSIX IPv4 forms (octal `0177.0.0.1`,
-            // hex `0x7f000001`, integer `2130706433`, shorthand `127.1`).
-            if inet_aton(cString, &addr4) != 0 {
-                return true
-            }
-            return false
-        }
-        if isIPv4OrIPv6 {
-            return true
-        }
-
-        // Handle IPv6 literals with a zone identifier (e.g. `fe80::1%en0`).
-        if let percentIndex = host.firstIndex(of: "%") {
-            let base = String(host[..<percentIndex])
-            if !base.isEmpty {
-                return base.withCString { cString in
-                    var addr6 = in6_addr()
-                    return inet_pton(AF_INET6, cString, &addr6) == 1
-                }
-            }
-        }
-        return false
+        canonicalizeIPAddress(host) != nil
     }
 }

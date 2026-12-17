@@ -31,13 +31,6 @@ public struct SymmetricCryptoKey: Sendable, Equatable {
         storage = combined.isolatedCopy()
     }
 
-    public init(combined: Span<UInt8>) throws {
-        guard combined.count == 64 else {
-            throw CryptoError.invalidKeyLength
-        }
-        storage = SecretBox(copying: combined)
-    }
-
     fileprivate init(encryptionKey: SymmetricKey, authenticationKey: SymmetricKey) {
         precondition(encryptionKey.bitCount == 256 && authenticationKey.bitCount == 256)
         storage = SecretBox(count: 64)
@@ -56,11 +49,7 @@ public struct SymmetricCryptoKey: Sendable, Equatable {
     }
 
     public static func random() throws -> SymmetricCryptoKey {
-        let buffer = SecretBox(count: 64)
-        try buffer.withMutableSpan { span in
-            try SecureRandom.fill(&span)
-        }
-        return SymmetricCryptoKey(storage: buffer)
+        SymmetricCryptoKey(storage: try SecureRandom.secretBox(64))
     }
 
     package func isZeroizedForTesting() -> Bool {
@@ -69,48 +58,10 @@ public struct SymmetricCryptoKey: Sendable, Equatable {
         }
     }
 
-    public func withLiveEncryptionBytes<R: ~Copyable>(
-        _ body: (UnsafeRawBufferPointer) throws -> R
-    ) throws -> R {
-        try storage.withLiveBytes { bytes in
-            try body(UnsafeRawBufferPointer(rebasing: bytes[..<32]))
-        }
-    }
-
-    public func withLiveAuthenticationBytes<R: ~Copyable>(
-        _ body: (UnsafeRawBufferPointer) throws -> R
-    ) throws -> R {
-        try storage.withLiveBytes { bytes in
-            try body(UnsafeRawBufferPointer(rebasing: bytes[32...]))
-        }
-    }
-
     public func withLiveCombinedBytes<R: ~Copyable>(
         _ body: (UnsafeRawBufferPointer) throws -> R
     ) throws -> R {
         try storage.withLiveBytes(body)
-    }
-
-    public func withLiveCombinedSpan<R: ~Copyable>(
-        _ body: (Span<UInt8>) throws -> R
-    ) throws -> R {
-        try storage.withLiveSpan(body)
-    }
-
-    public func withLiveEncryptionSpan<R: ~Copyable>(
-        _ body: (Span<UInt8>) throws -> R
-    ) throws -> R {
-        try storage.withLiveSpan { bytes in
-            try body(bytes.extracting(0..<32))
-        }
-    }
-
-    public func withLiveAuthenticationSpan<R: ~Copyable>(
-        _ body: (Span<UInt8>) throws -> R
-    ) throws -> R {
-        try storage.withLiveSpan { bytes in
-            try body(bytes.extracting(32..<64))
-        }
     }
 
     public func isolatedCopy() -> SymmetricCryptoKey {
@@ -123,23 +74,6 @@ public struct SymmetricCryptoKey: Sendable, Equatable {
 
     public func erase() {
         storage.erase()
-    }
-
-    public func deriveScopedKey(info: String) throws -> SymmetricCryptoKey {
-        try withLiveCombinedBytes { bytes in
-            let derived = HKDF<SHA256>.deriveKey(
-                inputKeyMaterial: SymmetricKey(data: bytes),
-                info: Data(info.utf8),
-                outputByteCount: 64
-            )
-            let buffer = SecretBox(count: 64)
-            derived.withUnsafeBytes { source in
-                buffer.withUnsafeMutableBytes { destination in
-                    destination.copyMemory(from: source)
-                }
-            }
-            return SymmetricCryptoKey(storage: buffer)
-        }
     }
 
     public static func == (lhs: SymmetricCryptoKey, rhs: SymmetricCryptoKey) -> Bool {

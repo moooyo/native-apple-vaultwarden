@@ -2,10 +2,9 @@ import Foundation
 import Testing
 import VaultBase
 import VaultCore
-import VaultTestSupport
 
-@Suite("VaultEngine V9 (Serialized Barrier, Pre-Sync Revision, TOTP Reprompt, Atomic Download, Headless Drain)")
-struct VaultEngineV9Tests {
+@Suite("VaultEngine (Serialized Barrier, TOTP Reprompt, Atomic Attachment Download)")
+struct VaultEngineTests {
     final class EngineMockURLProtocol: URLProtocol, @unchecked Sendable {
         static let lock = NSLock()
         nonisolated(unsafe) static var handlers: [String: @Sendable (URLRequest, Data) -> (Int, Data)] = [:]
@@ -43,7 +42,7 @@ struct VaultEngineV9Tests {
     }
 
     private func makeEngine(host: String) throws -> (URL, VaultEngine, SymmetricCryptoKey, String) {
-        let dir = try TempTestDirectory.make(prefix: "ov9-engine")
+        let dir = try TempTestDirectory.make(prefix: "ov10-engine")
         let db = VaultDatabase(directoryURL: dir)
         let kc = KeychainStore(
             configuration: .dataProtection(accessGroup: "test.shared", service: "test"),
@@ -66,7 +65,7 @@ struct VaultEngineV9Tests {
         let stretched = try KeyStretch.stretchMasterKey(mk)
         defer { stretched.erase() }
         let userKey = try SymmetricCryptoKey.random()
-        let protected = try userKey.withLiveCombinedSpan { try SymmetricCrypto.encrypt($0, using: stretched) }
+        let protected = try userKey.withLiveCombinedBytes { try SymmetricCrypto.encrypt(Data($0), using: stretched) }
         return (dir, engine, userKey, protected.stringValue)
     }
 
@@ -102,14 +101,9 @@ struct VaultEngineV9Tests {
         let r2 = try VaultCrypto.encryptCipher(protectedDraft, using: userKey)
         let c1 = CipherResponse(id: "c-normal", type: .login, name: r1.name, reprompt: 0, login: r1.login, revisionDate: Date())
         let c2 = CipherResponse(id: "c-reprompt", type: .login, name: r2.name, reprompt: 1, login: r2.login, revisionDate: Date())
-        let sealKey = try ItemIndexCodec.deriveSealKey(from: userKey)
         try await engine.database.saveVaultSync(
             ciphers: [c1, c2],
             folders: [],
-            indexRows: [
-                try ItemIndexCodec.seal(try #require(try VaultCrypto.buildItemIndex(from: c1, using: userKey)), using: sealKey),
-                try ItemIndexCodec.seal(try #require(try VaultCrypto.buildItemIndex(from: c2, using: userKey)), using: sealKey),
-            ],
             equivalentDomains: [],
             syncState: VaultSyncState()
         )
@@ -140,21 +134,19 @@ struct VaultEngineV9Tests {
             userKey.erase()
         }
 
-        let sessionID = UUID()
         let account = StoredAccount(
             id: "u-1",
             email: "alice@example.com",
             serverURL: "https://\(host)",
             kdfConfig: .pbkdf2(iterations: 5_000),
-            protectedUserKey: protectedUserKey,
-            sessionID: sessionID
+            protectedUserKey: protectedUserKey
         )
         try await engine.database.saveAccount(account)
-        try await engine.tokenStore.setRefreshToken("ref-1", sessionID: sessionID)
+        try await engine.keychain.setRefreshToken("ref-1")
 
         let attKey = try SymmetricCryptoKey.random()
         defer { attKey.erase() }
-        let wrappedAttKey = try attKey.withLiveCombinedSpan { try SymmetricCrypto.encrypt($0, using: userKey) }
+        let wrappedAttKey = try attKey.withLiveCombinedBytes { try SymmetricCrypto.encrypt(Data($0), using: userKey) }
         let encFileName = try SymmetricCrypto.encrypt("secret.txt", using: userKey)
         let cipher = CipherResponse(
             id: "c-att",
@@ -164,7 +156,7 @@ struct VaultEngineV9Tests {
             attachments: [AttachmentModel(id: "a-1", url: "https://\(host)/files/a-1", fileName: encFileName, key: wrappedAttKey)],
             revisionDate: Date()
         )
-        try await engine.database.upsertCipher(cipher, indexRow: nil)
+        try await engine.database.upsertCipher(cipher)
 
         EngineMockURLProtocol.register(host: host) { req, _ in
             if req.url?.path.contains("/connect/token") == true {

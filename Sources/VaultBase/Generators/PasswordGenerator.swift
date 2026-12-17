@@ -58,20 +58,23 @@ public enum PasswordGenerator: Sendable {
 
     private static let lowercaseAll: [Character] = Array("abcdefghijklmnopqrstuvwxyz")
     private static let lowercaseUnambiguous: [Character] = Array("abcdefghijkmnopqrstuvwxyz")
-
     private static let uppercaseAll: [Character] = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
     private static let uppercaseUnambiguous: [Character] = Array("ABCDEFGHJKLMNPQRSTUVWXYZ")
-
     private static let digitsAll: [Character] = Array("0123456789")
     private static let digitsUnambiguous: [Character] = Array("23456789")
 
     /// Symbols used by the generator (`8` characters).
     public static let symbolCharacters: [Character] = Array("!@#$%^&*")
 
+    public static func generate(options: PasswordOptions = PasswordOptions()) throws -> String {
+        var rng = SystemRandomNumberGenerator()
+        return try generate(options: options, using: &rng)
+    }
+
     /// Generates a uniformly shuffled password meeting all enabled character sets and minimums.
-    public static func generate(
+    public static func generate<G: RandomNumberGenerator>(
         options: PasswordOptions = PasswordOptions(),
-        random: any RandomSource = SystemRandomSource()
+        using rng: inout G
     ) throws -> String {
         guard validLengthRange.contains(options.length) else {
             throw PasswordGeneratorError.invalidLength(options.length)
@@ -81,14 +84,11 @@ public enum PasswordGenerator: Sendable {
         }
 
         let lowercasePool = options.includeLowercase
-            ? (options.avoidAmbiguous ? lowercaseUnambiguous : lowercaseAll)
-            : []
+            ? (options.avoidAmbiguous ? lowercaseUnambiguous : lowercaseAll) : []
         let uppercasePool = options.includeUppercase
-            ? (options.avoidAmbiguous ? uppercaseUnambiguous : uppercaseAll)
-            : []
+            ? (options.avoidAmbiguous ? uppercaseUnambiguous : uppercaseAll) : []
         let digitsPool = options.includeDigits
-            ? (options.avoidAmbiguous ? digitsUnambiguous : digitsAll)
-            : []
+            ? (options.avoidAmbiguous ? digitsUnambiguous : digitsAll) : []
         let symbolsPool = options.includeSymbols ? symbolCharacters : []
 
         var combinedPool: [Character] = []
@@ -115,43 +115,27 @@ public enum PasswordGenerator: Sendable {
         result.reserveCapacity(options.length)
 
         for _ in 0..<requiredDigits {
-            let index = try random.nextInt(upperBound: digitsPool.count)
-            result.append(digitsPool[index])
+            result.append(digitsPool[Int.random(in: 0..<digitsPool.count, using: &rng)])
         }
-
         for _ in 0..<requiredSymbols {
-            let index = try random.nextInt(upperBound: symbolsPool.count)
-            result.append(symbolsPool[index])
+            result.append(symbolsPool[Int.random(in: 0..<symbolsPool.count, using: &rng)])
         }
-
         if !lowercasePool.isEmpty, result.count < options.length {
-            let index = try random.nextInt(upperBound: lowercasePool.count)
-            result.append(lowercasePool[index])
+            result.append(lowercasePool[Int.random(in: 0..<lowercasePool.count, using: &rng)])
         }
-
         if !uppercasePool.isEmpty, result.count < options.length {
-            let index = try random.nextInt(upperBound: uppercasePool.count)
-            result.append(uppercasePool[index])
+            result.append(uppercasePool[Int.random(in: 0..<uppercasePool.count, using: &rng)])
         }
-
         while result.count < options.length {
-            let index = try random.nextInt(upperBound: combinedPool.count)
-            result.append(combinedPool[index])
+            result.append(combinedPool[Int.random(in: 0..<combinedPool.count, using: &rng)])
         }
 
-        try random.shuffle(&result)
+        result.shuffle(using: &rng)
         return String(result)
     }
 
-    /// Estimates pool-based Shannon entropy in bits for `password`.
-    ///
-    /// Uses `symbolCharacters.count` (`8`) for ASCII symbols so entropy accurately reflects
-    /// the generator's actual symbol alphabet rather than an inflated 32-symbol pool.
     public static func entropyBits(for password: String) -> Double {
-        guard !password.isEmpty else {
-            return 0.0
-        }
-
+        guard !password.isEmpty else { return 0.0 }
         var hasLowercase = false
         var hasUppercase = false
         var hasDigits = false
@@ -160,17 +144,11 @@ public enum PasswordGenerator: Sendable {
 
         for scalar in password.unicodeScalars {
             let value = scalar.value
-            if value >= 0x61 && value <= 0x7A {
-                hasLowercase = true
-            } else if value >= 0x41 && value <= 0x5A {
-                hasUppercase = true
-            } else if value >= 0x30 && value <= 0x39 {
-                hasDigits = true
-            } else if value < 0x80 {
-                hasASCIISymbols = true
-            } else {
-                hasNonASCII = true
-            }
+            if value >= 0x61 && value <= 0x7A { hasLowercase = true }
+            else if value >= 0x41 && value <= 0x5A { hasUppercase = true }
+            else if value >= 0x30 && value <= 0x39 { hasDigits = true }
+            else if value < 0x80 { hasASCIISymbols = true }
+            else { hasNonASCII = true }
         }
 
         var poolSize = 0
@@ -180,31 +158,21 @@ public enum PasswordGenerator: Sendable {
         if hasASCIISymbols { poolSize += symbolCharacters.count }
         if hasNonASCII { poolSize += 64 }
 
-        guard poolSize > 0 else {
-            return 0.0
-        }
+        guard poolSize > 0 else { return 0.0 }
         return Double(password.count) * log2(Double(poolSize))
     }
 
-    /// Classifies `password` into a 5-tier strength level (`0...4`).
     public static func strengthLevel(for password: String) -> PasswordStrengthLevel {
         strengthLevel(forEntropyBits: entropyBits(for: password))
     }
 
-    /// Maps an entropy estimate in bits to a 5-tier strength level (`0...4`)
-    /// using entropy thresholds (`28 / 40 / 55 / 75`).
     public static func strengthLevel(forEntropyBits bits: Double) -> PasswordStrengthLevel {
         switch bits {
-        case ..<28.0:
-            return .veryWeak
-        case 28.0..<40.0:
-            return .weak
-        case 40.0..<55.0:
-            return .fair
-        case 55.0..<75.0:
-            return .strong
-        default:
-            return .veryStrong
+        case ..<28.0: return .veryWeak
+        case 28.0..<40.0: return .weak
+        case 40.0..<55.0: return .fair
+        case 55.0..<75.0: return .strong
+        default: return .veryStrong
         }
     }
 }

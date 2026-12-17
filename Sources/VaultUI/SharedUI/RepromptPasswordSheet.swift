@@ -73,7 +73,7 @@ public struct RepromptPasswordSheet: View {
                     .disabled(password.isEmpty || isVerifying)
                 }
             }
-            .vaultHaptic(.error, trigger: failCount)
+            .sensoryFeedback(.error, trigger: failCount)
             .onAppear { isPasswordFocused = true }
             .onDisappear { password = "" }
             .onChange(of: scenePhase) { _, phase in if phase != .active { password = "" } }

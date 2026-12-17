@@ -13,7 +13,6 @@ struct IOSSearchTab: View {
     let onOpenSettings: () -> Void
     let onActivity: () -> Void
 
-    @Environment(\.platformBridge) private var platformBridge
     @State private var searchQuery = ""
     @State private var typeFilter: CipherType?
     @State private var onlyFavorites = false
@@ -53,30 +52,15 @@ struct IOSSearchTab: View {
                         IOSSettingsGearButton(action: onOpenSettings)
                     }
                 }
-                .vaultHaptic(.selection, trigger: chipHapticTrigger)
-                .vaultHaptic(.mediumImpact, trigger: trashHapticTrigger)
+                .sensoryFeedback(.selection, trigger: chipHapticTrigger)
+                .sensoryFeedback(.impact(weight: .medium), trigger: trashHapticTrigger)
                 .navigationDestination(for: String.self) { cipherID in
-                    IOSItemDetailHost(
+                    ItemDetailScreen(
                         store: store,
                         cipherID: cipherID,
-                        clipboardLifetime: store.clipboardLifetime,
-                        folders: store.folders,
                         reloadToken: detailReloadToken,
-                        onEdit: { onPresentEdit(.edit($0, repromptPassword: $1)) },
-                        onTrash: {
-                            guard let item = store.item(for: cipherID) else { return }
-                            trashHapticTrigger &+= 1
-                            if !searchPath.isEmpty { searchPath.removeLast() }
-                            store.softDelete(item: item)
-                        },
-                        onArchive: {
-                            trashHapticTrigger &+= 1
-                            if !searchPath.isEmpty { searchPath.removeLast() }
-                            Task { await store.archive(id: cipherID) }
-                        },
-                        onToggleFavorite: {
-                            Task { await store.toggleFavorite(id: cipherID) }
-                        }
+                        dismissOnDelete: true,
+                        onEdit: { onPresentEdit(.edit($0, repromptPassword: $1)) }
                     )
                 }
                 .onChange(of: searchQuery) { _, _ in onActivity() }
@@ -123,7 +107,7 @@ struct IOSSearchTab: View {
                         }
                         .iosVaultRowActions(
                             item: item,
-                            onCopyPassword: { store.copyPassword(for: item, platform: platformBridge) },
+                            onCopyPassword: { store.copyPassword(for: item) },
                             onTrash: {
                                 trashHapticTrigger &+= 1
                                 store.softDelete(item: item)

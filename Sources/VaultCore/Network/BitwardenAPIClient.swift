@@ -1,54 +1,158 @@
 import Foundation
 import VaultBase
 
-/// Consolidated single-account Bitwarden / Vaultwarden REST API client.
+/// Short-lived OAuth bearer access token held strictly in memory.
+public struct AccessGrant: Sendable, Equatable {
+    public let token: String
+    public let expiresAt: Date
+
+    public init(token: String, expiresAt: Date) {
+        self.token = token
+        self.expiresAt = expiresAt
+    }
+
+    public init(token: String, expiresIn: TimeInterval, now: Date = Date()) {
+        self.token = token
+        self.expiresAt = now.addingTimeInterval(max(0, expiresIn))
+    }
+
+    public func isValid(at now: Date = Date(), leeway: TimeInterval = 60) -> Bool {
+        !token.isEmpty && expiresAt.timeIntervalSince(now) > leeway
+    }
+}
+
+public typealias TokenRefreshHandler = @Sendable () async throws -> AccessGrant
+
+/// Consolidated single-account Vaultwarden REST API client with built-in single-flight token refresh.
 public final class BitwardenAPIClient: Sendable {
     public static let clientName = "OpenVault"
     public static let clientVersion = "2026.12.0"
     static let unauthenticatedMaximumResponseBytes = 2 * 1024 * 1024
-    static let decodingOffloadThresholdBytes = 64 * 1024
+
+    private actor TokenCache {
+        private var grant: AccessGrant?
+        private var inFlightRefresh: Task<AccessGrant, Error>?
+
+        func install(_ grant: AccessGrant) {
+            self.grant = grant
+        }
+
+        func clear() {
+            grant = nil
+            inFlightRefresh?.cancel()
+            inFlightRefresh = nil
+        }
+
+        func validToken(
+            forceRefresh: Bool,
+            refreshHandler: TokenRefreshHandler?
+        ) async throws -> String {
+            if !forceRefresh, let grant, grant.isValid() {
+                return grant.token
+            }
+            guard let refreshHandler else {
+                throw NetworkingError.accessTokenUnavailable
+            }
+            if let existing = inFlightRefresh {
+                return try await existing.value.token
+            }
+            let task = Task { try await refreshHandler() }
+            inFlightRefresh = task
+            do {
+                let fresh = try await task.value
+                grant = fresh
+                inFlightRefresh = nil
+                return fresh.token
+            } catch {
+                inFlightRefresh = nil
+                throw error
+            }
+        }
+    }
 
     public let environment: ServerEnvironment
     public let transport: HTTPTransport
-    public let authMiddleware: AuthMiddleware
+    private let tokenCache = TokenCache()
     private let refreshHandler: TokenRefreshHandler?
 
     public init(
         environment: ServerEnvironment,
         transport: HTTPTransport? = nil,
-        authMiddleware: AuthMiddleware = AuthMiddleware(),
+        initialGrant: AccessGrant? = nil,
         refreshHandler: TokenRefreshHandler? = nil
     ) {
         self.environment = environment
         self.transport = transport ?? HTTPTransport(environment: environment)
-        self.authMiddleware = authMiddleware
         self.refreshHandler = refreshHandler
+        if let initialGrant {
+            let cache = self.tokenCache
+            Task { await cache.install(initialGrant) }
+        }
+    }
+
+    public func installGrant(_ grant: AccessGrant) async {
+        await tokenCache.install(grant)
     }
 
     public func invalidateAndCancel() {
+        let cache = tokenCache
+        Task { await cache.clear() }
         transport.invalidateAndCancel()
     }
 
-    // MARK: - Unauthenticated Auth & Discovery Endpoints
-
-    public func alive() async throws {
-        let url = try environment.apiURL(pathComponents: ["alive"])
-        let (data, response) = try await transport.perform(
-            makeRequest(url: url, method: "GET"),
-            maximumResponseBytes: Self.unauthenticatedMaximumResponseBytes
+    /// Creates a `BitwardenAPIClient` wired to `database` + `keychain` for both `VaultEngine` and `AutoFillEngine`.
+    public static func makeAuthenticated(
+        account: StoredAccount,
+        database: VaultDatabase,
+        keychain: KeychainStore,
+        device: DeviceMetadata,
+        allowLoopbackHTTPPort: Int? = nil,
+        urlSessionConfiguration: URLSessionConfiguration? = nil,
+        initialGrant: AccessGrant? = nil,
+        onReauthRequired: (@Sendable () async -> Void)? = nil
+    ) async throws -> BitwardenAPIClient {
+        guard let baseURL = URL(string: account.serverURL) else {
+            throw VaultCoreError.invalidInput("Stored server URL is invalid.")
+        }
+        let customHeaders = (try? await keychain.customHeaders()) ?? [:]
+        let environment = try ServerEnvironment(
+            baseURL: baseURL,
+            allowLoopbackHTTPPort: allowLoopbackHTTPPort,
+            customHeaders: customHeaders
         )
-        try Self.checkHTTPStatus(response, data: data)
+        let transport = HTTPTransport(environment: environment, baseConfiguration: urlSessionConfiguration)
+        let unauthClient = BitwardenAPIClient(environment: environment, transport: transport)
+
+        let client = BitwardenAPIClient(
+            environment: environment,
+            transport: transport,
+            refreshHandler: {
+                guard let storedRefresh = try await keychain.refreshToken(), !storedRefresh.isEmpty else {
+                    _ = try? await database.mutateAccount { $0.sessionStatus = .reauthenticationRequired }
+                    await onReauthRequired?()
+                    throw NetworkingError.unauthorized(message: "Refresh token is unavailable.")
+                }
+                let response: TokenResponse
+                do {
+                    response = try await unauthClient.refreshToken(storedRefresh, device: device)
+                } catch NetworkingError.unauthorized {
+                    _ = try? await database.mutateAccount { $0.sessionStatus = .reauthenticationRequired }
+                    await onReauthRequired?()
+                    throw NetworkingError.unauthorized(message: "Session expired.")
+                }
+                if let newRefresh = response.refreshToken, !newRefresh.isEmpty, newRefresh != storedRefresh {
+                    try? await keychain.setRefreshToken(newRefresh)
+                }
+                return AccessGrant(token: response.accessToken, expiresIn: TimeInterval(response.expiresIn))
+            }
+        )
+        if let initialGrant {
+            await client.installGrant(initialGrant)
+        }
+        return client
     }
 
-    public func config() async throws -> ServerConfigResponse {
-        let url = try environment.apiURL(pathComponents: ["config"])
-        let (data, response) = try await transport.perform(
-            makeRequest(url: url, method: "GET"),
-            maximumResponseBytes: Self.unauthenticatedMaximumResponseBytes
-        )
-        try Self.checkHTTPStatus(response, data: data)
-        return try await decodeJSON(ServerConfigResponse.self, from: data)
-    }
+    // MARK: - Unauthenticated Auth Endpoints
 
     public func prelogin(email: String) async throws -> PreloginResponse {
         let url = try environment.identityURL(pathComponents: ["accounts", "prelogin"])
@@ -57,8 +161,8 @@ public final class BitwardenAPIClient: Sendable {
             makeRequest(url: url, method: "POST", contentType: "application/json", body: body),
             maximumResponseBytes: Self.unauthenticatedMaximumResponseBytes
         )
-        try Self.checkHTTPStatus(response, data: data)
-        return try await decodeJSON(PreloginResponse.self, from: data)
+        try checkHTTPStatus(response, data: data)
+        return try decodeJSON(PreloginResponse.self, from: data)
     }
 
     public func passwordToken(
@@ -96,8 +200,8 @@ public final class BitwardenAPIClient: Sendable {
             request,
             maximumResponseBytes: Self.unauthenticatedMaximumResponseBytes
         )
-        try Self.checkHTTPStatus(response, data: data, parseTwoFactorChallenge: true)
-        return try await decodeJSON(TokenResponse.self, from: data)
+        try checkHTTPStatus(response, data: data, parseTwoFactorChallenge: true)
+        return try decodeJSON(TokenResponse.self, from: data)
     }
 
     public func refreshToken(_ refreshToken: String, device: DeviceMetadata) async throws -> TokenResponse {
@@ -117,8 +221,8 @@ public final class BitwardenAPIClient: Sendable {
             request,
             maximumResponseBytes: Self.unauthenticatedMaximumResponseBytes
         )
-        try Self.checkHTTPStatus(response, data: data, treatInvalidGrantAsUnauthorized: true)
-        return try await decodeJSON(TokenResponse.self, from: data)
+        try checkHTTPStatus(response, data: data, treatInvalidGrantAsUnauthorized: true)
+        return try decodeJSON(TokenResponse.self, from: data)
     }
 
     public func sendTwoFactorEmailLogin(email: String, masterPasswordHash: String) async throws {
@@ -128,7 +232,7 @@ public final class BitwardenAPIClient: Sendable {
             makeRequest(url: url, method: "POST", contentType: "application/json", body: body),
             maximumResponseBytes: Self.unauthenticatedMaximumResponseBytes
         )
-        try Self.checkHTTPStatus(response, data: data)
+        try checkHTTPStatus(response, data: data)
     }
 
     public func passwordHint(email: String) async throws {
@@ -139,156 +243,120 @@ public final class BitwardenAPIClient: Sendable {
             makeRequest(url: url, method: "POST", contentType: "application/json", body: body),
             maximumResponseBytes: Self.unauthenticatedMaximumResponseBytes
         )
-        try Self.checkHTTPStatus(response, data: data)
+        try checkHTTPStatus(response, data: data)
     }
 
-    // MARK: - Authenticated Account, Sync & Vault Endpoints
+    // MARK: - Authenticated Endpoints
 
-    public func profile(epoch: UInt64) async throws -> ProfileResponse {
-        let url = try environment.apiURL(pathComponents: ["accounts", "profile"])
-        return try await performAuthenticatedJSON(url: url, method: "GET", epoch: epoch)
+    public func profile() async throws -> ProfileResponse {
+        try await performAuthenticatedJSON(url: try environment.apiURL(pathComponents: ["accounts", "profile"]), method: "GET")
     }
 
-    public func revisionDate(epoch: UInt64) async throws -> RevisionDateResponse {
-        let url = try environment.apiURL(pathComponents: ["accounts", "revision-date"])
-        return try await performAuthenticatedJSON(url: url, method: "GET", epoch: epoch)
+    public func revisionDate() async throws -> RevisionDateResponse {
+        try await performAuthenticatedJSON(url: try environment.apiURL(pathComponents: ["accounts", "revision-date"]), method: "GET")
     }
 
-    public func sync(epoch: UInt64, excludeDomains: Bool = true) async throws -> SyncResponse {
+    public func sync(excludeDomains: Bool = true) async throws -> SyncResponse {
         let url = try environment.apiURL(
             pathComponents: ["sync"],
             queryItems: [URLQueryItem(name: "excludeDomains", value: excludeDomains ? "true" : "false")]
         )
-        return try await performAuthenticatedJSON(url: url, method: "GET", epoch: epoch)
+        return try await performAuthenticatedJSON(url: url, method: "GET")
     }
 
-    public func fetchCipher(id: String, epoch: UInt64) async throws -> CipherResponse {
-        let url = try environment.apiURL(pathComponents: ["ciphers", id])
-        return try await performAuthenticatedJSON(url: url, method: "GET", epoch: epoch)
+    public func fetchCipher(id: String) async throws -> CipherResponse {
+        try await performAuthenticatedJSON(url: try environment.apiURL(pathComponents: ["ciphers", id]), method: "GET")
     }
 
-    public func createCipher(_ requestBody: CipherRequest, epoch: UInt64) async throws -> CipherResponse {
-        let url = try environment.apiURL(pathComponents: ["ciphers"])
-        let body = try encodeJSON(requestBody)
-        return try await performAuthenticatedJSON(
-            url: url,
+    public func createCipher(_ requestBody: CipherRequest) async throws -> CipherResponse {
+        try await performAuthenticatedJSON(
+            url: try environment.apiURL(pathComponents: ["ciphers"]),
             method: "POST",
-            body: body,
-            epoch: epoch,
-            isCipherCreate: true
+            body: try encodeJSON(requestBody)
         )
     }
 
-    public func updateCipher(id: String, request requestBody: CipherRequest, epoch: UInt64) async throws -> CipherResponse {
-        let url = try environment.apiURL(pathComponents: ["ciphers", id])
-        let body = try encodeJSON(requestBody)
-        return try await performAuthenticatedJSON(url: url, method: "PUT", body: body, epoch: epoch)
+    public func updateCipher(id: String, request requestBody: CipherRequest) async throws -> CipherResponse {
+        try await performAuthenticatedJSON(
+            url: try environment.apiURL(pathComponents: ["ciphers", id]),
+            method: "PUT",
+            body: try encodeJSON(requestBody)
+        )
     }
 
-    public func deleteCipher(id: String, epoch: UInt64) async throws {
-        let url = try environment.apiURL(pathComponents: ["ciphers", id])
-        try await performAuthenticatedVoid(url: url, method: "DELETE", epoch: epoch)
+    public func deleteCipher(id: String) async throws {
+        try await performAuthenticatedVoid(url: try environment.apiURL(pathComponents: ["ciphers", id]), method: "DELETE")
     }
 
-    public func softDeleteCipher(id: String, epoch: UInt64) async throws {
-        let url = try environment.apiURL(pathComponents: ["ciphers", id, "delete"])
-        try await performAuthenticatedVoid(url: url, method: "PUT", epoch: epoch)
+    public func softDeleteCipher(id: String) async throws {
+        try await performAuthenticatedVoid(url: try environment.apiURL(pathComponents: ["ciphers", id, "delete"]), method: "PUT")
     }
 
-    public func restoreCipher(id: String, epoch: UInt64) async throws -> CipherResponse {
-        let url = try environment.apiURL(pathComponents: ["ciphers", id, "restore"])
-        return try await performAuthenticatedJSON(url: url, method: "PUT", epoch: epoch)
+    public func restoreCipher(id: String) async throws -> CipherResponse {
+        try await performAuthenticatedJSON(url: try environment.apiURL(pathComponents: ["ciphers", id, "restore"]), method: "PUT")
     }
 
-    public func archiveCipher(id: String, epoch: UInt64) async throws -> CipherResponse {
-        let url = try environment.apiURL(pathComponents: ["ciphers", id, "archive"])
-        return try await performAuthenticatedJSON(url: url, method: "PUT", epoch: epoch)
+    public func archiveCipher(id: String) async throws -> CipherResponse {
+        try await performAuthenticatedJSON(url: try environment.apiURL(pathComponents: ["ciphers", id, "archive"]), method: "PUT")
     }
 
-    public func unarchiveCipher(id: String, epoch: UInt64) async throws -> CipherResponse {
-        let url = try environment.apiURL(pathComponents: ["ciphers", id, "unarchive"])
-        return try await performAuthenticatedJSON(url: url, method: "PUT", epoch: epoch)
+    public func unarchiveCipher(id: String) async throws -> CipherResponse {
+        try await performAuthenticatedJSON(url: try environment.apiURL(pathComponents: ["ciphers", id, "unarchive"]), method: "PUT")
     }
 
-    public func createFolder(_ requestBody: FolderRequest, epoch: UInt64) async throws -> FolderResponse {
-        let url = try environment.apiURL(pathComponents: ["folders"])
-        let body = try encodeJSON(requestBody)
-        return try await performAuthenticatedJSON(url: url, method: "POST", body: body, epoch: epoch)
+    public func createFolder(_ requestBody: FolderRequest) async throws -> FolderResponse {
+        try await performAuthenticatedJSON(
+            url: try environment.apiURL(pathComponents: ["folders"]),
+            method: "POST",
+            body: try encodeJSON(requestBody)
+        )
     }
 
-    public func updateFolder(id: String, request requestBody: FolderRequest, epoch: UInt64) async throws -> FolderResponse {
-        let url = try environment.apiURL(pathComponents: ["folders", id])
-        let body = try encodeJSON(requestBody)
-        return try await performAuthenticatedJSON(url: url, method: "PUT", body: body, epoch: epoch)
+    public func updateFolder(id: String, request requestBody: FolderRequest) async throws -> FolderResponse {
+        try await performAuthenticatedJSON(
+            url: try environment.apiURL(pathComponents: ["folders", id]),
+            method: "PUT",
+            body: try encodeJSON(requestBody)
+        )
     }
 
-    public func deleteFolder(id: String, epoch: UInt64) async throws {
-        let url = try environment.apiURL(pathComponents: ["folders", id])
-        try await performAuthenticatedVoid(url: url, method: "DELETE", epoch: epoch)
+    public func deleteFolder(id: String) async throws {
+        try await performAuthenticatedVoid(url: try environment.apiURL(pathComponents: ["folders", id]), method: "DELETE")
     }
 
-    // MARK: - Attachments
+    // MARK: - Attachments (Direct Vaultwarden Upload)
 
-    public func createAttachment(
-        cipherID: String,
-        request requestBody: AttachmentUploadRequest,
-        epoch: UInt64
-    ) async throws -> AttachmentUploadResponse {
-        let url = try environment.apiURL(pathComponents: ["ciphers", cipherID, "attachment", "v2"])
-        let body = try encodeJSON(requestBody)
-        return try await performAuthenticatedJSON(url: url, method: "POST", body: body, epoch: epoch)
+    public func createAttachment(cipherID: String, request requestBody: AttachmentUploadRequest) async throws -> AttachmentUploadResponse {
+        try await performAuthenticatedJSON(
+            url: try environment.apiURL(pathComponents: ["ciphers", cipherID, "attachment", "v2"]),
+            method: "POST",
+            body: try encodeJSON(requestBody)
+        )
     }
 
-    public func uploadAttachment(
-        cipherID: String,
-        attachmentID: String,
-        fileURL: URL,
-        uploadURL: URL? = nil,
-        uploadType: FileUploadType = .direct,
-        epoch: UInt64
-    ) async throws {
-        switch uploadType {
-        case .direct:
-            let url = try environment.apiURL(pathComponents: ["ciphers", cipherID, "attachment", attachmentID])
-            let boundary = "OpenVault-\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
-            let stagedURL = try await Self.writeMultipartTempFile(from: fileURL, boundary: boundary)
-            defer { try? FileManager.default.removeItem(at: stagedURL) }
+    public func uploadAttachment(cipherID: String, attachmentID: String, fileURL: URL) async throws {
+        let url = try environment.apiURL(pathComponents: ["ciphers", cipherID, "attachment", attachmentID])
+        let boundary = "OpenVault-\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+        let stagedURL = try await Self.writeMultipartTempFile(from: fileURL, boundary: boundary)
+        defer { try? FileManager.default.removeItem(at: stagedURL) }
 
-            try await authMiddleware.executeAuthenticated(
-                epoch: epoch,
-                refreshHandler: refreshHandler,
-                allowRetryOn401: true
-            ) { [self] bearer in
-                var request = self.makeRequest(
-                    url: url,
-                    method: "POST",
-                    contentType: "multipart/form-data; boundary=\(boundary)"
-                )
-                request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
-                let (data, response) = try await self.transport.uploadFile(request, fileURL: stagedURL)
-                try Self.checkHTTPStatus(response, data: data)
-            }
-
-        case .azure:
-            guard let uploadURL else { throw NetworkingError.invalidServerURL }
-            let (validated, isSameOrigin) = try environment.validateDownloadURL(uploadURL)
-            // Never inject Bitwarden client headers or Accept: application/json onto external presigned storage URLs.
-            var request = URLRequest(url: validated)
-            request.httpMethod = "PUT"
-            request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-            request.setValue("BlockBlob", forHTTPHeaderField: "x-ms-blob-type")
-            let (data, response) = try await transport.uploadFile(
-                request,
-                fileURL: fileURL,
-                applyCustomHeaders: isSameOrigin
+        try await executeAuthenticated { [self] bearer in
+            var request = self.makeRequest(
+                url: url,
+                method: "POST",
+                contentType: "multipart/form-data; boundary=\(boundary)"
             )
-            try Self.checkHTTPStatus(response, data: data)
+            request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
+            let (data, response) = try await self.transport.uploadFile(request, fileURL: stagedURL)
+            try self.checkHTTPStatus(response, data: data)
         }
     }
 
-    public func attachmentDownloadInfo(cipherID: String, attachmentID: String, epoch: UInt64) async throws -> AttachmentModel {
-        let url = try environment.apiURL(pathComponents: ["ciphers", cipherID, "attachment", attachmentID])
-        return try await performAuthenticatedJSON(url: url, method: "GET", epoch: epoch)
+    public func attachmentDownloadInfo(cipherID: String, attachmentID: String) async throws -> AttachmentModel {
+        try await performAuthenticatedJSON(
+            url: try environment.apiURL(pathComponents: ["ciphers", cipherID, "attachment", attachmentID]),
+            method: "GET"
+        )
     }
 
     public func downloadAttachment(from rawURL: URL, to destinationURL: URL, maximumBytes: Int) async throws {
@@ -301,28 +369,37 @@ public final class BitwardenAPIClient: Sendable {
             applyCustomHeaders: isSameOrigin,
             maximumResponseBytes: maximumBytes
         )
-        try Self.checkHTTPStatus(response, data: Data())
+        try checkHTTPStatus(response, data: Data())
     }
 
-    public func deleteAttachment(cipherID: String, attachmentID: String, epoch: UInt64) async throws {
-        let url = try environment.apiURL(pathComponents: ["ciphers", cipherID, "attachment", attachmentID])
-        try await performAuthenticatedVoid(url: url, method: "DELETE", epoch: epoch)
+    public func deleteAttachment(cipherID: String, attachmentID: String) async throws {
+        try await performAuthenticatedVoid(
+            url: try environment.apiURL(pathComponents: ["ciphers", cipherID, "attachment", attachmentID]),
+            method: "DELETE"
+        )
     }
 
-    // MARK: - Internal Transport & Parsing Helpers
+    // MARK: - Internal Helpers
+
+    private func executeAuthenticated<T: Sendable>(
+        _ operation: @Sendable (String) async throws -> T
+    ) async throws -> T {
+        let token = try await tokenCache.validToken(forceRefresh: false, refreshHandler: refreshHandler)
+        do {
+            return try await operation(token)
+        } catch NetworkingError.unauthorized {
+            guard refreshHandler != nil else { throw NetworkingError.unauthorized(message: nil) }
+            let refreshed = try await tokenCache.validToken(forceRefresh: true, refreshHandler: refreshHandler)
+            return try await operation(refreshed)
+        }
+    }
 
     private func performAuthenticatedJSON<T: Decodable & Sendable>(
         url: URL,
         method: String,
-        body: Data? = nil,
-        epoch: UInt64,
-        isCipherCreate: Bool = false
+        body: Data? = nil
     ) async throws -> T {
-        let data: Data = try await authMiddleware.executeAuthenticated(
-            epoch: epoch,
-            refreshHandler: refreshHandler,
-            allowRetryOn401: true
-        ) { [self] bearer in
+        let data: Data = try await executeAuthenticated { [self] bearer in
             var request = self.makeRequest(
                 url: url,
                 method: method,
@@ -330,23 +407,19 @@ public final class BitwardenAPIClient: Sendable {
                 body: body
             )
             request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
-            let (respData, response) = try await self.transport.perform(request, isCipherCreate: isCipherCreate)
-            try Self.checkHTTPStatus(response, data: respData)
+            let (respData, response) = try await self.transport.perform(request)
+            try self.checkHTTPStatus(response, data: respData)
             return respData
         }
-        return try await decodeJSON(T.self, from: data)
+        return try decodeJSON(T.self, from: data)
     }
 
-    private func performAuthenticatedVoid(url: URL, method: String, epoch: UInt64) async throws {
-        try await authMiddleware.executeAuthenticated(
-            epoch: epoch,
-            refreshHandler: refreshHandler,
-            allowRetryOn401: true
-        ) { [self] bearer in
+    private func performAuthenticatedVoid(url: URL, method: String) async throws {
+        try await executeAuthenticated { [self] bearer in
             var request = self.makeRequest(url: url, method: method)
             request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
             let (data, response) = try await self.transport.perform(request)
-            try Self.checkHTTPStatus(response, data: data)
+            try self.checkHTTPStatus(response, data: data)
         }
     }
 
@@ -361,46 +434,22 @@ public final class BitwardenAPIClient: Sendable {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue(Self.clientName, forHTTPHeaderField: "Bitwarden-Client-Name")
         request.setValue(Self.clientVersion, forHTTPHeaderField: "Bitwarden-Client-Version")
-        if let contentType {
-            request.setValue(contentType, forHTTPHeaderField: "Content-Type")
-        }
+        if let contentType { request.setValue(contentType, forHTTPHeaderField: "Content-Type") }
         request.httpBody = body
         return request
     }
 
     private func encodeJSON<T: Encodable>(_ value: T) throws -> Data {
-        do {
-            return try BitwardenJSON.encoder().encode(value)
-        } catch {
-            throw NetworkingError.encodingFailed(String(describing: error))
-        }
+        do { return try BitwardenJSON.encoder().encode(value) }
+        catch { throw NetworkingError.encodingFailed(String(describing: error)) }
     }
 
-    private func decodeJSON<T: Decodable & Sendable>(_ type: T.Type, from data: Data) async throws -> T {
-        let preserveSyncScopes = (T.self == SyncResponse.self)
-        if preserveSyncScopes || data.count > Self.decodingOffloadThresholdBytes {
-            do {
-                return try await ComputePool.shared.run {
-                    do {
-                        return try BitwardenJSON
-                            .decoder(preservingSyncScopes: preserveSyncScopes)
-                            .decode(T.self, from: data)
-                    } catch {
-                        throw NetworkingError.decodingFailed(String(describing: error))
-                    }
-                }
-            } catch is CancellationError {
-                throw NetworkingError.cancelled
-            }
-        }
-        do {
-            return try BitwardenJSON.decoder(preservingSyncScopes: false).decode(T.self, from: data)
-        } catch {
-            throw NetworkingError.decodingFailed(String(describing: error))
-        }
+    private func decodeJSON<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+        do { return try BitwardenJSON.decoder().decode(T.self, from: data) }
+        catch { throw NetworkingError.decodingFailed(String(describing: error)) }
     }
 
-    static func checkHTTPStatus(
+    func checkHTTPStatus(
         _ response: HTTPURLResponse,
         data: Data,
         parseTwoFactorChallenge: Bool = false,
@@ -408,23 +457,19 @@ public final class BitwardenAPIClient: Sendable {
     ) throws {
         let status = response.statusCode
         if (200...299).contains(status) { return }
-
-        if parseTwoFactorChallenge, status == 400, let twoFactorError = parseTwoFactorError(from: data) {
+        if parseTwoFactorChallenge, status == 400,
+           let twoFactorError = Self.parseTwoFactorError(from: data, serverURL: environment.baseURL.absoluteString) {
             throw twoFactorError
         }
-
-        let extractedMessage = extractErrorMessage(from: data)
-        if status == 401 {
+        let extractedMessage = Self.extractErrorMessage(from: data)
+        if status == 401 { throw NetworkingError.unauthorized(message: extractedMessage) }
+        if treatInvalidGrantAsUnauthorized, status == 400, Self.isInvalidGrantError(from: data) {
             throw NetworkingError.unauthorized(message: extractedMessage)
         }
-        if treatInvalidGrantAsUnauthorized, status == 400, isInvalidGrantError(from: data) {
-            throw NetworkingError.unauthorized(message: extractedMessage)
-        }
-
-        throw NetworkingError.httpStatus(status, message: extractedMessage, retryAfter: parseRetryAfter(from: response))
+        throw NetworkingError.httpStatus(status, message: extractedMessage, retryAfter: Self.parseRetryAfter(from: response))
     }
 
-    private static func parseTwoFactorError(from data: Data) -> NetworkingError? {
+    private static func parseTwoFactorError(from data: Data, serverURL: String) -> NetworkingError? {
         guard !data.isEmpty,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return nil
@@ -434,32 +479,28 @@ public final class BitwardenAPIClient: Sendable {
             return nil
         }
 
-        var providers: [TwoFactorProvider] = []
-        for entry in rawProviders {
-            if let intVal = entry as? Int, let p = TwoFactorProvider(rawValue: intVal) {
-                providers.append(p)
-            } else if let strVal = entry as? String, let intVal = Int(strVal), let p = TwoFactorProvider(rawValue: intVal) {
-                providers.append(p)
-            }
+        let providers: [TwoFactorProvider] = rawProviders.compactMap { entry in
+            if let intVal = entry as? Int { return TwoFactorProvider(rawValue: intVal) }
+            if let strVal = entry as? String, let intVal = Int(strVal) { return TwoFactorProvider(rawValue: intVal) }
+            return nil
         }
         guard !providers.isEmpty else { return nil }
 
         var details: [String: String] = [:]
+        var webAuthn: WebAuthnTwoFactorChallenge?
         if let providers2 = folded["twofactorproviders2"] as? [String: Any] {
             for providerKey in providers2.keys.sorted() {
                 guard let rawValue = providers2[providerKey] else { continue }
                 if providerKey == String(TwoFactorProvider.webAuthn.rawValue),
-                   let jsonPayload = stringifyJSONValue(rawValue) {
-                    details[WebAuthnTwoFactorChallenge.rawPayloadDetailKey] = jsonPayload
+                   JSONSerialization.isValidJSONObject(rawValue),
+                   let rawData = try? JSONSerialization.data(withJSONObject: rawValue) {
+                    webAuthn = WebAuthnTwoFactorChallenge.parse(jsonData: rawData, fallbackServerURL: serverURL)
                 }
                 if let dict = rawValue as? [String: Any] {
                     for k in dict.keys.sorted() {
                         if let v = dict[k], let str = stringifyJSONValue(v) {
-                            // Store both provider-scoped and bare key (only if unset) so providers never clobber.
                             details["\(providerKey).\(k)"] = str
-                            if details[k] == nil {
-                                details[k] = str
-                            }
+                            if details[k] == nil { details[k] = str }
                         }
                     }
                 } else if let str = stringifyJSONValue(rawValue) {
@@ -467,7 +508,7 @@ public final class BitwardenAPIClient: Sendable {
                 }
             }
         }
-        return .twoFactorRequired(providers: providers, details: details)
+        return .twoFactorRequired(providers: providers, details: details, webAuthn: webAuthn)
     }
 
     private static func stringifyJSONValue(_ value: Any) -> String? {
@@ -475,31 +516,24 @@ public final class BitwardenAPIClient: Sendable {
         if let str = value as? String { return str }
         if let num = value as? NSNumber { return num.stringValue }
         if JSONSerialization.isValidJSONObject(value),
-           let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]),
-           let encoded = String(data: data, encoding: .utf8) {
-            return encoded
+           let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]) {
+            return String(data: data, encoding: .utf8)
         }
         return nil
     }
 
     private static func isInvalidGrantError(from data: Data) -> Bool {
-        guard !data.isEmpty,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return false
-        }
-        let folded = Dictionary(json.map { ($0.key.lowercased(), $0.value) }, uniquingKeysWith: { first, _ in first })
-        return (folded["error"] as? String)?.lowercased() == "invalid_grant"
+        guard !data.isEmpty, let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+        return json.first { $0.key.lowercased() == "error" }
+            .flatMap { ($0.value as? String)?.lowercased() == "invalid_grant" } ?? false
     }
 
     private static func extractErrorMessage(from data: Data) -> String? {
-        guard !data.isEmpty,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return nil
-        }
+        guard !data.isEmpty, let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         let folded = Dictionary(json.map { ($0.key.lowercased(), $0.value) }, uniquingKeysWith: { first, _ in first })
-        if let errorModel = folded["errormodel"] as? [String: Any] {
-            let modelFolded = Dictionary(errorModel.map { ($0.key.lowercased(), $0.value) }, uniquingKeysWith: { first, _ in first })
-            if let msg = modelFolded["message"] as? String, !msg.isEmpty { return msg }
+        if let errorModel = folded["errormodel"] as? [String: Any],
+           let msg = errorModel.first(where: { $0.key.lowercased() == "message" })?.value as? String, !msg.isEmpty {
+            return msg
         }
         for key in ["message", "error_description", "exceptionmessage", "error"] {
             if let msg = folded[key] as? String, !msg.isEmpty { return msg }
@@ -509,12 +543,7 @@ public final class BitwardenAPIClient: Sendable {
 
     static func parseRetryAfter(from response: HTTPURLResponse) -> TimeInterval? {
         guard let raw = response.value(forHTTPHeaderField: "Retry-After")?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !raw.isEmpty,
-              let seconds = TimeInterval(raw),
-              seconds.isFinite,
-              seconds >= 0 else {
-            return nil
-        }
+              let seconds = TimeInterval(raw), seconds.isFinite, seconds >= 0 else { return nil }
         return seconds
     }
 
@@ -536,56 +565,31 @@ public final class BitwardenAPIClient: Sendable {
         }.joined(separator: "&").data(using: .utf8) ?? Data()
     }
 
-    static func writeMultipartTempFile(
-        from fileURL: URL,
-        boundary: String,
-        fileName: String = "data"
-    ) async throws -> URL {
-        do {
-            return try await ComputePool.shared.run { ctx in
-                try ctx.checkCancellation()
-                let stagingDir = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("openvault-multipart-staging", isDirectory: true)
-                try FileManager.default.createDirectory(
-                    at: stagingDir,
-                    withIntermediateDirectories: true,
-                    attributes: [.posixPermissions: 0o700]
-                )
-                let stagedURL = stagingDir.appendingPathComponent("openvault-upload-\(UUID().uuidString.lowercased()).multipart")
-                let created = FileManager.default.createFile(
-                    atPath: stagedURL.path,
-                    contents: nil,
-                    attributes: [.posixPermissions: 0o600]
-                )
-                guard created else {
-                    throw NetworkingError.encodingFailed("Unable to create multipart staging file.")
-                }
-                do {
-                    let output = try FileHandle(forWritingTo: stagedURL)
-                    defer { try? output.close() }
-                    let input = try FileHandle(forReadingFrom: fileURL)
-                    defer { try? input.close() }
-
-                    let header = "--\(boundary)\r\nContent-Disposition: form-data; name=\"data\"; filename=\"\(fileName)\"\r\nContent-Type: application/octet-stream\r\n\r\n"
-                    try output.write(contentsOf: Data(header.utf8))
-                    while true {
-                        try ctx.checkCancellation()
-                        guard let chunk = try input.read(upToCount: 64 * 1024), !chunk.isEmpty else { break }
-                        try output.write(contentsOf: chunk)
-                    }
-                    try output.write(contentsOf: Data("\r\n--\(boundary)--\r\n".utf8))
-                    return stagedURL
-                } catch {
-                    try? FileManager.default.removeItem(at: stagedURL)
-                    throw error
-                }
+    static func writeMultipartTempFile(from fileURL: URL, boundary: String, fileName: String = "data") async throws -> URL {
+        try await offloadBlocking {
+            let stagingDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("openvault-multipart-staging", isDirectory: true)
+            try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let stagedURL = stagingDir.appendingPathComponent("openvault-upload-\(UUID().uuidString.lowercased()).multipart")
+            guard FileManager.default.createFile(atPath: stagedURL.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+                throw NetworkingError.encodingFailed("Unable to create multipart staging file.")
             }
-        } catch is CancellationError {
-            throw NetworkingError.cancelled
-        } catch let netError as NetworkingError {
-            throw netError
-        } catch {
-            throw NetworkingError.encodingFailed(error.localizedDescription)
+            do {
+                let output = try FileHandle(forWritingTo: stagedURL)
+                defer { try? output.close() }
+                let input = try FileHandle(forReadingFrom: fileURL)
+                defer { try? input.close() }
+                let header = "--\(boundary)\r\nContent-Disposition: form-data; name=\"data\"; filename=\"\(fileName)\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+                try output.write(contentsOf: Data(header.utf8))
+                while let chunk = try input.read(upToCount: 64 * 1024), !chunk.isEmpty {
+                    try output.write(contentsOf: chunk)
+                }
+                try output.write(contentsOf: Data("\r\n--\(boundary)--\r\n".utf8))
+                return stagedURL
+            } catch {
+                try? FileManager.default.removeItem(at: stagedURL)
+                throw error
+            }
         }
     }
 }

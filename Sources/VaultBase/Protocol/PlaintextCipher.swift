@@ -357,22 +357,19 @@ public struct PlaintextAttachment: Identifiable, Codable, Sendable, Equatable, H
     public var size: String?
     public var sizeName: String?
     public var url: String?
-    public var hasEncryptionKey: Bool
 
     public init(
         id: String,
         fileName: String,
         size: String? = nil,
         sizeName: String? = nil,
-        url: String? = nil,
-        hasEncryptionKey: Bool = false
+        url: String? = nil
     ) {
         self.id = id
         self.fileName = fileName
         self.size = size
         self.sizeName = sizeName
         self.url = url
-        self.hasEncryptionKey = hasEncryptionKey
     }
 }
 

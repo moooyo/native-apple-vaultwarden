@@ -12,13 +12,11 @@ struct MacVaultListColumnView: View {
     var body: some View {
         @Bindable var store = appState.store
         let displayed = store.filteredItems()
-        let folderNamesByID: [String: String] = (appState.sidebarSelection == .trash || appState.sidebarSelection == .archive)
-            ? Dictionary(uniqueKeysWithValues: store.folders.map { ($0.id, $0.name) })
-            : [:]
+        let showHiddenSubtitles = appState.sidebarSelection == .trash || appState.sidebarSelection == .archive
 
         return List(selection: $store.selectedCipherIDs) {
             ForEach(displayed) { item in
-                listRowView(item: item, store: store, folderNamesByID: folderNamesByID)
+                listRowView(item: item, store: store, showHiddenSubtitles: showHiddenSubtitles)
             }
         }
         .listStyle(.inset)
@@ -68,13 +66,9 @@ struct MacVaultListColumnView: View {
     private func listRowView(
         item: VaultItemIndex,
         store: VaultStore,
-        folderNamesByID: [String: String]
+        showHiddenSubtitles: Bool
     ) -> some View {
-        let subtitle = VaultFeedbackFormatter.hiddenSubtitle(
-            for: item,
-            folderNamesByID: folderNamesByID,
-            locale: appState.localeOverride
-        )
+        let subtitle = showHiddenSubtitles ? item.hiddenSubtitle(folderNamesByID: store.folderNamesByID) : nil
         VaultItemRow(
             summary: item,
             showUsername: store.policy.showUsernamesInList,
@@ -117,7 +111,7 @@ struct MacVaultListColumnView: View {
     private var listColumnTitle: Text {
         switch appState.sidebarSelection {
         case .folder(let folderID):
-            Text(appState.store.folders.first { $0.id == folderID }?.name ?? "Folder")
+            Text(appState.store.folderNamesByID[folderID] ?? "Folder")
         case .some(let destination):
             destination.isWorkspaceOnly ? Text("Vault") : Text(destination.title)
         case .none:
@@ -177,20 +171,29 @@ struct MacVaultListColumnView: View {
             }
         } else {
             if item.type == .login, let username = item.subtitle, !username.isEmpty {
-                Button("Copy Username") { appState.copyUsername(username, cipherID: item.id) }
+                Button("Copy Username") {
+                    store.copyPlaintext(
+                        username,
+                        label: String(localized: "Username", bundle: .main),
+                        cipherID: item.id,
+                        isSensitive: false
+                    )
+                }
             }
             if item.type == .login {
-                Button("Copy Password") { appState.copyPassword(for: item) }
+                Button("Copy Password") { store.copyPassword(for: item) }
             }
             if item.hasValidTOTP {
-                Button("Copy Verification Code") { appState.copyTOTP(for: item) }
+                Button("Copy Verification Code") { store.copyTOTP(for: item) }
             }
 
             Divider()
 
             Button("Edit…") { appState.beginEditingItem(item) }
             Button(item.favorite ? "Unpin" : "Pin") { Task { await store.toggleFavorite(id: item.id) } }
-            Button("Clone Item") { appState.beginCloningItem(item) }
+            Button("Clone Item") {
+                store.clone(item: item) { clonedID in appState.selectClonedItem(clonedID) }
+            }
 
             Divider()
 
@@ -213,7 +216,6 @@ struct MacVaultDetailColumnView: View {
 
     var body: some View {
         let store = appState.store
-        let lifetime = appState.clipboardLifetime
 
         switch appState.sidebarSelection {
         case .codes:
@@ -222,49 +224,25 @@ struct MacVaultDetailColumnView: View {
                 onAddCodeLogin: { appState.beginCreatingNewItem() }
             )
         case .generator:
-            GeneratorScreen(viewModel: appState.generatorModel, clipboardLifetime: lifetime)
+            GeneratorScreen(viewModel: appState.generatorModel, clipboardLifetime: appState.clipboardLifetime)
         case .sync:
             SyncStatusScreen(store: store)
         default:
             if store.selectedCipherIDs.count > 1 {
                 MacBulkSelectionDetailView(appState: appState, selectedIDs: store.selectedCipherIDs)
             } else if let selectedID = store.selectedCipherID {
-                let selectedItem = store.item(for: selectedID)
                 ItemDetailScreen(
-                    viewModel: appState.itemDetailModel,
+                    store: store,
                     cipherID: selectedID,
-                    clipboardLifetime: lifetime,
-                    folders: store.folders,
+                    reloadToken: appState.detailReloadToken,
                     editCommandTrigger: appState.editCommandTrigger,
                     infoCommandTrigger: appState.infoCommandTrigger,
-                    contextResetToken: String(describing: appState.sidebarSelection),
-                    onEdit: { cipher in
-                        appState.beginEditing(
-                            cipher: cipher,
-                            repromptPassword: appState.itemDetailModel.currentVerifiedRepromptPassword()
-                        )
-                    },
-                    onTrash: {
-                        guard let item = selectedItem, !item.isTrashed else { return }
-                        store.softDelete(item: item)
-                    },
-                    onArchive: {
-                        Task {
-                            if selectedItem?.isArchived == true { await store.unarchive(id: selectedID) }
-                            else { await store.archive(id: selectedID) }
-                        }
-                    },
-                    onToggleFavorite: { Task { await store.toggleFavorite(id: selectedID) } },
-                    onRestore: { Task { await store.restore(id: selectedID) } },
-                    onDeletePermanently: {
-                        if let item = selectedItem {
-                            store.activeDialog = .permanentDelete(item)
-                        }
+                    onEdit: { cipher, repromptPassword in
+                        appState.beginEditing(cipher: cipher, repromptPassword: repromptPassword)
                     },
                     onCloned: { clonedID in
                         appState.selectClonedItem(clonedID)
-                    },
-                    onPasskeyDeleted: { Task { await store.refreshProjections() } }
+                    }
                 )
             } else {
                 ContentUnavailableView(

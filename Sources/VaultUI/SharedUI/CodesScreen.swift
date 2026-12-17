@@ -19,7 +19,6 @@ public struct TOTPEntry: Identifiable, Sendable, Equatable, Hashable {
 /// Enforces master-password reprompt for `reprompt != 0` items (never displays or copies
 /// plaintext codes without verification) and clears live codes on backgrounding.
 public struct CodesScreen: View {
-    @Environment(\.platformBridge) private var platformBridge
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     #if !os(macOS)
@@ -100,7 +99,7 @@ public struct CodesScreen: View {
                 }
             }
         }
-        .vaultHaptic(.lightImpact, trigger: copyTrigger)
+        .sensoryFeedback(.impact(weight: .light), trigger: copyTrigger)
         .onChange(of: scenePhase) { _, phase in
             if phase != .active {
                 entries = []
@@ -129,24 +128,22 @@ public struct CodesScreen: View {
         isLoading = true
         defer { isLoading = false }
         do {
-            let byID = Dictionary(uniqueKeysWithValues: store.allItems.map { ($0.id, $0) })
             let snapshots = try await store.engine.totpCodes(at: date)
             entries = snapshots.compactMap { snap in
-                guard let item = byID[snap.cipherID] else { return nil }
+                guard let item = store.itemsByID[snap.cipherID] else { return nil }
                 return TOTPEntry(item: item, snapshot: snap)
             }
             errorMessage = nil
         } catch {
-            errorMessage = VaultFeedbackFormatter.message(for: error)
+            errorMessage = VaultCoreError.map(error).localizedDescription
         }
     }
 
     private func tickCodes(at date: Date) async {
         guard !entries.isEmpty else { return }
         if let snapshots = try? await store.engine.totpCodes(at: date) {
-            let byID = Dictionary(uniqueKeysWithValues: store.allItems.map { ($0.id, $0) })
             entries = snapshots.compactMap { snap in
-                guard let item = byID[snap.cipherID] else { return nil }
+                guard let item = store.itemsByID[snap.cipherID] else { return nil }
                 return TOTPEntry(item: item, snapshot: snap)
             }
         }
@@ -206,7 +203,6 @@ public struct CodesScreen: View {
                                     }
                                     OTPRingCountdown(secondsRemaining: remaining, period: TimeInterval(selected.snapshot.period), size: 32)
                                 }
-                                OTPCountdownBar(secondsRemaining: remaining, period: TimeInterval(selected.snapshot.period))
                                 HStack {
                                     Text("\(Int(ceil(remaining)))s", bundle: .module)
                                         .font(VaultTokens.Typography.caption)
@@ -320,10 +316,9 @@ public struct CodesScreen: View {
         if let code = entry.snapshot.code, entry.item.reprompt == 0 {
             store.copyPlaintext(
                 code,
-                label: String(localized: "Verification Code"),
+                label: String(localized: "Verification Code", bundle: .module),
                 cipherID: entry.item.id,
-                isSensitive: true,
-                platform: platformBridge
+                isSensitive: true
             )
             copiedCipherID = entry.id
             copyTrigger &+= 1
@@ -333,8 +328,7 @@ public struct CodesScreen: View {
                 if copiedCipherID == targetID { copiedCipherID = nil }
             }
         } else {
-            // Enforces master-password reprompt via the single unified VaultStore pipeline!
-            store.copyTOTP(for: entry.item, platform: platformBridge)
+            store.copyTOTP(for: entry.item)
         }
     }
 

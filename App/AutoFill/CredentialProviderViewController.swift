@@ -1,8 +1,8 @@
 @preconcurrency import AuthenticationServices
-import os
 import SwiftUI
 import VaultBase
 import VaultCore
+import VaultUI
 
 #if canImport(UIKit)
 import UIKit
@@ -12,243 +12,27 @@ import AppKit
 typealias PlatformHostingController = NSHostingController
 #endif
 
-/// Tracks interactive, debounced search, and non-UI background tasks independently so a
-/// background callback (`report*`, conditional passkey upgrade, draft password save) can
-/// never cancel an active interactive UI request, while teardown (`viewDidDisappear` / `deinit`)
-/// cancels all tracked tasks cleanly.
-final class AutoFillTaskTracker: Sendable {
-    private struct State {
-        var interactive: (id: UUID, task: Task<Void, Never>)?
-        var search: (id: UUID, task: Task<Void, Never>)?
-        var background: [UUID: Task<Void, Never>] = [:]
-    }
-
-    private let state = OSAllocatedUnfairLock(initialState: State())
-
-    func runInteractive(_ operation: @escaping @MainActor () async -> Void) {
-        let id = UUID()
-        let cancelled: [Task<Void, Never>] = state.withLock { state in
-            var toCancel: [Task<Void, Never>] = []
-            if let priorSearch = state.search {
-                toCancel.append(priorSearch.task)
-                state.search = nil
-            }
-            if let priorInteractive = state.interactive {
-                toCancel.append(priorInteractive.task)
-            }
-            let task = Task { @MainActor [weak self] in
-                defer { self?.clearInteractive(id: id) }
-                await operation()
-            }
-            state.interactive = (id: id, task: task)
-            return toCancel
-        }
-        for task in cancelled {
-            task.cancel()
-        }
-    }
-
-    func runAwaitedInteractive<T: Sendable>(
-        _ operation: @escaping @MainActor () async throws -> T
-    ) async throws -> T {
-        try Task.checkCancellation()
-        let id = UUID()
-        let workTask = Task<T, Error> { @MainActor in
-            try await operation()
-        }
-        let wrapper = Task<Void, Never> { [weak self] in
-            defer { self?.clearInteractive(id: id) }
-            await withTaskCancellationHandler {
-                _ = try? await workTask.value
-            } onCancel: {
-                workTask.cancel()
-            }
-        }
-        let cancelled: [Task<Void, Never>] = state.withLock { state in
-            var toCancel: [Task<Void, Never>] = []
-            if let priorSearch = state.search {
-                toCancel.append(priorSearch.task)
-                state.search = nil
-            }
-            if let priorInteractive = state.interactive {
-                toCancel.append(priorInteractive.task)
-            }
-            state.interactive = (id: id, task: wrapper)
-            return toCancel
-        }
-        for task in cancelled {
-            task.cancel()
-        }
-        return try await withTaskCancellationHandler {
-            try await workTask.value
-        } onCancel: {
-            wrapper.cancel()
-            workTask.cancel()
-        }
-    }
-
-    func runSearch(_ operation: @escaping @MainActor () async -> Void) {
-        let id = UUID()
-        let priorSearch: Task<Void, Never>? = state.withLock { state in
-            let existing = state.search?.task
-            let task = Task { @MainActor [weak self] in
-                defer { self?.clearSearch(id: id) }
-                await operation()
-            }
-            state.search = (id: id, task: task)
-            return existing
-        }
-        priorSearch?.cancel()
-    }
-
-    func runBackground(
-        priority: TaskPriority = .userInitiated,
-        _ operation: @escaping @Sendable () async -> Void
-    ) {
-        let id = UUID()
-        state.withLock { state in
-            let task = Task(priority: priority) { [weak self] in
-                defer { self?.clearBackground(id: id) }
-                await operation()
-            }
-            state.background[id] = task
-        }
-    }
-
-    func cancelAll() {
-        let tasks: [Task<Void, Never>] = state.withLock { state in
-            var all: [Task<Void, Never>] = []
-            if let interactive = state.interactive {
-                all.append(interactive.task)
-                state.interactive = nil
-            }
-            if let search = state.search {
-                all.append(search.task)
-                state.search = nil
-            }
-            if !state.background.isEmpty {
-                all.append(contentsOf: state.background.values)
-                state.background.removeAll()
-            }
-            return all
-        }
-        for task in tasks {
-            task.cancel()
-        }
-    }
-
-    private func clearInteractive(id: UUID) {
-        state.withLock { state in
-            if state.interactive?.id == id {
-                state.interactive = nil
-            }
-        }
-    }
-
-    private func clearSearch(id: UUID) {
-        state.withLock { state in
-            if state.search?.id == id {
-                state.search = nil
-            }
-        }
-    }
-
-    private func clearBackground(id: UUID) {
-        state.withLock { state in
-            _ = state.background.removeValue(forKey: id)
-        }
-    }
-}
-
-/// Narrow host interface bridging focused AutoFill coordinators to `CredentialProviderViewController`
-/// while guaranteeing `environment.lockAndReset()` runs before every extension completion or cancel.
+/// Single-class AutoFill credential provider supporting passwords, passkeys, TOTP, and iOS save-password.
 @MainActor
-protocol AutoFillExtensionHost: AnyObject, Sendable {
-    var environment: AutoFillExtensionEnvironment { get }
-    var taskTracker: AutoFillTaskTracker { get }
+final class CredentialProviderViewController: ASCredentialProviderViewController {
+    private let pickerModel = AutoFillPickerModel()
+    private var hostingController: PlatformHostingController<AnyView>?
+    private var engine: AutoFillEngine?
+    private var activeTask: Task<Void, Never>?
+    private var searchTask: Task<Void, Never>?
 
-    func presentPickerRootView(_ rootView: AutoFillPickerContainerView)
-    func completePasswordRequest(with credential: ASPasswordCredential) async
-    func completePasskeyAssertionRequest(with credential: ASPasskeyAssertionCredential) async
-    func completeOneTimeCodeRequest(with credential: ASOneTimeCodeCredential) async
-    func completePasskeyRegistrationRequest(with credential: ASPasskeyRegistrationCredential) async
-    func cancelRequest(withCode code: ASExtensionError.Code) async
-    func cancelRequest(for error: Error) async
-
-    #if os(iOS)
-    func presentAuxiliaryView<V: View>(_ rootView: V)
-    func completeTextInsertRequest(with text: String) async
-    @available(iOS 26.2, *)
-    func completeGeneratePasswordRequest(results: [ASGeneratedPassword]) async
-    @available(iOS 26.2, *)
-    func completeSavePasswordRequest() async
-    #endif
-}
-
-/// Thin unified `ASCredentialProviderViewController` shell shared across iOS/iPadOS and macOS.
-/// Manages hosting controller lifecycle, memory warnings, task cancellation, and routes all
-/// `AuthenticationServices` callbacks to focused single-responsibility coordinators.
-@MainActor
-final class CredentialProviderViewController: ASCredentialProviderViewController, AutoFillExtensionHost {
-    let environment = AutoFillExtensionEnvironment()
-    let taskTracker = AutoFillTaskTracker()
-
-    private var hostingController: PlatformHostingController<AutoFillPickerContainerView>?
-    #if os(iOS)
-    private var auxiliaryHostingController: UIViewController?
-    #endif
-
-    private lazy var directFillCoordinator = AutoFillDirectFillCoordinator(host: self)
-    private lazy var passkeyCoordinator = AutoFillPasskeyCoordinator(host: self)
-    private lazy var credentialUpdateCoordinator = AutoFillCredentialUpdateCoordinator(host: self)
-    private lazy var pickerCoordinator = AutoFillPickerCoordinator(
-        host: self,
-        directFillCoordinator: directFillCoordinator
-    )
-    #if os(iOS)
-    private var createdSaveAndTextInsertCoordinator: AutoFillSaveAndTextInsertCoordinator?
-    private var saveAndTextInsertCoordinator: AutoFillSaveAndTextInsertCoordinator {
-        if let createdSaveAndTextInsertCoordinator {
-            return createdSaveAndTextInsertCoordinator
-        }
-        let coordinator = AutoFillSaveAndTextInsertCoordinator(
-            host: self,
-            pickerCoordinator: pickerCoordinator
-        )
-        createdSaveAndTextInsertCoordinator = coordinator
-        return coordinator
-    }
-    #endif
-
-    deinit {
-        taskTracker.cancelAll()
-    }
-
-    // MARK: - Platform View Lifecycle
+    private var activeDomains: [String] = []
+    private var activePasskeyParams: ASPasskeyCredentialRequestParameters?
 
     #if canImport(UIKit)
-    override func viewDidDisappear(_ animated: Bool) {
-        super.viewDidDisappear(animated)
-        #if os(iOS)
-        createdSaveAndTextInsertCoordinator?.invalidateTextInsert()
-        #endif
-        taskTracker.cancelAll()
-        let env = environment
-        Task { await env.lockAndReset() }
-    }
-
     override func didReceiveMemoryWarning() {
         super.didReceiveMemoryWarning()
-        let env = environment
-        if viewIfLoaded?.window != nil {
-            Task { await env.handleMemoryWarning() }
-        } else {
-            #if os(iOS)
-            createdSaveAndTextInsertCoordinator?.invalidateTextInsert()
-            #endif
-            taskTracker.cancelAll()
-            Task { await env.lockAndReset() }
-        }
+        if let engine { Task { await engine.handleMemoryWarning() } }
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        teardown()
     }
     #elseif canImport(AppKit)
     override func loadView() {
@@ -259,164 +43,417 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
 
     override func viewDidDisappear() {
         super.viewDidDisappear()
-        taskTracker.cancelAll()
-        let env = environment
-        Task { await env.lockAndReset() }
+        teardown()
     }
     #endif
 
-    // MARK: - Direct QuickType AutoFill Routing
+    // MARK: - Direct QuickType Fill
 
-    override func provideCredentialWithoutUserInteraction(
-        for credentialRequest: any ASCredentialRequest
-    ) {
-        directFillCoordinator.provideCredentialWithoutUserInteraction(for: credentialRequest)
+    override func provideCredentialWithoutUserInteraction(for credentialRequest: any ASCredentialRequest) {
+        cancel(code: .userInteractionRequired)
     }
 
-    override func prepareInterfaceToProvideCredential(
-        for credentialRequest: any ASCredentialRequest
-    ) {
-        directFillCoordinator.prepareInterfaceToProvideCredential(for: credentialRequest)
+    override func prepareInterfaceToProvideCredential(for credentialRequest: any ASCredentialRequest) {
+        runTask { [weak self] in
+            guard let self else { return }
+            do {
+                let engine = try await self.unlockEngine(reason: String(localized: "Authenticate to fill your credential."))
+                guard !Task.isCancelled else { return }
+                let policy = await engine.policy()
+
+                switch credentialRequest {
+                case let req as ASPasswordCredentialRequest:
+                    guard let id = req.credentialIdentity as? ASPasswordCredentialIdentity,
+                          let cipherID = id.recordIdentifier, !cipherID.isEmpty else {
+                        throw AutoFillError.itemNotFound
+                    }
+                    try await self.completePasswordFill(
+                        engine: engine,
+                        cipherID: cipherID,
+                        expectedDomains: [id.serviceIdentifier.identifier],
+                        policy: policy
+                    )
+
+                case let req as ASPasskeyCredentialRequest:
+                    guard let id = req.credentialIdentity as? ASPasskeyCredentialIdentity,
+                          let cipherID = id.recordIdentifier, !cipherID.isEmpty else {
+                        throw AutoFillError.invalidCredentialMaterial
+                    }
+                    try await self.completePasskeyAssertion(
+                        engine: engine,
+                        cipherID: cipherID,
+                        credentialID: id.credentialID,
+                        rpID: id.relyingPartyIdentifier,
+                        clientDataHash: req.clientDataHash
+                    )
+
+                case let req as ASOneTimeCodeCredentialRequest:
+                    guard let id = req.credentialIdentity as? ASOneTimeCodeCredentialIdentity,
+                          let cipherID = id.recordIdentifier, !cipherID.isEmpty else {
+                        throw AutoFillError.itemNotFound
+                    }
+                    try await self.completeTOTPFill(engine: engine, cipherID: cipherID)
+
+                default:
+                    throw AutoFillError.invalidCredentialMaterial
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                if let af = error as? AutoFillError, af == .itemNotFound {
+                    await SystemCredentialIdentityPublisher.removeStaleBestEffort(credentialRequest.credentialIdentity)
+                }
+                self.cancel(for: error)
+            }
+        }
     }
 
-    // MARK: - Passkey Registration Routing
+    // MARK: - Interactive Passkey Registration
 
-    override func prepareInterface(
-        forPasskeyRegistration registrationRequest: any ASCredentialRequest
-    ) {
-        passkeyCoordinator.prepareInterface(forPasskeyRegistration: registrationRequest)
+    override func prepareInterface(forPasskeyRegistration registrationRequest: any ASCredentialRequest) {
+        guard let request = registrationRequest as? ASPasskeyCredentialRequest,
+              let identity = request.credentialIdentity as? ASPasskeyCredentialIdentity else {
+            cancel(for: AutoFillError.invalidCredentialMaterial)
+            return
+        }
+
+        presentLoading(domain: identity.relyingPartyIdentifier, kind: .passkey)
+        runTask { [weak self] in
+            guard let self else { return }
+            do {
+                let engine = try await self.unlockEngine(reason: String(localized: "Authenticate to save a new passkey in OpenVault."))
+                guard !Task.isCancelled else { return }
+
+                let algorithms = request.supportedAlgorithms.compactMap { COSEAlgorithm(rawValue: $0.rawValue) }
+                if !request.supportedAlgorithms.isEmpty && algorithms.isEmpty {
+                    throw AutoFillError.unsupportedAlgorithm
+                }
+                let excluded = (request.excludedCredentials ?? []).map(\.credentialID)
+                let output = try await engine.registerPasskey(
+                    rpID: identity.relyingPartyIdentifier,
+                    rpName: identity.relyingPartyIdentifier,
+                    userHandle: identity.userHandle,
+                    userName: identity.userName,
+                    userDisplayName: identity.userName,
+                    clientDataHash: request.clientDataHash,
+                    supportedAlgorithms: algorithms.isEmpty ? [.es256, .edDSA] : algorithms,
+                    excludedCredentialIDs: excluded
+                )
+                guard !Task.isCancelled else { return }
+
+                let normalizedRP = DomainNormalizer.normalizeRPID(identity.relyingPartyIdentifier) ?? identity.relyingPartyIdentifier
+                await SystemCredentialIdentityPublisher.saveBestEffort([
+                    PublishedCredentialIdentity(
+                        recordIdentifier: output.cipherID,
+                        kind: .passkey,
+                        serviceIdentifier: normalizedRP,
+                        user: identity.userName,
+                        rpID: normalizedRP,
+                        credentialID: output.credentialID,
+                        userHandle: identity.userHandle,
+                        rank: 15
+                    ),
+                ])
+                let credential = ASPasskeyRegistrationCredential(
+                    relyingParty: identity.relyingPartyIdentifier,
+                    clientDataHash: request.clientDataHash,
+                    credentialID: output.credentialID,
+                    attestationObject: output.attestationObject
+                )
+                await self.extensionContext.completeRegistrationRequest(using: credential)
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.cancel(for: error)
+            }
+        }
     }
 
-    override func performWithoutUserInteractionIfPossible(
-        passkeyRegistration registrationRequest: ASPasskeyCredentialRequest
-    ) {
-        passkeyCoordinator.performWithoutUserInteractionIfPossible(
-            passkeyRegistration: registrationRequest
-        )
-    }
+    // MARK: - Manual Credential Picker
 
-    // MARK: - Relying-Party Credential Update Reports Routing
-
-    override func reportPublicKeyCredentialUpdate(
-        forRelyingParty relyingParty: String,
-        userHandle: Data,
-        newName: String
-    ) {
-        credentialUpdateCoordinator.reportPublicKeyCredentialUpdate(
-            forRelyingParty: relyingParty,
-            userHandle: userHandle,
-            newName: newName
-        )
-    }
-
-    override func reportUnknownPublicKeyCredential(
-        forRelyingParty relyingParty: String,
-        credentialID: Data
-    ) {
-        credentialUpdateCoordinator.reportUnknownPublicKeyCredential(
-            forRelyingParty: relyingParty,
-            credentialID: credentialID
-        )
-    }
-
-    override func reportAllAcceptedPublicKeyCredentials(
-        forRelyingParty relyingParty: String,
-        userHandle: Data,
-        acceptedCredentialIDs: [Data]
-    ) {
-        credentialUpdateCoordinator.reportAllAcceptedPublicKeyCredentials(
-            forRelyingParty: relyingParty,
-            userHandle: userHandle,
-            acceptedCredentialIDs: acceptedCredentialIDs
-        )
-    }
-
-    override func reportUnusedPasswordCredential(
-        forDomain domain: String,
-        userName: String
-    ) {
-        credentialUpdateCoordinator.reportUnusedPasswordCredential(
-            forDomain: domain,
-            userName: userName
-        )
-    }
-
-    // MARK: - Manual Credential Picker Routing
-
-    override func prepareCredentialList(
-        for serviceIdentifiers: [ASCredentialServiceIdentifier]
-    ) {
-        pickerCoordinator.prepareCredentialList(for: serviceIdentifiers)
+    override func prepareCredentialList(for serviceIdentifiers: [ASCredentialServiceIdentifier]) {
+        preparePicker(domains: serviceIdentifiers.map(\.identifier), kind: .password, passkeyParams: nil)
     }
 
     override func prepareCredentialList(
         for serviceIdentifiers: [ASCredentialServiceIdentifier],
         requestParameters: ASPasskeyCredentialRequestParameters
     ) {
-        pickerCoordinator.prepareCredentialList(
-            for: serviceIdentifiers,
-            requestParameters: requestParameters
-        )
+        let domains = [requestParameters.relyingPartyIdentifier] + serviceIdentifiers.map(\.identifier)
+        preparePicker(domains: domains, kind: .passkey, passkeyParams: requestParameters)
     }
 
-    override func prepareOneTimeCodeCredentialList(
-        for serviceIdentifiers: [ASCredentialServiceIdentifier]
+    override func prepareOneTimeCodeCredentialList(for serviceIdentifiers: [ASCredentialServiceIdentifier]) {
+        preparePicker(domains: serviceIdentifiers.map(\.identifier), kind: .oneTimeCode, passkeyParams: nil)
+    }
+
+    private func preparePicker(
+        domains: [String],
+        kind: CredentialKind,
+        passkeyParams: ASPasskeyCredentialRequestParameters?
     ) {
-        pickerCoordinator.prepareOneTimeCodeCredentialList(for: serviceIdentifiers)
+        activeDomains = domains
+        activePasskeyParams = passkeyParams
+        let label = domains.first.flatMap { DomainNormalizer.normalizeURI($0)?.host ?? $0 } ?? ""
+        presentLoading(domain: label, kind: kind)
+
+        pickerModel.onCancel = { [weak self] in self?.cancel(code: .userCanceled) }
+        pickerModel.onRetryUnlock = { [weak self] in
+            guard let self else { return }
+            self.preparePicker(domains: self.activeDomains, kind: self.pickerModel.kind, passkeyParams: self.activePasskeyParams)
+        }
+        pickerModel.onSearch = { [weak self] query in self?.handleSearch(query: query) }
+        pickerModel.onSelect = { [weak self] candidate in self?.handleSelection(candidate) }
+
+        runTask { [weak self] in
+            guard let self else { return }
+            do {
+                let engine = try await self.unlockEngine(reason: String(localized: "Unlock OpenVault to browse credentials."))
+                guard !Task.isCancelled else { return }
+                let matches = try await engine.candidates(forDomains: domains, kind: kind)
+                guard !Task.isCancelled else { return }
+                self.pickerModel.candidates = matches
+                self.pickerModel.statusMessage = nil
+                self.pickerModel.canRetryUnlock = false
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.pickerModel.candidates = []
+                self.pickerModel.statusKind = .error
+                self.pickerModel.statusMessage = error.localizedDescription
+                self.pickerModel.canRetryUnlock = true
+            }
+        }
     }
 
-    // MARK: - iOS Text-to-Insert, Generate Password & Save Password Routing
+    private func handleSearch(query: String) {
+        searchTask?.cancel()
+        searchTask = Task { [weak self] in
+            guard let self, let engine = self.engine, await engine.isUnlocked else { return }
+            do {
+                let results: [CredentialCandidate]
+                if query.isEmpty {
+                    results = try await engine.candidates(forDomains: self.activeDomains, kind: self.pickerModel.kind)
+                } else {
+                    results = try await engine.searchCandidates(
+                        query: query,
+                        kind: self.pickerModel.kind,
+                        rpID: self.activePasskeyParams?.relyingPartyIdentifier
+                    )
+                }
+                guard !Task.isCancelled else { return }
+                self.pickerModel.candidates = results
+                self.pickerModel.statusMessage = nil
+            } catch {}
+        }
+    }
+
+    private func handleSelection(_ candidate: CredentialCandidate) {
+        runTask { [weak self] in
+            guard let self else { return }
+            do {
+                let engine = try await self.unlockEngine(reason: String(localized: "Authenticate to fill this credential."))
+                guard !Task.isCancelled else { return }
+                let policy = await engine.policy()
+                switch candidate.kind {
+                case .password:
+                    try await self.completePasswordFill(engine: engine, cipherID: candidate.cipherID, expectedDomains: [], policy: policy)
+                case .oneTimeCode:
+                    try await self.completeTOTPFill(engine: engine, cipherID: candidate.cipherID)
+                case .passkey:
+                    guard let params = self.activePasskeyParams,
+                          let credID = candidate.passkeyCredentialID else {
+                        throw AutoFillError.invalidCredentialMaterial
+                    }
+                    try await self.completePasskeyAssertion(
+                        engine: engine,
+                        cipherID: candidate.cipherID,
+                        credentialID: credID,
+                        rpID: params.relyingPartyIdentifier,
+                        clientDataHash: params.clientDataHash
+                    )
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.pickerModel.statusKind = .error
+                self.pickerModel.statusMessage = error.localizedDescription
+            }
+        }
+    }
+
+    // MARK: - iOS Save Password
 
     #if os(iOS)
-    override func prepareInterfaceForUserChoosingTextToInsert() {
-        saveAndTextInsertCoordinator.prepareInterfaceForUserChoosingTextToInsert()
+    @available(iOS 26.2, *)
+    override func performWithoutUserInteractionIfPossible(savePasswordRequest _: ASSavePasswordRequest) {
+        cancel(code: .userInteractionRequired)
     }
 
     @available(iOS 26.2, *)
-    override func performWithoutUserInteraction(
-        generatePasswordsRequest: ASGeneratePasswordsRequest
-    ) {
-        saveAndTextInsertCoordinator.performWithoutUserInteraction(
-            generatePasswordsRequest: generatePasswordsRequest
-        )
-    }
+    override func prepareInterface(for savePasswordRequest: ASSavePasswordRequest) {
+        let serviceID = savePasswordRequest.serviceIdentifier.identifier
+        let host = DomainNormalizer.normalizeURI(serviceID)?.host ?? serviceID
+        let initialTitle = savePasswordRequest.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? host
+        let initialUser = savePasswordRequest.credential.user
+        let password = savePasswordRequest.credential.password
 
-    @available(iOS 26.2, *)
-    override func prepareInterface(
-        for generatePasswordsRequest: ASGeneratePasswordsRequest
-    ) {
-        saveAndTextInsertCoordinator.prepareInterface(for: generatePasswordsRequest)
-    }
+        presentLoading(domain: host, kind: .password)
+        runTask { [weak self] in
+            guard let self else { return }
+            do {
+                let engine = try await self.unlockEngine(reason: String(localized: "Authenticate to save this password in OpenVault."))
+                guard !Task.isCancelled else { return }
+                let matches = (try? await engine.candidates(forDomains: [host], kind: .password)) ?? []
+                guard !Task.isCancelled else { return }
 
-    @available(iOS 26.2, *)
-    override func performWithoutUserInteractionIfPossible(
-        savePasswordRequest: ASSavePasswordRequest
-    ) {
-        saveAndTextInsertCoordinator.performWithoutUserInteractionIfPossible(
-            savePasswordRequest: savePasswordRequest
-        )
-    }
-
-    @available(iOS 26.2, *)
-    override func prepareInterface(
-        for savePasswordRequest: ASSavePasswordRequest
-    ) {
-        saveAndTextInsertCoordinator.prepareInterface(for: savePasswordRequest)
+                let saveView = AutoFillSavePasswordView(
+                    serviceIdentifier: host,
+                    existingMatches: matches,
+                    initialTitle: initialTitle,
+                    initialUsername: initialUser,
+                    password: password,
+                    onSave: { [weak self] title, user, targetCipherID in
+                        guard let self else { return }
+                        self.runTask { [weak self] in
+                            guard let self else { return }
+                            do {
+                                let active = try await self.unlockEngine(reason: String(localized: "Authenticate to save this password in OpenVault."))
+                                let savedID = try await active.savePassword(
+                                    domain: host,
+                                    username: user,
+                                    password: password,
+                                    title: title,
+                                    existingCipherID: targetCipherID
+                                )
+                                await SystemCredentialIdentityPublisher.saveBestEffort([
+                                    PublishedCredentialIdentity(
+                                        recordIdentifier: savedID,
+                                        kind: .password,
+                                        serviceIdentifier: host,
+                                        user: user.isEmpty ? title : user,
+                                        rank: 10
+                                    ),
+                                ])
+                                await self.extensionContext.completeSavePasswordRequest()
+                            } catch {
+                                self.cancel(for: error)
+                            }
+                        }
+                    },
+                    onCancel: { [weak self] in self?.cancel(code: .userCanceled) }
+                )
+                self.embedRootView(saveView)
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.cancel(for: error)
+            }
+        }
     }
     #endif
 
-    // MARK: - AutoFillExtensionHost (Presentation & Safe Completion)
+    // MARK: - Shared Fill Completion Helpers
 
-    func presentPickerRootView(_ rootView: AutoFillPickerContainerView) {
-        if let hostingController {
-            hostingController.rootView = rootView
+    private func completePasswordFill(
+        engine: AutoFillEngine,
+        cipherID: String,
+        expectedDomains: [String],
+        policy: CorePolicySnapshot
+    ) async throws {
+        let filled = try await engine.fillPassword(
+            cipherID: cipherID,
+            expectedDomains: expectedDomains,
+            includeTOTP: policy.autoCopyTOTPOnFill
+        )
+        guard !Task.isCancelled else { return }
+        if let otp = filled.totpCode {
+            let lifetime: TimeInterval? = policy.clipboardClearSeconds > 0 ? TimeInterval(policy.clipboardClearSeconds) : nil
+            VaultClipboard.shared.copySecret(otp, lifetime: lifetime)
+        }
+        extensionContext.completeRequest(withSelectedCredential: ASPasswordCredential(user: filled.username, password: filled.password))
+    }
+
+    private func completeTOTPFill(engine: AutoFillEngine, cipherID: String) async throws {
+        let filled = try await engine.fillTOTP(cipherID: cipherID)
+        guard !Task.isCancelled else { return }
+        await extensionContext.completeOneTimeCodeRequest(using: ASOneTimeCodeCredential(code: filled.code))
+    }
+
+    private func completePasskeyAssertion(
+        engine: AutoFillEngine,
+        cipherID: String,
+        credentialID: Data,
+        rpID: String,
+        clientDataHash: Data
+    ) async throws {
+        let assertion = try await engine.assertPasskey(
+            cipherID: cipherID,
+            credentialID: credentialID,
+            rpID: rpID,
+            clientDataHash: clientDataHash
+        )
+        guard !Task.isCancelled else { return }
+        let credential = ASPasskeyAssertionCredential(
+            userHandle: assertion.userHandle,
+            relyingParty: rpID,
+            signature: assertion.signature,
+            clientDataHash: clientDataHash,
+            authenticatorData: assertion.authenticatorData,
+            credentialID: assertion.credentialID
+        )
+        await extensionContext.completeAssertionRequest(using: credential)
+    }
+
+    // MARK: - Engine & View Embedding Helpers
+
+    private func unlockEngine(reason: String) async throws -> AutoFillEngine {
+        if let engine, await engine.isUnlocked { return engine }
+        let activeEngine: AutoFillEngine
+        if let existing = engine {
+            activeEngine = existing
+        } else {
+            let containerURL = try HostContainerBootstrap.resolveContainerURL(
+                appGroupID: OpenVaultConstants.configuredAppGroupID,
+                failWhenConfiguredAppGroupUnavailable: true
+            )
+            let db = VaultDatabase(directoryURL: containerURL)
+            let kc = KeychainStore(configuration: .dataProtection(
+                accessGroup: OpenVaultConstants.keychainAccessGroup,
+                service: OpenVaultConstants.keychainService
+            ))
+            #if os(iOS)
+            let devType = DeviceMetadata.DeviceType.iOS
+            #else
+            let devType = DeviceMetadata.DeviceType.macOSDesktop
+            #endif
+            activeEngine = AutoFillEngine(
+                database: db,
+                keychain: kc,
+                device: DeviceMetadata(
+                    type: devType,
+                    identifier: OpenVaultConstants.persistentDeviceIdentifier(),
+                    name: "OpenVault AutoFill"
+                )
+            )
+            engine = activeEngine
+        }
+        try await activeEngine.unlockWithBiometrics(reason: reason)
+        return activeEngine
+    }
+
+    private func presentLoading(domain: String, kind: CredentialKind) {
+        pickerModel.domainLabel = domain
+        pickerModel.kind = kind
+        pickerModel.candidates = []
+        pickerModel.statusKind = .loading
+        pickerModel.statusMessage = String(localized: "Unlocking OpenVault…")
+        pickerModel.canRetryUnlock = false
+        embedRootView(AutoFillPickerView(model: pickerModel))
+    }
+
+    private func embedRootView<V: View>(_ root: V) {
+        let wrapped = AnyView(root)
+        if let existing = hostingController {
+            existing.rootView = wrapped
             return
         }
-
-        let host = PlatformHostingController(rootView: rootView)
-        #if os(iOS)
-        clearAuxiliaryHostingController()
-        #endif
+        let host = PlatformHostingController(rootView: wrapped)
         addChild(host)
         host.view.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(host.view)
@@ -429,109 +466,40 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         #if canImport(UIKit)
         host.didMove(toParent: self)
         #endif
-        self.hostingController = host
+        hostingController = host
     }
 
-    func completePasswordRequest(with credential: ASPasswordCredential) async {
-        await environment.lockAndReset()
-        extensionContext.completeRequest(withSelectedCredential: credential, completionHandler: nil)
+    private func runTask(_ operation: @escaping @MainActor () async -> Void) {
+        activeTask?.cancel()
+        activeTask = Task { @MainActor in await operation() }
     }
 
-    func completePasskeyAssertionRequest(with credential: ASPasskeyAssertionCredential) async {
-        await environment.lockAndReset()
-        extensionContext.completeAssertionRequest(using: credential, completionHandler: nil)
+    private func cancel(code: ASExtensionError.Code) {
+        extensionContext.cancelRequest(withError: NSError(domain: ASExtensionErrorDomain, code: code.rawValue))
     }
 
-    func completeOneTimeCodeRequest(with credential: ASOneTimeCodeCredential) async {
-        await environment.lockAndReset()
-        extensionContext.completeOneTimeCodeRequest(using: credential, completionHandler: nil)
-    }
-
-    func completePasskeyRegistrationRequest(with credential: ASPasskeyRegistrationCredential) async {
-        await environment.lockAndReset()
-        await extensionContext.completeRegistrationRequest(using: credential)
-    }
-
-    func cancelRequest(withCode code: ASExtensionError.Code) async {
-        #if os(iOS)
-        createdSaveAndTextInsertCoordinator?.invalidateTextInsert()
-        #endif
-        await environment.lockAndReset()
-        extensionContext.cancelRequest(withError: NSError(
-            domain: ASExtensionErrorDomain,
-            code: code.rawValue
-        ))
-    }
-
-    func cancelRequest(for error: Error) async {
+    private func cancel(for error: Error) {
         let code: ASExtensionError.Code
-        if let afError = error as? AutoFillError {
-            switch afError {
-            case .cancelled:
-                code = .userCanceled
-            case .locked, .noAccount, .repromptRequired:
-                code = .userInteractionRequired
-            case .itemNotFound:
-                code = .credentialIdentityNotFound
-            case .excludedCredentialMatch:
-                code = .matchedExcludedCredential
-            default:
-                code = .failed
+        if let af = error as? AutoFillError {
+            switch af {
+            case .cancelled: code = .userCanceled
+            case .itemNotFound: code = .credentialIdentityNotFound
+            default: code = .failed
             }
         } else {
             code = .failed
         }
-        await cancelRequest(withCode: code)
+        cancel(code: code)
     }
 
-    #if os(iOS)
-    func presentAuxiliaryView<V: View>(_ rootView: V) {
-        if let hostingController {
-            hostingController.willMove(toParent: nil)
-            hostingController.view.removeFromSuperview()
-            hostingController.removeFromParent()
-            self.hostingController = nil
+    private func teardown() {
+        activeTask?.cancel()
+        activeTask = nil
+        searchTask?.cancel()
+        searchTask = nil
+        if let engine {
+            self.engine = nil
+            Task { await engine.lock() }
         }
-        clearAuxiliaryHostingController()
-
-        let host = UIHostingController(rootView: rootView)
-        addChild(host)
-        host.view.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(host.view)
-        NSLayoutConstraint.activate([
-            host.view.topAnchor.constraint(equalTo: view.topAnchor),
-            host.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            host.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            host.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-        ])
-        host.didMove(toParent: self)
-        auxiliaryHostingController = host
     }
-
-    func completeTextInsertRequest(with text: String) async {
-        createdSaveAndTextInsertCoordinator?.invalidateTextInsert()
-        await environment.lockAndReset()
-        extensionContext.completeRequest(withTextToInsert: text, completionHandler: nil)
-    }
-
-    @available(iOS 26.2, *)
-    func completeGeneratePasswordRequest(results: [ASGeneratedPassword]) async {
-        await environment.lockAndReset()
-        extensionContext.completeGeneratePasswordRequest(results: results, completionHandler: nil)
-    }
-
-    @available(iOS 26.2, *)
-    func completeSavePasswordRequest() async {
-        await environment.lockAndReset()
-        extensionContext.completeSavePasswordRequest(completionHandler: nil)
-    }
-
-    private func clearAuxiliaryHostingController() {
-        guard let auxiliaryHostingController else { return }
-        auxiliaryHostingController.willMove(toParent: nil)
-        auxiliaryHostingController.view.removeFromSuperview()
-        auxiliaryHostingController.removeFromParent()
-        self.auxiliaryHostingController = nil
-    }
-    #endif
 }

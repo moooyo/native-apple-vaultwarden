@@ -84,9 +84,11 @@ struct MacMenuBarPopoverView: View {
                     Text("Sign in to access your vault from the menu bar.")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
-                    ProminentActionButton(title: appState.localized("Open OpenVault"), fullWidth: true) {
-                        openMainWindow()
+                    Button { openMainWindow() } label: {
+                        Text("Open OpenVault").frame(maxWidth: .infinity)
                     }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
                 }
                 .padding(.horizontal, 14)
                 .padding(.bottom, 14)
@@ -120,12 +122,7 @@ struct MacMenuBarPopoverView: View {
             if let error = unlockError { ErrorBannerView(message: error) }
 
             if account.biometricUnlockEnabled {
-                ProminentActionButton(
-                    title: appState.localized("Unlock with Touch ID"),
-                    systemImage: "touchid",
-                    isLoading: isUnlockingWithBiometrics,
-                    fullWidth: true
-                ) {
+                Button {
                     guard !isUnlockingWithBiometrics else { return }
                     isUnlockingWithBiometrics = true
                     unlockError = nil
@@ -133,13 +130,25 @@ struct MacMenuBarPopoverView: View {
                         defer { isUnlockingWithBiometrics = false }
                         do {
                             try await appState.store.unlockWithBiometrics(
-                                reason: appState.localized("Unlock OpenVault for \(account.email)")
+                                reason: String(localized: "Unlock OpenVault for \(account.email)", bundle: .main)
                             )
                         } catch {
-                            unlockError = VaultFeedbackFormatter.message(for: error)
+                            unlockError = error.localizedDescription
                         }
                     }
+                } label: {
+                    HStack(spacing: 8) {
+                        if isUnlockingWithBiometrics {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "touchid")
+                        }
+                        Text("Unlock with Touch ID")
+                    }
+                    .frame(maxWidth: .infinity)
                 }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
                 .disabled(isUnlockingWithBiometrics)
             }
 
@@ -223,7 +232,7 @@ struct MacMenuBarPopoverView: View {
                 systemImage: "lock.fill",
                 shortcutHint: appState.globalHotKeyManager.isRegistered ? "⇧⌘L" : nil
             ) {
-                appState.lockVault()
+                Task { await appState.store.lock() }
             }
             .keyboardShortcut("l", modifiers: [.shift, .command])
         }
@@ -417,26 +426,27 @@ struct MacMenuBarPopoverView: View {
     }
 
     private func copyQuickUsername(_ username: String, cipherID: String) {
-        appState.copyUsername(username, cipherID: cipherID, showToast: false)
+        VaultClipboard.shared.copyPlaintext(username)
+        Task { await appState.engine.recordItemUse(cipherID: cipherID) }
         flashCopied("\(cipherID)-u")
-        VaultAccessibility.announce(appState.localized("Copied username"))
+        VaultAccessibility.announce(String(localized: "Copied username", bundle: .main))
     }
 
     private func copyQuickPassword(item: VaultItemIndex) {
         if item.reprompt != 0 {
             appState.navigateToCipher(id: item.id)
             openMainWindow()
-            appState.copyPassword(for: item)
+            appState.store.copyPassword(for: item)
             return
         }
         let lifetime = appState.clipboardLifetime
         Task {
             if let detail = try? await appState.engine.cipherDetail(id: item.id),
                let value = detail.login?.password, !value.isEmpty {
-                appState.platformBridge.copySecret(value, lifetime: lifetime)
+                VaultClipboard.shared.copySecret(value, lifetime: lifetime)
                 await appState.engine.recordItemUse(cipherID: item.id)
                 flashCopied("\(item.id)-p")
-                VaultAccessibility.announce(appState.localized("Copied password"))
+                VaultAccessibility.announce(String(localized: "Copied password", bundle: .main))
             }
         }
     }
@@ -445,17 +455,17 @@ struct MacMenuBarPopoverView: View {
         if item.reprompt != 0 {
             appState.navigateToCipher(id: item.id)
             openMainWindow()
-            appState.copyTOTP(for: item)
+            appState.store.copyTOTP(for: item)
             return
         }
         let lifetime = appState.clipboardLifetime
         Task {
             if let snapshot = try? await appState.engine.totpCode(cipherID: item.id, at: Date()),
                let code = snapshot.code {
-                appState.platformBridge.copySecret(code, lifetime: lifetime)
+                VaultClipboard.shared.copySecret(code, lifetime: lifetime)
                 await appState.engine.recordItemUse(cipherID: item.id)
                 flashCopied("\(item.id)-c")
-                VaultAccessibility.announce(appState.localized("Copied verification code"))
+                VaultAccessibility.announce(String(localized: "Copied verification code", bundle: .main))
             }
         }
     }

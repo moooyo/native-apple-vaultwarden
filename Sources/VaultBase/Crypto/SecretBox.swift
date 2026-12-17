@@ -12,20 +12,6 @@ public enum SecureBytes {
         _ = memset_s(base, bytes.count, 0, bytes.count)
     }
 
-    /// Wipes `span` in place with `memset_s` to prevent dead-store elimination.
-    public static func erase(_ span: inout MutableRawSpan) {
-        span.withUnsafeMutableBytes { ptr in
-            erase(ptr)
-        }
-    }
-
-    /// Wipes `span` in place with `memset_s` to prevent dead-store elimination.
-    public static func erase(_ span: inout MutableSpan<UInt8>) {
-        span.withUnsafeMutableBytes { ptr in
-            erase(ptr)
-        }
-    }
-
     /// Constant-time equality comparison for equal-length buffers.
     public static func constantTimeEqual(
         _ lhs: UnsafeRawBufferPointer,
@@ -45,30 +31,6 @@ public enum SecureBytes {
         }
         return diff == 0
         #endif
-    }
-
-    /// Constant-time equality comparison for equal-length `RawSpan`s.
-    public static func constantTimeEqual(
-        _ lhs: RawSpan,
-        _ rhs: RawSpan
-    ) -> Bool {
-        lhs.withUnsafeBytes { lhsBuf in
-            rhs.withUnsafeBytes { rhsBuf in
-                constantTimeEqual(lhsBuf, rhsBuf)
-            }
-        }
-    }
-
-    /// Constant-time equality comparison for equal-length byte `Span`s.
-    public static func constantTimeEqual(
-        _ lhs: Span<UInt8>,
-        _ rhs: Span<UInt8>
-    ) -> Bool {
-        lhs.withUnsafeBytes { lhsBuf in
-            rhs.withUnsafeBytes { rhsBuf in
-                constantTimeEqual(lhsBuf, rhsBuf)
-            }
-        }
     }
 }
 
@@ -110,33 +72,6 @@ public final class SecretBox: @unchecked Sendable {
         }
     }
 
-    public convenience init(copying bytes: [UInt8]) {
-        self.init(count: bytes.count)
-        if !bytes.isEmpty {
-            bytes.withUnsafeBytes { source in
-                withUnsafeMutableBytes { $0.copyMemory(from: source) }
-            }
-        }
-    }
-
-    public convenience init(copying bytes: Span<UInt8>) {
-        self.init(count: bytes.count)
-        if !bytes.isEmpty {
-            bytes.withUnsafeBytes { source in
-                withUnsafeMutableBytes { $0.copyMemory(from: source) }
-            }
-        }
-    }
-
-    public convenience init(copying bytes: RawSpan) {
-        self.init(count: bytes.byteCount)
-        if !bytes.isEmpty {
-            bytes.withUnsafeBytes { source in
-                withUnsafeMutableBytes { $0.copyMemory(from: source) }
-            }
-        }
-    }
-
     public func withUnsafeBytes<R: ~Copyable>(
         _ body: (UnsafeRawBufferPointer) throws -> R
     ) rethrows -> R {
@@ -160,88 +95,12 @@ public final class SecretBox: @unchecked Sendable {
         }
     }
 
-    public func withSpan<R: ~Copyable>(
-        _ body: (Span<UInt8>) throws -> R
-    ) rethrows -> R {
-        let byteCount = count
-        return try state.withLock { locked in
-            let typed = UnsafeBufferPointer(
-                start: locked.storage.assumingMemoryBound(to: UInt8.self),
-                count: byteCount
-            )
-            return try body(typed.span)
-        }
-    }
-
-    /// Atomically verifies the buffer has not been erased and invokes `body` with a
-    /// safe `Span<UInt8>` while holding the internal mutex.
-    public func withLiveSpan<R: ~Copyable>(
-        _ body: (Span<UInt8>) throws -> R
-    ) throws -> R {
-        let byteCount = count
-        return try state.withLock { locked in
-            guard !locked.erased else {
-                throw CryptoError.keyErased
-            }
-            let typed = UnsafeBufferPointer(
-                start: locked.storage.assumingMemoryBound(to: UInt8.self),
-                count: byteCount
-            )
-            return try body(typed.span)
-        }
-    }
-
     public func withUnsafeMutableBytes<R: ~Copyable>(
         _ body: (UnsafeMutableRawBufferPointer) throws -> R
     ) rethrows -> R {
         let byteCount = count
         return try state.withLock { locked in
             try body(UnsafeMutableRawBufferPointer(start: locked.storage, count: byteCount))
-        }
-    }
-
-    /// Atomically verifies the buffer has not been erased before allowing mutable byte access.
-    public func withLiveMutableBytes<R: ~Copyable>(
-        _ body: (UnsafeMutableRawBufferPointer) throws -> R
-    ) throws -> R {
-        let byteCount = count
-        return try state.withLock { locked in
-            guard !locked.erased else {
-                throw CryptoError.keyErased
-            }
-            return try body(UnsafeMutableRawBufferPointer(start: locked.storage, count: byteCount))
-        }
-    }
-
-    public func withMutableSpan<R: ~Copyable>(
-        _ body: (inout MutableSpan<UInt8>) throws -> R
-    ) rethrows -> R {
-        let byteCount = count
-        return try state.withLock { locked in
-            let typed = UnsafeMutableBufferPointer(
-                start: locked.storage.assumingMemoryBound(to: UInt8.self),
-                count: byteCount
-            )
-            var span = typed.mutableSpan
-            return try body(&span)
-        }
-    }
-
-    /// Atomically verifies the buffer has not been erased before allowing mutable span access.
-    public func withLiveMutableSpan<R: ~Copyable>(
-        _ body: (inout MutableSpan<UInt8>) throws -> R
-    ) throws -> R {
-        let byteCount = count
-        return try state.withLock { locked in
-            guard !locked.erased else {
-                throw CryptoError.keyErased
-            }
-            let typed = UnsafeMutableBufferPointer(
-                start: locked.storage.assumingMemoryBound(to: UInt8.self),
-                count: byteCount
-            )
-            var span = typed.mutableSpan
-            return try body(&span)
         }
     }
 
@@ -279,7 +138,6 @@ public final class SecretBox: @unchecked Sendable {
             return !isErased
         }
         let byteCount = count
-        // Acquire mutexes in canonical object-identity order to prevent lock-ordering deadlocks.
         let (first, second) = ObjectIdentifier(self) < ObjectIdentifier(other)
             ? (self, other)
             : (other, self)

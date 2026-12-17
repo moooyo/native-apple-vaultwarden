@@ -1,134 +1,149 @@
 import SwiftUI
+import UniformTypeIdentifiers
 import VaultBase
 import VaultCore
 
-/// Unified cross-platform just-in-time (JIT) single-item detail screen covering all 5 Bitwarden
-/// cipher types, live TOTP, passkeys, custom fields, attachments, and master-password reprompt.
-///
-/// All reprompt prompts funnel through `viewModel.store.runWithRepromptIfNeeded` so there is
-/// only a single reprompt sheet across the entire workspace.
+/// Unified cross-platform just-in-time (JIT) single-item detail screen backed directly by `VaultStore`.
 public struct ItemDetailScreen: View {
-    @Environment(\.platformBridge) private var platformBridge
+    private enum SecretFieldKind: Hashable {
+        case password
+        case cardNumber
+        case cardCode
+        case identitySSN
+        case identityPassportNumber
+        case identityLicenseNumber
+        case sshPrivateKey
+        case customField(index: Int)
+        case passwordHistory(index: Int)
+    }
+
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
-    @Environment(\.locale) private var locale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.vaultToastCoordinator) private var toastCoordinator
+    @Environment(\.dismiss) private var dismiss
 
-    private let viewModel: ItemDetailViewModel
+    private let store: VaultStore
     private let cipherID: String
-    private let clipboardLifetime: TimeInterval?
-    private let folders: [FolderSummary]
     private let reloadToken: Int
     private let editCommandTrigger: Int
     private let infoCommandTrigger: Int
-    private let contextResetToken: String
-    private let onEdit: (PlaintextCipher) -> Void
-    private let onTrash: () -> Void
-    private let onArchive: () -> Void
-    private let onToggleFavorite: (() -> Void)?
-    private let onRestore: (() -> Void)?
-    private let onDeletePermanently: (() -> Void)?
-    private let onCloned: ((String) -> Void)?
-    private let onPasskeyDeleted: (() -> Void)?
+    private let dismissOnDelete: Bool
+    private let onEdit: (PlaintextCipher, String?) -> Void
+    private let onCloned: (@MainActor (String) -> Void)?
+
+    @State private var cipher: PlaintextCipher?
+    @State private var currentTOTP: TOTPCodeSnapshot?
+    @State private var revealedFields: Set<SecretFieldKind> = []
+    @State private var isLoading = false
+    @State private var requiresReprompt = false
+    @State private var verifiedRepromptPassword: String?
+    @State private var errorMessage: String?
 
     @State private var showPasswordHistory = false
     @State private var showItemInfoPopover = false
-    @State private var isCloning = false
+    @State private var isUploadingAttachment = false
+    @State private var activeAttachmentID: String?
+    @State private var isDeletingPasskey = false
     @State private var attachmentPendingDeletion: PlaintextAttachment?
     @State private var passkeyPendingDeletion: PlaintextPasskey?
+    @State private var isImportingAttachment = false
+    @State private var exportDocument: ExportedBinaryDocument?
+    @State private var exportFilename = "attachment"
+    @State private var isExportingAttachment = false
     @State private var totpCopied = false
     @State private var totpCopyTrigger = 0
 
     public init(
-        viewModel: ItemDetailViewModel,
+        store: VaultStore,
         cipherID: String,
-        clipboardLifetime: TimeInterval?,
-        folders: [FolderSummary] = [],
         reloadToken: Int = 0,
         editCommandTrigger: Int = 0,
         infoCommandTrigger: Int = 0,
-        contextResetToken: String = "",
-        onEdit: @escaping (PlaintextCipher) -> Void,
-        onTrash: @escaping () -> Void,
-        onArchive: @escaping () -> Void,
-        onToggleFavorite: (() -> Void)? = nil,
-        onRestore: (() -> Void)? = nil,
-        onDeletePermanently: (() -> Void)? = nil,
-        onCloned: ((String) -> Void)? = nil,
-        onPasskeyDeleted: (() -> Void)? = nil
+        dismissOnDelete: Bool = false,
+        onEdit: @escaping (PlaintextCipher, String?) -> Void,
+        onCloned: (@MainActor (String) -> Void)? = nil
     ) {
-        self.viewModel = viewModel
+        self.store = store
         self.cipherID = cipherID
-        self.clipboardLifetime = clipboardLifetime
-        self.folders = folders
         self.reloadToken = reloadToken
         self.editCommandTrigger = editCommandTrigger
         self.infoCommandTrigger = infoCommandTrigger
-        self.contextResetToken = contextResetToken
+        self.dismissOnDelete = dismissOnDelete
         self.onEdit = onEdit
-        self.onTrash = onTrash
-        self.onArchive = onArchive
-        self.onToggleFavorite = onToggleFavorite
-        self.onRestore = onRestore
-        self.onDeletePermanently = onDeletePermanently
         self.onCloned = onCloned
-        self.onPasskeyDeleted = onPasskeyDeleted
     }
 
     public var body: some View {
         Group {
-            if viewModel.isLoading && viewModel.cipher == nil {
+            if isLoading && cipher == nil {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let error = viewModel.errorMessage, viewModel.cipher == nil {
-                ErrorBannerView(message: error) { Task { await viewModel.load(cipherID: cipherID) } }
+            } else if let error = errorMessage, cipher == nil {
+                ErrorBannerView(message: error) { Task { await load() } }
                     .frame(maxWidth: 440)
                     .padding(VaultTokens.Spacing.lg)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let cipher = viewModel.cipher {
+            } else if let cipher {
                 detailScroll(cipher: cipher)
-            } else if viewModel.requiresReprompt {
+            } else if requiresReprompt {
                 repromptLockedPlaceholder
             } else {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
-        .environment(\.vaultDetailResetToken, "\(cipherID):\(contextResetToken)")
+        .environment(\.vaultDetailResetToken, "\(cipherID):\(store.contentGeneration)")
         .toolbar { detailToolbar }
-        .task(id: "\(cipherID):\(reloadToken)") {
+        .task(id: "\(cipherID):\(reloadToken):\(store.vaultRevision)") {
             clearTransientState()
-            await viewModel.load(cipherID: cipherID)
+            await load(repromptPassword: verifiedRepromptPassword)
             while !Task.isCancelled {
-                guard let snap = viewModel.currentTOTP else {
+                guard let snap = currentTOTP else {
                     try? await Task.sleep(for: .seconds(2))
                     continue
                 }
                 let period = Double(max(1, snap.period))
-                let now = Date()
-                let rem = period - now.timeIntervalSince1970.truncatingRemainder(dividingBy: period)
+                let rem = period - Date().timeIntervalSince1970.truncatingRemainder(dividingBy: period)
                 try? await Task.sleep(for: .seconds(max(0.1, rem + 0.05)))
                 guard !Task.isCancelled else { break }
-                await viewModel.refreshTOTPIfNeeded(at: Date())
+                if let c = cipher, c.type == .login, c.login?.totp?.isEmpty == false {
+                    currentTOTP = try? await store.engine.totpCode(cipherID: cipherID, at: Date(), repromptPassword: verifiedRepromptPassword)
+                }
             }
         }
         .onChange(of: editCommandTrigger) { _, _ in beginEditingFlow() }
         .onChange(of: infoCommandTrigger) { _, _ in showItemInfoPopover.toggle() }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active {
-                viewModel.clearSecretsOnBackground()
-            } else if viewModel.cipher == nil && !viewModel.isLoading {
-                Task { await viewModel.load(cipherID: cipherID) }
+                clearSecretsOnBackground()
+            } else if cipher == nil && !isLoading {
+                Task { await load() }
             }
         }
+        .onChange(of: store.vaultRevision) { _, _ in
+            if dismissOnDelete && store.item(for: cipherID) == nil { dismiss() }
+        }
         .onDisappear { clearTransientState() }
+        .fileImporter(isPresented: $isImportingAttachment, allowedContentTypes: [.item]) { result in
+            if case .success(let url) = result { uploadAttachment(fileURL: url) }
+        }
+        .fileExporter(
+            isPresented: $isExportingAttachment,
+            document: exportDocument ?? ExportedBinaryDocument(),
+            contentType: .data,
+            defaultFilename: exportFilename
+        ) { result in
+            exportDocument = nil
+            if case .success = result {
+                store.toastCoordinator.show(message: String(localized: "Attachment saved", bundle: .module))
+            }
+        }
         .confirmationDialog(
             Text("Delete Attachment?", bundle: .module),
             isPresented: Binding(get: { attachmentPendingDeletion != nil }, set: { if !$0 { attachmentPendingDeletion = nil } }),
             titleVisibility: .visible
         ) {
             if let att = attachmentPendingDeletion {
-                Button(role: .destructive) { beginDeleteAttachment(att) } label: { Text("Delete", bundle: .module) }
+                Button(role: .destructive) { deleteAttachment(att) } label: { Text("Delete", bundle: .module) }
             }
             Button(role: .cancel) {} label: { Text("Cancel", bundle: .module) }
         }
@@ -138,10 +153,51 @@ public struct ItemDetailScreen: View {
             titleVisibility: .visible
         ) {
             if let pk = passkeyPendingDeletion {
-                Button(role: .destructive) { beginDeletePasskey(pk) } label: { Text("Remove Passkey", bundle: .module) }
+                Button(role: .destructive) { deletePasskey(pk) } label: { Text("Remove Passkey", bundle: .module) }
             }
             Button(role: .cancel) {} label: { Text("Cancel", bundle: .module) }
         }
+    }
+
+    // MARK: - Loading & Lifecycle
+
+    private func load(repromptPassword: String? = nil) async {
+        isLoading = true
+        errorMessage = nil
+        revealedFields.removeAll()
+        defer { isLoading = false }
+        do {
+            let loaded = try await store.engine.cipherDetail(id: cipherID, repromptPassword: repromptPassword)
+            cipher = loaded
+            requiresReprompt = loaded.reprompt != 0
+            verifiedRepromptPassword = loaded.reprompt != 0 ? repromptPassword : nil
+            if loaded.type == .login, loaded.login?.totp?.isEmpty == false {
+                currentTOTP = try? await store.engine.totpCode(cipherID: cipherID, at: Date(), repromptPassword: repromptPassword)
+            } else {
+                currentTOTP = nil
+            }
+        } catch VaultCoreError.repromptRequired {
+            cipher = nil
+            currentTOTP = nil
+            requiresReprompt = true
+            verifiedRepromptPassword = nil
+        } catch {
+            cipher = nil
+            currentTOTP = nil
+            errorMessage = VaultCoreError.map(error).localizedDescription
+        }
+    }
+
+    private func clearSecretsOnBackground() {
+        revealedFields.removeAll()
+        verifiedRepromptPassword = nil
+        cipher = nil
+        currentTOTP = nil
+    }
+
+    private func clearTransientState() {
+        showPasswordHistory = false
+        showItemInfoPopover = false
     }
 
     // MARK: - Main Detail Content
@@ -150,34 +206,22 @@ public struct ItemDetailScreen: View {
         ScrollView {
             VStack(alignment: .leading, spacing: VaultTokens.Spacing.lg) {
                 headerView(cipher: cipher)
-
                 if cipher.deletedDate != nil {
-                    StatusNoticeBannerView(message: "This item is in Trash.")
+                    StatusNoticeBannerView(message: String(localized: "This item is in Trash.", bundle: .module))
                 } else if cipher.archivedDate != nil {
-                    StatusNoticeBannerView(message: "This item is archived.")
+                    StatusNoticeBannerView(message: String(localized: "This item is archived.", bundle: .module))
                 }
 
                 switch cipher.type {
-                case .login:
-                    if let login = cipher.login { loginSections(login: login, cipher: cipher) }
-                case .card:
-                    if let card = cipher.card { cardSection(card: card) }
-                case .identity:
-                    if let id = cipher.identity { identitySection(identity: id) }
-                case .secureNote:
-                    EmptyView()
-                case .sshKey:
-                    if let ssh = cipher.sshKey { sshKeySection(ssh: ssh) }
+                case .login: if let login = cipher.login { loginSections(login: login, cipher: cipher) }
+                case .card: if let card = cipher.card { cardSection(card: card) }
+                case .identity: if let id = cipher.identity { identitySection(identity: id) }
+                case .secureNote: EmptyView()
+                case .sshKey: if let ssh = cipher.sshKey { sshKeySection(ssh: ssh) }
                 }
 
-                if let notes = cipher.notes, !notes.isEmpty {
-                    notesCard(notes: notes)
-                }
-
-                if !cipher.fields.isEmpty {
-                    customFieldsCard(fields: cipher.fields)
-                }
-
+                if let notes = cipher.notes, !notes.isEmpty { notesCard(notes: notes) }
+                if !cipher.fields.isEmpty { customFieldsCard(fields: cipher.fields) }
                 attachmentsCard(attachments: cipher.attachments, isTrashed: cipher.deletedDate != nil)
             }
             .frame(maxWidth: 720, alignment: .leading)
@@ -188,29 +232,16 @@ public struct ItemDetailScreen: View {
 
     private func headerView(cipher: PlaintextCipher) -> some View {
         HStack(spacing: VaultTokens.Spacing.md) {
-            ItemTileBadge(
-                symbolName: cipher.type.symbolName,
-                monogram: String(cipher.name.prefix(2)),
-                accentColor: cipher.type.accentColor,
-                size: 52
-            )
+            ItemTileBadge(symbolName: cipher.type.symbolName, monogram: String(cipher.name.prefix(2)), accentColor: cipher.type.accentColor, size: 52)
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
-                    Text(cipher.name)
-                        .font(.title2.weight(.bold))
-                        .lineLimit(2)
-                    if cipher.favorite {
-                        Image(systemName: "star.fill").foregroundStyle(VaultTokens.Colors.pinned)
-                    }
+                    Text(cipher.name).font(.title2.weight(.bold)).lineLimit(2)
+                    if cipher.favorite { Image(systemName: "star.fill").foregroundStyle(VaultTokens.Colors.pinned) }
                 }
                 HStack(spacing: 6) {
-                    cipher.type.labelText
-                        .font(VaultTokens.Typography.footnote)
-                        .foregroundStyle(.secondary)
-                    if let folderName = folders.first(where: { $0.id == cipher.folderID })?.name {
-                        Text("· \(folderName)")
-                            .font(VaultTokens.Typography.footnote)
-                            .foregroundStyle(.secondary)
+                    cipher.type.labelText.font(VaultTokens.Typography.footnote).foregroundStyle(.secondary)
+                    if let fid = cipher.folderID, let folderName = store.folderNamesByID[fid] {
+                        Text("· \(folderName)").font(VaultTokens.Typography.footnote).foregroundStyle(.secondary)
                     }
                     if cipher.reprompt != 0 {
                         StatusPillBadge(text: Text("Reprompt", bundle: .module), systemImage: "lock.fill", tint: .orange)
@@ -228,41 +259,32 @@ public struct ItemDetailScreen: View {
             Text("Confirm your master password to view this protected item.", bundle: .module)
         } actions: {
             Button {
-                let targetID = cipherID
-                viewModel.store.runWithRepromptIfNeeded(
+                store.runWithRepromptIfNeeded(
                     reprompt: 1,
-                    reason: VaultSharedStrings.localized("Confirm your master password to view this protected item.", locale: locale)
+                    reason: String(localized: "Confirm your master password to view this protected item.", bundle: .module)
                 ) { pw in
-                    await viewModel.load(cipherID: targetID, repromptPassword: pw)
-                    if viewModel.cipher == nil {
-                        throw VaultCoreError.invalidCredentials
-                    }
+                    await load(repromptPassword: pw)
+                    if cipher == nil { throw VaultCoreError.invalidCredentials }
                 }
-            } label: {
-                Text("Unlock Item", bundle: .module)
-            }
+            } label: { Text("Unlock Item", bundle: .module) }
             .buttonStyle(.borderedProminent)
         }
     }
 
-    // MARK: - Type Sections
+    // MARK: - Sections
 
     @ViewBuilder
     private func loginSections(login: PlaintextLogin, cipher: PlaintextCipher) -> some View {
         ConcentricRectangleCard {
             VStack(alignment: .leading, spacing: 4) {
                 if let username = login.username, !username.isEmpty {
-                    CopyableFieldRow(
-                        label: Text("Username", bundle: .module),
-                        value: username,
-                        onCopy: { copySecret(username) }
-                    )
+                    CopyableFieldRow(label: Text("Username", bundle: .module), value: username, onCopy: { copySecret(username) })
                 }
                 if let password = login.password, !password.isEmpty {
                     Divider()
                     secretRow(label: Text("Password", bundle: .module), value: password, field: .password)
                 }
-                if let totp = viewModel.currentTOTP {
+                if let totp = currentTOTP {
                     Divider()
                     totpRow(snapshot: totp)
                 }
@@ -272,30 +294,24 @@ public struct ItemDetailScreen: View {
         if !login.uris.isEmpty {
             ConcentricRectangleCard {
                 VStack(alignment: .leading, spacing: VaultTokens.Spacing.sm) {
-                    Text("Websites", bundle: .module)
-                        .font(VaultTokens.Typography.caption)
-                        .foregroundStyle(.secondary)
+                    Text("Websites", bundle: .module).font(VaultTokens.Typography.caption).foregroundStyle(.secondary)
                     ForEach(Array(login.uris.enumerated()), id: \.offset) { idx, entry in
                         if idx > 0 { Divider() }
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(entry.uri).font(VaultTokens.Typography.body).lineLimit(1)
-                                if let match = entry.match {
-                                    match.labelText.font(VaultTokens.Typography.caption).foregroundStyle(.secondary)
-                                }
+                                if let match = entry.match { match.labelText.font(VaultTokens.Typography.caption).foregroundStyle(.secondary) }
                             }
                             Spacer()
                             if let url = normalizedURL(from: entry.uri) {
                                 Button { openURL(url) } label: { Image(systemName: "arrow.up.right.square") }
-                                    .buttonStyle(.plain)
-                                    .foregroundStyle(.secondary)
+                                    .buttonStyle(.plain).foregroundStyle(.secondary)
                             }
                             Button {
-                                platformBridge.copyPlaintext(entry.uri)
-                                showToast(VaultSharedStrings.localized("Copied", locale: locale))
+                                VaultClipboard.shared.copyPlaintext(entry.uri)
+                                store.toastCoordinator.show(message: String(localized: "Copied", bundle: .module))
                             } label: { Image(systemName: "doc.on.doc") }
-                                .buttonStyle(.plain)
-                                .foregroundStyle(.secondary)
+                            .buttonStyle(.plain).foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -305,9 +321,7 @@ public struct ItemDetailScreen: View {
         if !login.passkeys.isEmpty {
             ConcentricRectangleCard {
                 VStack(alignment: .leading, spacing: VaultTokens.Spacing.sm) {
-                    Text("Passkeys", bundle: .module)
-                        .font(VaultTokens.Typography.caption)
-                        .foregroundStyle(.secondary)
+                    Text("Passkeys", bundle: .module).font(VaultTokens.Typography.caption).foregroundStyle(.secondary)
                     ForEach(Array(login.passkeys.enumerated()), id: \.offset) { idx, pk in
                         if idx > 0 { Divider() }
                         HStack {
@@ -319,8 +333,7 @@ public struct ItemDetailScreen: View {
                                 }
                                 if let created = pk.creationDate {
                                     Text("Created \(created, format: .dateTime.year().month().day().hour().minute())", bundle: .module)
-                                        .font(VaultTokens.Typography.caption)
-                                        .foregroundStyle(.secondary)
+                                        .font(VaultTokens.Typography.caption).foregroundStyle(.secondary)
                                 }
                             }
                             Spacer()
@@ -342,17 +355,12 @@ public struct ItemDetailScreen: View {
                     VStack(alignment: .leading, spacing: 6) {
                         ForEach(Array(cipher.passwordHistory.enumerated()), id: \.offset) { idx, entry in
                             Divider()
-                            secretRow(
-                                label: Text(entry.lastUsedDate, format: .dateTime.year().month().day()),
-                                value: entry.password,
-                                field: .passwordHistory(index: idx)
-                            )
+                            secretRow(label: Text(entry.lastUsedDate, format: .dateTime.year().month().day()), value: entry.password, field: .passwordHistory(index: idx))
                         }
                     }
                     .padding(.top, 6)
                 } label: {
-                    Text("Password History (\(cipher.passwordHistory.count))", bundle: .module)
-                        .font(VaultTokens.Typography.subheadline.weight(.medium))
+                    Text("Password History (\(cipher.passwordHistory.count))", bundle: .module).font(VaultTokens.Typography.subheadline.weight(.medium))
                 }
             }
         }
@@ -386,13 +394,8 @@ public struct ItemDetailScreen: View {
     }
 
     private func identitySection(identity: PlaintextIdentity) -> some View {
-        let fullName = [identity.title, identity.firstName, identity.middleName, identity.lastName]
-            .compactMap { $0?.isEmpty == false ? $0 : nil }
-            .joined(separator: " ")
-        let address = [identity.address1, identity.address2, identity.address3, identity.city, identity.state, identity.postalCode, identity.country]
-            .compactMap { $0?.isEmpty == false ? $0 : nil }
-            .joined(separator: ", ")
-
+        let fullName = [identity.title, identity.firstName, identity.middleName, identity.lastName].compactMap { $0?.isEmpty == false ? $0 : nil }.joined(separator: " ")
+        let address = [identity.address1, identity.address2, identity.address3, identity.city, identity.state, identity.postalCode, identity.country].compactMap { $0?.isEmpty == false ? $0 : nil }.joined(separator: ", ")
         let plainRows: [(String, String?)] = [
             ("Name", fullName.isEmpty ? nil : fullName),
             ("Username", identity.username),
@@ -401,7 +404,6 @@ public struct ItemDetailScreen: View {
             ("Phone", identity.phone),
             ("Address", address.isEmpty ? nil : address),
         ]
-
         return ConcentricRectangleCard {
             VStack(alignment: .leading, spacing: 4) {
                 ForEach(Array(plainRows.enumerated()), id: \.offset) { idx, pair in
@@ -410,18 +412,9 @@ public struct ItemDetailScreen: View {
                         CopyableFieldRow(label: Text(LocalizedStringKey(pair.0), bundle: .module), value: val, onCopy: { copySecret(val) })
                     }
                 }
-                if let ssn = identity.ssn, !ssn.isEmpty {
-                    Divider()
-                    secretRow(label: Text("SSN", bundle: .module), value: ssn, field: .identitySSN)
-                }
-                if let passport = identity.passportNumber, !passport.isEmpty {
-                    Divider()
-                    secretRow(label: Text("Passport Number", bundle: .module), value: passport, field: .identityPassportNumber)
-                }
-                if let license = identity.licenseNumber, !license.isEmpty {
-                    Divider()
-                    secretRow(label: Text("License Number", bundle: .module), value: license, field: .identityLicenseNumber)
-                }
+                if let ssn = identity.ssn, !ssn.isEmpty { Divider(); secretRow(label: Text("SSN", bundle: .module), value: ssn, field: .identitySSN) }
+                if let passport = identity.passportNumber, !passport.isEmpty { Divider(); secretRow(label: Text("Passport Number", bundle: .module), value: passport, field: .identityPassportNumber) }
+                if let license = identity.licenseNumber, !license.isEmpty { Divider(); secretRow(label: Text("License Number", bundle: .module), value: license, field: .identityLicenseNumber) }
             }
         }
     }
@@ -448,24 +441,17 @@ public struct ItemDetailScreen: View {
         ConcentricRectangleCard {
             VStack(alignment: .leading, spacing: VaultTokens.Spacing.sm) {
                 HStack {
-                    Text("Notes", bundle: .module)
-                        .font(VaultTokens.Typography.caption)
-                        .foregroundStyle(.secondary)
+                    Text("Notes", bundle: .module).font(VaultTokens.Typography.caption).foregroundStyle(.secondary)
                     Spacer()
                     Button {
                         copySecret(notes)
-                        showToast(VaultSharedStrings.localized("Copied", locale: locale))
+                        store.toastCoordinator.show(message: String(localized: "Copied", bundle: .module))
                     } label: {
-                        Label { Text("Copy", bundle: .module) } icon: { Image(systemName: "doc.on.doc") }
-                            .font(VaultTokens.Typography.caption)
+                        Label { Text("Copy", bundle: .module) } icon: { Image(systemName: "doc.on.doc") }.font(VaultTokens.Typography.caption)
                     }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.secondary)
+                    .buttonStyle(.plain).foregroundStyle(.secondary)
                 }
-                Text(notes)
-                    .font(VaultTokens.Typography.body)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                Text(notes).font(VaultTokens.Typography.body).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
             }
         }
     }
@@ -473,9 +459,7 @@ public struct ItemDetailScreen: View {
     private func customFieldsCard(fields: [PlaintextField]) -> some View {
         ConcentricRectangleCard {
             VStack(alignment: .leading, spacing: 4) {
-                Text("Custom Fields", bundle: .module)
-                    .font(VaultTokens.Typography.caption)
-                    .foregroundStyle(.secondary)
+                Text("Custom Fields", bundle: .module).font(VaultTokens.Typography.caption).foregroundStyle(.secondary)
                 ForEach(Array(fields.enumerated()), id: \.offset) { idx, field in
                     if idx > 0 { Divider() }
                     let label = Text(field.name?.isEmpty == false ? field.name! : "Field")
@@ -494,23 +478,17 @@ public struct ItemDetailScreen: View {
         ConcentricRectangleCard {
             VStack(alignment: .leading, spacing: VaultTokens.Spacing.sm) {
                 HStack {
-                    Text("Attachments", bundle: .module)
-                        .font(VaultTokens.Typography.caption)
-                        .foregroundStyle(.secondary)
+                    Text("Attachments", bundle: .module).font(VaultTokens.Typography.caption).foregroundStyle(.secondary)
                     Spacer()
                     if !isTrashed {
-                        Button { beginAddAttachment() } label: {
-                            Label { Text("Add", bundle: .module) } icon: { Image(systemName: "paperclip") }
-                                .font(VaultTokens.Typography.caption)
+                        Button { isImportingAttachment = true } label: {
+                            Label { Text("Add", bundle: .module) } icon: { Image(systemName: "paperclip") }.font(VaultTokens.Typography.caption)
                         }
-                        .buttonStyle(.plain)
-                        .disabled(viewModel.isUploadingAttachment)
+                        .buttonStyle(.plain).disabled(isUploadingAttachment)
                     }
                 }
                 if attachments.isEmpty {
-                    Text("No attachments", bundle: .module)
-                        .font(VaultTokens.Typography.footnote)
-                        .foregroundStyle(.secondary)
+                    Text("No attachments", bundle: .module).font(VaultTokens.Typography.footnote).foregroundStyle(.secondary)
                 } else {
                     ForEach(attachments, id: \.id) { att in
                         Divider()
@@ -518,19 +496,14 @@ public struct ItemDetailScreen: View {
                             Image(systemName: "doc.fill").foregroundStyle(.secondary)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(att.fileName.isEmpty ? att.id : att.fileName).font(VaultTokens.Typography.body).lineLimit(1)
-                                if let sizeName = att.sizeName {
-                                    Text(sizeName).font(VaultTokens.Typography.caption).foregroundStyle(.secondary)
-                                }
+                                if let sizeName = att.sizeName { Text(sizeName).font(VaultTokens.Typography.caption).foregroundStyle(.secondary) }
                             }
                             Spacer()
-                            Button { beginDownloadAttachment(att) } label: { Image(systemName: "arrow.down.circle") }
-                                .buttonStyle(.plain)
-                                .disabled(viewModel.activeAttachmentID != nil)
+                            Button { downloadAttachment(att) } label: { Image(systemName: "arrow.down.circle") }
+                                .buttonStyle(.plain).disabled(activeAttachmentID != nil)
                             if !isTrashed {
                                 Button(role: .destructive) { attachmentPendingDeletion = att } label: { Image(systemName: "trash") }
-                                    .buttonStyle(.plain)
-                                    .foregroundStyle(.secondary)
-                                    .disabled(viewModel.activeAttachmentID != nil)
+                                    .buttonStyle(.plain).foregroundStyle(.secondary).disabled(activeAttachmentID != nil)
                             }
                         }
                     }
@@ -539,26 +512,19 @@ public struct ItemDetailScreen: View {
         }
     }
 
-    // MARK: - Reusable Secret & TOTP Rows
-
     private func secretRow(label: Text, value: String, field: SecretFieldKind) -> some View {
         CopyableFieldRow(
             label: label,
             value: value,
             isSecret: true,
-            isRevealed: viewModel.isRevealed(field),
-            requiresReprompt: viewModel.requiresReprompt,
+            isRevealed: revealedFields.contains(field),
             monospaced: true,
             onCopy: { copySecret(value) },
-            onToggleReveal: { viewModel.toggleReveal(field) },
-            onBeginHoverReveal: {
-                guard !viewModel.requiresReprompt else { return }
-                viewModel.reveal(field)
+            onToggleReveal: {
+                if revealedFields.contains(field) { revealedFields.remove(field) } else { revealedFields.insert(field) }
             },
-            onEndHoverReveal: {
-                guard !viewModel.requiresReprompt else { return }
-                viewModel.hideSecret(field)
-            }
+            onBeginHoverReveal: { guard !requiresReprompt else { return }; revealedFields.insert(field) },
+            onEndHoverReveal: { guard !requiresReprompt else { return }; revealedFields.remove(field) }
         )
     }
 
@@ -569,9 +535,7 @@ public struct ItemDetailScreen: View {
             let remaining = max(0, period - (elapsed < 0 ? elapsed + period : elapsed))
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Verification Code", bundle: .module)
-                        .font(VaultTokens.Typography.caption)
-                        .foregroundStyle(.secondary)
+                    Text("Verification Code", bundle: .module).font(VaultTokens.Typography.caption).foregroundStyle(.secondary)
                     Text(OTPRingMath.formattedCode(snapshot.code ?? "------"))
                         .font(VaultTokens.Typography.monospacedCode)
                         .monospacedDigit()
@@ -593,53 +557,59 @@ public struct ItemDetailScreen: View {
         }
     }
 
-    // MARK: - Toolbar
+    // MARK: - Toolbar & Store-First Actions
 
     @ToolbarContentBuilder
     private var detailToolbar: some ToolbarContent {
-        if let cipher = viewModel.cipher {
+        if let cipher {
             ToolbarItemGroup(placement: .primaryAction) {
-                if let onToggleFavorite, cipher.deletedDate == nil {
-                    Button(action: onToggleFavorite) {
+                if cipher.deletedDate == nil {
+                    Button { Task { await store.toggleFavorite(id: cipherID) } } label: {
                         Image(systemName: cipher.favorite ? "star.fill" : "star")
                             .foregroundStyle(cipher.favorite ? VaultTokens.Colors.pinned : .secondary)
                     }
-                }
-                if cipher.deletedDate == nil {
                     Button { beginEditingFlow() } label: {
                         Label { Text("Edit", bundle: .module) } icon: { Image(systemName: "pencil") }
                     }
                 }
                 Menu {
                     if cipher.deletedDate == nil {
-                        Button { beginCloneCipher() } label: {
-                            Label { Text("Clone", bundle: .module) } icon: { Image(systemName: "plus.square.on.square") }
+                        if let item = store.item(for: cipherID) {
+                            Button { store.clone(item: item, onCloned: onCloned) } label: {
+                                Label { Text("Clone", bundle: .module) } icon: { Image(systemName: "plus.square.on.square") }
+                            }
                         }
                         Button { showItemInfoPopover = true } label: {
                             Label { Text("Item Info", bundle: .module) } icon: { Image(systemName: "info.circle") }
                         }
-                        Button(action: onArchive) {
+                        Button {
+                            Task {
+                                if cipher.archivedDate == nil { await store.archive(id: cipherID) }
+                                else { await store.unarchive(id: cipherID) }
+                            }
+                        } label: {
                             Label { Text(cipher.archivedDate == nil ? "Archive" : "Unarchive", bundle: .module) } icon: { Image(systemName: "archivebox") }
                         }
                         Divider()
-                        Button(role: .destructive, action: onTrash) {
-                            Label { Text("Move to Trash", bundle: .module) } icon: { Image(systemName: "trash") }
-                        }
-                    } else {
-                        if let onRestore {
-                            Button(action: onRestore) {
-                                Label { Text("Restore", bundle: .module) } icon: { Image(systemName: "arrow.uturn.backward") }
+                        if let item = store.item(for: cipherID) {
+                            Button(role: .destructive) {
+                                store.softDelete(item: item)
+                                if dismissOnDelete { dismiss() }
+                            } label: {
+                                Label { Text("Move to Trash", bundle: .module) } icon: { Image(systemName: "trash") }
                             }
                         }
-                        if let onDeletePermanently {
-                            Button(role: .destructive, action: onDeletePermanently) {
+                    } else {
+                        Button { Task { await store.restore(id: cipherID) } } label: {
+                            Label { Text("Restore", bundle: .module) } icon: { Image(systemName: "arrow.uturn.backward") }
+                        }
+                        if let item = store.item(for: cipherID) {
+                            Button(role: .destructive) { store.activeDialog = .permanentDelete(item) } label: {
                                 Label { Text("Delete Permanently", bundle: .module) } icon: { Image(systemName: "trash.slash") }
                             }
                         }
                     }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                }
+                } label: { Image(systemName: "ellipsis.circle") }
                 .popover(isPresented: $showItemInfoPopover) {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Item Info", bundle: .module).font(VaultTokens.Typography.headline)
@@ -660,107 +630,86 @@ public struct ItemDetailScreen: View {
         }
     }
 
-    // MARK: - Actions
-
     private func beginEditingFlow() {
-        if let cipher = viewModel.cipher {
-            onEdit(cipher)
+        if let cipher {
+            onEdit(cipher, verifiedRepromptPassword)
             return
         }
-        let targetID = cipherID
-        viewModel.store.runWithRepromptIfNeeded(
-            reprompt: viewModel.requiresReprompt ? 1 : 0,
-            reason: VaultSharedStrings.localized("Confirm your master password to edit this protected item.", locale: locale)
+        store.runWithRepromptIfNeeded(
+            reprompt: requiresReprompt ? 1 : 0,
+            reason: String(localized: "Confirm your master password to edit this protected item.", bundle: .module)
         ) { pw in
-            await viewModel.load(cipherID: targetID, repromptPassword: pw)
-            if let loaded = viewModel.cipher, viewModel.cipherID == targetID {
-                onEdit(loaded)
-            }
+            await load(repromptPassword: pw)
+            if let loaded = cipher { onEdit(loaded, pw) }
         }
     }
 
-    private func beginCloneCipher() {
-        guard !isCloning else { return }
-        isCloning = true
+    private func deletePasskey(_ pk: PlaintextPasskey) {
+        guard !isDeletingPasskey, let cid = pk.credentialID, !cid.isEmpty else { return }
+        isDeletingPasskey = true
         Task {
-            defer { isCloning = false }
+            defer { isDeletingPasskey = false }
             do {
-                let cloned = try await viewModel.cloneCurrentCipher()
-                showToast(VaultSharedStrings.localized("Item cloned", locale: locale))
-                if let clonedID = cloned.id {
-                    onCloned?(clonedID)
-                }
+                cipher = try await store.engine.deletePasskey(cipherID: cipherID, credentialID: cid, repromptPassword: verifiedRepromptPassword)
+                await store.refreshProjections()
             } catch {
-                showToast(error.localizedDescription)
+                store.errorMessage = VaultCoreError.map(error).localizedDescription
             }
         }
     }
 
-    private func beginDeletePasskey(_ pk: PlaintextPasskey) {
-        guard !viewModel.isDeletingPasskey, let cid = pk.credentialID, !cid.isEmpty else { return }
+    private func uploadAttachment(fileURL: URL) {
+        guard !isUploadingAttachment else { return }
+        isUploadingAttachment = true
         Task {
+            defer { isUploadingAttachment = false }
             do {
-                try await viewModel.deletePasskey(credentialID: cid)
-                onPasskeyDeleted?()
+                cipher = try await store.engine.uploadAttachment(
+                    cipherID: cipherID,
+                    fileURL: fileURL,
+                    fileName: fileURL.lastPathComponent,
+                    repromptPassword: verifiedRepromptPassword
+                )
+                await store.refreshProjections()
             } catch {
-                showToast(error.localizedDescription)
+                store.errorMessage = VaultCoreError.map(error).localizedDescription
             }
         }
     }
 
-    private func beginAddAttachment() {
-        guard !viewModel.isUploadingAttachment else { return }
+    private func downloadAttachment(_ att: PlaintextAttachment) {
+        guard activeAttachmentID == nil else { return }
+        activeAttachmentID = att.id
         Task {
+            defer { activeAttachmentID = nil }
             do {
-                guard let url = try await platformBridge.pickAttachmentFileURL() else { return }
-                defer { platformBridge.cleanupStagedAttachmentFile(at: url) }
-                try await viewModel.uploadAttachment(fileURL: url, fileName: url.lastPathComponent)
+                let dl = try await store.engine.downloadAttachment(cipherID: cipherID, attachmentID: att.id, repromptPassword: verifiedRepromptPassword)
+                exportFilename = dl.fileName
+                exportDocument = ExportedBinaryDocument(data: dl.data)
+                isExportingAttachment = true
             } catch {
-                showToast(error.localizedDescription)
+                store.errorMessage = VaultCoreError.map(error).localizedDescription
             }
         }
     }
 
-    private func beginDownloadAttachment(_ att: PlaintextAttachment) {
-        guard viewModel.activeAttachmentID == nil else { return }
+    private func deleteAttachment(_ att: PlaintextAttachment) {
+        guard activeAttachmentID == nil else { return }
+        activeAttachmentID = att.id
         Task {
+            defer { activeAttachmentID = nil }
             do {
-                let dl = try await viewModel.downloadAttachment(id: att.id)
-                if try await platformBridge.saveExportFile(dl.data, suggestedName: dl.fileName) {
-                    showToast(VaultSharedStrings.localized("Attachment saved", locale: locale))
-                }
+                cipher = try await store.engine.deleteAttachment(cipherID: cipherID, attachmentID: att.id, repromptPassword: verifiedRepromptPassword)
+                await store.refreshProjections()
             } catch {
-                showToast(error.localizedDescription)
+                store.errorMessage = VaultCoreError.map(error).localizedDescription
             }
         }
-    }
-
-    private func beginDeleteAttachment(_ att: PlaintextAttachment) {
-        guard viewModel.activeAttachmentID == nil else { return }
-        Task {
-            do {
-                try await viewModel.deleteAttachment(id: att.id)
-            } catch {
-                showToast(error.localizedDescription)
-            }
-        }
-    }
-
-    private func clearTransientState() {
-        showPasswordHistory = false
-        showItemInfoPopover = false
     }
 
     private func copySecret(_ value: String) {
-        platformBridge.copySecret(value, lifetime: clipboardLifetime)
-        Task { await viewModel.recordUse() }
-    }
-
-    private func showToast(_ message: String) {
-        (toastCoordinator ?? viewModel.store.toastCoordinator).show(
-            message: message,
-            duration: VaultMotion.resultToastDuration
-        )
+        VaultClipboard.shared.copySecret(value, lifetime: store.clipboardLifetime)
+        Task { await store.engine.recordItemUse(cipherID: cipherID) }
     }
 
     private func normalizedURL(from raw: String) -> URL? {

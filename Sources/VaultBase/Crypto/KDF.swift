@@ -1,4 +1,5 @@
 import CArgon2
+import CommonCrypto
 import CryptoKit
 import Foundation
 
@@ -65,15 +66,8 @@ public enum KDF {
     public static let argon2IterationsBounds = 1...100
     public static let argon2MemoryMiBBounds = 15...1024
     public static let argon2ParallelismBounds = 1...16
-
-    /// Combined Argon2id work-factor ceiling (`iterations * memoryMiB <= 4096` MiB-passes)
-    /// to prevent pre-authentication CPU/RAM DoS from malicious `prelogin` or encrypted export KDFs.
     public static let maximumArgon2WorkMiBPasses: Int = 4_096
-
-    /// Default upper bound on Argon2id memory in KiB (1 GiB = 1,048,576 KiB).
     public static let defaultMaximumMemoryKiB: Int = argon2MemoryMiBBounds.upperBound * 1024
-
-    /// Extension-safe upper bound on Argon2id memory in KiB (64 MiB) to avoid iOS/macOS AutoFill jetsam OOM.
     public static let extensionSafeMaximumMemoryKiB: Int = 64 * 1024
 
     public static let defaultArgon2idParameters = KdfParameters.argon2id(
@@ -85,10 +79,6 @@ public enum KDF {
     public enum HashPurpose: Int, Sendable, Equatable {
         case serverAuthorization = 1
         case localAuthorization = 2
-    }
-
-    public static func isPBKDF2BelowRecommendation(iterations: Int) -> Bool {
-        (minimumPBKDF2Iterations..<recommendedPBKDF2Iterations).contains(iterations)
     }
 
     public static func validate(
@@ -124,10 +114,6 @@ public enum KDF {
     }
 
     /// Derives a 32-byte Bitwarden Master Key into a `SecretBox`.
-    /// - PBKDF2-HMAC-SHA256: salt is UTF-8 of trimmed + lowercased email.
-    /// - Argon2id: salt is SHA-256(UTF-8 of trimmed + lowercased email), m_cost = memoryMiB * 1024 KiB.
-    /// - `maximumMemoryKiB`: optional cap on Argon2id memory (AutoFill extensions can pass
-    ///   `extensionSafeMaximumMemoryKiB` to prevent jetsam OOM).
     public static func deriveMasterKey(
         password: String,
         email: String,
@@ -143,8 +129,6 @@ public enum KDF {
         )
     }
 
-    /// Derives a 32-byte key from a password and caller-supplied salt bytes
-    /// (used directly for PBKDF2, or SHA-256 hashed for Argon2id per Bitwarden spec).
     package static func deriveKey(
         password: String,
         rawSalt: Data,
@@ -154,71 +138,53 @@ public enum KDF {
         try validate(parameters, maximumMemoryKiB: maximumMemoryKiB)
 
         var passwordBytes = Array(password.utf8)
-        defer {
-            passwordBytes.withUnsafeMutableBytes(SecureBytes.erase)
-        }
+        defer { passwordBytes.withUnsafeMutableBytes(SecureBytes.erase) }
 
         switch parameters {
         case .pbkdf2(let iterations):
             var output = SecretBox(count: 32)
             try passwordBytes.withUnsafeBytes { pwBuf in
                 try rawSalt.withUnsafeBytes { saltBuf in
-                    try PBKDF2.deriveSHA256(
-                        password: pwBuf,
-                        salt: saltBuf,
-                        iterations: iterations,
-                        into: &output
-                    )
+                    try pbkdf2SHA256(password: pwBuf, salt: saltBuf, iterations: iterations, into: &output)
                 }
             }
             return output
 
         case .argon2id(let iterations, let memoryMiB, let parallelism):
             let saltDigest = SHA256.hash(data: rawSalt)
-            let memoryKiB = UInt32(memoryMiB) * 1024
             let output = SecretBox(count: 32)
             let status: Int32 = passwordBytes.withUnsafeBytes { pwBuf in
                 saltDigest.withUnsafeBytes { saltBuf in
                     output.withUnsafeMutableBytes { outBuf in
                         ov_argon2id_hash_raw(
                             UInt32(iterations),
-                            memoryKiB,
+                            UInt32(memoryMiB) * 1024,
                             UInt32(parallelism),
-                            pwBuf.baseAddress,
-                            pwBuf.count,
-                            saltBuf.baseAddress,
-                            saltBuf.count,
-                            outBuf.baseAddress,
-                            outBuf.count
+                            pwBuf.baseAddress, pwBuf.count,
+                            saltBuf.baseAddress, saltBuf.count,
+                            outBuf.baseAddress, outBuf.count
                         )
                     }
                 }
             }
-            guard status == OV_ARGON2_OK else {
-                throw CryptoError.kdfFailed
-            }
+            guard status == OV_ARGON2_OK else { throw CryptoError.kdfFailed }
             return output
         }
     }
 
-    /// Computes Bitwarden's Base64-encoded master password authorization hash:
-    /// `base64(PBKDF2-HMAC-SHA256(password = masterKey, salt = UTF-8(password), iterations = purpose))`.
+    /// Computes Bitwarden's Base64-encoded master password authorization hash.
     public static func masterPasswordHash(
         masterKey: borrowing SecretBox,
         password: String,
         purpose: HashPurpose = .serverAuthorization
     ) throws -> String {
-        guard masterKey.count == 32 else {
-            throw CryptoError.invalidKeyLength
-        }
+        guard masterKey.count == 32 else { throw CryptoError.invalidKeyLength }
         var passwordBytes = Array(password.utf8)
-        defer {
-            passwordBytes.withUnsafeMutableBytes(SecureBytes.erase)
-        }
+        defer { passwordBytes.withUnsafeMutableBytes(SecureBytes.erase) }
         var derived = SecretBox(count: 32)
         try masterKey.withLiveBytes { mkBuf in
             try passwordBytes.withUnsafeBytes { pwBuf in
-                try PBKDF2.deriveSHA256(
+                try pbkdf2SHA256(
                     password: mkBuf,
                     salt: pwBuf,
                     iterations: purpose.rawValue,
@@ -226,11 +192,14 @@ public enum KDF {
                 )
             }
         }
-        // Encode Base64 directly from the SecretBox buffer without allocating an unerased Data copy.
-        return try derived.withLiveBytes { EncString.encodeBase64String($0) }
+        return try derived.withLiveBytes { raw in
+            var copy = Data(raw)
+            defer { copy.withUnsafeMutableBytes(SecureBytes.erase) }
+            return copy.base64EncodedString()
+        }
     }
 
-    /// Low-level RFC 9106 Argon2id entry point (used for RFC 9106 Section 5.3 vector verification).
+    /// Low-level RFC 9106 Argon2id entry point for test vector verification.
     package static func argon2idRaw(
         iterations: UInt32,
         memoryKiB: UInt32,
@@ -263,9 +232,45 @@ public enum KDF {
                 }
             }
         }
-        guard status == OV_ARGON2_OK else {
-            throw CryptoError.kdfFailed
-        }
+        guard status == OV_ARGON2_OK else { throw CryptoError.kdfFailed }
         return output
+    }
+
+    package static func pbkdf2SHA256(
+        password: UnsafeRawBufferPointer,
+        salt: UnsafeRawBufferPointer,
+        iterations: Int,
+        into output: inout SecretBox
+    ) throws {
+        let keyLength = output.count
+        guard keyLength > 0 else { throw CryptoError.invalidKeyLength }
+        guard iterations > 0 else { throw CryptoError.insufficientKdfParameters }
+        guard iterations <= maximumPBKDF2Iterations else { throw CryptoError.excessiveKdfParameters }
+
+        func withNonNil<R>(_ buf: UnsafeRawBufferPointer, _ body: (UnsafeRawPointer, Int) -> R) -> R {
+            if let base = buf.baseAddress, !buf.isEmpty { return body(base, buf.count) }
+            var zero: UInt8 = 0
+            return withUnsafePointer(to: &zero) { body(UnsafeRawPointer($0), 0) }
+        }
+
+        let status: Int32 = withNonNil(password) { pwPtr, pwLen in
+            withNonNil(salt) { saltPtr, saltLen in
+                output.withUnsafeMutableBytes { outPtr in
+                    pwPtr.assumingMemoryBound(to: UInt8.self)
+                        .withMemoryRebound(to: Int8.self, capacity: max(1, pwLen)) { pwInt8 in
+                            CCKeyDerivationPBKDF(
+                                CCPBKDFAlgorithm(kCCPBKDF2),
+                                pwInt8, pwLen,
+                                saltPtr.assumingMemoryBound(to: UInt8.self), saltLen,
+                                CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256),
+                                UInt32(iterations),
+                                outPtr.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                                keyLength
+                            )
+                        }
+                }
+            }
+        }
+        guard status == kCCSuccess else { throw CryptoError.kdfFailed }
     }
 }

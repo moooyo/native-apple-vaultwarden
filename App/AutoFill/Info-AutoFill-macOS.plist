@@ -45,10 +45,6 @@
 				<true/>
 				<key>ProvidesOneTimeCodes</key>
 				<true/>
-				<key>SupportsConditionalPasskeyRegistration</key>
-				<true/>
-				<key>SupportsCredentialUpdate</key>
-				<true/>
 				<key>ShowsConfigurationUI</key>
 				<false/>
 			</dict>

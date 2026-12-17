@@ -2,8 +2,6 @@ import Foundation
 
 /// Cross-target constants shared by the macOS/iOS host apps and AutoFill extension.
 public enum OpenVaultConstants {
-    /// Configured shared App Group container identifier read from Info.plist when valid,
-    /// or `nil` in unsigned local/unit-test environments.
     public static var configuredAppGroupID: String? {
         guard let configured = Bundle.main.object(forInfoDictionaryKey: "OpenVaultAppGroupID") as? String,
               !configured.isEmpty,
@@ -11,7 +9,6 @@ public enum OpenVaultConstants {
             return nil
         }
         #if os(macOS)
-        // macOS App Group identifiers require a 10-char Team ID prefix (e.g. "ABCDE12345.dev.moooyo.openvault.shared").
         guard let firstDot = configured.firstIndex(of: ".") else { return nil }
         let prefix = configured[..<firstDot]
         guard prefix.count == 10, prefix.allSatisfy({ $0.isASCII && ($0.isUppercase || $0.isNumber) }) else {
@@ -25,7 +22,6 @@ public enum OpenVaultConstants {
         configuredAppGroupID ?? "group.dev.moooyo.openvault"
     }
 
-    /// Shared Data Protection Keychain access group used by both host app and AutoFill extension.
     public static var keychainAccessGroup: String {
         if let configured = Bundle.main.object(forInfoDictionaryKey: "OpenVaultKeychainAccessGroup") as? String,
            !configured.isEmpty,
@@ -48,21 +44,14 @@ public enum OpenVaultConstants {
 
     /// Canonical single-account Keychain generic-password item names.
     public enum KeychainItem {
-        public static let refreshToken = "openvault.v9.refresh-token"
-        public static let rememberedDevice = "openvault.v9.remembered-device"
-        public static let homelabSecrets = "openvault.v9.homelab-secrets"
-        public static let biometricWrappedKey = "openvault.v9.biometric-userkey"
-        public static let biometricSEKeyBaseTag = "openvault.v9.biometric-sekey"
-        public static let headlessEventPublicKey = "openvault.v9.headless-event-pubkey"
-        public static let conditionalPasskeyTicket = "openvault.v9.cond-passkey-ticket"
+        public static let refreshToken = "openvault.v10.refresh-token"
+        public static let rememberedDevice = "openvault.v10.remembered-device"
+        public static let homelabHeaders = "openvault.v10.homelab-headers"
+        public static let biometricWrappedKey = "openvault.v10.biometric-userkey"
+        public static let biometricSEKeyTag = "openvault.v10.biometric-sekey"
     }
 
-    /// Minimal UI-only preference keys (core security/app policy lives in SQLite `preferences`).
     public enum Preference {
-        public static let localeOverride = "openvault.ui.localeOverride"
-        public static let customIdentityURL = "openvault.server.customIdentityURL"
-        public static let customAPIURL = "openvault.server.customAPIURL"
-
         public static var defaults: UserDefaults {
             if let groupID = OpenVaultConstants.configuredAppGroupID,
                let suite = UserDefaults(suiteName: groupID) {
@@ -72,7 +61,7 @@ public enum OpenVaultConstants {
         }
     }
 
-    public static func persistentDeviceIdentifier(key: String = "openvault.v9.device-identifier") -> String {
+    public static func persistentDeviceIdentifier(key: String = "openvault.v10.device-identifier") -> String {
         let defaults = Preference.defaults
         if let existing = defaults.string(forKey: key), !existing.isEmpty {
             return existing

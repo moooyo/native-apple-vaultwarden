@@ -1,49 +1,28 @@
 import CryptoKit
 import Foundation
 
-/// WebAuthn Level 3 authenticator data (`authData`) builder and parser.
-///
-/// Binary layout (WebAuthn Level 3 Section 6.1):
-/// `rpIdHash (32B) || flags (1B) || signCount (4B BE) [|| attestedCredentialData] [|| extensions]`
+/// WebAuthn Level 3 authenticator data (`authData`) builder.
+/// Binary layout: `rpIdHash (32B) || flags (1B) || signCount (4B BE) [|| attestedCredentialData]`
 public struct AuthenticatorData: Sendable, Equatable {
-    /// WebAuthn Level 3 authenticator data flags (byte offset 32).
     public struct Flags: OptionSet, Sendable, Equatable, Hashable {
         public let rawValue: UInt8
+        public init(rawValue: UInt8) { self.rawValue = rawValue }
 
-        public init(rawValue: UInt8) {
-            self.rawValue = rawValue
-        }
-
-        /// UP (bit 0, `0x01`) — User Present.
         public static let userPresent = Flags(rawValue: 0x01)
-        /// UV (bit 2, `0x04`) — User Verified.
         public static let userVerified = Flags(rawValue: 0x04)
-        /// BE (bit 3, `0x08`) — Backup Eligibility (WebAuthn Level 3).
         public static let backupEligible = Flags(rawValue: 0x08)
-        /// BS (bit 4, `0x10`) — Backup State (WebAuthn Level 3).
         public static let backupState = Flags(rawValue: 0x10)
-        /// AT (bit 6, `0x40`) — Attested credential data included.
         public static let attestedCredentialData = Flags(rawValue: 0x40)
-        /// ED (bit 7, `0x80`) — Extension data included.
         public static let extensionDataIncluded = Flags(rawValue: 0x80)
     }
 
-    /// Attested credential data embedded during registration when the `AT` flag is set.
-    ///
-    /// Binary layout (WebAuthn Level 3 Section 6.5.1):
-    /// `aaguid (16B) || credentialIdLength (2B BE) || credentialId || cosePublicKey (CBOR)`
     public struct AttestedCredentialData: Sendable, Equatable {
-        /// 16-byte Authenticator Attestation GUID.
         public let aaguid: Data
-        /// Credential identifier (1 ... 65,535 bytes).
         public let credentialId: Data
-        /// Public key encoded as a COSE_Key map.
         public let cosePublicKey: COSEKey
 
         public init(aaguid: Data, credentialId: Data, cosePublicKey: COSEKey) throws {
-            guard aaguid.count == 16 else {
-                throw Fido2Error.invalidAAGUIDLength(aaguid.count)
-            }
+            guard aaguid.count == 16 else { throw Fido2Error.invalidAAGUIDLength(aaguid.count) }
             guard !credentialId.isEmpty, credentialId.count <= Int(UInt16.max) else {
                 throw Fido2Error.invalidCredentialIDLength(credentialId.count)
             }
@@ -53,11 +32,8 @@ public struct AuthenticatorData: Sendable, Equatable {
             self.cosePublicKey = cosePublicKey
         }
 
-        /// Encodes this attested credential data into its WebAuthn binary wire format.
         public func encoded() throws -> Data {
-            guard aaguid.count == 16 else {
-                throw Fido2Error.invalidAAGUIDLength(aaguid.count)
-            }
+            guard aaguid.count == 16 else { throw Fido2Error.invalidAAGUIDLength(aaguid.count) }
             guard let credIdLength = UInt16(exactly: credentialId.count), credIdLength > 0 else {
                 throw Fido2Error.invalidCredentialIDLength(credentialId.count)
             }
@@ -73,60 +49,37 @@ public struct AuthenticatorData: Sendable, Equatable {
         }
     }
 
-    /// SHA-256 hash of the Relying Party ID (32 bytes).
     public let rpIdHash: Data
-    /// Authenticator data flags byte.
     public let flags: Flags
-    /// Signature counter (32-bit unsigned big-endian integer).
     public let signCount: UInt32
-    /// Optional attested credential data (present iff `.attestedCredentialData` is set).
     public let attestedCredentialData: AttestedCredentialData?
-    /// Optional CBOR extension map (present iff `.extensionDataIncluded` is set).
-    public let extensions: [CBOR: CBOR]?
 
-    /// Computes the 32-byte SHA-256 hash of `rpId`.
     public static func rpIdHash(for rpId: String) throws -> Data {
-        guard !rpId.isEmpty else {
-            throw Fido2Error.invalidRelyingPartyID
-        }
+        guard !rpId.isEmpty else { throw Fido2Error.invalidRelyingPartyID }
         return Data(SHA256.hash(data: Data(rpId.utf8)))
     }
 
-    /// Creates authenticator data by hashing `rpId` with SHA-256.
-    ///
-    /// Automatically sets `.attestedCredentialData` when `attestedCredentialData != nil`
-    /// and `.extensionDataIncluded` when `extensions != nil`.
     public init(
         rpId: String,
         flags: Flags,
         signCount: UInt32 = 0,
-        attestedCredentialData: AttestedCredentialData? = nil,
-        extensions: [CBOR: CBOR]? = nil
+        attestedCredentialData: AttestedCredentialData? = nil
     ) throws {
-        let hash = try Self.rpIdHash(for: rpId)
         try self.init(
-            rpIdHash: hash,
+            rpIdHash: try Self.rpIdHash(for: rpId),
             flags: flags,
             signCount: signCount,
-            attestedCredentialData: attestedCredentialData,
-            extensions: extensions
+            attestedCredentialData: attestedCredentialData
         )
     }
 
-    /// Creates authenticator data from a precomputed 32-byte `rpIdHash`.
-    ///
-    /// Automatically sets `.attestedCredentialData` when `attestedCredentialData != nil`
-    /// and `.extensionDataIncluded` when `extensions != nil`.
     public init(
         rpIdHash: Data,
         flags: Flags,
         signCount: UInt32 = 0,
-        attestedCredentialData: AttestedCredentialData? = nil,
-        extensions: [CBOR: CBOR]? = nil
+        attestedCredentialData: AttestedCredentialData? = nil
     ) throws {
-        guard rpIdHash.count == 32 else {
-            throw Fido2Error.invalidAuthenticatorData
-        }
+        guard rpIdHash.count == 32 else { throw Fido2Error.invalidAuthenticatorData }
 
         var effectiveFlags = flags
         if attestedCredentialData != nil {
@@ -134,17 +87,9 @@ public struct AuthenticatorData: Sendable, Equatable {
         } else if effectiveFlags.contains(.attestedCredentialData) {
             throw Fido2Error.invalidAuthenticatorData
         }
-
-        if let extensions {
-            guard !extensions.isEmpty else {
-                throw Fido2Error.invalidExtensions
-            }
-            effectiveFlags.insert(.extensionDataIncluded)
-        } else if effectiveFlags.contains(.extensionDataIncluded) {
+        if effectiveFlags.contains(.extensionDataIncluded) {
             throw Fido2Error.invalidAuthenticatorData
         }
-
-        // WebAuthn Level 3 Section 6.1: BS MUST NOT be set when BE is not set.
         if effectiveFlags.contains(.backupState) && !effectiveFlags.contains(.backupEligible) {
             throw Fido2Error.invalidFlags
         }
@@ -153,10 +98,8 @@ public struct AuthenticatorData: Sendable, Equatable {
         self.flags = effectiveFlags
         self.signCount = signCount
         self.attestedCredentialData = attestedCredentialData
-        self.extensions = extensions
     }
 
-    /// Encodes this authenticator data into its WebAuthn binary wire format.
     public func encoded() throws -> Data {
         var output = Data()
         output.reserveCapacity(37)
@@ -166,9 +109,6 @@ public struct AuthenticatorData: Sendable, Equatable {
         withUnsafeBytes(of: &bigEndianCount) { output.append(contentsOf: $0) }
         if let attestedCredentialData {
             output.append(try attestedCredentialData.encoded())
-        }
-        if let extensions {
-            output.append(CBOR.map(extensions).encoded())
         }
         return output
     }

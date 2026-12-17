@@ -1,4 +1,4 @@
-# Unified signed-only XcodeGen specification for OpenVault V9 (macOS, iOS, iPadOS).
+# Unified signed-only XcodeGen specification for OpenVault (macOS, iOS, iPadOS).
 # Generate: xcodegen generate
 name: OpenVault
 
@@ -20,10 +20,6 @@ settings:
     OPENVAULT_BUNDLE_ID: dev.moooyo.openvault
     DEVELOPMENT_TEAM: "${OPENVAULT_DEVELOPMENT_TEAM}"
     CODE_SIGN_STYLE: Automatic
-    OPENVAULT_MACOS_APP_PROFILE: ""
-    OPENVAULT_MACOS_AUTOFILL_PROFILE: ""
-    OPENVAULT_IOS_APP_PROFILE: ""
-    OPENVAULT_IOS_AUTOFILL_PROFILE: ""
     SWIFT_VERSION: "6.2"
     MARKETING_VERSION: "2.0"
     CURRENT_PROJECT_VERSION: "1"
@@ -54,7 +50,6 @@ targets:
         GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: App/AutoFill/Info-AutoFill-macOS.plist
         CODE_SIGN_ENTITLEMENTS: Config/Entitlements/OpenVaultAutoFill-macOS.entitlements
-        PROVISIONING_PROFILE_SPECIFIER: $(OPENVAULT_MACOS_AUTOFILL_PROFILE)
         ENABLE_HARDENED_RUNTIME: YES
 
   OpenVault:
@@ -82,7 +77,6 @@ targets:
         GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: App/macOS/App/Info-macOS.plist
         CODE_SIGN_ENTITLEMENTS: Config/Entitlements/OpenVault-macOS.entitlements
-        PROVISIONING_PROFILE_SPECIFIER: $(OPENVAULT_MACOS_APP_PROFILE)
         ENABLE_HARDENED_RUNTIME: YES
         ENABLE_DEBUG_DYLIB: NO
 
@@ -97,7 +91,6 @@ targets:
         GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: App/AutoFill/Info-AutoFill-iOS.plist
         CODE_SIGN_ENTITLEMENTS: Config/Entitlements/OpenVaultAutoFill-iOS.entitlements
-        PROVISIONING_PROFILE_SPECIFIER: $(OPENVAULT_IOS_AUTOFILL_PROFILE)
         TARGETED_DEVICE_FAMILY: "1,2"
 
   OpenVault-iOS:
@@ -121,7 +114,6 @@ targets:
         GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: App/iOS/App/Info-iOS.plist
         CODE_SIGN_ENTITLEMENTS: Config/Entitlements/OpenVault-iOS.entitlements
-        PROVISIONING_PROFILE_SPECIFIER: $(OPENVAULT_IOS_APP_PROFILE)
         ASSETCATALOG_COMPILER_APPICON_NAME: OpenVault
         TARGETED_DEVICE_FAMILY: "1,2"
 

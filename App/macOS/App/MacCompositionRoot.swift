@@ -4,7 +4,7 @@ import VaultBase
 import VaultCore
 import VaultSSHAgent
 
-/// In-process macOS composition root bootstrapping `VaultEngine` and `SSHAgentController`.
+/// In-process macOS composition root bootstrapping `VaultEngine` and `SSHAgentServer`.
 final class MacCompositionRoot: Sendable {
     private static let logger = Logger(
         subsystem: "dev.moooyo.openvault.macos",
@@ -29,7 +29,7 @@ final class MacCompositionRoot: Sendable {
         self.sshSocketPath = sshSocketPath
     }
 
-    static func bootstrap(sshPrompter: MacInProcessSSHPrompter) async throws -> MacCompositionRoot {
+    static func bootstrap() async throws -> MacCompositionRoot {
         let sshSocketPath = OpenVaultConstants.defaultSSHAgentSocketPath()
         let device = DeviceMetadata(
             type: DeviceMetadata.DeviceType.macOSDesktop,
@@ -41,17 +41,15 @@ final class MacCompositionRoot: Sendable {
             appGroupID: OpenVaultConstants.configuredAppGroupID,
             failWhenConfiguredAppGroupUnavailable: true
         )
-        let sshController = SSHAgentController(
+        let sshServer = SSHAgentServer(
+            configuration: SSHAgentConfiguration(socketPath: sshSocketPath),
             database: result.database,
-            engine: result.engine,
-            prompter: sshPrompter,
-            socketPath: sshSocketPath
+            engine: result.engine
         )
-        sshPrompter.attach(engine: result.engine)
-        await result.engine.setSSHAgentManager(sshController)
+        await result.engine.setSSHAgentManager(sshServer)
         await result.engine.restoreSSHAgentIfPersisted()
 
-        logger.notice("OpenVault macOS V9 composition root initialized.")
+        logger.notice("OpenVault macOS composition root initialized.")
         return MacCompositionRoot(
             database: result.database,
             engine: result.engine,

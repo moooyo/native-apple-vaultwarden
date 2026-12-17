@@ -1,68 +1,20 @@
 import CryptoKit
 import Foundation
-import Synchronization
 import VaultBase
 
-// MARK: - Bounded Compute Offload Pool
-
-/// Lightweight bounded worker pool keeping CPU-intensive KDF (Argon2id/PBKDF2), large JSON
-/// decoding, and streaming attachment file crypto off Swift's cooperative thread pool.
-public final class ComputePool: Sendable {
-    public static let shared = ComputePool()
-
-    public final class CancellationContext: Sendable {
-        private let flag = Mutex<Bool>(false)
-        init() {}
-        public var isCancelled: Bool { flag.withLock { $0 } }
-        func cancel() { flag.withLock { $0 = true } }
-        public func checkCancellation() throws {
-            if isCancelled { throw CancellationError() }
-        }
-    }
-
-    private let queue: DispatchQueue
-    private let semaphore: DispatchSemaphore
-
-    public init(maxConcurrentTasks: Int = max(2, min(4, ProcessInfo.processInfo.activeProcessorCount))) {
-        self.queue = DispatchQueue(
-            label: "dev.moooyo.openvault.compute",
-            qos: .userInitiated,
-            attributes: .concurrent
-        )
-        self.semaphore = DispatchSemaphore(value: max(1, maxConcurrentTasks))
-    }
-
-    public func run<T: Sendable>(
-        _ work: @escaping @Sendable (CancellationContext) throws -> T
-    ) async throws -> T {
-        try Task.checkCancellation()
-        let context = CancellationContext()
-        let sem = self.semaphore
-        let q = self.queue
-
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                q.async {
-                    sem.wait()
-                    defer { sem.signal() }
-                    do {
-                        try context.checkCancellation()
-                        let value = try work(context)
-                        continuation.resume(returning: value)
-                    } catch {
-                        continuation.resume(throwing: error)
-                    }
-                }
+/// Offloads blocking KDF or streaming attachment file crypto off Swift's cooperative thread pool.
+public func offloadBlocking<T: Sendable>(
+    _ work: @escaping @Sendable () throws -> T
+) async throws -> T {
+    try Task.checkCancellation()
+    return try await withCheckedThrowingContinuation { continuation in
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                continuation.resume(returning: try work())
+            } catch {
+                continuation.resume(throwing: error)
             }
-        } onCancel: {
-            context.cancel()
         }
-    }
-
-    public func run<T: Sendable>(
-        _ work: @escaping @Sendable () throws -> T
-    ) async throws -> T {
-        try await run { _ in try work() }
     }
 }
 
@@ -103,8 +55,7 @@ public enum VaultCrypto {
             throw CryptoError.unsupportedEncStringType(encUserKey.type.rawValue)
         }
 
-        return try await ComputePool.shared.run { ctx in
-            try ctx.checkCancellation()
+        return try await offloadBlocking {
             let masterKey = try KDF.deriveMasterKey(
                 password: password,
                 email: kdfSalt,
@@ -113,7 +64,6 @@ public enum VaultCrypto {
             )
             defer { masterKey.erase() }
 
-            try ctx.checkCancellation()
             let stretched = try KeyStretch.stretchMasterKey(masterKey)
             defer { stretched.erase() }
 
@@ -548,8 +498,10 @@ public enum VaultCrypto {
             wrappedKey = existingKey
         } else if plaintext.id == nil && plaintext.attachments.isEmpty && plaintext.usesPerItemKey {
             let fresh = try SymmetricCryptoKey.random()
-            let wrapped = try fresh.withLiveCombinedSpan { span in
-                try SymmetricCrypto.encrypt(span, using: userKey)
+            let wrapped = try fresh.withLiveCombinedBytes { bytes in
+                var copy = Data(bytes)
+                defer { copy.withUnsafeMutableBytes(SecureBytes.erase) }
+                return try SymmetricCrypto.encrypt(copy, using: userKey)
             }
             key = fresh
             ownsKey = true
@@ -681,53 +633,22 @@ public enum VaultCrypto {
         )
     }
 
-    public static func makeToggleFavoriteRequest(
-        from cipher: CipherResponse,
-        favorite: Bool
-    ) -> CipherRequest {
-        CipherRequest(
-            type: cipher.type,
-            name: cipher.name,
-            notes: cipher.notes,
-            folderId: cipher.folderId,
-            favorite: favorite,
-            reprompt: cipher.reprompt,
-            key: cipher.key,
-            login: cipher.login,
-            card: cipher.card,
-            identity: cipher.identity,
-            secureNote: cipher.secureNote,
-            sshKey: cipher.sshKey,
-            fields: cipher.fields,
-            passwordHistory: cipher.passwordHistory,
-            lastKnownRevision: cipher.revision
-        )
-    }
-
-    public static func makeMoveFolderRequest(
-        from cipher: CipherResponse,
-        folderId: String?
-    ) -> CipherRequest {
-        CipherRequest(
-            type: cipher.type,
-            name: cipher.name,
-            notes: cipher.notes,
-            folderId: folderId,
-            favorite: cipher.favorite,
-            reprompt: cipher.reprompt,
-            key: cipher.key,
-            login: cipher.login,
-            card: cipher.card,
-            identity: cipher.identity,
-            secureNote: cipher.secureNote,
-            sshKey: cipher.sshKey,
-            fields: cipher.fields,
-            passwordHistory: cipher.passwordHistory,
-            lastKnownRevision: cipher.revision
-        )
-    }
-
     // MARK: - Folders & Attachments
+
+    /// Decrypts ONLY the item name and SSH public key without touching `sshKey.privateKey`.
+    public static func decryptSSHPublicKeyAndName(
+        _ cipher: CipherResponse,
+        using userKey: SymmetricCryptoKey
+    ) throws -> (name: String, publicKey: String)? {
+        guard cipher.type == .sshKey, let pubEnc = cipher.sshKey?.publicKey else { return nil }
+        let resolved = try resolveCipherKey(encCipherKey: cipher.key, userKey: userKey)
+        defer { if resolved.ownsKey { resolved.key.erase() } }
+        guard let pubKey = try decryptOptional(pubEnc, using: resolved.key), !pubKey.isEmpty else {
+            return nil
+        }
+        let name = (try? decryptString(cipher.name, using: resolved.key))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (name?.isEmpty == false ? name! : "SSH Key", pubKey)
+    }
 
     public static func decryptFolder(
         _ folder: FolderResponse,
@@ -756,8 +677,10 @@ public enum VaultCrypto {
         defer { if resolved.ownsKey { resolved.key.erase() } }
 
         let contentKey = try SymmetricCryptoKey.random()
-        let wrapped = try contentKey.withLiveCombinedSpan { span in
-            try SymmetricCrypto.encrypt(span, using: resolved.key)
+        let wrapped = try contentKey.withLiveCombinedBytes { bytes in
+            var copy = Data(bytes)
+            defer { copy.withUnsafeMutableBytes(SecureBytes.erase) }
+            return try SymmetricCrypto.encrypt(copy, using: resolved.key)
         }
         let encFileName = try SymmetricCrypto.encrypt(fileName, using: resolved.key)
         return PreparedAttachmentUpload(
@@ -782,8 +705,7 @@ public enum VaultCrypto {
             let box = try SymmetricCrypto.decryptToSecretBox(enc, using: resolved.key)
             contentKey = try SymmetricCryptoKey(combined: box)
         } else {
-            let copy = try resolved.key.withLiveCombinedSpan { SecretBox(copying: $0) }
-            contentKey = try SymmetricCryptoKey(combined: copy)
+            contentKey = resolved.key.isolatedCopy()
         }
         return ResolvedAttachmentDecryption(contentKey: contentKey, fileName: fileName)
     }
@@ -850,9 +772,10 @@ public enum VaultCrypto {
         while start < end && isASCIIWhitespace(bytes[start]) { start += 1 }
         while end > start && isASCIIWhitespace(bytes[end - 1]) { end -= 1 }
         guard start < end else { return false }
-        var trimmed = Array(bytes[start..<end])
+        var trimmed = Data(bytes[start..<end])
         defer { trimmed.withUnsafeMutableBytes(SecureBytes.erase) }
-        guard var der = Base64Codec.decodeURL(trimmed.span) ?? Base64Codec.decodeStandard(trimmed.span),
+        guard let str = String(data: trimmed, encoding: .utf8),
+              var der = Base64URL.decode(str) ?? Data(base64Encoded: trimmed),
               !der.isEmpty else {
             return false
         }
