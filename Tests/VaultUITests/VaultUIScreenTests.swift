@@ -13,46 +13,82 @@ private final class UIStubKeychainItemStore: KeychainItemStore, @unchecked Senda
     func remove(account: String, accessGroup: String) async throws { _ = lock.withLock { storage.removeValue(forKey: account) } }
 }
 
-private final class UIFolderURLProtocol: URLProtocol, @unchecked Sendable {
+private final class UIStubVaultURLProtocol: URLProtocol, @unchecked Sendable {
+    static let cipherID = "sample-login"
+
+    static func fixtureKey() throws -> SymmetricCryptoKey {
+        try SymmetricCryptoKey(combined: Data(repeating: 0x5A, count: 64))
+    }
+
+    static func fixtureCipher() throws -> CipherResponse {
+        let key = try fixtureKey()
+        defer { key.erase() }
+        return CipherResponse(
+            id: cipherID,
+            type: .login,
+            name: try SymmetricCrypto.encrypt("Sample Login", using: key),
+            reprompt: 1,
+            login: LoginModel(password: try SymmetricCrypto.encrypt("fixture-secret", using: key)),
+            revisionDate: Date()
+        )
+    }
+
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func stopLoading() {}
 
     override func startLoading() {
         let url = request.url!
-        let data: Data
-        let status: Int
-        switch url.path {
-        case "/identity/connect/token":
-            status = 200
-            data = Data(#"{"access_token":"test-token","expires_in":3600,"token_type":"Bearer"}"#.utf8)
-        case "/api/folders":
-            do {
-                let decoder = BitwardenJSON.decoder()
-                let folder: FolderRequest
-                if let body = request.httpBody {
-                    folder = try decoder.decode(FolderRequest.self, from: body)
-                } else {
-                    let stream = try #require(request.httpBodyStream)
-                    stream.open()
-                    defer { stream.close() }
-                    var bytes = [UInt8](repeating: 0, count: 4096)
-                    let count = stream.read(&bytes, maxLength: bytes.count)
-                    folder = try decoder.decode(FolderRequest.self, from: Data(bytes.prefix(max(count, 0))))
-                }
-                data = try BitwardenJSON.encoder().encode(FolderResponse(id: "new-folder", name: folder.name, revisionDate: Date()))
-                status = 200
-            } catch {
-                client?.urlProtocol(self, didFailWithError: error)
-                return
-            }
-        default:
-            status = 404
-            data = Data()
+        do {
+            let (status, data) = try response(path: url.path, method: request.httpMethod)
+            client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+            if !data.isEmpty { client?.urlProtocol(self, didLoad: data) }
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
         }
-        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: data)
-        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    private func response(path: String, method: String?) throws -> (Int, Data) {
+        let encoder = BitwardenJSON.encoder()
+        switch (method, path) {
+        case ("POST", "/identity/connect/token"):
+            return (200, Data(#"{"access_token":"test-token","expires_in":3600,"token_type":"Bearer"}"#.utf8))
+        case ("POST", "/api/folders"):
+            let input = try decodeBody(FolderRequest.self)
+            return (200, try encoder.encode(FolderResponse(id: "new-folder", name: input.name, revisionDate: Date())))
+        case ("PUT", "/api/ciphers/\(Self.cipherID)"):
+            let input = try decodeBody(CipherRequest.self)
+            return (200, try encoder.encode(CipherResponse(
+                id: Self.cipherID, type: input.type, name: input.name, notes: input.notes,
+                favorite: input.favorite, reprompt: input.reprompt, login: input.login,
+                key: input.key, revisionDate: Date()
+            )))
+        case ("PUT", "/api/ciphers/\(Self.cipherID)/delete"):
+            return (204, Data())
+        case ("PUT", "/api/ciphers/\(Self.cipherID)/restore"):
+            return (200, try encoder.encode(Self.fixtureCipher()))
+        default:
+            return (404, Data())
+        }
+    }
+
+    private func decodeBody<T: Decodable>(_ type: T.Type) throws -> T {
+        if let body = request.httpBody {
+            return try BitwardenJSON.decoder().decode(type, from: body)
+        }
+        let stream = try #require(request.httpBodyStream)
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            if count == 0 { break }
+            guard count > 0 else { throw URLError(.cannotDecodeRawData) }
+            data.append(contentsOf: buffer.prefix(count))
+        }
+        return try BitwardenJSON.decoder().decode(type, from: data)
     }
 }
 
@@ -72,37 +108,44 @@ struct VaultUIScreenTests {
         )
     }
 
-    @Test("Folder save uses the submitted name after the presentation clears its draft")
-    func folderSaveAfterDismissal() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ov-folder-\(UUID())", isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
+    private static let fixturePassword = "FixturePassword123!"
 
-        let database = VaultDatabase(directoryURL: root)
+    private func makeUnlockedStore(rootDir: URL) async throws -> VaultStore {
+        let database = VaultDatabase(directoryURL: rootDir)
         let keychain = KeychainStore(configuration: .dataProtection(accessGroup: "test.ui", service: "test.ui"), itemStore: UIStubKeychainItemStore())
         let session = URLSessionConfiguration.ephemeral
-        session.protocolClasses = [UIFolderURLProtocol.self]
+        session.protocolClasses = [UIStubVaultURLProtocol.self]
         let engine = VaultEngine(
             database: database,
             keychain: keychain,
             identityPublisher: NoopCredentialIdentityPublisher(),
             configuration: .init(urlSessionConfiguration: session, enableAutomaticBackgroundSync: false)
         )
-        let password = "FixturePassword123!"
         let email = "ui@example.com"
         let kdf = KdfParameters.pbkdf2(iterations: 5_000)
-        let masterKey = try KDF.deriveMasterKey(password: password, email: email, parameters: kdf)
+        let masterKey = try KDF.deriveMasterKey(password: Self.fixturePassword, email: email, parameters: kdf)
         defer { masterKey.erase() }
         let stretched = try KeyStretch.stretchMasterKey(masterKey)
         defer { stretched.erase() }
-        let userKey = try SymmetricCryptoKey.random()
+        let userKey = try UIStubVaultURLProtocol.fixtureKey()
         defer { userKey.erase() }
         let wrappedKey = try userKey.withLiveCombinedBytes { try SymmetricCrypto.encrypt($0, using: stretched) }
         try await database.saveAccount(.init(id: "ui", email: email, serverURL: "https://vault.example.com", kdfConfig: kdf, protectedUserKey: wrappedKey.stringValue))
+        try await database.upsertCipher(UIStubVaultURLProtocol.fixtureCipher())
         try await keychain.setRefreshToken("fixture-token")
 
         let store = VaultStore(engine: engine)
-        try await store.unlockWithPassword(password)
+        try await store.unlockWithPassword(Self.fixturePassword)
+        return store
+    }
+
+    @Test("Folder save uses the submitted name after the presentation clears its draft")
+    func folderSaveAfterDismissal() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ov-folder-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = try await makeUnlockedStore(rootDir: root)
         store.beginCreateFolder()
         store.folderNameDraft = "  Projects  "
         let submittedName = store.folderNameDraft
@@ -113,6 +156,71 @@ struct VaultUIScreenTests {
 
         #expect(store.folders.map(\.name) == ["Projects"])
         #expect(store.errorMessage == nil)
+    }
+
+    @Test("Editing a login saves encrypted changes and reopens with the new values")
+    func saveAndReopenEditedLogin() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ov-edit-\(UUID())", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try await makeUnlockedStore(rootDir: root)
+        let id = UIStubVaultURLProtocol.cipherID
+        let original = try await store.engine.cipherDetail(id: id, repromptPassword: Self.fixturePassword)
+        let editor = ItemEditViewModel(store: store, existing: original, repromptPassword: Self.fixturePassword)
+        editor.name = "Updated Login"
+        editor.notes = "Updated notes"
+
+        let saved = try await editor.save()
+        #expect(saved.id == id)
+        #expect(saved.name == "Updated Login")
+
+        await store.engine.lock()
+        try await store.unlockWithPassword(Self.fixturePassword)
+        let reopened = try await store.engine.cipherDetail(id: id, repromptPassword: Self.fixturePassword)
+        #expect(reopened.name == "Updated Login")
+        #expect(reopened.notes == "Updated notes")
+        #expect(reopened.login?.password == "fixture-secret")
+        #expect(store.items(matching: VaultQuery(searchQuery: "updated")).map(\.id) == [id])
+    }
+
+    @Test("Trash reprompt can be cancelled and the undo action restores the item")
+    func trashAndUndo() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ov-undo-\(UUID())", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try await makeUnlockedStore(rootDir: root)
+        let id = UIStubVaultURLProtocol.cipherID
+        let item = try #require(store.item(for: id))
+        var didDelete = false
+
+        store.softDelete(item: item) { didDelete = true }
+        #expect(store.pendingReprompt != nil)
+        store.pendingReprompt = nil
+        #expect(!didDelete)
+        #expect(store.items(matching: VaultQuery(scope: .active)).map(\.id) == [id])
+        #expect(store.toastCoordinator.activeToast == nil)
+
+        store.softDelete(item: item) { didDelete = true }
+        try await store.confirmReprompt(password: Self.fixturePassword)
+        #expect(didDelete)
+        #expect(store.items(matching: VaultQuery(scope: .active)).isEmpty)
+        #expect(store.items(matching: VaultQuery(scope: .trashed)).map(\.id) == [id])
+
+        let toast = try #require(store.toastCoordinator.activeToast)
+        let undo = try #require(toast.onUndo)
+        store.toastCoordinator.dismiss(id: toast.id)
+        undo()
+        let deadline = ContinuousClock.now + .seconds(2)
+        while store.item(for: id)?.isTrashed == true, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(store.items(matching: VaultQuery(scope: .active)).map(\.id) == [id])
+        #expect(store.items(matching: VaultQuery(scope: .trashed)).isEmpty)
+        #expect(store.errorMessage == nil)
+
+        await store.engine.lock()
+        try await store.unlockWithPassword(Self.fixturePassword)
+        #expect(store.items(matching: VaultQuery(scope: .active)).map(\.id) == [id])
+        let restored = try await store.engine.cipherDetail(id: id, repromptPassword: Self.fixturePassword)
+        #expect(restored.login?.password == "fixture-secret")
     }
 
     @Test("All SharedUI screens instantiate cleanly with VaultEngine & Store-First VaultStore")
