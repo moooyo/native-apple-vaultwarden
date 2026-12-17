@@ -17,38 +17,6 @@
         }
       }
     },
-    "Choose credential for %@": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Choose credential for %@"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "选择用于 %@ 的凭据"
-          }
-        }
-      }
-    },
-    "Clear search": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Clear search"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "清除搜索"
-          }
-        }
-      }
-    },
     "Close": {
       "localizations": {
         "en": {
@@ -81,102 +49,6 @@
         }
       }
     },
-    "Matches for %@": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Matches for %@"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "匹配 %@ 的凭据"
-          }
-        }
-      }
-    },
-    "Matching Credentials": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Matching Credentials"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "匹配的凭据"
-          }
-        }
-      }
-    },
-    "No Matching Credentials": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No Matching Credentials"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "无匹配凭据"
-          }
-        }
-      }
-    },
-    "No Results": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No Results"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "无结果"
-          }
-        }
-      }
-    },
-    "No login items match \"%@\" by name, username, or website.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No login items match \"%@\" by name, username, or website."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "没有名称、用户名或网站包含“%@”的登录项目。"
-          }
-        }
-      }
-    },
-    "No saved credentials matched %@.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No saved credentials matched %@."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "没有与 %@ 匹配的已保存凭据。"
-          }
-        }
-      }
-    },
     "OpenVault": {
       "localizations": {
         "en": {
@@ -193,150 +65,6 @@
         }
       }
     },
-    "Other Matches": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Other Matches"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "其他匹配项"
-          }
-        }
-      }
-    },
-    "Recently Used": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Recently Used"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "最近使用"
-          }
-        }
-      }
-    },
-    "Search Other Credentials": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Search Other Credentials"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "搜索其他凭据"
-          }
-        }
-      }
-    },
-    "Search Results": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Search Results"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "搜索结果"
-          }
-        }
-      }
-    },
-    "Search credentials": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Search credentials"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "搜索凭据"
-          }
-        }
-      }
-    },
-    "Search your vault or unlock OpenVault.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Search your vault or unlock OpenVault."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "搜索您的保险库或解锁 OpenVault。"
-          }
-        }
-      }
-    },
-    "Signed in with passkey": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Signed in with passkey"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已使用通行密钥登录"
-          }
-        }
-      }
-    },
-    "Signing in with passkey…": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Signing in with passkey…"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "正在使用通行密钥登录…"
-          }
-        }
-      }
-    },
-    "Type a name, username, or website to search your vault.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Type a name, username, or website to search your vault."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "输入名称、用户名或网站以搜索保险库。"
-          }
-        }
-      }
-    },
     "Unlocking OpenVault…": {
       "localizations": {
         "en": {
@@ -349,22 +77,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "正在解锁 OpenVault…"
-          }
-        }
-      }
-    },
-    "Unlock OpenVault to browse saved credentials.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Unlock OpenVault to browse saved credentials."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "解锁 OpenVault 以浏览已保存的凭据。"
           }
         }
       }
@@ -403,23 +115,6 @@
         }
       }
     },
-    "Authenticate to fill your saved credential.": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Authenticate to fill your saved credential."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "认证以填充您保存的凭据。"
-          }
-        }
-      }
-    },
     "Authenticate to save a new passkey in OpenVault.": {
       "extractionState": "manual",
       "localizations": {
@@ -433,86 +128,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "认证以在 OpenVault 中保存新的通行密钥。"
-          }
-        }
-      }
-    },
-    "Choose verification code for %@": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Choose verification code for %@"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "选择用于 %@ 的验证码"
-          }
-        }
-      }
-    },
-    "No Matching Verification Codes": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No Matching Verification Codes"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "没有匹配的验证码"
-          }
-        }
-      }
-    },
-    "Search your vault for a saved verification code.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Search your vault for a saved verification code."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "搜索密码库以选择已保存的验证码。"
-          }
-        }
-      }
-    },
-    "No saved verification codes matched %@.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No saved verification codes matched %@."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "没有已保存的验证码匹配 %@。"
-          }
-        }
-      }
-    },
-    "Unlock OpenVault to insert text from your vault.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Unlock OpenVault to insert text from your vault."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "解锁 OpenVault 以从密码库插入文本。"
           }
         }
       }
@@ -533,22 +148,6 @@
         }
       }
     },
-    "Insert from OpenVault": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Insert from OpenVault"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "从 OpenVault 插入"
-          }
-        }
-      }
-    },
     "Search vault": {
       "localizations": {
         "en": {
@@ -561,22 +160,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "搜索密码库"
-          }
-        }
-      }
-    },
-    "All": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "All"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "全部"
           }
         }
       }
@@ -645,22 +228,6 @@
         }
       }
     },
-    "Unable to Load Vault": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Unable to Load Vault"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "无法加载密码库"
-          }
-        }
-      }
-    },
     "No Matching Items": {
       "localizations": {
         "en": {
@@ -673,86 +240,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "没有匹配的项目"
-          }
-        }
-      }
-    },
-    "Try a different search term or category.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Try a different search term or category."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "请尝试其他搜索关键词或分类。"
-          }
-        }
-      }
-    },
-    "Unable to Decrypt Item": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Unable to Decrypt Item"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "无法解密项目"
-          }
-        }
-      }
-    },
-    "No Insertable Fields": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No Insertable Fields"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "没有可插入的字段"
-          }
-        }
-      }
-    },
-    "This item has no text fields available to insert.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "This item has no text fields available to insert."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "此项目没有可供插入的文本字段。"
-          }
-        }
-      }
-    },
-    "Tap a field to insert": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Tap a field to insert"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "轻点字段以插入"
           }
         }
       }
@@ -965,38 +452,6 @@
         }
       }
     },
-    "For %@": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "For %@"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "用于 %@"
-          }
-        }
-      }
-    },
-    "Generated Password": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Generated Password"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已生成的密码"
-          }
-        }
-      }
-    },
     "Regenerate": {
       "localizations": {
         "en": {
@@ -1009,22 +464,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "重新生成"
-          }
-        }
-      }
-    },
-    "Site Rules Applied": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Site Rules Applied"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已应用站点规则"
           }
         }
       }
@@ -1073,22 +512,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "强密码"
-          }
-        }
-      }
-    },
-    "Alphanumeric": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Alphanumeric"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "字母与数字"
           }
         }
       }
@@ -1153,73 +576,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "生成密码"
-          }
-        }
-      }
-    },
-    "Use Password": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Use Password"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "使用密码"
-          }
-        }
-      }
-    },
-    "Unlock Again": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Unlock Again"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "重新解锁"
-          }
-        }
-      }
-    },
-    "Searching…": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Searching…"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "正在搜索…"
-          }
-        }
-      }
-    },
-    "Try Again": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Try Again"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "重试"
           }
         }
       }

@@ -5,7 +5,6 @@ public enum VaultMotion: Sendable {
     public static let copyBadgeDuration: Duration = .milliseconds(1600)
     public static let undoToastDuration: Duration = .milliseconds(4000)
     public static let resultToastDuration: Duration = .milliseconds(2400)
-    public static let unlockExitDuration: TimeInterval = 0.30
     public static let reducedFadeDuration: TimeInterval = 0.20
 
     public static func smooth(reduceMotion: Bool, duration: TimeInterval = 0.30) -> Animation {

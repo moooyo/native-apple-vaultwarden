@@ -46,7 +46,6 @@ public actor SSHAgentServer: SSHAgentManaging {
     private var promptInFlight = false
 
     public var isRunning: Bool { listenFD >= 0 }
-    public var activeConnectionCount: Int { connections.count }
 
     public init(
         configuration: SSHAgentConfiguration = SSHAgentConfiguration(),

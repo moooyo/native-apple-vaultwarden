@@ -385,11 +385,6 @@ public final class VaultStore {
         toastCoordinator.show(message: String(localized: "Copied \(label)", bundle: .module))
     }
 
-    public func copyUsername(for item: VaultItemIndex) {
-        guard let user = item.username, !user.isEmpty else { return }
-        copyPlaintext(user, label: String(localized: "Username", bundle: .module), cipherID: item.id, isSensitive: false)
-    }
-
     public func copyPassword(for item: VaultItemIndex) {
         runWithRepromptIfNeeded(reprompt: item.reprompt, reason: String(localized: "Confirm master password to copy password", bundle: .module)) { pw in
             let detail = try await self.engine.cipherDetail(id: item.id, repromptPassword: pw)

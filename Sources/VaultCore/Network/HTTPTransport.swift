@@ -88,8 +88,6 @@ public final class HTTPTransport: Sendable {
     private let session: URLSession
     private let invalidated = OSAllocatedUnfairLock<Bool>(initialState: false)
 
-    public var sessionConfiguration: URLSessionConfiguration { session.configuration }
-
     public init(
         customHeaders: [String: String] = [:],
         baseConfiguration: URLSessionConfiguration? = nil

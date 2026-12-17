@@ -201,10 +201,6 @@ public final class ItemEditViewModel {
         Self.ensureSubpayload(for: &draft)
     }
 
-    public func setRepromptPassword(_ password: String?) {
-        repromptPassword = password
-    }
-
     @discardableResult
     public func generateLoginPassword() -> String {
         let generated = (try? PasswordGenerator.generate(options: PasswordOptions(length: 20))) ?? UUID().uuidString

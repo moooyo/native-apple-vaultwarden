@@ -40,8 +40,7 @@ let package = Package(
         ),
         .testTarget(
             name: "VaultBaseTests",
-            dependencies: ["VaultBase"],
-            exclude: ["Crypto/Fixtures", "Protocol/Fixtures"]
+            dependencies: ["VaultBase"]
         ),
 
         // 3. VaultCore (GRDB 3-Table Storage, Keychain, Serialized VaultEngine, Single-Origin Network, Direct AutoFill)

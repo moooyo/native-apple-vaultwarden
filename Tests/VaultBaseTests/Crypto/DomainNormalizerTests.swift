@@ -2,8 +2,8 @@ import Foundation
 import Testing
 @testable import VaultBase
 
-@Suite("DomainNormalizer and SendCryptography")
-struct BlindIndexSendExportTests {
+@Suite("DomainNormalizer")
+struct DomainNormalizerTests {
     // MARK: - DomainNormalizer
 
     @Test("Domain and RP ID normalization")

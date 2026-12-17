@@ -60,12 +60,6 @@ public enum CBOR: Sendable, Equatable, Hashable {
         return data
     }
 
-    /// Returns the text string payload if this item is `.text`.
-    public var textValue: String? {
-        guard case .text(let string) = self else { return nil }
-        return string
-    }
-
     /// Returns the boolean value if this item is `.bool`.
     public var boolValue: Bool? {
         guard case .bool(let value) = self else { return nil }

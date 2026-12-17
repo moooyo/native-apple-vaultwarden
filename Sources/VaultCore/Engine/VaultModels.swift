@@ -131,7 +131,6 @@ public struct AccountInfo: Identifiable, Sendable, Equatable, Hashable {
 
 public struct HomelabNetworkConfig: Sendable, Equatable {
     public var customHeaders: [String: String]
-    public var hasCustomConfiguration: Bool { !customHeaders.isEmpty }
     public init(customHeaders: [String: String] = [:]) { self.customHeaders = customHeaders }
 }
 
