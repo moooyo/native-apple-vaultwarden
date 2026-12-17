@@ -59,7 +59,7 @@ public struct LoginScreen: View {
             }
         }
         .alert(Text("Master Password Hint", bundle: .module), isPresented: $isPresentingPasswordHintAlert) {
-            TextField(text: $passwordHintEmailDraft, prompt: Text("you@example.com", bundle: .module)) {
+            TextField(text: $passwordHintEmailDraft, prompt: Text("you@example.com", bundle: .module).foregroundStyle(.secondary)) {
                 Text("Email Address", bundle: .module)
             }
             .autocorrectionDisabled()
@@ -111,7 +111,7 @@ public struct LoginScreen: View {
                 VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Server", bundle: .module).font(VaultTokens.Typography.caption).foregroundStyle(.secondary)
-                        TextField(text: $viewModel.serverURL, prompt: Text("https://vault.example.com", bundle: .module)) {
+                        TextField(text: $viewModel.serverURL, prompt: Text("https://vault.example.com", bundle: .module).foregroundStyle(.secondary)) {
                             Text("Server URL", bundle: .module)
                         }
                         .textFieldStyle(.roundedBorder)
@@ -128,7 +128,7 @@ public struct LoginScreen: View {
 
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Email", bundle: .module).font(VaultTokens.Typography.caption).foregroundStyle(.secondary)
-                        TextField(text: $viewModel.email, prompt: Text("you@example.com", bundle: .module)) {
+                        TextField(text: $viewModel.email, prompt: Text("you@example.com", bundle: .module).foregroundStyle(.secondary)) {
                             Text("Email", bundle: .module)
                         }
                         .textFieldStyle(.roundedBorder)
@@ -148,11 +148,11 @@ public struct LoginScreen: View {
                         HStack(spacing: 8) {
                             Group {
                                 if showPassword {
-                                    TextField(text: $viewModel.password, prompt: Text("Enter master password", bundle: .module)) {
+                                    TextField(text: $viewModel.password, prompt: Text("Enter master password", bundle: .module).foregroundStyle(.secondary)) {
                                         Text("Master Password", bundle: .module)
                                     }
                                 } else {
-                                    SecureField(text: $viewModel.password, prompt: Text("Enter master password", bundle: .module)) {
+                                    SecureField(text: $viewModel.password, prompt: Text("Enter master password", bundle: .module).foregroundStyle(.secondary)) {
                                         Text("Master Password", bundle: .module)
                                     }
                                 }
@@ -268,7 +268,7 @@ public struct LoginScreen: View {
                         }
                         .padding(.vertical, VaultTokens.Spacing.sm)
                     } else if viewModel.twoFactorProvider == .authenticator || viewModel.twoFactorProvider == .email {
-                        TextField(text: $viewModel.twoFactorCode, prompt: Text("000000", bundle: .module)) {
+                        TextField(text: $viewModel.twoFactorCode, prompt: Text("000000", bundle: .module).foregroundStyle(.secondary)) {
                             Text("6-digit verification code", bundle: .module)
                         }
                         .font(.system(.title2, design: .monospaced).weight(.semibold))
@@ -283,7 +283,7 @@ public struct LoginScreen: View {
                         .onSubmit { submitLogin() }
                         .accessibilityIdentifier("login-2fa-code-field")
                     } else {
-                        TextField(text: $viewModel.twoFactorCode, prompt: Text("Verification code", bundle: .module)) {
+                        TextField(text: $viewModel.twoFactorCode, prompt: Text("Verification code", bundle: .module).foregroundStyle(.secondary)) {
                             Text("Verification code", bundle: .module)
                         }
                         .textFieldStyle(.roundedBorder)

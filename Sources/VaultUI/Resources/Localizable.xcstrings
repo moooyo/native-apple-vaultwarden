@@ -2859,6 +2859,23 @@
         }
       }
     },
+    "Get Password Hint": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Get Password Hint"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "获取密码提示"
+          }
+        }
+      }
+    },
     "Good": {
       "localizations": {
         "en": {
@@ -5584,6 +5601,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "登录以从菜单栏访问您的保险库。"
+          }
+        }
+      }
+    },
+    "Sign in to your Vaultwarden server": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign in to your Vaultwarden server"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "登录你的 Vaultwarden 服务器"
           }
         }
       }
