@@ -24,7 +24,7 @@ public enum CredentialIDCodec {
 }
 
 /// Non-secret URI descriptor stored inside `VaultItemIndex`.
-public struct IndexedURI: Codable, Sendable, Equatable, Hashable {
+public struct IndexedURI: Sendable, Equatable, Hashable {
     public let rawURI: String
     public let host: String?
     public let registrableDomain: String?
@@ -56,7 +56,7 @@ public struct IndexedURI: Codable, Sendable, Equatable, Hashable {
 }
 
 /// Non-secret passkey descriptor stored inside `VaultItemIndex`.
-public struct IndexedPasskey: Codable, Sendable, Equatable, Hashable {
+public struct IndexedPasskey: Sendable, Equatable, Hashable {
     public let credentialID: Data
     public let rawCredentialID: String
     public let rpID: String
@@ -91,7 +91,7 @@ public struct IndexedPasskey: Codable, Sendable, Equatable, Hashable {
 }
 
 /// Unified zero-secret projection of a personal vault cipher.
-public struct VaultItemIndex: Identifiable, Codable, Sendable, Equatable, Hashable {
+public struct VaultItemIndex: Identifiable, Sendable, Equatable, Hashable {
     public var id: String
     public let type: CipherType
     public let name: String
@@ -164,7 +164,7 @@ public struct VaultItemIndex: Identifiable, Codable, Sendable, Equatable, Hashab
 }
 
 /// Lightweight UI-safe projection of a personal vault folder.
-public struct FolderSummary: Identifiable, Codable, Sendable, Equatable, Hashable {
+public struct FolderSummary: Identifiable, Sendable, Equatable, Hashable {
     public let id: String
     public let name: String
     public let itemCount: Int

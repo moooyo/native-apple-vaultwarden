@@ -4,8 +4,6 @@ import VaultCore
 
 /// Store-first synchronization status screen.
 public struct SyncStatusScreen: View {
-    @Environment(\.scenePhase) private var scenePhase
-
     private let store: VaultStore
     private let showsNavigationTitle: Bool
     @State private var syncHapticTrigger = 0
@@ -69,8 +67,6 @@ public struct SyncStatusScreen: View {
         }
         .formStyle(.grouped)
         .navigationTitle(showsNavigationTitle ? Text("Sync Status", bundle: .module) : Text(""))
-        .task { await store.refreshAll() }
-        .onChange(of: scenePhase) { _, phase in if phase == .active { Task { await store.refreshAll() } } }
         .sensoryFeedback(.success, trigger: syncHapticTrigger)
     }
 }

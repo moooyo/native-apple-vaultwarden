@@ -16,42 +16,36 @@ enum IOSDestination: Hashable {
     case trashed
 }
 
-private struct IOSEditSheetToken: Identifiable {
-    var id: ObjectIdentifier { ObjectIdentifier(viewModel) }
-    let viewModel: ItemEditViewModel
-}
-
 struct IOSUnlockedWorkspace: View {
     let root: IOSCompositionRoot
     let store: VaultStore
-    let generatorModel: GeneratorViewModel
 
     @State private var selectedTab: IOSDestination = .vault
     @State private var isShowingSettings = false
-    @State private var activeEditModel: ItemEditViewModel?
-    @State private var detailReloadToken = 0
+    @State private var editSheetToken: EditSheetToken?
     @State private var isSearchPresented = false
 
     private func presentEdit(_ presentation: IOSEditPresentation) {
-        activeEditModel?.clear()
+        editSheetToken?.viewModel.clear()
         switch presentation {
         case .create(let type, let folderID):
-            activeEditModel = ItemEditViewModel(store: store, type: type, folderID: folderID)
+            editSheetToken = EditSheetToken(viewModel: ItemEditViewModel(store: store, type: type, folderID: folderID))
         case .edit(let cipher, let repromptPassword):
-            activeEditModel = ItemEditViewModel(store: store, existing: cipher, repromptPassword: repromptPassword)
+            editSheetToken = EditSheetToken(viewModel: ItemEditViewModel(store: store, existing: cipher, repromptPassword: repromptPassword))
         }
     }
 
     private func vaultTabContent(
         destination: IOSDestination,
+        scopedQuery: VaultQuery? = nil,
         forcedTitleKey: LocalizedStringKey? = nil,
         forcedVerbatimTitle: String? = nil
     ) -> some View {
         IOSVaultTab(
             store: store,
+            scopedQuery: scopedQuery,
             forcedTitleKey: forcedTitleKey,
             forcedVerbatimTitle: forcedVerbatimTitle,
-            detailReloadToken: detailReloadToken,
             onPresentEdit: { presentEdit($0) },
             onOpenSettings: { isShowingSettings = true },
             onActivity: { root.recordUserActivity() }
@@ -64,8 +58,6 @@ struct IOSUnlockedWorkspace: View {
             IOSHiddenItemsView(
                 store: store,
                 scope: scope,
-                includeArchivedSection: false,
-                detailReloadToken: detailReloadToken,
                 onPresentEdit: { presentEdit($0) }
             )
             .toolbar {
@@ -79,11 +71,13 @@ struct IOSUnlockedWorkspace: View {
 
     var body: some View {
         TabView(selection: $selectedTab) {
-            Tab("Vault", systemImage: "lock.fill", value: IOSDestination.vault) {
+            Tab(value: IOSDestination.vault) {
                 vaultTabContent(destination: .vault)
+            } label: {
+                Label { Text("Vault", bundle: .vaultUI) } icon: { Image(systemName: "lock.fill") }
             }
 
-            Tab("Codes", systemImage: "number.square.fill", value: IOSDestination.codes) {
+            Tab(value: IOSDestination.codes) {
                 NavigationStack {
                     CodesScreen(
                         store: store,
@@ -94,22 +88,25 @@ struct IOSUnlockedWorkspace: View {
                     }
                 }
                 .vaultToastHost(coordinator: store.toastCoordinator, isActive: selectedTab == .codes)
+            } label: {
+                Label { Text("Codes", bundle: .vaultUI) } icon: { Image(systemName: "number.square.fill") }
             }
 
-            Tab("Generator", systemImage: "key.fill", value: IOSDestination.generator) {
+            Tab(value: IOSDestination.generator) {
                 NavigationStack {
-                    GeneratorScreen(viewModel: generatorModel, clipboardLifetime: store.clipboardLifetime)
+                    GeneratorScreen(store: store)
                         .toolbar {
                             ToolbarItem(placement: .topBarTrailing) { IOSSettingsGearButton { isShowingSettings = true } }
                         }
                 }
                 .vaultToastHost(coordinator: store.toastCoordinator, isActive: selectedTab == .generator)
+            } label: {
+                Label { Text("Generator", bundle: .vaultUI) } icon: { Image(systemName: "key.fill") }
             }
 
             Tab(value: IOSDestination.search, role: .search) {
                 IOSSearchTab(
                     store: store,
-                    detailReloadToken: detailReloadToken,
                     isSearchPresented: $isSearchPresented,
                     onPresentEdit: { presentEdit($0) },
                     onOpenSettings: { isShowingSettings = true },
@@ -118,119 +115,103 @@ struct IOSUnlockedWorkspace: View {
                 .vaultToastHost(coordinator: store.toastCoordinator, isActive: selectedTab == .search)
             }
 
-            TabSection("Types") {
-                ForEach([CipherType.login, .card, .identity, .secureNote, .sshKey], id: \.self) { cipherType in
-                    Tab(cipherType.pluralLocalizationKey, systemImage: cipherType.symbolName, value: IOSDestination.type(cipherType)) {
-                        vaultTabContent(destination: .type(cipherType), forcedTitleKey: cipherType.pluralLocalizationKey)
+            TabSection {
+                ForEach(CipherType.allCases, id: \.self) { cipherType in
+                    Tab(value: IOSDestination.type(cipherType)) {
+                        vaultTabContent(
+                            destination: .type(cipherType),
+                            scopedQuery: VaultQuery(scope: .active, type: cipherType),
+                            forcedTitleKey: cipherType.pluralLocalizationKey
+                        )
+                    } label: {
+                        Label { cipherType.pluralLabelText } icon: { Image(systemName: cipherType.symbolName) }
                     }
                     .badge(store.activeCount(for: cipherType))
                     .tabPlacement(.sidebarOnly)
                 }
+            } header: {
+                Text("Types", bundle: .vaultUI)
             }
             .defaultVisibility(.hidden, for: .tabBar)
 
-            TabSection("Folders") {
+            TabSection {
                 ForEach(store.folders) { folder in
                     Tab(folder.name, systemImage: "folder.fill", value: IOSDestination.folder(folder.id)) {
-                        vaultTabContent(destination: .folder(folder.id), forcedVerbatimTitle: folder.name)
+                        vaultTabContent(
+                            destination: .folder(folder.id),
+                            scopedQuery: VaultQuery(scope: .active, folder: .folder(folder.id)),
+                            forcedVerbatimTitle: folder.name
+                        )
                     }
                     .badge(folder.itemCount)
                     .tabPlacement(.sidebarOnly)
                 }
+            } header: {
+                Text("Folders", bundle: .vaultUI)
             }
             .sectionActions {
-                Button("New Folder", systemImage: "plus") { store.beginCreateFolder() }
+                Button { store.beginCreateFolder() } label: {
+                    Label { Text("New Folder", bundle: .vaultUI) } icon: { Image(systemName: "plus") }
+                }
             }
             .defaultVisibility(.hidden, for: .tabBar)
 
-            TabSection("Hidden Items") {
-                Tab("Archived", systemImage: "archivebox.fill", value: IOSDestination.archived) {
+            TabSection {
+                Tab(value: IOSDestination.archived) {
                     hiddenTabContent(scope: .archived, destination: .archived)
+                } label: {
+                    Label { Text("Archived", bundle: .vaultUI) } icon: { Image(systemName: "archivebox.fill") }
                 }
                 .badge(store.archivedCount)
                 .tabPlacement(.sidebarOnly)
 
-                Tab("Trash", systemImage: "trash.fill", value: IOSDestination.trashed) {
+                Tab(value: IOSDestination.trashed) {
                     hiddenTabContent(scope: .trashed, destination: .trashed)
+                } label: {
+                    Label { Text("Trash", bundle: .vaultUI) } icon: { Image(systemName: "trash.fill") }
                 }
                 .badge(store.trashedCount)
                 .tabPlacement(.sidebarOnly)
+            } header: {
+                Text("Hidden Items", bundle: .vaultUI)
             }
             .defaultVisibility(.hidden, for: .tabBar)
         }
         .tabViewStyle(.sidebarAdaptable)
         .defaultAdaptableTabBarPlacement(.tabBar)
         .tabBarMinimizeBehavior(.onScrollDown)
-        .onChange(of: selectedTab) { _, destination in
+        .onChange(of: selectedTab) { _, _ in
             root.recordUserActivity()
-            applySidebarDestination(destination)
         }
         .onChange(of: store.folders.map(\.id)) { _, folderIDs in
             if case .folder(let activeFolderID) = selectedTab, !folderIDs.contains(activeFolderID) {
                 selectedTab = .vault
             }
         }
-        .sheet(item: Binding(
-            get: { activeEditModel.map(IOSEditSheetToken.init) },
-            set: { if $0 == nil { activeEditModel?.clear(); activeEditModel = nil } }
-        )) { token in
-            ItemEditSheet(
-                viewModel: token.viewModel,
-                onSaved: { saved in
-                    token.viewModel.clear()
-                    activeEditModel = nil
-                    if let savedID = saved.id {
-                        store.selectedCipherID = savedID
-                    }
-                    detailReloadToken &+= 1
-                    Task { await store.refreshProjections() }
-                },
-                onCancel: {
-                    token.viewModel.clear()
-                    activeEditModel = nil
-                }
-            )
-            .onDisappear { token.viewModel.clear() }
-            .presentationSizing(.form)
-        }
-        .workspaceAlertsAndReprompt(store: store)
+        .vaultItemEditSheet(token: $editSheetToken, store: store)
+        .workspaceAlertsAndReprompt(store: store, isActive: !isShowingSettings)
         .sheet(isPresented: $isShowingSettings) { settingsSheet }
-        .environment(\.vaultToastCoordinator, store.toastCoordinator)
     }
 
     private var settingsSheet: some View {
         NavigationStack {
-            SettingsScreen(store: store)
-                .workspaceAlertsAndReprompt(store: store)
-                .toolbar {
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("Done") { isShowingSettings = false }
-                            .accessibilityIdentifier("settings-done-button")
-                    }
+            SettingsScreen(
+                store: store,
+                onLockVault: {
+                    isShowingSettings = false
+                    Task { await store.lock() }
                 }
+            )
+            .workspaceAlertsAndReprompt(store: store, isActive: isShowingSettings)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button { isShowingSettings = false } label: {
+                        Text("Done", bundle: .vaultUI)
+                    }
+                    .accessibilityIdentifier("settings-done-button")
+                }
+            }
         }
         .presentationSizing(.page)
-    }
-
-    private func applySidebarDestination(_ destination: IOSDestination) {
-        switch destination {
-        case .vault:
-            store.scope = .active
-            store.typeFilter = nil
-            store.folderFilter = .all
-            store.favoritesOnly = false
-        case .type(let cipherType):
-            store.scope = .active
-            store.typeFilter = cipherType
-            store.folderFilter = .all
-            store.favoritesOnly = false
-        case .folder(let folderID):
-            store.scope = .active
-            store.typeFilter = nil
-            store.folderFilter = .folder(folderID)
-            store.favoritesOnly = false
-        case .archived, .trashed, .codes, .generator, .search:
-            break
-        }
     }
 }

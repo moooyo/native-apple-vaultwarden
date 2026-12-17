@@ -1,14 +1,36 @@
 #if os(macOS)
 import CryptoKit
+import Darwin
 import Foundation
 import Testing
 import VaultBase
 import VaultCore
 @testable import VaultSSHAgent
 
-@Suite("VaultSSHAgent (Pure CryptoKit Ed25519 + ECDSA & Extension Failure Fallback)")
+@Suite("VaultSSHAgent (Pure CryptoKit Ed25519 + ECDSA, End-to-End Socket & Approval Cache)")
 struct SSHAgentTests {
-    private static func makeOpenSSHEd25519PEM(comment: String = "test@openvault") -> (pem: String, pubLine: String, rawPub: Data) {
+    // MARK: - OpenSSH PEM Builders
+
+    private static func wrapOpenSSHPEM(pubBlob: Data, privSection: Data) -> String {
+        var privW = privSection
+        var pad: UInt8 = 1
+        while privW.count % 8 != 0 {
+            privW.append(pad)
+            pad &+= 1
+        }
+        var body = Data("openssh-key-v1\0".utf8)
+        var w = SSHWireWriter()
+        w.writeString("none")
+        w.writeString("none")
+        w.writeLengthPrefixed(Data())
+        w.writeUInt32(1)
+        w.writeLengthPrefixed(pubBlob)
+        w.writeLengthPrefixed(privW)
+        body.append(w.data)
+        return "-----BEGIN OPENSSH PRIVATE KEY-----\n\(body.base64EncodedString())\n-----END OPENSSH PRIVATE KEY-----\n"
+    }
+
+    private static func makeOpenSSHEd25519PEM(comment: String = "test@openvault") -> (pem: String, pubLine: String, rawPub: Data, pubBlob: Data) {
         let priv = Curve25519.Signing.PrivateKey()
         let pub = priv.publicKey.rawRepresentation
         var pubW = SSHWireWriter()
@@ -23,30 +45,86 @@ struct SSHAgentTests {
         privW.writeLengthPrefixed(pub)
         privW.writeLengthPrefixed(priv.rawRepresentation + pub)
         privW.writeString(comment)
-        var pad: UInt8 = 1
-        while privW.data.count % 8 != 0 {
-            privW.writeByte(pad)
-            pad &+= 1
-        }
 
-        var body = Data("openssh-key-v1\0".utf8)
-        var w = SSHWireWriter()
-        w.writeString("none")
-        w.writeString("none")
-        w.writeLengthPrefixed(Data())
-        w.writeUInt32(1)
-        w.writeLengthPrefixed(pubBlob)
-        w.writeLengthPrefixed(privW.data)
-        body.append(w.data)
-
-        let pem = "-----BEGIN OPENSSH PRIVATE KEY-----\n\(body.base64EncodedString())\n-----END OPENSSH PRIVATE KEY-----\n"
-        return (pem, "ssh-ed25519 \(pubBlob.base64EncodedString()) \(comment)", pub)
+        let pem = wrapOpenSSHPEM(pubBlob: pubBlob, privSection: privW.data)
+        return (pem, "ssh-ed25519 \(pubBlob.base64EncodedString()) \(comment)", pub, pubBlob)
     }
 
-    @Test("Pure CryptoKit Ed25519 parse and sign produce valid RFC 8709 wire signature")
+    private static func makeOpenSSHECDSAPEM(
+        keyType: String,
+        curveName: String,
+        rawScalar: Data,
+        x963Pub: Data,
+        comment: String = "ecdsa@openvault"
+    ) -> (pem: String, pubLine: String, pubBlob: Data) {
+        var pubW = SSHWireWriter()
+        pubW.writeString(keyType)
+        pubW.writeString(curveName)
+        pubW.writeLengthPrefixed(x963Pub)
+        let pubBlob = pubW.data
+
+        var privW = SSHWireWriter()
+        privW.writeUInt32(0x55667788)
+        privW.writeUInt32(0x55667788)
+        privW.writeString(keyType)
+        privW.writeString(curveName)
+        privW.writeLengthPrefixed(x963Pub)
+        privW.writeMPIntUnsigned(rawScalar)
+        privW.writeString(comment)
+
+        let pem = wrapOpenSSHPEM(pubBlob: pubBlob, privSection: privW.data)
+        return (pem, "\(keyType) \(pubBlob.base64EncodedString()) \(comment)", pubBlob)
+    }
+
+    private static func connectUnixSocket(at path: String) -> Int32 {
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return -1 }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+            for (i, b) in path.utf8.enumerated() { raw[i] = b }
+        }
+        let rc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        if rc != 0 {
+            Darwin.close(fd)
+            return -1
+        }
+        return fd
+    }
+
+    private static func sendFrame(fd: Int32, payload: Data) throws -> Data {
+        let frame = try SSHAgentProtocol.encodeFrame(payload: payload)
+        _ = frame.withUnsafeBytes { Darwin.write(fd, $0.baseAddress!, $0.count) }
+        var hdr = [UInt8](repeating: 0, count: 4)
+        var read = 0
+        while read < 4 {
+            let n = Darwin.read(fd, &hdr[read], 4 - read)
+            if n <= 0 { throw SSHAgentError.malformedWireFrame("EOF reading header") }
+            read += n
+        }
+        let len = try SSHAgentProtocol.decodeFrameHeader(Data(hdr))
+        var resp = [UInt8](repeating: 0, count: len)
+        read = 0
+        while read < len {
+            let n = Darwin.read(fd, &resp[read], len - read)
+            if n <= 0 { throw SSHAgentError.malformedWireFrame("EOF reading payload") }
+            read += n
+        }
+        return Data(resp)
+    }
+
+    // MARK: - Key Parsing & Signing Tests
+
+    @Test("Pure CryptoKit Ed25519 parse (from SecretBox bytes) and sign produce valid RFC 8709 signature")
     func ed25519ParseAndSign() throws {
-        let (pem, _, rawPub) = Self.makeOpenSSHEd25519PEM()
-        let key = try SSHSigningKey.parse(privateKeyPEM: pem)
+        let (pem, _, rawPub, _) = Self.makeOpenSSHEd25519PEM()
+        let box = SecretBox(copying: Data(pem.utf8))
+        defer { box.erase() }
+        let key = try box.withLiveBytes { try SSHSigningKey.parse(privateKeyPEMBytes: $0) }
         #expect(key.publicKey.keyType == "ssh-ed25519")
 
         let payload = Data("hello ssh world".utf8)
@@ -62,7 +140,83 @@ struct SSHAgentTests {
         #expect(verifier.isValidSignature(rawSig, for: payload))
     }
 
-    @Test("SSHSignSummary describes userauth and ssig requests clearly")
+    @Test("Pure CryptoKit ECDSA P-256, P-384, and P-521 parse and sign produce verifiable RFC 5656 signatures")
+    func ecdsaAllCurvesParseAndSign() throws {
+        let payload = Data("ecdsa-ssh-agent-payload".utf8)
+
+        func pad(_ bytes: Data, to size: Int) -> Data {
+            bytes.count < size ? Data(repeating: 0, count: size - bytes.count) + bytes : bytes
+        }
+
+        // P-256
+        do {
+            let k = P256.Signing.PrivateKey()
+            let (pem, _, _) = Self.makeOpenSSHECDSAPEM(
+                keyType: "ecdsa-sha2-nistp256",
+                curveName: "nistp256",
+                rawScalar: k.rawRepresentation,
+                x963Pub: k.publicKey.x963Representation
+            )
+            let parsed = try SSHSigningKey.parse(privateKeyPEM: pem)
+            let sigBlob = try parsed.sign(payload)
+            var outer = SSHWireReader(data: sigBlob)
+            #expect(try outer.readString() == "ecdsa-sha2-nistp256")
+            var inner = SSHWireReader(data: try outer.readLengthPrefixedData())
+            let rawSig = pad(try inner.readMPIntUnsignedBytes(), to: 32) + pad(try inner.readMPIntUnsignedBytes(), to: 32)
+            let sig = try P256.Signing.ECDSASignature(rawRepresentation: rawSig)
+            #expect(k.publicKey.isValidSignature(sig, for: payload))
+        }
+
+        // P-384
+        do {
+            let k = P384.Signing.PrivateKey()
+            let (pem, _, _) = Self.makeOpenSSHECDSAPEM(
+                keyType: "ecdsa-sha2-nistp384",
+                curveName: "nistp384",
+                rawScalar: k.rawRepresentation,
+                x963Pub: k.publicKey.x963Representation
+            )
+            let parsed = try SSHSigningKey.parse(privateKeyPEM: pem)
+            let sigBlob = try parsed.sign(payload)
+            var outer = SSHWireReader(data: sigBlob)
+            #expect(try outer.readString() == "ecdsa-sha2-nistp384")
+            var inner = SSHWireReader(data: try outer.readLengthPrefixedData())
+            let rawSig = pad(try inner.readMPIntUnsignedBytes(), to: 48) + pad(try inner.readMPIntUnsignedBytes(), to: 48)
+            let sig = try P384.Signing.ECDSASignature(rawRepresentation: rawSig)
+            #expect(k.publicKey.isValidSignature(sig, for: payload))
+        }
+
+        // P-521
+        do {
+            let k = P521.Signing.PrivateKey()
+            let (pem, _, _) = Self.makeOpenSSHECDSAPEM(
+                keyType: "ecdsa-sha2-nistp521",
+                curveName: "nistp521",
+                rawScalar: k.rawRepresentation,
+                x963Pub: k.publicKey.x963Representation
+            )
+            let parsed = try SSHSigningKey.parse(privateKeyPEM: pem)
+            let sigBlob = try parsed.sign(payload)
+            var outer = SSHWireReader(data: sigBlob)
+            #expect(try outer.readString() == "ecdsa-sha2-nistp521")
+            var inner = SSHWireReader(data: try outer.readLengthPrefixedData())
+            let rawSig = pad(try inner.readMPIntUnsignedBytes(), to: 66) + pad(try inner.readMPIntUnsignedBytes(), to: 66)
+            let sig = try P521.Signing.ECDSASignature(rawRepresentation: rawSig)
+            #expect(k.publicKey.isValidSignature(sig, for: payload))
+        }
+    }
+
+    @Test("Rejects encrypted and malformed SSH private keys cleanly")
+    func rejectsEncryptedAndMalformedKeys() {
+        #expect(throws: SSHAgentError.encryptedPrivateKeyNotSupported) {
+            _ = try SSHSigningKey.parse(privateKeyPEM: "-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----")
+        }
+        #expect(throws: SSHAgentError.self) {
+            _ = try SSHSigningKey.parse(privateKeyPEM: "not a pem key")
+        }
+    }
+
+    @Test("SSHSignSummary describes userauth and sshsig requests clearly")
     func signSummaryDescription() {
         var userauth = SSHWireWriter()
         userauth.writeLengthPrefixed(Data([1, 2, 3]))
@@ -79,58 +233,177 @@ struct SSHAgentTests {
         #expect(SSHSignSummary.describe(ssig).label.contains("git"))
     }
 
-    @Test("session-bind@openssh.com and unknown extensions return SSH_AGENT_EXTENSION_FAILURE (28) for clean OpenSSH fallback")
-    func extensionsReturnExtensionFailure() async throws {
-        let dir = URL(fileURLWithPath: "/tmp/ov-ssh-\(UUID().uuidString.prefix(8).lowercased())", isDirectory: true)
+    @Test("SSHPeerIdentity formats displayName and peerIdentityKey and stop() does not unlink unbound paths")
+    func peerIdentityAndSafeStop() async throws {
+        let p1 = SSHPeerIdentity(uid: 501, gid: 20, pid: 123, executablePath: "/usr/bin/ssh")
+        #expect(p1.displayName == "ssh")
+        #expect(p1.peerIdentityKey == "uid:501:path:/usr/bin/ssh")
+        let p2 = SSHPeerIdentity(uid: 501, gid: 20, pid: 123, executablePath: nil)
+        #expect(p2.displayName == "pid 123")
+
+        // Calling stop() on an unstarted server must NOT unlink an existing file at socketPath.
+        let dir = URL(fileURLWithPath: "/tmp/ov-ssh-stop-\(UUID().uuidString.prefix(8).lowercased())", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let sentinel = dir.appendingPathComponent("keep-me")
+        try Data("keep".utf8).write(to: sentinel)
+
+        let db = VaultDatabase(directoryURL: dir)
+        let engine = VaultEngine(database: db)
+        let server = SSHAgentServer(configuration: SSHAgentConfiguration(socketPath: sentinel.path), database: db, engine: engine)
+        await server.stop()
+        #expect(FileManager.default.fileExists(atPath: sentinel.path))
+    }
+
+    // MARK: - End-to-End Unix Socket & Approval Cache Tests
+
+    @Test("End-to-end REQUEST_IDENTITIES, SIGN_REQUEST, approval caching, and extension fallback (28)")
+    func endToEndSocketIdentitiesSignAndApprovalCache() async throws {
+        let dir = URL(fileURLWithPath: "/tmp/ov-ssh-e2e-\(UUID().uuidString.prefix(8).lowercased())", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let sockPath = dir.appendingPathComponent("agent.sock").path
         let db = VaultDatabase(directoryURL: dir)
-        let engine = VaultEngine(database: db)
+
+        // Seed an unlocked account with 1 Ed25519 SSH key cipher.
+        let password = "MasterPassword123!"
+        let email = "ssh@example.com"
+        let kdf = KdfParameters.pbkdf2(iterations: 5_000)
+        let mk = try KDF.deriveMasterKey(password: password, email: email, parameters: kdf)
+        defer { mk.erase() }
+        let stretched = try KeyStretch.stretchMasterKey(mk)
+        defer { stretched.erase() }
+        let userKey = try SymmetricCryptoKey.random()
+        defer { userKey.erase() }
+        let protectedUserKey = try userKey.withLiveCombinedBytes { try SymmetricCrypto.encrypt($0, using: stretched) }
+
+        try await db.saveAccount(StoredAccount(
+            id: "u-ssh",
+            email: email,
+            serverURL: "https://vault.test.example",
+            kdfConfig: kdf,
+            protectedUserKey: protectedUserKey.stringValue
+        ))
+
+        let (pem, pubLine, rawPub, pubBlob) = Self.makeOpenSSHEd25519PEM(comment: "prod-bastion")
+        let draft = PlaintextCipher(
+            body: .sshKey(PlaintextSshKey(
+                privateKey: pem,
+                publicKey: pubLine,
+                keyFingerprint: SSHPublicKey.sha256Fingerprint(for: pubBlob)
+            )),
+            name: "Prod Bastion"
+        )
+        let encReq = try VaultCrypto.encryptCipher(draft, using: userKey)
+        let sshCipher = CipherResponse(id: "ssh-c1", type: .sshKey, name: encReq.name, sshKey: encReq.sshKey, revisionDate: Date())
+        _ = try await db.upsertCipher(sshCipher)
+
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() -> Int { lock.withLock { value += 1; return value } }
+            var current: Int { lock.withLock { value } }
+        }
+        let promptCounter = Counter()
+
+        let engine = VaultEngine(
+            database: db,
+            configuration: VaultEngine.Configuration(enableAutomaticBackgroundSync: false)
+        )
         let server = SSHAgentServer(
             configuration: SSHAgentConfiguration(socketPath: sockPath),
             database: db,
             engine: engine,
-            authorizeUnlockedOverride: { _ in false }
+            approvalPolicy: .cache15Minutes,
+            authorizeUnlockedOverride: { _ in
+                _ = promptCounter.increment()
+                return true
+            }
         )
-        try await server.start()
-        defer { Task { await server.stop() } }
+        await engine.setSSHAgentManager(server)
+        _ = try await engine.unlockWithPassword(password)
+        _ = try await engine.setSSHAgentEnabled(true)
+        defer { Task { await engine.stopSSHAgentForTeardown() } }
 
-        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        let fd = Self.connectUnixSocket(at: sockPath)
         #expect(fd >= 0)
         defer { Darwin.close(fd) }
 
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
-            for (i, b) in sockPath.utf8.enumerated() { raw[i] = b }
-        }
-        let rc = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
-            }
-        }
-        #expect(rc == 0)
+        // 1. REQUEST_IDENTITIES returns the indexed Ed25519 public key.
+        let idResp = try Self.sendFrame(fd: fd, payload: Data([SSHAgentMessageType.requestIdentities]))
+        var idReader = SSHWireReader(data: idResp)
+        #expect(try idReader.readByte() == SSHAgentMessageType.identitiesAnswer)
+        #expect(try idReader.readUInt32() == 1)
+        #expect(try idReader.readLengthPrefixedData() == pubBlob)
+        #expect(try idReader.readString() == "Prod Bastion")
 
-        func sendExtension(_ name: String) throws -> UInt8 {
-            var w = SSHWireWriter()
-            w.writeByte(SSHAgentMessageType.extensionRequest)
-            w.writeString(name)
-            let frame = try SSHAgentProtocol.encodeFrame(payload: w.data)
-            _ = frame.withUnsafeBytes { Darwin.write(fd, $0.baseAddress!, $0.count) }
+        // 2. First SIGN_REQUEST prompts once and returns a valid CryptoKit-verifiable signature.
+        let signPayload = Data("sign-me-ssh-payload".utf8)
+        var signW = SSHWireWriter()
+        signW.writeByte(SSHAgentMessageType.signRequest)
+        signW.writeLengthPrefixed(pubBlob)
+        signW.writeLengthPrefixed(signPayload)
+        signW.writeUInt32(0)
 
-            var hdr = [UInt8](repeating: 0, count: 4)
-            _ = Darwin.read(fd, &hdr, 4)
-            let len = try SSHAgentProtocol.decodeFrameHeader(Data(hdr))
-            var resp = [UInt8](repeating: 0, count: len)
-            _ = Darwin.read(fd, &resp, len)
-            return resp[0]
+        let signResp1 = try Self.sendFrame(fd: fd, payload: signW.data)
+        var sr1 = SSHWireReader(data: signResp1)
+        #expect(try sr1.readByte() == SSHAgentMessageType.signResponse)
+        let sigBlob1 = try sr1.readLengthPrefixedData()
+        var outer1 = SSHWireReader(data: sigBlob1)
+        #expect(try outer1.readString() == "ssh-ed25519")
+        let rawSig1 = try outer1.readLengthPrefixedData()
+        let verifier = try Curve25519.Signing.PublicKey(rawRepresentation: rawPub)
+        #expect(verifier.isValidSignature(rawSig1, for: signPayload))
+        #expect(promptCounter.current == 1)
+
+        // 3. Second SIGN_REQUEST hits the 15-minute approval cache (no new prompt).
+        let signResp2 = try Self.sendFrame(fd: fd, payload: signW.data)
+        #expect(signResp2.first == SSHAgentMessageType.signResponse)
+        #expect(promptCounter.current == 1)
+
+        // 4. Switching policy to .askEveryTime clears cache and prompts again.
+        try await engine.updateSSHApprovalPolicy(.askEveryTime)
+        let signResp3 = try Self.sendFrame(fd: fd, payload: signW.data)
+        #expect(signResp3.first == SSHAgentMessageType.signResponse)
+        #expect(promptCounter.current == 2)
+
+        // 5. Unsupported extensions return SSH_AGENT_EXTENSION_FAILURE (28).
+        var extW = SSHWireWriter()
+        extW.writeByte(SSHAgentMessageType.extensionRequest)
+        extW.writeString("session-bind@openssh.com")
+        let extResp = try Self.sendFrame(fd: fd, payload: extW.data)
+        #expect(extResp.first == SSHAgentMessageType.extensionFailure)
+
+        // 6. signOut() stops the running SSH agent socket cleanly.
+        await engine.signOut()
+        #expect(await server.isRunning == false)
+    }
+
+    @Test("VaultEngine and SSHAgentServer have no strong retain cycle")
+    func noEngineServerRetainCycle() async throws {
+        let dir = URL(fileURLWithPath: "/tmp/ov-ssh-cycle-\(UUID().uuidString.prefix(8).lowercased())", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        weak var weakEngine: VaultEngine?
+        weak var weakServer: SSHAgentServer?
+
+        do {
+            let db = VaultDatabase(directoryURL: dir)
+            let engine = VaultEngine(database: db, configuration: VaultEngine.Configuration(enableAutomaticBackgroundSync: false))
+            let server = SSHAgentServer(
+                configuration: SSHAgentConfiguration(socketPath: dir.appendingPathComponent("a.sock").path),
+                database: db,
+                engine: engine
+            )
+            await engine.setSSHAgentManager(server)
+            weakEngine = engine
+            weakServer = server
         }
 
-        // OpenSSH treats SSH_AGENT_EXTENSION_FAILURE (28) as "unsupported extension -> proceed normally".
-        #expect(try sendExtension("session-bind@openssh.com") == SSHAgentMessageType.extensionFailure)
-        #expect(try sendExtension("unknown@example.com") == SSHAgentMessageType.extensionFailure)
+        #expect(weakEngine == nil)
+        #expect(weakServer == nil)
     }
 }
 #endif

@@ -101,5 +101,16 @@ struct VaultUIScreenTests {
         )
         let subtitle = item.hiddenSubtitle(folderNamesByID: ["f-1": "Work"])
         #expect(!subtitle.isEmpty)
+
+        // Pure VaultQuery tokenized search and GeneratorViewModel reactive regeneration.
+        let tokens = VaultStore.searchTokens(from: "  git   hub  ")
+        #expect(tokens == ["git", "hub"])
+        let gen = GeneratorViewModel(engine: engine)
+        gen.passwordOptions.length = 24
+        #expect(gen.generatedValue.count == 24)
+        gen.mode = .passphrase
+        #expect(!gen.generatedValue.isEmpty)
+        gen.clear()
+        #expect(gen.generatedValue.isEmpty)
     }
 }

@@ -104,8 +104,7 @@ struct VaultEngineTests {
         try await engine.database.saveVaultSync(
             ciphers: [c1, c2],
             folders: [],
-            equivalentDomains: [],
-            syncState: VaultSyncState()
+            equivalentDomains: []
         )
 
         _ = try await engine.unlockWithPassword("MasterPassword123!")

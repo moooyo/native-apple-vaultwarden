@@ -6,11 +6,13 @@ import VaultCore
 public struct GeneratorScreen: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private let viewModel: GeneratorViewModel
+    @State private var viewModel: GeneratorViewModel
     private let clipboardLifetime: TimeInterval?
 
     @State private var showCopiedBadge = false
     @State private var copiedHistoryID: String?
+    @State private var copyBadgeTask: Task<Void, Never>?
+    @State private var historyBadgeTask: Task<Void, Never>?
     @State private var showClearHistoryConfirmation = false
     @State private var showHistoryInspector = true
     @State private var showHistorySheet = false
@@ -18,11 +20,16 @@ public struct GeneratorScreen: View {
     @State private var regenerateTrigger = 0
     @State private var modeSwitchTrigger = 0
 
+    public init(store: VaultStore) {
+        self._viewModel = State(initialValue: GeneratorViewModel(engine: store.engine))
+        self.clipboardLifetime = store.clipboardLifetime
+    }
+
     public init(
         viewModel: GeneratorViewModel,
         clipboardLifetime: TimeInterval?
     ) {
-        self.viewModel = viewModel
+        self._viewModel = State(initialValue: viewModel)
         self.clipboardLifetime = clipboardLifetime
     }
 
@@ -78,16 +85,8 @@ public struct GeneratorScreen: View {
             if viewModel.generatedValue.isEmpty { viewModel.generate() }
             await viewModel.loadHistory()
         }
-        .onChange(of: viewModel.mode) { _, _ in modeSwitchTrigger &+= 1; viewModel.generate() }
-        .onChange(of: viewModel.passwordOptions) { _, _ in if viewModel.mode == .password { viewModel.generate() } }
-        .onChange(of: viewModel.passphraseOptions) { _, _ in if viewModel.mode == .passphrase { viewModel.generate() } }
-        .onChange(of: viewModel.usernameStrategy) { _, _ in if viewModel.mode == .username { viewModel.generate() } }
-        .onChange(of: viewModel.usernameBaseEmail) { _, _ in viewModel.refreshUsernamePreservingRandomPart() }
-        .onChange(of: viewModel.usernameCatchAllDomain) { _, _ in viewModel.refreshUsernamePreservingRandomPart() }
-        .onChange(of: viewModel.usernameRandomLength) { _, _ in if viewModel.mode == .username { viewModel.generate() } }
-        .onChange(of: viewModel.usernameCapitalize) { _, _ in if viewModel.mode == .username { viewModel.generate() } }
-        .onChange(of: viewModel.usernameIncludeNumber) { _, _ in if viewModel.mode == .username { viewModel.generate() } }
-        .onChange(of: viewModel.usernameDigitCount) { _, _ in if viewModel.mode == .username { viewModel.generate() } }
+        .onDisappear { viewModel.clear() }
+        .onChange(of: viewModel.mode) { _, _ in modeSwitchTrigger &+= 1 }
         .confirmationDialog(
             Text("Clear Generator History?", bundle: .module),
             isPresented: $showClearHistoryConfirmation,
@@ -161,7 +160,7 @@ public struct GeneratorScreen: View {
                         Text(level.strengthLabelKey, bundle: .module)
                             .font(VaultTokens.Typography.caption)
                             .foregroundStyle(level.strengthColor)
-                        Text("· \(Int(viewModel.entropyBits.rounded())) bits")
+                        Text("· \(Int(viewModel.entropyBits.rounded())) bits", bundle: .module)
                             .font(VaultTokens.Typography.caption)
                             .foregroundStyle(.secondary)
                             .monospacedDigit()
@@ -322,8 +321,10 @@ public struct GeneratorScreen: View {
                         copiedHistoryID = item.id
                         copyTrigger &+= 1
                         let id = item.id
-                        Task {
+                        historyBadgeTask?.cancel()
+                        historyBadgeTask = Task {
                             try? await Task.sleep(for: VaultMotion.copyBadgeDuration)
+                            guard !Task.isCancelled else { return }
                             if copiedHistoryID == id { copiedHistoryID = nil }
                         }
                     } label: {
@@ -355,8 +356,10 @@ public struct GeneratorScreen: View {
         Task { await viewModel.recordCurrentSecret() }
         showCopiedBadge = true
         copyTrigger &+= 1
-        Task {
+        copyBadgeTask?.cancel()
+        copyBadgeTask = Task {
             try? await Task.sleep(for: VaultMotion.copyBadgeDuration)
+            guard !Task.isCancelled else { return }
             showCopiedBadge = false
         }
     }

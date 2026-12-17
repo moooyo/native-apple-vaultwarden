@@ -7,7 +7,6 @@ import VaultUI
 
 struct IOSSearchTab: View {
     let store: VaultStore
-    let detailReloadToken: Int
     @Binding var isSearchPresented: Bool
     let onPresentEdit: (IOSEditPresentation) -> Void
     let onOpenSettings: () -> Void
@@ -30,14 +29,14 @@ struct IOSSearchTab: View {
 
     private var matchingItems: [VaultItemIndex] {
         guard !trimmedQuery.isEmpty || hasActiveChipFilter else { return [] }
-        return store.filteredItems(
+        return store.items(matching: VaultQuery(
             scope: .active,
-            typeFilter: .some(typeFilter),
-            folderFilter: .all,
+            type: typeFilter,
+            folder: .all,
             favoritesOnly: onlyFavorites,
             searchQuery: trimmedQuery,
             sortOrder: .nameAscending
-        )
+        ))
     }
 
     var body: some View {
@@ -45,8 +44,8 @@ struct IOSSearchTab: View {
             searchListContent
                 .listStyle(.insetGrouped)
                 .scrollDismissesKeyboard(.interactively)
-                .navigationTitle("Search")
-                .searchable(text: $searchQuery, isPresented: $isSearchPresented, prompt: Text("Search vault"))
+                .navigationTitle(Text("Search", bundle: .vaultUI))
+                .searchable(text: $searchQuery, isPresented: $isSearchPresented, prompt: Text("Search vault", bundle: .vaultUI))
                 .toolbar {
                     ToolbarItem(placement: .topBarTrailing) {
                         IOSSettingsGearButton(action: onOpenSettings)
@@ -58,7 +57,6 @@ struct IOSSearchTab: View {
                     ItemDetailScreen(
                         store: store,
                         cipherID: cipherID,
-                        reloadToken: detailReloadToken,
                         dismissOnDelete: true,
                         onEdit: { onPresentEdit(.edit($0, repromptPassword: $1)) }
                     )
@@ -86,11 +84,11 @@ struct IOSSearchTab: View {
             }
 
             if trimmedQuery.isEmpty && !hasActiveChipFilter {
-                ContentUnavailableView(
-                    "Search Vault",
-                    systemImage: "magnifyingglass",
-                    description: Text("Search by item name, username, or website.")
-                )
+                ContentUnavailableView {
+                    Label { Text("Search Vault", bundle: .vaultUI) } icon: { Image(systemName: "magnifyingglass") }
+                } description: {
+                    Text("Search by item name, username, or website.", bundle: .vaultUI)
+                }
                 .listRowBackground(Color.clear)
             } else if matchingItems.isEmpty {
                 Group {
@@ -100,7 +98,7 @@ struct IOSSearchTab: View {
                 .listRowBackground(Color.clear)
             } else {
                 let results = matchingItems
-                Section(results.count == 1 ? "1 Result" : "\(results.count) Results") {
+                Section {
                     ForEach(results) { item in
                         NavigationLink(value: item.id) {
                             VaultItemRow(summary: item, showUsername: store.policy.showUsernamesInList)
@@ -117,6 +115,12 @@ struct IOSSearchTab: View {
                                 Task { await store.archive(id: item.id) }
                             }
                         )
+                    }
+                } header: {
+                    if results.count == 1 {
+                        Text("1 Result", bundle: .vaultUI)
+                    } else {
+                        Text("\(results.count) Results", bundle: .vaultUI)
                     }
                 }
             }

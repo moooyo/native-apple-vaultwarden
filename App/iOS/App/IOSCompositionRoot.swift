@@ -23,7 +23,6 @@ final class IOSCompositionRoot {
     private(set) var engine: VaultEngine?
     private(set) var store: VaultStore?
     private(set) var timeoutCoordinator: SessionTimeoutCoordinator?
-    private(set) var generatorModel: GeneratorViewModel?
 
     private(set) var bootstrapError: String?
     /// Remains `false` while the app is inactive/backgrounded or while monotonic auto-lock
@@ -192,7 +191,6 @@ final class IOSCompositionRoot {
 
     func clearUnlockedViewModels() {
         VaultClipboard.shared.clearIfOwned()
-        generatorModel?.clear()
     }
 
     func recordUserActivity() {
@@ -213,18 +211,16 @@ final class IOSCompositionRoot {
             let bootstrapped = try HostContainerBootstrap.bootstrap(
                 device: device,
                 appGroupID: OpenVaultConstants.configuredAppGroupID,
-                failWhenConfiguredAppGroupUnavailable: false
+                failWhenConfiguredAppGroupUnavailable: true
             )
 
             let engine = bootstrapped.engine
             let store = VaultStore(engine: engine)
-            let generatorModel = GeneratorViewModel(engine: engine)
             let timeout = SessionTimeoutCoordinator(store: store)
 
             self.database = bootstrapped.database
             self.engine = engine
             self.store = store
-            self.generatorModel = generatorModel
             self.timeoutCoordinator = timeout
 
             timeout.start()

@@ -23,7 +23,9 @@ public final class GeneratorViewModel {
     public static let usernameRandomLengthRange: ClosedRange<Int> = UsernameGenerator.validRandomLengthRange
     public static let usernameDigitCountRange: ClosedRange<Int> = UsernameGenerator.validDigitCountRange
 
-    public var mode: GeneratorMode = .password
+    public var mode: GeneratorMode = .password {
+        didSet { if !suppressAutoRegenerate, mode != oldValue { _ = generate() } }
+    }
     public var passwordOptions: PasswordOptions = PasswordOptions() {
         didSet {
             var clamped = passwordOptions
@@ -35,18 +37,38 @@ public final class GeneratorViewModel {
                 let usedByDigits = clamped.includeDigits ? clamped.minDigits : 0
                 clamped.minSymbols = min(max(0, clamped.minSymbols), max(0, length - usedByDigits))
             }
-            if clamped != passwordOptions { passwordOptions = clamped }
+            if clamped != passwordOptions {
+                passwordOptions = clamped
+                return
+            }
+            if !suppressAutoRegenerate, passwordOptions != oldValue, mode == .password { _ = generate() }
         }
     }
-    public var passphraseOptions: PassphraseOptions = PassphraseOptions()
+    public var passphraseOptions: PassphraseOptions = PassphraseOptions() {
+        didSet { if !suppressAutoRegenerate, passphraseOptions != oldValue, mode == .passphrase { _ = generate() } }
+    }
 
-    public var usernameStrategy: UsernameStrategy = .randomWord
-    public var usernameBaseEmail: String = ""
-    public var usernameRandomLength: Int = 8
-    public var usernameCatchAllDomain: String = ""
-    public var usernameCapitalize: Bool = false
-    public var usernameIncludeNumber: Bool = true
-    public var usernameDigitCount: Int = 4
+    public var usernameStrategy: UsernameStrategy = .randomWord {
+        didSet { if !suppressAutoRegenerate, usernameStrategy != oldValue, mode == .username { _ = generate() } }
+    }
+    public var usernameBaseEmail: String = "" {
+        didSet { if !suppressAutoRegenerate, usernameBaseEmail != oldValue, mode == .username { refreshUsernamePreservingRandomPart() } }
+    }
+    public var usernameRandomLength: Int = 8 {
+        didSet { if !suppressAutoRegenerate, usernameRandomLength != oldValue, mode == .username { _ = generate() } }
+    }
+    public var usernameCatchAllDomain: String = "" {
+        didSet { if !suppressAutoRegenerate, usernameCatchAllDomain != oldValue, mode == .username { refreshUsernamePreservingRandomPart() } }
+    }
+    public var usernameCapitalize: Bool = false {
+        didSet { if !suppressAutoRegenerate, usernameCapitalize != oldValue, mode == .username { _ = generate() } }
+    }
+    public var usernameIncludeNumber: Bool = true {
+        didSet { if !suppressAutoRegenerate, usernameIncludeNumber != oldValue, mode == .username { _ = generate() } }
+    }
+    public var usernameDigitCount: Int = 4 {
+        didSet { if !suppressAutoRegenerate, usernameDigitCount != oldValue, mode == .username { _ = generate() } }
+    }
 
     public private(set) var generatedValue: String = ""
     public private(set) var entropyBits: Double = 0
@@ -58,6 +80,7 @@ public final class GeneratorViewModel {
     @ObservationIgnored private let engine: VaultEngine?
     @ObservationIgnored private var lastPlusTag: String?
     @ObservationIgnored private var lastCatchAllLocalPart: String?
+    @ObservationIgnored private var suppressAutoRegenerate = false
 
     public init(engine: VaultEngine? = nil) {
         self.engine = engine
@@ -191,6 +214,8 @@ public final class GeneratorViewModel {
     }
 
     public func clear() {
+        suppressAutoRegenerate = true
+        defer { suppressAutoRegenerate = false }
         generatedValue = ""
         entropyBits = 0
         strengthLevel = .veryWeak

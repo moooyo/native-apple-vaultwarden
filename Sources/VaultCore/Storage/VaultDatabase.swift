@@ -15,6 +15,7 @@ public actor VaultDatabase {
         static let account = "account"
         static let policy = "policy"
         static let localState = "local_state"
+        static let localMutationRevision = "local_rev"
     }
 
     public nonisolated let databaseURL: URL
@@ -88,11 +89,9 @@ public actor VaultDatabase {
             try db.create(table: "ciphers", ifNotExists: true) { t in
                 t.column("id", .text).primaryKey()
                 t.column("type", .integer).notNull()
-                t.column("folder_id", .text)
                 t.column("enc_json", .blob).notNull()
             }
             try db.create(index: "idx_ciphers_type", on: "ciphers", columns: ["type"], ifNotExists: true)
-            try db.create(index: "idx_ciphers_folder", on: "ciphers", columns: ["folder_id"], ifNotExists: true)
 
             try db.create(table: "folders", ifNotExists: true) { t in
                 t.column("id", .text).primaryKey()
@@ -122,7 +121,6 @@ public actor VaultDatabase {
         static let databaseTableName = "ciphers"
         var id: String
         var type: Int
-        var folder_id: String?
         var enc_json: Data
     }
 
@@ -136,6 +134,16 @@ public actor VaultDatabase {
             let encName = try EncString(parsing: enc_name)
             let revDate = revision.flatMap(BitwardenJSON.parseISO8601Date) ?? Date(timeIntervalSince1970: 0)
             return FolderResponse(id: id, name: encName, revisionDate: revDate)
+        }
+    }
+
+    // MARK: - Cross-Process Mutation Revision
+
+    /// Monotonic counter incremented on every vault content write (shared between host app and AutoFill).
+    public func localMutationRevision() throws -> UInt64 {
+        let queue = try openQueue()
+        return try mapError {
+            try queue.read { db in self.readMutationRevision(db) }
         }
     }
 
@@ -178,6 +186,7 @@ public actor VaultDatabase {
                 try KVRecord.deleteOne(db, key: KVKey.localState)
                 try CipherRecord.deleteAll(db)
                 try FolderRecord.deleteAll(db)
+                try self.bumpMutationRevision(db)
             }
         }
     }
@@ -204,7 +213,8 @@ public actor VaultDatabase {
         let queue = try openQueue()
         return try mapError {
             try queue.read { db in
-                try CipherRecord.fetchAll(db).map { try self.decodeCipher($0.enc_json) }
+                let decoder = BitwardenJSON.decoder()
+                return try CipherRecord.fetchAll(db).map { try self.decodeCipher($0.enc_json, using: decoder) }
             }
         }
     }
@@ -213,10 +223,25 @@ public actor VaultDatabase {
         let queue = try openQueue()
         return try mapError {
             try queue.read { db in
-                try CipherRecord
+                let decoder = BitwardenJSON.decoder()
+                return try CipherRecord
                     .filter(Column("type") == type.rawValue)
                     .fetchAll(db)
-                    .map { try self.decodeCipher($0.enc_json) }
+                    .map { try self.decodeCipher($0.enc_json, using: decoder) }
+            }
+        }
+    }
+
+    public func ciphers(ids: [String]) throws -> [CipherResponse] {
+        guard !ids.isEmpty else { return [] }
+        let queue = try openQueue()
+        return try mapError {
+            try queue.read { db in
+                let decoder = BitwardenJSON.decoder()
+                return try CipherRecord
+                    .filter(ids.contains(Column("id")))
+                    .fetchAll(db)
+                    .map { try self.decodeCipher($0.enc_json, using: decoder) }
             }
         }
     }
@@ -226,7 +251,7 @@ public actor VaultDatabase {
         return try mapError {
             try queue.read { db in
                 guard let rec = try CipherRecord.fetchOne(db, key: id) else { return nil }
-                return try self.decodeCipher(rec.enc_json)
+                return try self.decodeCipher(rec.enc_json, using: BitwardenJSON.decoder())
             }
         }
     }
@@ -249,6 +274,7 @@ public actor VaultDatabase {
                     revision: BitwardenJSON.formatISO8601Date(folder.revisionDate),
                     enc_name: folder.name.stringValue
                 ).save(db)
+                try self.bumpMutationRevision(db)
             }
         }
     }
@@ -258,63 +284,73 @@ public actor VaultDatabase {
         try mapError {
             try queue.write { db in
                 try FolderRecord.deleteOne(db, key: id)
-                let affected = try CipherRecord.filter(Column("folder_id") == id).fetchAll(db)
-                for var rec in affected {
-                    var cipher = try self.decodeCipher(rec.enc_json)
+                let decoder = BitwardenJSON.decoder()
+                let encoder = BitwardenJSON.encoder()
+                for var rec in try CipherRecord.fetchAll(db) {
+                    var cipher = try self.decodeCipher(rec.enc_json, using: decoder)
+                    guard cipher.folderId == id else { continue }
                     cipher.folderId = nil
-                    rec.folder_id = nil
-                    rec.enc_json = try self.encodeCipher(cipher)
+                    rec.enc_json = try self.encodeCipher(cipher, using: encoder)
                     try rec.save(db)
                 }
+                try self.bumpMutationRevision(db)
             }
         }
     }
 
-    public func upsertCipher(_ cipher: CipherResponse) throws {
-        let encJSON = try encodeCipher(cipher)
+    @discardableResult
+    public func upsertCipher(_ cipher: CipherResponse) throws -> UInt64 {
+        let encJSON = try encodeCipher(cipher, using: BitwardenJSON.encoder())
         let queue = try openQueue()
-        try mapError {
+        return try mapError {
             try queue.write { db in
                 try CipherRecord(
                     id: cipher.id,
                     type: cipher.type.rawValue,
-                    folder_id: cipher.folderId,
                     enc_json: encJSON
                 ).save(db)
+                return try self.bumpMutationRevision(db)
             }
         }
     }
 
-    public func deleteCipher(id: String) throws {
+    @discardableResult
+    public func deleteCipher(id: String) throws -> UInt64 {
         let queue = try openQueue()
-        try mapError {
+        return try mapError {
             try queue.write { db in
                 try CipherRecord.deleteOne(db, key: id)
                 var state = try self.readLocalState(db)
                 if state.recentUse.removeValue(forKey: id) != nil {
                     try self.writeKV(state, key: KVKey.localState, db: db)
                 }
+                return try self.bumpMutationRevision(db)
             }
         }
     }
 
+    /// Atomically replaces all personal ciphers, folders, local equivalent domains, and account sync metadata.
+    @discardableResult
     public func saveVaultSync(
         ciphers: [CipherResponse],
         folders: [FolderResponse],
         equivalentDomains: [[String]],
-        syncState: VaultSyncState
-    ) throws {
+        lastSyncDate: Date? = nil,
+        lastRevisionDate: String? = nil,
+        accountName: String? = nil,
+        securityStamp: String? = nil
+    ) throws -> (account: StoredAccount?, mutationRevision: UInt64) {
+        let encoder = BitwardenJSON.encoder()
         let encodedCiphers: [CipherRecord] = try ciphers.map { cipher in
             CipherRecord(
                 id: cipher.id,
                 type: cipher.type.rawValue,
-                folder_id: cipher.folderId,
-                enc_json: try encodeCipher(cipher)
+                enc_json: try encodeCipher(cipher, using: encoder)
             )
         }
         let liveIDs = Set(ciphers.map(\.id))
         let queue = try openQueue()
-        try mapError {
+        return try mapError {
             try queue.write { db in
                 try CipherRecord.deleteAll(db)
                 for rec in encodedCiphers { try rec.insert(db) }
@@ -328,16 +364,23 @@ public actor VaultDatabase {
                     ).insert(db)
                 }
 
+                var updatedAccount: StoredAccount?
                 if var account = try self.readKV(StoredAccount.self, key: KVKey.account, db: db) {
-                    account.lastSyncDate = syncState.lastSyncDate
-                    account.lastRevisionDate = syncState.lastRevisionDate
+                    account.lastSyncDate = lastSyncDate
+                    account.lastRevisionDate = lastRevisionDate
+                    if let accountName { account.name = accountName }
+                    if let securityStamp { account.securityStamp = securityStamp }
                     try self.writeKV(account, key: KVKey.account, db: db)
+                    updatedAccount = account
                 }
 
                 var state = try self.readLocalState(db)
                 state.equivalentDomains = equivalentDomains
                 state.recentUse = Self.boundRecentUse(state.recentUse.filter { liveIDs.contains($0.key) })
                 try self.writeKV(state, key: KVKey.localState, db: db)
+
+                let rev = try self.bumpMutationRevision(db)
+                return (updatedAccount, rev)
             }
         }
     }
@@ -370,6 +413,17 @@ public actor VaultDatabase {
 
     // MARK: - Helpers
 
+    private nonisolated func readMutationRevision(_ db: Database) -> UInt64 {
+        (try? readKV(UInt64.self, key: KVKey.localMutationRevision, db: db)) ?? 0
+    }
+
+    @discardableResult
+    private nonisolated func bumpMutationRevision(_ db: Database) throws -> UInt64 {
+        let next = readMutationRevision(db) &+ 1
+        try writeKV(next, key: KVKey.localMutationRevision, db: db)
+        return next
+    }
+
     private nonisolated func readKV<T: Decodable>(_ type: T.Type, key: String, db: Database) throws -> T? {
         guard let rec = try KVRecord.fetchOne(db, key: key) else { return nil }
         do {
@@ -399,13 +453,13 @@ public actor VaultDatabase {
         return Dictionary(uniqueKeysWithValues: sorted.map { ($0.key, $0.value) })
     }
 
-    private nonisolated func encodeCipher(_ cipher: CipherResponse) throws -> Data {
-        do { return try BitwardenJSON.encoder().encode(cipher) }
+    private nonisolated func encodeCipher(_ cipher: CipherResponse, using encoder: JSONEncoder) throws -> Data {
+        do { return try encoder.encode(cipher) }
         catch { throw VaultStorageError.encodingFailed(error.localizedDescription) }
     }
 
-    private nonisolated func decodeCipher(_ data: Data) throws -> CipherResponse {
-        do { return try BitwardenJSON.decoder().decode(CipherResponse.self, from: data) }
+    private nonisolated func decodeCipher(_ data: Data, using decoder: JSONDecoder) throws -> CipherResponse {
+        do { return try decoder.decode(CipherResponse.self, from: data) }
         catch { throw VaultStorageError.decodingFailed(error.localizedDescription) }
     }
 

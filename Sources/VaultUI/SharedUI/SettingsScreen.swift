@@ -10,6 +10,7 @@ public struct SettingsScreen: View {
     @State private var showSignOutConfirmation = false
     @State private var showHomelabNetworkSheet = false
     @State private var copiedSocketPath = false
+    @State private var copySocketTask: Task<Void, Never>?
     @State private var isUpdatingBiometrics = false
     @State private var isUpdatingSSH = false
 
@@ -36,7 +37,6 @@ public struct SettingsScreen: View {
         }
         .formStyle(.grouped)
         .navigationTitle(Text("Settings", bundle: .module))
-        .task { await store.refreshAll() }
         .sheet(isPresented: $showHomelabNetworkSheet) {
             HomelabNetworkSheet(store: store, onDismiss: { showHomelabNetworkSheet = false })
         }
@@ -125,6 +125,16 @@ public struct SettingsScreen: View {
                 Text("5 minutes", bundle: .module).tag(300)
             } label: { Text("Clear Clipboard", bundle: .module) }
 
+            Picker(selection: Binding(
+                get: { store.policy.syncIntervalSeconds },
+                set: { next in Task { await store.updatePolicy { $0.syncIntervalSeconds = next } } }
+            )) {
+                Text("1 minute", bundle: .module).tag(60)
+                Text("5 minutes", bundle: .module).tag(300)
+                Text("15 minutes", bundle: .module).tag(900)
+                Text("30 minutes", bundle: .module).tag(1800)
+            } label: { Text("Background Sync", bundle: .module) }
+
             #if os(macOS)
             Toggle(isOn: Binding(
                 get: { store.policy.globalLockHotKeyEnabled },
@@ -179,6 +189,10 @@ public struct SettingsScreen: View {
                 Text("Available SSH Keys", bundle: .module)
             }
 
+            if let sshError = status.errorMessage, !sshError.isEmpty {
+                ErrorBannerView(message: sshError)
+            }
+
             if !status.socketPath.isEmpty {
                 HStack {
                     Text(status.socketPath)
@@ -190,8 +204,10 @@ public struct SettingsScreen: View {
                     Button {
                         VaultClipboard.shared.copyPlaintext(status.socketPath)
                         copiedSocketPath = true
-                        Task {
+                        copySocketTask?.cancel()
+                        copySocketTask = Task {
                             try? await Task.sleep(for: VaultMotion.copyBadgeDuration)
+                            guard !Task.isCancelled else { return }
                             copiedSocketPath = false
                         }
                     } label: {
@@ -206,7 +222,7 @@ public struct SettingsScreen: View {
             }
             .disabled(!status.running)
         } header: { Text("SSH Agent", bundle: .module) } footer: {
-            Text("Supports Ed25519 and ECDSA keys. Add `IdentityAgent \"\(status.socketPath)\"` to `~/.ssh/config`.")
+            Text("Supports Ed25519 and ECDSA keys. Add `IdentityAgent \"\(status.socketPath)\"` to `~/.ssh/config`.", bundle: .module)
         }
     }
     #endif
@@ -221,6 +237,22 @@ public struct SettingsScreen: View {
                 Text("Light", bundle: .module).tag(VaultAppearanceMode.light)
                 Text("Dark", bundle: .module).tag(VaultAppearanceMode.dark)
             } label: { Text("Appearance", bundle: .module) }
+
+            Toggle(isOn: Binding(
+                get: { store.policy.showUsernamesInList },
+                set: { next in Task { await store.updatePolicy { $0.showUsernamesInList = next } } }
+            )) {
+                Text("Show Usernames in List", bundle: .module)
+            }
+
+            #if os(macOS)
+            Toggle(isOn: Binding(
+                get: { store.policy.showInMenuBar },
+                set: { next in Task { await store.updatePolicy { $0.showInMenuBar = next } } }
+            )) {
+                Text("Show in Menu Bar", bundle: .module)
+            }
+            #endif
         } header: { Text("Display", bundle: .module) }
     }
 

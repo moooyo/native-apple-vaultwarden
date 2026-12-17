@@ -33,6 +33,10 @@ public final class BitwardenAPIClient: Sendable {
         private var grant: AccessGrant?
         private var inFlightRefresh: Task<AccessGrant, Error>?
 
+        init(grant: AccessGrant? = nil) {
+            self.grant = grant
+        }
+
         func install(_ grant: AccessGrant) {
             self.grant = grant
         }
@@ -72,7 +76,7 @@ public final class BitwardenAPIClient: Sendable {
 
     public let environment: ServerEnvironment
     public let transport: HTTPTransport
-    private let tokenCache = TokenCache()
+    private let tokenCache: TokenCache
     private let refreshHandler: TokenRefreshHandler?
     private let accountID: String?
 
@@ -85,12 +89,9 @@ public final class BitwardenAPIClient: Sendable {
     ) {
         self.environment = environment
         self.transport = transport ?? HTTPTransport(environment: environment)
+        self.tokenCache = TokenCache(grant: initialGrant)
         self.accountID = accountID
         self.refreshHandler = refreshHandler
-        if let initialGrant {
-            let cache = self.tokenCache
-            Task { await cache.install(initialGrant) }
-        }
     }
 
     public func installGrant(_ grant: AccessGrant) async {
@@ -103,7 +104,7 @@ public final class BitwardenAPIClient: Sendable {
         transport.invalidateAndCancel()
     }
 
-    /// Creates a `BitwardenAPIClient` wired to `database` + `keychain` for both `VaultEngine` and `AutoFillEngine`.
+    /// Creates a `BitwardenAPIClient` wired to `database` + `keychain` for `VaultEngine`.
     public static func makeAuthenticated(
         account: StoredAccount,
         database: VaultDatabase,
@@ -124,12 +125,12 @@ public final class BitwardenAPIClient: Sendable {
             customHeaders: customHeaders
         )
         let transport = HTTPTransport(environment: environment, baseConfiguration: urlSessionConfiguration)
-        let unauthClient = BitwardenAPIClient(environment: environment, transport: transport)
 
-        let client = BitwardenAPIClient(
+        return BitwardenAPIClient(
             environment: environment,
             transport: transport,
             accountID: account.id,
+            initialGrant: initialGrant,
             refreshHandler: {
                 guard let storedRefresh = try await keychain.refreshToken(), !storedRefresh.isEmpty else {
                     _ = try? await database.mutateAccount { $0.sessionStatus = .reauthenticationRequired }
@@ -138,7 +139,12 @@ public final class BitwardenAPIClient: Sendable {
                 }
                 let response: TokenResponse
                 do {
-                    response = try await unauthClient.refreshToken(storedRefresh, device: device)
+                    response = try await Self.refreshToken(
+                        storedRefresh,
+                        device: device,
+                        environment: environment,
+                        transport: transport
+                    )
                 } catch NetworkingError.unauthorized {
                     _ = try? await database.mutateAccount { $0.sessionStatus = .reauthenticationRequired }
                     await onReauthRequired?()
@@ -150,10 +156,6 @@ public final class BitwardenAPIClient: Sendable {
                 return AccessGrant(token: response.accessToken, expiresIn: TimeInterval(response.expiresIn))
             }
         )
-        if let initialGrant {
-            await client.installGrant(initialGrant)
-        }
-        return client
     }
 
     // MARK: - Unauthenticated Auth Endpoints
@@ -209,13 +211,22 @@ public final class BitwardenAPIClient: Sendable {
     }
 
     public func refreshToken(_ refreshToken: String, device: DeviceMetadata) async throws -> TokenResponse {
+        try await Self.refreshToken(refreshToken, device: device, environment: environment, transport: transport)
+    }
+
+    static func refreshToken(
+        _ refreshToken: String,
+        device: DeviceMetadata,
+        environment: ServerEnvironment,
+        transport: HTTPTransport
+    ) async throws -> TokenResponse {
         let url = try environment.identityURL(pathComponents: ["connect", "token"])
         let body = Self.formURLEncoded([
             ("grant_type", "refresh_token"),
             ("client_id", Self.clientID(for: device)),
             ("refresh_token", refreshToken),
         ])
-        let request = makeRequest(
+        let request = makeStaticRequest(
             url: url,
             method: "POST",
             contentType: "application/x-www-form-urlencoded; charset=utf-8",
@@ -225,8 +236,8 @@ public final class BitwardenAPIClient: Sendable {
             request,
             maximumResponseBytes: Self.unauthenticatedMaximumResponseBytes
         )
-        try checkHTTPStatus(response, data: data, treatInvalidGrantAsUnauthorized: true)
-        return try decodeJSON(TokenResponse.self, from: data)
+        try checkHTTPStatusStatic(response, data: data, treatInvalidGrantAsUnauthorized: true)
+        return try decodeJSONStatic(TokenResponse.self, from: data)
     }
 
     public func sendTwoFactorEmailLogin(email: String, masterPasswordHash: String) async throws {
@@ -437,6 +448,15 @@ public final class BitwardenAPIClient: Sendable {
         contentType: String? = nil,
         body: Data? = nil
     ) -> URLRequest {
+        Self.makeStaticRequest(url: url, method: method, contentType: contentType, body: body)
+    }
+
+    private static func makeStaticRequest(
+        url: URL,
+        method: String,
+        contentType: String? = nil,
+        body: Data? = nil
+    ) -> URLRequest {
         var request = URLRequest(url: url)
         request.httpMethod = method
         request.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -453,6 +473,10 @@ public final class BitwardenAPIClient: Sendable {
     }
 
     private func decodeJSON<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+        try Self.decodeJSONStatic(type, from: data)
+    }
+
+    private static func decodeJSONStatic<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
         do { return try BitwardenJSON.decoder().decode(T.self, from: data) }
         catch { throw NetworkingError.decodingFailed(String(describing: error)) }
     }
@@ -463,10 +487,26 @@ public final class BitwardenAPIClient: Sendable {
         parseTwoFactorChallenge: Bool = false,
         treatInvalidGrantAsUnauthorized: Bool = false
     ) throws {
+        try Self.checkHTTPStatusStatic(
+            response,
+            data: data,
+            serverURL: environment.baseURL.absoluteString,
+            parseTwoFactorChallenge: parseTwoFactorChallenge,
+            treatInvalidGrantAsUnauthorized: treatInvalidGrantAsUnauthorized
+        )
+    }
+
+    private static func checkHTTPStatusStatic(
+        _ response: HTTPURLResponse,
+        data: Data,
+        serverURL: String = "",
+        parseTwoFactorChallenge: Bool = false,
+        treatInvalidGrantAsUnauthorized: Bool = false
+    ) throws {
         let status = response.statusCode
         if (200...299).contains(status) { return }
         if parseTwoFactorChallenge, status == 400,
-           let twoFactorError = Self.parseTwoFactorError(from: data, serverURL: environment.baseURL.absoluteString) {
+           let twoFactorError = Self.parseTwoFactorError(from: data, serverURL: serverURL) {
             throw twoFactorError
         }
         let extractedMessage = Self.extractErrorMessage(from: data)

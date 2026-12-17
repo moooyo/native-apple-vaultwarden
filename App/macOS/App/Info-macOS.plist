@@ -35,12 +35,8 @@
 	<string>$(MACOSX_DEPLOYMENT_TARGET)</string>
 	<key>OpenVaultAppGroupID</key>
 	<string>$(TeamIdentifierPrefix)$(OPENVAULT_BUNDLE_ID).shared</string>
-	<key>OpenVaultDevelopmentTeam</key>
-	<string>$(DEVELOPMENT_TEAM)</string>
 	<key>OpenVaultKeychainAccessGroup</key>
 	<string>$(AppIdentifierPrefix)$(OPENVAULT_BUNDLE_ID).shared</string>
-	<key>OpenVaultPrivateKeychainAccessGroup</key>
-	<string>$(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)</string>
 	<key>OpenVaultKeychainService</key>
 	<string>$(OPENVAULT_BUNDLE_ID)</string>
 </dict>

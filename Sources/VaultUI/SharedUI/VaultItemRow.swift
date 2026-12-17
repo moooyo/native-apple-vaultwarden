@@ -4,54 +4,31 @@ import VaultBase
 /// Summary-first vault list row consuming ONLY zero-secret `VaultItemIndex`.
 public struct VaultItemRow: View, Equatable {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var contrast
-    #if os(macOS)
-    @Environment(\.controlActiveState) private var controlActiveState
-    #endif
 
     private let summary: VaultItemIndex
     private let showUsername: Bool
     private let subtitleOverride: String?
-    private let isSelected: Bool
 
     public nonisolated static func == (lhs: VaultItemRow, rhs: VaultItemRow) -> Bool {
         lhs.summary == rhs.summary
             && lhs.showUsername == rhs.showUsername
             && lhs.subtitleOverride == rhs.subtitleOverride
-            && lhs.isSelected == rhs.isSelected
     }
 
     public init(
         summary: VaultItemIndex,
         showUsername: Bool = true,
-        subtitleOverride: String? = nil,
-        isSelected: Bool = false
+        subtitleOverride: String? = nil
     ) {
         self.summary = summary
         self.showUsername = showUsername
         self.subtitleOverride = subtitleOverride
-        self.isSelected = isSelected
     }
 
     public var body: some View {
         let isAccessibility = dynamicTypeSize.isAccessibilitySize
         let lineLimit = isAccessibility ? 3 : 1
         let hasIndicators = summary.hasTOTP || summary.hasPasskey || summary.hasAttachments
-        #if os(macOS)
-        let isActiveSelected = isSelected && controlActiveState == .key
-        #else
-        let isActiveSelected = isSelected
-        #endif
-        let onAccent = VaultTokens.Colors.onAccentForeground(
-            colorScheme: colorScheme,
-            contrast: contrast
-        )
-        let titleColor: Color = isActiveSelected ? onAccent : .primary
-        let subtitleColor: Color = isActiveSelected ? onAccent.opacity(0.84) : .secondary
-        let badgeAccent: Color = isActiveSelected ? onAccent : summary.type.accentColor
-        let starColor: Color = isActiveSelected ? onAccent : VaultTokens.Colors.pinned
-        let selectedBadgeOnAccent: Color? = isActiveSelected ? onAccent : nil
 
         Group {
             if isAccessibility {
@@ -60,12 +37,12 @@ public struct VaultItemRow: View, Equatable {
                         ItemTileBadge(
                             symbolName: summary.type.symbolName,
                             monogram: summary.name,
-                            accentColor: badgeAccent,
+                            accentColor: summary.type.accentColor,
                             size: 32
                         )
                         Text(summary.name)
                             .font(VaultTokens.Typography.headline)
-                            .foregroundStyle(titleColor)
+                            .foregroundStyle(.primary)
                             .lineLimit(lineLimit)
                             .fixedSize(horizontal: false, vertical: true)
 
@@ -73,7 +50,7 @@ public struct VaultItemRow: View, Equatable {
                             Image(systemName: "star.fill")
                                 .font(.caption)
                                 .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-                                .foregroundStyle(starColor)
+                                .foregroundStyle(VaultTokens.Colors.pinned)
                                 .accessibilityLabel(Text("Pinned", bundle: .module))
                         }
 
@@ -83,13 +60,13 @@ public struct VaultItemRow: View, Equatable {
                     if let subtitle = resolvedSubtitle {
                         subtitle
                             .font(VaultTokens.Typography.subheadline)
-                            .foregroundStyle(subtitleColor)
+                            .foregroundStyle(.secondary)
                             .lineLimit(lineLimit)
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
                     if hasIndicators {
-                        indicatorBadges(onAccent: selectedBadgeOnAccent)
+                        indicatorBadges
                             .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                             .padding(.top, 2)
                     }
@@ -100,7 +77,7 @@ public struct VaultItemRow: View, Equatable {
                     ItemTileBadge(
                         symbolName: summary.type.symbolName,
                         monogram: summary.name,
-                        accentColor: badgeAccent,
+                        accentColor: summary.type.accentColor,
                         size: 36
                     )
 
@@ -108,13 +85,13 @@ public struct VaultItemRow: View, Equatable {
                         HStack(spacing: VaultTokens.Spacing.xs) {
                             Text(summary.name)
                                 .font(VaultTokens.Typography.headline)
-                                .foregroundStyle(titleColor)
+                                .foregroundStyle(.primary)
                                 .lineLimit(1)
 
                             if summary.favorite {
                                 Image(systemName: "star.fill")
                                     .font(.caption)
-                                    .foregroundStyle(starColor)
+                                    .foregroundStyle(VaultTokens.Colors.pinned)
                                     .accessibilityLabel(Text("Pinned", bundle: .module))
                             }
                         }
@@ -122,7 +99,7 @@ public struct VaultItemRow: View, Equatable {
                         if let subtitle = resolvedSubtitle {
                             subtitle
                                 .font(VaultTokens.Typography.subheadline)
-                                .foregroundStyle(subtitleColor)
+                                .foregroundStyle(.secondary)
                                 .lineLimit(1)
                         }
                     }
@@ -132,7 +109,7 @@ public struct VaultItemRow: View, Equatable {
 
                     Spacer(minLength: VaultTokens.Spacing.sm)
 
-                    indicatorBadges(onAccent: selectedBadgeOnAccent)
+                    indicatorBadges
                 }
             }
         }
@@ -150,7 +127,6 @@ public struct VaultItemRow: View, Equatable {
         }
         switch summary.type {
         case .secureNote:
-            // Never expose note contents in list rows (§5.3, §9.4)
             return Text("Secure Note", bundle: .module)
         case .login:
             guard showUsername, let sub = summary.subtitle, !sub.isEmpty else {
@@ -186,26 +162,26 @@ public struct VaultItemRow: View, Equatable {
     }
 
     @ViewBuilder
-    private func indicatorBadges(onAccent: Color?) -> some View {
+    private var indicatorBadges: some View {
         HStack(spacing: VaultTokens.Spacing.xs) {
             if summary.hasTOTP {
                 Image(systemName: "timer")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(onAccent?.opacity(0.88) ?? Color.secondary)
+                    .foregroundStyle(Color.secondary)
                     .accessibilityLabel(Text("Verification code configured", bundle: .module))
             }
 
             if summary.hasPasskey {
                 Image(systemName: "person.badge.key.fill")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(onAccent ?? Color.accentColor)
+                    .foregroundStyle(Color.accentColor)
                     .accessibilityLabel(Text("Passkey", bundle: .module))
             }
 
             if summary.hasAttachments {
                 Image(systemName: "paperclip")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(onAccent?.opacity(0.88) ?? Color.secondary)
+                    .foregroundStyle(Color.secondary)
                     .accessibilityLabel(Text("Has attachments", bundle: .module))
             }
         }

@@ -91,7 +91,13 @@ public final class InMemorySecureEnclaveKeyStore: SecureEnclaveKeyStore, @unchec
         return combined
     }
 
-    public func unwrap(_ ciphertext: Data, tag: String, accessGroup: String, reason: String) async throws -> Data {
+    public func unwrap(
+        _ ciphertext: Data,
+        tag: String,
+        accessGroup: String,
+        reason: String,
+        fallbackTitle: String? = nil
+    ) async throws -> Data {
         let (key, injectedError): (SymmetricKey?, SecurityBridgeError?) = lock.withLock {
             _unwrapCount += 1
             let err = nextUnwrapError

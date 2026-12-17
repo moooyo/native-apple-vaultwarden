@@ -1,102 +1,21 @@
 import Foundation
 import VaultBase
 
-/// Direct-network AutoFill engine for `OpenVaultAutoFill.appex`.
-/// Queries `ciphers(ofType: .login)` directly (no `item_index` table) and commits writes online.
-public actor AutoFillEngine {
-    public nonisolated let database: VaultDatabase
-    public nonisolated let keychain: KeychainStore
-    private let device: DeviceMetadata
-    private let allowLoopbackHTTPPort: Int?
-    private let urlSessionConfiguration: URLSessionConfiguration?
-
-    private var userKey: SymmetricCryptoKey?
-    private var activeAccount: StoredAccount?
-    private var cachedLoginItems: [VaultItemIndex]?
-    private var equivalentMatcher = EquivalentDomainMatcher()
-    private var recentUse: [String: Date] = [:]
-    private var apiClient: BitwardenAPIClient?
-
-    public init(
-        database: VaultDatabase,
-        keychain: KeychainStore,
-        device: DeviceMetadata = DeviceMetadata(
-            type: DeviceMetadata.DeviceType.iOS,
-            identifier: UUID().uuidString.lowercased(),
-            name: "OpenVault AutoFill"
-        ),
-        allowLoopbackHTTPPort: Int? = nil,
-        urlSessionConfiguration: URLSessionConfiguration? = nil
-    ) {
-        self.database = database
-        self.keychain = keychain
-        self.device = device
-        self.allowLoopbackHTTPPort = allowLoopbackHTTPPort
-        self.urlSessionConfiguration = urlSessionConfiguration
-    }
-
-    isolated deinit {
-        userKey?.erase()
-        apiClient?.invalidateAndCancel()
-    }
-
-    // MARK: - Unlock, Lock & Memory Pressure
-
-    public var isUnlocked: Bool { userKey != nil && activeAccount != nil }
-
-    public func policy() async -> CorePolicySnapshot {
-        (try? await database.loadPolicy()) ?? CorePolicySnapshot()
-    }
-
-    public func unlockWithBiometrics(reason: String = "Fill credentials with OpenVault") async throws {
-        guard let account = try await database.loadAccount() else { throw AutoFillError.noAccount }
-        let key: SymmetricCryptoKey
-        do {
-            key = try await keychain.unlockWithBiometrics(reason: reason)
-        } catch SecurityBridgeError.userCancelled {
-            throw AutoFillError.cancelled
-        } catch {
-            throw AutoFillError.locked
-        }
-        await installUnlocked(account: account, key: key)
-    }
-
-    public func lock() async {
-        apiClient?.invalidateAndCancel()
-        apiClient = nil
-        userKey?.erase()
-        userKey = nil
-        activeAccount = nil
-        cachedLoginItems = nil
-        recentUse = [:]
-        equivalentMatcher = EquivalentDomainMatcher()
-        await database.closeConnection()
-    }
+/// Direct-network AutoFill operations on the unified `VaultEngine` (used by `OpenVaultAutoFill.appex`).
+extension VaultEngine {
+    // MARK: - Memory Pressure
 
     public func handleMemoryWarning() async {
-        cachedLoginItems = nil
+        cachedAutoFillLoginItems = nil
         PublicSuffixList.evictCache()
         PassphraseGenerator.evictCache()
         await database.closeConnection()
     }
 
-    private func installUnlocked(account: StoredAccount, key: SymmetricCryptoKey) async {
-        userKey?.erase()
-        userKey = key
-        activeAccount = account
-        cachedLoginItems = nil
-        apiClient?.invalidateAndCancel()
-        apiClient = nil
-
-        let local = (try? await database.loadLocalState()) ?? AccountLocalState()
-        equivalentMatcher = EquivalentDomainMatcher(groups: local.equivalentDomains)
-        recentUse = local.recentUse
-    }
-
     // MARK: - Discovery & Search
 
     public func candidates(forDomains rawDomains: [String], kind: CredentialKind) async throws -> [CredentialCandidate] {
-        let items = try await loadLoginItems()
+        let items = try await loadAutoFillLoginItems()
         let normalizedQueries: [(raw: String, norm: NormalizedDomain)] = rawDomains.compactMap { raw in
             guard let norm = DomainNormalizer.normalizeURI(raw) else { return nil }
             return (raw, norm)
@@ -105,7 +24,7 @@ public actor AutoFillEngine {
 
         let rpQueries = kind == .passkey ? Set(rawDomains.compactMap(DomainNormalizer.normalizeRPID)) : []
         var results: [CredentialCandidate] = []
-        for item in items where item.isActive {
+        for item in items where item.isActive && item.reprompt == 0 {
             switch kind {
             case .password, .oneTimeCode:
                 if kind == .password && !item.hasPassword { continue }
@@ -123,15 +42,15 @@ public actor AutoFillEngine {
                     }
                 }
                 guard let match = best else { continue }
-                results.append(makeCandidate(item, kind: kind, matchedHost: match.host, isExact: match.isExactHost))
+                results.append(makeAutoFillCandidate(item, kind: kind, matchedHost: match.host, isExact: match.isExactHost))
 
             case .passkey:
                 for pk in item.passkeys where pk.hasValidPrivateKey && rpQueries.contains(pk.rpID) {
-                    results.append(makePasskeyCandidate(item, passkey: pk, isExact: true))
+                    results.append(makeAutoFillPasskeyCandidate(item, passkey: pk, isExact: true))
                 }
             }
         }
-        return sortCandidates(results)
+        return sortAutoFillCandidates(results)
     }
 
     public func searchCandidates(
@@ -140,7 +59,7 @@ public actor AutoFillEngine {
         rpID: String? = nil,
         limit: Int = 25
     ) async throws -> [CredentialCandidate] {
-        let items = try await loadLoginItems()
+        let items = try await loadAutoFillLoginItems()
         let tokens = query.trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
             .split(whereSeparator: \.isWhitespace)
@@ -148,23 +67,25 @@ public actor AutoFillEngine {
         let normalizedRP = rpID.flatMap(DomainNormalizer.normalizeRPID)
 
         var results: [CredentialCandidate] = []
-        for item in items where item.isActive {
-            if !tokens.isEmpty && !matchesSearch(item, tokens: tokens) { continue }
+        for item in items where item.isActive && item.reprompt == 0 {
+            if !tokens.isEmpty && !tokens.allSatisfy({ tok in item.searchTerms.contains { $0.contains(tok) } }) {
+                continue
+            }
             switch kind {
             case .password:
                 guard item.hasPassword else { continue }
-                results.append(makeCandidate(item, kind: .password, matchedHost: item.domains.first, isExact: false))
+                results.append(makeAutoFillCandidate(item, kind: .password, matchedHost: item.domains.first, isExact: false))
             case .oneTimeCode:
                 guard item.hasValidTOTP else { continue }
-                results.append(makeCandidate(item, kind: .oneTimeCode, matchedHost: item.domains.first, isExact: false))
+                results.append(makeAutoFillCandidate(item, kind: .oneTimeCode, matchedHost: item.domains.first, isExact: false))
             case .passkey:
                 for pk in item.passkeys where pk.hasValidPrivateKey {
                     if let normalizedRP, pk.rpID != normalizedRP { continue }
-                    results.append(makePasskeyCandidate(item, passkey: pk, isExact: normalizedRP != nil))
+                    results.append(makeAutoFillPasskeyCandidate(item, passkey: pk, isExact: normalizedRP != nil))
                 }
             }
         }
-        return Array(sortCandidates(results).prefix(max(1, limit)))
+        return Array(sortAutoFillCandidates(results).prefix(max(1, limit)))
     }
 
     // MARK: - Single-Row Decryption & Fill
@@ -174,11 +95,12 @@ public actor AutoFillEngine {
         expectedDomains: [String] = [],
         includeTOTP: Bool = false
     ) async throws -> FilledPasswordCredential {
-        let (_, key) = try requireUnlocked()
+        let (_, key, expectedEpoch) = try requireAutoFillUnlocked()
         guard let raw = try await database.cipher(id: cipherID),
               raw.type == .login, raw.deletedDate == nil, raw.archivedDate == nil else {
             throw AutoFillError.itemNotFound
         }
+        try requireAutoFillEpoch(expectedEpoch)
         guard raw.reprompt == 0 else { throw AutoFillError.repromptRequired }
 
         let detail = try VaultCrypto.decryptCipher(raw, using: key)
@@ -205,7 +127,7 @@ public actor AutoFillEngine {
         if includeTOTP, let totpRaw = login.totp, let cfg = try? TOTP.parse(totpRaw) {
             totpCode = TOTP.code(for: cfg)
         }
-        await recordRecentUse(cipherID: cipherID)
+        await recordItemUse(cipherID: cipherID)
         return FilledPasswordCredential(
             cipherID: cipherID,
             username: login.username ?? "",
@@ -215,17 +137,18 @@ public actor AutoFillEngine {
     }
 
     public func fillTOTP(cipherID: String, at date: Date = Date()) async throws -> FilledTOTPCredential {
-        let (_, key) = try requireUnlocked()
+        let (_, key, expectedEpoch) = try requireAutoFillUnlocked()
         guard let raw = try await database.cipher(id: cipherID),
               raw.type == .login, raw.deletedDate == nil, raw.archivedDate == nil else {
             throw AutoFillError.itemNotFound
         }
+        try requireAutoFillEpoch(expectedEpoch)
         guard raw.reprompt == 0 else { throw AutoFillError.repromptRequired }
         guard let secret = try VaultCrypto.decryptLoginTOTP(raw, using: key),
               let cfg = try? TOTP.parse(secret) else {
             throw AutoFillError.invalidCredentialMaterial
         }
-        await recordRecentUse(cipherID: cipherID)
+        await recordItemUse(cipherID: cipherID)
         return FilledTOTPCredential(
             cipherID: cipherID,
             code: TOTP.code(for: cfg, at: date),
@@ -239,12 +162,13 @@ public actor AutoFillEngine {
         rpID: String,
         clientDataHash: Data
     ) async throws -> FilledPasskeyAssertion {
-        let (_, key) = try requireUnlocked()
+        let (account, key, expectedEpoch) = try requireAutoFillUnlocked()
         guard let normalizedRP = DomainNormalizer.normalizeRPID(rpID) else { throw AutoFillError.domainMismatch }
         guard let raw = try await database.cipher(id: cipherID),
               raw.type == .login, raw.deletedDate == nil, raw.archivedDate == nil else {
             throw AutoFillError.itemNotFound
         }
+        try requireAutoFillEpoch(expectedEpoch)
         guard raw.reprompt == 0 else { throw AutoFillError.repromptRequired }
 
         var detail = try VaultCrypto.decryptCipher(raw, using: key)
@@ -282,7 +206,7 @@ public actor AutoFillEngine {
             throw AutoFillError.invalidCredentialMaterial
         }
 
-        await recordRecentUse(cipherID: cipherID)
+        await recordItemUse(cipherID: cipherID)
 
         if result.signCount > storedCount {
             login.passkeys[pkIndex].counter = String(result.signCount)
@@ -295,7 +219,7 @@ public actor AutoFillEngine {
             ) {
                 // Cap signCount sync so an unreachable homelab never stalls Safari sign-in.
                 let updated: CipherResponse? = await withTaskGroup(of: CipherResponse?.self) { group in
-                    group.addTask { try? await self.performUpdateCipherOnline(id: cipherID, request: req) }
+                    group.addTask { try? await self.autoFillUpdateCipherOnline(account: account, id: cipherID, request: req) }
                     group.addTask {
                         try? await Task.sleep(for: .milliseconds(1500))
                         return nil
@@ -305,8 +229,8 @@ public actor AutoFillEngine {
                     return first
                 }
                 if let updated {
-                    try? await database.upsertCipher(updated)
-                    cachedLoginItems = nil
+                    _ = try? await database.upsertCipher(updated)
+                    cachedAutoFillLoginItems = nil
                 }
             }
         }
@@ -331,7 +255,7 @@ public actor AutoFillEngine {
         title: String? = nil,
         existingCipherID: String? = nil
     ) async throws -> String {
-        let (_, key) = try requireUnlocked()
+        let (account, key, expectedEpoch) = try requireAutoFillUnlocked()
         let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !password.isEmpty else { throw AutoFillError.invalidCredentialMaterial }
 
@@ -340,17 +264,18 @@ public actor AutoFillEngine {
 
         if let existingID = existingCipherID,
            let existingRaw = try await database.cipher(id: existingID) {
+            try requireAutoFillEpoch(expectedEpoch)
+            guard existingRaw.reprompt == 0 else { throw AutoFillError.repromptRequired }
             var detail = try VaultCrypto.decryptCipher(existingRaw, using: key)
             guard case .login(var login) = detail.body else { throw AutoFillError.itemNotFound }
 
-            if let oldPassword = login.password, !oldPassword.isEmpty, oldPassword != password {
-                detail.passwordHistory.insert(
-                    PlaintextPasswordHistory(password: oldPassword, lastUsedDate: login.passwordRevisionDate ?? existingRaw.revisionDate),
-                    at: 0
-                )
-                if detail.passwordHistory.count > 5 { detail.passwordHistory = Array(detail.passwordHistory.prefix(5)) }
-                login.passwordRevisionDate = Date()
-            }
+            Self.rotatePasswordHistoryIfNeeded(
+                in: &detail,
+                oldPassword: login.password,
+                oldRevisionDate: login.passwordRevisionDate ?? existingRaw.revisionDate,
+                newPassword: password
+            )
+            if case .login(let rotated) = detail.body { login = rotated }
             if !trimmedUser.isEmpty { login.username = trimmedUser }
             login.password = password
             if let norm, !login.uris.contains(where: { DomainNormalizer.normalizeURI($0.uri)?.host == norm.host }) {
@@ -359,9 +284,10 @@ public actor AutoFillEngine {
             detail.body = .login(login)
 
             let req = try VaultCrypto.encryptCipher(detail, existingCipherKey: existingRaw.key, lastKnownRevision: existingRaw.revision, using: key)
-            let updated = try await performUpdateCipherOnline(id: existingID, request: req)
-            try await database.upsertCipher(updated)
-            cachedLoginItems = nil
+            let updated = try await autoFillUpdateCipherOnline(account: account, id: existingID, request: req)
+            try requireAutoFillEpoch(expectedEpoch)
+            _ = try await database.upsertCipher(updated)
+            cachedAutoFillLoginItems = nil
             return updated.id
         }
 
@@ -376,9 +302,10 @@ public actor AutoFillEngine {
             name: itemTitle,
             usesPerItemKey: true
         )
-        let created = try await performCreateCipherOnline(request: try VaultCrypto.encryptCipher(draft, using: key))
-        try await database.upsertCipher(created)
-        cachedLoginItems = nil
+        let created = try await autoFillCreateCipherOnline(account: account, request: try VaultCrypto.encryptCipher(draft, using: key))
+        try requireAutoFillEpoch(expectedEpoch)
+        _ = try await database.upsertCipher(created)
+        cachedAutoFillLoginItems = nil
         return created.id
     }
 
@@ -393,7 +320,7 @@ public actor AutoFillEngine {
         excludedCredentialIDs: [Data] = [],
         targetCipherID: String? = nil
     ) async throws -> RegisteredPasskeyResult {
-        let (_, key) = try requireUnlocked()
+        let (account, key, expectedEpoch) = try requireAutoFillUnlocked()
         guard let normalizedRP = DomainNormalizer.normalizeRPID(rpID) else { throw AutoFillError.domainMismatch }
         guard let algorithm = supportedAlgorithms.first(where: { COSEAlgorithm.supportedSigningAlgorithms.contains($0) }) else {
             throw AutoFillError.unsupportedAlgorithm
@@ -436,14 +363,17 @@ public actor AutoFillEngine {
         let savedCipherID: String
         if let targetID = targetCipherID,
            let existingRaw = try await database.cipher(id: targetID) {
+            try requireAutoFillEpoch(expectedEpoch)
+            guard existingRaw.reprompt == 0 else { throw AutoFillError.repromptRequired }
             var detail = try VaultCrypto.decryptCipher(existingRaw, using: key)
             guard case .login(var login) = detail.body else { throw AutoFillError.itemNotFound }
             login.passkeys.append(newPasskey)
             detail.body = .login(login)
             let req = try VaultCrypto.encryptCipher(detail, existingCipherKey: existingRaw.key, lastKnownRevision: existingRaw.revision, using: key)
-            let updated = try await performUpdateCipherOnline(id: targetID, request: req)
-            try await database.upsertCipher(updated)
-            cachedLoginItems = nil
+            let updated = try await autoFillUpdateCipherOnline(account: account, id: targetID, request: req)
+            try requireAutoFillEpoch(expectedEpoch)
+            _ = try await database.upsertCipher(updated)
+            cachedAutoFillLoginItems = nil
             savedCipherID = updated.id
         } else {
             let draft = PlaintextCipher(
@@ -455,9 +385,10 @@ public actor AutoFillEngine {
                 name: (rpName?.isEmpty == false ? rpName! : normalizedRP),
                 usesPerItemKey: true
             )
-            let created = try await performCreateCipherOnline(request: try VaultCrypto.encryptCipher(draft, using: key))
-            try await database.upsertCipher(created)
-            cachedLoginItems = nil
+            let created = try await autoFillCreateCipherOnline(account: account, request: try VaultCrypto.encryptCipher(draft, using: key))
+            try requireAutoFillEpoch(expectedEpoch)
+            _ = try await database.upsertCipher(created)
+            cachedAutoFillLoginItems = nil
             savedCipherID = created.id
         }
 
@@ -468,23 +399,39 @@ public actor AutoFillEngine {
         )
     }
 
-    // MARK: - Internal Helpers
+    // MARK: - Internal AutoFill Helpers
 
-    private func requireUnlocked() throws -> (account: StoredAccount, key: SymmetricCryptoKey) {
-        guard let account = activeAccount, let key = userKey, !key.isErased else { throw AutoFillError.locked }
-        return (account, key)
+    private func requireAutoFillUnlocked() throws -> (account: StoredAccount, key: SymmetricCryptoKey, epoch: UInt64) {
+        guard let account = unlockedAccount, let key = unlockedUserKey, !key.isErased else {
+            throw AutoFillError.locked
+        }
+        return (account, key, epoch)
     }
 
-    private func loadLoginItems() async throws -> [VaultItemIndex] {
-        if let cachedLoginItems { return cachedLoginItems }
-        let (_, key) = try requireUnlocked()
+    private func requireAutoFillEpoch(_ expected: UInt64) throws {
+        guard epoch == expected, unlockedUserKey != nil else { throw AutoFillError.locked }
+    }
+
+    private func loadAutoFillLoginItems() async throws -> [VaultItemIndex] {
+        if configuration.mode == .app, !cachedItemsByID.isEmpty {
+            return cachedItemsByID.values.filter { $0.type == .login }
+        }
+        if let cachedAutoFillLoginItems { return cachedAutoFillLoginItems }
+        let (_, key, expectedEpoch) = try requireAutoFillUnlocked()
         let logins = try await database.ciphers(ofType: .login)
-        let built = try VaultCrypto.buildItemIndices(from: logins, using: key)
-        cachedLoginItems = built
+        try requireAutoFillEpoch(expectedEpoch)
+        let built = try await VaultCrypto.buildItemIndicesOffloaded(from: logins, using: key)
+        try requireAutoFillEpoch(expectedEpoch)
+        cachedAutoFillLoginItems = built
         return built
     }
 
-    private func makeCandidate(_ item: VaultItemIndex, kind: CredentialKind, matchedHost: String?, isExact: Bool) -> CredentialCandidate {
+    private func makeAutoFillCandidate(
+        _ item: VaultItemIndex,
+        kind: CredentialKind,
+        matchedHost: String?,
+        isExact: Bool
+    ) -> CredentialCandidate {
         CredentialCandidate(
             cipherID: item.id, title: item.name, subtitle: item.subtitle, username: item.username,
             matchedHost: matchedHost, kind: kind, hasPassword: item.hasPassword, hasTOTP: item.hasValidTOTP,
@@ -492,7 +439,11 @@ public actor AutoFillEngine {
         )
     }
 
-    private func makePasskeyCandidate(_ item: VaultItemIndex, passkey pk: IndexedPasskey, isExact: Bool) -> CredentialCandidate {
+    private func makeAutoFillPasskeyCandidate(
+        _ item: VaultItemIndex,
+        passkey pk: IndexedPasskey,
+        isExact: Bool
+    ) -> CredentialCandidate {
         CredentialCandidate(
             cipherID: item.id, title: item.name, subtitle: pk.userName ?? pk.userDisplayName ?? item.subtitle,
             username: pk.userName ?? item.username, matchedHost: pk.rpID, kind: .passkey,
@@ -502,59 +453,35 @@ public actor AutoFillEngine {
         )
     }
 
-    private func matchesSearch(_ item: VaultItemIndex, tokens: [String]) -> Bool {
-        tokens.allSatisfy { token in item.searchTerms.contains { $0.contains(token) } }
-    }
-
-    private func sortCandidates(_ items: [CredentialCandidate]) -> [CredentialCandidate] {
+    private func sortAutoFillCandidates(_ items: [CredentialCandidate]) -> [CredentialCandidate] {
         items.sorted { lhs, rhs in
             if lhs.isExactMatch != rhs.isExactMatch { return lhs.isExactMatch }
             if lhs.favorite != rhs.favorite { return lhs.favorite }
-            let lt = recentUse[lhs.cipherID] ?? .distantPast
-            let rt = recentUse[rhs.cipherID] ?? .distantPast
+            let lt = recentUseCache[lhs.cipherID] ?? .distantPast
+            let rt = recentUseCache[rhs.cipherID] ?? .distantPast
             if lt != rt { return lt > rt }
             return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
         }
     }
 
-    private func recordRecentUse(cipherID: String) async {
-        let now = Date()
-        recentUse[cipherID] = now
-        _ = try? await database.mutateLocalState { $0.recentUse[cipherID] = now }
+    private func autoFillCreateCipherOnline(account: StoredAccount, request: CipherRequest) async throws -> CipherResponse {
+        do { return try await (try await apiClient(for: account)).createCipher(request) }
+        catch { throw mapAutoFillNetworkError(error) }
     }
 
-    private func ensureAPIClient() async throws -> BitwardenAPIClient {
-        if let apiClient { return apiClient }
-        let (account, _) = try requireUnlocked()
-        let client = try await BitwardenAPIClient.makeAuthenticated(
-            account: account,
-            database: database,
-            keychain: keychain,
-            device: device,
-            allowLoopbackHTTPPort: allowLoopbackHTTPPort,
-            urlSessionConfiguration: urlSessionConfiguration
-        )
-        self.apiClient = client
-        return client
+    private func autoFillUpdateCipherOnline(account: StoredAccount, id: String, request: CipherRequest) async throws -> CipherResponse {
+        do { return try await (try await apiClient(for: account)).updateCipher(id: id, request: request) }
+        catch { throw mapAutoFillNetworkError(error) }
     }
 
-    private func performCreateCipherOnline(request: CipherRequest) async throws -> CipherResponse {
-        do { return try await (try await ensureAPIClient()).createCipher(request) }
-        catch { throw mapNetworkError(error) }
-    }
-
-    private func performUpdateCipherOnline(id: String, request: CipherRequest) async throws -> CipherResponse {
-        do { return try await (try await ensureAPIClient()).updateCipher(id: id, request: request) }
-        catch { throw mapNetworkError(error) }
-    }
-
-    private func mapNetworkError(_ error: Error) -> AutoFillError {
+    private func mapAutoFillNetworkError(_ error: Error) -> AutoFillError {
         if let af = error as? AutoFillError { return af }
-        switch VaultCoreError.map(error) {
+        let mapped = VaultCoreError.map(error, maximumAttachmentBytes: configuration.maximumAttachmentBytes)
+        switch mapped {
         case .offline: return .offline
         case .cancelled: return .cancelled
         case .reauthenticationRequired: return .network("Open OpenVault to sign in again.")
-        default: return .network(VaultCoreError.map(error).localizedDescription)
+        default: return .network(mapped.localizedDescription)
         }
     }
 }

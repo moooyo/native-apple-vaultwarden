@@ -47,7 +47,7 @@ private struct IOSRootView: View {
         if let error = root.bootstrapError {
             VStack(spacing: VaultTokens.Spacing.lg) {
                 OpenVaultAppIconTile(size: 64)
-                Text("Unable to Open Vault")
+                Text("Unable to Open Vault", bundle: .vaultUI)
                     .font(VaultTokens.Typography.title)
                     .accessibilityAddTraits(.isHeader)
                 Text(error)
@@ -58,7 +58,7 @@ private struct IOSRootView: View {
                 Button {
                     Task { await root.retryBootstrap() }
                 } label: {
-                    Label("Retry", systemImage: "arrow.clockwise")
+                    Label { Text("Retry", bundle: .vaultUI) } icon: { Image(systemName: "arrow.clockwise") }
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
@@ -66,22 +66,15 @@ private struct IOSRootView: View {
             .padding(VaultTokens.Spacing.xl)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
-        } else if let store = root.store, let generatorModel = root.generatorModel {
+        } else if let store = root.store {
             VaultSessionRouterView(
                 store: store,
                 isBiometricAutoTriggerPaused: !root.foregroundReady,
-                onAuthenticated: {
-                    root.recordUserActivity()
-                    Task { await store.refreshAll() }
-                },
+                onAuthenticated: { root.recordUserActivity() },
                 onSignOut: { Task { await store.signOut() } }
             ) { _ in
-                IOSUnlockedWorkspace(
-                    root: root,
-                    store: store,
-                    generatorModel: generatorModel
-                )
-                .id(store.contentGeneration)
+                IOSUnlockedWorkspace(root: root, store: store)
+                    .id(store.contentGeneration)
             }
             .animation(VaultMotion.smooth(reduceMotion: reduceMotion), value: store.isUnlocked)
             .onChange(of: store.phase) { oldPhase, newPhase in
@@ -102,7 +95,7 @@ private struct IOSRootView: View {
         } else {
             VStack(spacing: VaultTokens.Spacing.lg) {
                 OpenVaultAppIconTile(size: 72)
-                ProgressView().accessibilityLabel("Loading OpenVault")
+                ProgressView().accessibilityLabel(Text("Loading OpenVault", bundle: .vaultUI))
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())

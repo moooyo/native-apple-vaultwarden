@@ -3,7 +3,8 @@ import Foundation
 /// Strongly-typed decrypted payload body for a `PlaintextCipher`.
 ///
 /// Makes `CipherType` vs payload mismatches structurally unrepresentable.
-public enum CipherBody: Codable, Sendable, Equatable {
+/// Intentionally non-`Codable` so decrypted secrets cannot be accidentally persisted.
+public enum CipherBody: Sendable, Equatable {
     case login(PlaintextLogin)
     case secureNote(PlaintextSecureNote)
     case card(PlaintextCard)
@@ -33,9 +34,9 @@ public enum CipherBody: Codable, Sendable, Equatable {
 
 /// Full just-in-time decrypted cipher used for single-item inspection and editing.
 ///
-/// Intentionally carries zero cryptographic wire types (`EncString` is never exposed here);
-/// key-envelope status is represented strictly as domain metadata (`usesPerItemKey`).
-public struct PlaintextCipher: Codable, Sendable, Equatable {
+/// Intentionally carries zero cryptographic wire types (`EncString` is never exposed here)
+/// and is structurally non-`Codable` to prevent accidental plaintext serialization.
+public struct PlaintextCipher: Sendable, Equatable {
     public var id: String?
     public var body: CipherBody
     public var name: String
@@ -127,7 +128,7 @@ public struct PlaintextCipher: Codable, Sendable, Equatable {
 }
 
 /// Decrypted login sub-payload.
-public struct PlaintextLogin: Codable, Sendable, Equatable {
+public struct PlaintextLogin: Sendable, Equatable {
     public var username: String?
     public var password: String?
     public var totp: String?
@@ -153,7 +154,7 @@ public struct PlaintextLogin: Codable, Sendable, Equatable {
 }
 
 /// Decrypted login URI and optional match strategy.
-public struct PlaintextUri: Codable, Sendable, Equatable, Hashable {
+public struct PlaintextUri: Sendable, Equatable, Hashable {
     public var uri: String
     public var match: UriMatchType?
 
@@ -163,195 +164,25 @@ public struct PlaintextUri: Codable, Sendable, Equatable, Hashable {
     }
 }
 
-/// Decrypted FIDO2 / WebAuthn passkey credential.
-public struct PlaintextPasskey: Codable, Sendable, Equatable, Hashable {
-    public var credentialID: String?
-    public var keyType: String?
-    public var keyAlgorithm: String?
-    public var keyCurve: String?
-    public var keyValue: String?
-    public var rpID: String?
-    public var rpName: String?
-    public var userHandle: String?
-    public var userName: String?
-    public var userDisplayName: String?
-    public var counter: String?
-    public var discoverable: String?
-    public var creationDate: Date?
+/// Decrypted sub-payload aliases sharing structure with wire `CipherModels` via generic `Payload<String>`.
+public typealias PlaintextPasskey = Fido2CredentialPayload<String>
+public typealias PlaintextCard = CardPayload<String>
+public typealias PlaintextIdentity = IdentityPayload<String>
+public typealias PlaintextSecureNote = SecureNoteModel
+public typealias PlaintextSshKey = SshKeyPayload<String>
+public typealias PlaintextField = FieldPayload<String>
+public typealias PlaintextPasswordHistory = PasswordHistoryPayload<String>
 
-    public init(
-        credentialID: String? = nil,
-        keyType: String? = nil,
-        keyAlgorithm: String? = nil,
-        keyCurve: String? = nil,
-        keyValue: String? = nil,
-        rpID: String? = nil,
-        rpName: String? = nil,
-        userHandle: String? = nil,
-        userName: String? = nil,
-        userDisplayName: String? = nil,
-        counter: String? = nil,
-        discoverable: String? = nil,
-        creationDate: Date? = nil
-    ) {
-        self.credentialID = credentialID
-        self.keyType = keyType
-        self.keyAlgorithm = keyAlgorithm
-        self.keyCurve = keyCurve
-        self.keyValue = keyValue
-        self.rpID = rpID
-        self.rpName = rpName
-        self.userHandle = userHandle
-        self.userName = userName
-        self.userDisplayName = userDisplayName
-        self.counter = counter
-        self.discoverable = discoverable
-        self.creationDate = creationDate
-    }
-}
-
-/// Decrypted payment card sub-payload.
-public struct PlaintextCard: Codable, Sendable, Equatable, Hashable {
-    public var cardholderName: String?
-    public var brand: String?
-    public var number: String?
-    public var expMonth: String?
-    public var expYear: String?
-    public var code: String?
-
-    public init(
-        cardholderName: String? = nil,
-        brand: String? = nil,
-        number: String? = nil,
-        expMonth: String? = nil,
-        expYear: String? = nil,
-        code: String? = nil
-    ) {
-        self.cardholderName = cardholderName
-        self.brand = brand
-        self.number = number
-        self.expMonth = expMonth
-        self.expYear = expYear
-        self.code = code
-    }
-}
-
-/// Decrypted identity sub-payload.
-public struct PlaintextIdentity: Codable, Sendable, Equatable, Hashable {
-    public var title: String?
-    public var firstName: String?
-    public var middleName: String?
-    public var lastName: String?
-    public var address1: String?
-    public var address2: String?
-    public var address3: String?
-    public var city: String?
-    public var state: String?
-    public var postalCode: String?
-    public var country: String?
-    public var company: String?
-    public var email: String?
-    public var phone: String?
-    public var ssn: String?
-    public var username: String?
-    public var passportNumber: String?
-    public var licenseNumber: String?
-
-    public init(
-        title: String? = nil,
-        firstName: String? = nil,
-        middleName: String? = nil,
-        lastName: String? = nil,
-        address1: String? = nil,
-        address2: String? = nil,
-        address3: String? = nil,
-        city: String? = nil,
-        state: String? = nil,
-        postalCode: String? = nil,
-        country: String? = nil,
-        company: String? = nil,
-        email: String? = nil,
-        phone: String? = nil,
-        ssn: String? = nil,
-        username: String? = nil,
-        passportNumber: String? = nil,
-        licenseNumber: String? = nil
-    ) {
-        self.title = title
-        self.firstName = firstName
-        self.middleName = middleName
-        self.lastName = lastName
-        self.address1 = address1
-        self.address2 = address2
-        self.address3 = address3
-        self.city = city
-        self.state = state
-        self.postalCode = postalCode
-        self.country = country
-        self.company = company
-        self.email = email
-        self.phone = phone
-        self.ssn = ssn
-        self.username = username
-        self.passportNumber = passportNumber
-        self.licenseNumber = licenseNumber
-    }
-}
-
-/// Decrypted secure-note sub-payload.
-public struct PlaintextSecureNote: Codable, Sendable, Equatable, Hashable {
-    public var type: SecureNoteType
-
-    public init(type: SecureNoteType = .generic) {
-        self.type = type
-    }
-}
-
-/// Decrypted SSH key sub-payload.
-public struct PlaintextSshKey: Codable, Sendable, Equatable, Hashable {
-    public var privateKey: String?
-    public var publicKey: String?
-    public var keyFingerprint: String?
-
+extension SshKeyPayload where Field == String {
     public var isComplete: Bool {
         [privateKey, publicKey, keyFingerprint].allSatisfy { value in
             value?.contains { !$0.isWhitespace } == true
         }
     }
-
-    public init(
-        privateKey: String? = nil,
-        publicKey: String? = nil,
-        keyFingerprint: String? = nil
-    ) {
-        self.privateKey = privateKey
-        self.publicKey = publicKey
-        self.keyFingerprint = keyFingerprint
-    }
-}
-
-/// Decrypted custom field.
-public struct PlaintextField: Codable, Sendable, Equatable, Hashable {
-    public var type: FieldType
-    public var name: String?
-    public var value: String?
-    public var linkedID: Int?
-
-    public init(
-        type: FieldType = .text,
-        name: String? = nil,
-        value: String? = nil,
-        linkedID: Int? = nil
-    ) {
-        self.type = type
-        self.name = name
-        self.value = value
-        self.linkedID = linkedID
-    }
 }
 
 /// Decrypted attachment metadata (encrypted file bytes are downloaded on demand).
-public struct PlaintextAttachment: Identifiable, Codable, Sendable, Equatable, Hashable {
+public struct PlaintextAttachment: Identifiable, Sendable, Equatable, Hashable {
     public var id: String
     public var fileName: String
     public var size: String?
@@ -370,16 +201,5 @@ public struct PlaintextAttachment: Identifiable, Codable, Sendable, Equatable, H
         self.size = size
         self.sizeName = sizeName
         self.url = url
-    }
-}
-
-/// Decrypted password history entry.
-public struct PlaintextPasswordHistory: Codable, Sendable, Equatable, Hashable {
-    public var password: String
-    public var lastUsedDate: Date
-
-    public init(password: String, lastUsedDate: Date) {
-        self.password = password
-        self.lastUsedDate = lastUsedDate
     }
 }

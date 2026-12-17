@@ -33,7 +33,7 @@ struct AutoFillEngineTests {
         override func stopLoading() {}
     }
 
-    private func makeFixture() async throws -> (URL, VaultDatabase, KeychainStore, AutoFillEngine, SymmetricCryptoKey) {
+    private func makeFixture() async throws -> (URL, VaultDatabase, KeychainStore, VaultEngine, SymmetricCryptoKey) {
         let dir = try TempTestDirectory.make(prefix: "ov-autofill")
         let db = VaultDatabase(directoryURL: dir)
         let items = InMemoryKeychainItemStore()
@@ -59,7 +59,14 @@ struct AutoFillEngineTests {
 
         let cfg = URLSessionConfiguration.ephemeral
         cfg.protocolClasses = [MockURLProtocol.self]
-        let engine = AutoFillEngine(database: db, keychain: kc, urlSessionConfiguration: cfg)
+        let engine = VaultEngine(
+            database: db,
+            keychain: kc,
+            configuration: VaultEngine.Configuration(
+                mode: .autoFill,
+                urlSessionConfiguration: cfg
+            )
+        )
         return (dir, db, kc, engine, userKey)
     }
 
@@ -109,8 +116,8 @@ struct AutoFillEngineTests {
         let targetResp = CipherResponse(id: "target-1", type: .login, name: targetReq.name, login: targetReq.login, revisionDate: Date())
         ciphers.append(targetResp)
 
-        try await db.saveVaultSync(ciphers: ciphers, folders: [], equivalentDomains: [], syncState: VaultSyncState())
-        try await engine.unlockWithBiometrics()
+        try await db.saveVaultSync(ciphers: ciphers, folders: [], equivalentDomains: [])
+        _ = try await engine.unlockWithBiometrics()
 
         // 1. Verify iosapp:// matching works!
         let appCandidates = try await engine.candidates(forDomains: ["iosapp://com.mybank.mobile"], kind: .password)
@@ -171,7 +178,7 @@ struct AutoFillEngineTests {
         }
         defer { MockURLProtocol.lock.withLock { MockURLProtocol.handler = nil } }
 
-        try await engine.unlockWithBiometrics()
+        _ = try await engine.unlockWithBiometrics()
         let savedID = try await engine.savePassword(
             domain: "https://example.com",
             username: "alice",
@@ -185,5 +192,33 @@ struct AutoFillEngineTests {
         #expect(decrypted.login?.password == "NewPassword2!")
         #expect(decrypted.login?.passwordRevisionDate != nil)
         #expect(decrypted.passwordHistory.first?.password == "OldPassword1!")
+    }
+
+    @Test("Cross-process AutoFill write bumps localMutationRevision so app-mode VaultEngine reloads stale projections")
+    func crossProcessStaleReloadDetectsAutoFillSave() async throws {
+        let (dir, db, kc, autoFillEngine, userKey) = try await makeFixture()
+        defer { TempTestDirectory.remove(dir); userKey.erase() }
+
+        let appEngine = VaultEngine(database: db, keychain: kc, configuration: VaultEngine.Configuration(mode: .app, enableAutomaticBackgroundSync: false))
+        _ = try await appEngine.unlockWithBiometrics()
+        #expect(await appEngine.snapshot().items.isEmpty)
+
+        // Simulate AutoFill writing a newly saved cipher directly into shared SQLite.
+        let draft = PlaintextCipher(
+            body: .login(PlaintextLogin(username: "bob", password: "pw", uris: [PlaintextUri(uri: "https://saved.example")])),
+            name: "Saved From AutoFill"
+        )
+        let req = try VaultCrypto.encryptCipher(draft, using: userKey)
+        let created = CipherResponse(id: "af-1", type: .login, name: req.name, login: req.login, revisionDate: Date())
+        _ = try await db.upsertCipher(created)
+
+        let reloaded = await appEngine.reloadFromDatabaseIfStale()
+        #expect(reloaded == true)
+        #expect(await appEngine.snapshot().items.count == 1)
+        #expect(await appEngine.snapshot().items.first?.name == "Saved From AutoFill")
+
+        // Second check without new writes is a fast no-op.
+        #expect(await appEngine.reloadFromDatabaseIfStale() == false)
+        _ = autoFillEngine
     }
 }

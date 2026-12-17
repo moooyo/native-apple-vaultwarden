@@ -178,10 +178,8 @@ public final class ItemEditViewModel {
         self.store = store
         self.isEditing = true
         self.repromptPassword = repromptPassword
-        var loaded = existing
-        Self.ensureSubpayload(for: &loaded)
-        let uris = (loaded.login?.uris ?? []).map { EditableLoginURI(uri: $0.uri, match: $0.match) }
-        let fields = loaded.fields.map {
+        let uris = (existing.login?.uris ?? []).map { EditableLoginURI(uri: $0.uri, match: $0.match) }
+        let fields = existing.fields.map {
             EditableCustomField(
                 type: $0.type,
                 name: $0.name ?? "",
@@ -189,16 +187,15 @@ public final class ItemEditViewModel {
                 linkedID: $0.linkedID
             )
         }
-        self.draft = loaded
+        self.draft = existing
         self.loginURIs = uris
         self.fields = fields
-        self.initialSnapshot = Self.normalize(loaded, uris: uris, fields: fields)
+        self.initialSnapshot = Self.normalize(existing, uris: uris, fields: fields)
     }
 
     public func setType(_ newType: CipherType) {
         guard !isEditing else { return }
         draft.type = newType
-        Self.ensureSubpayload(for: &draft)
     }
 
     @discardableResult
@@ -254,7 +251,6 @@ public final class ItemEditViewModel {
             } else {
                 result = try await engine.createCipher(payload)
             }
-            await store.refreshProjections()
             return result
         } catch {
             let mapped = VaultCoreError.map(error)
@@ -275,21 +271,6 @@ public final class ItemEditViewModel {
 
     public func materializedCipher() -> PlaintextCipher {
         Self.normalize(draft, uris: loginURIs, fields: fields)
-    }
-
-    private static func ensureSubpayload(for cipher: inout PlaintextCipher) {
-        switch cipher.type {
-        case .login:
-            if cipher.login == nil { cipher.login = PlaintextLogin() }
-        case .card:
-            if cipher.card == nil { cipher.card = PlaintextCard() }
-        case .identity:
-            if cipher.identity == nil { cipher.identity = PlaintextIdentity() }
-        case .secureNote:
-            if cipher.secureNote == nil { cipher.secureNote = PlaintextSecureNote(type: .generic) }
-        case .sshKey:
-            if cipher.sshKey == nil { cipher.sshKey = PlaintextSshKey() }
-        }
     }
 
     private static func normalize(
@@ -313,9 +294,8 @@ public final class ItemEditViewModel {
             return PlaintextField(type: row.type, name: n, value: v, linkedID: row.linkedID)
         }
 
-        switch result.type {
-        case .login:
-            var login = source.login ?? PlaintextLogin()
+        switch result.body {
+        case .login(var login):
             login.username = nilIfBlank(login.username)
             login.password = (login.password?.isEmpty == true) ? nil : login.password
             login.totp = nilIfBlank(login.totp)
@@ -323,69 +303,19 @@ public final class ItemEditViewModel {
                 guard let u = nilIfBlank(entry.uri) else { return nil }
                 return PlaintextUri(uri: u, match: entry.match)
             }
-            result.login = login
-            result.card = nil
-            result.identity = nil
-            result.secureNote = nil
-            result.sshKey = nil
+            result.body = .login(login)
 
-        case .card:
-            var card = source.card ?? PlaintextCard()
-            card.cardholderName = nilIfBlank(card.cardholderName)
-            card.brand = nilIfBlank(card.brand)
-            card.number = nilIfBlank(card.number)
-            card.expMonth = nilIfBlank(card.expMonth)
-            card.expYear = nilIfBlank(card.expYear)
-            card.code = nilIfBlank(card.code)
-            result.card = card
-            result.login = nil
-            result.identity = nil
-            result.secureNote = nil
-            result.sshKey = nil
+        case .card(let card):
+            result.body = .card(card.mapFields(nilIfBlank))
 
-        case .identity:
-            var id = source.identity ?? PlaintextIdentity()
-            id.title = nilIfBlank(id.title)
-            id.firstName = nilIfBlank(id.firstName)
-            id.middleName = nilIfBlank(id.middleName)
-            id.lastName = nilIfBlank(id.lastName)
-            id.username = nilIfBlank(id.username)
-            id.company = nilIfBlank(id.company)
-            id.ssn = nilIfBlank(id.ssn)
-            id.passportNumber = nilIfBlank(id.passportNumber)
-            id.licenseNumber = nilIfBlank(id.licenseNumber)
-            id.email = nilIfBlank(id.email)
-            id.phone = nilIfBlank(id.phone)
-            id.address1 = nilIfBlank(id.address1)
-            id.address2 = nilIfBlank(id.address2)
-            id.address3 = nilIfBlank(id.address3)
-            id.city = nilIfBlank(id.city)
-            id.state = nilIfBlank(id.state)
-            id.postalCode = nilIfBlank(id.postalCode)
-            id.country = nilIfBlank(id.country)
-            result.identity = id
-            result.login = nil
-            result.card = nil
-            result.secureNote = nil
-            result.sshKey = nil
+        case .identity(let identity):
+            result.body = .identity(identity.mapFields(nilIfBlank))
 
-        case .secureNote:
-            result.secureNote = source.secureNote ?? PlaintextSecureNote(type: .generic)
-            result.login = nil
-            result.card = nil
-            result.identity = nil
-            result.sshKey = nil
+        case .secureNote(let note):
+            result.body = .secureNote(note)
 
-        case .sshKey:
-            var ssh = source.sshKey ?? PlaintextSshKey()
-            ssh.privateKey = nilIfBlank(ssh.privateKey)
-            ssh.publicKey = nilIfBlank(ssh.publicKey)
-            ssh.keyFingerprint = nilIfBlank(ssh.keyFingerprint)
-            result.sshKey = ssh
-            result.login = nil
-            result.card = nil
-            result.identity = nil
-            result.secureNote = nil
+        case .sshKey(let ssh):
+            result.body = .sshKey(ssh.mapFields(nilIfBlank))
         }
 
         return result

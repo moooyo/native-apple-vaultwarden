@@ -51,7 +51,7 @@ public struct UnlockScreen: View {
             VStack(spacing: VaultTokens.Spacing.md) {
                 OpenVaultLockBadgeIcon(size: 64)
                 Text("OpenVault", bundle: .module)
-                    .font(.title2.weight(.bold))
+                    .font(VaultTokens.Typography.title)
                 Text(account.email)
                     .font(VaultTokens.Typography.subheadline)
                     .foregroundStyle(.secondary)

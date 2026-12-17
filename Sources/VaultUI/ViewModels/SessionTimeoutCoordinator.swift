@@ -6,7 +6,6 @@ public enum AutoLockSystemEvent: Sendable, Equatable {
     case sleep
     case screenLock
     case background
-    case restart
 }
 
 /// Single-account monotonic idle & system-event auto-lock coordinator driven directly by `VaultStore.policy`.
@@ -73,10 +72,6 @@ public final class SessionTimeoutCoordinator {
             }
         case .background:
             if policy.autoLockPolicy == .immediately {
-                await triggerTimeoutAction()
-            }
-        case .restart:
-            if policy.autoLockPolicy == .onRestart {
                 await triggerTimeoutAction()
             }
         }

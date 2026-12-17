@@ -4,7 +4,7 @@ import os
 import VaultBase
 
 /// Value-type representation of a credential identity published to `ASCredentialIdentityStore`.
-public struct PublishedCredentialIdentity: Sendable, Equatable, Hashable, Codable {
+public struct PublishedCredentialIdentity: Sendable, Equatable, Hashable {
     public let recordIdentifier: String
     public let kind: CredentialKind
     public let serviceIdentifier: String
@@ -98,7 +98,7 @@ public final class SystemCredentialIdentityPublisher: CredentialIdentityPublishi
         var result: [PublishedCredentialIdentity] = []
         var seen = Set<PublishedCredentialIdentity>()
 
-        for item in items where item.isActive && item.type == .login {
+        for item in items where item.isActive && item.type == .login && item.reprompt == 0 {
             let baseRank = (item.favorite ? 100 : 0) + (recentUse[item.id] != nil ? 20 : 0)
             let services = extractPublishableServices(from: item.uris)
             let userLabel = (item.username?.isEmpty == false) ? item.username! : item.name

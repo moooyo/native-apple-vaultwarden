@@ -9,7 +9,7 @@ enum IOSVaultRoute: Hashable {
     case item(String)
     case pinnedItem(String)
     case folder(String)
-    case combinedHidden
+    case hidden(VaultScope)
 }
 
 enum IOSEditPresentation {
@@ -19,9 +19,9 @@ enum IOSEditPresentation {
 
 struct IOSVaultTab: View {
     @Bindable var store: VaultStore
+    var scopedQuery: VaultQuery? = nil
     var forcedTitleKey: LocalizedStringKey? = nil
     var forcedVerbatimTitle: String? = nil
-    let detailReloadToken: Int
     let onPresentEdit: (IOSEditPresentation) -> Void
     let onOpenSettings: () -> Void
     let onActivity: () -> Void
@@ -29,36 +29,51 @@ struct IOSVaultTab: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Namespace private var pinnedZoomNamespace
     @State private var navigationPath: [IOSVaultRoute] = []
+    @State private var typeFilter: CipherType? = nil
+    @State private var folderFilter: VaultFolderFilter = .all
+    @State private var onlyFavorites = false
     @State private var trashHapticTrigger = 0
     @State private var chipHapticTrigger = 0
 
-    private static let creatableTypes: [CipherType] = [.login, .card, .identity, .secureNote, .sshKey]
+    private var effectiveQuery: VaultQuery {
+        if var scoped = scopedQuery {
+            scoped.sortOrder = store.sortOrder
+            return scoped
+        }
+        return VaultQuery(
+            scope: .active,
+            type: typeFilter,
+            folder: folderFilter,
+            favoritesOnly: onlyFavorites,
+            searchQuery: "",
+            sortOrder: store.sortOrder
+        )
+    }
 
     private var displayedItems: [VaultItemIndex] {
-        store.filteredItems()
+        store.items(matching: effectiveQuery)
     }
 
     private var pinnedItems: [VaultItemIndex] {
-        store.allItems.filter { $0.isActive && $0.favorite }
-            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        store.items(matching: VaultQuery(scope: .active, favoritesOnly: true, sortOrder: .nameAscending))
     }
 
     private var showPinnedOverview: Bool {
-        forcedTitleKey == nil
-            && forcedVerbatimTitle == nil
-            && store.typeFilter == nil
-            && !store.favoritesOnly
-            && store.folderFilter == .all
+        scopedQuery == nil
+            && typeFilter == nil
+            && !onlyFavorites
+            && folderFilter == .all
             && !pinnedItems.isEmpty
     }
 
     private func makeCreatePresentation(type: CipherType) -> IOSEditPresentation {
-        let folderID: String? = if case .folder(let id) = store.folderFilter { id } else { nil }
+        let targetFolder: VaultFolderFilter = scopedQuery?.folder ?? folderFilter
+        let folderID: String? = if case .folder(let id) = targetFolder { id } else { nil }
         return .create(type: type, folderID: folderID)
     }
 
     var body: some View {
-        let isScopedSidebarView = forcedTitleKey != nil || forcedVerbatimTitle != nil
+        let isScopedSidebarView = scopedQuery != nil
         let displayed = displayedItems
 
         NavigationStack(path: $navigationPath) {
@@ -67,9 +82,10 @@ struct IOSVaultTab: View {
                     Section {
                         IOSTypeFilterStrip(
                             store: store,
-                            typeFilter: $store.typeFilter,
-                            onlyFavorites: $store.favoritesOnly,
-                            onResetFolder: { store.folderFilter = .all },
+                            typeFilter: $typeFilter,
+                            onlyFavorites: $onlyFavorites,
+                            isFolderAll: folderFilter == .all,
+                            onResetFolder: { folderFilter = .all },
                             onChipChanged: {
                                 chipHapticTrigger &+= 1
                                 onActivity()
@@ -82,7 +98,7 @@ struct IOSVaultTab: View {
 
                 if showPinnedOverview {
                     let columns = dynamicTypeSize.isAccessibilitySize ? 2 : 4
-                    Section("Pinned") {
+                    Section {
                         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: columns), spacing: 12) {
                             ForEach(pinnedItems.prefix(4)) { pinned in
                                 NavigationLink(value: IOSVaultRoute.pinnedItem(pinned.id)) {
@@ -107,6 +123,8 @@ struct IOSVaultTab: View {
                             }
                         }
                         .padding(.vertical, 6)
+                    } header: {
+                        Text("Pinned", bundle: .vaultUI)
                     }
                 }
 
@@ -118,11 +136,11 @@ struct IOSVaultTab: View {
                     if store.isSyncing && displayed.isEmpty {
                         ProgressView().frame(maxWidth: .infinity)
                     } else if displayed.isEmpty {
-                        ContentUnavailableView(
-                            "No Vault Items",
-                            systemImage: "lock.fill",
-                            description: Text("Create a new item or clear active filters to view your vault.")
-                        )
+                        ContentUnavailableView {
+                            Label { Text("No Vault Items", bundle: .vaultUI) } icon: { Image(systemName: "lock.fill") }
+                        } description: {
+                            Text("Create a new item or clear active filters to view your vault.", bundle: .vaultUI)
+                        }
                         .listRowBackground(Color.clear)
                     } else {
                         ForEach(displayed) { item in
@@ -149,14 +167,16 @@ struct IOSVaultTab: View {
                 }
 
                 if !isScopedSidebarView {
-                    Section("Hidden Items") {
-                        NavigationLink(value: IOSVaultRoute.combinedHidden) {
-                            countRow(title: "Archived", systemImage: "archivebox", count: store.archivedCount)
+                    Section {
+                        NavigationLink(value: IOSVaultRoute.hidden(.archived)) {
+                            countRow(title: Text("Archived", bundle: .vaultUI), systemImage: "archivebox", count: store.archivedCount)
                         }
-                        NavigationLink(value: IOSVaultRoute.combinedHidden) {
-                            countRow(title: "Trash", systemImage: "trash", count: store.trashedCount)
+                        NavigationLink(value: IOSVaultRoute.hidden(.trashed)) {
+                            countRow(title: Text("Trash", bundle: .vaultUI), systemImage: "trash", count: store.trashedCount)
                         }
                         .accessibilityIdentifier("hidden-trash-row")
+                    } header: {
+                        Text("Hidden Items", bundle: .vaultUI)
                     }
                 }
             }
@@ -169,35 +189,39 @@ struct IOSVaultTab: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Menu {
-                        Picker("Sort By", selection: $store.sortOrder) {
+                        Picker(selection: $store.sortOrder) {
                             ForEach(VaultSortOrder.allCases) { order in
-                                Text(order.displayTitleKey).tag(order)
+                                Text(order.titleKey, bundle: .vaultUI).tag(order)
                             }
+                        } label: {
+                            Text("Sort By", bundle: .vaultUI)
                         }
                         Divider()
                         Button { store.beginCreateFolder() } label: {
-                            Label("New Folder", systemImage: "folder.badge.plus")
+                            Label { Text("New Folder", bundle: .vaultUI) } icon: { Image(systemName: "folder.badge.plus") }
                         }
                         Button {
                             Task {
                                 if await store.sync(forceFullSync: true) != nil {
-                                    store.toastCoordinator.show(message: String(localized: "Vault synced", bundle: .main))
+                                    store.toastCoordinator.show(message: String(localized: "Vault synced", bundle: .vaultUI))
                                 }
                             }
-                        } label: { Label("Sync Vault", systemImage: "arrow.triangle.2.circlepath") }
+                        } label: {
+                            Label { Text("Sync Vault", bundle: .vaultUI) } icon: { Image(systemName: "arrow.triangle.2.circlepath") }
+                        }
                     } label: { Image(systemName: "ellipsis") }
-                    .accessibilityLabel("Vault Options")
+                    .accessibilityLabel(Text("Vault Options", bundle: .vaultUI))
                 }
 
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Menu {
-                        ForEach(Self.creatableTypes, id: \.self) { cipherType in
+                        ForEach(CipherType.allCases, id: \.self) { cipherType in
                             Button { onPresentEdit(makeCreatePresentation(type: cipherType)) } label: {
-                                Label(cipherType.localizationKey, systemImage: cipherType.symbolName)
+                                Label { cipherType.labelText } icon: { Image(systemName: cipherType.symbolName) }
                             }
                         }
                     } label: { Image(systemName: "plus") }
-                    .accessibilityLabel("New Item")
+                    .accessibilityLabel(Text("New Item", bundle: .vaultUI))
                     .accessibilityIdentifier("new-item-menu-button")
 
                     IOSSettingsGearButton(action: onOpenSettings)
@@ -209,6 +233,9 @@ struct IOSVaultTab: View {
         .sensoryFeedback(.selection, trigger: chipHapticTrigger)
         .onChange(of: store.folders.map(\.id)) { _, validFolderIDs in
             let validSet = Set(validFolderIDs)
+            if case .folder(let activeID) = folderFilter, !validSet.contains(activeID) {
+                folderFilter = .all
+            }
             navigationPath.removeAll { route in
                 if case .folder(let id) = route { return !validSet.contains(id) }
                 return false
@@ -243,12 +270,10 @@ struct IOSVaultTab: View {
                 onNewItemInFolder: { onPresentEdit(.create(type: .login, folderID: folderID)) }
             )
 
-        case .combinedHidden:
+        case .hidden(let scope):
             IOSHiddenItemsView(
                 store: store,
-                scope: .trashed,
-                includeArchivedSection: true,
-                detailReloadToken: detailReloadToken,
+                scope: scope,
                 onPresentEdit: onPresentEdit
             )
         }
@@ -258,12 +283,13 @@ struct IOSVaultTab: View {
         ItemDetailScreen(
             store: store,
             cipherID: cipherID,
-            reloadToken: detailReloadToken,
             dismissOnDelete: true,
             onEdit: { onPresentEdit(.edit($0, repromptPassword: $1)) },
             onCloned: { clonedID in
-                if store.favoritesOnly {
-                    store.resetFilters()
+                if onlyFavorites {
+                    onlyFavorites = false
+                    typeFilter = nil
+                    folderFilter = .all
                 }
                 navigationPath = [.item(clonedID)]
             }
@@ -272,42 +298,44 @@ struct IOSVaultTab: View {
 
     private var foldersSection: some View {
         Section {
-            if store.folderFilter != .all {
+            if folderFilter != .all {
                 Button {
-                    store.folderFilter = .all
+                    folderFilter = .all
                     onActivity()
-                } label: { Label("All Folders", systemImage: "folder") }
+                } label: {
+                    Label { Text("All Folders", bundle: .vaultUI) } icon: { Image(systemName: "folder") }
+                }
             }
 
             if store.folders.isEmpty {
-                Text("No folders yet").font(VaultTokens.Typography.subheadline).foregroundStyle(.secondary)
+                Text("No folders yet", bundle: .vaultUI).font(VaultTokens.Typography.subheadline).foregroundStyle(.secondary)
             }
 
             ForEach(store.folders) { folder in
                 NavigationLink(value: IOSVaultRoute.folder(folder.id)) {
-                    countRow(title: folder.name, systemImage: "folder", count: folder.itemCount)
+                    countRow(title: Text(verbatim: folder.name), systemImage: "folder", count: folder.itemCount)
                 }
                 .contextMenu {
                     Button { onPresentEdit(.create(type: .login, folderID: folder.id)) } label: {
-                        Label("New Item in Folder", systemImage: "plus")
+                        Label { Text("New Item in Folder", bundle: .vaultUI) } icon: { Image(systemName: "plus") }
                     }
                     Button { store.beginRenameFolder(folder) } label: {
-                        Label("Rename Folder", systemImage: "pencil")
+                        Label { Text("Rename Folder", bundle: .vaultUI) } icon: { Image(systemName: "pencil") }
                     }
                     Button(role: .destructive) { store.beginDeleteFolder(folder) } label: {
-                        Label("Delete Folder", systemImage: "trash")
+                        Label { Text("Delete Folder", bundle: .vaultUI) } icon: { Image(systemName: "trash") }
                     }
                 }
             }
 
             if store.unfiledCount > 0 {
-                let active = (store.folderFilter == .unfiled)
+                let active = (folderFilter == .unfiled)
                 Button {
-                    store.folderFilter = active ? .all : .unfiled
+                    folderFilter = active ? .all : .unfiled
                     onActivity()
                 } label: {
                     HStack {
-                        Label("Unfiled", systemImage: active ? "tray.fill" : "tray")
+                        Label { Text("Unfiled", bundle: .vaultUI) } icon: { Image(systemName: active ? "tray.fill" : "tray") }
                             .foregroundStyle(active ? Color.accentColor : .primary)
                         Spacer()
                         if active {
@@ -326,29 +354,21 @@ struct IOSVaultTab: View {
             }
         } header: {
             HStack {
-                Text("Folders")
+                Text("Folders", bundle: .vaultUI)
                 Spacer()
                 Button { store.beginCreateFolder() } label: {
                     Image(systemName: "plus")
                         .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: 28, alignment: .trailing)
                         .contentShape(Rectangle().inset(by: -8))
                 }
-                .accessibilityLabel("New Folder")
+                .accessibilityLabel(Text("New Folder", bundle: .vaultUI))
             }
         }
     }
 
-    private func countRow(title: LocalizedStringKey, systemImage: String, count: Int) -> some View {
+    private func countRow(title: Text, systemImage: String, count: Int) -> some View {
         HStack {
-            Label(title, systemImage: systemImage)
-            Spacer()
-            Text("\(count)").font(VaultTokens.Typography.footnote).foregroundStyle(.secondary)
-        }
-    }
-
-    private func countRow(title: String, systemImage: String, count: Int) -> some View {
-        HStack {
-            Label(title, systemImage: systemImage)
+            Label { title } icon: { Image(systemName: systemImage) }
             Spacer()
             Text("\(count)").font(VaultTokens.Typography.footnote).foregroundStyle(.secondary)
         }
@@ -356,28 +376,28 @@ struct IOSVaultTab: View {
 
     private var resolvedNavigationTitle: Text {
         if let forcedVerbatimTitle { return Text(verbatim: forcedVerbatimTitle) }
-        if let forcedTitleKey { return Text(forcedTitleKey) }
-        return Text("Vault")
+        if let forcedTitleKey { return Text(forcedTitleKey, bundle: .vaultUI) }
+        return Text("Vault", bundle: .vaultUI)
     }
 
     @ViewBuilder
     private var itemsSectionHeaderView: some View {
-        switch store.folderFilter {
+        switch effectiveQuery.folder {
         case .unfiled:
-            Text("Unfiled")
+            Text("Unfiled", bundle: .vaultUI)
         case .folder(let folderID):
             if let folderName = store.folderNamesByID[folderID] {
                 Text(verbatim: folderName)
             } else {
-                Text("Folder")
+                Text("Folder", bundle: .vaultUI)
             }
         case .all:
-            if store.favoritesOnly {
-                Text("Pinned")
-            } else if let typeFilter = store.typeFilter {
-                Text(typeFilter.pluralLocalizationKey)
+            if effectiveQuery.favoritesOnly {
+                Text("Pinned", bundle: .vaultUI)
+            } else if let activeType = effectiveQuery.type {
+                activeType.pluralLabelText
             } else {
-                Text("All Items")
+                Text("All Items", bundle: .vaultUI)
             }
         }
     }
@@ -392,7 +412,7 @@ struct IOSSettingsGearButton: View {
         Button(action: action) {
             Image(systemName: "gearshape")
         }
-        .accessibilityLabel("Settings")
+        .accessibilityLabel(Text("Settings", bundle: .vaultUI))
         .accessibilityIdentifier("settings-gear-button")
     }
 }
@@ -408,31 +428,31 @@ extension View {
             .swipeActions(edge: .leading, allowsFullSwipe: true) {
                 if item.type == .login {
                     Button(action: onCopyPassword) {
-                        Label("Copy Password", systemImage: "key.fill")
+                        Label { Text("Copy Password", bundle: .vaultUI) } icon: { Image(systemName: "key.fill") }
                     }
                     .tint(.blue)
                 }
             }
             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                 Button(role: .destructive, action: onTrash) {
-                    Label("Trash", systemImage: "trash")
+                    Label { Text("Trash", bundle: .vaultUI) } icon: { Image(systemName: "trash") }
                 }
                 Button(action: onArchive) {
-                    Label("Archive", systemImage: "archivebox")
+                    Label { Text("Archive", bundle: .vaultUI) } icon: { Image(systemName: "archivebox") }
                 }
                 .tint(.orange)
             }
             .contextMenu {
                 if item.type == .login {
                     Button(action: onCopyPassword) {
-                        Label("Copy Password", systemImage: "key.fill")
+                        Label { Text("Copy Password", bundle: .vaultUI) } icon: { Image(systemName: "key.fill") }
                     }
                 }
                 Button(role: .destructive, action: onTrash) {
-                    Label("Move to Trash", systemImage: "trash")
+                    Label { Text("Move to Trash", bundle: .vaultUI) } icon: { Image(systemName: "trash") }
                 }
                 Button(action: onArchive) {
-                    Label("Archive", systemImage: "archivebox")
+                    Label { Text("Archive", bundle: .vaultUI) } icon: { Image(systemName: "archivebox") }
                 }
             }
     }
@@ -442,10 +462,9 @@ struct IOSTypeFilterStrip: View {
     let store: VaultStore
     @Binding var typeFilter: CipherType?
     @Binding var onlyFavorites: Bool
+    var isFolderAll: Bool = true
     var onResetFolder: (() -> Void)? = nil
     let onChipChanged: () -> Void
-
-    private static let filterTypes: [CipherType] = [.login, .card, .identity, .secureNote, .sshKey]
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -455,7 +474,7 @@ struct IOSTypeFilterStrip: View {
                         title: "All",
                         count: store.activeCount(),
                         systemImage: "square.grid.2x2.fill",
-                        isSelected: typeFilter == nil && !onlyFavorites && store.folderFilter == .all
+                        isSelected: typeFilter == nil && !onlyFavorites && isFolderAll
                     ) {
                         typeFilter = nil
                         onlyFavorites = false
@@ -474,7 +493,7 @@ struct IOSTypeFilterStrip: View {
                         onChipChanged()
                     }
 
-                    ForEach(Self.filterTypes, id: \.self) { cipherType in
+                    ForEach(CipherType.allCases, id: \.self) { cipherType in
                         chip(
                             title: cipherType.pluralLocalizationKey,
                             count: store.activeCount(for: cipherType),
@@ -506,7 +525,7 @@ struct IOSTypeFilterStrip: View {
             Image(systemName: systemImage)
                 .font(.caption.weight(.semibold))
                 .accessibilityHidden(true)
-            Text(title).font(VaultTokens.Typography.footnote.weight(.semibold))
+            Text(title, bundle: .vaultUI).font(VaultTokens.Typography.footnote.weight(.semibold))
             if count > 0 {
                 Text("\(count)")
                     .font(VaultTokens.Typography.caption.weight(.semibold))
