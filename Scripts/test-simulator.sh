@@ -5,6 +5,7 @@ usage() {
   printf '%s\n' 'Usage: Scripts/test-simulator.sh [device-type-identifier] [runtime-identifier]' \
     'Runs the edit and Trash/Undo UI workflow on a new, disposable iOS simulator.' \
     'Set OPENVAULT_SIM_LANDSCAPE=1 and select an iPad device type for landscape.' \
+    'Set OPENVAULT_SIM_NARROW_WINDOW=1 and select an iPad device type for a native narrow window.' \
     'Set OPENVAULT_SIM_RESULT to a new .xcresult path to keep the result and screenshots.'
 }
 
@@ -49,7 +50,9 @@ device="$(xcrun simctl create "OpenVault UI ${scratch##*.}" "$device_type" "$run
 xcrun simctl boot "$device"
 xcrun simctl bootstatus "$device" -b
 
-TEST_RUNNER_OPENVAULT_SIM_LANDSCAPE="${OPENVAULT_SIM_LANDSCAPE:-0}" xcodebuild test \
+TEST_RUNNER_OPENVAULT_SIM_LANDSCAPE="${OPENVAULT_SIM_LANDSCAPE:-0}" \
+TEST_RUNNER_OPENVAULT_SIM_NARROW_WINDOW="${OPENVAULT_SIM_NARROW_WINDOW:-0}" \
+xcodebuild test \
   -project "$scratch/OpenVaultSimulator.xcodeproj" \
   -scheme VaultWorkflowUITests \
   -destination "platform=iOS Simulator,id=$device" \

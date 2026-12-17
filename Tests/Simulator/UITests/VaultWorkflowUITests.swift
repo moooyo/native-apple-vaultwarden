@@ -6,18 +6,21 @@ final class VaultWorkflowUITests: XCTestCase {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
-        let landscape = ProcessInfo.processInfo.environment["OPENVAULT_SIM_LANDSCAPE"] == "1"
+        let environment = ProcessInfo.processInfo.environment
+        let narrowWindow = environment["OPENVAULT_SIM_NARROW_WINDOW"] == "1"
+        let landscape = narrowWindow || environment["OPENVAULT_SIM_LANDSCAPE"] == "1"
         let timeout: TimeInterval = 10
         if landscape {
-            XCTAssertEqual(UIDevice.current.userInterfaceIdiom, .pad, "The landscape workflow requires an iPad.")
+            XCTAssertEqual(UIDevice.current.userInterfaceIdiom, .pad, "This workflow requires an iPad.")
         }
+        if narrowWindow { enableWindowedApps() }
         let row = app.descendants(matching: .any)["vault-item-simulator-note"].firstMatch
         let edit = app.buttons["Edit"].firstMatch
         let newItem = app.descendants(matching: .any)["new-item-menu-button"].firstMatch
         let title = "Simulator Note Revised"
 
         func capture(_ name: String) {
-            let screenshot = XCTAttachment(screenshot: app.screenshot())
+            let screenshot = XCTAttachment(screenshot: narrowWindow ? XCUIScreen.main.screenshot() : app.screenshot())
             screenshot.name = name
             screenshot.lifetime = .keepAlways
             add(screenshot)
@@ -25,7 +28,7 @@ final class VaultWorkflowUITests: XCTestCase {
 
         func launchAndUnlock() {
             app.launch()
-            if landscape {
+            if landscape && !narrowWindow {
                 XCUIDevice.shared.orientation = .landscapeLeft
                 let window = app.windows.firstMatch
                 let wide = NSPredicate { _, _ in window.frame.width > window.frame.height }
@@ -39,8 +42,13 @@ final class VaultWorkflowUITests: XCTestCase {
             app.buttons["Unlock"].tap()
             XCTAssertTrue(row.waitForExistence(timeout: timeout))
             XCTAssertFalse(app.alerts.firstMatch.exists)
-            if landscape { capture("Landscape vault after unlock") }
-            if UIDevice.current.userInterfaceIdiom == .pad {
+            if narrowWindow {
+                resizeWindowIfNeeded(app.windows.firstMatch)
+                capture("Native narrow vault window")
+            } else if landscape {
+                capture("Landscape vault after unlock")
+            }
+            if !narrowWindow && UIDevice.current.userInterfaceIdiom == .pad {
                 // Dismiss the overlay sidebar by tapping blank content below the fixture's rows.
                 app.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.8)).tap()
             }
@@ -59,7 +67,7 @@ final class VaultWorkflowUITests: XCTestCase {
         if landscape {
             XCTAssertTrue(name.isHittable)
             XCTAssertTrue(app.buttons["Save"].firstMatch.isHittable)
-            capture("Landscape item editor")
+            capture(narrowWindow ? "Native narrow item editor" : "Landscape item editor")
         }
         name.tap()
         name.typeText(" Revised")
@@ -80,10 +88,14 @@ final class VaultWorkflowUITests: XCTestCase {
         let undo = app.buttons["Undo"].firstMatch
         // The banner expires; take the snapshot and tap within the same presentation.
         XCTAssertTrue(undo.waitForExistence(timeout: 5))
-        XCTAssertFalse(row.exists)
-        XCTAssertTrue(newItem.isHittable)
-        XCTAssertTrue(undo.isHittable)
-        XCTAssertGreaterThanOrEqual(undo.frame.minY, newItem.frame.maxY)
+        // Windowed-mode accessibility queries can outlast the banner's four-second lifetime.
+        // In the narrow case, capture the layout and tap Undo without querying other controls first.
+        if !narrowWindow {
+            XCTAssertFalse(row.exists)
+            XCTAssertTrue(newItem.isHittable)
+            XCTAssertTrue(undo.isHittable)
+            XCTAssertGreaterThanOrEqual(undo.frame.minY, newItem.frame.maxY)
+        }
         capture("Undo banner and navigation controls")
         undo.tap()
 
@@ -94,5 +106,36 @@ final class VaultWorkflowUITests: XCTestCase {
         XCTAssertTrue(edit.waitForExistence(timeout: timeout), "The restored item should reopen in detail.")
         XCTAssertTrue(app.staticTexts[title].exists)
         XCTAssertFalse(app.alerts.firstMatch.exists)
+        if narrowWindow { XCTAssertLessThanOrEqual(app.windows.firstMatch.frame.width, Self.narrowWidthLimit) }
+    }
+
+    private static let narrowWidthLimit: CGFloat = 430
+
+    private func enableWindowedApps() {
+        XCUIDevice.shared.orientation = .landscapeLeft
+        let settings = XCUIApplication(bundleIdentifier: "com.apple.Preferences")
+        settings.launch()
+        let multitasking = settings.buttons["com.apple.settings.multitaskingAndGestures"]
+        if !multitasking.isHittable { settings.swipeUp() }
+        XCTAssertTrue(multitasking.isHittable, "Open Multitasking & Gestures on the disposable iPad.")
+        multitasking.tap()
+        let windowed = settings.buttons["com.apple.settings.multitaskingAndGestures.windowedApps"]
+        XCTAssertTrue(windowed.waitForExistence(timeout: 10), "Windowed Apps must be available on the selected iPad runtime.")
+        windowed.tap()
+    }
+
+    private func resizeWindowIfNeeded(_ window: XCUIElement) {
+        let initialFrame = window.frame
+        // A relaunched app can keep the window geometry the system assigned before termination.
+        if initialFrame.width > Self.narrowWidthLimit {
+            // Drag the native bottom-right resize handle, not a simulated SwiftUI size class.
+            let handle = window.coordinate(withNormalizedOffset: CGVector(dx: 0.988, dy: 0.984))
+            let destination = window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.94))
+            handle.press(forDuration: 0.2, thenDragTo: destination, withVelocity: .slow, thenHoldForDuration: 0.5)
+        }
+        let narrow = NSPredicate { _, _ in window.exists && window.frame.width <= Self.narrowWidthLimit }
+        let resized = XCTNSPredicateExpectation(predicate: narrow, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [resized], timeout: 10), .completed, "Expected a native window no wider than \(Self.narrowWidthLimit) pt; frame: \(window.frame).")
+        print("Native iPad window: \(window.frame.width) × \(window.frame.height) pt")
     }
 }

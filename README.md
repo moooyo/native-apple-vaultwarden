@@ -74,6 +74,14 @@ The script creates and deletes its own simulator. To choose another device or ru
 OPENVAULT_SIM_LANDSCAPE=1 ./Scripts/test-simulator.sh com.apple.CoreSimulator.SimDeviceType.iPad-Pro-13-inch-M5-12GB
 ```
 
+For a native narrow window, run this on an iPad simulator (verified on iPadOS 27.2):
+
+```sh
+OPENVAULT_SIM_NARROW_WINDOW=1 ./Scripts/test-simulator.sh com.apple.CoreSimulator.SimDeviceType.iPad-Pro-13-inch-M5-12GB
+```
+
+This mode enables Windowed Apps on the disposable simulator, rotates the display, and drags the system resize handle. It asserts the app window is at most 430 points wide and runs the same edit and Undo workflow. This checks a single native window, not two apps tiled side by side.
+
 To retain the test report and screenshots, set `OPENVAULT_SIM_RESULT` to a new `.xcresult` path before running.
 
 ### System AutoFill Acceptance
