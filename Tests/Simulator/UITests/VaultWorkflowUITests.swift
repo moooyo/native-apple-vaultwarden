@@ -21,10 +21,18 @@ final class VaultWorkflowUITests: XCTestCase {
             app.buttons["Unlock"].tap()
             XCTAssertTrue(row.waitForExistence(timeout: timeout))
             XCTAssertFalse(app.alerts.firstMatch.exists)
+            if UIDevice.current.userInterfaceIdiom == .pad {
+                // Dismiss the overlay sidebar by tapping blank content below the fixture's rows.
+                app.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.8)).tap()
+            }
+        }
+
+        func openRow() {
+            row.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         }
 
         launchAndUnlock()
-        row.tap()
+        openRow()
         XCTAssertTrue(edit.waitForExistence(timeout: timeout))
         edit.tap()
         let name = app.textFields["Item name"].firstMatch
@@ -38,7 +46,7 @@ final class VaultWorkflowUITests: XCTestCase {
 
         app.terminate()
         launchAndUnlock()
-        row.tap()
+        openRow()
         XCTAssertTrue(app.staticTexts[title].waitForExistence(timeout: timeout))
         let more = app.buttons["item-detail-more-menu"].firstMatch
         XCTAssertTrue(more.waitForExistence(timeout: timeout))
@@ -59,7 +67,7 @@ final class VaultWorkflowUITests: XCTestCase {
         undo.tap()
 
         XCTAssertTrue(row.waitForExistence(timeout: timeout))
-        row.tap()
+        openRow()
         XCTAssertTrue(app.staticTexts[title].waitForExistence(timeout: timeout))
         XCTAssertTrue(edit.exists)
         XCTAssertFalse(app.alerts.firstMatch.exists)
