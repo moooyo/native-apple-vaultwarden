@@ -56,8 +56,8 @@ public enum VaultCoreError: Error, LocalizedError, Sendable, Equatable {
             case .offline: return .offline
             case .cancelled: return .cancelled
             case .unauthorized, .accessTokenUnavailable: return .reauthenticationRequired
-            case .twoFactorRequired(let providers, let details, let webAuthn):
-                return .twoFactorRequired(TwoFactorChallenge(providers: providers, details: details, webAuthnChallenge: webAuthn))
+            case .twoFactorRequired(let providers, let webAuthn):
+                return .twoFactorRequired(TwoFactorChallenge(providers: providers, webAuthnChallenge: webAuthn))
             case .invalidServerURL, .insecureScheme, .invalidPathComponent:
                 return .invalidInput(net.localizedDescription)
             case .httpStatus(let code, let message, _):
@@ -76,16 +76,13 @@ public enum VaultCoreError: Error, LocalizedError, Sendable, Equatable {
 
 public struct TwoFactorChallenge: Sendable, Equatable {
     public let providers: [TwoFactorProvider]
-    public let details: [String: String]
     public let webAuthnChallenge: WebAuthnTwoFactorChallenge?
 
     public init(
         providers: [TwoFactorProvider],
-        details: [String: String] = [:],
         webAuthnChallenge: WebAuthnTwoFactorChallenge? = nil
     ) {
         self.providers = providers
-        self.details = details
         self.webAuthnChallenge = webAuthnChallenge
     }
 }

@@ -7,7 +7,7 @@ import VaultBase
 /// Uses `PRAGMA journal_mode = DELETE` + `PRAGMA synchronous = FULL` and explicit `closeConnection()`
 /// on lock and iOS background entry to prevent `0xdead10cc`.
 public actor VaultDatabase {
-    public static let databaseFileName = "openvault-v10.sqlite3"
+    public static let databaseFileName = "openvault.sqlite3"
     public static let maxGeneratorHistoryCount = 100
     public static let maxRecentUseCount = 500
 
@@ -65,7 +65,7 @@ public actor VaultDatabase {
         let queue: DatabaseQueue
         do {
             queue = try DatabaseQueue(path: databaseURL.path, configuration: config)
-            try Self.migrator.migrate(queue)
+            try Self.ensureSchema(in: queue)
             try queue.writeWithoutTransaction { db in
                 try db.execute(sql: "PRAGMA journal_mode = DELETE")
             }
@@ -78,9 +78,8 @@ public actor VaultDatabase {
         return queue
     }
 
-    private static var migrator: DatabaseMigrator {
-        var migrator = DatabaseMigrator()
-        migrator.registerMigration("v10_three_table_schema") { db in
+    private static func ensureSchema(in queue: DatabaseQueue) throws {
+        try queue.write { db in
             try db.create(table: "kv", ifNotExists: true) { t in
                 t.column("key", .text).primaryKey()
                 t.column("value", .blob).notNull()
@@ -101,7 +100,6 @@ public actor VaultDatabase {
                 t.column("enc_name", .text).notNull()
             }
         }
-        return migrator
     }
 
     private static func hardenDatabaseFile(at url: URL) {

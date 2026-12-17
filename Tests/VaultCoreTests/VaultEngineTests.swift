@@ -42,7 +42,7 @@ struct VaultEngineTests {
     }
 
     private func makeEngine(host: String) throws -> (URL, VaultEngine, SymmetricCryptoKey, String) {
-        let dir = try TempTestDirectory.make(prefix: "ov10-engine")
+        let dir = try TempTestDirectory.make(prefix: "ov-engine")
         let db = VaultDatabase(directoryURL: dir)
         let kc = KeychainStore(
             configuration: .dataProtection(accessGroup: "test.shared", service: "test"),

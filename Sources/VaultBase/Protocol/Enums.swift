@@ -43,12 +43,6 @@ public enum TwoFactorProvider: Int, Codable, Sendable, Equatable, Hashable, Case
     case webAuthn = 7
 }
 
-/// File upload transport selected by the server for attachments and file Sends.
-public enum FileUploadType: Int, Codable, Sendable, Equatable, Hashable, CaseIterable {
-    case direct = 0
-    case azure = 1
-}
-
 /// Vault auto-lock trigger policy.
 public enum AutoLockPolicy: Equatable, Hashable, Sendable, Codable {
     case immediately

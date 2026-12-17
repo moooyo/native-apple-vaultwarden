@@ -32,7 +32,7 @@ struct VaultUIScreenTests {
     @Test("All SharedUI screens instantiate cleanly with VaultEngine & Store-First VaultStore")
     func sharedScreensInstantiate() throws {
         let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ov10-ui-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("ov-ui-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
 
@@ -69,7 +69,7 @@ struct VaultUIScreenTests {
     @Test("ItemEditViewModel dirty detection, LoginViewModel secret clearing, and hiddenSubtitle work cleanly")
     func editDirtyDetectionAndHiddenSubtitle() throws {
         let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ov10-ui-fmt-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("ov-ui-fmt-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
 

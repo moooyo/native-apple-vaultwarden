@@ -52,7 +52,7 @@ struct WebAuthn2FAAndCOSEType7Tests {
                 device: VaultEngine.Configuration().device
             )
             Issue.record("Expected NetworkingError.twoFactorRequired")
-        } catch let NetworkingError.twoFactorRequired(providers, _, webAuthnChallenge) {
+        } catch let NetworkingError.twoFactorRequired(providers, webAuthnChallenge) {
             #expect(providers == [.webAuthn, .authenticator])
             let parsed = try #require(webAuthnChallenge)
             #expect(parsed.challenge == challengeBytes)
