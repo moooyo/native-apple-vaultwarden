@@ -22,26 +22,20 @@ struct MacVaultListColumnView: View {
         .listStyle(.inset)
         .overlay { listEmptyOverlay(displayedCount: displayed.count) }
         .navigationTitle(listColumnTitle)
+        .navigationSubtitle(Text("\(displayed.count) items", bundle: .vaultUI))
         .toolbar {
             if appState.sidebarSelection == .trash {
-                ToolbarItemGroup(placement: .primaryAction) {
-                    Text("\(displayed.count) items", bundle: .vaultUI)
-                        .font(VaultTokens.Typography.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 4)
-
+                ToolbarItem(placement: .primaryAction) {
                     Button(role: .destructive) {
                         store.activeDialog = .emptyTrash(count: store.trashedCount)
                     } label: {
                         Text("Empty Trash…", bundle: .vaultUI)
-                            .foregroundStyle(displayed.isEmpty ? Color.secondary : VaultTokens.Colors.weak)
                     }
-                    .tint(VaultTokens.Colors.weak)
                     .disabled(displayed.isEmpty)
                     .help(Text("Empty Trash", bundle: .vaultUI))
                 }
             } else {
-                ToolbarItemGroup(placement: .primaryAction) {
+                ToolbarItem(placement: .primaryAction) {
                     Menu {
                         Picker(selection: $store.sortOrder) {
                             ForEach(VaultSortOrder.allCases) { order in
@@ -54,7 +48,9 @@ struct MacVaultListColumnView: View {
                         Label { Text("Sort", bundle: .vaultUI) } icon: { Image(systemName: "arrow.up.arrow.down") }
                     }
                     .help(Text("Sort Items", bundle: .vaultUI))
-
+                }
+                ToolbarSpacer(.fixed, placement: .primaryAction)
+                ToolbarItem(placement: .primaryAction) {
                     Button { appState.beginCreatingNewItem() } label: {
                         Label { Text("New Item", bundle: .vaultUI) } icon: { Image(systemName: "plus") }
                     }
@@ -267,8 +263,9 @@ private struct MacBulkSelectionDetailView: View {
     var body: some View {
         VStack(spacing: VaultTokens.Spacing.lg) {
             Image(systemName: "checklist")
-                .font(.system(size: 40))
-                .foregroundStyle(Color.accentColor)
+                .font(.largeTitle)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
 
             VStack(spacing: VaultTokens.Spacing.xs) {
                 Text("\(selectedIDs.count) Items Selected", bundle: .vaultUI).font(VaultTokens.Typography.title)
@@ -329,8 +326,7 @@ private struct MacBulkSelectionDetailView: View {
                     }
 
                     Button { store.clearSelection() } label: { Text("Clear Selection", bundle: .vaultUI) }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(.secondary)
+                        .buttonStyle(.borderless)
                         .padding(.top, VaultTokens.Spacing.xs)
                 }
             }

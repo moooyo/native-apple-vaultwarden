@@ -213,7 +213,7 @@ struct IOSVaultTab: View {
                     .accessibilityLabel(Text("Vault Options", bundle: .vaultUI))
                 }
 
-                ToolbarItemGroup(placement: .topBarTrailing) {
+                ToolbarItem(placement: .topBarTrailing) {
                     Menu {
                         ForEach(CipherType.allCases, id: \.self) { cipherType in
                             Button { onPresentEdit(makeCreatePresentation(type: cipherType)) } label: {
@@ -223,7 +223,11 @@ struct IOSVaultTab: View {
                     } label: { Image(systemName: "plus") }
                     .accessibilityLabel(Text("New Item", bundle: .vaultUI))
                     .accessibilityIdentifier("new-item-menu-button")
+                }
 
+                ToolbarSpacer(.fixed, placement: .topBarTrailing)
+
+                ToolbarItem(placement: .topBarTrailing) {
                     IOSSettingsGearButton(action: onOpenSettings)
                 }
             }
@@ -467,53 +471,49 @@ struct IOSTypeFilterStrip: View {
     let onChipChanged: () -> Void
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            GlassEffectContainer(spacing: VaultTokens.Spacing.sm) {
-                HStack(spacing: VaultTokens.Spacing.sm) {
+        ScrollView(.horizontal) {
+            HStack(spacing: VaultTokens.Spacing.sm) {
+                chip(
+                    title: "All",
+                    count: store.activeCount(),
+                    systemImage: "square.grid.2x2",
+                    isSelected: typeFilter == nil && !onlyFavorites && isFolderAll
+                ) {
+                    typeFilter = nil
+                    onlyFavorites = false
+                    onResetFolder?()
+                    onChipChanged()
+                }
+
+                chip(
+                    title: "Pinned",
+                    count: store.activeCount(favoritesOnly: true),
+                    systemImage: "star",
+                    isSelected: onlyFavorites
+                ) {
+                    typeFilter = nil
+                    onlyFavorites.toggle()
+                    onChipChanged()
+                }
+
+                ForEach(CipherType.allCases, id: \.self) { cipherType in
                     chip(
-                        title: "All",
-                        count: store.activeCount(),
-                        systemImage: "square.grid.2x2.fill",
-                        isSelected: typeFilter == nil && !onlyFavorites && isFolderAll
+                        title: cipherType.pluralLocalizationKey,
+                        count: store.activeCount(for: cipherType),
+                        systemImage: cipherType.symbolName,
+                        isSelected: typeFilter == cipherType
                     ) {
-                        typeFilter = nil
+                        typeFilter = (typeFilter == cipherType) ? nil : cipherType
                         onlyFavorites = false
-                        onResetFolder?()
                         onChipChanged()
-                    }
-
-                    chip(
-                        title: "Pinned",
-                        count: store.activeCount(favoritesOnly: true),
-                        systemImage: "star.fill",
-                        isSelected: onlyFavorites
-                    ) {
-                        typeFilter = nil
-                        onlyFavorites.toggle()
-                        onChipChanged()
-                    }
-
-                    ForEach(CipherType.allCases, id: \.self) { cipherType in
-                        chip(
-                            title: cipherType.pluralLocalizationKey,
-                            count: store.activeCount(for: cipherType),
-                            systemImage: cipherType.symbolName,
-                            isSelected: typeFilter == cipherType
-                        ) {
-                            typeFilter = (typeFilter == cipherType) ? nil : cipherType
-                            onlyFavorites = false
-                            onChipChanged()
-                        }
                     }
                 }
-                .padding(.horizontal, VaultTokens.Spacing.lg)
-                .padding(.vertical, 2)
             }
+            .padding(.horizontal, VaultTokens.Spacing.lg)
         }
-        .scrollEdgeEffectStyle(.soft, for: .horizontal)
+        .scrollIndicators(.hidden)
     }
 
-    @ViewBuilder
     private func chip(
         title: LocalizedStringKey,
         count: Int,
@@ -521,30 +521,25 @@ struct IOSTypeFilterStrip: View {
         isSelected: Bool,
         action: @escaping () -> Void
     ) -> some View {
-        let label = HStack(spacing: 5) {
-            Image(systemName: systemImage)
-                .font(.caption.weight(.semibold))
-                .accessibilityHidden(true)
-            Text(title, bundle: .vaultUI).font(VaultTokens.Typography.footnote.weight(.semibold))
-            if count > 0 {
-                Text("\(count)")
-                    .font(VaultTokens.Typography.caption.weight(.semibold))
-                    .monospacedDigit()
-                    .opacity(isSelected ? 0.85 : 0.65)
+        Button(action: action) {
+            HStack(spacing: VaultTokens.Spacing.xs) {
+                Image(systemName: isSelected ? "checkmark" : systemImage)
+                    .font(.caption.weight(.semibold))
+                    .accessibilityHidden(true)
+                Text(title, bundle: .vaultUI).font(VaultTokens.Typography.footnote.weight(.semibold))
+                if count > 0 {
+                    Text("\(count)")
+                        .font(VaultTokens.Typography.caption.weight(.semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
             }
+            .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
+            .contentShape(Rectangle())
         }
-
-        if isSelected {
-            Button(action: action) { label }
-                .buttonStyle(.glassProminent)
-                .buttonBorderShape(.capsule)
-                .controlSize(.small)
-                .accessibilityAddTraits(.isSelected)
-        } else {
-            Button(action: action) { label }
-                .buttonStyle(.glass)
-                .buttonBorderShape(.capsule)
-                .controlSize(.small)
-        }
+        .buttonStyle(.bordered)
+        .buttonBorderShape(.capsule)
+        .tint(isSelected ? .accentColor : .secondary)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }

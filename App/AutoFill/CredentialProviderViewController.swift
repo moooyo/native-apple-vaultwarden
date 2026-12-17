@@ -116,7 +116,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
             return
         }
 
-        presentLoading(domain: identity.relyingPartyIdentifier, kind: .passkey)
+        presentUnlocking(domain: identity.relyingPartyIdentifier)
         runTask { [weak self] in
             guard let self else { return }
             do {
@@ -193,7 +193,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         activeDomains = domains
         activePasskeyParams = passkeyParams
         let label = domains.first.flatMap { DomainNormalizer.normalizeURI($0)?.host ?? $0 } ?? ""
-        presentLoading(domain: label, kind: kind)
+        presentLoadingPicker(domain: label, kind: kind)
 
         pickerModel.onCancel = { [weak self] in self?.cancel(code: .userCanceled) }
         pickerModel.onRetryUnlock = { [weak self] in
@@ -294,7 +294,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         let initialUser = savePasswordRequest.credential.user
         let password = savePasswordRequest.credential.password
 
-        presentLoading(domain: host, kind: .password)
+        presentUnlocking(domain: host)
         runTask { [weak self] in
             guard let self else { return }
             do {
@@ -430,7 +430,28 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         return activeEngine
     }
 
-    private func presentLoading(domain: String, kind: CredentialKind) {
+    private func presentUnlocking(domain: String) {
+        embedRootView(
+            NavigationStack {
+                ProgressView { Text("Unlocking OpenVault…", bundle: .vaultUI) }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .navigationTitle(domain)
+                    #if os(iOS)
+                    .navigationBarTitleDisplayMode(.inline)
+                    #endif
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button(role: .cancel) { [weak self] in self?.cancel(code: .userCanceled) }
+                        }
+                    }
+            }
+            #if os(macOS)
+            .frame(minWidth: 380, minHeight: 420)
+            #endif
+        )
+    }
+
+    private func presentLoadingPicker(domain: String, kind: CredentialKind) {
         pickerModel.domainLabel = domain
         pickerModel.kind = kind
         pickerModel.candidates = []

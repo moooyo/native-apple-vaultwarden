@@ -29,6 +29,7 @@ public enum OTPRingMath: Sendable {
 /// Compact circular OTP countdown ring that turns orange at `<= 5s`.
 public struct OTPRingCountdown: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ScaledMetric(relativeTo: .caption) private var scaleFactor: CGFloat = 1
     @State private var lastFraction: Double?
 
     private let secondsRemaining: TimeInterval
@@ -52,14 +53,18 @@ public struct OTPRingCountdown: View {
         let wholeSeconds = max(0, Int(ceil(effective)))
         let ringColor: Color = expiring ? VaultTokens.Colors.expiring : .accentColor
         let isResetting = lastFraction.map { fraction > $0 + 0.1 } ?? false
+        let resolvedSize = max(size, size * min(scaleFactor, 1.35))
+        let lineWidth = max(2.2, resolvedSize * 0.085)
 
         ZStack {
             Circle()
-                .stroke(VaultTokens.Colors.subtleFill, lineWidth: 2.5)
+                .inset(by: lineWidth / 2)
+                .stroke(VaultTokens.Colors.subtleFill, lineWidth: lineWidth)
 
             Circle()
+                .inset(by: lineWidth / 2)
                 .trim(from: 0, to: fraction)
-                .stroke(ringColor, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                .stroke(ringColor, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
                 .rotationEffect(.degrees(-90))
                 .animation(
                     isResetting ? nil : VaultMotion.countdownStep(reduceMotion: reduceMotion),
@@ -67,12 +72,12 @@ public struct OTPRingCountdown: View {
                 )
 
             Text("\(wholeSeconds)")
-                .font(.system(size: size * 0.36, weight: .semibold, design: .rounded))
+                .font(.system(size: max(10, resolvedSize * 0.36), weight: .semibold, design: .rounded))
                 .monospacedDigit()
                 .foregroundStyle(expiring ? VaultTokens.Colors.expiring : .secondary)
                 .contentTransition(reduceMotion ? .identity : .numericText(countsDown: true))
         }
-        .frame(width: size, height: size)
+        .frame(width: resolvedSize, height: resolvedSize)
         .onChange(of: fraction, initial: true) { _, newValue in
             lastFraction = newValue
         }
@@ -84,6 +89,8 @@ public struct OTPRingCountdown: View {
 
 /// Shared live-updating TOTP code + countdown display used across Detail, Codes, and Menu Bar.
 public struct TOTPLiveCodeDisplay: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     public let code: String
     public let remainingSeconds: TimeInterval
     public let period: TimeInterval
@@ -114,7 +121,9 @@ public struct TOTPLiveCodeDisplay: View {
                 .font(font)
                 .monospacedDigit()
                 .foregroundStyle(expiring ? VaultTokens.Colors.expiring : .primary)
+                .contentTransition(reduceMotion ? .identity : .numericText())
                 .environment(\.layoutDirection, .leftToRight)
+                .privacySensitive()
 
             if showsRing {
                 OTPRingCountdown(

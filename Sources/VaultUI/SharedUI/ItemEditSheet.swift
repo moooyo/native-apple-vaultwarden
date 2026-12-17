@@ -35,7 +35,7 @@ public struct ItemEditSheet: View {
         NavigationStack {
             Form {
                 if let error = viewModel.errorMessage {
-                    Section { ErrorBannerView(message: error) }
+                    Section { ErrorBannerView(message: error, isInline: true) }
                 }
 
                 Section {
@@ -82,13 +82,23 @@ public struct ItemEditSheet: View {
             #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button {
+                    Button(role: .cancel) {
                         if viewModel.hasUnsavedChanges { isConfirmingDiscard = true } else { onCancel() }
-                    } label: { Text("Cancel", bundle: .module) }
+                    }
+                    .confirmationDialog(Text("Discard Changes?", bundle: .module), isPresented: $isConfirmingDiscard, titleVisibility: .visible) {
+                        Button(role: .destructive, action: onCancel) { Text("Discard Changes", bundle: .module) }
+                        Button(role: .cancel) {} label: { Text("Keep Editing", bundle: .module) }
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button { Task { await performSave() } } label: {
-                        if viewModel.isSaving { ProgressView().controlSize(.small) } else { Text("Save", bundle: .module) }
+                    Button(role: .confirm) { Task { await performSave() } } label: {
+                        if viewModel.isSaving {
+                            ProgressView()
+                                .controlSize(.small)
+                                .accessibilityLabel(Text("Saving…", bundle: .module))
+                        } else {
+                            Text("Save", bundle: .module)
+                        }
                     }
                     .disabled(viewModel.validationError != nil || viewModel.isSaving)
                 }
@@ -96,10 +106,6 @@ public struct ItemEditSheet: View {
             .interactiveDismissDisabled(viewModel.hasUnsavedChanges)
             .sensoryFeedback(.success, trigger: saveSuccessTrigger)
             .sensoryFeedback(.error, trigger: saveErrorTrigger)
-            .confirmationDialog(Text("Discard Changes?", bundle: .module), isPresented: $isConfirmingDiscard, titleVisibility: .visible) {
-                Button(role: .destructive, action: onCancel) { Text("Discard Changes", bundle: .module) }
-                Button(role: .cancel) {} label: { Text("Keep Editing", bundle: .module) }
-            }
             .fileImporter(isPresented: $isImportingQRImage, allowedContentTypes: [.image]) { result in
                 qrScanErrorMessage = nil
                 if case .success(let url) = result {
@@ -132,7 +138,10 @@ public struct ItemEditSheet: View {
             #endif
         }
         #if os(macOS)
-        .frame(minWidth: 520, idealWidth: 560, minHeight: 540, idealHeight: 680)
+        .frame(minWidth: 520, idealWidth: 560, minHeight: 560, idealHeight: 680)
+        .macScreenCaptureProtected()
+        #else
+        .presentationSizing(.form)
         #endif
     }
 
@@ -164,21 +173,27 @@ public struct ItemEditSheet: View {
             #endif
 
             HStack {
-                if showLoginPassword {
-                    TextField(text: password, prompt: Text("Password", bundle: .module)) { Text("Password", bundle: .module) }
-                        .font(VaultTokens.Typography.monospacedSecret)
-                } else {
-                    SecureField(text: password, prompt: Text("Password", bundle: .module)) { Text("Password", bundle: .module) }
+                Group {
+                    if showLoginPassword {
+                        TextField(text: password, prompt: Text("Password", bundle: .module)) { Text("Password", bundle: .module) }
+                            .font(VaultTokens.Typography.monospacedSecret)
+                    } else {
+                        SecureField(text: password, prompt: Text("Password", bundle: .module)) { Text("Password", bundle: .module) }
+                    }
                 }
-                Button { showLoginPassword.toggle() } label: {
-                    Image(systemName: showLoginPassword ? "eye.slash" : "eye").foregroundStyle(.secondary)
+                .privacySensitive()
+                .autocorrectionDisabled()
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                #endif
+
+                editorIconButton(
+                    Text(showLoginPassword ? "Hide password" : "Show password", bundle: .module),
+                    systemImage: showLoginPassword ? "eye.slash" : "eye"
+                ) { showLoginPassword.toggle() }
+                editorIconButton(Text("Generate Password", bundle: .module), systemImage: "wand.and.stars") {
+                    _ = viewModel.generateLoginPassword()
                 }
-                .buttonStyle(.plain)
-                Button { _ = viewModel.generateLoginPassword() } label: {
-                    Image(systemName: "wand.and.stars").foregroundStyle(Color.accentColor)
-                }
-                .buttonStyle(.plain)
-                .help(Text("Generate Password", bundle: .module))
             }
 
             HStack {
@@ -186,6 +201,7 @@ public struct ItemEditSheet: View {
                     Text("Authenticator Key", bundle: .module)
                 }
                 .font(VaultTokens.Typography.monospacedSecret)
+                .privacySensitive()
                 .autocorrectionDisabled()
                 #if os(iOS)
                 .textInputAutocapitalization(.never)
@@ -203,11 +219,18 @@ public struct ItemEditSheet: View {
                     Button { pasteQRFromClipboard() } label: {
                         Label { Text("Paste QR from Clipboard", bundle: .module) } icon: { Image(systemName: "doc.on.clipboard") }
                     }
-                } label: { Image(systemName: "qrcode") }
+                } label: {
+                    Label { Text("Import QR Code", bundle: .module) } icon: { Image(systemName: "qrcode") }
+                        .labelStyle(.iconOnly)
+                        #if os(iOS)
+                        .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
+                        .contentShape(Rectangle())
+                        #endif
+                }
             }
 
             if let qrErr = qrScanErrorMessage {
-                Text(qrErr).font(VaultTokens.Typography.caption).foregroundStyle(.red)
+                ErrorBannerView(message: qrErr, isInline: true)
             }
         } header: { Text("Login", bundle: .module) }
     }
@@ -226,10 +249,9 @@ public struct ItemEditSheet: View {
                         .textInputAutocapitalization(.never)
                         .keyboardType(.URL)
                         #endif
-                        Button(role: .destructive) { viewModel.removeURI(id: uri.id) } label: {
-                            Image(systemName: "minus.circle.fill").foregroundStyle(.red)
+                        editorIconButton(Text("Remove Website", bundle: .module), systemImage: "minus.circle", role: .destructive) {
+                            viewModel.removeURI(id: uri.id)
                         }
-                        .buttonStyle(.plain)
                     }
                     Picker(selection: $uri.match) {
                         Text("Default", bundle: .module).tag(UriMatchType?.none)
@@ -248,19 +270,32 @@ public struct ItemEditSheet: View {
         return Section {
             TextField(text: b(\.cardholderName)) { Text("Cardholder Name", bundle: .module) }
             TextField(text: b(\.brand)) { Text("Brand", bundle: .module) }
-            TextField(text: b(\.number)) { Text("Number", bundle: .module) }.font(VaultTokens.Typography.monospacedSecret)
-            TextField(text: b(\.expMonth), prompt: Text("MM", bundle: .module)) { Text("Expiration Month", bundle: .module) }
-            TextField(text: b(\.expYear), prompt: Text("YYYY", bundle: .module)) { Text("Expiration Year", bundle: .module) }
+            Group {
+                TextField(text: b(\.number)) { Text("Number", bundle: .module) }
+                    .font(VaultTokens.Typography.monospacedSecret)
+                    .privacySensitive()
+                TextField(text: b(\.expMonth), prompt: Text("MM", bundle: .module)) { Text("Expiration Month", bundle: .module) }
+                TextField(text: b(\.expYear), prompt: Text("YYYY", bundle: .module)) { Text("Expiration Year", bundle: .module) }
+            }
+            #if os(iOS)
+            .keyboardType(.numberPad)
+            #endif
             HStack {
-                if showCardCode {
-                    TextField(text: b(\.code)) { Text("Security Code", bundle: .module) }
-                } else {
-                    SecureField(text: b(\.code)) { Text("Security Code", bundle: .module) }
+                Group {
+                    if showCardCode {
+                        TextField(text: b(\.code)) { Text("Security Code", bundle: .module) }
+                    } else {
+                        SecureField(text: b(\.code)) { Text("Security Code", bundle: .module) }
+                    }
                 }
-                Button { showCardCode.toggle() } label: {
-                    Image(systemName: showCardCode ? "eye.slash" : "eye").foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
+                .privacySensitive()
+                #if os(iOS)
+                .keyboardType(.numberPad)
+                #endif
+                editorIconButton(
+                    Text(showCardCode ? "Hide security code" : "Show security code", bundle: .module),
+                    systemImage: showCardCode ? "eye.slash" : "eye"
+                ) { showCardCode.toggle() }
             }
         } header: { Text("Card", bundle: .module) }
     }
@@ -276,7 +311,15 @@ public struct ItemEditSheet: View {
                 TextField(text: b(\.username)) { Text("Username", bundle: .module) }
                 TextField(text: b(\.company)) { Text("Company", bundle: .module) }
                 TextField(text: b(\.email)) { Text("Email", bundle: .module) }
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    .keyboardType(.emailAddress)
+                    #endif
                 TextField(text: b(\.phone)) { Text("Phone", bundle: .module) }
+                    #if os(iOS)
+                    .keyboardType(.phonePad)
+                    #endif
             } header: { Text("Identity", bundle: .module) }
 
             Section {
@@ -299,7 +342,14 @@ public struct ItemEditSheet: View {
         return Section {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Private Key", bundle: .module).font(VaultTokens.Typography.caption).foregroundStyle(.secondary)
-                TextEditor(text: b(\.privateKey)).font(VaultTokens.Typography.monospacedSecret).frame(minHeight: 96)
+                TextEditor(text: b(\.privateKey))
+                    .font(VaultTokens.Typography.monospacedSecret)
+                    .frame(minHeight: 96)
+                    .privacySensitive()
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
             }
             TextField(text: b(\.publicKey), prompt: Text("ssh-ed25519 AAAA...", bundle: .module)) {
                 Text("Public Key", bundle: .module)
@@ -327,12 +377,11 @@ public struct ItemEditSheet: View {
                             Text("Text", bundle: .module).tag(FieldType.text)
                             Text("Hidden", bundle: .module).tag(FieldType.hidden)
                             Text("Boolean", bundle: .module).tag(FieldType.boolean)
-                        } label: { EmptyView() }
+                        } label: { Text("Field Type", bundle: .module) }
                         .labelsHidden()
-                        Button(role: .destructive) { viewModel.removeCustomField(id: field.id) } label: {
-                            Image(systemName: "minus.circle.fill").foregroundStyle(.red)
+                        editorIconButton(Text("Remove Custom Field", bundle: .module), systemImage: "minus.circle", role: .destructive) {
+                            viewModel.removeCustomField(id: field.id)
                         }
-                        .buttonStyle(.plain)
                     }
                     if field.type == .hidden {
                         SecureField(text: $field.value, prompt: Text("Value", bundle: .module)) { Text("Value", bundle: .module) }
@@ -352,6 +401,19 @@ public struct ItemEditSheet: View {
                 Label { Text("Add Custom Field", bundle: .module) } icon: { Image(systemName: "plus.circle") }
             }
         } header: { Text("Custom Fields", bundle: .module) }
+    }
+
+    private func editorIconButton(_ title: Text, systemImage: String, role: ButtonRole? = nil, action: @escaping () -> Void) -> some View {
+        Button(role: role, action: action) {
+            Label { title } icon: { Image(systemName: systemImage) }
+                .labelStyle(.iconOnly)
+                #if os(iOS)
+                .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
+                .contentShape(Rectangle())
+                #endif
+        }
+        .buttonStyle(.borderless)
+        .help(title)
     }
 
     private func pasteQRFromClipboard() {

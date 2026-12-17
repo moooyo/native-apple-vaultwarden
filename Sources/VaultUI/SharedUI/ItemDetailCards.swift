@@ -47,7 +47,7 @@ struct DividedDetailCard: View {
 @MainActor
 struct DetailRowActions {
     let isRevealed: (DetailSecretFieldKind) -> Bool
-    let copy: (_ value: String, _ label: String, _ isSensitive: Bool) -> Void
+    let copy: (_ value: String, _ label: String, _ isSensitive: Bool, _ showToast: Bool) -> Void
     let toggleReveal: (DetailSecretFieldKind) -> Void
     let beginHoverReveal: (DetailSecretFieldKind) -> Void
     let endHoverReveal: (DetailSecretFieldKind) -> Void
@@ -59,7 +59,7 @@ struct DetailRowActions {
             isSecret: true,
             isRevealed: isRevealed(field),
             monospaced: true,
-            onCopy: { copy(value, copyLabel, true) },
+            onCopy: { copy(value, copyLabel, true, false) },
             onToggleReveal: { toggleReveal(field) },
             onBeginHoverReveal: { beginHoverReveal(field) },
             onEndHoverReveal: { endHoverReveal(field) }
@@ -71,7 +71,7 @@ struct DetailRowActions {
             label: label,
             value: value,
             monospaced: monospaced,
-            onCopy: { copy(value, copyLabel, false) }
+            onCopy: { copy(value, copyLabel, false, false) }
         )
     }
 }
@@ -81,6 +81,7 @@ struct DetailRowActions {
 struct LoginDetailCards: View {
     @Environment(\.openURL) private var openURL
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHoveringTOTP = false
 
     let login: PlaintextLogin
     let cipher: PlaintextCipher
@@ -90,6 +91,14 @@ struct LoginDetailCards: View {
     @Binding var passkeyPendingDeletion: PlaintextPasskey?
     @Binding var totpCopied: Bool
     @Binding var totpCopyTrigger: Int
+
+    private var iconTarget: CGFloat {
+        #if os(macOS)
+        28
+        #else
+        VaultTokens.Spacing.minTouchTarget
+        #endif
+    }
 
     var body: some View {
         DividedDetailCard(rows: primaryRows)
@@ -109,13 +118,31 @@ struct LoginDetailCards: View {
                             }
                             Spacer()
                             if let url = Self.normalizedURL(from: entry.uri) {
-                                Button { openURL(url) } label: { Image(systemName: "arrow.up.right.square") }
-                                    .buttonStyle(.plain).foregroundStyle(.secondary)
+                                Button { openURL(url) } label: {
+                                    Image(systemName: "arrow.up.right.square")
+                                        .frame(minWidth: iconTarget, minHeight: iconTarget)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.borderless)
+                                .foregroundStyle(.secondary)
+                                .accessibilityLabel(Text("Open website", bundle: .module))
+                                #if os(macOS)
+                                .help(Text("Open website", bundle: .module))
+                                #endif
                             }
                             Button {
-                                actions.copy(entry.uri, String(localized: "Website", bundle: .module), false)
-                            } label: { Image(systemName: "doc.on.doc") }
-                            .buttonStyle(.plain).foregroundStyle(.secondary)
+                                actions.copy(entry.uri, String(localized: "Website", bundle: .module), false, true)
+                            } label: {
+                                Image(systemName: "doc.on.doc")
+                                    .frame(minWidth: iconTarget, minHeight: iconTarget)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.borderless)
+                            .foregroundStyle(.secondary)
+                            .accessibilityLabel(Text("Copy website", bundle: .module))
+                            #if os(macOS)
+                            .help(Text("Copy website", bundle: .module))
+                            #endif
                         }
                     }
                 }
@@ -129,7 +156,7 @@ struct LoginDetailCards: View {
                     ForEach(Array(login.passkeys.enumerated()), id: \.offset) { idx, pk in
                         if idx > 0 { Divider() }
                         HStack {
-                            Image(systemName: "person.badge.key.fill").foregroundStyle(Color.accentColor)
+                            Image(systemName: "person.badge.key.fill").foregroundStyle(Color.accentColor).accessibilityHidden(true)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(pk.rpName ?? pk.rpID ?? "Passkey").font(VaultTokens.Typography.headline)
                                 if let user = pk.userName, !user.isEmpty {
@@ -143,9 +170,15 @@ struct LoginDetailCards: View {
                             Spacer()
                             if cipher.deletedDate == nil {
                                 Button(role: .destructive) { passkeyPendingDeletion = pk } label: {
-                                    Image(systemName: "trash").foregroundStyle(.secondary)
+                                    Image(systemName: "trash")
+                                        .frame(minWidth: iconTarget, minHeight: iconTarget)
+                                        .contentShape(Rectangle())
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(.borderless)
+                                .accessibilityLabel(Text("Remove Passkey", bundle: .module))
+                                #if os(macOS)
+                                .help(Text("Remove Passkey", bundle: .module))
+                                #endif
                             }
                         }
                     }
@@ -206,35 +239,48 @@ struct LoginDetailCards: View {
     }
 
     private func totpRow(snapshot: TOTPCodeSnapshot) -> some View {
-        TimelineView(.periodic(from: .now, by: reduceMotion ? 1.0 : 0.5)) { ctx in
+        let shape = ConcentricRectangle(corners: .concentric(minimum: .fixed(VaultTokens.compactRadius)), isUniform: true)
+        return TimelineView(.periodic(from: .now, by: reduceMotion ? 1.0 : 0.5)) { ctx in
             let period = Double(max(1, snapshot.period))
             let elapsed = ctx.date.timeIntervalSince1970.truncatingRemainder(dividingBy: period)
             let remaining = max(0, period - (elapsed < 0 ? elapsed + period : elapsed))
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Verification Code", bundle: .module)
-                        .font(VaultTokens.Typography.caption)
-                        .foregroundStyle(.secondary)
-                    TOTPLiveCodeDisplay(
-                        code: snapshot.code ?? "------",
-                        remainingSeconds: remaining,
-                        period: period,
-                        showsRing: false
-                    )
-                }
-                Spacer()
-                InlineCopyBadge(isPresented: $totpCopied, trigger: totpCopyTrigger)
-                OTPRingCountdown(secondsRemaining: remaining, period: period, size: 24)
-            }
-            .padding(.vertical, 6)
-            .padding(.horizontal, 8)
-            .contentShape(Rectangle())
-            .onTapGesture {
+            Button {
                 guard let code = snapshot.code else { return }
-                actions.copy(code, String(localized: "Verification Code", bundle: .module), true)
+                actions.copy(code, String(localized: "Verification Code", bundle: .module), true, false)
                 totpCopyTrigger &+= 1
                 totpCopied = true
+            } label: {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Verification Code", bundle: .module)
+                            .font(VaultTokens.Typography.caption)
+                            .foregroundStyle(.secondary)
+                        TOTPLiveCodeDisplay(
+                            code: snapshot.code ?? "------",
+                            remainingSeconds: remaining,
+                            period: period,
+                            showsRing: false
+                        )
+                    }
+                    Spacer()
+                    InlineCopyBadge(isPresented: $totpCopied, trigger: totpCopyTrigger)
+                    OTPRingCountdown(secondsRemaining: remaining, period: period, size: 30)
+                }
+                .padding(.vertical, 6)
+                .padding(.horizontal, 8)
+                .background(isHoveringTOTP ? VaultTokens.Colors.subtleFill : Color.clear, in: shape)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .accessibilityHint(Text("Copies to clipboard", bundle: .module))
+            #if os(macOS)
+            .onHover { hovering in
+                withAnimation(VaultMotion.snappy(reduceMotion: reduceMotion)) {
+                    isHoveringTOTP = hovering
+                }
+            }
+            #endif
+            .sensoryFeedback(.impact(weight: .light), trigger: totpCopyTrigger)
         }
     }
 

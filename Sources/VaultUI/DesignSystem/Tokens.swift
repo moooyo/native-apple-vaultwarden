@@ -26,12 +26,13 @@ public enum VaultTokens: Sendable {
         public static let minTouchTarget: CGFloat = 44
     }
 
-    /// Primary content card corner radius: 12 pt on macOS, 26 pt on iOS/iPadOS.
+    /// Minimum concentric corner radius for content cards: 10 pt on macOS, 14 pt on iOS/iPadOS.
+    /// Allows `ConcentricRectangle` to adapt naturally inside sheets, popovers, and split columns.
     public static var cardCornerRadius: CGFloat {
         #if os(macOS)
-        12
+        10
         #else
-        26
+        14
         #endif
     }
 

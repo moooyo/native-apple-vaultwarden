@@ -34,9 +34,6 @@ public extension View {
                     token.wrappedValue = nil
                 }
             )
-            #if os(macOS)
-            .frame(minWidth: 520, minHeight: 560)
-            #endif
         }
     }
 }

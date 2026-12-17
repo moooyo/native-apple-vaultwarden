@@ -29,34 +29,32 @@ struct AutoFillPickerView: View {
 
     var body: some View {
         NavigationStack {
-            Group {
-                if let status = model.statusMessage, model.candidates.isEmpty {
-                    statusPlaceholder(message: status)
-                } else if model.candidates.isEmpty {
-                    ContentUnavailableView {
-                        Label { Text("No Matching Items", bundle: .vaultUI) } icon: { Image(systemName: emptySymbol) }
-                    } description: {
-                        if model.searchText.isEmpty {
+            List(model.candidates) { candidate in
+                Button {
+                    selectionTrigger &+= 1
+                    model.onSelect(candidate)
+                } label: {
+                    candidateRow(candidate)
+                }
+            }
+            #if os(iOS)
+            .listStyle(.insetGrouped)
+            #else
+            .listStyle(.inset)
+            #endif
+            .overlay {
+                if model.candidates.isEmpty {
+                    if let status = model.statusMessage {
+                        statusPlaceholder(message: status)
+                    } else if model.searchText.isEmpty {
+                        ContentUnavailableView {
+                            Label { Text("No Matching Items", bundle: .vaultUI) } icon: { Image(systemName: emptySymbol) }
+                        } description: {
                             Text("Search your vault to pick a credential.", bundle: .vaultUI)
-                        } else {
-                            Text("No items match \"\(model.searchText)\".", bundle: .vaultUI)
                         }
+                    } else {
+                        ContentUnavailableView.search(text: model.searchText)
                     }
-                } else {
-                    List(model.candidates) { candidate in
-                        Button {
-                            selectionTrigger &+= 1
-                            model.onSelect(candidate)
-                        } label: {
-                            candidateRow(candidate)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    #if os(iOS)
-                    .listStyle(.insetGrouped)
-                    #else
-                    .listStyle(.inset)
-                    #endif
                 }
             }
             .navigationTitle(navigationTitle)
@@ -74,7 +72,7 @@ struct AutoFillPickerView: View {
             }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(action: model.onCancel) { Text("Cancel", bundle: .vaultUI) }
+                    Button(role: .cancel, action: model.onCancel)
                 }
             }
             .sensoryFeedback(.selection, trigger: selectionTrigger)
@@ -98,27 +96,20 @@ struct AutoFillPickerView: View {
 
     @ViewBuilder
     private func statusPlaceholder(message: String) -> some View {
-        VStack(spacing: VaultTokens.Spacing.md) {
-            if model.statusKind == .loading {
-                ProgressView()
-            } else {
-                Image(systemName: model.statusKind == .error ? "exclamationmark.triangle.fill" : "lock.fill")
-                    .font(.largeTitle)
-                    .foregroundStyle(model.statusKind == .error ? VaultTokens.Colors.expiring : .secondary)
-            }
-            Text(message)
-                .font(VaultTokens.Typography.subheadline)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, VaultTokens.Spacing.xl)
-            if model.canRetryUnlock {
-                Button(action: model.onRetryUnlock) {
-                    Text("Unlock with Biometrics", bundle: .vaultUI)
+        if model.statusKind == .loading {
+            ProgressView(message)
+        } else {
+            ContentUnavailableView {
+                Label(message, systemImage: model.statusKind == .error ? "exclamationmark.triangle" : "lock")
+            } actions: {
+                if model.canRetryUnlock {
+                    Button(action: model.onRetryUnlock) {
+                        Text("Unlock with Biometrics", bundle: .vaultUI)
+                    }
+                    .buttonStyle(.borderedProminent)
                 }
-                .buttonStyle(.borderedProminent)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func candidateRow(_ candidate: CredentialCandidate) -> some View {

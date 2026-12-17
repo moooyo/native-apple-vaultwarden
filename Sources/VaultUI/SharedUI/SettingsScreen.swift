@@ -83,11 +83,7 @@ public struct SettingsScreen: View {
                         }
                     }
                 )) {
-                    #if os(macOS)
-                    Text("Unlock with Touch ID", bundle: .module)
-                    #else
-                    Text("Unlock with Face ID", bundle: .module)
-                    #endif
+                    VaultBiometryDisplay().unlockTitle
                 }
                 .disabled(isUpdatingBiometrics)
             }
@@ -190,7 +186,7 @@ public struct SettingsScreen: View {
             }
 
             if let sshError = status.errorMessage, !sshError.isEmpty {
-                ErrorBannerView(message: sshError)
+                ErrorBannerView(message: sshError, isInline: true)
             }
 
             if !status.socketPath.isEmpty {
@@ -259,18 +255,30 @@ public struct SettingsScreen: View {
     private var foldersSection: some View {
         Section {
             ForEach(store.folders) { folder in
-                HStack {
+                LabeledContent {
+                    HStack {
+                        Text(folder.itemCount, format: .number).monospacedDigit()
+                        Menu {
+                            Button { store.beginRenameFolder(folder) } label: {
+                                Label { Text("Rename Folder", bundle: .module) } icon: { Image(systemName: "pencil") }
+                            }
+                            Button(role: .destructive) { store.beginDeleteFolder(folder) } label: {
+                                Label { Text("Delete Folder", bundle: .module) } icon: { Image(systemName: "trash") }
+                            }
+                        } label: {
+                            Label { Text("Folder Actions", bundle: .module) } icon: { Image(systemName: "ellipsis") }
+                                .labelStyle(.iconOnly)
+                                #if os(iOS)
+                                .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
+                                .contentShape(Rectangle())
+                                #endif
+                        }
+                        #if os(macOS)
+                        .menuStyle(.borderlessButton)
+                        #endif
+                    }
+                } label: {
                     Label(folder.name, systemImage: "folder")
-                    Spacer()
-                    Text("\(folder.itemCount)").font(VaultTokens.Typography.caption).foregroundStyle(.secondary)
-                    Button { store.beginRenameFolder(folder) } label: {
-                        Image(systemName: "pencil").foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    Button(role: .destructive) { store.activeDialog = .deleteFolder(folder) } label: {
-                        Image(systemName: "trash").foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
                 }
             }
             Button { store.beginCreateFolder() } label: {

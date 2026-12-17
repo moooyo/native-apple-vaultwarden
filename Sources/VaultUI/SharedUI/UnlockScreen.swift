@@ -5,6 +5,7 @@ import VaultCore
 /// Unified cross-platform vault lock screen backed directly by `VaultStore`.
 public struct UnlockScreen: View {
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #if os(macOS)
     @Environment(\.controlActiveState) private var controlActiveState
     #endif
@@ -45,124 +46,150 @@ public struct UnlockScreen: View {
     }
 
     public var body: some View {
-        VStack(spacing: VaultTokens.Spacing.xl) {
-            Spacer()
+        let fieldShape = ConcentricRectangle(corners: .concentric(minimum: .fixed(VaultTokens.cardCornerRadius)), isUniform: true)
+        let biometry = VaultBiometryDisplay()
 
-            VStack(spacing: VaultTokens.Spacing.md) {
-                OpenVaultLockBadgeIcon(size: 64)
-                Text("OpenVault", bundle: .module)
-                    .font(VaultTokens.Typography.title)
-                Text(account.email)
-                    .font(VaultTokens.Typography.subheadline)
-                    .foregroundStyle(.secondary)
-            }
+        GeometryReader { proxy in
+            ScrollView {
+                VStack(spacing: VaultTokens.Spacing.xl) {
+                    Spacer(minLength: VaultTokens.Spacing.lg)
 
-            if let errorMessage {
-                ErrorBannerView(message: errorMessage)
-                    .frame(maxWidth: 360)
-            }
+                    VStack(spacing: VaultTokens.Spacing.md) {
+                        OpenVaultLockBadgeIcon(size: 64)
+                        Text("OpenVault", bundle: .module)
+                            .font(VaultTokens.Typography.title)
+                        Text(account.email)
+                            .font(VaultTokens.Typography.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
 
-            VStack(spacing: VaultTokens.Spacing.md) {
-                if !showPasswordInput && canUseBiometrics {
-                    Button(action: triggerBiometricUnlock) {
-                        HStack(spacing: VaultTokens.Spacing.sm) {
-                            if isUnlocking { ProgressView().controlSize(.small) }
-                            else {
+                    if let errorMessage {
+                        ErrorBannerView(message: errorMessage)
+                            .frame(maxWidth: 360)
+                    }
+
+                    VStack(spacing: VaultTokens.Spacing.md) {
+                        if !showPasswordInput && canUseBiometrics {
+                            Button(action: triggerBiometricUnlock) {
+                                HStack(spacing: VaultTokens.Spacing.sm) {
+                                    if isUnlocking { ProgressView().controlSize(.small) }
+                                    else { Image(systemName: biometry.symbolName) }
+                                    biometry.unlockTitle.fontWeight(.semibold)
+                                }
+                                .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.glassProminent)
+                            .controlSize(.large)
+                            .disabled(isUnlocking)
+
+                            Button {
+                                showPasswordInput = true
+                                errorMessage = nil
+                                isPasswordFieldFocused = true
+                            } label: {
+                                Text("Use Master Password", bundle: .module)
+                                    #if !os(macOS)
+                                    .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
+                                    #endif
+                            }
+                            .buttonStyle(.borderless)
+                            .foregroundStyle(.secondary)
+                        } else {
+                            HStack(spacing: VaultTokens.Spacing.sm) {
+                                Group {
+                                    if showPassword {
+                                        TextField(text: $password, prompt: Text("Master Password", bundle: .module)) {
+                                            Text("Master Password", bundle: .module)
+                                        }
+                                        .autocorrectionDisabled()
+                                        #if os(iOS)
+                                        .textInputAutocapitalization(.never)
+                                        #endif
+                                    } else {
+                                        SecureField(text: $password, prompt: Text("Master Password", bundle: .module)) {
+                                            Text("Master Password", bundle: .module)
+                                        }
+                                    }
+                                }
+                                .textFieldStyle(.plain)
+                                .textContentType(.password)
+                                .privacySensitive()
+                                .focused($isPasswordFieldFocused)
+                                .onSubmit { submitPassword() }
+
+                                Button { showPassword.toggle() } label: {
+                                    Image(systemName: showPassword ? "eye.slash" : "eye")
+                                        .foregroundStyle(.secondary)
+                                        #if !os(macOS)
+                                        .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
+                                        .contentShape(Rectangle())
+                                        #endif
+                                }
+                                .buttonStyle(.borderless)
+                                .accessibilityLabel(showPassword ? Text("Hide password", bundle: .module) : Text("Show password", bundle: .module))
                                 #if os(macOS)
-                                Image(systemName: "touchid")
-                                #else
-                                Image(systemName: "faceid")
+                                .help(showPassword ? Text("Hide password", bundle: .module) : Text("Show password", bundle: .module))
                                 #endif
                             }
-                            #if os(macOS)
-                            Text("Unlock with Touch ID", bundle: .module).fontWeight(.semibold)
-                            #else
-                            Text("Unlock with Face ID", bundle: .module).fontWeight(.semibold)
-                            #endif
-                        }
-                        .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-                    .disabled(isUnlocking)
+                            .padding(.horizontal, VaultTokens.Spacing.md)
+                            .padding(.vertical, VaultTokens.Spacing.sm + 2)
+                            .background(VaultTokens.Colors.cardBackground, in: fieldShape)
 
-                    Button {
-                        showPasswordInput = true
-                        errorMessage = nil
-                        isPasswordFieldFocused = true
-                    } label: {
-                        Text("Use Master Password", bundle: .module)
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.secondary)
-                } else {
-                    HStack {
-                        Group {
-                            if showPassword {
-                                TextField(text: $password, prompt: Text("Master Password", bundle: .module)) {
-                                    Text("Master Password", bundle: .module)
+                            Button(action: submitPassword) {
+                                HStack(spacing: VaultTokens.Spacing.sm) {
+                                    if isUnlocking { ProgressView().controlSize(.small) }
+                                    Text("Unlock", bundle: .module).fontWeight(.semibold)
                                 }
-                            } else {
-                                SecureField(text: $password, prompt: Text("Master Password", bundle: .module)) {
-                                    Text("Master Password", bundle: .module)
+                                .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.glassProminent)
+                            .controlSize(.large)
+                            .disabled(password.isEmpty || isUnlocking)
+
+                            if canUseBiometrics {
+                                Button {
+                                    showPasswordInput = false
+                                    password = ""
+                                    errorMessage = nil
+                                    triggerBiometricUnlock()
+                                } label: {
+                                    Label {
+                                        biometry.unlockTitle
+                                    } icon: {
+                                        Image(systemName: biometry.symbolName)
+                                    }
+                                    #if !os(macOS)
+                                    .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
+                                    #endif
                                 }
+                                .buttonStyle(.borderless)
+                                .foregroundStyle(.secondary)
                             }
                         }
-                        .textContentType(.password)
-                        .focused($isPasswordFieldFocused)
-                        .onSubmit { submitPassword() }
-
-                        Button { showPassword.toggle() } label: {
-                            Image(systemName: showPassword ? "eye.slash" : "eye").foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
                     }
-                    .padding(12)
-                    .background(VaultTokens.Colors.cardBackground, in: RoundedRectangle(cornerRadius: 12))
+                    .frame(maxWidth: 340)
+                    .animation(VaultMotion.smooth(reduceMotion: reduceMotion), value: showPasswordInput)
 
-                    Button(action: submitPassword) {
-                        HStack(spacing: VaultTokens.Spacing.sm) {
-                            if isUnlocking { ProgressView().controlSize(.small) }
-                            Text("Unlock", bundle: .module).fontWeight(.semibold)
-                        }
-                        .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-                    .disabled(password.isEmpty || isUnlocking)
+                    Spacer(minLength: VaultTokens.Spacing.lg)
 
-                    if canUseBiometrics {
-                        Button {
-                            showPasswordInput = false
-                            password = ""
-                            errorMessage = nil
-                            triggerBiometricUnlock()
-                        } label: {
-                            #if os(macOS)
-                            Label { Text("Use Touch ID", bundle: .module) } icon: { Image(systemName: "touchid") }
-                            #else
-                            Label { Text("Use Face ID", bundle: .module) } icon: { Image(systemName: "faceid") }
+                    Button(role: .destructive) { showSignOutConfirmation = true } label: {
+                        Text("Sign Out", bundle: .module)
+                            .font(VaultTokens.Typography.footnote)
+                            #if !os(macOS)
+                            .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
                             #endif
-                        }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(.secondary)
                     }
+                    .buttonStyle(.borderless)
+                    .padding(.bottom, VaultTokens.Spacing.sm)
                 }
+                .padding(VaultTokens.Spacing.xl)
+                .frame(maxWidth: .infinity, minHeight: proxy.size.height)
             }
-            .frame(maxWidth: 340)
-
-            Spacer()
-
-            Button(role: .destructive) { showSignOutConfirmation = true } label: {
-                Text("Sign Out", bundle: .module)
-                    .font(VaultTokens.Typography.footnote)
-            }
-            .buttonStyle(.plain)
-            .padding(.bottom, VaultTokens.Spacing.lg)
+            .scrollBounceBehavior(.basedOnSize)
         }
-        .padding(VaultTokens.Spacing.xl)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
+        #if os(iOS)
+        .background(VaultTokens.Colors.groupedBackground)
+        #endif
         .sensoryFeedback(.success, trigger: successCount)
         .sensoryFeedback(.error, trigger: failCount)
         .confirmationDialog(Text("Sign Out of OpenVault?", bundle: .module), isPresented: $showSignOutConfirmation, titleVisibility: .visible) {

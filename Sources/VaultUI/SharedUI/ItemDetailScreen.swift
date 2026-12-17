@@ -7,6 +7,9 @@ import VaultCore
 public struct ItemDetailScreen: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dismiss) private var dismiss
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
 
     private let store: VaultStore
     private let cipherID: String
@@ -73,7 +76,9 @@ public struct ItemDetailScreen: View {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
+        #if os(iOS)
+        .background(VaultTokens.Colors.groupedBackground)
+        #endif
         .environment(\.vaultDetailResetToken, "\(cipherID):\(store.contentGeneration)")
         .toolbar { detailToolbar }
         .task(id: "\(cipherID):\(store.vaultRevision)") {
@@ -211,8 +216,8 @@ public struct ItemDetailScreen: View {
     private var rowActions: DetailRowActions {
         DetailRowActions(
             isRevealed: { field in pinnedRevealedFields.contains(field) || hoveredRevealField == field },
-            copy: { value, label, isSensitive in
-                store.copyPlaintext(value, label: label, cipherID: cipherID, isSensitive: isSensitive, showToast: false)
+            copy: { value, label, isSensitive, showToast in
+                store.copyPlaintext(value, label: label, cipherID: cipherID, isSensitive: isSensitive, showToast: showToast)
             },
             toggleReveal: { field in
                 if pinnedRevealedFields.contains(field) {
@@ -230,6 +235,22 @@ public struct ItemDetailScreen: View {
                 if hoveredRevealField == field { hoveredRevealField = nil }
             }
         )
+    }
+
+    private var detailPadding: CGFloat {
+        #if os(iOS)
+        horizontalSizeClass == .compact ? VaultTokens.Spacing.lg : VaultTokens.Spacing.xl
+        #else
+        VaultTokens.Spacing.xl
+        #endif
+    }
+
+    private var inlineIconTarget: CGFloat {
+        #if os(macOS)
+        28
+        #else
+        VaultTokens.Spacing.minTouchTarget
+        #endif
     }
 
     private func detailScroll(cipher: PlaintextCipher) -> some View {
@@ -270,7 +291,7 @@ public struct ItemDetailScreen: View {
                 attachmentsCard(attachments: cipher.attachments, isTrashed: cipher.deletedDate != nil)
             }
             .frame(maxWidth: 720, alignment: .leading)
-            .padding(VaultTokens.Spacing.xl)
+            .padding(detailPadding)
             .frame(maxWidth: .infinity)
         }
     }
@@ -281,12 +302,16 @@ public struct ItemDetailScreen: View {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     Text(cipher.name).font(VaultTokens.Typography.title).lineLimit(2)
-                    if cipher.favorite { Image(systemName: "star.fill").foregroundStyle(VaultTokens.Colors.pinned) }
+                    if cipher.favorite {
+                        Image(systemName: "star.fill")
+                            .foregroundStyle(VaultTokens.Colors.pinned)
+                            .accessibilityLabel(Text("Pinned", bundle: .module))
+                    }
                 }
                 HStack(spacing: 6) {
                     cipher.type.labelText.font(VaultTokens.Typography.footnote).foregroundStyle(.secondary)
                     if let fid = cipher.folderID, let folderName = store.folderNamesByID[fid] {
-                        Text("· \(folderName)").font(VaultTokens.Typography.footnote).foregroundStyle(.secondary)
+                        Text("· \(folderName)").font(VaultTokens.Typography.footnote).foregroundStyle(.secondary).lineLimit(1)
                     }
                     if cipher.reprompt != 0 {
                         StatusPillBadge(text: Text("Reprompt", bundle: .module), systemImage: "lock.fill", tint: VaultTokens.Colors.expiring)
@@ -312,7 +337,8 @@ public struct ItemDetailScreen: View {
                     if cipher == nil { throw VaultCoreError.invalidCredentials }
                 }
             } label: { Text("Unlock Item", bundle: .module) }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.glassProminent)
+            .controlSize(.large)
         }
     }
 
@@ -325,9 +351,11 @@ public struct ItemDetailScreen: View {
                     Button {
                         store.copyPlaintext(notes, label: String(localized: "Notes", bundle: .module), cipherID: cipherID, isSensitive: true, showToast: true)
                     } label: {
-                        Label { Text("Copy", bundle: .module) } icon: { Image(systemName: "doc.on.doc") }.font(VaultTokens.Typography.caption)
+                        Label { Text("Copy", bundle: .module) } icon: { Image(systemName: "doc.on.doc") }
+                            .font(VaultTokens.Typography.caption)
                     }
-                    .buttonStyle(.plain).foregroundStyle(.secondary)
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
                 }
                 Text(notes).font(VaultTokens.Typography.body).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -361,28 +389,48 @@ public struct ItemDetailScreen: View {
                     Spacer()
                     if !isTrashed {
                         Button { isImportingAttachment = true } label: {
-                            Label { Text("Add", bundle: .module) } icon: { Image(systemName: "paperclip") }.font(VaultTokens.Typography.caption)
+                            Label { Text("Add", bundle: .module) } icon: { Image(systemName: "paperclip") }
+                                .font(VaultTokens.Typography.caption)
                         }
-                        .buttonStyle(.plain).disabled(isUploadingAttachment)
+                        .buttonStyle(.borderless)
+                        .disabled(isUploadingAttachment)
                     }
                 }
                 if attachments.isEmpty {
                     Text("No attachments", bundle: .module).font(VaultTokens.Typography.footnote).foregroundStyle(.secondary)
                 } else {
-                    ForEach(attachments, id: \.id) { att in
-                        Divider()
+                    ForEach(Array(attachments.enumerated()), id: \.element.id) { idx, att in
+                        if idx > 0 { Divider() }
                         HStack {
-                            Image(systemName: "doc.fill").foregroundStyle(.secondary)
+                            Image(systemName: "doc.fill").foregroundStyle(.secondary).accessibilityHidden(true)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(att.fileName.isEmpty ? att.id : att.fileName).font(VaultTokens.Typography.body).lineLimit(1)
                                 if let sizeName = att.sizeName { Text(sizeName).font(VaultTokens.Typography.caption).foregroundStyle(.secondary) }
                             }
                             Spacer()
-                            Button { downloadAttachment(att) } label: { Image(systemName: "arrow.down.circle") }
-                                .buttonStyle(.plain).disabled(activeAttachmentID != nil)
+                            Button { downloadAttachment(att) } label: {
+                                Image(systemName: "arrow.down.circle")
+                                    .frame(minWidth: inlineIconTarget, minHeight: inlineIconTarget)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(activeAttachmentID != nil)
+                            .accessibilityLabel(Text("Download attachment", bundle: .module))
+                            #if os(macOS)
+                            .help(Text("Download attachment", bundle: .module))
+                            #endif
                             if !isTrashed {
-                                Button(role: .destructive) { attachmentPendingDeletion = att } label: { Image(systemName: "trash") }
-                                    .buttonStyle(.plain).foregroundStyle(.secondary).disabled(activeAttachmentID != nil)
+                                Button(role: .destructive) { attachmentPendingDeletion = att } label: {
+                                    Image(systemName: "trash")
+                                        .frame(minWidth: inlineIconTarget, minHeight: inlineIconTarget)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(activeAttachmentID != nil)
+                                .accessibilityLabel(Text("Delete attachment", bundle: .module))
+                                #if os(macOS)
+                                .help(Text("Delete attachment", bundle: .module))
+                                #endif
                             }
                         }
                     }
@@ -396,16 +444,25 @@ public struct ItemDetailScreen: View {
     @ToolbarContentBuilder
     private var detailToolbar: some ToolbarContent {
         if let cipher {
-            ToolbarItemGroup(placement: .primaryAction) {
-                if cipher.deletedDate == nil {
+            if cipher.deletedDate == nil {
+                ToolbarItemGroup(placement: .primaryAction) {
                     Button { Task { await store.toggleFavorite(id: cipherID) } } label: {
-                        Image(systemName: cipher.favorite ? "star.fill" : "star")
-                            .foregroundStyle(cipher.favorite ? VaultTokens.Colors.pinned : .secondary)
+                        Label {
+                            Text(cipher.favorite ? "Unpin" : "Pin", bundle: .module)
+                        } icon: {
+                            Image(systemName: cipher.favorite ? "star.fill" : "star")
+                                .foregroundStyle(cipher.favorite ? AnyShapeStyle(VaultTokens.Colors.pinned) : AnyShapeStyle(.primary))
+                        }
                     }
                     Button { beginEditingFlow() } label: {
                         Label { Text("Edit", bundle: .module) } icon: { Image(systemName: "pencil") }
                     }
                 }
+
+                ToolbarSpacer(.fixed, placement: .primaryAction)
+            }
+
+            ToolbarItem(placement: .primaryAction) {
                 Menu {
                     if cipher.deletedDate == nil {
                         if let item = store.item(for: cipherID) {
@@ -443,22 +500,38 @@ public struct ItemDetailScreen: View {
                             }
                         }
                     }
-                } label: { Image(systemName: "ellipsis.circle") }
+                } label: {
+                    Label { Text("More", bundle: .module) } icon: { Image(systemName: "ellipsis") }
+                }
                 .popover(isPresented: $showItemInfoPopover) {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Item Info", bundle: .module).font(VaultTokens.Typography.headline)
                         if let created = cipher.creationDate {
-                            Text("Created: \(created, format: .dateTime)", bundle: .module).font(VaultTokens.Typography.caption)
+                            LabeledContent {
+                                Text(created, format: .dateTime).monospacedDigit()
+                            } label: {
+                                Text("Created", bundle: .module)
+                            }
+                            .font(VaultTokens.Typography.caption)
                         }
                         if let revised = cipher.revisionDate {
-                            Text("Modified: \(revised, format: .dateTime)", bundle: .module).font(VaultTokens.Typography.caption)
+                            LabeledContent {
+                                Text(revised, format: .dateTime).monospacedDigit()
+                            } label: {
+                                Text("Modified", bundle: .module)
+                            }
+                            .font(VaultTokens.Typography.caption)
                         }
                         if let id = cipher.id {
-                            Text("ID: \(id)").font(VaultTokens.Typography.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                            LabeledContent("ID") {
+                                Text(id).textSelection(.enabled)
+                            }
+                            .font(VaultTokens.Typography.caption)
+                            .foregroundStyle(.secondary)
                         }
                     }
                     .padding(VaultTokens.Spacing.lg)
-                    .frame(minWidth: 240)
+                    .frame(minWidth: 260)
                 }
             }
         }

@@ -33,7 +33,7 @@ struct HomelabNetworkSheet: View {
         NavigationStack {
             Form {
                 if let error = localError {
-                    Section { ErrorBannerView(message: error) }
+                    Section { ErrorBannerView(message: error, isInline: true) }
                 }
 
                 Section {
@@ -76,13 +76,22 @@ struct HomelabNetworkSheet: View {
             }
             .formStyle(.grouped)
             .navigationTitle(Text("Homelab Networking", bundle: .module))
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button { replacementHeadersText = ""; onDismiss() } label: { Text("Cancel", bundle: .module) }
+                    Button(role: .cancel) { replacementHeadersText = ""; onDismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button { Task { await saveChanges() } } label: {
-                        if isSaving { ProgressView().controlSize(.small) } else { Text("Save", bundle: .module) }
+                    Button(role: .confirm) { Task { await saveChanges() } } label: {
+                        if isSaving {
+                            ProgressView()
+                                .controlSize(.small)
+                                .accessibilityLabel(Text("Saving…", bundle: .module))
+                        } else {
+                            Text("Save", bundle: .module)
+                        }
                     }
                     .disabled(isSaving)
                 }

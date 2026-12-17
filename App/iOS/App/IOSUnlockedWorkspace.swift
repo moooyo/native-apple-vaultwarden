@@ -23,7 +23,6 @@ struct IOSUnlockedWorkspace: View {
     @State private var selectedTab: IOSDestination = .vault
     @State private var isShowingSettings = false
     @State private var editSheetToken: EditSheetToken?
-    @State private var isSearchPresented = false
 
     private func presentEdit(_ presentation: IOSEditPresentation) {
         editSheetToken?.viewModel.clear()
@@ -74,7 +73,7 @@ struct IOSUnlockedWorkspace: View {
             Tab(value: IOSDestination.vault) {
                 vaultTabContent(destination: .vault)
             } label: {
-                Label { Text("Vault", bundle: .vaultUI) } icon: { Image(systemName: "lock.fill") }
+                Label { Text("Vault", bundle: .vaultUI) } icon: { Image(systemName: "lock") }
             }
 
             Tab(value: IOSDestination.codes) {
@@ -89,7 +88,7 @@ struct IOSUnlockedWorkspace: View {
                 }
                 .vaultToastHost(coordinator: store.toastCoordinator, isActive: selectedTab == .codes)
             } label: {
-                Label { Text("Codes", bundle: .vaultUI) } icon: { Image(systemName: "number.square.fill") }
+                Label { Text("Codes", bundle: .vaultUI) } icon: { Image(systemName: "number.square") }
             }
 
             Tab(value: IOSDestination.generator) {
@@ -101,13 +100,12 @@ struct IOSUnlockedWorkspace: View {
                 }
                 .vaultToastHost(coordinator: store.toastCoordinator, isActive: selectedTab == .generator)
             } label: {
-                Label { Text("Generator", bundle: .vaultUI) } icon: { Image(systemName: "key.fill") }
+                Label { Text("Generator", bundle: .vaultUI) } icon: { Image(systemName: "key") }
             }
 
             Tab(value: IOSDestination.search, role: .search) {
                 IOSSearchTab(
                     store: store,
-                    isSearchPresented: $isSearchPresented,
                     onPresentEdit: { presentEdit($0) },
                     onOpenSettings: { isShowingSettings = true },
                     onActivity: { root.recordUserActivity() }
@@ -136,7 +134,7 @@ struct IOSUnlockedWorkspace: View {
 
             TabSection {
                 ForEach(store.folders) { folder in
-                    Tab(folder.name, systemImage: "folder.fill", value: IOSDestination.folder(folder.id)) {
+                    Tab(folder.name, systemImage: "folder", value: IOSDestination.folder(folder.id)) {
                         vaultTabContent(
                             destination: .folder(folder.id),
                             scopedQuery: VaultQuery(scope: .active, folder: .folder(folder.id)),
@@ -160,7 +158,7 @@ struct IOSUnlockedWorkspace: View {
                 Tab(value: IOSDestination.archived) {
                     hiddenTabContent(scope: .archived, destination: .archived)
                 } label: {
-                    Label { Text("Archived", bundle: .vaultUI) } icon: { Image(systemName: "archivebox.fill") }
+                    Label { Text("Archived", bundle: .vaultUI) } icon: { Image(systemName: "archivebox") }
                 }
                 .badge(store.archivedCount)
                 .tabPlacement(.sidebarOnly)
@@ -168,7 +166,7 @@ struct IOSUnlockedWorkspace: View {
                 Tab(value: IOSDestination.trashed) {
                     hiddenTabContent(scope: .trashed, destination: .trashed)
                 } label: {
-                    Label { Text("Trash", bundle: .vaultUI) } icon: { Image(systemName: "trash.fill") }
+                    Label { Text("Trash", bundle: .vaultUI) } icon: { Image(systemName: "trash") }
                 }
                 .badge(store.trashedCount)
                 .tabPlacement(.sidebarOnly)
@@ -178,7 +176,7 @@ struct IOSUnlockedWorkspace: View {
             .defaultVisibility(.hidden, for: .tabBar)
         }
         .tabViewStyle(.sidebarAdaptable)
-        .defaultAdaptableTabBarPlacement(.tabBar)
+        .defaultAdaptableTabBarPlacement(.sidebar)
         .tabBarMinimizeBehavior(.onScrollDown)
         .onChange(of: selectedTab) { _, _ in
             root.recordUserActivity()
@@ -203,15 +201,16 @@ struct IOSUnlockedWorkspace: View {
                 }
             )
             .workspaceAlertsAndReprompt(store: store, isActive: isShowingSettings)
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button { isShowingSettings = false } label: {
-                        Text("Done", bundle: .vaultUI)
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(role: .close) { isShowingSettings = false } label: {
+                        Text("Close", bundle: .vaultUI)
                     }
                     .accessibilityIdentifier("settings-done-button")
                 }
             }
         }
-        .presentationSizing(.page)
+        .presentationSizing(.form)
     }
 }

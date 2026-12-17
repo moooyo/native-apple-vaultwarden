@@ -25,7 +25,6 @@ struct MacMenuBarPopoverView: View {
     @State private var isPopoverVisible = false
     @State private var isUnlockingWithBiometrics = false
     @State private var unlockError: String?
-    @FocusState private var isSearchFocused: Bool
 
     private var statusPillTitle: LocalizedStringKey {
         switch store.phase {
@@ -145,6 +144,7 @@ struct MacMenuBarPopoverView: View {
             Button { openMainWindow() } label: {
                 Text("Open OpenVault", bundle: .vaultUI).frame(maxWidth: .infinity)
             }
+            .controlSize(.large)
         }
         .padding(.horizontal, 14)
         .padding(.bottom, 14)
@@ -152,26 +152,13 @@ struct MacMenuBarPopoverView: View {
 
     @ViewBuilder
     private var unlockedMenuContent: some View {
-        HStack(spacing: VaultTokens.Spacing.xs) {
-            Image(systemName: "magnifyingglass")
-                .font(VaultTokens.Typography.footnote)
-                .foregroundStyle(.secondary)
-                .accessibilityHidden(true)
-            TextField(text: $quickQuery, prompt: Text("Search vault", bundle: .vaultUI)) {
-                Text("Search vault", bundle: .vaultUI)
-            }
-            .textFieldStyle(.plain)
-            .font(VaultTokens.Typography.subheadline)
-            .focused($isSearchFocused)
-            .onKeyPress(.downArrow) { moveSelection(delta: 1); return .handled }
-            .onKeyPress(.upArrow) { moveSelection(delta: -1); return .handled }
-            .onSubmit { copyActiveRowPrimarySecret() }
-        }
+        MenuBarVaultSearchField(
+            query: $quickQuery,
+            onMoveSelection: moveSelection,
+            onSubmit: copyActiveRowPrimarySecret
+        )
+        .fixedSize(horizontal: false, vertical: true)
         .padding(.horizontal, VaultTokens.Spacing.md)
-        .frame(height: 32)
-        .background(VaultTokens.Colors.subtleFill, in: Capsule())
-        .padding(.horizontal, 10)
-        .onAppear { Task { @MainActor in isSearchFocused = true } }
         .onChange(of: quickQuery) { _, _ in
             selectedRowID = nil
         }
@@ -201,7 +188,7 @@ struct MacMenuBarPopoverView: View {
             .padding(.horizontal, VaultTokens.Spacing.sm)
         }
         .frame(height: 338)
-        .scrollEdgeEffectStyle(.soft, for: .bottom)
+        .scrollEdgeEffectStyle(.soft, for: .vertical)
 
         Divider().padding(.top, VaultTokens.Spacing.xs)
 
@@ -244,9 +231,9 @@ struct MacMenuBarPopoverView: View {
             HStack(spacing: VaultTokens.Spacing.sm) {
                 Image(systemName: systemImage)
                     .font(VaultTokens.Typography.footnote)
-                    .foregroundStyle(Color.accentColor)
                     .frame(width: 16)
-                Text(title, bundle: .vaultUI).font(VaultTokens.Typography.subheadline).foregroundStyle(.primary)
+                    .accessibilityHidden(true)
+                Text(title, bundle: .vaultUI).font(VaultTokens.Typography.subheadline)
                 Spacer()
                 if let shortcutHint {
                     Text(shortcutHint)
@@ -257,10 +244,10 @@ struct MacMenuBarPopoverView: View {
                 }
             }
             .padding(.horizontal, VaultTokens.Spacing.sm)
-            .frame(height: 30)
-            .contentShape(RoundedRectangle(cornerRadius: VaultTokens.compactRadius, style: .continuous))
+            .frame(minHeight: 28)
+            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.borderless)
     }
 
     private func resolvedActiveRowID(in items: [VaultItemIndex]) -> String? {
@@ -334,10 +321,10 @@ struct MacMenuBarPopoverView: View {
             }
         }
         .padding(.horizontal, VaultTokens.Spacing.sm)
-        .frame(height: 46)
+        .frame(minHeight: 44)
         .background(
-            isActive ? VaultTokens.Colors.subtleFill.opacity(0.8) : Color.clear,
-            in: RoundedRectangle(cornerRadius: VaultTokens.tileCornerRadius, style: .continuous)
+            isActive ? VaultTokens.Colors.subtleFill : Color.clear,
+            in: ConcentricRectangle(corners: .concentric(minimum: .fixed(VaultTokens.compactRadius)))
         )
         .onHover { if $0 { selectedRowID = item.id } }
     }
@@ -346,10 +333,10 @@ struct MacMenuBarPopoverView: View {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(VaultTokens.Typography.footnote.weight(.medium))
-                .frame(width: 30, height: 30)
-                .background(VaultTokens.Colors.cardBackground, in: RoundedRectangle(cornerRadius: VaultTokens.compactRadius, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.bordered)
+        .buttonBorderShape(.circle)
+        .controlSize(.small)
         .help(Text(help, bundle: .vaultUI))
         .accessibilityLabel(Text(help, bundle: .vaultUI))
     }
@@ -373,12 +360,13 @@ struct MacMenuBarPopoverView: View {
                         Text("Code", bundle: .vaultUI)
                     }
                 }
-                .font(.system(size: 12, weight: .semibold, design: isCopied ? .default : .monospaced))
+                .font(.system(.footnote, design: isCopied ? .default : .monospaced).weight(.semibold))
                 .monospacedDigit()
-                .frame(width: 68, height: 30)
-                .background(VaultTokens.Colors.cardBackground, in: RoundedRectangle(cornerRadius: VaultTokens.compactRadius, style: .continuous))
+                .frame(minWidth: 48)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.bordered)
+            .buttonBorderShape(.capsule)
+            .controlSize(.small)
             .help(Text("Copy Verification Code", bundle: .vaultUI))
             .accessibilityLabel(Text("Copy Verification Code", bundle: .vaultUI))
             .accessibilityValue(formattedCode.map(Text.init) ?? Text("Code", bundle: .vaultUI))
@@ -485,5 +473,59 @@ struct MacMenuBarPopoverView: View {
     private func openMainWindow() {
         NSApp.activate(ignoringOtherApps: true)
         openWindow(id: "main")
+    }
+}
+
+/// The MenuBarExtra has no toolbar to host SwiftUI search, so use an inline AppKit search field.
+private struct MenuBarVaultSearchField: NSViewRepresentable {
+    @Binding var query: String
+    let onMoveSelection: (Int) -> Void
+    let onSubmit: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> NSSearchField {
+        let field = SearchField()
+        let prompt = String(localized: "Search vault", bundle: .vaultUI)
+        field.placeholderString = prompt
+        field.setAccessibilityLabel(prompt)
+        field.sendsSearchStringImmediately = true
+        field.target = context.coordinator
+        field.action = #selector(Coordinator.queryChanged(_:))
+        field.delegate = context.coordinator
+        return field
+    }
+
+    func updateNSView(_ field: NSSearchField, context: Context) {
+        context.coordinator.parent = self
+        if field.stringValue != query { field.stringValue = query }
+    }
+
+    final class SearchField: NSSearchField {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            window?.makeFirstResponder(self)
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSSearchFieldDelegate {
+        var parent: MenuBarVaultSearchField
+
+        init(_ parent: MenuBarVaultSearchField) { self.parent = parent }
+
+        @objc func queryChanged(_ field: NSSearchField) {
+            parent.query = field.stringValue
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            switch commandSelector {
+            case #selector(NSResponder.moveDown(_:)): parent.onMoveSelection(1)
+            case #selector(NSResponder.moveUp(_:)): parent.onMoveSelection(-1)
+            case #selector(NSResponder.insertNewline(_:)): parent.onSubmit()
+            default: return false
+            }
+            return true
+        }
     }
 }

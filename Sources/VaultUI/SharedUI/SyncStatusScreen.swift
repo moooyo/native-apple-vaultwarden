@@ -14,10 +14,18 @@ public struct SyncStatusScreen: View {
     }
 
     public var body: some View {
+        if showsNavigationTitle {
+            syncForm.navigationTitle(Text("Sync Status", bundle: .module))
+        } else {
+            syncForm
+        }
+    }
+
+    private var syncForm: some View {
         Form {
             if let err = store.syncStatus.lastError, !err.isEmpty {
                 Section {
-                    ErrorBannerView(message: err) { Task { await store.refreshAll() } }
+                    ErrorBannerView(message: err, isInline: true) { Task { await store.refreshAll() } }
                 }
             }
 
@@ -31,42 +39,37 @@ public struct SyncStatusScreen: View {
                 } label: { Text("Last Sync", bundle: .module) }
 
                 LabeledContent {
-                    Text("\(store.allItems.count)").foregroundStyle(.secondary)
+                    Text(store.allItems.count, format: .number).monospacedDigit()
                 } label: { Text("Items", bundle: .module) }
 
                 LabeledContent {
-                    Text("\(store.folders.count)").foregroundStyle(.secondary)
+                    Text(store.folders.count, format: .number).monospacedDigit()
                 } label: { Text("Folders", bundle: .module) }
 
-                HStack(spacing: VaultTokens.Spacing.md) {
-                    Button {
-                        Task {
-                            if await store.sync(forceFullSync: false) != nil {
-                                syncHapticTrigger &+= 1
-                            }
-                        }
-                    } label: {
+                Button {
+                    Task {
+                        if await store.sync(forceFullSync: false) != nil { syncHapticTrigger &+= 1 }
+                    }
+                } label: {
+                    HStack {
+                        Label { Text("Sync Now", bundle: .module) } icon: { Image(systemName: "arrow.triangle.2.circlepath") }
                         if store.isSyncing {
+                            Spacer()
                             ProgressView().controlSize(.small)
-                        } else {
-                            Label { Text("Sync Now", bundle: .module) } icon: { Image(systemName: "arrow.triangle.2.circlepath") }
                         }
                     }
-                    .disabled(store.isSyncing)
-
-                    Button {
-                        Task {
-                            if await store.sync(forceFullSync: true) != nil {
-                                syncHapticTrigger &+= 1
-                            }
-                        }
-                    } label: { Text("Full Sync", bundle: .module) }
-                    .disabled(store.isSyncing)
                 }
+                .disabled(store.isSyncing)
+
+                Button {
+                    Task {
+                        if await store.sync(forceFullSync: true) != nil { syncHapticTrigger &+= 1 }
+                    }
+                } label: { Text("Full Sync", bundle: .module) }
+                .disabled(store.isSyncing)
             } header: { Text("Vault Sync", bundle: .module) }
         }
         .formStyle(.grouped)
-        .navigationTitle(showsNavigationTitle ? Text("Sync Status", bundle: .module) : Text(""))
         .sensoryFeedback(.success, trigger: syncHapticTrigger)
     }
 }

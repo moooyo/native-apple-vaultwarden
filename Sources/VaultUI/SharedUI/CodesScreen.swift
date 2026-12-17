@@ -59,6 +59,8 @@ public struct CodesScreen: View {
                     .frame(maxWidth: 440)
                     .padding(VaultTokens.Spacing.lg)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if displayed.isEmpty && !VaultStore.searchTokens(from: searchQuery).isEmpty {
+                ContentUnavailableView.search(text: searchQuery)
             } else if displayed.isEmpty {
                 ContentUnavailableView {
                     Label { Text("No Verification Codes", bundle: .module) } icon: { Image(systemName: "clock.badge.checkmark") }
@@ -69,7 +71,8 @@ public struct CodesScreen: View {
                         Button(action: onAddCodeLogin) {
                             Text("New Login with Code", bundle: .module)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.glassProminent)
+                        .controlSize(.large)
                     }
                 }
             } else {
@@ -84,10 +87,7 @@ public struct CodesScreen: View {
                 #endif
             }
         }
-        .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
-        #if os(macOS)
         .searchable(text: $searchQuery, prompt: Text("Search verification codes", bundle: .module))
-        #endif
         .navigationTitle(Text("Codes", bundle: .module))
         .toolbar {
             if let onAddCodeLogin {
@@ -159,15 +159,13 @@ public struct CodesScreen: View {
     private func macLayout(entries: [TOTPEntry]) -> some View {
         let selected = entries.first(where: { $0.id == selectedEntryID }) ?? entries.first
         return TimelineView(.periodic(from: .now, by: reduceMotion ? 1.0 : 0.5)) { ctx in
-            HStack(spacing: 0) {
+            HSplitView {
                 List(entries, selection: $selectedEntryID) { entry in
                     codeRow(entry: entry, compact: true, now: ctx.date)
                         .tag(entry.id)
                 }
                 .listStyle(.inset)
                 .frame(minWidth: 260, idealWidth: 310, maxWidth: 360)
-
-                Divider()
 
                 if let selected {
                     let remaining = Self.synchronizedRemaining(for: selected.snapshot, at: ctx.date)
@@ -194,13 +192,13 @@ public struct CodesScreen: View {
                                             code: code,
                                             remainingSeconds: remaining,
                                             period: TimeInterval(selected.snapshot.period),
-                                            font: .system(size: 36, weight: .bold, design: .monospaced),
+                                            font: .system(.largeTitle, design: .monospaced).bold(),
                                             ringSize: 32
                                         )
                                         .privacySensitive()
                                     } else {
                                         Label("••• •••", systemImage: "lock.fill")
-                                            .font(.system(size: 30, weight: .bold, design: .monospaced))
+                                            .font(.system(.title, design: .monospaced).bold())
                                             .foregroundStyle(.secondary)
                                         OTPRingCountdown(secondsRemaining: remaining, period: TimeInterval(selected.snapshot.period), size: 32)
                                     }
@@ -237,7 +235,7 @@ public struct CodesScreen: View {
                 Button { copy(entry) } label: {
                     codeRow(entry: entry, compact: false, now: ctx.date)
                 }
-                .buttonStyle(.plain)
+                .accessibilityHint(Text("Copies to clipboard", bundle: .module))
             }
             .listStyle(.insetGrouped)
         }
@@ -254,6 +252,7 @@ public struct CodesScreen: View {
                             }
                         }
                         .buttonStyle(.plain)
+                        .accessibilityHint(Text("Copies to clipboard", bundle: .module))
                     }
                 }
                 .padding(VaultTokens.Spacing.lg)
@@ -298,6 +297,7 @@ public struct CodesScreen: View {
                     Label("••• •••", systemImage: "lock.fill")
                         .font(.system(compact ? Font.TextStyle.body : Font.TextStyle.title3, design: .monospaced).weight(.semibold))
                         .foregroundStyle(.secondary)
+                        .accessibilityLabel(Text("Hidden", bundle: .module))
                 }
                 if isCopied {
                     Text("Copied", bundle: .module)

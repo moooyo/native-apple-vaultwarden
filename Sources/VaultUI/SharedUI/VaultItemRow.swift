@@ -38,7 +38,7 @@ public struct VaultItemRow: View, Equatable {
                             symbolName: summary.type.symbolName,
                             monogram: summary.name,
                             accentColor: summary.type.accentColor,
-                            size: 32
+                            size: 36
                         )
                         Text(summary.name)
                             .font(VaultTokens.Typography.headline)
@@ -113,12 +113,15 @@ public struct VaultItemRow: View, Equatable {
                 }
             }
         }
+        #if os(macOS)
+        .padding(.vertical, VaultTokens.Spacing.xxs)
+        .frame(minHeight: 40)
+        #else
         .padding(.vertical, VaultTokens.Spacing.xs)
         .frame(minHeight: 52)
-        .contentShape(Rectangle())
-        #if os(macOS)
-        .accessibilityElement(children: .combine)
         #endif
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
     }
 
     private var resolvedSubtitle: Text? {

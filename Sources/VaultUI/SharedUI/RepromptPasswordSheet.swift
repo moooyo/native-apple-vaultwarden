@@ -34,7 +34,7 @@ public struct RepromptPasswordSheet: View {
         NavigationStack {
             Form {
                 if let errorMessage {
-                    Section { ErrorBannerView(message: errorMessage) }
+                    Section { ErrorBannerView(message: errorMessage, isInline: true) }
                 }
                 Section {
                     HStack {
@@ -50,25 +50,49 @@ public struct RepromptPasswordSheet: View {
                             }
                         }
                         .textContentType(.password)
+                        .privacySensitive()
+                        .autocorrectionDisabled()
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        #endif
                         .focused($isPasswordFocused)
                         .onSubmit { submit() }
 
                         Button { showPassword.toggle() } label: {
-                            Image(systemName: showPassword ? "eye.slash" : "eye").foregroundStyle(.secondary)
+                            Label {
+                                Text(showPassword ? "Hide password" : "Show password", bundle: .module)
+                            } icon: {
+                                Image(systemName: showPassword ? "eye.slash" : "eye")
+                            }
+                            .labelStyle(.iconOnly)
+                            #if os(iOS)
+                            .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
+                            .contentShape(Rectangle())
+                            #endif
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.borderless)
+                        .help(Text(showPassword ? "Hide password" : "Show password", bundle: .module))
                     }
-                } header: { message }
+                } footer: { message }
             }
             .formStyle(.grouped)
             .navigationTitle(title)
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button { password = ""; onCancel() } label: { Text("Cancel", bundle: .module) }
+                    Button(role: .cancel) { password = ""; onCancel() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button { submit() } label: {
-                        if isVerifying { ProgressView().controlSize(.small) } else { Text("Verify", bundle: .module) }
+                    Button(role: .confirm) { submit() } label: {
+                        if isVerifying {
+                            ProgressView()
+                                .controlSize(.small)
+                                .accessibilityLabel(Text("Verifying…", bundle: .module))
+                        } else {
+                            Text("Verify", bundle: .module)
+                        }
                     }
                     .disabled(password.isEmpty || isVerifying)
                 }
@@ -80,6 +104,7 @@ public struct RepromptPasswordSheet: View {
         }
         #if os(macOS)
         .frame(minWidth: 380, idealWidth: 420, minHeight: 200)
+        .macScreenCaptureProtected()
         #endif
     }
 

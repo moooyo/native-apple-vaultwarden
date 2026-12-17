@@ -1,7 +1,37 @@
 import Foundation
+import LocalAuthentication
 import SwiftUI
 import VaultBase
 import VaultCore
+
+// MARK: - Biometry Display Helper
+
+/// Detects the active device biometry type so iPads with Touch ID and Macs never display Face ID copy.
+struct VaultBiometryDisplay {
+    private let type: LABiometryType
+
+    init() {
+        let context = LAContext()
+        _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
+        type = context.biometryType
+    }
+
+    var symbolName: String {
+        switch type {
+        case .faceID: "faceid"
+        case .touchID: "touchid"
+        default: "person.badge.key"
+        }
+    }
+
+    var unlockTitle: Text {
+        switch type {
+        case .faceID: Text("Unlock with Face ID", bundle: .module)
+        case .touchID: Text("Unlock with Touch ID", bundle: .module)
+        default: Text("Unlock with Biometrics", bundle: .module)
+        }
+    }
+}
 
 // MARK: - Unified Localization Bundle
 
@@ -234,17 +264,21 @@ extension KdfParameters {
 // MARK: - Banners & Badges
 
 public struct ErrorBannerView: View {
+    @Environment(\.colorSchemeContrast) private var contrast
     public let message: String
     public var onRetry: (() -> Void)?
+    private let isInline: Bool
 
-    public init(message: String, onRetry: (() -> Void)? = nil) {
+    public init(message: String, isInline: Bool = false, onRetry: (() -> Void)? = nil) {
         self.message = message
+        self.isInline = isInline
         self.onRetry = onRetry
     }
 
     public var body: some View {
         let localizedMessage = Bundle.module.localizedString(forKey: message, value: message, table: nil)
-        HStack(alignment: .top, spacing: VaultTokens.Spacing.sm) {
+        let shape = ConcentricRectangle(corners: .concentric(minimum: .fixed(VaultTokens.compactRadius)), isUniform: true)
+        HStack(alignment: .center, spacing: VaultTokens.Spacing.sm) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(VaultTokens.Colors.weak)
                 .accessibilityHidden(true)
@@ -254,18 +288,28 @@ public struct ErrorBannerView: View {
             Spacer(minLength: VaultTokens.Spacing.xs)
             if let onRetry {
                 Button(action: onRetry) {
-                    Text("Retry", bundle: .module).font(VaultTokens.Typography.footnote.weight(.semibold))
+                    Text("Retry", bundle: .module)
+                        .font(VaultTokens.Typography.footnote.weight(.semibold))
+                        #if !os(macOS)
+                        .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
+                        #endif
                 }
                 .buttonStyle(.borderless)
             }
         }
-        .padding(VaultTokens.Spacing.md)
-        .background(VaultTokens.Colors.weak.opacity(0.10), in: RoundedRectangle(cornerRadius: VaultTokens.compactRadius, style: .continuous))
+        .padding(isInline ? 0 : VaultTokens.Spacing.md)
+        .background(isInline ? Color.clear : VaultTokens.Colors.weak.opacity(contrast == .increased ? 0.16 : 0.10), in: shape)
+        .overlay {
+            if !isInline && contrast == .increased {
+                shape.stroke(VaultTokens.Colors.weak.opacity(0.6), lineWidth: 1)
+            }
+        }
         .onAppear { VaultAccessibility.announce(localizedMessage) }
     }
 }
 
 public struct StatusNoticeBannerView: View {
+    @Environment(\.colorSchemeContrast) private var contrast
     public let message: String
     public var onDismiss: (() -> Void)?
 
@@ -276,7 +320,8 @@ public struct StatusNoticeBannerView: View {
 
     public var body: some View {
         let localizedMessage = Bundle.module.localizedString(forKey: message, value: message, table: nil)
-        HStack(alignment: .top, spacing: VaultTokens.Spacing.sm) {
+        let shape = ConcentricRectangle(corners: .concentric(minimum: .fixed(VaultTokens.compactRadius)), isUniform: true)
+        HStack(alignment: .center, spacing: VaultTokens.Spacing.sm) {
             Image(systemName: "info.circle.fill")
                 .foregroundStyle(VaultTokens.Colors.fair)
                 .accessibilityHidden(true)
@@ -286,19 +331,31 @@ public struct StatusNoticeBannerView: View {
             Spacer(minLength: VaultTokens.Spacing.xs)
             if let onDismiss {
                 Button(action: onDismiss) {
-                    Image(systemName: "xmark").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        #if !os(macOS)
+                        .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
+                        .contentShape(Rectangle())
+                        #endif
                 }
                 .buttonStyle(.borderless)
                 .accessibilityLabel(Text("Dismiss", bundle: .module))
             }
         }
         .padding(VaultTokens.Spacing.md)
-        .background(VaultTokens.Colors.fair.opacity(0.12), in: RoundedRectangle(cornerRadius: VaultTokens.compactRadius, style: .continuous))
+        .background(VaultTokens.Colors.fair.opacity(contrast == .increased ? 0.18 : 0.12), in: shape)
+        .overlay {
+            if contrast == .increased {
+                shape.stroke(VaultTokens.Colors.fair.opacity(0.6), lineWidth: 1)
+            }
+        }
         .onAppear { VaultAccessibility.announce(localizedMessage) }
     }
 }
 
 struct StatusPillBadge: View {
+    @Environment(\.colorSchemeContrast) private var contrast
     let text: Text
     var systemImage: String? = nil
     var tint: Color = .secondary
@@ -313,7 +370,12 @@ struct StatusPillBadge: View {
         .foregroundStyle(tint)
         .padding(.horizontal, VaultTokens.Spacing.xs)
         .padding(.vertical, 3)
-        .background(tint.opacity(0.14), in: Capsule())
+        .background(tint.opacity(contrast == .increased ? 0.22 : 0.14), in: Capsule())
+        .overlay {
+            if contrast == .increased {
+                Capsule().strokeBorder(tint.opacity(0.6), lineWidth: 1)
+            }
+        }
         .accessibilityElement(children: .combine)
     }
 }
@@ -327,6 +389,7 @@ extension EnvironmentValues {
 /// Tap-to-copy row displaying a labeled value, optional secret reveal, and 1.6s `InlineCopyBadge`.
 struct CopyableFieldRow: View {
     @Environment(\.vaultDetailResetToken) private var detailResetToken
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isCopied = false
     @State private var copyTrigger = 0
     @State private var isHovering = false
@@ -341,61 +404,81 @@ struct CopyableFieldRow: View {
     var onBeginHoverReveal: (() -> Void)? = nil
     var onEndHoverReveal: (() -> Void)? = nil
 
+    private var revealTargetDimension: CGFloat {
+        #if os(macOS)
+        28
+        #else
+        VaultTokens.Spacing.minTouchTarget
+        #endif
+    }
+
     var body: some View {
+        let shape = ConcentricRectangle(corners: .concentric(minimum: .fixed(VaultTokens.compactRadius)), isUniform: true)
         HStack(alignment: .center, spacing: VaultTokens.Spacing.md) {
-            VStack(alignment: .leading, spacing: 2) {
-                label
-                    .font(VaultTokens.Typography.caption)
-                    .foregroundStyle(.secondary)
-                if isSecret {
-                    ColoredSecretText(
-                        value.replacingOccurrences(of: "\n", with: " "),
-                        font: VaultTokens.Typography.monospacedSecret,
-                        isRevealed: isRevealed,
-                        lineLimit: 1
-                    )
-                    .truncationMode(.tail)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .environment(\.layoutDirection, .leftToRight)
-                } else {
-                    Text(value)
-                        .font(monospaced ? VaultTokens.Typography.monospacedSecret : VaultTokens.Typography.body)
-                        .foregroundStyle(.primary)
-                        .lineLimit(2)
-                        .textSelection(.enabled)
+            Button(action: triggerCopy) {
+                VStack(alignment: .leading, spacing: 2) {
+                    label
+                        .font(VaultTokens.Typography.caption)
+                        .foregroundStyle(.secondary)
+                    if isSecret {
+                        ColoredSecretText(
+                            value.replacingOccurrences(of: "\n", with: " "),
+                            font: VaultTokens.Typography.monospacedSecret,
+                            isRevealed: isRevealed,
+                            lineLimit: 1
+                        )
+                        .truncationMode(.tail)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .environment(\.layoutDirection, .leftToRight)
+                    } else {
+                        Text(value)
+                            .font(monospaced ? VaultTokens.Typography.monospacedSecret : VaultTokens.Typography.body)
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                    }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .accessibilityElement(children: .combine)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .buttonStyle(.plain)
+            .accessibilityHint(Text("Copies to clipboard", bundle: .module))
 
             if isSecret, let onToggleReveal {
                 Button(action: onToggleReveal) {
                     Image(systemName: isRevealed ? "eye.slash" : "eye")
                         .foregroundStyle(.secondary)
-                        .frame(minWidth: 28, minHeight: 28)
+                        .frame(minWidth: revealTargetDimension, minHeight: revealTargetDimension)
+                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderless)
                 .accessibilityLabel(isRevealed ? Text("Hide secret", bundle: .module) : Text("Reveal secret", bundle: .module))
+                #if os(macOS)
+                .help(isRevealed ? Text("Hide secret", bundle: .module) : Text("Reveal secret", bundle: .module))
+                #endif
             }
 
             InlineCopyBadge(isPresented: $isCopied, trigger: copyTrigger)
         }
         .padding(.vertical, 6)
         .padding(.horizontal, 8)
-        .background(isHovering ? VaultTokens.Colors.subtleFill : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .contentShape(Rectangle())
-        .onTapGesture {
-            onCopy()
-            copyTrigger &+= 1
-            isCopied = true
-        }
+        .background(isHovering ? VaultTokens.Colors.subtleFill : Color.clear, in: shape)
         #if os(macOS)
         .onHover { hovering in
-            isHovering = hovering
+            withAnimation(VaultMotion.snappy(reduceMotion: reduceMotion)) {
+                isHovering = hovering
+            }
             if hovering { onBeginHoverReveal?() } else { onEndHoverReveal?() }
         }
         #endif
         .sensoryFeedback(.impact(weight: .light), trigger: copyTrigger)
         .onChange(of: detailResetToken) { _, _ in isCopied = false }
         .onChange(of: value) { _, _ in isCopied = false }
+    }
+
+    private func triggerCopy() {
+        onCopy()
+        copyTrigger &+= 1
+        isCopied = true
     }
 }

@@ -32,13 +32,13 @@ struct MacMainWorkspaceView: View {
                 } detail: {
                     MacVaultDetailColumnView(appState: appState, store: store, account: account)
                         .navigationSplitViewColumnWidth(min: 420, ideal: 620)
-                        .searchable(
-                            text: $appState.searchQuery,
-                            isPresented: $appState.isSearchPresented,
-                            placement: .toolbar,
-                            prompt: Text("Search", bundle: .vaultUI)
-                        )
                 }
+                .searchable(
+                    text: $appState.searchQuery,
+                    isPresented: $appState.isSearchPresented,
+                    placement: .toolbar,
+                    prompt: Text("Search", bundle: .vaultUI)
+                )
             }
         }
         .vaultToastHost(coordinator: store.toastCoordinator)
@@ -111,16 +111,13 @@ private struct MacSidebarColumnView: View {
                         .tag(MacSidebarDestination.unfiled)
                 }
             } header: {
-                HStack {
-                    Text("Folders", bundle: .vaultUI)
-                    Spacer()
-                    Button { store.beginCreateFolder() } label: {
-                        Image(systemName: "plus").font(.caption)
-                    }
-                    .buttonStyle(.plain)
-                    .help(Text("New Folder", bundle: .vaultUI))
-                    .accessibilityLabel(Text("New Folder", bundle: .vaultUI))
+                Text("Folders", bundle: .vaultUI)
+            }
+            .sectionActions {
+                Button { store.beginCreateFolder() } label: {
+                    Label { Text("New Folder", bundle: .vaultUI) } icon: { Image(systemName: "plus") }
                 }
+                .help(Text("New Folder", bundle: .vaultUI))
             }
 
             Section {
@@ -132,7 +129,6 @@ private struct MacSidebarColumnView: View {
                     Text("Sync Status", bundle: .vaultUI)
                 } icon: {
                     Image(systemName: hasSyncError ? "exclamationmark.triangle.fill" : "arrow.triangle.2.circlepath")
-                        .foregroundStyle(hasSyncError ? VaultTokens.Colors.weak : Color.secondary)
                 }
                 .tag(MacSidebarDestination.sync)
             } header: {

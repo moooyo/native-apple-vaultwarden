@@ -19,7 +19,7 @@ public enum VaultMotion: Sendable {
         snappy(reduceMotion: reduceMotion)
     }
 
-    public static func countdownStep(reduceMotion: Bool, duration: TimeInterval = 0.95) -> Animation? {
+    public static func countdownStep(reduceMotion: Bool, duration: TimeInterval = 0.50) -> Animation? {
         reduceMotion ? nil : .linear(duration: duration)
     }
 
@@ -28,6 +28,10 @@ public enum VaultMotion: Sendable {
     }
 
     public static func toastTransition(reduceMotion: Bool) -> AnyTransition {
+        #if os(macOS)
         reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity)
+        #else
+        reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity)
+        #endif
     }
 }

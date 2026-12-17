@@ -86,17 +86,12 @@ struct AutoFillSavePasswordView: View {
 
                     HStack {
                         if revealPassword {
-                            ColoredSecretText(
-                                password,
-                                font: .body.monospaced(),
-                                isRevealed: true,
-                                lineLimit: 2
-                            )
-                            .privacySensitive()
+                            ColoredSecretText(password, font: .body.monospaced(), lineLimit: 2)
                         } else {
                             Text("••••••••••••")
                                 .font(.body.monospaced())
                                 .foregroundStyle(.secondary)
+                                .accessibilityLabel(Text("Hidden", bundle: .vaultUI))
                         }
                         Spacer()
                         Button {
@@ -111,7 +106,7 @@ struct AutoFillSavePasswordView: View {
                                 )
                                 .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.borderless)
                         .accessibilityLabel(Text(revealPassword ? "Hide password" : "Show password", bundle: .vaultUI))
                     }
                 } header: {
@@ -125,13 +120,13 @@ struct AutoFillSavePasswordView: View {
             .sensoryFeedback(.success, trigger: saveHapticTrigger)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(action: onCancel) { Text("Cancel", bundle: .vaultUI) }
+                    Button(role: .cancel, action: onCancel)
                         .disabled(isSaving)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     let isTitleMissing = selectedTargetCipherID == nil
                         && title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    Button {
+                    Button(role: .confirm) {
                         isSaving = true
                         saveHapticTrigger &+= 1
                         onSave(title, username, selectedTargetCipherID)
@@ -139,9 +134,9 @@ struct AutoFillSavePasswordView: View {
                         if isSaving {
                             ProgressView()
                                 .controlSize(.small)
+                                .accessibilityLabel(Text("Saving…", bundle: .vaultUI))
                         } else {
                             Text("Save", bundle: .vaultUI)
-                                .fontWeight(.semibold)
                         }
                     }
                     .disabled(isSaving || password.isEmpty || isTitleMissing)

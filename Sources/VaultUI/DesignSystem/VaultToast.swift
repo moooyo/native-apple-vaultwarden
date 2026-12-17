@@ -3,6 +3,7 @@ import SwiftUI
 /// Floating operation toast supporting result-only and undoable notifications.
 public struct VaultToastBanner: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     let message: String
     let undoTitle: String?
@@ -22,6 +23,7 @@ public struct VaultToastBanner: View {
     }
 
     public var body: some View {
+        let accessibilityShape = ConcentricRectangle(corners: .concentric(minimum: .fixed(16)), isUniform: true)
         Group {
             if dynamicTypeSize.isAccessibilitySize {
                 VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
@@ -38,7 +40,7 @@ public struct VaultToastBanner: View {
                 }
                 .padding(.horizontal, VaultTokens.Spacing.lg)
                 .padding(.vertical, VaultTokens.Spacing.sm)
-                .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .glassEffect(.regular, in: accessibilityShape)
             } else {
                 HStack(spacing: VaultTokens.Spacing.xs) {
                     Text(message)
@@ -46,17 +48,24 @@ public struct VaultToastBanner: View {
                         .foregroundStyle(.primary)
                         .lineLimit(2)
                         .padding(.leading, VaultTokens.Spacing.lg)
-                        .padding(.vertical, VaultTokens.Spacing.sm + 2)
+                        .padding(.vertical, VaultTokens.Spacing.sm)
 
                     undoButton
                     dismissButton
                 }
                 .padding(.trailing, VaultTokens.Spacing.xs)
-                .glassEffect(.regular.interactive(), in: Capsule())
+                .glassEffect(.regular, in: Capsule())
             }
         }
-        .onAppear { VaultAccessibility.announce(message) }
-        .onChange(of: message) { _, newMessage in VaultAccessibility.announce(newMessage) }
+        .glassEffectTransition(reduceMotion ? .identity : .materialize)
+    }
+
+    private var buttonTargetDimension: CGFloat {
+        #if os(macOS)
+        28
+        #else
+        VaultTokens.Spacing.minTouchTarget
+        #endif
     }
 
     @ViewBuilder
@@ -72,8 +81,8 @@ public struct VaultToastBanner: View {
                 }
                 .font(VaultTokens.Typography.subheadline.weight(.semibold))
                 .padding(.horizontal, VaultTokens.Spacing.sm)
-                .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
-                .contentShape(Rectangle())
+                .frame(minWidth: buttonTargetDimension, minHeight: buttonTargetDimension)
+                .contentShape(Capsule())
             }
             .buttonStyle(.borderless)
             .tint(.accentColor)
@@ -85,10 +94,10 @@ public struct VaultToastBanner: View {
             Image(systemName: "xmark")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
-                .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
+                .frame(minWidth: buttonTargetDimension, minHeight: buttonTargetDimension)
                 .contentShape(Circle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.borderless)
         .accessibilityLabel(Text("Dismiss", bundle: .module))
     }
 }
@@ -183,9 +192,14 @@ private struct VaultToastHostModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         let toast = isActive ? coordinator.activeToast : nil
+        #if os(macOS)
+        let alignment: Alignment = .bottom
+        #else
+        let alignment: Alignment = .top
+        #endif
         content
-            .overlay(alignment: .bottom) {
-                ZStack {
+            .overlay(alignment: alignment) {
+                GlassEffectContainer {
                     if let toast {
                         VaultToastBanner(
                             message: toast.message,
@@ -198,17 +212,19 @@ private struct VaultToastHostModifier: ViewModifier {
                             },
                             onDismiss: { coordinator.dismiss(id: toast.id) }
                         )
-                        .id(toast.id)
                         .padding(.horizontal, VaultTokens.Spacing.lg)
                         #if os(macOS)
                         .padding(.bottom, VaultTokens.Spacing.xl)
                         #else
-                        .padding(.bottom, VaultTokens.Spacing.sm)
+                        .padding(.top, VaultTokens.Spacing.sm)
                         #endif
                         .transition(VaultMotion.toastTransition(reduceMotion: reduceMotion))
                     }
                 }
-                .animation(VaultMotion.feedback(reduceMotion: reduceMotion), value: toast?.id)
+                .animation(VaultMotion.feedback(reduceMotion: reduceMotion), value: toast != nil)
+            }
+            .onChange(of: toast?.id, initial: true) { _, _ in
+                if let toast { VaultAccessibility.announce(toast.message) }
             }
     }
 }

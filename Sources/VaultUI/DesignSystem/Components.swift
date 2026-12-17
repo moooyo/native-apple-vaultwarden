@@ -67,11 +67,7 @@ public struct ConcentricRectangleCard<Content: View>: View {
             .background(VaultTokens.Colors.cardBackground, in: shape)
             .overlay {
                 if isHighContrast {
-                    shape.stroke(VaultTokens.Colors.highContrastBorder, lineWidth: 2)
-                } else {
-                    #if os(macOS)
-                    shape.stroke(VaultTokens.Colors.separator.opacity(0.45), lineWidth: 1)
-                    #endif
+                    shape.stroke(VaultTokens.Colors.highContrastBorder, lineWidth: 1.5)
                 }
             }
             .clipShape(shape)
@@ -205,11 +201,6 @@ public struct InlineCopyBadge: View {
                     Image(systemName: "checkmark")
                         .font(.caption.weight(.bold))
                         .accessibilityHidden(true)
-                        .transition(
-                            reduceMotion
-                                ? .opacity
-                                : .scale(scale: 0.35).combined(with: .opacity)
-                        )
                     Text("Copied", bundle: .module)
                         .font(.caption.weight(.semibold))
                 }
@@ -232,9 +223,7 @@ public struct InlineCopyBadge: View {
             VaultAccessibility.announce("Copied", bundle: .module, locale: locale)
             try? await Task.sleep(for: duration)
             guard !Task.isCancelled else { return }
-            withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.24)) {
-                isPresented = false
-            }
+            isPresented = false
         }
     }
 }
@@ -243,8 +232,8 @@ public struct InlineCopyBadge: View {
 
 /// Purely visual rounded-square icon or monogram tile.
 public struct ItemTileBadge: View {
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @ScaledMetric(relativeTo: .body) private var scaleFactor: CGFloat = 1
 
     private let symbolName: String?
     private let monogram: String?
@@ -272,34 +261,34 @@ public struct ItemTileBadge: View {
     }
 
     public var body: some View {
-        let shape = RoundedRectangle(cornerRadius: VaultTokens.tileCornerRadius, style: .continuous)
+        let resolvedSize = size * min(scaleFactor, 1.35)
+        let cornerRadius = max(8, round(resolvedSize * 0.24))
+        let shape = ConcentricRectangle(corners: .concentric(minimum: .fixed(cornerRadius)), isUniform: true)
         let isHighContrast = colorSchemeContrast == .increased
 
         ZStack {
-            shape.fill(accentColor.opacity(isHighContrast ? 0.24 : 0.14))
+            shape.fill(accentColor.opacity(isHighContrast ? 0.22 : 0.13))
 
             if let symbolName, !symbolName.isEmpty {
                 Image(systemName: symbolName)
-                    .font(.system(size: size * 0.45, weight: .semibold))
+                    .font(.system(size: resolvedSize * 0.44, weight: .semibold))
                     .foregroundStyle(accentColor)
             } else if let text = Self.normalizedMonogram(monogram) {
                 Text(text)
-                    .font(.system(size: size * 0.42, weight: .bold, design: .rounded))
+                    .font(.system(size: resolvedSize * 0.42, weight: .bold, design: .rounded))
                     .foregroundStyle(accentColor)
                     .minimumScaleFactor(0.6)
                     .lineLimit(1)
             } else {
                 Image(systemName: "key.fill")
-                    .font(.system(size: size * 0.45, weight: .semibold))
+                    .font(.system(size: resolvedSize * 0.44, weight: .semibold))
                     .foregroundStyle(accentColor)
             }
         }
-        .frame(width: size, height: size)
+        .frame(width: resolvedSize, height: resolvedSize)
         .overlay {
             if isHighContrast {
-                shape.strokeBorder(accentColor.opacity(0.75), lineWidth: 1)
-            } else if colorScheme == .dark {
-                shape.strokeBorder(accentColor.opacity(0.28), lineWidth: 0.5)
+                shape.stroke(accentColor.opacity(0.75), lineWidth: 1)
             }
         }
         .accessibilityHidden(true)

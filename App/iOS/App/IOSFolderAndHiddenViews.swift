@@ -25,41 +25,40 @@ struct IOSFolderDetailView: View {
     }
 
     var body: some View {
-        List {
+        let items = items
+        List(items) { item in
+            NavigationLink(value: IOSVaultRoute.item(item.id)) {
+                VaultItemRow(summary: item, showUsername: store.policy.showUsernamesInList)
+            }
+            .iosVaultRowActions(
+                item: item,
+                onCopyPassword: { store.copyPassword(for: item) },
+                onTrash: {
+                    trashHapticTrigger &+= 1
+                    store.softDelete(item: item)
+                },
+                onArchive: {
+                    trashHapticTrigger &+= 1
+                    Task { await store.archive(id: item.id) }
+                }
+            )
+        }
+        .listStyle(.insetGrouped)
+        .overlay {
             if items.isEmpty {
                 ContentUnavailableView {
                     Label { Text("Empty Folder", bundle: .vaultUI) } icon: { Image(systemName: "folder") }
                 } description: {
                     Text("Add an item to this folder using the + button.", bundle: .vaultUI)
                 }
-                .listRowBackground(Color.clear)
-            } else {
-                ForEach(items) { item in
-                    NavigationLink(value: IOSVaultRoute.item(item.id)) {
-                        VaultItemRow(summary: item, showUsername: store.policy.showUsernamesInList)
-                    }
-                    .iosVaultRowActions(
-                        item: item,
-                        onCopyPassword: { store.copyPassword(for: item) },
-                        onTrash: {
-                            trashHapticTrigger &+= 1
-                            store.softDelete(item: item)
-                        },
-                        onArchive: {
-                            trashHapticTrigger &+= 1
-                            Task { await store.archive(id: item.id) }
-                        }
-                    )
-                }
             }
         }
-        .listStyle(.insetGrouped)
         .navigationTitle(folder.map { Text(verbatim: $0.name) } ?? Text("Folder", bundle: .vaultUI))
         .navigationBarTitleDisplayMode(.large)
         .sensoryFeedback(.impact(weight: .medium), trigger: trashHapticTrigger)
         .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                if let folder {
+            if let folder {
+                ToolbarItem(placement: .topBarTrailing) {
                     Menu {
                         Button { store.beginRenameFolder(folder) } label: {
                             Label { Text("Rename Folder", bundle: .vaultUI) } icon: { Image(systemName: "pencil") }
@@ -70,6 +69,11 @@ struct IOSFolderDetailView: View {
                     } label: { Image(systemName: "ellipsis") }
                     .accessibilityLabel(Text("Folder Actions", bundle: .vaultUI))
                 }
+
+                ToolbarSpacer(.fixed, placement: .topBarTrailing)
+            }
+
+            ToolbarItem(placement: .topBarTrailing) {
                 Button(action: onNewItemInFolder) { Image(systemName: "plus") }
                     .accessibilityLabel(Text("New Item", bundle: .vaultUI))
             }
@@ -94,8 +98,13 @@ struct IOSHiddenItemsView: View {
 
     var body: some View {
         let isTrash = scope == .trashed
-        List {
-            if primaryItems.isEmpty {
+        let items = primaryItems
+        List(items) { item in
+            hiddenRow(item: item, isTrashed: isTrash)
+        }
+        .listStyle(.insetGrouped)
+        .overlay {
+            if items.isEmpty {
                 ContentUnavailableView {
                     Label {
                         Text(isTrash ? "Trash Is Empty" : "No Archived Items", bundle: .vaultUI)
@@ -110,12 +119,8 @@ struct IOSHiddenItemsView: View {
                         bundle: .vaultUI
                     )
                 }
-                .listRowBackground(Color.clear)
-            } else {
-                ForEach(primaryItems) { hiddenRow(item: $0, isTrashed: isTrash) }
             }
         }
-        .listStyle(.insetGrouped)
         .navigationTitle(Text(isTrash ? "Trash" : "Archived", bundle: .vaultUI))
         .sensoryFeedback(.warning, trigger: warningHapticTrigger)
         .sensoryFeedback(.impact(weight: .medium), trigger: trashHapticTrigger)

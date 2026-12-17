@@ -5,6 +5,7 @@ import VaultCore
 /// Unified cross-platform single-server sign-in screen.
 public struct LoginScreen: View {
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private let viewModel: LoginViewModel
     private let onAuthenticated: () -> Void
@@ -33,17 +34,22 @@ public struct LoginScreen: View {
                 headerSection
                 if let challenge = viewModel.twoFactorChallenge {
                     twoFactorCard(viewModel: viewModel, challenge: challenge)
+                        .transition(.opacity)
                 } else {
                     credentialsCard(viewModel: viewModel)
+                        .transition(.opacity)
                 }
             }
+            .animation(VaultMotion.smooth(reduceMotion: reduceMotion), value: viewModel.twoFactorChallenge != nil)
             .frame(maxWidth: 420)
             .padding(.horizontal, VaultTokens.Spacing.xl)
             .padding(.vertical, 32)
             .frame(maxWidth: .infinity)
         }
         .scrollBounceBehavior(.basedOnSize)
-        .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
+        #if os(iOS)
+        .background(VaultTokens.Colors.groupedBackground)
+        #endif
         .sensoryFeedback(.error, trigger: authFailureCount)
         .sensoryFeedback(.success, trigger: authSuccessCount)
         .onChange(of: viewModel.twoFactorChallenge != nil) { _, is2FA in
@@ -81,7 +87,7 @@ public struct LoginScreen: View {
     private var headerSection: some View {
         VStack(spacing: VaultTokens.Spacing.sm) {
             OpenVaultAppIconTile(size: 64)
-            Text("OpenVault").font(.title2.weight(.bold))
+            Text("OpenVault", bundle: .module).font(VaultTokens.Typography.title)
             Text(
                 viewModel.twoFactorChallenge == nil
                     ? "Sign in to your Vaultwarden server"
@@ -157,28 +163,35 @@ public struct LoginScreen: View {
                             .accessibilityIdentifier("login-password-field")
 
                             Button { showPassword.toggle() } label: {
-                                Image(systemName: showPassword ? "eye.slash" : "eye").foregroundStyle(.secondary)
+                                Image(systemName: showPassword ? "eye.slash" : "eye")
+                                    .foregroundStyle(.secondary)
+                                    #if !os(macOS)
+                                    .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
+                                    .contentShape(Rectangle())
+                                    #endif
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel(showPassword ? Text("Hide password", bundle: .module) : Text("Show password", bundle: .module))
+                            #if os(macOS)
+                            .help(showPassword ? Text("Hide password", bundle: .module) : Text("Show password", bundle: .module))
+                            #endif
                         }
                     }
 
                     if viewModel.hasHomelabOverrides {
                         Button { isPresentingHomelabSheet = true } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "network.badge.shield.half.filled")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(VaultTokens.Colors.strong)
+                            Label {
                                 Text("Custom HTTP headers configured", bundle: .module)
                                     .font(VaultTokens.Typography.caption)
-                                    .foregroundStyle(.secondary)
-                                Spacer(minLength: 0)
+                            } icon: {
+                                Image(systemName: "network.badge.shield.half.filled")
                             }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(VaultTokens.Colors.strong.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.bordered)
+                        .buttonBorderShape(.capsule)
+                        .controlSize(.small)
+                        .tint(VaultTokens.Colors.strong)
                         .disabled(viewModel.isSubmitting)
                     }
                 }
@@ -191,7 +204,7 @@ public struct LoginScreen: View {
                 }
                 .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.glassProminent)
             .controlSize(.large)
             .disabled(!viewModel.canSubmit)
             .accessibilityIdentifier("login-submit-button")
@@ -200,16 +213,23 @@ public struct LoginScreen: View {
                 Button { isPresentingHomelabSheet = true } label: {
                     Label { Text("Homelab Networking", bundle: .module) } icon: { Image(systemName: "network.badge.shield.half.filled") }
                         .font(VaultTokens.Typography.footnote)
+                        #if !os(macOS)
+                        .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
+                        #endif
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderless)
                 .foregroundStyle(.secondary)
 
                 Spacer()
 
                 Button { openPasswordHintAlert() } label: {
-                    Text("Get Password Hint", bundle: .module).font(VaultTokens.Typography.footnote)
+                    Text("Get Password Hint", bundle: .module)
+                        .font(VaultTokens.Typography.footnote)
+                        #if !os(macOS)
+                        .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
+                        #endif
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderless)
                 .foregroundStyle(.secondary)
                 .disabled(viewModel.isRequestingPasswordHint)
             }
@@ -238,8 +258,9 @@ public struct LoginScreen: View {
                     if viewModel.isWebAuthnTwoFactorActive {
                         VStack(spacing: VaultTokens.Spacing.sm) {
                             Image(systemName: "key.radiowaves.forward.fill")
-                                .font(.system(size: 32))
+                                .font(.largeTitle)
                                 .foregroundStyle(Color.accentColor)
+                                .accessibilityHidden(true)
                             Text("Use your security key or passkey to complete sign-in.", bundle: .module)
                                 .font(VaultTokens.Typography.subheadline)
                                 .foregroundStyle(.secondary)
@@ -293,7 +314,7 @@ public struct LoginScreen: View {
                     }
                     .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.glassProminent)
                 .controlSize(.large)
                 .disabled(isPerformingWebAuthn || viewModel.isSubmitting)
             } else {
@@ -304,15 +325,19 @@ public struct LoginScreen: View {
                     }
                     .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.glassProminent)
                 .controlSize(.large)
                 .disabled(!viewModel.canSubmit)
             }
 
             Button { viewModel.cancelTwoFactor() } label: {
-                Text("Back to Sign In", bundle: .module).font(VaultTokens.Typography.footnote)
+                Text("Back to Sign In", bundle: .module)
+                    .font(VaultTokens.Typography.footnote)
+                    #if !os(macOS)
+                    .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
+                    #endif
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.borderless)
             .foregroundStyle(.secondary)
         }
     }

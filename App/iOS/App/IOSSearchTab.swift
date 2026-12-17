@@ -7,7 +7,6 @@ import VaultUI
 
 struct IOSSearchTab: View {
     let store: VaultStore
-    @Binding var isSearchPresented: Bool
     let onPresentEdit: (IOSEditPresentation) -> Void
     let onOpenSettings: () -> Void
     let onActivity: () -> Void
@@ -45,7 +44,7 @@ struct IOSSearchTab: View {
                 .listStyle(.insetGrouped)
                 .scrollDismissesKeyboard(.interactively)
                 .navigationTitle(Text("Search", bundle: .vaultUI))
-                .searchable(text: $searchQuery, isPresented: $isSearchPresented, prompt: Text("Search vault", bundle: .vaultUI))
+                .searchable(text: $searchQuery, prompt: Text("Search vault", bundle: .vaultUI))
                 .toolbar {
                     ToolbarItem(placement: .topBarTrailing) {
                         IOSSettingsGearButton(action: onOpenSettings)
@@ -66,7 +65,8 @@ struct IOSSearchTab: View {
     }
 
     private var searchListContent: some View {
-        List {
+        let results = matchingItems
+        return List {
             if trimmedQuery.isEmpty || hasActiveChipFilter {
                 Section {
                     IOSTypeFilterStrip(
@@ -83,21 +83,7 @@ struct IOSSearchTab: View {
                 }
             }
 
-            if trimmedQuery.isEmpty && !hasActiveChipFilter {
-                ContentUnavailableView {
-                    Label { Text("Search Vault", bundle: .vaultUI) } icon: { Image(systemName: "magnifyingglass") }
-                } description: {
-                    Text("Search by item name, username, or website.", bundle: .vaultUI)
-                }
-                .listRowBackground(Color.clear)
-            } else if matchingItems.isEmpty {
-                Group {
-                    if trimmedQuery.isEmpty { ContentUnavailableView.search }
-                    else { ContentUnavailableView.search(text: searchQuery) }
-                }
-                .listRowBackground(Color.clear)
-            } else {
-                let results = matchingItems
+            if !results.isEmpty {
                 Section {
                     ForEach(results) { item in
                         NavigationLink(value: item.id) {
@@ -123,6 +109,22 @@ struct IOSSearchTab: View {
                         Text("\(results.count) Results", bundle: .vaultUI)
                     }
                 }
+            }
+        }
+        .overlay {
+            if trimmedQuery.isEmpty && !hasActiveChipFilter {
+                ContentUnavailableView {
+                    Label { Text("Search Vault", bundle: .vaultUI) } icon: { Image(systemName: "magnifyingglass") }
+                } description: {
+                    Text("Search by item name, username, or website.", bundle: .vaultUI)
+                }
+                .allowsHitTesting(false)
+            } else if results.isEmpty {
+                Group {
+                    if trimmedQuery.isEmpty { ContentUnavailableView.search }
+                    else { ContentUnavailableView.search(text: searchQuery) }
+                }
+                .allowsHitTesting(false)
             }
         }
     }
