@@ -2,8 +2,7 @@ import SwiftUI
 import VaultBase
 import VaultCore
 
-/// Single workspace-level modifier presenting the unified `RepromptPasswordSheet`, folder
-/// create/rename/delete alerts, destructive confirmations, and error alerts directly from `VaultStore`.
+/// Presents workspace alerts and the master-password reprompt for the active window or sheet.
 public struct WorkspaceAlertsAndRepromptModifier: ViewModifier {
     @Bindable var store: VaultStore
     let isActive: Bool
@@ -15,40 +14,10 @@ public struct WorkspaceAlertsAndRepromptModifier: ViewModifier {
         self.onFolderDeleted = onFolderDeleted
     }
 
-    private var isTextFolderDialogPresented: Binding<Bool> {
+    private var isDialogPresented: Binding<Bool> {
         Binding(
-            get: {
-                guard isActive else { return false }
-                switch store.activeDialog {
-                case .createFolder, .renameFolder: return true
-                default: return false
-                }
-            },
+            get: { isActive && store.activeDialog != nil },
             set: { if !$0 { store.activeDialog = nil; store.folderNameDraft = "" } }
-        )
-    }
-
-    private var isDeleteFolderPresented: Binding<Bool> {
-        Binding(
-            get: {
-                guard isActive else { return false }
-                if case .deleteFolder = store.activeDialog { return true }
-                return false
-            },
-            set: { if !$0 { store.activeDialog = nil } }
-        )
-    }
-
-    private var isDestructivePresented: Binding<Bool> {
-        Binding(
-            get: {
-                guard isActive else { return false }
-                switch store.activeDialog {
-                case .permanentDelete, .bulkPermanentDelete, .emptyTrash: return true
-                default: return false
-                }
-            },
-            set: { if !$0 { store.activeDialog = nil } }
         )
     }
 
@@ -67,9 +36,7 @@ public struct WorkspaceAlertsAndRepromptModifier: ViewModifier {
     }
 
     public func body(content: Content) -> some View {
-        let isRename: Bool = { if case .renameFolder = store.activeDialog { return true }; return false }()
-        let trimmedName = store.folderNameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-
+        let dialog = store.activeDialog
         content
             .sheet(item: activeRepromptBinding) { pending in
                 RepromptPasswordSheet(
@@ -78,77 +45,72 @@ public struct WorkspaceAlertsAndRepromptModifier: ViewModifier {
                     onCancel: { store.pendingReprompt = nil }
                 )
             }
-            .alert(Text(isRename ? "Rename Folder" : "New Folder", bundle: .module), isPresented: isTextFolderDialogPresented) {
-                TextField(text: $store.folderNameDraft, prompt: Text("Folder name", bundle: .module)) {
-                    Text("Folder name", bundle: .module)
+            .alert(dialog.map(dialogTitle) ?? Text(""), isPresented: isDialogPresented, presenting: dialog) { dialog in
+                dialogActions(dialog)
+                Button(role: .cancel) {}
+            } message: { dialog in
+                switch dialog {
+                case .createFolder, .renameFolder:
+                    EmptyView()
+                case .deleteFolder:
+                    Text("Items inside this folder will become unfiled and will not be deleted.", bundle: .module)
+                case .permanentDelete, .bulkPermanentDelete, .emptyTrash:
+                    Text("This action cannot be undone.", bundle: .module)
                 }
-                .onSubmit { submitFolderTextDialog() }
-                Button { submitFolderTextDialog() } label: { Text("Save", bundle: .module) }
-                    .disabled(trimmedName.isEmpty)
-                Button(role: .cancel) {
-                    store.activeDialog = nil
-                    store.folderNameDraft = ""
-                } label: { Text("Cancel", bundle: .module) }
             }
-            .alert(Text("Delete Folder?", bundle: .module), isPresented: isDeleteFolderPresented) {
-                Button(role: .destructive) {
-                    if case .deleteFolder(let folder) = store.activeDialog {
-                        Task { await store.confirmDeleteFolder(folder, onDeleted: onFolderDeleted) }
-                    }
-                } label: { Text("Delete", bundle: .module) }
-                Button(role: .cancel) { store.activeDialog = nil } label: { Text("Cancel", bundle: .module) }
-            } message: {
-                Text("Items inside this folder will become unfiled and will not be deleted.", bundle: .module)
-            }
-            .confirmationDialog(destructiveTitle, isPresented: isDestructivePresented, titleVisibility: .visible) {
-                Button(role: .destructive) {
-                    switch store.activeDialog {
-                    case .permanentDelete(let item):
-                        store.confirmPermanentDelete(item)
-                    case .bulkPermanentDelete(let items):
-                        store.confirmBulkPermanentDelete(items)
-                    case .emptyTrash:
-                        store.confirmEmptyTrash()
-                    default:
-                        break
-                    }
-                } label: { destructiveButtonLabel }
-                Button(role: .cancel) { store.activeDialog = nil } label: { Text("Cancel", bundle: .module) }
-            } message: {
-                Text("This action cannot be undone.", bundle: .module)
-            }
-            .alert(Text("Error", bundle: .module), isPresented: isErrorPresented) {
-                Button(role: .cancel) { store.errorMessage = nil } label: { Text("OK", bundle: .module) }
-            } message: {
-                Text(verbatim: store.errorMessage ?? "")
+            .alert(Text("Error", bundle: .module), isPresented: isErrorPresented, presenting: store.errorMessage) { _ in
+                Button(role: .close) {}
+            } message: { error in
+                Text(verbatim: error)
             }
     }
 
-    private func submitFolderTextDialog() {
-        guard !store.folderNameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        switch store.activeDialog {
-        case .createFolder:
-            Task { await store.confirmCreateFolder() }
-        case .renameFolder(let folder):
-            Task { await store.confirmRenameFolder(folder) }
-        default:
-            break
+    @ViewBuilder
+    private func dialogActions(_ dialog: VaultWorkspaceDialog) -> some View {
+        switch dialog {
+        case .createFolder, .renameFolder:
+            TextField(text: $store.folderNameDraft, prompt: Text("Folder name", bundle: .module)) {
+                Text("Folder name", bundle: .module)
+            }
+            Button(role: .confirm) {
+                let name = store.folderNameDraft
+                switch dialog {
+                case .createFolder:
+                    Task { await store.confirmCreateFolder(name: name) }
+                case .renameFolder(let folder):
+                    Task { await store.confirmRenameFolder(folder, name: name) }
+                default:
+                    break
+                }
+            } label: { Text("Save", bundle: .module) }
+                .disabled(store.folderNameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        case .deleteFolder(let folder):
+            Button(role: .destructive) {
+                Task { await store.confirmDeleteFolder(folder, onDeleted: onFolderDeleted) }
+            } label: { Text("Delete", bundle: .module) }
+        case .permanentDelete(let item):
+            Button(role: .destructive) { store.confirmPermanentDelete(item) } label: {
+                Text("Delete Permanently", bundle: .module)
+            }
+        case .bulkPermanentDelete(let items):
+            Button(role: .destructive) { store.confirmBulkPermanentDelete(items) } label: {
+                Text("Delete Permanently", bundle: .module)
+            }
+        case .emptyTrash:
+            Button(role: .destructive) { store.confirmEmptyTrash() } label: {
+                Text("Empty Trash", bundle: .module)
+            }
         }
     }
 
-    private var destructiveTitle: Text {
-        switch store.activeDialog {
-        case .emptyTrash: Text("Empty Trash?", bundle: .module)
+    private func dialogTitle(_ dialog: VaultWorkspaceDialog) -> Text {
+        switch dialog {
+        case .createFolder: Text("New Folder", bundle: .module)
+        case .renameFolder: Text("Rename Folder", bundle: .module)
+        case .deleteFolder: Text("Delete Folder?", bundle: .module)
         case .permanentDelete: Text("Delete Item Permanently?", bundle: .module)
         case .bulkPermanentDelete(let items): Text("Delete \(items.count) Items Permanently?", bundle: .module)
-        default: Text("")
-        }
-    }
-
-    private var destructiveButtonLabel: Text {
-        switch store.activeDialog {
-        case .emptyTrash: Text("Empty Trash", bundle: .module)
-        default: Text("Delete Permanently", bundle: .module)
+        case .emptyTrash: Text("Empty Trash?", bundle: .module)
         }
     }
 }

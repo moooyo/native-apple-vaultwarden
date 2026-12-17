@@ -484,8 +484,9 @@ public struct ItemDetailScreen: View {
                         Divider()
                         if let item = store.item(for: cipherID) {
                             Button(role: .destructive) {
-                                store.softDelete(item: item)
-                                if dismissOnDelete { dismiss() }
+                                store.softDelete(item: item) {
+                                    if dismissOnDelete { dismiss() }
+                                }
                             } label: {
                                 Label { Text("Move to Trash", bundle: .module) } icon: { Image(systemName: "trash") }
                             }

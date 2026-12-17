@@ -206,13 +206,10 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         runTask { [weak self] in
             guard let self else { return }
             do {
-                let engine = try await self.unlockEngine(reason: String(localized: "Unlock OpenVault to browse credentials.", bundle: .vaultUI))
+                _ = try await self.unlockEngine(reason: String(localized: "Unlock OpenVault to browse credentials.", bundle: .vaultUI))
                 guard !Task.isCancelled else { return }
-                let matches = try await engine.candidates(forDomains: domains, kind: kind)
-                guard !Task.isCancelled else { return }
-                self.pickerModel.candidates = matches
-                self.pickerModel.statusMessage = nil
                 self.pickerModel.canRetryUnlock = false
+                self.handleSearch(query: self.pickerModel.searchText.trimmingCharacters(in: .whitespacesAndNewlines))
             } catch {
                 guard !Task.isCancelled else { return }
                 self.pickerModel.candidates = []
@@ -241,7 +238,11 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 guard !Task.isCancelled else { return }
                 self.pickerModel.candidates = results
                 self.pickerModel.statusMessage = nil
-            } catch {}
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.pickerModel.statusKind = .error
+                self.pickerModel.statusMessage = error.localizedDescription
+            }
         }
     }
 

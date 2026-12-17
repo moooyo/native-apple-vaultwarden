@@ -29,12 +29,17 @@ struct AutoFillPickerView: View {
 
     var body: some View {
         NavigationStack {
-            List(model.candidates) { candidate in
-                Button {
-                    selectionTrigger &+= 1
-                    model.onSelect(candidate)
-                } label: {
-                    candidateRow(candidate)
+            List {
+                if !model.candidates.isEmpty, model.statusKind == .error, let message = model.statusMessage {
+                    ErrorBannerView(message: message, isInline: true)
+                }
+                ForEach(model.candidates) { candidate in
+                    Button {
+                        selectionTrigger &+= 1
+                        model.onSelect(candidate)
+                    } label: {
+                        candidateRow(candidate)
+                    }
                 }
             }
             #if os(iOS)

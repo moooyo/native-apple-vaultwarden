@@ -441,10 +441,11 @@ public final class VaultStore {
         await performMutation { _ = try await self.engine.toggleFavorite(id: id) }
     }
 
-    public func softDelete(item: VaultItemIndex) {
+    public func softDelete(item: VaultItemIndex, onDeleted: (@MainActor () -> Void)? = nil) {
         runWithRepromptIfNeeded(reprompt: item.reprompt, reason: String(localized: "Confirm master password to move item to Trash", bundle: .module)) { pw in
             try await self.engine.softDeleteCipher(id: item.id, repromptPassword: pw)
             await self.ensureSyncedIfNotStreaming()
+            onDeleted?()
             self.toastCoordinator.show(
                 message: String(localized: "Moved to Trash", bundle: .module),
                 undoTitle: String(localized: "Undo", bundle: .module),
@@ -612,8 +613,8 @@ public final class VaultStore {
     public func beginRenameFolder(_ folder: FolderSummary) { folderNameDraft = folder.name; activeDialog = .renameFolder(folder) }
     public func beginDeleteFolder(_ folder: FolderSummary) { activeDialog = .deleteFolder(folder) }
 
-    public func confirmCreateFolder() async {
-        let name = folderNameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+    public func confirmCreateFolder(name: String) async {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return }
         activeDialog = nil
         await performMutation(toast: String(localized: "Folder created", bundle: .module)) {
@@ -621,8 +622,8 @@ public final class VaultStore {
         }
     }
 
-    public func confirmRenameFolder(_ folder: FolderSummary) async {
-        let name = folderNameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+    public func confirmRenameFolder(_ folder: FolderSummary, name: String) async {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return }
         activeDialog = nil
         await performMutation(toast: String(localized: "Folder renamed", bundle: .module)) {

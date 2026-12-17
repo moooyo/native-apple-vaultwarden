@@ -13,6 +13,49 @@ private final class UIStubKeychainItemStore: KeychainItemStore, @unchecked Senda
     func remove(account: String, accessGroup: String) async throws { _ = lock.withLock { storage.removeValue(forKey: account) } }
 }
 
+private final class UIFolderURLProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        let url = request.url!
+        let data: Data
+        let status: Int
+        switch url.path {
+        case "/identity/connect/token":
+            status = 200
+            data = Data(#"{"access_token":"test-token","expires_in":3600,"token_type":"Bearer"}"#.utf8)
+        case "/api/folders":
+            do {
+                let decoder = BitwardenJSON.decoder()
+                let folder: FolderRequest
+                if let body = request.httpBody {
+                    folder = try decoder.decode(FolderRequest.self, from: body)
+                } else {
+                    let stream = try #require(request.httpBodyStream)
+                    stream.open()
+                    defer { stream.close() }
+                    var bytes = [UInt8](repeating: 0, count: 4096)
+                    let count = stream.read(&bytes, maxLength: bytes.count)
+                    folder = try decoder.decode(FolderRequest.self, from: Data(bytes.prefix(max(count, 0))))
+                }
+                data = try BitwardenJSON.encoder().encode(FolderResponse(id: "new-folder", name: folder.name, revisionDate: Date()))
+                status = 200
+            } catch {
+                client?.urlProtocol(self, didFailWithError: error)
+                return
+            }
+        default:
+            status = 404
+            data = Data()
+        }
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
 @Suite("VaultUI Store & Screens")
 @MainActor
 struct VaultUIScreenTests {
@@ -27,6 +70,49 @@ struct VaultUIScreenTests {
             keychain: keychain,
             identityPublisher: NoopCredentialIdentityPublisher()
         )
+    }
+
+    @Test("Folder save uses the submitted name after the presentation clears its draft")
+    func folderSaveAfterDismissal() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ov-folder-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let database = VaultDatabase(directoryURL: root)
+        let keychain = KeychainStore(configuration: .dataProtection(accessGroup: "test.ui", service: "test.ui"), itemStore: UIStubKeychainItemStore())
+        let session = URLSessionConfiguration.ephemeral
+        session.protocolClasses = [UIFolderURLProtocol.self]
+        let engine = VaultEngine(
+            database: database,
+            keychain: keychain,
+            identityPublisher: NoopCredentialIdentityPublisher(),
+            configuration: .init(urlSessionConfiguration: session, enableAutomaticBackgroundSync: false)
+        )
+        let password = "FixturePassword123!"
+        let email = "ui@example.com"
+        let kdf = KdfParameters.pbkdf2(iterations: 5_000)
+        let masterKey = try KDF.deriveMasterKey(password: password, email: email, parameters: kdf)
+        defer { masterKey.erase() }
+        let stretched = try KeyStretch.stretchMasterKey(masterKey)
+        defer { stretched.erase() }
+        let userKey = try SymmetricCryptoKey.random()
+        defer { userKey.erase() }
+        let wrappedKey = try userKey.withLiveCombinedBytes { try SymmetricCrypto.encrypt($0, using: stretched) }
+        try await database.saveAccount(.init(id: "ui", email: email, serverURL: "https://vault.example.com", kdfConfig: kdf, protectedUserKey: wrappedKey.stringValue))
+        try await keychain.setRefreshToken("fixture-token")
+
+        let store = VaultStore(engine: engine)
+        try await store.unlockWithPassword(password)
+        store.beginCreateFolder()
+        store.folderNameDraft = "  Projects  "
+        let submittedName = store.folderNameDraft
+        store.activeDialog = nil
+        store.folderNameDraft = ""
+
+        await store.confirmCreateFolder(name: submittedName)
+
+        #expect(store.folders.map(\.name) == ["Projects"])
+        #expect(store.errorMessage == nil)
     }
 
     @Test("All SharedUI screens instantiate cleanly with VaultEngine & Store-First VaultStore")

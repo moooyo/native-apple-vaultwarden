@@ -283,14 +283,16 @@ struct MacMenuBarPopoverView: View {
             }
             .buttonStyle(.plain)
             .accessibilityAddTraits(isActive ? .isSelected : [])
-            .accessibilityAction(named: Text("Copy Username", bundle: .vaultUI)) {
-                if let username { copyQuickUsername(username, cipherID: item.id) }
-            }
-            .accessibilityAction(named: Text("Copy Password", bundle: .vaultUI)) {
-                if item.type == .login { copyQuickPassword(item: item) }
-            }
-            .accessibilityAction(named: Text("Copy Verification Code", bundle: .vaultUI)) {
-                if item.hasValidTOTP { copyQuickTOTP(item: item) }
+            .accessibilityActions {
+                if let username {
+                    Button { copyQuickUsername(username, cipherID: item.id) } label: { Text("Copy Username", bundle: .vaultUI) }
+                }
+                if item.hasPassword {
+                    Button { copyQuickPassword(item: item) } label: { Text("Copy Password", bundle: .vaultUI) }
+                }
+                if item.hasValidTOTP {
+                    Button { copyQuickTOTP(item: item) } label: { Text("Copy Verification Code", bundle: .vaultUI) }
+                }
             }
 
             if isActive {
@@ -301,7 +303,7 @@ struct MacMenuBarPopoverView: View {
                     ) { copyQuickUsername(username, cipherID: item.id) }
                 }
 
-                if item.type == .login {
+                if item.hasPassword {
                     quickActionButton(
                         symbol: copiedKey == "\(item.id)-p" ? "checkmark" : "key.fill",
                         help: "Copy Password"
@@ -395,7 +397,7 @@ struct MacMenuBarPopoverView: View {
     private func copyActiveRowPrimarySecret() {
         let items = displayedQuickItems
         guard let target = items.first(where: { $0.id == resolvedActiveRowID(in: items) }) else { return }
-        if target.type == .login {
+        if target.hasPassword {
             copyQuickPassword(item: target)
         } else if target.hasValidTOTP {
             copyQuickTOTP(item: target)
