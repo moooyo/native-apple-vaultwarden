@@ -10,6 +10,11 @@ set -euo pipefail
 # Optional local defaults (gitignored): .openvault.signing.local at repository root
 #   OPENVAULT_DEVELOPMENT_TEAM=YOUR_TEAM_ID
 #   OPENVAULT_BUNDLE_ID=dev.moooyo.openvault
+#   OPENVAULT_SIGN_IDENTITY=...
+#   OPENVAULT_MACOS_APP_PROFILE=...
+#   OPENVAULT_MACOS_AUTOFILL_PROFILE=...
+#   OPENVAULT_IOS_APP_PROFILE=...
+#   OPENVAULT_IOS_AUTOFILL_PROFILE=...
 
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 LOCAL_SIGNING_CONFIG="$REPO_ROOT/.openvault.signing.local"
@@ -30,6 +35,11 @@ if [[ -f "$LOCAL_SIGNING_CONFIG" ]]; then
     case "$key" in
       OPENVAULT_DEVELOPMENT_TEAM) : "${OPENVAULT_DEVELOPMENT_TEAM:=$val}" ;;
       OPENVAULT_BUNDLE_ID) : "${OPENVAULT_BUNDLE_ID:=$val}" ;;
+      OPENVAULT_SIGN_IDENTITY) : "${OPENVAULT_SIGN_IDENTITY:=$val}" ;;
+      OPENVAULT_MACOS_APP_PROFILE) : "${OPENVAULT_MACOS_APP_PROFILE:=$val}" ;;
+      OPENVAULT_MACOS_AUTOFILL_PROFILE) : "${OPENVAULT_MACOS_AUTOFILL_PROFILE:=$val}" ;;
+      OPENVAULT_IOS_APP_PROFILE) : "${OPENVAULT_IOS_APP_PROFILE:=$val}" ;;
+      OPENVAULT_IOS_AUTOFILL_PROFILE) : "${OPENVAULT_IOS_AUTOFILL_PROFILE:=$val}" ;;
     esac
   done < "$LOCAL_SIGNING_CONFIG"
 fi
@@ -39,6 +49,7 @@ usage() {
 Usage: build.sh <macos|ios> [options]
   --team TEAM_ID           Apple Developer Team ID (or OPENVAULT_DEVELOPMENT_TEAM / .openvault.signing.local)
   --bundle-id ID           Base Bundle ID prefix (default: dev.moooyo.openvault)
+  --sign-identity ID       Explicit signing identity (switches to Manual signing)
   --configuration CFG      Release or Debug (default: Release)
   --simulator              Build iOS for Simulator instead of physical device (ios only)
   --device UDID            Physical iOS device UDID for --install (auto-detects single paired device if omitted)
@@ -58,6 +69,11 @@ shift
 
 TEAM_ID="${OPENVAULT_DEVELOPMENT_TEAM:-}"
 BUNDLE_ID="${OPENVAULT_BUNDLE_ID:-dev.moooyo.openvault}"
+SIGN_IDENTITY="${OPENVAULT_SIGN_IDENTITY:-}"
+MACOS_APP_PROFILE="${OPENVAULT_MACOS_APP_PROFILE:-}"
+MACOS_AUTOFILL_PROFILE="${OPENVAULT_MACOS_AUTOFILL_PROFILE:-}"
+IOS_APP_PROFILE="${OPENVAULT_IOS_APP_PROFILE:-}"
+IOS_AUTOFILL_PROFILE="${OPENVAULT_IOS_AUTOFILL_PROFILE:-}"
 CONFIGURATION="Release"
 SIMULATOR=0
 DEVICE_ID=""
@@ -69,6 +85,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --team) TEAM_ID="$2"; shift 2 ;;
     --bundle-id) BUNDLE_ID="$2"; shift 2 ;;
+    --sign-identity) SIGN_IDENTITY="$2"; shift 2 ;;
     --configuration) CONFIGURATION="$2"; shift 2 ;;
     --simulator) SIMULATOR=1; shift ;;
     --device) DEVICE_ID="$2"; shift 2 ;;
@@ -121,6 +138,10 @@ if [[ "$PLATFORM" == "macos" ]]; then
   DEST="platform=macOS"
   APP_PATH="$DERIVED/Build/Products/${CONFIGURATION}/OpenVault.app"
   AUTOFILL_PATH="$APP_PATH/Contents/PlugIns/OpenVaultAutoFill.appex"
+  APP_PROFILE="$MACOS_APP_PROFILE"
+  AUTOFILL_PROFILE="$MACOS_AUTOFILL_PROFILE"
+  APP_PROFILE_VAR="OPENVAULT_MACOS_APP_PROFILE"
+  AUTOFILL_PROFILE_VAR="OPENVAULT_MACOS_AUTOFILL_PROFILE"
 else
   SCHEME="OpenVault-iOS"
   if [[ "$SIMULATOR" -eq 1 ]]; then
@@ -131,6 +152,10 @@ else
     APP_PATH="$DERIVED/Build/Products/${CONFIGURATION}-iphoneos/OpenVault.app"
   fi
   AUTOFILL_PATH="$APP_PATH/PlugIns/OpenVaultAutoFill.appex"
+  APP_PROFILE="$IOS_APP_PROFILE"
+  AUTOFILL_PROFILE="$IOS_AUTOFILL_PROFILE"
+  APP_PROFILE_VAR="OPENVAULT_IOS_APP_PROFILE"
+  AUTOFILL_PROFILE_VAR="OPENVAULT_IOS_AUTOFILL_PROFILE"
 fi
 
 BUILD_ARGS=(
@@ -144,7 +169,21 @@ BUILD_ARGS=(
 )
 
 if [[ "$NEEDS_SIGNING" -eq 1 ]]; then
-  BUILD_ARGS+=("DEVELOPMENT_TEAM=$TEAM_ID" -allowProvisioningUpdates)
+  BUILD_ARGS+=("DEVELOPMENT_TEAM=$TEAM_ID")
+  if [[ -n "$SIGN_IDENTITY" || -n "$APP_PROFILE" || -n "$AUTOFILL_PROFILE" ]]; then
+    BUILD_ARGS+=(
+      "CODE_SIGN_STYLE=Manual"
+      "CODE_SIGN_IDENTITY=${SIGN_IDENTITY:-Apple Development}"
+    )
+    if [[ -n "$APP_PROFILE" ]]; then
+      BUILD_ARGS+=("${APP_PROFILE_VAR}=${APP_PROFILE}")
+    fi
+    if [[ -n "$AUTOFILL_PROFILE" ]]; then
+      BUILD_ARGS+=("${AUTOFILL_PROFILE_VAR}=${AUTOFILL_PROFILE}")
+    fi
+  else
+    BUILD_ARGS+=(-allowProvisioningUpdates)
+  fi
 else
   BUILD_ARGS+=(CODE_SIGNING_ALLOWED=NO)
 fi
