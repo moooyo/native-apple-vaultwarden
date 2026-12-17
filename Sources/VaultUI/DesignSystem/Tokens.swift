@@ -21,8 +21,6 @@ public enum VaultTokens: Sendable {
         public static let lg: CGFloat = 16
         /// 24 pt — section separation.
         public static let xl: CGFloat = 24
-        /// 32 pt — top-level hero rhythm.
-        public static let xxl: CGFloat = 32
 
         /// Minimum interactive hit target dimension (44 pt).
         public static let minTouchTarget: CGFloat = 44
@@ -47,14 +45,12 @@ public enum VaultTokens: Sendable {
     public enum Typography: Sendable {
         public static let largeTitle: Font = .largeTitle.weight(.bold)
         public static let title: Font = .title2.weight(.bold)
-        public static let sectionTitle: Font = .title3.weight(.semibold)
         public static let headline: Font = .headline
         public static let body: Font = .body
         public static let subheadline: Font = .subheadline
         public static let footnote: Font = .footnote
         public static let caption: Font = .caption
         public static let monospacedCode: Font = .system(.title3, design: .monospaced).weight(.semibold)
-        public static let monospacedCodeLarge: Font = .system(.largeTitle, design: .monospaced).weight(.bold)
         public static let monospacedSecret: Font = .system(.body, design: .monospaced)
     }
 
@@ -125,19 +121,10 @@ public enum VaultTokens: Sendable {
             #endif
         }
 
-        #if os(macOS)
-        public static var selectedContentBackground: Color {
-            Color(nsColor: .selectedContentBackgroundColor)
-        }
-        #endif
-
         public static var highContrastBorder: Color {
             Color.primary.opacity(0.45)
         }
     }
-
-    /// Resource bundle containing design-system assets and localization catalogs.
-    public static var resourceBundle: Bundle { .module }
 }
 
 /// Brand mark image helper loading `"OpenVaultMark"` from `Bundle.module`.

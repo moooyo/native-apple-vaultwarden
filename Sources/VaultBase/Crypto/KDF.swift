@@ -59,22 +59,14 @@ public enum KdfParameters: Sendable, Equatable, Hashable, Codable {
 
 public enum KDF {
     public static let minimumPBKDF2Iterations = 5_000
-    public static let recommendedPBKDF2Iterations = 600_000
     public static let maximumPBKDF2Iterations = 2_000_000
 
-    public static let pbkdf2IterationBounds = minimumPBKDF2Iterations...maximumPBKDF2Iterations
     public static let argon2IterationsBounds = 1...100
     public static let argon2MemoryMiBBounds = 15...1024
     public static let argon2ParallelismBounds = 1...16
     public static let maximumArgon2WorkMiBPasses: Int = 4_096
     public static let defaultMaximumMemoryKiB: Int = argon2MemoryMiBBounds.upperBound * 1024
     public static let extensionSafeMaximumMemoryKiB: Int = 64 * 1024
-
-    public static let defaultArgon2idParameters = KdfParameters.argon2id(
-        iterations: 3,
-        memoryMiB: 64,
-        parallelism: 4
-    )
 
     public enum HashPurpose: Int, Sendable, Equatable {
         case serverAuthorization = 1

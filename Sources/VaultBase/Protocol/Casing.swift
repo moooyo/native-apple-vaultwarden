@@ -142,8 +142,6 @@ public struct Failable<T: Decodable>: Decodable {
     public let value: T?
     public let error: String?
 
-    public var isSuccess: Bool { value != nil }
-
     public init(value: T) {
         self.value = value
         self.error = nil

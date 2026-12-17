@@ -59,7 +59,6 @@ public struct SSHWireReader {
         offset = bytes.count
     }
 
-    public var remainingCount: Int { bytes.count - offset }
     public var isAtEnd: Bool { offset == bytes.count }
 
     public mutating func readByte() throws -> UInt8 {
@@ -133,10 +132,6 @@ public struct SSHWireWriter {
 
     public mutating func writeByte(_ value: UInt8) {
         data.append(value)
-    }
-
-    public mutating func writeRawBytes(_ bytes: Data) {
-        data.append(bytes)
     }
 
     public mutating func writeUInt32(_ value: UInt32) {

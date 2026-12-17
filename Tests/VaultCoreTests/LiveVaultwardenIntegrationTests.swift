@@ -28,7 +28,7 @@ private enum LiveIntegrationEnv {
 @Suite("Live Vaultwarden Integration", .serialized, .enabled(if: LiveIntegrationEnv.isConfigured))
 struct LiveVaultwardenIntegrationTests {
 
-    @Test("PBKDF2 account: register, sign in, sync, revision-date short-circuit, CRUD, folders, Sends, attachments, relock")
+    @Test("PBKDF2 account: register, sign in, sync, revision-date short-circuit, CRUD, folders, attachments, relock")
     func fullPBKDF2EndToEndFlow() async throws {
         let baseURL = try #require(LiveIntegrationEnv.serverURL)
         let email = "ov-pbkdf2-\(UUID().uuidString.prefix(8).lowercased())@example.test"
