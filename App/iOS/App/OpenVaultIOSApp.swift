@@ -73,7 +73,7 @@ private struct IOSRootView: View {
                 onAuthenticated: { root.recordUserActivity() },
                 onSignOut: { Task { await store.signOut() } }
             ) { _ in
-                IOSUnlockedWorkspace(root: root, store: store)
+                IOSUnlockedWorkspace(store: store, onActivity: { root.recordUserActivity() })
                     .id(store.contentGeneration)
             }
             .animation(VaultMotion.smooth(reduceMotion: reduceMotion), value: store.isUnlocked)

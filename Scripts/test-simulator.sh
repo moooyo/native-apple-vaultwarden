@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  printf '%s\n' 'Usage: Scripts/test-simulator.sh [device-type-identifier] [runtime-identifier]' \
+    'Runs the edit and Trash/Undo UI workflow on a new, disposable iOS simulator.' \
+    'Set OPENVAULT_SIM_RESULT to a new .xcresult path to keep the result and screenshots.'
+}
+
+case "${1:-}" in -h|--help) usage; exit 0 ;; esac
+if [[ $# -gt 2 ]]; then usage >&2; exit 2; fi
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+command -v xcodegen >/dev/null
+command -v jq >/dev/null
+
+runtime="${2:-$(xcrun simctl list -j runtimes | jq -r '
+  [.runtimes[] | select(.isAvailable and (.identifier | test("^com\\.apple\\.CoreSimulator\\.SimRuntime\\.iOS-[0-9]+(-[0-9]+)*$")))]
+  | sort_by(.version | split(".") | map(tonumber)) | last | .identifier // empty
+')}"
+if [[ -z "$runtime" ]]; then printf '%s\n' 'No iOS simulator runtime is installed.' >&2; exit 1; fi
+
+device_type="${1:-$(xcrun simctl list -j runtimes | jq -r --arg runtime "$runtime" '
+  .runtimes[] | select(.identifier == $runtime)
+  | [.supportedDeviceTypes[] | select(.productFamily == "iPhone")] | first | .identifier // empty
+')}"
+if [[ -z "$device_type" ]]; then printf '%s\n' 'No iPhone device type is available for this runtime.' >&2; exit 1; fi
+
+scratch="$(mktemp -d "${TMPDIR:-/tmp}/openvault-simulator.XXXXXX")"
+device=""
+cleanup() {
+  if [[ -n "$device" ]]; then
+    xcrun simctl shutdown "$device" 2>/dev/null || true
+    if ! xcrun simctl delete "$device"; then printf 'Could not remove simulator %s\n' "$device" >&2; fi
+  fi
+  rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+result="${OPENVAULT_SIM_RESULT:-$scratch/Workflow.xcresult}"
+# Keep the generated project's local package reference relative to the scratch project.
+ln -s "$ROOT/Package.swift" "$ROOT/Package.resolved" "$ROOT/App" "$ROOT/Sources" "$ROOT/Tests" "$scratch/"
+xcodegen generate --spec "$ROOT/Tests/Simulator/project.yml" --project-root "$scratch" --project "$scratch"
+device="$(xcrun simctl create "OpenVault UI ${scratch##*.}" "$device_type" "$runtime")"
+xcrun simctl boot "$device"
+xcrun simctl bootstatus "$device" -b
+
+xcodebuild test \
+  -project "$scratch/OpenVaultSimulator.xcodeproj" \
+  -scheme VaultWorkflowUITests \
+  -destination "platform=iOS Simulator,id=$device" \
+  -parallel-testing-enabled NO \
+  -derivedDataPath "$ROOT/build/SimulatorDerivedData" \
+  -resultBundlePath "$result" \
+  CODE_SIGNING_ALLOWED=NO

@@ -504,6 +504,7 @@ public struct ItemDetailScreen: View {
                 } label: {
                     Label { Text("More", bundle: .module) } icon: { Image(systemName: "ellipsis") }
                 }
+                .accessibilityIdentifier("item-detail-more-menu")
                 .popover(isPresented: $showItemInfoPopover) {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Item Info", bundle: .module).font(VaultTokens.Typography.headline)

@@ -1,0 +1,48 @@
+name: OpenVaultSimulator
+options:
+  deploymentTarget:
+    iOS: "26.0"
+  developmentLanguage: en
+packages:
+  OpenVault:
+    path: .
+settings:
+  base:
+    SWIFT_VERSION: "6.2"
+    GENERATE_INFOPLIST_FILE: YES
+    TARGETED_DEVICE_FAMILY: "1,2"
+targets:
+  VaultFixture:
+    type: application
+    platform: iOS
+    sources:
+      - Tests/Simulator/Fixture
+      - path: App/iOS/App
+        includes: [IOSUnlockedWorkspace.swift, IOSVaultTab.swift, IOSSearchTab.swift, IOSFolderAndHiddenViews.swift]
+    dependencies:
+      - {package: OpenVault, product: VaultBase}
+      - {package: OpenVault, product: VaultCore}
+      - {package: OpenVault, product: VaultUI}
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.openvault.simulator.fixture
+        SUPPORTED_PLATFORMS: iphonesimulator
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+  VaultWorkflowUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [Tests/Simulator/UITests]
+    dependencies:
+      - target: VaultFixture
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.openvault.simulator.workflows
+        SUPPORTED_PLATFORMS: iphonesimulator
+schemes:
+  VaultWorkflowUITests:
+    build:
+      targets:
+        VaultFixture: all
+        VaultWorkflowUITests: [test]
+    test:
+      targets: [VaultWorkflowUITests]

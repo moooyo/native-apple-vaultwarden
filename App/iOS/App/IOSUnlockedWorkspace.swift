@@ -17,8 +17,8 @@ enum IOSDestination: Hashable {
 }
 
 struct IOSUnlockedWorkspace: View {
-    let root: IOSCompositionRoot
     let store: VaultStore
+    let onActivity: () -> Void
 
     @State private var selectedTab: IOSDestination = .vault
     @State private var isShowingSettings = false
@@ -46,7 +46,7 @@ struct IOSUnlockedWorkspace: View {
             forcedVerbatimTitle: forcedVerbatimTitle,
             onPresentEdit: { presentEdit($0) },
             onOpenSettings: { isShowingSettings = true },
-            onActivity: { root.recordUserActivity() }
+            onActivity: onActivity
         )
     }
 
@@ -105,7 +105,7 @@ struct IOSUnlockedWorkspace: View {
                     store: store,
                     onPresentEdit: { presentEdit($0) },
                     onOpenSettings: { isShowingSettings = true },
-                    onActivity: { root.recordUserActivity() }
+                    onActivity: onActivity
                 )
             }
 
@@ -173,7 +173,7 @@ struct IOSUnlockedWorkspace: View {
         .defaultAdaptableTabBarPlacement(.sidebar)
         .tabBarMinimizeBehavior(.onScrollDown)
         .onChange(of: selectedTab) { _, _ in
-            root.recordUserActivity()
+            onActivity()
         }
         .onChange(of: store.folders.map(\.id)) { _, folderIDs in
             if case .folder(let activeFolderID) = selectedTab, !folderIDs.contains(activeFolderID) {

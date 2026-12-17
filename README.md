@@ -58,6 +58,22 @@ OPENVAULT_DEVELOPMENT_TEAM=<YOUR_TEAM_ID> xcodegen generate
 ./Scripts/build.sh ios --simulator
 ```
 
+### Repeatable iOS Simulator UI Tests
+
+With Xcode, XcodeGen, `jq`, and an installed iOS simulator runtime:
+
+```sh
+./Scripts/test-simulator.sh
+```
+
+This runs XCUITest against a simulator-only fixture app that uses the production SwiftUI workspace, vault engine, and encrypted SQLite storage. It verifies editing and reopening after relaunch, moving an item to Trash, and restoring it with an Undo banner that leaves the navigation controls usable. The fixture uses synthetic data, an in-memory Keychain, and intercepted API responses. It does not need signing credentials or contact Vaultwarden, and does not exercise system AutoFill.
+
+The script creates and deletes its own simulator. To choose another device or runtime, pass the identifiers from `xcrun simctl list devicetypes` and `xcrun simctl list runtimes`. To retain the test report and screenshot, set `OPENVAULT_SIM_RESULT` to a new `.xcresult` path before running.
+
+### System AutoFill Acceptance
+
+Use a properly provisioned iPhone or iPad and a disposable vault account, not the simulator fixture. Enable OpenVault in **Settings → General → AutoFill & Passwords**, unlock the test vault, and enable biometric unlock. In Safari or another app, tap a test site's password field, choose OpenVault from the system picker, and select a synthetic login. Confirm that the username and password reach the receiving app. Repeat and cancel the picker to verify that neither field changes. Seeing an installed extension or its picker alone does not verify a successful fill.
+
 ### Local Vaultwarden Integration Tests
 
 ```sh
