@@ -496,14 +496,15 @@ public struct SendScreen: View {
         .background(VaultTokens.Colors.groupedBackground)
         .searchable(text: $searchQuery, placement: .toolbar, prompt: Text("Search Send", bundle: .module))
         .toolbar {
-            ToolbarItem(placement: .navigation) {
+            ToolbarSpacer(.flexible, placement: .primaryAction)
+            ToolbarItem(placement: .primaryAction) {
                 Button { isPresentingNewSend = true } label: {
                     Image(systemName: "plus")
                 }
                 .accessibilityLabel(Text("New Send", bundle: .module))
             }
             if let active {
-                ToolbarSpacer(.flexible, placement: .primaryAction)
+                ToolbarSpacer(.fixed, placement: .primaryAction)
                 ToolbarItemGroup(placement: .primaryAction) {
                     Button { editingSend = active } label: {
                         Image(systemName: "pencil")

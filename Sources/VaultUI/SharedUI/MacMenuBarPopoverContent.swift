@@ -24,7 +24,7 @@ public struct MacMenuBarPopoverContent: View {
     @State private var copiedKey: String?
     @State private var copiedResetTask: Task<Void, Never>?
     @State private var liveTOTPCodes: [String: CachedTOTP] = [:]
-    @State private var isPopoverVisible = true
+    @State private var isPopoverVisible = false
     @State private var isUnlockingWithBiometrics = false
     @State private var unlockError: String?
 

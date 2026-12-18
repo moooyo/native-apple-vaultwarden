@@ -231,11 +231,12 @@ public struct ItemDetailScreen: View {
     // MARK: - Loading & Lifecycle
 
     private func load(repromptPassword: String? = nil) async {
-        isLoading = true
-        errorMessage = nil
-        pinnedRevealedFields.removeAll()
-        hoveredRevealField = nil
-        defer { isLoading = false }
+        let shouldShowInitialSpinner = (cipher == nil)
+        if shouldShowInitialSpinner { isLoading = true }
+        if errorMessage != nil { errorMessage = nil }
+        if !pinnedRevealedFields.isEmpty { pinnedRevealedFields.removeAll() }
+        if hoveredRevealField != nil { hoveredRevealField = nil }
+        defer { if shouldShowInitialSpinner { isLoading = false } }
         do {
             let loaded = try await store.engine.cipherDetail(id: cipherID, repromptPassword: repromptPassword)
             guard !Task.isCancelled else { return }

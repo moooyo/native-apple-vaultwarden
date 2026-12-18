@@ -20,6 +20,13 @@ struct MacVaultListColumnView: View {
                     .listRowSeparator(.hidden)
             }
         }
+        .contextMenu(forSelectionType: String.self) { ids in
+            if ids.count > 1 {
+                bulkContextMenu(ids: ids)
+            } else if let singleID = ids.first, let item = store.item(for: singleID) {
+                rowContextMenu(for: item)
+            }
+        }
         .listStyle(.inset)
         .overlay { listEmptyOverlay(displayedCount: displayed.count) }
         .navigationTitle(listColumnTitle)
@@ -70,15 +77,8 @@ struct MacVaultListColumnView: View {
             showWebsiteIcons: store.policy.showWebsiteIcons,
             subtitleOverride: subtitle
         )
+        .equatable()
         .tag(item.id)
-        .contextMenu {
-            if store.selectedCipherIDs.count > 1,
-               store.selectedCipherIDs.contains(item.id) {
-                bulkContextMenu(ids: store.selectedCipherIDs)
-            } else {
-                rowContextMenu(for: item)
-            }
-        }
     }
 
     @ViewBuilder
