@@ -54,8 +54,12 @@ public struct WorkspaceAlertsAndRepromptModifier: ViewModifier {
                     EmptyView()
                 case .deleteFolder:
                     Text("Items inside this folder will become unfiled and will not be deleted.", bundle: .module)
-                case .permanentDelete, .bulkPermanentDelete, .emptyTrash:
-                    Text("This action cannot be undone.", bundle: .module)
+                case .permanentDelete:
+                    Text("This item will be permanently deleted from the server and cannot be undone.", bundle: .module)
+                case .bulkPermanentDelete(let items):
+                    Text("These \(items.count) items will be permanently deleted from the server and cannot be undone.", bundle: .module)
+                case .emptyTrash(let count):
+                    Text("All \(count) items in Trash will be permanently deleted from the server and cannot be undone.", bundle: .module)
                 }
             }
             .alert(Text("Error", bundle: .module), isPresented: isErrorPresented, presenting: store.errorMessage) { _ in
@@ -108,7 +112,7 @@ public struct WorkspaceAlertsAndRepromptModifier: ViewModifier {
         case .createFolder: Text("New Folder", bundle: .module)
         case .renameFolder: Text("Rename Folder", bundle: .module)
         case .deleteFolder: Text("Delete Folder?", bundle: .module)
-        case .permanentDelete: Text("Delete Item Permanently?", bundle: .module)
+        case .permanentDelete(let item): Text("Delete \"\(item.name)\" Permanently?", bundle: .module)
         case .bulkPermanentDelete(let items): Text("Delete \(items.count) Items Permanently?", bundle: .module)
         case .emptyTrash: Text("Empty Trash?", bundle: .module)
         }

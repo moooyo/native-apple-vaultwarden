@@ -202,9 +202,36 @@ public struct SendScreen: View {
     private func phoneSendDetailSheet(_ send: SendSummary) -> some View {
         NavigationStack {
             ScrollView {
-                sendDetailBody(send)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 16)
+                VStack(spacing: 16) {
+                    sendDetailBody(send, showHeader: false)
+
+                    HStack(spacing: 12) {
+                        if let url = URL(string: send.shareURL) {
+                            ShareLink(item: url) {
+                                Label { Text("Share…", bundle: .module) } icon: { Image(systemName: "square.and.arrow.up") }
+                                    .font(.body.weight(.semibold))
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                            .buttonBorderShape(.capsule)
+                            .controlSize(.large)
+                        }
+
+                        Button(role: .destructive) {
+                            sendPendingDelete = send
+                        } label: {
+                            Label { Text("Delete", bundle: .module) } icon: { Image(systemName: "trash") }
+                                .font(.body.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .buttonBorderShape(.capsule)
+                        .controlSize(.large)
+                    }
+                    .padding(.top, 4)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 16)
             }
             .background(VaultTokens.Colors.groupedBackground)
             .navigationTitle(send.name)
@@ -216,23 +243,18 @@ public struct SendScreen: View {
                     }
                     .accessibilityLabel(Text("Close", bundle: .module))
                 }
-                ToolbarItemGroup(placement: .primaryAction) {
+                // Rule 6: standalone "Edit" text button in its own toolbar group (`iPhone-Send.dc.html`)
+                ToolbarItem(placement: .primaryAction) {
                     Button {
                         inspectedPhoneSend = nil
                         editingSend = send
                     } label: {
                         Text("Edit", bundle: .module)
                     }
-                    Button(role: .destructive) {
-                        sendPendingDelete = send
-                    } label: {
-                        Image(systemName: "trash")
-                    }
-                    .accessibilityLabel(Text("Delete Send", bundle: .module))
                 }
             }
         }
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.fraction(0.82), .large])
     }
 
     // MARK: - iPad 2-Column Split (`iPad-Send.dc.html`)
@@ -483,10 +505,12 @@ public struct SendScreen: View {
     private func sendListRow(_ send: SendSummary, isSelected: Bool, inlineBadge: Bool = false) -> some View {
         #if os(macOS)
         let macSelected = isSelected
-        let primaryColor: Color = isSelected ? .white : .primary
-        let secondaryColor: Color = isSelected ? .white.opacity(0.85) : .secondary
+        let onFill = VaultTokens.Colors.onFill(colorScheme: colorScheme, contrast: contrast)
+        let primaryColor: Color = isSelected ? onFill : .primary
+        let secondaryColor: Color = isSelected ? onFill.opacity(0.85) : .secondary
         #else
         let macSelected = false
+        let onFill = Color.white
         let primaryColor: Color = .primary
         let secondaryColor: Color = .secondary
         #endif
@@ -499,10 +523,10 @@ public struct SendScreen: View {
             #endif
             Image(systemName: send.type == .file ? "doc.fill" : "text.alignleft")
                 .font(.system(size: tileSize * 0.44, weight: .semibold))
-                .foregroundStyle(macSelected ? Color.white : Color.secondary)
+                .foregroundStyle(macSelected ? onFill : Color.secondary)
                 .frame(width: tileSize, height: tileSize)
                 .background(
-                    macSelected ? Color.white.opacity(0.22) : VaultTokens.Colors.subtleFill,
+                    macSelected ? onFill.opacity(0.18) : VaultTokens.Colors.subtleFill,
                     in: RoundedRectangle(cornerRadius: tileSize * VaultTokens.tileCornerFraction, style: .continuous)
                 )
 
@@ -527,7 +551,7 @@ public struct SendScreen: View {
                     if send.isExpired {
                         StatusPillBadge(text: Text("Expired", bundle: .module), tint: .orange)
                     } else if send.hasPassword {
-                        StatusPillBadge(text: Text("Password", bundle: .module), tint: .secondary)
+                        StatusPillBadge(text: Text("Password Protected", bundle: .module), tint: .secondary)
                     }
                 }
             }
@@ -538,23 +562,23 @@ public struct SendScreen: View {
                     if macSelected {
                         Text("Expired", bundle: .module)
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(onFill)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
-                            .background(Color.white.opacity(0.22), in: Capsule())
+                            .background(onFill.opacity(0.18), in: Capsule())
                     } else {
                         StatusPillBadge(text: Text("Expired", bundle: .module), tint: .orange)
                     }
                 } else if send.hasPassword {
                     if macSelected {
-                        Text("Password", bundle: .module)
+                        Text("Password Protected", bundle: .module)
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(onFill)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
-                            .background(Color.white.opacity(0.22), in: Capsule())
+                            .background(onFill.opacity(0.18), in: Capsule())
                     } else {
-                        StatusPillBadge(text: Text("Password", bundle: .module), tint: .secondary)
+                        StatusPillBadge(text: Text("Password Protected", bundle: .module), tint: .secondary)
                     }
                 }
             }
@@ -570,30 +594,33 @@ public struct SendScreen: View {
     }
 
     @ViewBuilder
-    private func sendDetailBody(_ send: SendSummary) -> some View {
+    private func sendDetailBody(_ send: SendSummary, showHeader: Bool = true) -> some View {
         let cardShape = RoundedRectangle(cornerRadius: VaultTokens.detailCardCornerRadius, style: .continuous)
 
         VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 14) {
-                ItemTileBadge(
-                    symbolName: send.type == .file ? "doc.fill" : "text.alignleft",
-                    monogram: nil,
-                    accentColor: send.type == .file ? .indigo : .blue,
-                    size: 56,
-                    preferSymbol: true
-                )
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(send.name)
-                        #if os(macOS)
-                        .font(VaultTokens.Typography.macDetailTitle)
-                        #else
-                        .font(.title2.weight(.bold))
-                        #endif
-                    Text(send.type == .file ? "File Send" : "Text Send", bundle: .module)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+            if showHeader {
+                HStack(spacing: 14) {
+                    Image(systemName: send.type == .file ? "doc.fill" : "text.alignleft")
+                        .font(.system(size: 24, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .frame(width: 56, height: 56)
+                        .background(
+                            VaultTokens.Colors.subtleFill,
+                            in: RoundedRectangle(cornerRadius: 56 * VaultTokens.tileCornerFraction, style: .continuous)
+                        )
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(send.name)
+                            #if os(macOS)
+                            .font(VaultTokens.Typography.macDetailTitle)
+                            #else
+                            .font(.title2.weight(.bold))
+                            #endif
+                        Text(send.type == .file ? "File Send" : "Text Send", bundle: .module)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
                 }
-                Spacer(minLength: 0)
             }
 
             if send.isExpired {

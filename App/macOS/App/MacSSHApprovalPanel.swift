@@ -76,6 +76,7 @@ private struct MacSSHApprovalPanelView: View {
     @State private var password = ""
     @State private var showPasswordField: Bool
     @State private var isBusy = false
+    @State private var hasAutoPrompted = false
     @State private var errorMessage: String?
     @State private var shakeTrigger = 0
     @FocusState private var isKeyCaptureFocused: Bool
@@ -106,18 +107,17 @@ private struct MacSSHApprovalPanelView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 18) {
             topBar
-            callingAppHeader
-            unifiedKeyAndDurationCard
+            unifiedRequestCard
             Spacer(minLength: 0)
             authSection
         }
         .padding(.horizontal, 22)
-        .padding(.top, 14)
-        .padding(.bottom, 20)
+        .padding(.top, 16)
+        .padding(.bottom, 22)
         .frame(width: 400, height: 444)
-        .background(VaultTokens.Colors.groupedBackground)
+        .background(.regularMaterial)
         .focusable(!showPasswordField)
         .focused($isKeyCaptureFocused)
         .focusEffectDisabled()
@@ -126,6 +126,18 @@ private struct MacSSHApprovalPanelView: View {
                 isPasswordFocused = true
             } else {
                 isKeyCaptureFocused = true
+                if !hasAutoPrompted {
+                    hasAutoPrompted = true
+                    Task {
+                        try? await Task.sleep(for: .milliseconds(220))
+                        guard !showPasswordField, !isBusy else { return }
+                        if request.isVaultLocked {
+                            unlockAndApproveWithBiometrics()
+                        } else {
+                            authenticateAndApproveUnlocked()
+                        }
+                    }
+                }
             }
         }
         .onKeyPress { keyPress in
@@ -159,98 +171,88 @@ private struct MacSSHApprovalPanelView: View {
         }
     }
 
-    // Top bar: OpenVault identity + Cancel (`Mac-SSHApprove.dc.html:28-31`)
+    // Top bar: 20pt Bold "OpenVault" + 30pt capsule "Cancel" (`Mac-SSHApprove.dc.html:28-31`)
     private var topBar: some View {
-        HStack {
-            HStack(spacing: 7) {
-                OpenVaultAppIconTile(size: 20)
-                Text("OpenVault")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.secondary)
-            }
+        HStack(alignment: .center) {
+            Text("OpenVault")
+                .font(.system(size: 20, weight: .bold))
+                .foregroundStyle(.primary)
             Spacer()
             Button {
                 onComplete(SSHApprovalDecision(approved: false))
             } label: {
                 Text("Cancel", bundle: .vaultUI)
-                    .font(.system(size: 13))
+                    .font(.system(size: 13, weight: .medium))
+                    .padding(.horizontal, 12)
+                    .frame(height: 30)
             }
             .buttonStyle(.bordered)
-            .controlSize(.small)
+            .buttonBorderShape(.capsule)
             .keyboardShortcut(.cancelAction)
         }
     }
 
-    private var callingAppHeader: some View {
-        HStack(spacing: 12) {
-            Image(nsImage: callingAppIcon)
-                .resizable()
-                .scaledToFit()
-                .frame(width: 44, height: 44)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text(
-                    request.isVaultLocked
-                        ? String(localized: "Unlock OpenVault to sign SSH request", bundle: .vaultUI)
-                        : String(localized: "\(callingAppName) wants to use your SSH key", bundle: .vaultUI)
-                )
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(.primary)
-                .fixedSize(horizontal: false, vertical: true)
-
-                Text(request.peer.commandDescription ?? request.operationSummary)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            Spacer(minLength: 0)
-        }
-    }
-
-    // Unified 3-row info card (`Mac-SSHApprove.dc.html:42-56`): Key · Algorithm, Full Wrapping Fingerprint, Inline Allow Picker
-    private var unifiedKeyAndDurationCard: some View {
-        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+    // Single unified 22pt-radius 3-row opaque card (`Mac-SSHApprove.dc.html:34-56`)
+    private var unifiedRequestCard: some View {
+        let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
         return VStack(spacing: 0) {
-            HStack(alignment: .firstTextBaseline, spacing: 12) {
-                Text("SSH Key", bundle: .vaultUI)
+            // Row 1: Calling app 44pt icon + request headline & command
+            HStack(alignment: .center, spacing: 12) {
+                Image(nsImage: callingAppIcon)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 44, height: 44)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(callingAppName)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(request.peer.commandDescription ?? request.operationSummary)
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text(
+                        request.isVaultLocked
+                            ? String(localized: "Unlock OpenVault to sign SSH request", bundle: .vaultUI)
+                            : String(localized: "\(callingAppName) wants to use your SSH key", bundle: .vaultUI)
+                    )
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
-                    .frame(width: 72, alignment: .leading)
-                Text("\(request.keyName) · \(request.keyAlgorithm)")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.primary)
                     .lineLimit(1)
+                }
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
 
-            Divider().padding(.leading, 12)
+            Divider().padding(.leading, 16)
 
-            HStack(alignment: .top, spacing: 12) {
-                Text("Fingerprint", bundle: .vaultUI)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 72, alignment: .leading)
-                Text(request.fingerprint)
-                    .font(.system(size: 11, design: .monospaced))
+            // Row 2: Key name · algorithm + full wrapping SHA256 fingerprint
+            VStack(alignment: .leading, spacing: 4) {
+                Text("\(request.keyName) · \(request.keyAlgorithm)")
+                    .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text(request.fingerprint)
+                    .font(.system(size: 13, design: .monospaced))
+                    .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
-                Spacer(minLength: 0)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
 
-            Divider().padding(.leading, 12)
+            Divider().padding(.leading, 16)
 
+            // Row 3: Approval duration inline popup menu
             HStack(spacing: 12) {
                 Text("Allow For", bundle: .vaultUI)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 72, alignment: .leading)
+                    .font(.system(size: 14))
+                    .foregroundStyle(.primary)
                 Spacer(minLength: 0)
                 Picker("", selection: $selectedTTL) {
                     Text("Once", bundle: .vaultUI).tag(SSHApprovalPolicyPreference.askEveryTime)
@@ -261,41 +263,55 @@ private struct MacSSHApprovalPanelView: View {
                 .pickerStyle(.menu)
                 .fixedSize()
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
         }
         .background(VaultTokens.Colors.cardBackground, in: shape)
-        .overlay {
-            if contrast == .increased {
-                shape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 1)
-            }
-        }
+        .overlay(
+            shape.strokeBorder(VaultTokens.Colors.separator, lineWidth: contrast == .increased ? 1 : 0.5)
+        )
     }
 
     private var authSection: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 8) {
             if request.isVaultLocked && showPasswordField {
-                VStack(spacing: 10) {
-                    HStack(spacing: 8) {
-                        SecureField(String(localized: "Master Password", bundle: .vaultUI), text: $password)
-                            .textFieldStyle(.roundedBorder)
-                            .focused($isPasswordFocused)
-                            .vaultShake(trigger: shakeTrigger)
-                            .onSubmit { unlockAndApproveWithPassword() }
-                        Button { unlockAndApproveWithPassword() } label: {
-                            Group {
-                                if isBusy {
-                                    ProgressView().controlSize(.small)
-                                } else {
-                                    Text("Unlock & Approve", bundle: .vaultUI)
-                                }
+                HStack(spacing: 6) {
+                    SecureField(String(localized: "Master Password", bundle: .vaultUI), text: $password)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 14))
+                        .focused($isPasswordFocused)
+                        .onSubmit { unlockAndApproveWithPassword() }
+                        .onExitCommand {
+                            if store.activeAccount?.biometricUnlockEnabled == true && store.biometricAvailable && password.isEmpty {
+                                showPasswordField = false
+                                isKeyCaptureFocused = true
                             }
                         }
-                        .buttonStyle(.borderedProminent)
-                        .keyboardShortcut(.defaultAction)
-                        .disabled(isBusy || password.isEmpty)
+
+                    Button { unlockAndApproveWithPassword() } label: {
+                        Group {
+                            if isBusy {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: "arrow.right")
+                                    .font(.system(size: 13, weight: .semibold))
+                            }
+                        }
+                        .frame(width: 26, height: 26)
+                        .foregroundStyle(.white)
+                        .background(password.isEmpty ? Color.secondary.opacity(0.4) : Color.accentColor, in: Circle())
                     }
+                    .buttonStyle(.plain)
+                    .disabled(isBusy || password.isEmpty)
+                    .keyboardShortcut(.defaultAction)
+                    .accessibilityLabel(Text("Unlock & Approve", bundle: .vaultUI))
                 }
+                .padding(.leading, 14)
+                .padding(.trailing, 5)
+                .frame(width: 280, height: 36)
+                .background(VaultTokens.Colors.cardBackground, in: Capsule())
+                .overlay(Capsule().strokeBorder(VaultTokens.Colors.separator, lineWidth: contrast == .increased ? 1 : 0.5))
+                .vaultShake(trigger: shakeTrigger)
             } else {
                 Button {
                     if request.isVaultLocked {
@@ -317,12 +333,11 @@ private struct MacSSHApprovalPanelView: View {
                         Text(
                             request.isVaultLocked
                                 ? "Unlock with Touch ID & Approve"
-                                : "Authenticate with Touch ID or Mac password to approve.",
+                                : "Approve with Touch ID",
                             bundle: .vaultUI
                         )
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 6)
@@ -330,18 +345,6 @@ private struct MacSSHApprovalPanelView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(isBusy)
-
-                if request.isVaultLocked {
-                    Button {
-                        showPasswordField = true
-                        isPasswordFocused = true
-                    } label: {
-                        Text("Enter Master Password…", bundle: .vaultUI)
-                            .font(.system(size: 11))
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(Color.accentColor)
-                }
             }
 
             if let errorMessage {
@@ -352,6 +355,7 @@ private struct MacSSHApprovalPanelView: View {
                     .frame(maxWidth: .infinity)
             }
         }
+        .frame(maxWidth: .infinity)
     }
 
     private func authenticateAndApproveUnlocked() {

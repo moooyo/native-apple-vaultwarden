@@ -162,7 +162,7 @@ struct IOSCombinedTrashAndArchiveView: View {
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(archivedItems) { item in
-                        HStack(spacing: 12) {
+                        HStack(spacing: 8) {
                             Button {
                                 inspectedItemID = item.id
                             } label: {
@@ -179,11 +179,12 @@ struct IOSCombinedTrashAndArchiveView: View {
                                 Task { await store.unarchive(id: item.id) }
                             } label: {
                                 Text("Unarchive", bundle: .vaultUI)
-                                    .font(.footnote.weight(.semibold))
+                                    .font(.caption.weight(.semibold))
                             }
                             .buttonStyle(.bordered)
                             .buttonBorderShape(.capsule)
                             .controlSize(.small)
+                            .fixedSize()
                         }
                     }
                 }
@@ -197,7 +198,7 @@ struct IOSCombinedTrashAndArchiveView: View {
                     if !archivedItems.isEmpty {
                         Text("\(archivedItems.count) items", bundle: .vaultUI)
                             .font(.footnote)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color(uiColor: .secondaryLabel))
                             .textCase(nil)
                     }
                 }

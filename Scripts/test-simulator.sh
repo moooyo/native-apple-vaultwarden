@@ -49,9 +49,13 @@ xcodegen generate --spec "$ROOT/Tests/Simulator/project.yml" --project-root "$sc
 device="$(xcrun simctl create "OpenVault UI ${scratch##*.}" "$device_type" "$runtime")"
 xcrun simctl boot "$device"
 xcrun simctl bootstatus "$device" -b
+if [[ "${OPENVAULT_SIM_DARK:-0}" == "1" ]]; then
+  xcrun simctl ui "$device" appearance dark
+fi
 
 TEST_RUNNER_OPENVAULT_SIM_LANDSCAPE="${OPENVAULT_SIM_LANDSCAPE:-0}" \
 TEST_RUNNER_OPENVAULT_SIM_NARROW_WINDOW="${OPENVAULT_SIM_NARROW_WINDOW:-0}" \
+TEST_RUNNER_OPENVAULT_SIM_LOCALE="${OPENVAULT_SIM_LOCALE:-en}" \
 xcodebuild test \
   -project "$scratch/OpenVaultSimulator.xcodeproj" \
   -scheme VaultWorkflowUITests \

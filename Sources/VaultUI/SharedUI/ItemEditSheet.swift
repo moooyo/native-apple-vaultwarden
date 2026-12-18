@@ -83,7 +83,7 @@ public struct ItemEditSheet: View {
         }
         #endif
         .onAppear {
-            if !viewModel.isEditing && viewModel.type == .login && viewModel.uris.isEmpty {
+            if viewModel.type == .login && viewModel.uris.isEmpty {
                 viewModel.uris.append(.init(uri: ""))
             }
             if !viewModel.isEditing {
@@ -326,7 +326,7 @@ public struct ItemEditSheet: View {
                                 TextField("", text: $viewModel.cardholderName).textFieldStyle(.plain)
                             }
                             Divider().padding(.leading, 16)
-                            iosFieldRow("Number") {
+                            iosFieldRow("Card Number") {
                                 TextField("", text: $viewModel.cardNumber)
                                     .textFieldStyle(.plain)
                                     .font(.system(.body, design: .monospaced))
@@ -716,7 +716,7 @@ public struct ItemEditSheet: View {
                             Divider().padding(.leading, 12)
                             macFormRow("Brand") { TextField("", text: $viewModel.cardBrand).textFieldStyle(.plain) }
                             Divider().padding(.leading, 12)
-                            macFormRow("Number") { TextField("", text: $viewModel.cardNumber).textFieldStyle(.plain).font(.system(size: 13, design: .monospaced)) }
+                            macFormRow("Card Number") { TextField("", text: $viewModel.cardNumber).textFieldStyle(.plain).font(.system(size: 13, design: .monospaced)) }
                             Divider().padding(.leading, 12)
                             macFormRow("Expiration") {
                                 HStack(spacing: 6) {

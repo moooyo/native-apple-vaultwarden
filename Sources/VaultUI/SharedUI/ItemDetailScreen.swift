@@ -17,6 +17,7 @@ public struct ItemDetailScreen: View {
     private let store: VaultStore
     private let cipherID: String
     private let infoCommandTrigger: Int
+    private let editCommandTrigger: Int
     private let dismissOnDelete: Bool
     private let onEdit: (PlaintextCipher, String?) -> Void
     private let onCloned: (@MainActor (String) -> Void)?
@@ -51,6 +52,7 @@ public struct ItemDetailScreen: View {
         store: VaultStore,
         cipherID: String,
         infoCommandTrigger: Int = 0,
+        editCommandTrigger: Int = 0,
         dismissOnDelete: Bool = false,
         onEdit: @escaping (PlaintextCipher, String?) -> Void = { _, _ in },
         onCloned: (@MainActor (String) -> Void)? = nil
@@ -58,6 +60,7 @@ public struct ItemDetailScreen: View {
         self.store = store
         self.cipherID = cipherID
         self.infoCommandTrigger = infoCommandTrigger
+        self.editCommandTrigger = editCommandTrigger
         self.dismissOnDelete = dismissOnDelete
         self.onEdit = onEdit
         self.onCloned = onCloned
@@ -125,6 +128,11 @@ public struct ItemDetailScreen: View {
             }
         }
         .onChange(of: infoCommandTrigger) { _, _ in showItemInfoPopover.toggle() }
+        .onChange(of: editCommandTrigger) { _, _ in
+            if inlineEditor == nil, cipher?.deletedDate == nil, cipher?.archivedDate == nil {
+                beginEditingFlow()
+            }
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active {
                 foregroundReloadTask?.cancel()
@@ -336,18 +344,41 @@ public struct ItemDetailScreen: View {
         )
 
         #if os(macOS)
-        // Mac: 56pt tile + 22pt title + optional orange star, NO subtitle (`Mac-Vault.dc.html:44-50`)
+        // Mac: 56pt tile + 22pt title + optional orange star; Trash/Archive adds `<Type> · <Date>` subtitle (`Mac-Trash.dc.html:21-26`)
         HStack(spacing: 16) {
             indexTile
-            HStack(spacing: 8) {
-                Text(cipher.name)
-                    .font(VaultTokens.Typography.macDetailTitle)
-                    .lineLimit(2)
-                if cipher.favorite {
-                    Image(systemName: "star.fill")
-                        .font(.system(size: 14))
-                        .foregroundStyle(VaultTokens.Colors.pinned)
-                        .accessibilityLabel(Text("Pinned", bundle: .module))
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 8) {
+                    Text(cipher.name)
+                        .font(VaultTokens.Typography.macDetailTitle)
+                        .lineLimit(2)
+                    if cipher.favorite {
+                        Image(systemName: "star.fill")
+                            .font(.system(size: 14))
+                            .foregroundStyle(VaultTokens.Colors.pinned)
+                            .accessibilityLabel(Text("Pinned", bundle: .module))
+                    }
+                }
+                if cipher.deletedDate != nil || cipher.archivedDate != nil {
+                    let typeName: String = switch cipher.type {
+                    case .login: String(localized: "Login", bundle: .module)
+                    case .card: String(localized: "Card", bundle: .module)
+                    case .identity: String(localized: "Identity", bundle: .module)
+                    case .secureNote: String(localized: "Secure Note", bundle: .module)
+                    case .sshKey: String(localized: "SSH Key", bundle: .module)
+                    }
+                    let datePart: String = {
+                        if let del = cipher.deletedDate {
+                            return String(localized: "\(del.formatted(.dateTime.month().day())) moved to Trash", bundle: .module)
+                        }
+                        if let arch = cipher.archivedDate {
+                            return String(localized: "\(arch.formatted(.dateTime.month().day())) archived", bundle: .module)
+                        }
+                        return ""
+                    }()
+                    Text(datePart.isEmpty ? typeName : "\(typeName) · \(datePart)")
+                        .font(VaultTokens.Typography.macSubheadline)
+                        .foregroundStyle(.secondary)
                 }
             }
             Spacer(minLength: 0)
@@ -420,10 +451,13 @@ public struct ItemDetailScreen: View {
     /// Mac Trash & Archive inline action card (`Mac-Trash.dc.html:29-39`).
     private func macHiddenActionBanner(isTrash: Bool) -> some View {
         let shape = RoundedRectangle(cornerRadius: VaultTokens.detailCardCornerRadius, style: .continuous)
-        return HStack(spacing: 10) {
+        return HStack(spacing: 12) {
+            Image(systemName: isTrash ? "trash" : "archivebox")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(.secondary)
             Text(isTrash ? "This item is in Trash" : "This item is archived", bundle: .module)
                 .font(VaultTokens.Typography.macBody)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(.primary)
             Spacer()
             if isTrash {
                 if let item = store.item(for: cipherID) {
@@ -587,7 +621,7 @@ public struct ItemDetailScreen: View {
                             TextField("", text: $editor.cardholderName).textFieldStyle(.plain)
                         }
                         Divider().padding(.leading, 16)
-                        inlineFieldRow(label: Text("Number", bundle: .module), labelWidth: labelWidth) {
+                        inlineFieldRow(label: Text("Card Number", bundle: .module), labelWidth: labelWidth) {
                             TextField("", text: $editor.cardNumber).textFieldStyle(.plain).font(.system(.body, design: .monospaced))
                         }
                         Divider().padding(.leading, 16)

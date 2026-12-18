@@ -97,32 +97,34 @@ public struct VaultItemRow: View, Equatable {
         if let subtitleOverride, !subtitleOverride.isEmpty {
             return subtitleOverride
         }
-        switch summary.type {
-        case .identity:
-            if showUsername, let sub = summary.subtitle, !sub.isEmpty {
-                return "\(fallbackTypeSubtitle) · \(sub)"
-            }
-            return fallbackTypeSubtitle
-        case .sshKey:
-            if let sub = summary.subtitle, !sub.isEmpty, !sub.hasPrefix("SHA256:") {
-                return "\(fallbackTypeSubtitle) · \(sub)"
-            }
-            return fallbackTypeSubtitle
-        default:
-            if showUsername, let sub = summary.subtitle, !sub.isEmpty {
-                return sub
-            }
-            return summary.type == .login ? nil : fallbackTypeSubtitle
-        }
+        return Self.defaultSubtitle(for: summary, showLoginUsername: showUsername)
     }
 
-    private var fallbackTypeSubtitle: String {
-        switch summary.type {
+    public static func defaultSubtitle(for summary: VaultItemIndex, showLoginUsername: Bool) -> String? {
+        let typeName: String = switch summary.type {
         case .login: String(localized: "Login", bundle: .module)
         case .secureNote: String(localized: "Secure Note", bundle: .module)
         case .card: String(localized: "Card", bundle: .module)
         case .identity: String(localized: "Identity", bundle: .module)
         case .sshKey: String(localized: "SSH Key", bundle: .module)
+        }
+        switch summary.type {
+        case .login:
+            if showLoginUsername, let sub = summary.subtitle, !sub.isEmpty { return sub }
+            return nil
+        case .card:
+            if let sub = summary.subtitle, !sub.isEmpty { return sub }
+            return typeName
+        case .identity:
+            if let sub = summary.subtitle, !sub.isEmpty { return "\(typeName) · \(sub)" }
+            return typeName
+        case .sshKey:
+            if let sub = summary.subtitle, !sub.isEmpty, !sub.hasPrefix("SHA256:") {
+                return "\(typeName) · \(sub)"
+            }
+            return typeName
+        case .secureNote:
+            return typeName
         }
     }
 }

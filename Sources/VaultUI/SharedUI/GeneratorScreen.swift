@@ -364,6 +364,7 @@ public struct GeneratorScreen: View {
     private func phoneHistorySheet(viewModel: GeneratorViewModel) -> some View {
         NavigationStack {
             historyRowsBody(viewModel: viewModel, showModePrefix: false)
+                .background(VaultTokens.Colors.groupedBackground)
                 .navigationTitle(Text("Generation History", bundle: .module))
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
@@ -708,13 +709,16 @@ public struct GeneratorScreen: View {
     @ViewBuilder
     private func historyRowsBody(viewModel: GeneratorViewModel, showModePrefix: Bool) -> some View {
         if viewModel.history.isEmpty {
-            VStack(spacing: 6) {
-                Text("No Generation History", bundle: .module)
-                    .font(.subheadline.weight(.medium))
+            VStack(spacing: 10) {
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.system(size: 30, weight: .regular))
                     .foregroundStyle(.secondary)
+                Text("No Generation History", bundle: .module)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
                 Text("Generated or copied passwords appear here.", bundle: .module)
                     .font(.footnote)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
             }
             .padding(24)
@@ -777,8 +781,8 @@ public struct GeneratorScreen: View {
         switch level {
         case .veryWeak, .weak: return "Weak"
         case .fair: return "Fair"
-        case .strong: return "Good"
-        case .veryStrong: return "Strong"
+        case .strong: return "Strong"
+        case .veryStrong: return "Very Strong"
         }
     }
 

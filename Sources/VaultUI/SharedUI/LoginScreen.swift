@@ -162,7 +162,11 @@ public struct LoginScreen: View {
             }
 
             // 3-row grouped form: Server | Email | Master Password (`CHANGES-2026-12-18.md §1`)
-            let labelWidth: CGFloat = 132
+            let isCJK = Locale.preferredLanguages.first.map { $0.hasPrefix("zh") || $0.hasPrefix("ja") || $0.hasPrefix("ko") } ?? false
+            let labelWidth: CGFloat = isCJK ? 72 : 132
+            let currentHost = viewModel.serverHostDisplay.isEmpty
+                ? String(localized: "vault.example.com", bundle: .module)
+                : viewModel.serverHostDisplay
             VStack(spacing: 0) {
                 // Row 1: Server menu (host in .primary + trailing .tertiary chevrons)
                 HStack(spacing: 12) {
@@ -172,18 +176,28 @@ public struct LoginScreen: View {
                         .frame(width: labelWidth, alignment: .leading)
 
                     Menu {
+                        let hasCurrentInRecents = viewModel.recentServers.contains {
+                            $0.host.caseInsensitiveCompare(currentHost) == .orderedSame
+                        }
+                        if !hasCurrentInRecents {
+                            Button {
+                                // Current server is already selected.
+                            } label: {
+                                Label(currentHost, systemImage: "checkmark")
+                            }
+                        }
                         ForEach(viewModel.recentServers) { record in
                             Button {
                                 viewModel.selectServer(url: record.url)
                             } label: {
-                                if record.host.caseInsensitiveCompare(viewModel.serverHostDisplay) == .orderedSame {
+                                if record.host.caseInsensitiveCompare(currentHost) == .orderedSame {
                                     Label(record.host, systemImage: "checkmark")
                                 } else {
                                     Text(record.host)
                                 }
                             }
                         }
-                        if !viewModel.recentServers.isEmpty { Divider() }
+                        Divider()
                         Button {
                             draftOtherServer = ""
                             isPresentingOtherServerAlert = true
@@ -202,16 +216,12 @@ public struct LoginScreen: View {
                         }
                     } label: {
                         HStack(spacing: 6) {
-                            Text(
-                                viewModel.serverHostDisplay.isEmpty
-                                    ? String(localized: "vault.example.com", bundle: .module)
-                                    : viewModel.serverHostDisplay
-                            )
-                            .font(.body)
-                            .foregroundStyle(Color.primary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                            Text(currentHost)
+                                .font(.body)
+                                .foregroundStyle(Color.primary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .frame(maxWidth: .infinity, alignment: .leading)
 
                             Image(systemName: "chevron.up.chevron.down")
                                 .imageScale(.small)
@@ -334,7 +344,7 @@ public struct LoginScreen: View {
                 } else {
                     Text("Get Master Password Hint", bundle: .module)
                         .font(.subheadline)
-                        .foregroundStyle(viewModel.isEmailValid ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.tertiary))
+                        .foregroundStyle(viewModel.isEmailValid ? Color.accentColor : Color(uiColor: .secondaryLabel))
                 }
             }
             .buttonStyle(.plain)
@@ -791,14 +801,15 @@ public struct LoginScreen: View {
                     onSubmit: { if viewModel.canSubmit { submit() } }
                 )
 
-                // 3-column layout so checkbox stays centered regardless of Resend visibility
+                // 3-column symmetric layout (`1fr auto 1fr`) so checkbox stays centered regardless of Resend visibility
                 HStack(spacing: 12) {
-                    Spacer(minLength: 0)
+                    Color.clear.frame(maxWidth: .infinity).frame(height: 1)
                     Toggle(isOn: $viewModel.rememberTwoFactor) {
                         Text("Remember this Mac", bundle: .module)
                             .font(VaultTokens.Typography.macBody)
                     }
                     .toggleStyle(.checkbox)
+                    .fixedSize()
 
                     Group {
                         if activeProvider == .email {

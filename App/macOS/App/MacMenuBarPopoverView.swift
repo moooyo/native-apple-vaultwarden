@@ -265,13 +265,10 @@ struct MacMenuBarPopoverView: View {
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
-                        if item.type == .secureNote {
-                            Text("Secure Note", bundle: .vaultUI)
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        } else if store.policy.showUsernamesInList,
-                                  let subtitle = item.subtitle, !subtitle.isEmpty {
+                        if let subtitle = VaultItemRow.defaultSubtitle(
+                            for: item,
+                            showLoginUsername: store.policy.showUsernamesInList
+                        ), !subtitle.isEmpty {
                             Text(subtitle)
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)

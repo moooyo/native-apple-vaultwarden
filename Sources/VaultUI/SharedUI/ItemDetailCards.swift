@@ -473,8 +473,8 @@ struct CardDetailCard: View {
             let tail = digits.count >= 4 ? "•••• •••• •••• \(digits.suffix(4))" : nil
             list.append(DetailCardRow(id: "number") {
                 actions.secretRow(
-                    label: Text("Number", bundle: .module),
-                    copyLabel: String(localized: "Number", bundle: .module),
+                    label: Text("Card Number", bundle: .module),
+                    copyLabel: String(localized: "Card Number", bundle: .module),
                     value: number,
                     field: .cardNumber,
                     maskedDisplayOverride: tail

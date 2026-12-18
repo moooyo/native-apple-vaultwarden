@@ -449,6 +449,7 @@ public struct MacImportSheet: View {
         .padding(20)
         .frame(width: 560, height: 264)
         .background(VaultTokens.Colors.groupedBackground)
+        .macScreenCaptureProtected()
         .fileImporter(isPresented: $isPickingFile, allowedContentTypes: [.json, .commaSeparatedText, .data, .item]) { result in
             if case .success(let url) = result { selectedFileURL = url }
         }

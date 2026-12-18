@@ -387,6 +387,16 @@ public struct UnlockScreen: View {
                             .privacySensitive()
                             .focused($isPasswordFieldFocused)
                             .onSubmit { submitPassword() }
+                            .onExitCommand {
+                                if canUseBiometrics && password.isEmpty {
+                                    withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion)) {
+                                        showPasswordInput = false
+                                        passwordFailed = false
+                                    }
+                                    isMacKeyCaptureFocused = true
+                                    armMacTouchIDIfForeground()
+                                }
+                            }
                             .onChange(of: password) { _, newValue in
                                 if !newValue.isEmpty {
                                     passwordFailed = false

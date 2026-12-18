@@ -277,7 +277,7 @@ struct IOSVaultTab: View {
                         Spacer()
                         Text(store.sortOrder.headerLabelKey, bundle: .vaultUI)
                             .font(.footnote)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color(uiColor: .secondaryLabel))
                             .textCase(nil)
                     }
                 }
