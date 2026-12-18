@@ -192,30 +192,38 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
     ) {
         activeDomains = domains
         activePasskeyParams = passkeyParams
-        let label = domains.first.flatMap { DomainNormalizer.normalizeURI($0)?.host ?? $0 } ?? ""
-        presentLoadingPicker(domain: label, kind: kind)
-
+        pickerModel.domainLabel = domains.first.flatMap { DomainNormalizer.normalizeURI($0)?.host ?? $0 } ?? ""
+        pickerModel.kind = kind
+        pickerModel.candidates = []
+        pickerModel.statusKind = .info
+        pickerModel.statusMessage = String(localized: "Unlock OpenVault to browse credentials.", bundle: .vaultUI)
+        pickerModel.canUnlock = true
         pickerModel.onCancel = { [weak self] in self?.cancel(code: .userCanceled) }
-        pickerModel.onRetryUnlock = { [weak self] in
-            guard let self else { return }
-            self.preparePicker(domains: self.activeDomains, kind: self.pickerModel.kind, passkeyParams: self.activePasskeyParams)
-        }
+        pickerModel.onUnlock = { [weak self] in self?.unlockPicker() }
         pickerModel.onSearch = { [weak self] query in self?.handleSearch(query: query) }
         pickerModel.onSelect = { [weak self] candidate in self?.handleSelection(candidate) }
+        embedRootView(AutoFillPickerView(model: pickerModel))
+        #if os(macOS)
+        unlockPicker()
+        #endif
+    }
 
+    private func unlockPicker() {
+        pickerModel.statusKind = .loading
+        pickerModel.statusMessage = String(localized: "Unlocking OpenVault…", bundle: .vaultUI)
+        pickerModel.canUnlock = false
         runTask { [weak self] in
             guard let self else { return }
             do {
                 _ = try await self.unlockEngine(reason: String(localized: "Unlock OpenVault to browse credentials.", bundle: .vaultUI))
                 guard !Task.isCancelled else { return }
-                self.pickerModel.canRetryUnlock = false
                 self.handleSearch(query: self.pickerModel.searchText.trimmingCharacters(in: .whitespacesAndNewlines))
             } catch {
                 guard !Task.isCancelled else { return }
                 self.pickerModel.candidates = []
                 self.pickerModel.statusKind = .error
                 self.pickerModel.statusMessage = error.localizedDescription
-                self.pickerModel.canRetryUnlock = true
+                self.pickerModel.canUnlock = true
             }
         }
     }
@@ -450,16 +458,6 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
             .frame(minWidth: 380, minHeight: 420)
             #endif
         )
-    }
-
-    private func presentLoadingPicker(domain: String, kind: CredentialKind) {
-        pickerModel.domainLabel = domain
-        pickerModel.kind = kind
-        pickerModel.candidates = []
-        pickerModel.statusKind = .loading
-        pickerModel.statusMessage = String(localized: "Unlocking OpenVault…", bundle: .vaultUI)
-        pickerModel.canRetryUnlock = false
-        embedRootView(AutoFillPickerView(model: pickerModel))
     }
 
     private func embedRootView<V: View>(_ root: V) {

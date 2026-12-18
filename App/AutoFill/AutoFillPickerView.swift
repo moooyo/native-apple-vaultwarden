@@ -14,11 +14,11 @@ final class AutoFillPickerModel {
     var statusMessage: String?
     var statusKind: StatusKind = .loading
     var searchText: String = ""
-    var canRetryUnlock: Bool = false
+    var canUnlock: Bool = false
 
     var onSelect: (CredentialCandidate) -> Void = { _ in }
     var onSearch: (String) -> Void = { _ in }
-    var onRetryUnlock: () -> Void = {}
+    var onUnlock: () -> Void = {}
     var onCancel: () -> Void = {}
 }
 
@@ -107,8 +107,8 @@ struct AutoFillPickerView: View {
             ContentUnavailableView {
                 Label(message, systemImage: model.statusKind == .error ? "exclamationmark.triangle" : "lock")
             } actions: {
-                if model.canRetryUnlock {
-                    Button(action: model.onRetryUnlock) {
+                if model.canUnlock {
+                    Button(action: model.onUnlock) {
                         Text("Unlock with Biometrics", bundle: .vaultUI)
                     }
                     .buttonStyle(.borderedProminent)
