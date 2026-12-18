@@ -9,58 +9,109 @@ struct MacVaultListColumnView: View {
     let appState: MacAppState
     @Bindable var store: VaultStore
     let account: AccountInfo
+    var isSidebarCollapsed: Bool = false
 
     var body: some View {
         let displayed = store.items(matching: appState.currentQuery)
         let showHiddenSubtitles = appState.sidebarSelection == .trash || appState.sidebarSelection == .archive
 
-        List(selection: $store.selectedCipherIDs) {
-            ForEach(displayed) { item in
-                listRowView(item: item, showHiddenSubtitles: showHiddenSubtitles)
-                    .listRowSeparator(.hidden)
-            }
-        }
-        .contextMenu(forSelectionType: String.self) { ids in
-            if ids.count > 1 {
-                bulkContextMenu(ids: ids)
-            } else if let singleID = ids.first, let item = store.item(for: singleID) {
-                rowContextMenu(for: item)
-            }
-        }
-        .listStyle(.inset)
-        .overlay { listEmptyOverlay(displayedCount: displayed.count) }
-        .navigationTitle(listColumnTitle)
-        .toolbar {
-            if appState.sidebarSelection == .trash {
-                ToolbarItem(placement: .primaryAction) {
-                    Button(role: .destructive) {
-                        store.activeDialog = .emptyTrash(count: store.trashedCount)
-                    } label: {
-                        Text("Empty Trash…", bundle: .vaultUI)
-                    }
-                    .disabled(displayed.isEmpty)
-                    .help(Text("Empty Trash", bundle: .vaultUI))
-                }
-            } else if appState.sidebarSelection != .archive {
-                ToolbarItemGroup(placement: .primaryAction) {
-                    Menu {
-                        Picker(selection: $store.sortOrder) {
-                            ForEach(VaultSortOrder.allCases) { order in
-                                Text(order.titleKey, bundle: .vaultUI).tag(order)
+        VStack(spacing: 0) {
+            if isSidebarCollapsed && appState.sidebarSelection != .archive {
+                HStack(spacing: 8) {
+                    Spacer(minLength: 0)
+                    if appState.sidebarSelection == .trash {
+                        Button(role: .destructive) {
+                            store.activeDialog = .emptyTrash(count: store.trashedCount)
+                        } label: {
+                            Text("Empty Trash…", bundle: .vaultUI)
+                                .font(.system(size: 12, weight: .medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .buttonBorderShape(.capsule)
+                        .controlSize(.small)
+                        .disabled(displayed.isEmpty)
+                    } else {
+                        Menu {
+                            Picker(selection: $store.sortOrder) {
+                                ForEach(VaultSortOrder.allCases) { order in
+                                    Text(order.titleKey, bundle: .vaultUI).tag(order)
+                                }
+                            } label: {
+                                Text("Sort By", bundle: .vaultUI)
                             }
                         } label: {
-                            Text("Sort By", bundle: .vaultUI)
+                            Image(systemName: "arrow.up.arrow.down")
+                                .font(.system(size: 12, weight: .medium))
+                                .frame(width: 26, height: 24)
                         }
-                    } label: {
-                        Label { Text("Sort", bundle: .vaultUI) } icon: { Image(systemName: "arrow.up.arrow.down") }
-                    }
-                    .menuIndicator(.hidden)
-                    .help(Text("Sort Items", bundle: .vaultUI))
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+                        .help(Text("Sort Items", bundle: .vaultUI))
 
-                    Button { appState.beginCreatingNewItem() } label: {
-                        Label { Text("New Item", bundle: .vaultUI) } icon: { Image(systemName: "plus") }
+                        Button { appState.beginCreatingNewItem() } label: {
+                            Image(systemName: "plus")
+                                .font(.system(size: 13, weight: .medium))
+                                .frame(width: 26, height: 24)
+                        }
+                        .buttonStyle(.borderless)
+                        .help(Text("New Item (⌘N)", bundle: .vaultUI))
                     }
-                    .help(Text("New Item (⌘N)", bundle: .vaultUI))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                Divider()
+            }
+
+            List(selection: $store.selectedCipherIDs) {
+                ForEach(displayed) { item in
+                    listRowView(item: item, showHiddenSubtitles: showHiddenSubtitles)
+                        .listRowSeparator(.hidden)
+                }
+            }
+            .contextMenu(forSelectionType: String.self) { ids in
+                if ids.count > 1 {
+                    bulkContextMenu(ids: ids)
+                } else if let singleID = ids.first, let item = store.item(for: singleID) {
+                    rowContextMenu(for: item)
+                }
+            }
+            .listStyle(.inset)
+            .overlay { listEmptyOverlay(displayedCount: displayed.count) }
+        }
+        .navigationTitle(listColumnTitle)
+        .toolbar {
+            if !isSidebarCollapsed {
+                if appState.sidebarSelection == .trash {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button(role: .destructive) {
+                            store.activeDialog = .emptyTrash(count: store.trashedCount)
+                        } label: {
+                            Text("Empty Trash…", bundle: .vaultUI)
+                        }
+                        .disabled(displayed.isEmpty)
+                        .help(Text("Empty Trash", bundle: .vaultUI))
+                    }
+                } else if appState.sidebarSelection != .archive {
+                    ToolbarItemGroup(placement: .primaryAction) {
+                        Menu {
+                            Picker(selection: $store.sortOrder) {
+                                ForEach(VaultSortOrder.allCases) { order in
+                                    Text(order.titleKey, bundle: .vaultUI).tag(order)
+                                }
+                            } label: {
+                                Text("Sort By", bundle: .vaultUI)
+                            }
+                        } label: {
+                            Label { Text("Sort", bundle: .vaultUI) } icon: { Image(systemName: "arrow.up.arrow.down") }
+                        }
+                        .menuIndicator(.hidden)
+                        .help(Text("Sort Items", bundle: .vaultUI))
+
+                        Button { appState.beginCreatingNewItem() } label: {
+                            Label { Text("New Item", bundle: .vaultUI) } icon: { Image(systemName: "plus") }
+                        }
+                        .help(Text("New Item (⌘N)", bundle: .vaultUI))
+                    }
                 }
             }
         }
