@@ -29,12 +29,23 @@ device_type="${1:-$(xcrun simctl list -j runtimes | jq -r --arg runtime "$runtim
 ')}"
 if [[ -z "$device_type" ]]; then printf '%s\n' 'No iPhone device type is available for this runtime.' >&2; exit 1; fi
 
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Versions/Current/Frameworks/LaunchServices.framework/Versions/Current/Support/lsregister"
+mkdir -p "$ROOT/build"
+touch "$ROOT/build/.metadata_never_index"
+
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/openvault-simulator.XXXXXX")"
 device=""
 cleanup() {
   if [[ -n "$device" ]]; then
     xcrun simctl shutdown "$device" 2>/dev/null || true
     if ! xcrun simctl delete "$device"; then printf 'Could not remove simulator %s\n' "$device" >&2; fi
+  fi
+  if [[ -d "$ROOT/build/SimulatorDerivedData/Build/Products" ]]; then
+    while IFS= read -r stale_app; do
+      [[ -n "$stale_app" ]] || continue
+      "$LSREGISTER" -u "$stale_app" >/dev/null 2>&1 || true
+      rm -rf "$stale_app"
+    done < <(find "$ROOT/build/SimulatorDerivedData/Build/Products" -maxdepth 2 -name "*.app" 2>/dev/null)
   fi
   rm -rf -- "$scratch"
 }
