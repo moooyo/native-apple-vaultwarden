@@ -379,7 +379,7 @@ public actor SSHAgentServer: SSHAgentManaging {
         var ephemeralUserKey: SymmetricCryptoKey?
         defer { ephemeralUserKey?.erase() }
 
-        let isCachedApproved = !wasLocked && approvalPolicy != .askEveryTime && checkCachedApproval(for: approvalKey)
+        let isCachedApproved = !wasLocked && checkCachedApproval(for: approvalKey)
         if !isCachedApproved {
             guard !promptInFlight else { return .failure }
             promptInFlight = true

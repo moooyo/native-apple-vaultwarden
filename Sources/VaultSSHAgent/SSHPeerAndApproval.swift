@@ -46,9 +46,10 @@ public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
     }
 
     public var peerIdentityKey: String {
-        if let path = executablePath, !path.isEmpty { return "uid:\(uid):path:\(path)" }
-        if let pid { return "uid:\(uid):pid:\(pid)" }
-        return "uid:\(uid)"
+        let appPart = callingAppBundlePath.flatMap { $0.isEmpty ? nil : ":app:\($0)" } ?? ""
+        if let path = executablePath, !path.isEmpty { return "uid:\(uid)\(appPart):path:\(path)" }
+        if let pid { return "uid:\(uid)\(appPart):pid:\(pid)" }
+        return "uid:\(uid)\(appPart)"
     }
 
     public static func inspect(socketFD: Int32) throws -> SSHPeerIdentity {

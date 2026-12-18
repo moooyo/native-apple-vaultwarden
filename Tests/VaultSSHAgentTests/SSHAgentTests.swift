@@ -405,5 +405,216 @@ struct SSHAgentTests {
         #expect(weakEngine == nil)
         #expect(weakServer == nil)
     }
+
+    @Test("SSHPeerIdentity.peerIdentityKey isolates approvals per calling GUI app")
+    func peerIdentityKeySeparatesCallingApps() {
+        let terminal = SSHPeerIdentity(
+            uid: 501,
+            gid: 20,
+            pid: 1001,
+            executablePath: "/usr/bin/ssh",
+            callingAppName: "Terminal",
+            callingAppBundlePath: "/System/Applications/Utilities/Terminal.app"
+        )
+        let vscode = SSHPeerIdentity(
+            uid: 501,
+            gid: 20,
+            pid: 1002,
+            executablePath: "/usr/bin/ssh",
+            callingAppName: "Visual Studio Code",
+            callingAppBundlePath: "/Applications/Visual Studio Code.app"
+        )
+        let headless = SSHPeerIdentity(
+            uid: 501,
+            gid: 20,
+            pid: 1003,
+            executablePath: "/usr/bin/ssh"
+        )
+        #expect(terminal.peerIdentityKey != vscode.peerIdentityKey)
+        #expect(terminal.peerIdentityKey != headless.peerIdentityKey)
+        #expect(vscode.peerIdentityKey != headless.peerIdentityKey)
+    }
+
+    @Test("Per-request TTL in approval panel caches under .askEveryTime default and clears on lock")
+    func perRequestTTLWorksUnderAskEveryTimeDefaultAndClearsOnLock() async throws {
+        let dir = URL(fileURLWithPath: "/tmp/ov-ssh-ttl-\(UUID().uuidString.prefix(8).lowercased())", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sockPath = dir.appendingPathComponent("agent.sock").path
+        let db = VaultDatabase(directoryURL: dir)
+
+        let password = "MasterPassword123!"
+        let email = "ttl@example.com"
+        let kdf = KdfParameters.pbkdf2(iterations: 5_000)
+        let mk = try KDF.deriveMasterKey(password: password, email: email, parameters: kdf)
+        defer { mk.erase() }
+        let stretched = try KeyStretch.stretchMasterKey(mk)
+        defer { stretched.erase() }
+        let userKey = try SymmetricCryptoKey.random()
+        defer { userKey.erase() }
+        let protectedUserKey = try userKey.withLiveCombinedBytes { try SymmetricCrypto.encrypt($0, using: stretched) }
+
+        try await db.saveAccount(StoredAccount(
+            id: "u-ssh-ttl",
+            email: email,
+            serverURL: "https://vault.test.example",
+            kdfConfig: kdf,
+            protectedUserKey: protectedUserKey.stringValue
+        ))
+
+        let (pem, pubLine, _, pubBlob) = Self.makeOpenSSHEd25519PEM(comment: "github")
+        let draft = PlaintextCipher(
+            body: .sshKey(PlaintextSshKey(
+                privateKey: pem,
+                publicKey: pubLine,
+                keyFingerprint: SSHPublicKey.sha256Fingerprint(for: pubBlob)
+            )),
+            name: "GitHub"
+        )
+        let encReq = try VaultCrypto.encryptCipher(draft, using: userKey)
+        _ = try await db.upsertCipher(CipherResponse(id: "ssh-ttl-1", type: .sshKey, name: encReq.name, sshKey: encReq.sshKey, revisionDate: Date()))
+
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() -> Int { lock.withLock { value += 1; return value } }
+            var current: Int { lock.withLock { value } }
+        }
+        let promptCounter = Counter()
+
+        let engine = VaultEngine(database: db, configuration: VaultEngine.Configuration(enableAutomaticBackgroundSync: false))
+        let server = SSHAgentServer(
+            configuration: SSHAgentConfiguration(socketPath: sockPath, approvalTimeout: .milliseconds(250)),
+            database: db,
+            engine: engine,
+            approvalPolicy: .askEveryTime,
+            approvalHandler: { request in
+                let call = promptCounter.increment()
+                #expect(request.defaultPolicy == .askEveryTime)
+                return SSHApprovalDecision(approved: true, ttl: call == 1 ? .cache15Minutes : .askEveryTime)
+            }
+        )
+        await engine.setSSHAgentManager(server)
+        _ = try await engine.unlockWithPassword(password)
+        try await engine.updateSSHApprovalPolicy(.askEveryTime)
+        _ = try await engine.setSSHAgentEnabled(true)
+        defer { Task { await engine.stopSSHAgentForTeardown() } }
+
+        let fd = Self.connectUnixSocket(at: sockPath)
+        #expect(fd >= 0)
+        defer { Darwin.close(fd) }
+
+        var signW = SSHWireWriter()
+        signW.writeByte(SSHAgentMessageType.signRequest)
+        signW.writeLengthPrefixed(pubBlob)
+        signW.writeLengthPrefixed(Data("ssh-sign-ttl-test".utf8))
+        signW.writeUInt32(0)
+
+        // First request prompts; panel chooses 15-minute TTL despite .askEveryTime default.
+        #expect(try Self.sendFrame(fd: fd, payload: signW.data).first == SSHAgentMessageType.signResponse)
+        #expect(promptCounter.current == 1)
+
+        // Second request uses the granted 15-minute cache (no new prompt).
+        #expect(try Self.sendFrame(fd: fd, payload: signW.data).first == SSHAgentMessageType.signResponse)
+        #expect(promptCounter.current == 1)
+
+        // Locking and re-unlocking must clear cached approvals and prompt again.
+        await engine.lock()
+        _ = try await engine.unlockWithPassword(password)
+        #expect(try Self.sendFrame(fd: fd, payload: signW.data).first == SSHAgentMessageType.signResponse)
+        #expect(promptCounter.current == 2)
+    }
+
+    @Test("Approval panel timeout cancels handler and frees promptInFlight for subsequent requests")
+    func approvalTimeoutCancelsHangingPanelAndReleasesPromptSlot() async throws {
+        let dir = URL(fileURLWithPath: "/tmp/ov-ssh-timeout-\(UUID().uuidString.prefix(8).lowercased())", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sockPath = dir.appendingPathComponent("agent.sock").path
+        let db = VaultDatabase(directoryURL: dir)
+
+        let password = "MasterPassword123!"
+        let email = "timeout@example.com"
+        let kdf = KdfParameters.pbkdf2(iterations: 5_000)
+        let mk = try KDF.deriveMasterKey(password: password, email: email, parameters: kdf)
+        defer { mk.erase() }
+        let stretched = try KeyStretch.stretchMasterKey(mk)
+        defer { stretched.erase() }
+        let userKey = try SymmetricCryptoKey.random()
+        defer { userKey.erase() }
+        let protectedUserKey = try userKey.withLiveCombinedBytes { try SymmetricCrypto.encrypt($0, using: stretched) }
+
+        try await db.saveAccount(StoredAccount(
+            id: "u-ssh-to",
+            email: email,
+            serverURL: "https://vault.test.example",
+            kdfConfig: kdf,
+            protectedUserKey: protectedUserKey.stringValue
+        ))
+
+        let (pem, pubLine, _, pubBlob) = Self.makeOpenSSHEd25519PEM(comment: "timeout-key")
+        let draft = PlaintextCipher(
+            body: .sshKey(PlaintextSshKey(
+                privateKey: pem,
+                publicKey: pubLine,
+                keyFingerprint: SSHPublicKey.sha256Fingerprint(for: pubBlob)
+            )),
+            name: "Timeout Key"
+        )
+        let encReq = try VaultCrypto.encryptCipher(draft, using: userKey)
+        _ = try await db.upsertCipher(CipherResponse(id: "ssh-to-1", type: .sshKey, name: encReq.name, sshKey: encReq.sshKey, revisionDate: Date()))
+
+        final class State: @unchecked Sendable {
+            private let lock = NSLock()
+            private var calls = 0
+            var didCancelFirst = false
+            func nextCall() -> Int { lock.withLock { calls += 1; return calls } }
+            func markCancelled() { lock.withLock { didCancelFirst = true } }
+            var cancelled: Bool { lock.withLock { didCancelFirst } }
+        }
+        let state = State()
+
+        let engine = VaultEngine(database: db, configuration: VaultEngine.Configuration(enableAutomaticBackgroundSync: false))
+        let server = SSHAgentServer(
+            configuration: SSHAgentConfiguration(socketPath: sockPath, approvalTimeout: .milliseconds(150)),
+            database: db,
+            engine: engine,
+            approvalPolicy: .askEveryTime,
+            approvalHandler: { _ in
+                if state.nextCall() == 1 {
+                    do {
+                        try await Task.sleep(for: .seconds(5))
+                    } catch {
+                        state.markCancelled()
+                    }
+                    return SSHApprovalDecision(approved: false)
+                }
+                return SSHApprovalDecision(approved: true, ttl: .askEveryTime)
+            }
+        )
+        await engine.setSSHAgentManager(server)
+        _ = try await engine.unlockWithPassword(password)
+        _ = try await engine.setSSHAgentEnabled(true)
+        defer { Task { await engine.stopSSHAgentForTeardown() } }
+
+        let fd = Self.connectUnixSocket(at: sockPath)
+        #expect(fd >= 0)
+        defer { Darwin.close(fd) }
+
+        var signW = SSHWireWriter()
+        signW.writeByte(SSHAgentMessageType.signRequest)
+        signW.writeLengthPrefixed(pubBlob)
+        signW.writeLengthPrefixed(Data("ssh-sign-timeout-test".utf8))
+        signW.writeUInt32(0)
+
+        // First request times out and cancels the hanging handler.
+        #expect(try Self.sendFrame(fd: fd, payload: signW.data).first == SSHAgentMessageType.failure)
+        #expect(state.cancelled == true)
+
+        // Second request immediately succeeds (promptInFlight was properly released).
+        #expect(try Self.sendFrame(fd: fd, payload: signW.data).first == SSHAgentMessageType.signResponse)
+    }
 }
 #endif

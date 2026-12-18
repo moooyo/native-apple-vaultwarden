@@ -438,7 +438,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "1Password (1PUX)"
+            "value": "1Password（1PUX）"
           }
         }
       }
@@ -1051,7 +1051,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Apple 密码 (CSV)"
+            "value": "Apple 密码（CSV）"
           }
         }
       }
@@ -1662,7 +1662,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Bitwarden (CSV)"
+            "value": "Bitwarden（CSV）"
           }
         }
       }
@@ -1672,7 +1672,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Bitwarden (JSON)"
+            "value": "Bitwarden（JSON）"
           }
         }
       }
@@ -2025,7 +2025,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Chrome 或 Edge (CSV)"
+            "value": "Chrome 或 Edge（CSV）"
           }
         }
       }
@@ -4704,7 +4704,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "私有网络配置…"
+            "value": "自建网络配置…"
           }
         }
       }
