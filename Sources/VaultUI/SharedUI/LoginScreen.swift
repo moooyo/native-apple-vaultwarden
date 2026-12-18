@@ -2,21 +2,26 @@ import SwiftUI
 import VaultBase
 import VaultCore
 
-/// Unified cross-platform single-server sign-in screen.
+/// Cross-platform sign-in and two-step verification screen aligned with `iPhone-Login`, `iPad-Login`, and `Mac-Login`.
 public struct LoginScreen: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
 
     private let viewModel: LoginViewModel
     private let onAuthenticated: () -> Void
 
     @State private var showPassword = false
+    @State private var isPresentingOtherServerAlert = false
+    @State private var draftOtherServer = ""
     @State private var isPresentingHomelabSheet = false
-    @State private var isPresentingPasswordHintAlert = false
-    @State private var passwordHintEmailDraft = ""
+    @State private var isShowingMacHelp = false
+    @State private var hintSentForEmail: String?
+    @State private var emailCodeResent = false
     @State private var authFailureCount = 0
     @State private var authSuccessCount = 0
     @State private var isPerformingWebAuthn = false
+    @State private var activeWebAuthnSession: WebAuthnTwoFactorAssertionSession?
     @FocusState private var focusedField: LoginField?
 
     private enum LoginField: Hashable { case server, email, password, twoFactorCode }
@@ -29,49 +34,51 @@ public struct LoginScreen: View {
     public var body: some View {
         @Bindable var viewModel = viewModel
 
-        ScrollView {
-            VStack(spacing: VaultTokens.Spacing.lg) {
-                headerSection
-                if let challenge = viewModel.twoFactorChallenge {
-                    twoFactorCard(viewModel: viewModel, challenge: challenge)
-                        .transition(.opacity)
-                } else {
-                    credentialsCard(viewModel: viewModel)
-                        .transition(.opacity)
-                }
-            }
-            .animation(VaultMotion.smooth(reduceMotion: reduceMotion), value: viewModel.twoFactorChallenge != nil)
-            .frame(maxWidth: 420)
-            .padding(.horizontal, VaultTokens.Spacing.xl)
-            .padding(.vertical, 32)
-            .frame(maxWidth: .infinity)
+        Group {
+            #if os(macOS)
+            macLoginBody(viewModel: viewModel)
+            #else
+            iosLoginBody(viewModel: viewModel)
+            #endif
         }
-        .scrollBounceBehavior(.basedOnSize)
-        #if os(iOS)
-        .background(VaultTokens.Colors.groupedBackground)
-        #endif
         .sensoryFeedback(.error, trigger: authFailureCount)
         .sensoryFeedback(.success, trigger: authSuccessCount)
+        .task {
+            await viewModel.loadRecentServers()
+        }
         .onChange(of: viewModel.twoFactorChallenge != nil) { _, is2FA in
             if is2FA {
                 isPresentingHomelabSheet = false
+                isShowingMacHelp = false
+                emailCodeResent = false
                 focusedField = .twoFactorCode
             }
         }
-        .alert(Text("Master Password Hint", bundle: .module), isPresented: $isPresentingPasswordHintAlert) {
-            TextField(text: $passwordHintEmailDraft, prompt: Text("you@example.com", bundle: .module).foregroundStyle(.secondary)) {
-                Text("Email Address", bundle: .module)
+        .onChange(of: viewModel.email) { _, _ in
+            hintSentForEmail = nil
+        }
+        .alert(Text("Other Server", bundle: .module), isPresented: $isPresentingOtherServerAlert) {
+            TextField("https://vault.example.com", text: $draftOtherServer)
+                .autocorrectionDisabled()
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                .keyboardType(.URL)
+                #endif
+            Button(role: .cancel) { draftOtherServer = "" } label: {
+                Text("Cancel", bundle: .module)
             }
-            .autocorrectionDisabled()
-            #if os(iOS)
-            .textInputAutocapitalization(.never)
-            .keyboardType(.emailAddress)
-            #endif
-            Button { submitPasswordHint() } label: { Text("Send Hint", bundle: .module) }
-                .disabled(!isPasswordHintDraftValid)
-            Button(role: .cancel) { passwordHintEmailDraft = "" } label: { Text("Cancel", bundle: .module) }
+            Button {
+                let trimmed = draftOtherServer.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    viewModel.selectServer(url: trimmed)
+                }
+                draftOtherServer = ""
+            } label: {
+                Text("Use", bundle: .module)
+            }
+            .disabled(draftOtherServer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         } message: {
-            Text("Enter your account email to receive your master password hint from the server.", bundle: .module)
+            Text("Enter a Vaultwarden or Bitwarden server address.", bundle: .module)
         }
         .sheet(isPresented: $isPresentingHomelabSheet) {
             HomelabNetworkSheet(loginViewModel: viewModel, onDismiss: { isPresentingHomelabSheet = false })
@@ -84,320 +91,865 @@ public struct LoginScreen: View {
         }
     }
 
-    private var headerSection: some View {
-        VStack(spacing: VaultTokens.Spacing.sm) {
+    // MARK: - iPhone & iPad Layout (`CHANGES-2026-12-18.md §1`)
+
+    #if !os(macOS)
+    private var deviceRememberLabel: LocalizedStringKey {
+        UIDevice.current.userInterfaceIdiom == .pad ? "Remember this iPad" : "Remember this iPhone"
+    }
+
+    @ViewBuilder
+    private func iosLoginBody(viewModel: LoginViewModel) -> some View {
+        @Bindable var viewModel = viewModel
+
+        ZStack(alignment: .topLeading) {
+            VaultTokens.Colors.groupedBackground.ignoresSafeArea()
+
+            GeometryReader { proxy in
+                ScrollView {
+                    VStack(spacing: 0) {
+                        Spacer(minLength: 44)
+                        if let challenge = viewModel.twoFactorChallenge {
+                            iosTwoFactorStep(viewModel: viewModel, challenge: challenge)
+                                .transition(.opacity)
+                        } else {
+                            iosCredentialsStep(viewModel: viewModel)
+                                .transition(.opacity)
+                        }
+                        Spacer(minLength: 72)
+                    }
+                    .frame(maxWidth: 402)
+                    .padding(.horizontal, 20)
+                    .frame(maxWidth: .infinity, minHeight: proxy.size.height)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .scrollDismissesKeyboard(.interactively)
+            }
+
+            if viewModel.twoFactorChallenge != nil {
+                Button {
+                    viewModel.cancelTwoFactor()
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 18, weight: .semibold))
+                        .frame(width: 44, height: 44)
+                }
+                .buttonStyle(.plain)
+                .glassEffect(.regular.interactive(), in: Circle())
+                .accessibilityLabel(Text("Back", bundle: .module))
+                .padding(.leading, 16)
+                .padding(.top, 12)
+            }
+        }
+        .animation(VaultMotion.smooth(reduceMotion: reduceMotion), value: viewModel.twoFactorChallenge != nil)
+    }
+
+    @ViewBuilder
+    private func iosCredentialsStep(viewModel: LoginViewModel) -> some View {
+        @Bindable var viewModel = viewModel
+        let groupShape = RoundedRectangle(cornerRadius: VaultTokens.cardCornerRadius, style: .continuous)
+
+        VStack(spacing: 0) {
             OpenVaultAppIconTile(size: 64)
-            Text("OpenVault", bundle: .module).font(VaultTokens.Typography.title)
-            Text(
-                viewModel.twoFactorChallenge == nil
-                    ? "Sign in to your Vaultwarden server"
-                    : "Two-Step Verification",
-                bundle: .module
-            )
-            .font(VaultTokens.Typography.subheadline)
-            .foregroundStyle(.secondary)
-            .multilineTextAlignment(.center)
+            Text("Sign in to OpenVault", bundle: .module)
+                .font(.title.weight(.bold))
+                .multilineTextAlignment(.center)
+                .padding(.top, 16)
+
+            if let error = viewModel.errorMessage {
+                ErrorBannerView(message: error)
+                    .padding(.top, 16)
+            }
+
+            // 3-row grouped form: Server | Email | Master Password (`CHANGES-2026-12-18.md §1`)
+            let labelWidth: CGFloat = 132
+            VStack(spacing: 0) {
+                // Row 1: Server menu (host in .primary + trailing .tertiary chevrons)
+                HStack(spacing: 12) {
+                    Text("Server", bundle: .module)
+                        .font(.body)
+                        .foregroundStyle(.primary)
+                        .frame(width: labelWidth, alignment: .leading)
+
+                    Menu {
+                        ForEach(viewModel.recentServers) { record in
+                            Button {
+                                viewModel.selectServer(url: record.url)
+                            } label: {
+                                if record.host.caseInsensitiveCompare(viewModel.serverHostDisplay) == .orderedSame {
+                                    Label(record.host, systemImage: "checkmark")
+                                } else {
+                                    Text(record.host)
+                                }
+                            }
+                        }
+                        if !viewModel.recentServers.isEmpty { Divider() }
+                        Button {
+                            draftOtherServer = ""
+                            isPresentingOtherServerAlert = true
+                        } label: {
+                            Text("Other Server…", bundle: .module)
+                        }
+                        Divider()
+                        Button {
+                            isPresentingHomelabSheet = true
+                        } label: {
+                            if viewModel.hasHomelabOverrides {
+                                Label(String(localized: "Homelab Networking…", bundle: .module), systemImage: "checkmark")
+                            } else {
+                                Text("Homelab Networking…", bundle: .module)
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text(
+                                viewModel.serverHostDisplay.isEmpty
+                                    ? String(localized: "vault.example.com", bundle: .module)
+                                    : viewModel.serverHostDisplay
+                            )
+                            .font(.body)
+                            .foregroundStyle(Color.primary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                            Image(systemName: "chevron.up.chevron.down")
+                                .imageScale(.small)
+                                .foregroundStyle(Color.secondary.opacity(0.6))
+                        }
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .tint(.primary)
+                    .menuIndicator(.hidden)
+                    .accessibilityLabel(Text("Server: \(viewModel.serverHostDisplay)", bundle: .module))
+                    .accessibilityIdentifier("login-server-menu")
+                }
+                .padding(.horizontal, 16)
+                .frame(minHeight: 52)
+
+                Divider().padding(.leading, 16)
+
+                // Row 2: Email
+                HStack(spacing: 12) {
+                    Text("Email", bundle: .module)
+                        .font(.body)
+                        .foregroundStyle(.primary)
+                        .frame(width: labelWidth, alignment: .leading)
+
+                    TextField("name@example.com", text: $viewModel.email)
+                        .font(.body)
+                        .textFieldStyle(.plain)
+                        .textContentType(.username)
+                        .keyboardType(.emailAddress)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .submitLabel(.next)
+                        .focused($focusedField, equals: .email)
+                        .onSubmit { focusedField = .password }
+                        .accessibilityLabel(Text("Email", bundle: .module))
+                }
+                .padding(.horizontal, 16)
+                .frame(minHeight: 52)
+
+                Divider().padding(.leading, 16)
+
+                // Row 3: Master Password + eye reveal toggle
+                HStack(spacing: 12) {
+                    Text("Master Password", bundle: .module)
+                        .font(.body)
+                        .foregroundStyle(.primary)
+                        .frame(width: labelWidth, alignment: .leading)
+                        .lineLimit(1)
+
+                    Group {
+                        if showPassword {
+                            TextField(text: $viewModel.password, prompt: Text("Required", bundle: .module)) {
+                                Text("Master Password", bundle: .module)
+                            }
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        } else {
+                            SecureField(text: $viewModel.password, prompt: Text("Required", bundle: .module)) {
+                                Text("Master Password", bundle: .module)
+                            }
+                        }
+                    }
+                    .font(.body)
+                    .textFieldStyle(.plain)
+                    .textContentType(.password)
+                    .privacySensitive()
+                    .submitLabel(.go)
+                    .focused($focusedField, equals: .password)
+                    .onSubmit { submit() }
+
+                    Button { showPassword.toggle() } label: {
+                        Image(systemName: showPassword ? "eye.slash" : "eye")
+                            .foregroundStyle(Color.secondary)
+                            .frame(width: 40, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(showPassword ? Text("Hide master password", bundle: .module) : Text("Show master password", bundle: .module))
+                }
+                .padding(.leading, 16)
+                .padding(.trailing, 6)
+                .frame(minHeight: 52)
+            }
+            .background(VaultTokens.Colors.cardBackground, in: groupShape)
+            .overlay {
+                if contrast == .increased {
+                    groupShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 1)
+                }
+            }
+            .padding(.top, 28)
+
+            // Primary Sign In button (content-layer opaque .borderedProminent, NEVER glass)
+            Button(action: submit) {
+                HStack(spacing: 8) {
+                    if viewModel.isSubmitting {
+                        ProgressView().controlSize(.small)
+                        Text("Signing In…", bundle: .module)
+                    } else {
+                        Text("Sign In", bundle: .module)
+                    }
+                }
+                .font(.body.weight(.semibold))
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .buttonBorderShape(.capsule)
+            .controlSize(.extraLarge)
+            .disabled(!viewModel.canSubmit)
+            .padding(.top, 20)
+
+            // Inline Password Hint button
+            Button {
+                sendPasswordHintDirectly()
+            } label: {
+                if let sentEmail = hintSentForEmail {
+                    Text("Hint sent to \(sentEmail)", bundle: .module)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("Get Master Password Hint", bundle: .module)
+                        .font(.subheadline)
+                        .foregroundStyle(viewModel.isEmailValid ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.tertiary))
+                }
+            }
+            .buttonStyle(.plain)
+            .disabled(!viewModel.isEmailValid || viewModel.isRequestingPasswordHint)
+            .frame(minHeight: 44)
+            .padding(.top, 8)
         }
     }
 
     @ViewBuilder
-    private func credentialsCard(viewModel: LoginViewModel) -> some View {
+    private func iosTwoFactorStep(viewModel: LoginViewModel, challenge: TwoFactorChallenge) -> some View {
         @Bindable var viewModel = viewModel
-        VStack(spacing: VaultTokens.Spacing.md) {
-            if let error = viewModel.errorMessage { ErrorBannerView(message: error) }
-            if let hint = viewModel.passwordHintMessage { StatusNoticeBannerView(message: hint) }
+        let groupShape = RoundedRectangle(cornerRadius: VaultTokens.cardCornerRadius, style: .continuous)
+        let activeProvider = viewModel.twoFactorProvider ?? challenge.providers.first ?? .authenticator
+        let subtitle: String = switch activeProvider {
+        case .email:
+            String(localized: "Verification code sent to \(viewModel.email.trimmingCharacters(in: .whitespacesAndNewlines))", bundle: .module)
+        case .webAuthn:
+            String(localized: "Use your security key or passkey to complete sign-in.", bundle: .module)
+        default:
+            String(localized: "Open your authenticator app and enter the 6-digit code", bundle: .module)
+        }
 
-            ConcentricRectangleCard {
-                VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Server", bundle: .module).font(VaultTokens.Typography.caption).foregroundStyle(.secondary)
-                        TextField(text: $viewModel.serverURL, prompt: Text("https://vault.example.com", bundle: .module).foregroundStyle(.secondary)) {
-                            Text("Server URL", bundle: .module)
-                        }
-                        .textFieldStyle(.roundedBorder)
-                        .autocorrectionDisabled()
-                        #if os(iOS)
-                        .textInputAutocapitalization(.never)
-                        .keyboardType(.URL)
-                        .textContentType(.URL)
-                        #endif
-                        .focused($focusedField, equals: .server)
-                        .onSubmit { focusedField = .email }
-                        .accessibilityIdentifier("login-server-field")
-                    }
+        VStack(spacing: 0) {
+            Text("Two-Step Verification", bundle: .module)
+                .font(.title.weight(.bold))
+                .multilineTextAlignment(.center)
 
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Email", bundle: .module).font(VaultTokens.Typography.caption).foregroundStyle(.secondary)
-                        TextField(text: $viewModel.email, prompt: Text("you@example.com", bundle: .module).foregroundStyle(.secondary)) {
-                            Text("Email", bundle: .module)
-                        }
-                        .textFieldStyle(.roundedBorder)
-                        .autocorrectionDisabled()
-                        #if os(iOS)
-                        .textInputAutocapitalization(.never)
-                        .keyboardType(.emailAddress)
-                        .textContentType(.username)
-                        #endif
-                        .focused($focusedField, equals: .email)
-                        .onSubmit { focusedField = .password }
-                        .accessibilityIdentifier("login-email-field")
-                    }
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Master Password", bundle: .module).font(VaultTokens.Typography.caption).foregroundStyle(.secondary)
-                        HStack(spacing: 8) {
-                            Group {
-                                if showPassword {
-                                    TextField(text: $viewModel.password, prompt: Text("Enter master password", bundle: .module).foregroundStyle(.secondary)) {
-                                        Text("Master Password", bundle: .module)
-                                    }
-                                } else {
-                                    SecureField(text: $viewModel.password, prompt: Text("Enter master password", bundle: .module).foregroundStyle(.secondary)) {
-                                        Text("Master Password", bundle: .module)
-                                    }
-                                }
-                            }
-                            .textFieldStyle(.roundedBorder)
-                            .focused($focusedField, equals: .password)
-                            .onSubmit { submitLogin() }
-                            .accessibilityIdentifier("login-password-field")
-
-                            Button { showPassword.toggle() } label: {
-                                Image(systemName: showPassword ? "eye.slash" : "eye")
-                                    .foregroundStyle(.secondary)
-                                    #if !os(macOS)
-                                    .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
-                                    .contentShape(Rectangle())
-                                    #endif
-                            }
-                            .buttonStyle(.borderless)
-                            .accessibilityLabel(showPassword ? Text("Hide password", bundle: .module) : Text("Show password", bundle: .module))
-                            #if os(macOS)
-                            .help(showPassword ? Text("Hide password", bundle: .module) : Text("Show password", bundle: .module))
-                            #endif
-                        }
-                    }
-
-                    if viewModel.hasHomelabOverrides {
-                        Button { isPresentingHomelabSheet = true } label: {
-                            Label {
-                                Text("Custom HTTP headers configured", bundle: .module)
-                                    .font(VaultTokens.Typography.caption)
-                            } icon: {
-                                Image(systemName: "network.badge.shield.half.filled")
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .buttonStyle(.bordered)
-                        .buttonBorderShape(.capsule)
-                        .controlSize(.small)
-                        .tint(VaultTokens.Colors.strong)
-                        .disabled(viewModel.isSubmitting)
-                    }
-                }
-            }
-
-            Button(action: submitLogin) {
-                HStack(spacing: VaultTokens.Spacing.sm) {
-                    if viewModel.isSubmitting { ProgressView().controlSize(.small) }
-                    Text("Sign In", bundle: .module).fontWeight(.semibold)
-                }
-                .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.glassProminent)
-            .controlSize(.large)
-            .disabled(!viewModel.canSubmit)
-            .accessibilityIdentifier("login-submit-button")
-
-            HStack(spacing: VaultTokens.Spacing.lg) {
-                Button { isPresentingHomelabSheet = true } label: {
-                    Label { Text("Homelab Networking", bundle: .module) } icon: { Image(systemName: "network.badge.shield.half.filled") }
-                        .font(VaultTokens.Typography.footnote)
-                        #if !os(macOS)
-                        .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
-                        #endif
-                }
-                .buttonStyle(.borderless)
+            Text(subtitle)
+                .font(.callout)
                 .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.top, 6)
+
+            if let error = viewModel.errorMessage {
+                ErrorBannerView(message: error)
+                    .padding(.top, 14)
+            }
+
+            if challenge.providers.count > 1 {
+                Picker(String(localized: "Verification Method", bundle: .module), selection: Binding(
+                    get: { activeProvider },
+                    set: { viewModel.twoFactorProvider = $0 }
+                )) {
+                    ForEach(challenge.providers, id: \.self) { provider in
+                        providerShortLabel(provider).tag(provider)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 260)
+                .padding(.top, 24)
+            }
+
+            if viewModel.isWebAuthnTwoFactorActive {
+                Button(action: triggerWebAuthn) {
+                    HStack(spacing: 8) {
+                        if isPerformingWebAuthn || viewModel.isSubmitting {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "person.badge.key.fill")
+                        }
+                        Text("Verify with Security Key", bundle: .module)
+                    }
+                    .font(.body.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .controlSize(.extraLarge)
+                .disabled(isPerformingWebAuthn || viewModel.isSubmitting)
+                .padding(.top, 24)
+            } else {
+                SplitOTPCodeField(
+                    code: $viewModel.twoFactorCode,
+                    boxWidth: 46,
+                    boxHeight: 56,
+                    cornerRadius: 12,
+                    focusedField: $focusedField,
+                    fieldValue: .twoFactorCode,
+                    onSubmit: { if viewModel.canSubmit { submit() } }
+                )
+                .padding(.top, 22)
+
+                Toggle(isOn: $viewModel.rememberTwoFactor) {
+                    Text(deviceRememberLabel, bundle: .module)
+                        .font(.body)
+                }
+                .padding(.horizontal, 16)
+                .frame(minHeight: 52)
+                .background(VaultTokens.Colors.cardBackground, in: groupShape)
+                .overlay {
+                    if contrast == .increased {
+                        groupShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 1)
+                    }
+                }
+                .padding(.top, 24)
+
+                Button(action: submit) {
+                    HStack(spacing: 8) {
+                        if viewModel.isSubmitting { ProgressView().controlSize(.small) }
+                        Text("Verify", bundle: .module)
+                    }
+                    .font(.body.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .controlSize(.extraLarge)
+                .disabled(!viewModel.canSubmit)
+                .padding(.top, 20)
+
+                // Fixed-height resend slot so switching methods never shifts the layout.
+                Button {
+                    Task {
+                        await viewModel.requestEmailCode()
+                        if viewModel.errorMessage == nil { emailCodeResent = true }
+                    }
+                } label: {
+                    if emailCodeResent {
+                        Text("Resent", bundle: .module)
+                    } else {
+                        Text("Resend Email", bundle: .module)
+                    }
+                }
+                .font(.subheadline)
+                .foregroundStyle(Color.accentColor)
+                .buttonStyle(.plain)
+                .disabled(viewModel.isRequestingEmailCode)
+                .frame(minHeight: 44)
+                .padding(.top, 8)
+                .opacity(activeProvider == .email ? 1 : 0)
+                .allowsHitTesting(activeProvider == .email)
+                .accessibilityHidden(activeProvider != .email)
+            }
+        }
+    }
+    #endif
+
+    // MARK: - macOS Compact 560×500 Window Layout (`Mac-Login.dc.html`)
+
+    #if os(macOS)
+    @ViewBuilder
+    private func macLoginBody(viewModel: LoginViewModel) -> some View {
+        @Bindable var viewModel = viewModel
+        let is2FA = viewModel.twoFactorChallenge != nil
+        let activeProvider = viewModel.twoFactorProvider ?? viewModel.twoFactorChallenge?.providers.first ?? .authenticator
+
+        VStack(spacing: 0) {
+            // Fixed top anchor so icon and title stay put between Credentials and Two-Step Verification
+            VStack(spacing: 0) {
+                OpenVaultAppIconTile(size: 64)
+
+                Text(is2FA ? "Two-Step Verification" : "Sign in to OpenVault", bundle: .module)
+                    .font(VaultTokens.Typography.macDetailTitle)
+                    .multilineTextAlignment(.center)
+                    .padding(.top, 16)
+
+                if is2FA {
+                    let sub: String = switch activeProvider {
+                    case .email:
+                        String(localized: "Verification code sent to \(viewModel.email.trimmingCharacters(in: .whitespacesAndNewlines))", bundle: .module)
+                    case .webAuthn:
+                        String(localized: "Use your security key or passkey to complete sign-in.", bundle: .module)
+                    default:
+                        String(localized: "Open your authenticator app and enter the 6-digit code", bundle: .module)
+                    }
+                    Text(sub)
+                        .font(VaultTokens.Typography.macBody)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.top, 6)
+                }
+
+                if let error = viewModel.errorMessage {
+                    ErrorBannerView(message: error)
+                        .frame(width: 340)
+                        .padding(.top, 12)
+                }
+
+                Group {
+                    if let challenge = viewModel.twoFactorChallenge {
+                        macTwoFactorStep(viewModel: viewModel, challenge: challenge)
+                    } else {
+                        macCredentialsStep(viewModel: viewModel)
+                    }
+                }
+                .frame(width: 340)
+                .padding(.top, 24)
+            }
+            .padding(.top, 53)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+
+            // Bottom footer concentric with window corners
+            HStack(spacing: 8) {
+                Button {
+                    isShowingMacHelp.toggle()
+                } label: {
+                    Text("?")
+                        .font(.system(size: 13, weight: .semibold))
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.plain)
+                .background(VaultTokens.Colors.cardBackground, in: Circle())
+                .overlay(Circle().strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5))
+                .accessibilityLabel(Text("Help", bundle: .module))
+                .popover(isPresented: $isShowingMacHelp, arrowEdge: .top) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(is2FA ? "Two-Step Verification" : "Sign In", bundle: .module)
+                            .font(VaultTokens.Typography.macBodySemibold)
+                        Text(
+                            is2FA
+                                ? "Check your authenticator app for this account's 6-digit code. If unavailable, switch to an email verification code."
+                                : "Ask your administrator for the server address, for example https://vault.example.com. Your master password cannot be recovered; you can request a password hint if forgotten.",
+                            bundle: .module
+                        )
+                        .font(VaultTokens.Typography.macSubheadline)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(14)
+                    .frame(width: 300)
+                }
 
                 Spacer()
 
-                Button { openPasswordHintAlert() } label: {
-                    Text("Get Password Hint", bundle: .module)
-                        .font(VaultTokens.Typography.footnote)
-                        #if !os(macOS)
-                        .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
-                        #endif
+                if is2FA {
+                    Button {
+                        viewModel.cancelTwoFactor()
+                    } label: {
+                        Text("Back", bundle: .module)
+                    }
+                    .buttonStyle(.bordered)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.large)
+                    .keyboardShortcut(.cancelAction)
                 }
-                .buttonStyle(.borderless)
-                .foregroundStyle(.secondary)
-                .disabled(viewModel.isRequestingPasswordHint)
+
+                if is2FA && viewModel.isWebAuthnTwoFactorActive {
+                    Button(action: triggerWebAuthn) {
+                        HStack(spacing: 6) {
+                            if isPerformingWebAuthn || viewModel.isSubmitting {
+                                ProgressView().controlSize(.small)
+                            }
+                            Text("Verify with Security Key", bundle: .module)
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.large)
+                    .disabled(isPerformingWebAuthn || viewModel.isSubmitting)
+                    .keyboardShortcut(.defaultAction)
+                } else {
+                    Button(action: submit) {
+                        HStack(spacing: 6) {
+                            if viewModel.isSubmitting {
+                                ProgressView().controlSize(.small)
+                                Text("Signing In…", bundle: .module)
+                            } else {
+                                Text(is2FA ? "Verify" : "Sign In", bundle: .module)
+                            }
+                        }
+                        .frame(minWidth: 68)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.large)
+                    .disabled(!viewModel.canSubmit)
+                    .keyboardShortcut(.defaultAction)
+                }
+            }
+            .padding(.leading, 14)
+            .padding(.trailing, 14)
+            .padding(.bottom, 14)
+        }
+        .frame(width: 560, height: 500)
+        .background(VaultTokens.Colors.groupedBackground)
+    }
+
+    @ViewBuilder
+    private func macCredentialsStep(viewModel: LoginViewModel) -> some View {
+        @Bindable var viewModel = viewModel
+        let fieldShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+
+        VStack(spacing: 10) {
+            // Server combobox: direct URL text field + recent servers dropdown
+            HStack(spacing: 6) {
+                TextField(
+                    text: $viewModel.serverURL,
+                    prompt: Text("Server address, e.g. https://vault.example.com", bundle: .module)
+                ) {
+                    Text("Server Address", bundle: .module)
+                }
+                .textFieldStyle(.plain)
+                .font(.system(size: 15))
+                .focused($focusedField, equals: .server)
+                .onSubmit { focusedField = .email }
+
+                Menu {
+                    ForEach(viewModel.recentServers) { record in
+                        Button {
+                            viewModel.selectServer(url: record.url)
+                        } label: {
+                            if record.host.caseInsensitiveCompare(viewModel.serverHostDisplay) == .orderedSame {
+                                Label(record.host, systemImage: "checkmark")
+                            } else {
+                                Text(record.host)
+                            }
+                        }
+                    }
+                    if !viewModel.recentServers.isEmpty { Divider() }
+                    Button {
+                        viewModel.serverURL = ""
+                        focusedField = .server
+                    } label: {
+                        Text("Use Other Server…", bundle: .module)
+                    }
+                    Divider()
+                    Button {
+                        isPresentingHomelabSheet = true
+                    } label: {
+                        if viewModel.hasHomelabOverrides {
+                            Label(String(localized: "Homelab Networking…", bundle: .module), systemImage: "checkmark")
+                        } else {
+                            Text("Homelab Networking…", bundle: .module)
+                        }
+                    }
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .accessibilityLabel(Text("Recent servers", bundle: .module))
+            }
+            .padding(.leading, 14)
+            .padding(.trailing, 8)
+            .frame(height: 40)
+            .background(VaultTokens.Colors.cardBackground, in: fieldShape)
+            .overlay(fieldShape.strokeBorder(
+                focusedField == .server ? Color.accentColor.opacity(0.65) : VaultTokens.Colors.separator,
+                lineWidth: focusedField == .server ? 2 : 0.5
+            ))
+
+            // Email input
+            TextField(text: $viewModel.email, prompt: Text("Email Address", bundle: .module)) {
+                Text("Email Address", bundle: .module)
+            }
+            .textFieldStyle(.plain)
+            .font(.system(size: 15))
+            .textContentType(.username)
+            .focused($focusedField, equals: .email)
+            .onSubmit { focusedField = .password }
+            .padding(.horizontal, 14)
+            .frame(height: 40)
+            .background(VaultTokens.Colors.cardBackground, in: fieldShape)
+            .overlay(fieldShape.strokeBorder(
+                focusedField == .email ? Color.accentColor.opacity(0.65) : VaultTokens.Colors.separator,
+                lineWidth: focusedField == .email ? 2 : 0.5
+            ))
+
+            // Master Password input + inline reveal button
+            HStack(spacing: 6) {
+                Group {
+                    if showPassword {
+                        TextField(text: $viewModel.password, prompt: Text("Master Password", bundle: .module)) {
+                            Text("Master Password", bundle: .module)
+                        }
+                    } else {
+                        SecureField(text: $viewModel.password, prompt: Text("Master Password", bundle: .module)) {
+                            Text("Master Password", bundle: .module)
+                        }
+                    }
+                }
+                .textFieldStyle(.plain)
+                .font(.system(size: 15))
+                .textContentType(.password)
+                .privacySensitive()
+                .focused($focusedField, equals: .password)
+                .onSubmit { submit() }
+
+                Button { showPassword.toggle() } label: {
+                    Image(systemName: showPassword ? "eye.slash" : "eye")
+                        .font(.system(size: 14))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(showPassword ? Text("Hide master password", bundle: .module) : Text("Show master password", bundle: .module))
+            }
+            .padding(.leading, 14)
+            .padding(.trailing, 6)
+            .frame(height: 40)
+            .background(VaultTokens.Colors.cardBackground, in: fieldShape)
+            .overlay(fieldShape.strokeBorder(
+                focusedField == .password ? Color.accentColor.opacity(0.65) : VaultTokens.Colors.separator,
+                lineWidth: focusedField == .password ? 2 : 0.5
+            ))
+
+            HStack {
+                Spacer()
+                Button {
+                    sendPasswordHintDirectly()
+                } label: {
+                    if hintSentForEmail != nil {
+                        Text("Hint sent to email", bundle: .module)
+                            .font(VaultTokens.Typography.macSubheadline)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("Get Master Password Hint", bundle: .module)
+                            .font(VaultTokens.Typography.macSubheadline)
+                            .foregroundStyle(.secondary)
+                            .underline(color: VaultTokens.Colors.placeholderText)
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(!viewModel.isEmailValid || viewModel.isRequestingPasswordHint)
             }
             .padding(.horizontal, 4)
         }
     }
 
     @ViewBuilder
-    private func twoFactorCard(viewModel: LoginViewModel, challenge: TwoFactorChallenge) -> some View {
+    private func macTwoFactorStep(viewModel: LoginViewModel, challenge: TwoFactorChallenge) -> some View {
         @Bindable var viewModel = viewModel
-        VStack(spacing: VaultTokens.Spacing.md) {
-            if let error = viewModel.errorMessage { ErrorBannerView(message: error) }
-            if let sent = viewModel.emailCodeSentMessage { StatusNoticeBannerView(message: sent) }
+        let activeProvider = viewModel.twoFactorProvider ?? challenge.providers.first ?? .authenticator
 
-            ConcentricRectangleCard {
-                VStack(spacing: VaultTokens.Spacing.md) {
-                    if challenge.providers.count > 1 {
-                        Picker(selection: $viewModel.twoFactorProvider) {
-                            ForEach(challenge.providers, id: \.self) { provider in
-                                provider.labelText.tag(Optional(provider))
-                            }
-                        } label: { Text("Method", bundle: .module) }
-                        .pickerStyle(.menu)
+        VStack(spacing: 18) {
+            if challenge.providers.count > 1 {
+                Picker(String(localized: "Verification Method", bundle: .module), selection: Binding(
+                    get: { activeProvider },
+                    set: { viewModel.twoFactorProvider = $0 }
+                )) {
+                    ForEach(challenge.providers, id: \.self) { provider in
+                        providerShortLabel(provider).tag(provider)
                     }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 200)
+            }
 
-                    if viewModel.isWebAuthnTwoFactorActive {
-                        VStack(spacing: VaultTokens.Spacing.sm) {
-                            Image(systemName: "key.radiowaves.forward.fill")
-                                .font(.largeTitle)
-                                .foregroundStyle(Color.accentColor)
-                                .accessibilityHidden(true)
-                            Text("Use your security key or passkey to complete sign-in.", bundle: .module)
-                                .font(VaultTokens.Typography.subheadline)
-                                .foregroundStyle(.secondary)
-                                .multilineTextAlignment(.center)
-                        }
-                        .padding(.vertical, VaultTokens.Spacing.sm)
-                    } else if viewModel.twoFactorProvider == .authenticator || viewModel.twoFactorProvider == .email {
-                        TextField(text: $viewModel.twoFactorCode, prompt: Text("000000", bundle: .module).foregroundStyle(.secondary)) {
-                            Text("6-digit verification code", bundle: .module)
-                        }
-                        .font(.system(.title2, design: .monospaced).weight(.semibold))
-                        .multilineTextAlignment(.center)
-                        .textFieldStyle(.roundedBorder)
-                        .autocorrectionDisabled()
-                        #if os(iOS)
-                        .keyboardType(.numberPad)
-                        .textContentType(.oneTimeCode)
-                        #endif
-                        .focused($focusedField, equals: .twoFactorCode)
-                        .onSubmit { submitLogin() }
-                        .accessibilityIdentifier("login-2fa-code-field")
-                    } else {
-                        TextField(text: $viewModel.twoFactorCode, prompt: Text("Verification code", bundle: .module).foregroundStyle(.secondary)) {
-                            Text("Verification code", bundle: .module)
-                        }
-                        .textFieldStyle(.roundedBorder)
-                        .focused($focusedField, equals: .twoFactorCode)
-                        .onSubmit { submitLogin() }
-                    }
+            if !viewModel.isWebAuthnTwoFactorActive {
+                SplitOTPCodeField(
+                    code: $viewModel.twoFactorCode,
+                    boxWidth: 44,
+                    boxHeight: 52,
+                    cornerRadius: 10,
+                    focusedField: $focusedField,
+                    fieldValue: .twoFactorCode,
+                    onSubmit: { if viewModel.canSubmit { submit() } }
+                )
 
-                    if viewModel.twoFactorProvider == .email {
-                        Button { Task { await viewModel.requestEmailCode() } } label: {
-                            Text(viewModel.isRequestingEmailCode ? "Sending…" : "Send Verification Email", bundle: .module)
-                                .font(VaultTokens.Typography.footnote)
-                        }
-                        .disabled(viewModel.isRequestingEmailCode)
-                    }
-
+                // 3-column layout so checkbox stays centered regardless of Resend visibility
+                HStack(spacing: 12) {
+                    Spacer(minLength: 0)
                     Toggle(isOn: $viewModel.rememberTwoFactor) {
-                        Text("Remember this device", bundle: .module).font(VaultTokens.Typography.subheadline)
+                        Text("Remember this Mac", bundle: .module)
+                            .font(VaultTokens.Typography.macBody)
                     }
-                }
-            }
+                    .toggleStyle(.checkbox)
 
-            if viewModel.isWebAuthnTwoFactorActive {
-                Button(action: submitWebAuthnLogin) {
-                    HStack(spacing: VaultTokens.Spacing.sm) {
-                        if isPerformingWebAuthn || viewModel.isSubmitting { ProgressView().controlSize(.small) }
-                        else { Image(systemName: "key.fill") }
-                        Text("Verify with Security Key", bundle: .module).fontWeight(.semibold)
+                    Group {
+                        if activeProvider == .email {
+                            Button {
+                                Task {
+                                    await viewModel.requestEmailCode()
+                                    if viewModel.errorMessage == nil { emailCodeResent = true }
+                                }
+                            } label: {
+                                Text(emailCodeResent ? "Resent" : "Resend Email", bundle: .module)
+                                    .font(VaultTokens.Typography.macSubheadline)
+                                    .foregroundStyle(.secondary)
+                                    .underline(color: VaultTokens.Colors.placeholderText)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(viewModel.isRequestingEmailCode)
+                        }
                     }
-                    .frame(maxWidth: .infinity)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .buttonStyle(.glassProminent)
-                .controlSize(.large)
-                .disabled(isPerformingWebAuthn || viewModel.isSubmitting)
-            } else {
-                Button(action: submitLogin) {
-                    HStack(spacing: VaultTokens.Spacing.sm) {
-                        if viewModel.isSubmitting { ProgressView().controlSize(.small) }
-                        Text("Verify", bundle: .module).fontWeight(.semibold)
-                    }
-                    .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.glassProminent)
-                .controlSize(.large)
-                .disabled(!viewModel.canSubmit)
             }
+        }
+    }
+    #endif
 
-            Button { viewModel.cancelTwoFactor() } label: {
-                Text("Back to Sign In", bundle: .module)
-                    .font(VaultTokens.Typography.footnote)
-                    #if !os(macOS)
-                    .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
-                    #endif
-            }
-            .buttonStyle(.borderless)
-            .foregroundStyle(.secondary)
+    // MARK: - Helpers & Actions
+
+    private func providerShortLabel(_ provider: TwoFactorProvider) -> Text {
+        switch provider {
+        case .authenticator: Text("Authenticator", bundle: .module)
+        case .email: Text("Email", bundle: .module)
+        case .webAuthn: Text("Security Key", bundle: .module)
+        default: provider.labelText
         }
     }
 
-    private var isPasswordHintDraftValid: Bool {
-        let trimmed = passwordHintEmailDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !trimmed.isEmpty && trimmed.contains("@")
+    private func sendPasswordHintDirectly() {
+        let email = viewModel.email.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard viewModel.isEmailValid else { return }
+        Task {
+            await viewModel.requestPasswordHint()
+            if viewModel.errorMessage == nil {
+                hintSentForEmail = email
+            }
+        }
     }
 
-    private func openPasswordHintAlert() {
-        passwordHintEmailDraft = viewModel.email.trimmingCharacters(in: .whitespacesAndNewlines)
-        isPresentingPasswordHintAlert = true
+    private func triggerWebAuthn() {
+        guard let challenge = viewModel.activeWebAuthnChallenge, !isPerformingWebAuthn else { return }
+        isPerformingWebAuthn = true
+        viewModel.errorMessage = nil
+        Task {
+            defer {
+                isPerformingWebAuthn = false
+                activeWebAuthnSession = nil
+            }
+            do {
+                if let tokenJSON = try await WebAuthnTwoFactorAssertionSession.perform(
+                    challenge: challenge,
+                    anchorProvider: { WebAuthnTwoFactorAssertionSession.defaultPresentationAnchor() },
+                    onSessionChanged: { activeWebAuthnSession = $0 }
+                ) {
+                    if await viewModel.submitWebAuthnAssertion(tokenJSON) != nil {
+                        authSuccessCount &+= 1
+                        onAuthenticated()
+                    } else {
+                        authFailureCount &+= 1
+                    }
+                }
+            } catch {
+                viewModel.errorMessage = error.localizedDescription
+                authFailureCount &+= 1
+            }
+        }
     }
 
-    private func submitPasswordHint() {
-        let email = passwordHintEmailDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !email.isEmpty, email.contains("@") else { return }
-        isPresentingPasswordHintAlert = false
-        passwordHintEmailDraft = ""
-        viewModel.email = email
-        Task { await viewModel.requestPasswordHint() }
-    }
-
-    private func submitLogin() {
+    private func submit() {
         guard viewModel.canSubmit else { return }
         Task {
             if await viewModel.submit() != nil {
                 authSuccessCount &+= 1
                 onAuthenticated()
-            } else if viewModel.errorMessage != nil {
+            } else if viewModel.twoFactorChallenge == nil {
                 authFailureCount &+= 1
             }
         }
     }
+}
 
-    private func submitWebAuthnLogin() {
-        guard !isPerformingWebAuthn, !viewModel.isSubmitting else { return }
-        guard let challenge = viewModel.activeWebAuthnChallenge else {
-            viewModel.errorMessage = VaultCoreError.invalidInput("WebAuthn challenge metadata is missing.").localizedDescription
-            authFailureCount &+= 1
-            return
+// MARK: - 6-Box Split OTP Code Field (3 + 3)
+
+private struct SplitOTPCodeField<FocusTag: Hashable>: View {
+    @Binding var code: String
+    let boxWidth: CGFloat
+    let boxHeight: CGFloat
+    let cornerRadius: CGFloat
+    var focusedField: FocusState<FocusTag?>.Binding
+    let fieldValue: FocusTag
+    let onSubmit: () -> Void
+
+    private var digits: [String] {
+        let clean = code.filter { $0.isASCII && $0.isNumber }.prefix(6)
+        return (0..<6).map { idx in
+            guard idx < clean.count else { return "" }
+            return String(clean[clean.index(clean.startIndex, offsetBy: idx)])
         }
-        isPerformingWebAuthn = true
-        viewModel.errorMessage = nil
-        Task {
-            defer { isPerformingWebAuthn = false }
-            do {
-                guard let tokenJSON = try await WebAuthnTwoFactorAssertionSession.perform(challenge: challenge),
-                      viewModel.activeWebAuthnChallenge == challenge else { return }
-                if await viewModel.submitWebAuthnAssertion(tokenJSON) != nil {
-                    authSuccessCount &+= 1
-                    onAuthenticated()
-                } else if viewModel.errorMessage != nil {
-                    authFailureCount &+= 1
+    }
+
+    private var isFocused: Bool { focusedField.wrappedValue == fieldValue }
+
+    var body: some View {
+        let activeIndex = min(code.filter { $0.isASCII && $0.isNumber }.count, 5)
+        ZStack {
+            HStack(spacing: 8) {
+                ForEach(0..<6, id: \.self) { idx in
+                    let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    let highlighted = isFocused && idx == activeIndex
+                    Text(digits[idx])
+                        .font(.system(size: 24, weight: .semibold, design: .monospaced))
+                        .frame(width: boxWidth, height: boxHeight)
+                        .background(VaultTokens.Colors.cardBackground, in: shape)
+                        .overlay {
+                            shape.strokeBorder(
+                                highlighted ? Color.accentColor.opacity(0.75) : VaultTokens.Colors.separator,
+                                lineWidth: highlighted ? 2 : 0.5
+                            )
+                        }
+                        .padding(.leading, idx == 3 ? 10 : 0)
                 }
-            } catch {
-                guard viewModel.activeWebAuthnChallenge == challenge else { return }
-                viewModel.errorMessage = error.localizedDescription
-                authFailureCount &+= 1
             }
+            .allowsHitTesting(false)
+
+            TextField("", text: $code)
+                .textFieldStyle(.plain)
+                .textContentType(.oneTimeCode)
+                #if os(iOS)
+                .keyboardType(.numberPad)
+                .textInputAutocapitalization(.never)
+                #endif
+                .autocorrectionDisabled()
+                .focused(focusedField, equals: fieldValue)
+                .onChange(of: code) { _, newValue in
+                    let filtered = String(newValue.filter { $0.isASCII && $0.isNumber }.prefix(6))
+                    if filtered != newValue { code = filtered }
+                }
+                .onSubmit(onSubmit)
+                .opacity(0.02)
+                .frame(width: boxWidth * 6 + 50, height: boxHeight)
+                .accessibilityLabel(Text("6-digit verification code", bundle: .module))
         }
+        .contentShape(Rectangle())
+        .onTapGesture { focusedField.wrappedValue = fieldValue }
     }
 }

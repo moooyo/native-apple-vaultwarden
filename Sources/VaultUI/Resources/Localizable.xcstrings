@@ -1,6 +1,46 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    " — ": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "，"
+          }
+        }
+      }
+    },
+    "%@ minutes": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 分钟"
+          }
+        }
+      }
+    },
+    "%@ verification code, %lld seconds remaining": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 验证码，剩余 %lld 秒"
+          }
+        }
+      }
+    },
+    "%@ wants to use your SSH key": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 请求使用你的 SSH 密钥"
+          }
+        }
+      }
+    },
     "%@ · %@": {
       "extractionState": "manual",
       "localizations": {
@@ -83,6 +123,26 @@
         }
       }
     },
+    "%lld Sends": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 个 Send"
+          }
+        }
+      }
+    },
+    "%lld accounts": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 个账户"
+          }
+        }
+      }
+    },
     "%lld bits": {
       "localizations": {
         "en": {
@@ -107,6 +167,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "%lld 比特"
+          }
+        }
+      }
+    },
+    "%lld chars": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 个字符"
           }
         }
       }
@@ -140,6 +210,16 @@
         }
       }
     },
+    "%lld items · %lld folders": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 个条目 · %lld 个文件夹"
+          }
+        }
+      }
+    },
     "%lld minutes": {
       "localizations": {
         "en": {
@@ -164,6 +244,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "%lld 分钟"
+          }
+        }
+      }
+    },
+    "%lld results": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 条结果"
           }
         }
       }
@@ -245,6 +335,16 @@
         }
       }
     },
+    "1 day": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 天"
+          }
+        }
+      }
+    },
     "1 hour": {
       "localizations": {
         "en": {
@@ -293,6 +393,46 @@
         }
       }
     },
+    "15 Minutes": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "15 分钟"
+          }
+        }
+      }
+    },
+    "1Password (1PUX)": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1Password (1PUX)"
+          }
+        }
+      }
+    },
+    "1Password archive (.1pux) or export.data JSON": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1Password 归档 (.1pux) 或 export.data JSON"
+          }
+        }
+      }
+    },
+    "2 days": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "2 天"
+          }
+        }
+      }
+    },
     "2 minutes": {
       "localizations": {
         "en": {
@@ -305,6 +445,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "2 分钟"
+          }
+        }
+      }
+    },
+    "3 days": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "3 天"
+          }
+        }
+      }
+    },
+    "30 days": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "30 天"
           }
         }
       }
@@ -374,6 +534,56 @@
         }
       }
     },
+    "7 days": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "7 天"
+          }
+        }
+      }
+    },
+    "About": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关于"
+          }
+        }
+      }
+    },
+    "Access": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "访问控制"
+          }
+        }
+      }
+    },
+    "Access Password": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "访问密码"
+          }
+        }
+      }
+    },
+    "Access Password (Optional)": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "访问密码（可选）"
+          }
+        }
+      }
+    },
     "Account": {
       "localizations": {
         "en": {
@@ -385,7 +595,17 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "账号"
+            "value": "账户"
+          }
+        }
+      }
+    },
+    "Account & Settings": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "账户与设置"
           }
         }
       }
@@ -402,6 +622,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "操作"
+          }
+        }
+      }
+    },
+    "Action After Lock": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "超时后操作"
+          }
+        }
+      }
+    },
+    "Active": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "有效"
           }
         }
       }
@@ -440,6 +680,16 @@
         }
       }
     },
+    "Add Attachment": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "添加附件"
+          }
+        }
+      }
+    },
     "Add Custom Field": {
       "localizations": {
         "en": {
@@ -472,6 +722,16 @@
         }
       }
     },
+    "Add an authenticator key to any Login item to see live 6-digit codes here.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在任意登录条目中添加验证器密钥，即可在此查看实时 6 位验证码。"
+          }
+        }
+      }
+    },
     "Add an item to this folder using the + button.": {
       "localizations": {
         "en": {
@@ -484,6 +744,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "点击 + 按钮向此文件夹添加项目。"
+          }
+        }
+      }
+    },
+    "Add login with verification code": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "添加包含验证码的登录条目"
           }
         }
       }
@@ -546,6 +816,56 @@
         }
       }
     },
+    "After 1 minute": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 分钟后"
+          }
+        }
+      }
+    },
+    "After 2 minutes": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "2 分钟后"
+          }
+        }
+      }
+    },
+    "After 30 seconds": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "30 秒后"
+          }
+        }
+      }
+    },
+    "After 5 minutes": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "5 分钟后"
+          }
+        }
+      }
+    },
+    "Alias Prefix": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "别名前缀"
+          }
+        }
+      }
+    },
     "All": {
       "localizations": {
         "en": {
@@ -594,6 +914,26 @@
         }
       }
     },
+    "Allow %@ to sign with %@": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "允许 %@ 使用 %@ 进行签名"
+          }
+        }
+      }
+    },
+    "Allow For": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "允许时长"
+          }
+        }
+      }
+    },
     "Appearance": {
       "localizations": {
         "en": {
@@ -606,6 +946,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "外观"
+          }
+        }
+      }
+    },
+    "Apple Passwords": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple 密码"
+          }
+        }
+      }
+    },
+    "Apple Passwords (CSV)": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple 密码 (CSV)"
           }
         }
       }
@@ -640,6 +1000,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "正在执行批量操作…"
+          }
+        }
+      }
+    },
+    "Approve": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "批准"
           }
         }
       }
@@ -763,6 +1133,36 @@
         }
       }
     },
+    "Archived items do not appear in your vault list or AutoFill.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "归档的条目不会显示在保险库列表或自动填充中。"
+          }
+        }
+      }
+    },
+    "Argon2id": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Argon2id"
+          }
+        }
+      }
+    },
+    "Ask Every Time": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每次询问"
+          }
+        }
+      }
+    },
     "Ask every time": {
       "localizations": {
         "en": {
@@ -807,6 +1207,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "附件"
+          }
+        }
+      }
+    },
+    "Attachments, Sends, and items in Trash are not exported.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "附件、Send 和回收站中的条目不会被导出。"
           }
         }
       }
@@ -864,6 +1274,46 @@
         }
       }
     },
+    "Authenticate with Touch ID or Mac password to approve.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用触控 ID 或 Mac 密码验证以批准请求。"
+          }
+        }
+      }
+    },
+    "Authentication canceled.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已取消身份验证。"
+          }
+        }
+      }
+    },
+    "Authentication unavailable.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前无法进行身份验证。"
+          }
+        }
+      }
+    },
+    "Authenticator": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "验证器"
+          }
+        }
+      }
+    },
     "Authenticator App": {
       "localizations": {
         "en": {
@@ -876,6 +1326,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "身份验证器应用"
+          }
+        }
+      }
+    },
+    "Authenticator key is invalid: %@": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "验证器密钥无效：%@"
           }
         }
       }
@@ -1018,6 +1478,16 @@
         }
       }
     },
+    "Base Name": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "基础名称"
+          }
+        }
+      }
+    },
     "Biometric authentication failed.": {
       "extractionState": "manual",
       "localizations": {
@@ -1031,6 +1501,56 @@
           "stringUnit": {
             "state": "translated",
             "value": "生物识别认证失败。"
+          }
+        }
+      }
+    },
+    "Bitwarden (CSV)": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bitwarden (CSV)"
+          }
+        }
+      }
+    },
+    "Bitwarden (JSON)": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bitwarden (JSON)"
+          }
+        }
+      }
+    },
+    "Bitwarden CSV": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bitwarden CSV"
+          }
+        }
+      }
+    },
+    "Bitwarden JSON": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bitwarden JSON"
+          }
+        }
+      }
+    },
+    "Bitwarden encrypted export (.json)": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bitwarden 加密导出 (.json)"
           }
         }
       }
@@ -1067,6 +1587,46 @@
         }
       }
     },
+    "Browse by Type": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按类型查找"
+          }
+        }
+      }
+    },
+    "By Modified Date": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按修改日期"
+          }
+        }
+      }
+    },
+    "By Name": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按名称"
+          }
+        }
+      }
+    },
+    "By Type": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按类型"
+          }
+        }
+      }
+    },
     "CF-Access-Client-Id: value": {
       "extractionState": "manual",
       "localizations": {
@@ -1080,6 +1640,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "CF-Access-Client-Id: 值"
+          }
+        }
+      }
+    },
+    "CSV": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CSV"
           }
         }
       }
@@ -1212,6 +1782,56 @@
         }
       }
     },
+    "Choose Another File": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择其他文件"
+          }
+        }
+      }
+    },
+    "Choose File and Import…": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择文件并导入…"
+          }
+        }
+      }
+    },
+    "Choose File…": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择文件…"
+          }
+        }
+      }
+    },
+    "Choose a credential": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择凭据"
+          }
+        }
+      }
+    },
+    "Choose a credential for %@": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "为 %@ 选择凭据"
+          }
+        }
+      }
+    },
     "Choose an item from the list to inspect details or copy credentials.": {
       "localizations": {
         "en": {
@@ -1224,6 +1844,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "从列表中选择一个项目以查看详情或拷贝凭据。"
+          }
+        }
+      }
+    },
+    "Chrome / Edge": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chrome / Edge"
+          }
+        }
+      }
+    },
+    "Chrome or Edge (CSV)": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chrome 或 Edge (CSV)"
           }
         }
       }
@@ -1255,7 +1895,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "清空"
+            "value": "清除"
           }
         }
       }
@@ -1338,6 +1978,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "清除选择"
+          }
+        }
+      }
+    },
+    "Clear search": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清除搜索"
+          }
+        }
+      }
+    },
+    "Clone": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "创建副本"
           }
         }
       }
@@ -1441,6 +2101,16 @@
         }
       }
     },
+    "Confirm File Password": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "确认文件密码"
+          }
+        }
+      }
+    },
     "Confirm master password": {
       "localizations": {
         "en": {
@@ -1453,6 +2123,46 @@
           "stringUnit": {
             "state": "translated",
             "value": "确认主密码"
+          }
+        }
+      }
+    },
+    "Confirm your master password to edit this protected item.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请验证主密码以编辑此受保护条目。"
+          }
+        }
+      }
+    },
+    "Confirm your master password to view this protected item.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请验证主密码以查看此受保护条目。"
+          }
+        }
+      }
+    },
+    "Content": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "内容"
+          }
+        }
+      }
+    },
+    "Continue": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "继续"
           }
         }
       }
@@ -1565,7 +2275,37 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "拷贝"
+            "value": "复制"
+          }
+        }
+      }
+    },
+    "Copy %@ verification code": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "复制 %@ 验证码"
+          }
+        }
+      }
+    },
+    "Copy %@ verification code, %lld seconds remaining": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "复制 %@ 验证码，剩余 %lld 秒"
+          }
+        }
+      }
+    },
+    "Copy Link": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "复制链接"
           }
         }
       }
@@ -1631,6 +2371,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "自动填充后拷贝验证码"
+          }
+        }
+      }
+    },
+    "Copy Website": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "复制网站"
           }
         }
       }
@@ -1716,6 +2466,16 @@
         }
       }
     },
+    "Create a new item or import from another password manager.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新建条目，或从其他密码管理器导入。"
+          }
+        }
+      }
+    },
     "Create a new item or sync your vault to see items here.": {
       "localizations": {
         "en": {
@@ -1728,6 +2488,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "新建项目或同步保险库以在此查看项目。"
+          }
+        }
+      }
+    },
+    "Create and Copy Link": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "创建并复制链接"
           }
         }
       }
@@ -1829,6 +2599,16 @@
         }
       }
     },
+    "Custom…": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自定义…"
+          }
+        }
+      }
+    },
     "Dark": {
       "localizations": {
         "en": {
@@ -1878,6 +2658,26 @@
         }
       }
     },
+    "Delete %lld Items Permanently…": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "永久删除 %lld 个条目…"
+          }
+        }
+      }
+    },
+    "Delete Attachment?": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除附件？"
+          }
+        }
+      }
+    },
     "Delete Folder": {
       "localizations": {
         "zh-Hans": {
@@ -1906,6 +2706,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "要删除文件夹吗？"
+          }
+        }
+      }
+    },
+    "Delete Folder…": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除文件夹…"
           }
         }
       }
@@ -1958,6 +2768,26 @@
         }
       }
     },
+    "Delete Send": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除 Send"
+          }
+        }
+      }
+    },
+    "Delete Send?": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除此 Send？"
+          }
+        }
+      }
+    },
     "Delete attachment": {
       "extractionState": "manual",
       "localizations": {
@@ -1971,6 +2801,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "删除附件"
+          }
+        }
+      }
+    },
+    "Delete folder \"%@\"": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除文件夹“%@”"
           }
         }
       }
@@ -2024,6 +2864,16 @@
         }
       }
     },
+    "Deleted items are placed here first.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除的条目会先移入此处。"
+          }
+        }
+      }
+    },
     "Deleted permanently": {
       "localizations": {
         "en": {
@@ -2040,6 +2890,26 @@
         }
       }
     },
+    "Deletion Date": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动删除日期"
+          }
+        }
+      }
+    },
+    "Deny": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拒绝"
+          }
+        }
+      }
+    },
     "Destination": {
       "localizations": {
         "en": {
@@ -2052,6 +2922,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "保存位置"
+          }
+        }
+      }
+    },
+    "Destination Folder": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目标文件夹"
           }
         }
       }
@@ -2110,7 +2990,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "关闭"
+            "value": "停用"
           }
         }
       }
@@ -2126,7 +3006,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已禁用"
+            "value": "已停用"
           }
         }
       }
@@ -2144,6 +3024,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "放弃更改"
+          }
+        }
+      }
+    },
+    "Discard Changes?": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "放弃更改？"
           }
         }
       }
@@ -2192,6 +3082,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "域名"
+          }
+        }
+      }
+    },
+    "Don't ask again for 15 minutes per app": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同一应用 15 分钟内不再询问"
+          }
+        }
+      }
+    },
+    "Don't ask again while vault is unlocked": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保险库保持解锁期间不再询问"
           }
         }
       }
@@ -2277,6 +3187,16 @@
         }
       }
     },
+    "Edit Send": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "编辑 Send"
+          }
+        }
+      }
+    },
     "Edit…": {
       "localizations": {
         "zh-Hans": {
@@ -2319,6 +3239,26 @@
         }
       }
     },
+    "Email Alias": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "邮箱别名"
+          }
+        }
+      }
+    },
+    "Email Domain": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "邮箱域名"
+          }
+        }
+      }
+    },
     "Empty": {
       "localizations": {
         "en": {
@@ -2330,7 +3270,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "清倒"
+            "value": "清空"
           }
         }
       }
@@ -2362,7 +3302,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "清倒废纸篓"
+            "value": "清空回收站"
           }
         }
       }
@@ -2394,7 +3334,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "清倒废纸篓…"
+            "value": "清空回收站…"
           }
         }
       }
@@ -2410,7 +3350,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "启用 SSH 代理"
+            "value": "启用 SSH Agent"
           }
         }
       }
@@ -2431,6 +3371,26 @@
         }
       }
     },
+    "Encrypted JSON": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "加密 JSON"
+          }
+        }
+      }
+    },
+    "Encrypted JSON (File Password)": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "加密 JSON（文件密码）"
+          }
+        }
+      }
+    },
     "Encryption": {
       "localizations": {
         "en": {
@@ -2443,6 +3403,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "加密方式"
+          }
+        }
+      }
+    },
+    "Enter Master Password…": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "输入主密码…"
+          }
+        }
+      }
+    },
+    "Enter a Vaultwarden or Bitwarden server address.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "输入 Vaultwarden 或 Bitwarden 服务器地址。"
           }
         }
       }
@@ -2479,6 +3459,26 @@
         }
       }
     },
+    "Enter your master password to continue.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请输入主密码以继续。"
+          }
+        }
+      }
+    },
+    "Error": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "错误"
+          }
+        }
+      }
+    },
     "Exact": {
       "localizations": {
         "en": {
@@ -2507,6 +3507,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "有效期"
+          }
+        }
+      }
+    },
+    "Expiration Date": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "过期时间"
           }
         }
       }
@@ -2543,6 +3553,16 @@
         }
       }
     },
+    "Expired": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已过期"
+          }
+        }
+      }
+    },
     "Export": {
       "localizations": {
         "en": {
@@ -2555,6 +3575,46 @@
           "stringUnit": {
             "state": "translated",
             "value": "导出"
+          }
+        }
+      }
+    },
+    "Export Vault": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导出保险库"
+          }
+        }
+      }
+    },
+    "Exported CSV file (.csv)": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导出的 CSV 文件 (.csv)"
+          }
+        }
+      }
+    },
+    "Exported JSON file (.json)": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导出的 JSON 文件 (.json)"
+          }
+        }
+      }
+    },
+    "Export…": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导出…"
           }
         }
       }
@@ -2586,7 +3646,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "一般"
+            "value": "中等"
           }
         }
       }
@@ -2662,6 +3722,46 @@
           "stringUnit": {
             "state": "translated",
             "value": "文件"
+          }
+        }
+      }
+    },
+    "File Password": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文件密码"
+          }
+        }
+      }
+    },
+    "File Send": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文件 Send"
+          }
+        }
+      }
+    },
+    "File is unencrypted": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导出文件未加密"
+          }
+        }
+      }
+    },
+    "Filter verification codes": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "筛选验证码"
           }
         }
       }
@@ -2762,6 +3862,16 @@
         }
       }
     },
+    "Format": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "格式"
+          }
+        }
+      }
+    },
     "Full Sync": {
       "localizations": {
         "en": {
@@ -2843,6 +3953,46 @@
         }
       }
     },
+    "Generate new password": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新生成密码"
+          }
+        }
+      }
+    },
+    "Generate password": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "生成密码"
+          }
+        }
+      }
+    },
+    "Generated or copied passwords appear here.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "生成或复制过的密码会显示在这里。"
+          }
+        }
+      }
+    },
+    "Generation History": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "生成历史"
+          }
+        }
+      }
+    },
     "Generator": {
       "localizations": {
         "en": {
@@ -2855,6 +4005,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "生成器"
+          }
+        }
+      }
+    },
+    "Get Master Password Hint": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "获取主密码提示"
           }
         }
       }
@@ -2887,7 +4047,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "良好"
+            "value": "强"
           }
         }
       }
@@ -2904,6 +4064,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "包含附件"
+          }
+        }
+      }
+    },
+    "Header values (such as Cloudflare Access service tokens) are stored exclusively in Keychain and are never displayed back.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请求头的值（如 Cloudflare Access 服务令牌）仅保存在钥匙串中，不会回显。"
           }
         }
       }
@@ -2986,7 +4156,37 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "隐藏项目"
+            "value": "隐藏条目"
+          }
+        }
+      }
+    },
+    "Hide Generation History": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "隐藏生成历史"
+          }
+        }
+      }
+    },
+    "Hide master password": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "隐藏主密码"
+          }
+        }
+      }
+    },
+    "Hide my email": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "隐藏我的邮箱"
           }
         }
       }
@@ -3040,6 +4240,46 @@
         }
       }
     },
+    "Hide text by default": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认隐藏文本内容"
+          }
+        }
+      }
+    },
+    "Hides your real email when signing up": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "注册时隐藏你的真实邮箱地址"
+          }
+        }
+      }
+    },
+    "Hint sent to %@": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "提示已发送至 %@"
+          }
+        }
+      }
+    },
+    "Hint sent to email": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "提示已发送至邮箱"
+          }
+        }
+      }
+    },
     "History": {
       "localizations": {
         "en": {
@@ -3051,7 +4291,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "历史记录"
+            "value": "生成历史"
           }
         }
       }
@@ -3069,6 +4309,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "自建网络配置"
+          }
+        }
+      }
+    },
+    "Homelab Networking…": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "私有网络配置…"
           }
         }
       }
@@ -3170,6 +4420,26 @@
         }
       }
     },
+    "Import & Export": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导入与导出"
+          }
+        }
+      }
+    },
+    "Import Items": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导入条目"
+          }
+        }
+      }
+    },
     "Import QR Code": {
       "extractionState": "manual",
       "localizations": {
@@ -3187,6 +4457,26 @@
         }
       }
     },
+    "Import QR Image…": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导入二维码图片…"
+          }
+        }
+      }
+    },
+    "Import…": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导入…"
+          }
+        }
+      }
+    },
     "Include Number": {
       "localizations": {
         "en": {
@@ -3199,6 +4489,66 @@
           "stringUnit": {
             "state": "translated",
             "value": "包含数字"
+          }
+        }
+      }
+    },
+    "Includes all items and folders.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "包含全部条目和文件夹。"
+          }
+        }
+      }
+    },
+    "Includes only logins and secure notes.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅包含登录项和安全笔记。"
+          }
+        }
+      }
+    },
+    "Includes only websites, usernames, and passwords.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅包含网站、用户名和密码。"
+          }
+        }
+      }
+    },
+    "Includes websites, usernames, passwords, notes, and verification keys.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "包含网站、用户名、密码、备注和验证器密钥。"
+          }
+        }
+      }
+    },
+    "Incorrect master password": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "主密码不正确"
+          }
+        }
+      }
+    },
+    "Invalid authenticator QR code: %@": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无效的验证器二维码：%@"
           }
         }
       }
@@ -3230,7 +4580,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "项目信息"
+            "value": "条目信息"
           }
         }
       }
@@ -3268,6 +4618,16 @@
         }
       }
     },
+    "Items": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "条目"
+          }
+        }
+      }
+    },
     "Items (%lld)": {
       "localizations": {
         "en": {
@@ -3280,6 +4640,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "项目 (%lld)"
+          }
+        }
+      }
+    },
+    "Items inside this folder will become unfiled and will not be deleted.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此文件夹中的条目将变为无文件夹状态，不会被删除。"
           }
         }
       }
@@ -3301,6 +4671,16 @@
         }
       }
     },
+    "JSON": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "JSON"
+          }
+        }
+      }
+    },
     "Keep Editing": {
       "extractionState": "manual",
       "localizations": {
@@ -3318,6 +4698,36 @@
         }
       }
     },
+    "Keep Original Folders": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保留原有文件夹"
+          }
+        }
+      }
+    },
+    "Key Derivation": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "密钥派生"
+          }
+        }
+      }
+    },
+    "Last Modified": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上次修改"
+          }
+        }
+      }
+    },
     "Last Name": {
       "localizations": {
         "en": {
@@ -3330,6 +4740,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "姓"
+          }
+        }
+      }
+    },
+    "Last Sync": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上次同步"
           }
         }
       }
@@ -3398,6 +4818,16 @@
         }
       }
     },
+    "Loaded %lld SSH keys. Run `export SSH_AUTH_SOCK=~/.openvault/agent.sock` in Terminal to use them.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已加载 %lld 个 SSH 密钥。在终端运行 `export SSH_AUTH_SOCK=~/.openvault/agent.sock` 即可使用。"
+          }
+        }
+      }
+    },
     "Loading OpenVault": {
       "extractionState": "manual",
       "localizations": {
@@ -3431,6 +4861,16 @@
         }
       }
     },
+    "Loading Settings…": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在加载设置…"
+          }
+        }
+      }
+    },
     "Local": {
       "localizations": {
         "en": {
@@ -3443,6 +4883,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "本地版"
+          }
+        }
+      }
+    },
+    "Lock": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "锁定"
+          }
+        }
+      }
+    },
+    "Lock Now": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "立即锁定"
           }
         }
       }
@@ -3463,6 +4923,16 @@
         }
       }
     },
+    "Lock Vault (⌘L)": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "锁定保险库 (⌘L)"
+          }
+        }
+      }
+    },
     "Lock Vault Now": {
       "localizations": {
         "en": {
@@ -3475,6 +4945,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "立即锁定保险库"
+          }
+        }
+      }
+    },
+    "Lock immediately when Mac sleeps or locks screen": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mac 睡眠或锁屏时立即锁定"
           }
         }
       }
@@ -3512,6 +4992,16 @@
         }
       }
     },
+    "Login Item": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "登录条目"
+          }
+        }
+      }
+    },
     "Logins": {
       "localizations": {
         "en": {
@@ -3540,6 +5030,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "MM"
+          }
+        }
+      }
+    },
+    "Manage Folders": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "管理文件夹"
+          }
+        }
+      }
+    },
+    "Managed by System Settings": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "由系统设置管理"
           }
         }
       }
@@ -3588,6 +5098,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "查看时重新验证主密码"
+          }
+        }
+      }
+    },
+    "Master Password Required": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "需要验证主密码"
+          }
+        }
+      }
+    },
+    "Max Views": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最大查看次数"
           }
         }
       }
@@ -3724,6 +5254,16 @@
         }
       }
     },
+    "Modified Date": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "修改日期"
+          }
+        }
+      }
+    },
     "More": {
       "extractionState": "manual",
       "localizations": {
@@ -3737,6 +5277,36 @@
           "stringUnit": {
             "state": "translated",
             "value": "更多"
+          }
+        }
+      }
+    },
+    "More Actions": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更多操作"
+          }
+        }
+      }
+    },
+    "More Options": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更多选项"
+          }
+        }
+      }
+    },
+    "More: Sign Out": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更多：退出登录"
           }
         }
       }
@@ -3775,6 +5345,16 @@
         }
       }
     },
+    "Move to Folder": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移至文件夹"
+          }
+        }
+      }
+    },
     "Move to Folder…": {
       "extractionState": "manual",
       "localizations": {
@@ -3803,7 +5383,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "移到废纸篓"
+            "value": "移至回收站"
           }
         }
       }
@@ -3858,6 +5438,26 @@
         }
       }
     },
+    "Name is required.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "名称不能为空。"
+          }
+        }
+      }
+    },
+    "Name, username, or website": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "名称、用户名或网站"
+          }
+        }
+      }
+    },
     "Network connection is offline.": {
       "extractionState": "manual",
       "localizations": {
@@ -3887,6 +5487,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "从不"
+          }
+        }
+      }
+    },
+    "New \"Imported Items\"": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新建“导入的条目”"
           }
         }
       }
@@ -4051,6 +5661,26 @@
         }
       }
     },
+    "New Send": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新建 Send"
+          }
+        }
+      }
+    },
+    "New item in this folder": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在此文件夹新建条目"
+          }
+        }
+      }
+    },
     "No Archived Items": {
       "localizations": {
         "en": {
@@ -4083,6 +5713,26 @@
         }
       }
     },
+    "No Generation History": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂无生成历史"
+          }
+        }
+      }
+    },
+    "No Item Selected": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未选择条目"
+          }
+        }
+      }
+    },
     "No Items": {
       "localizations": {
         "en": {
@@ -4111,6 +5761,46 @@
           "stringUnit": {
             "state": "translated",
             "value": "无匹配项目"
+          }
+        }
+      }
+    },
+    "No QR code was found in the image.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "图片中未识别到二维码。"
+          }
+        }
+      }
+    },
+    "No Results": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无结果"
+          }
+        }
+      }
+    },
+    "No Send Selected": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未选择 Send"
+          }
+        }
+      }
+    },
+    "No Sends": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂无 Send"
           }
         }
       }
@@ -4163,6 +5853,16 @@
         }
       }
     },
+    "No file selected": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未选择文件"
+          }
+        }
+      }
+    },
     "No folders yet": {
       "localizations": {
         "en": {
@@ -4179,12 +5879,42 @@
         }
       }
     },
+    "No items have a name, username, or website containing \"%@\".": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有名称、用户名或网站包含“%@”的条目。"
+          }
+        }
+      }
+    },
+    "No items in this folder": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此文件夹中没有条目"
+          }
+        }
+      }
+    },
     "No items match \"%@\".": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
             "value": "没有与“%@”匹配的项目。"
+          }
+        }
+      }
+    },
+    "No limit": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不限制"
           }
         }
       }
@@ -4221,6 +5951,16 @@
         }
       }
     },
+    "No verification codes matching \"%@\"": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有匹配“%@”的验证码"
+          }
+        }
+      }
+    },
     "Notes": {
       "localizations": {
         "en": {
@@ -4232,7 +5972,17 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "笔记"
+            "value": "备注"
+          }
+        }
+      }
+    },
+    "Number": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "数字"
           }
         }
       }
@@ -4285,6 +6035,16 @@
         }
       }
     },
+    "On system idle (%@ min)": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "系统空闲后（%@ 分钟）"
+          }
+        }
+      }
+    },
     "On system idle (%lld min)": {
       "localizations": {
         "en": {
@@ -4301,6 +6061,26 @@
         }
       }
     },
+    "Once": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅本次"
+          }
+        }
+      }
+    },
+    "Only visible to you": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅你可见"
+          }
+        }
+      }
+    },
     "Open OpenVault": {
       "localizations": {
         "en": {
@@ -4313,6 +6093,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "打开 OpenVault"
+          }
+        }
+      }
+    },
+    "Open System Settings…": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开系统设置…"
           }
         }
       }
@@ -4366,6 +6156,36 @@
         }
       }
     },
+    "Other Server": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "其他服务器"
+          }
+        }
+      }
+    },
+    "Other Server…": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "其他服务器…"
+          }
+        }
+      }
+    },
+    "Other types are converted to secure notes.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "其他类型将转为安全笔记。"
+          }
+        }
+      }
+    },
     "Owner": {
       "extractionState": "manual",
       "localizations": {
@@ -4379,6 +6199,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "归属"
+          }
+        }
+      }
+    },
+    "PBKDF2": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PBKDF2"
           }
         }
       }
@@ -4497,6 +6327,26 @@
         }
       }
     },
+    "Password & Code": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "密码与验证码"
+          }
+        }
+      }
+    },
+    "Password & Passkey AutoFill": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "密码与通行密钥自动填充"
+          }
+        }
+      }
+    },
     "Password History (%lld)": {
       "localizations": {
         "en": {
@@ -4509,6 +6359,36 @@
           "stringUnit": {
             "state": "translated",
             "value": "密码历史记录 (%lld)"
+          }
+        }
+      }
+    },
+    "Password Protected": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "受密码保护"
+          }
+        }
+      }
+    },
+    "Passwords CSV exported from Chrome or Edge": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "从 Chrome 或 Edge 导出的密码 CSV"
+          }
+        }
+      }
+    },
+    "Passwords CSV exported from System Settings or Safari": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "从“系统设置”或 Safari 导出的密码 CSV"
           }
         }
       }
@@ -4594,6 +6474,16 @@
         }
       }
     },
+    "Previous Password": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上一个密码"
+          }
+        }
+      }
+    },
     "Private Key": {
       "localizations": {
         "en": {
@@ -4606,6 +6496,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "私钥"
+          }
+        }
+      }
+    },
+    "Private Notes": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "私人备注"
           }
         }
       }
@@ -4642,6 +6542,16 @@
         }
       }
     },
+    "Random Suffix": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "随机后缀"
+          }
+        }
+      }
+    },
     "Random Word": {
       "localizations": {
         "en": {
@@ -4658,6 +6568,16 @@
         }
       }
     },
+    "Re-enable": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新启用"
+          }
+        }
+      }
+    },
     "Recent": {
       "localizations": {
         "en": {
@@ -4666,6 +6586,26 @@
             "value": "Recent"
           }
         },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最近使用"
+          }
+        }
+      }
+    },
+    "Recent servers": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最近使用的服务器"
+          }
+        }
+      }
+    },
+    "Recently Used": {
+      "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
@@ -4702,6 +6642,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "正则表达式"
+          }
+        }
+      }
+    },
+    "Remember this Mac": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "记住此 Mac"
           }
         }
       }
@@ -4754,6 +6704,16 @@
         }
       }
     },
+    "Remove Access Password": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除访问密码"
+          }
+        }
+      }
+    },
     "Remove Custom Field": {
       "extractionState": "manual",
       "localizations": {
@@ -4784,6 +6744,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "移除通行密钥"
+          }
+        }
+      }
+    },
+    "Remove Passkey?": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除通行密钥？"
           }
         }
       }
@@ -4853,6 +6823,26 @@
         }
       }
     },
+    "Rename…": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重命名…"
+          }
+        }
+      }
+    },
+    "Report an Issue": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "报告问题"
+          }
+        }
+      }
+    },
     "Reprompt": {
       "localizations": {
         "en": {
@@ -4865,6 +6855,46 @@
           "stringUnit": {
             "state": "translated",
             "value": "二次验证"
+          }
+        }
+      }
+    },
+    "Required": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "必填"
+          }
+        }
+      }
+    },
+    "Requires the file password when importing; can be imported into any account.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导入时需输入文件密码，可导入至任意账户。"
+          }
+        }
+      }
+    },
+    "Resend Email": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新发送邮件"
+          }
+        }
+      }
+    },
+    "Resent": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已重新发送"
           }
         }
       }
@@ -5000,6 +7030,16 @@
         }
       }
     },
+    "SSH": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SSH"
+          }
+        }
+      }
+    },
     "SSH Agent": {
       "localizations": {
         "en": {
@@ -5028,6 +7068,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "SSH 密钥"
+          }
+        }
+      }
+    },
+    "SSH Key requires both a private key and a public key.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SSH 密钥需要同时包含私钥和公钥。"
           }
         }
       }
@@ -5064,6 +7114,16 @@
         }
       }
     },
+    "SSN": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "社会保障号"
+          }
+        }
+      }
+    },
     "Safe": {
       "extractionState": "manual",
       "localizations": {
@@ -5093,6 +7153,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "保存"
+          }
+        }
+      }
+    },
+    "Save (enter a name first)": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保存（请先输入名称）"
           }
         }
       }
@@ -5159,6 +7229,136 @@
           "stringUnit": {
             "state": "translated",
             "value": "搜索"
+          }
+        }
+      }
+    },
+    "Search All Items": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜索全部条目"
+          }
+        }
+      }
+    },
+    "Search Archive": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜索归档"
+          }
+        }
+      }
+    },
+    "Search Cards": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜索银行卡"
+          }
+        }
+      }
+    },
+    "Search Folder": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜索文件夹"
+          }
+        }
+      }
+    },
+    "Search Identities": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜索身份"
+          }
+        }
+      }
+    },
+    "Search Logins": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜索登录"
+          }
+        }
+      }
+    },
+    "Search No Folder": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜索无文件夹"
+          }
+        }
+      }
+    },
+    "Search Other Credentials": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜索其他凭据"
+          }
+        }
+      }
+    },
+    "Search Pinned": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜索已置顶"
+          }
+        }
+      }
+    },
+    "Search SSH Keys": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜索 SSH 密钥"
+          }
+        }
+      }
+    },
+    "Search Secure Notes": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜索安全笔记"
+          }
+        }
+      }
+    },
+    "Search Send": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜索 Send"
+          }
+        }
+      }
+    },
+    "Search Trash": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜索回收站"
           }
         }
       }
@@ -5311,6 +7511,46 @@
         }
       }
     },
+    "Security Key": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "安全密钥"
+          }
+        }
+      }
+    },
+    "Select OpenVault in Settings › General › AutoFill & Passwords.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请在“设置 › 通用 › 自动填充与密码”中勾选 OpenVault。"
+          }
+        }
+      }
+    },
+    "Select OpenVault in System Settings › General › AutoFill & Passwords.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请在“系统设置 › 通用 › 自动填充与密码”中勾选 OpenVault。"
+          }
+        }
+      }
+    },
+    "Select a Code": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择验证码"
+          }
+        }
+      }
+    },
     "Select an Item": {
       "localizations": {
         "en": {
@@ -5375,6 +7615,16 @@
         }
       }
     },
+    "Separator": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "分隔符"
+          }
+        }
+      }
+    },
     "Server": {
       "localizations": {
         "en": {
@@ -5391,6 +7641,16 @@
         }
       }
     },
+    "Server Address": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "服务器地址"
+          }
+        }
+      }
+    },
     "Server URL": {
       "localizations": {
         "en": {
@@ -5403,6 +7663,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "服务器地址"
+          }
+        }
+      }
+    },
+    "Server address, e.g. https://vault.example.com": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "服务器地址，例如 https://vault.example.com"
+          }
+        }
+      }
+    },
+    "Server: %@": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "服务器：%@"
           }
         }
       }
@@ -5472,6 +7752,56 @@
         }
       }
     },
+    "Share": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共享"
+          }
+        }
+      }
+    },
+    "Share Link": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共享链接"
+          }
+        }
+      }
+    },
+    "Share…": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共享…"
+          }
+        }
+      }
+    },
+    "Show Generation History": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示生成历史"
+          }
+        }
+      }
+    },
+    "Show OpenVault in Menu Bar": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在菜单栏显示 OpenVault"
+          }
+        }
+      }
+    },
     "Show Usernames in List": {
       "localizations": {
         "zh-Hans": {
@@ -5482,12 +7812,32 @@
         }
       }
     },
+    "Show Website Icons": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示网站图标"
+          }
+        }
+      }
+    },
     "Show in Menu Bar": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
             "value": "在菜单栏显示"
+          }
+        }
+      }
+    },
+    "Show master password": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示主密码"
           }
         }
       }
@@ -5541,6 +7891,16 @@
         }
       }
     },
+    "Sign In to Manage Settings": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "登录以管理设置"
+          }
+        }
+      }
+    },
     "Sign Out": {
       "localizations": {
         "en": {
@@ -5573,6 +7933,26 @@
         }
       }
     },
+    "Sign Out?": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "退出登录？"
+          }
+        }
+      }
+    },
+    "Sign Out…": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "退出登录…"
+          }
+        }
+      }
+    },
     "Sign in to OpenVault": {
       "localizations": {
         "en": {
@@ -5601,6 +7981,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "登录以从菜单栏访问您的保险库。"
+          }
+        }
+      }
+    },
+    "Sign in to your Vaultwarden account to configure security, AutoFill, and SSH agent settings.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "登录你的 Vaultwarden 账户以配置安全、自动填充与 SSH Agent 设置。"
           }
         }
       }
@@ -5654,6 +8044,26 @@
         }
       }
     },
+    "Signing In…": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在登录…"
+          }
+        }
+      }
+    },
+    "Signs out and removes the cached vault on this iPad after timeout.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "超时后将退出登录并移除此 iPad 上的本地保险库缓存。"
+          }
+        }
+      }
+    },
     "Sort": {
       "localizations": {
         "en": {
@@ -5666,6 +8076,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "排序"
+          }
+        }
+      }
+    },
+    "Sort & Filter": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "排序与筛选"
           }
         }
       }
@@ -5698,6 +8118,66 @@
           "stringUnit": {
             "state": "translated",
             "value": "项目排序"
+          }
+        }
+      }
+    },
+    "Source": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "来源"
+          }
+        }
+      }
+    },
+    "Source Code": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "源代码"
+          }
+        }
+      }
+    },
+    "Space": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "空格"
+          }
+        }
+      }
+    },
+    "Spreadsheet compatible (.csv)": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电子表格兼容 (.csv)"
+          }
+        }
+      }
+    },
+    "Standard plaintext export (.json)": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "标准明文导出 (.json)"
+          }
+        }
+      }
+    },
+    "Starting OpenVault…": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在启动 OpenVault…"
           }
         }
       }
@@ -5890,6 +8370,16 @@
         }
       }
     },
+    "Syncing…": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在同步…"
+          }
+        }
+      }
+    },
     "System": {
       "localizations": {
         "en": {
@@ -5902,6 +8392,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "跟随系统"
+          }
+        }
+      }
+    },
+    "System Settings": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "系统设置"
           }
         }
       }
@@ -5944,6 +8444,86 @@
           "stringUnit": {
             "state": "translated",
             "value": "文本"
+          }
+        }
+      }
+    },
+    "Text Send": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文本 Send"
+          }
+        }
+      }
+    },
+    "Text to share": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "要共享的文本内容"
+          }
+        }
+      }
+    },
+    "The %lld items in this folder will not be deleted and will be moved to \"No Folder\".": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此文件夹中的 %lld 个条目不会被删除，将移至“无文件夹”。"
+          }
+        }
+      }
+    },
+    "The QR code does not contain an otpauth:// or steam:// authenticator key.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此二维码不包含 otpauth:// 或 steam:// 验证器密钥。"
+          }
+        }
+      }
+    },
+    "The link will stop working immediately and recipients will no longer be able to open it.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "链接将立即失效，接收者将无法继续打开。"
+          }
+        }
+      }
+    },
+    "The selected image exceeds the 16 MiB size limit.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "所选图片超过 16 MiB 大小限制。"
+          }
+        }
+      }
+    },
+    "This action cannot be undone.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此操作无法撤销。"
+          }
+        }
+      }
+    },
+    "This item is archived": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此条目已归档"
           }
         }
       }
@@ -6039,7 +8619,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "废纸篓"
+            "value": "回收站"
           }
         }
       }
@@ -6071,7 +8651,17 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "废纸篓为空"
+            "value": "回收站为空"
+          }
+        }
+      }
+    },
+    "Trash is Empty": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "回收站为空"
           }
         }
       }
@@ -6087,7 +8677,17 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "废纸篓为空"
+            "value": "回收站为空"
+          }
+        }
+      }
+    },
+    "Try Again": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重试"
           }
         }
       }
@@ -6104,6 +8704,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "请尝试其他搜索词或清除筛选条件。"
+          }
+        }
+      }
+    },
+    "Try searching by item name, username, or website.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可按条目名称、用户名或网站进行搜索。"
           }
         }
       }
@@ -6185,6 +8795,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "无法打开保险库"
+          }
+        }
+      }
+    },
+    "Unable to Open Vault Storage": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法打开保险库存储"
+          }
+        }
+      }
+    },
+    "Unable to read the selected image.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法读取所选图片。"
           }
         }
       }
@@ -6299,7 +8929,17 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "未分类"
+            "value": "无文件夹"
+          }
+        }
+      }
+    },
+    "Unlimited": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无限制"
           }
         }
       }
@@ -6317,6 +8957,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "解锁"
+          }
+        }
+      }
+    },
+    "Unlock & Approve": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "解锁并批准"
+          }
+        }
+      }
+    },
+    "Unlock Item": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "解锁条目"
           }
         }
       }
@@ -6344,6 +9004,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "解锁 OpenVault 以浏览凭据。"
+          }
+        }
+      }
+    },
+    "Unlock OpenVault to sign SSH request": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "解锁 OpenVault 以签署 SSH 请求"
+          }
+        }
+      }
+    },
+    "Unlock OpenVault to sign with %@": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "解锁 OpenVault 以使用 %@ 进行签名"
           }
         }
       }
@@ -6396,6 +9076,16 @@
         }
       }
     },
+    "Unlock with Touch ID & Approve": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用触控 ID 解锁并批准"
+          }
+        }
+      }
+    },
     "Unlocked": {
       "localizations": {
         "en": {
@@ -6428,6 +9118,16 @@
         }
       }
     },
+    "Unlocking…": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在解锁…"
+          }
+        }
+      }
+    },
     "Unpin": {
       "extractionState": "manual",
       "localizations": {
@@ -6441,6 +9141,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "取消置顶"
+          }
+        }
+      }
+    },
+    "Until Vault Locks": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "直至保险库锁定"
           }
         }
       }
@@ -6509,6 +9219,26 @@
         }
       }
     },
+    "Updates in %llds": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 秒后更新"
+          }
+        }
+      }
+    },
+    "Use": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用"
+          }
+        }
+      }
+    },
     "Use Face ID": {
       "localizations": {
         "en": {
@@ -6537,6 +9267,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "使用主密码"
+          }
+        }
+      }
+    },
+    "Use Other Server…": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用其他服务器…"
+          }
+        }
+      }
+    },
+    "Use Send to securely share text or files.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用 Send 安全共享文本或文件。"
           }
         }
       }
@@ -6573,6 +9323,16 @@
         }
       }
     },
+    "Validity": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "有效期"
+          }
+        }
+      }
+    },
     "Value": {
       "localizations": {
         "en": {
@@ -6605,6 +9365,16 @@
         }
       }
     },
+    "Vault Locked": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保险库已锁定"
+          }
+        }
+      }
+    },
     "Vault Options": {
       "localizations": {
         "en": {
@@ -6617,6 +9387,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "保险库选项"
+          }
+        }
+      }
+    },
+    "Vault Sync": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保险库同步"
           }
         }
       }
@@ -6656,6 +9436,16 @@
             "value": "Verification Code"
           }
         },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "验证码"
+          }
+        }
+      }
+    },
+    "Verification Codes": {
+      "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
@@ -6761,6 +9551,16 @@
         }
       }
     },
+    "Version %@": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "版本 %@"
+          }
+        }
+      }
+    },
     "Version %@ (%@)": {
       "localizations": {
         "en": {
@@ -6777,6 +9577,26 @@
         }
       }
     },
+    "Very Strong": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "极强"
+          }
+        }
+      }
+    },
+    "Views": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看次数"
+          }
+        }
+      }
+    },
     "Visible": {
       "localizations": {
         "en": {
@@ -6788,7 +9608,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "可见"
+            "value": "已显示"
           }
         }
       }
@@ -6873,6 +9693,16 @@
         }
       }
     },
+    "Word Count": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "词数"
+          }
+        }
+      }
+    },
     "Word Separator": {
       "localizations": {
         "en": {
@@ -6927,6 +9757,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "YubiKey"
+          }
+        }
+      }
+    },
+    "delete it immediately after importing elsewhere.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导入其他位置后请立即删除。"
           }
         }
       }
@@ -7007,6 +9847,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "you@example.com"
+          }
+        }
+      }
+    },
+    "~%lld bits of entropy": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "约 %lld 位熵"
           }
         }
       }

@@ -1,8 +1,10 @@
 import SwiftUI
 import VaultCore
 
-/// Shared root session phase router used by both macOS and iOS host apps.
+/// Shared root session phase router with interruptible lock/unlock transitions.
 public struct VaultSessionRouterView<UnlockedContent: View>: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     private let store: VaultStore
     private let isBiometricAutoTriggerPaused: Bool
     private let onAuthenticated: () -> Void
@@ -27,10 +29,11 @@ public struct VaultSessionRouterView<UnlockedContent: View>: View {
     }
 
     public var body: some View {
-        Group {
+        ZStack {
             switch store.phase {
             case .signedOut:
                 LoginScreen(viewModel: loginViewModel, onAuthenticated: onAuthenticated)
+                    .transition(.opacity)
 
             case .locked(let account):
                 UnlockScreen(
@@ -39,11 +42,14 @@ public struct VaultSessionRouterView<UnlockedContent: View>: View {
                     isBiometricAutoTriggerPaused: isBiometricAutoTriggerPaused,
                     onSignOut: onSignOut
                 )
+                .transition(VaultMotion.lockScreenRemovalTransition(reduceMotion: reduceMotion))
 
             case .unlocked(let account):
                 unlockedContent(account)
+                    .transition(.opacity)
             }
         }
+        .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.30), value: store.phase)
         .onChange(of: store.phase) { _, newPhase in
             if case .signedOut = newPhase {
                 loginViewModel = LoginViewModel(store: store)

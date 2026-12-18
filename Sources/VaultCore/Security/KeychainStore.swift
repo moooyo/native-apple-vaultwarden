@@ -187,6 +187,19 @@ public final class DataProtectionKeychainItemStore: KeychainItemStore, Sendable 
 
 // MARK: - Secure Enclave Biometric Key Store
 
+/// Sendable wrapper around `LAContext` so UI layers can share an embedded `LAAuthenticationView` context with `KeychainStore`.
+public final class BiometricContextBox: @unchecked Sendable {
+    public let context: LAContext
+
+    public init(_ context: LAContext = LAContext()) {
+        self.context = context
+    }
+
+    public func invalidate() {
+        context.invalidate()
+    }
+}
+
 public final class DataProtectionSecureEnclaveKeyStore: SecureEnclaveKeyStore, Sendable {
     public init() {}
 
@@ -275,8 +288,19 @@ public final class DataProtectionSecureEnclaveKeyStore: SecureEnclaveKeyStore, S
         reason: String,
         fallbackTitle: String? = nil
     ) async throws -> Data {
+        try await unwrap(ciphertext, tag: tag, accessGroup: accessGroup, reason: reason, fallbackTitle: fallbackTitle, using: nil)
+    }
+
+    public func unwrap(
+        _ ciphertext: Data,
+        tag: String,
+        accessGroup: String,
+        reason: String,
+        fallbackTitle: String? = nil,
+        using externalContext: LAContext?
+    ) async throws -> Data {
         struct UncheckedLAContext: @unchecked Sendable { let value: LAContext }
-        let context = LAContext()
+        let context = externalContext ?? LAContext()
         context.touchIDAuthenticationAllowableReuseDuration = 0
         context.localizedFallbackTitle = fallbackTitle ?? ""
         let boxedContext = UncheckedLAContext(value: context)
@@ -294,6 +318,10 @@ public final class DataProtectionSecureEnclaveKeyStore: SecureEnclaveKeyStore, S
             }
             guard ok else { throw SecurityBridgeError.authenticationFailed }
         } catch let laError as LAError {
+            // macOS 27 early-beta workaround noted in handoff: if attaching LAAuthenticationView yields -1007, retry with a fresh context.
+            if externalContext != nil && laError.code.rawValue == -1007 {
+                return try await unwrap(ciphertext, tag: tag, accessGroup: accessGroup, reason: reason, fallbackTitle: fallbackTitle, using: nil)
+            }
             switch laError.code {
             case .userCancel, .appCancel, .systemCancel, .userFallback:
                 throw SecurityBridgeError.userCancelled
@@ -500,7 +528,11 @@ public final class KeychainStore: Sendable {
         }
     }
 
-    public func unlockWithBiometrics(reason: String, fallbackTitle: String? = nil) async throws -> SymmetricCryptoKey {
+    public func unlockWithBiometrics(
+        reason: String,
+        fallbackTitle: String? = nil,
+        context externalContext: BiometricContextBox? = nil
+    ) async throws -> SymmetricCryptoKey {
         guard let secureEnclave else { throw SecurityBridgeError.unavailable }
         let tag = OpenVaultConstants.KeychainItem.biometricSEKeyTag
         let item = OpenVaultConstants.KeychainItem.biometricWrappedKey
@@ -514,13 +546,24 @@ public final class KeychainStore: Sendable {
 
         var rawKey: Data
         do {
-            rawKey = try await secureEnclave.unwrap(
-                ciphertext,
-                tag: tag,
-                accessGroup: accessGroup,
-                reason: reason,
-                fallbackTitle: fallbackTitle
-            )
+            if let externalContext, let dp = secureEnclave as? DataProtectionSecureEnclaveKeyStore {
+                rawKey = try await dp.unwrap(
+                    ciphertext,
+                    tag: tag,
+                    accessGroup: accessGroup,
+                    reason: reason,
+                    fallbackTitle: fallbackTitle,
+                    using: externalContext.context
+                )
+            } else {
+                rawKey = try await secureEnclave.unwrap(
+                    ciphertext,
+                    tag: tag,
+                    accessGroup: accessGroup,
+                    reason: reason,
+                    fallbackTitle: fallbackTitle
+                )
+            }
         } catch SecurityBridgeError.notFound {
             throw SecurityBridgeError.biometricInvalidated
         } catch let error as SecurityBridgeError where error == .unavailable || error == .authenticationFailed {

@@ -5,23 +5,28 @@ public struct SyncResponse: Decodable, Sendable, Equatable {
     public let profile: ProfileResponse
     public let cipherResults: [Failable<CipherResponse>]
     public let folderResults: [Failable<FolderResponse>]
+    public let sendResults: [Failable<SendResponse>]
     public let domains: DomainsResponse?
 
     public var ciphers: [CipherResponse] { cipherResults.compactMap(\.value) }
     public var droppedCipherErrors: [String] { cipherResults.compactMap(\.error) }
     public var folders: [FolderResponse] { folderResults.compactMap(\.value) }
     public var droppedFolderErrors: [String] { folderResults.compactMap(\.error) }
+    public var sends: [SendResponse] { sendResults.compactMap(\.value) }
+    public var droppedSendErrors: [String] { sendResults.compactMap(\.error) }
     package var hasCompleteCiphers: Bool { droppedCipherErrors.isEmpty }
 
     public init(
         profile: ProfileResponse,
         ciphers: [CipherResponse] = [],
         folders: [FolderResponse] = [],
+        sends: [SendResponse] = [],
         domains: DomainsResponse? = nil
     ) {
         self.profile = profile
         self.cipherResults = ciphers.map(Failable.init(value:))
         self.folderResults = folders.map(Failable.init(value:))
+        self.sendResults = sends.map(Failable.init(value:))
         self.domains = domains
     }
 
@@ -29,11 +34,13 @@ public struct SyncResponse: Decodable, Sendable, Equatable {
         profile: ProfileResponse,
         cipherResults: [Failable<CipherResponse>],
         folderResults: [Failable<FolderResponse>],
+        sendResults: [Failable<SendResponse>] = [],
         domains: DomainsResponse? = nil
     ) {
         self.profile = profile
         self.cipherResults = cipherResults
         self.folderResults = folderResults
+        self.sendResults = sendResults
         self.domains = domains
     }
 
@@ -41,6 +48,7 @@ public struct SyncResponse: Decodable, Sendable, Equatable {
         case profile
         case ciphers
         case folders
+        case sends
         case domains
     }
 
@@ -49,6 +57,7 @@ public struct SyncResponse: Decodable, Sendable, Equatable {
         self.profile = try container.decode(ProfileResponse.self, forKey: .profile)
         self.cipherResults = try container.decodeIfPresent([Failable<CipherResponse>].self, forKey: .ciphers) ?? []
         self.folderResults = try container.decodeIfPresent([Failable<FolderResponse>].self, forKey: .folders) ?? []
+        self.sendResults = try container.decodeIfPresent([Failable<SendResponse>].self, forKey: .sends) ?? []
         self.domains = try container.decodeIfPresent(DomainsResponse.self, forKey: .domains)
     }
 }

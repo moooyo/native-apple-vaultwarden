@@ -12,7 +12,6 @@ struct OpenVaultIOSApp: App {
     var body: some Scene {
         WindowGroup("OpenVault") {
             IOSRootView(root: root)
-                .preferredColorScheme(root.store?.colorSchemeOverride)
         }
     }
 }
@@ -23,7 +22,6 @@ private struct IOSRootView: View {
     let root: IOSCompositionRoot
 
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var screenCaptureMonitor = IOSScreenCaptureMonitor()
 
     private var showPrivacyShield: Bool {
@@ -61,6 +59,7 @@ private struct IOSRootView: View {
                     Label { Text("Retry", bundle: .vaultUI) } icon: { Image(systemName: "arrow.clockwise") }
                 }
                 .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
                 .controlSize(.large)
             }
             .padding(VaultTokens.Spacing.xl)
@@ -76,7 +75,6 @@ private struct IOSRootView: View {
                 IOSUnlockedWorkspace(store: store, onActivity: { root.recordUserActivity() })
                     .id(store.contentGeneration)
             }
-            .animation(VaultMotion.smooth(reduceMotion: reduceMotion), value: store.isUnlocked)
             .onChange(of: store.phase) { oldPhase, newPhase in
                 if case (.unlocked(let oldAccount), .unlocked(let newAccount)) = (oldPhase, newPhase),
                    oldAccount.id == newAccount.id {

@@ -330,10 +330,13 @@ extension VaultEngine {
         var results: [TOTPCodeSnapshot] = []
         results.reserveCapacity(eligible.count)
         for item in eligible {
+            let primaryHost = item.uris.first?.host ?? item.domains.first
+            let primaryURL = item.uris.first?.rawURI
             if item.reprompt != 0 {
                 let rem = 30 - (Int(date.timeIntervalSince1970) % 30)
                 results.append(TOTPCodeSnapshot(
                     cipherID: item.id, name: item.name, subtitle: item.subtitle,
+                    primaryWebsiteHost: primaryHost, primaryWebsiteURL: primaryURL,
                     reprompt: item.reprompt, code: nil, period: 30,
                     remainingSeconds: rem, expirationDate: date.addingTimeInterval(TimeInterval(rem))
                 ))
@@ -346,6 +349,7 @@ extension VaultEngine {
             let rem = TOTP.secondsRemaining(for: cfg, at: date)
             results.append(TOTPCodeSnapshot(
                 cipherID: item.id, name: item.name, subtitle: item.subtitle,
+                primaryWebsiteHost: primaryHost, primaryWebsiteURL: primaryURL,
                 reprompt: 0, code: code, period: cfg.period,
                 remainingSeconds: rem, expirationDate: date.addingTimeInterval(TimeInterval(rem))
             ))
@@ -370,6 +374,8 @@ extension VaultEngine {
         let item = cachedItemsByID[cipherID]
         return TOTPCodeSnapshot(
             cipherID: cipherID, name: item?.name ?? "Untitled", subtitle: item?.subtitle,
+            primaryWebsiteHost: item?.uris.first?.host ?? item?.domains.first,
+            primaryWebsiteURL: item?.uris.first?.rawURI,
             reprompt: raw.reprompt, code: code, period: cfg.period,
             remainingSeconds: rem, expirationDate: date.addingTimeInterval(TimeInterval(rem))
         )
@@ -384,12 +390,12 @@ extension VaultEngine {
         return state.generatorHistory.compactMap { entry in
             guard let plaintext = try? SymmetricCrypto.decryptString(entry.encryptedValue, using: userKey),
                   !plaintext.isEmpty else { return nil }
-            return GeneratorHistoryItem(id: entry.id, value: plaintext, createdAt: entry.createdAt)
+            return GeneratorHistoryItem(id: entry.id, value: plaintext, createdAt: entry.createdAt, mode: entry.mode)
         }
     }
 
     @discardableResult
-    public func recordGeneratedPassword(_ value: String) async throws -> [GeneratorHistoryItem] {
+    public func recordGeneratedPassword(_ value: String, mode: String? = nil) async throws -> [GeneratorHistoryItem] {
         let (_, userKey, expectedEpoch) = try requireUnlocked()
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return try await generatorHistory() }
@@ -401,7 +407,10 @@ extension VaultEngine {
             let plain = try? SymmetricCrypto.decryptString(entry.encryptedValue, using: userKey)
             return plain == trimmed ? entry.id : nil
         })
-        let newEntry = EncryptedGeneratorHistoryItem(encryptedValue: try SymmetricCrypto.encrypt(trimmed, using: userKey))
+        let newEntry = EncryptedGeneratorHistoryItem(
+            encryptedValue: try SymmetricCrypto.encrypt(trimmed, using: userKey),
+            mode: mode
+        )
 
         let updatedState = try await database.mutateLocalState { state in
             if !duplicateIDs.isEmpty {
@@ -412,7 +421,7 @@ extension VaultEngine {
         try requireEpoch(expectedEpoch)
         return updatedState.generatorHistory.compactMap { entry in
             guard let plaintext = try? SymmetricCrypto.decryptString(entry.encryptedValue, using: userKey) else { return nil }
-            return GeneratorHistoryItem(id: entry.id, value: plaintext, createdAt: entry.createdAt)
+            return GeneratorHistoryItem(id: entry.id, value: plaintext, createdAt: entry.createdAt, mode: entry.mode)
         }
     }
 

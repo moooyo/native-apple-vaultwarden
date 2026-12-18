@@ -3,545 +3,792 @@ import VaultBase
 import VaultCore
 import VaultUI
 
-// MARK: - Vault Tab
-
-enum IOSVaultRoute: Hashable {
-    case item(String)
-    case pinnedItem(String)
-    case folder(String)
-    case hidden(VaultScope)
-}
-
 enum IOSEditPresentation {
     case create(type: CipherType, folderID: String?)
-    case edit(PlaintextCipher, repromptPassword: String? = nil)
+    case edit(cipher: PlaintextCipher, repromptPassword: String?)
 }
 
+enum IOSVaultFilterChip: Hashable, Identifiable {
+    case all
+    case pinned
+    case totp
+    case type(CipherType)
+
+    var id: String {
+        switch self {
+        case .all: return "all"
+        case .pinned: return "pinned"
+        case .totp: return "totp"
+        case .type(let t): return "type-\(t.rawValue)"
+        }
+    }
+
+    static let phoneChips: [IOSVaultFilterChip] = [
+        .all, .type(.login), .totp, .type(.card), .type(.identity), .type(.secureNote), .type(.sshKey),
+    ]
+
+    static let padChips: [IOSVaultFilterChip] = [
+        .all, .pinned, .type(.login), .type(.card), .type(.identity), .type(.secureNote), .type(.sshKey),
+    ]
+
+    var labelKey: LocalizedStringKey {
+        switch self {
+        case .all: return "All"
+        case .pinned: return "Pinned"
+        case .totp: return "Codes"
+        case .type(let t): return t.localizationKey
+        }
+    }
+}
+
+private enum IOSVaultRoute: Hashable {
+    case item(String)
+    case folder(String)
+    case unfiled
+    case hidden
+    case search
+}
+
+/// Unified Vault workspace: single-column NavigationStack on iPhone (`Main.dc.html`),
+/// two-column split with independent pane headers/toolbars on iPad (`iPad-Vault.dc.html`).
 struct IOSVaultTab: View {
-    @Bindable var store: VaultStore
-    var scopedQuery: VaultQuery? = nil
-    var forcedTitleKey: LocalizedStringKey? = nil
-    var forcedVerbatimTitle: String? = nil
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Namespace private var pinnedZoomNamespace
+
+    let store: VaultStore
+    let scopedQuery: VaultQuery?
+    let forcedTitleKey: LocalizedStringKey?
+    let forcedVerbatimTitle: String?
     let onPresentEdit: (IOSEditPresentation) -> Void
-    let onOpenSettings: () -> Void
     let onActivity: () -> Void
 
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @Namespace private var pinnedZoomNamespace
-    @State private var navigationPath: [IOSVaultRoute] = []
-    @State private var typeFilter: CipherType? = nil
-    @State private var folderFilter: VaultFolderFilter = .all
-    @State private var onlyFavorites = false
-    @State private var trashHapticTrigger = 0
-    @State private var chipHapticTrigger = 0
+    @State private var activeChip: IOSVaultFilterChip = .all
+    @State private var path: [IOSVaultRoute] = []
+    @State private var padSelectedCipherID: String?
+    @State private var isShowingPadSearch = false
 
-    private var effectiveQuery: VaultQuery {
-        if var scoped = scopedQuery {
-            scoped.sortOrder = store.sortOrder
-            return scoped
+    private var isPadRegular: Bool {
+        horizontalSizeClass == .regular
+    }
+
+    private var currentQuery: VaultQuery {
+        if var q = scopedQuery {
+            q.sortOrder = store.sortOrder
+            q.pinnedFirst = isPadRegular && q.scope == .active
+            return q
         }
-        return VaultQuery(
-            scope: .active,
-            type: typeFilter,
-            folder: folderFilter,
-            favoritesOnly: onlyFavorites,
-            searchQuery: "",
-            sortOrder: store.sortOrder
-        )
+        switch activeChip {
+        case .all:
+            return VaultQuery(scope: .active, pinnedFirst: isPadRegular, sortOrder: store.sortOrder)
+        case .pinned:
+            return VaultQuery(scope: .active, favoritesOnly: true, pinnedFirst: isPadRegular, sortOrder: store.sortOrder)
+        case .totp:
+            return VaultQuery(scope: .active, totpOnly: true, pinnedFirst: isPadRegular, sortOrder: store.sortOrder)
+        case .type(let t):
+            return VaultQuery(scope: .active, type: t, pinnedFirst: isPadRegular, sortOrder: store.sortOrder)
+        }
     }
 
     private var displayedItems: [VaultItemIndex] {
-        store.items(matching: effectiveQuery)
+        store.items(matching: currentQuery)
     }
 
     private var pinnedItems: [VaultItemIndex] {
         store.items(matching: VaultQuery(scope: .active, favoritesOnly: true, sortOrder: .nameAscending))
     }
 
-    private var showPinnedOverview: Bool {
-        scopedQuery == nil
-            && typeFilter == nil
-            && !onlyFavorites
-            && folderFilter == .all
-            && !pinnedItems.isEmpty
+    private var showPhoneOverview: Bool {
+        scopedQuery == nil && activeChip == .all
     }
 
-    private func makeCreatePresentation(type: CipherType) -> IOSEditPresentation {
-        let targetFolder: VaultFolderFilter = scopedQuery?.folder ?? folderFilter
-        let folderID: String? = if case .folder(let id) = targetFolder { id } else { nil }
-        return .create(type: type, folderID: folderID)
+    private var currentFolderIDForNewItem: String? {
+        if case .folder(let fid) = scopedQuery?.folder { return fid }
+        return nil
+    }
+
+    private var defaultNewItemType: CipherType {
+        if let t = scopedQuery?.type { return t }
+        if case .type(let t) = activeChip { return t }
+        return .login
     }
 
     var body: some View {
-        let isScopedSidebarView = scopedQuery != nil
-        let displayed = displayedItems
+        Group {
+            if isPadRegular {
+                padTwoColumnWorkspace
+            } else {
+                phoneNavigationStack
+            }
+        }
+    }
 
-        NavigationStack(path: $navigationPath) {
+    // MARK: - iPhone Single-Column NavigationStack (`Main.dc.html`)
+
+    private var phoneNavigationStack: some View {
+        NavigationStack(path: $path) {
             List {
-                if !isScopedSidebarView {
+                if scopedQuery == nil {
                     Section {
-                        IOSTypeFilterStrip(
+                        IOSVaultFilterChipStrip(
                             store: store,
-                            typeFilter: $typeFilter,
-                            onlyFavorites: $onlyFavorites,
-                            isFolderAll: folderFilter == .all,
-                            onResetFolder: { folderFilter = .all },
-                            onChipChanged: {
-                                chipHapticTrigger &+= 1
-                                onActivity()
-                            }
+                            chips: IOSVaultFilterChip.phoneChips,
+                            selection: $activeChip,
+                            wrapping: false
                         )
-                        .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
+                        .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
                         .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
                     }
                 }
 
-                if showPinnedOverview {
-                    let columns = dynamicTypeSize.isAccessibilitySize ? 2 : 4
+                if showPhoneOverview && !pinnedItems.isEmpty {
                     Section {
-                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: columns), spacing: 12) {
-                            ForEach(pinnedItems.prefix(4)) { pinned in
-                                NavigationLink(value: IOSVaultRoute.pinnedItem(pinned.id)) {
-                                    VStack(spacing: 7) {
-                                        ItemTileBadge(
-                                            symbolName: pinned.type.symbolName,
-                                            monogram: pinned.name,
-                                            accentColor: pinned.type.accentColor,
-                                            size: 52
-                                        )
-                                        Text(pinned.name)
-                                            .font(VaultTokens.Typography.footnote.weight(.medium))
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
-                                            .multilineTextAlignment(.center)
-                                    }
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 4)
-                                }
-                                .buttonStyle(.plain)
-                                .matchedTransitionSource(id: pinned.id, in: pinnedZoomNamespace)
-                            }
-                        }
-                        .padding(.vertical, 6)
+                        phonePinnedGrid
+                            .listRowInsets(EdgeInsets(top: 14, leading: 8, bottom: 14, trailing: 8))
                     } header: {
                         Text("Pinned", bundle: .vaultUI)
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(Color(uiColor: .label))
+                            .textCase(nil)
                     }
                 }
 
-                if !isScopedSidebarView {
-                    foldersSection
+                if showPhoneOverview {
+                    Section {
+                        ForEach(store.folders) { folder in
+                            NavigationLink(value: IOSVaultRoute.folder(folder.id)) {
+                                HStack(spacing: 12) {
+                                    Image(systemName: "folder")
+                                        .foregroundStyle(Color.accentColor)
+                                        .frame(width: 24)
+                                    Text(folder.name)
+                                        .foregroundStyle(.primary)
+                                    Spacer()
+                                    Text("\(folder.itemCount)")
+                                        .foregroundStyle(.secondary)
+                                        .monospacedDigit()
+                                }
+                            }
+                            .contextMenu {
+                                Button { store.beginRenameFolder(folder) } label: {
+                                    Label { Text("Rename…", bundle: .vaultUI) } icon: { Image(systemName: "pencil") }
+                                }
+                                Button(role: .destructive) { store.beginDeleteFolder(folder) } label: {
+                                    Label { Text("Delete Folder…", bundle: .vaultUI) } icon: { Image(systemName: "trash") }
+                                }
+                            }
+                        }
+
+                        NavigationLink(value: IOSVaultRoute.unfiled) {
+                            HStack(spacing: 12) {
+                                Image(systemName: "tray")
+                                    .foregroundStyle(Color.accentColor)
+                                    .frame(width: 24)
+                                Text("No Folder", bundle: .vaultUI)
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                                Text("\(store.unfiledCount)")
+                                    .foregroundStyle(.secondary)
+                                    .monospacedDigit()
+                            }
+                        }
+                    } header: {
+                        HStack {
+                            Text("Folders", bundle: .vaultUI)
+                                .font(.title3.weight(.semibold))
+                                .foregroundStyle(Color(uiColor: .label))
+                                .textCase(nil)
+                            Spacer()
+                            Button { store.beginCreateFolder() } label: {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 14, weight: .bold))
+                                    .foregroundStyle(Color.accentColor)
+                                    .frame(width: 30, height: 30)
+                                    .background(VaultTokens.Colors.subtleFill, in: Circle())
+                                    .frame(width: 44, height: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(Text("New Folder", bundle: .vaultUI))
+                        }
+                    }
                 }
 
                 Section {
-                    if store.isSyncing && displayed.isEmpty {
-                        ProgressView().frame(maxWidth: .infinity)
-                    } else if displayed.isEmpty {
+                    if displayedItems.isEmpty {
                         ContentUnavailableView {
-                            Label { Text("No Vault Items", bundle: .vaultUI) } icon: { Image(systemName: "lock.fill") }
+                            Label { Text("No Items", bundle: .vaultUI) } icon: { Image(systemName: "lock.shield") }
                         } description: {
-                            Text("Create a new item or clear active filters to view your vault.", bundle: .vaultUI)
+                            Text("Create a new item or import from another password manager.", bundle: .vaultUI)
                         }
                         .listRowBackground(Color.clear)
                     } else {
-                        ForEach(displayed) { item in
+                        ForEach(displayedItems) { item in
                             NavigationLink(value: IOSVaultRoute.item(item.id)) {
-                                VaultItemRow(summary: item, showUsername: store.policy.showUsernamesInList)
+                                VaultItemRow(
+                                    summary: item,
+                                    showUsername: store.policy.showUsernamesInList,
+                                    showWebsiteIcons: store.policy.showWebsiteIcons,
+                                    showTrailingPinStar: false
+                                )
                             }
-                            .accessibilityIdentifier("vault-item-\(item.id)")
-                            .iosVaultRowActions(
-                                item: item,
-                                onCopyPassword: { store.copyPassword(for: item) },
-                                onTrash: {
-                                    trashHapticTrigger &+= 1
-                                    store.softDelete(item: item)
-                                },
-                                onArchive: {
-                                    trashHapticTrigger &+= 1
-                                    Task { await store.archive(id: item.id) }
+                            .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                                if item.hasPassword {
+                                    Button {
+                                        onActivity()
+                                        store.copyPassword(for: item)
+                                    } label: {
+                                        Label { Text("Copy Password", bundle: .vaultUI) } icon: { Image(systemName: "key.fill") }
+                                    }
+                                    .tint(.blue)
                                 }
-                            )
+                            }
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                Button(role: .destructive) {
+                                    onActivity()
+                                    store.softDelete(item: item)
+                                } label: {
+                                    Label { Text("Delete", bundle: .vaultUI) } icon: { Image(systemName: "trash") }
+                                }
+                            }
+                            .contextMenu {
+                                if item.hasPassword {
+                                    Button { store.copyPassword(for: item) } label: {
+                                        Label { Text("Copy Password", bundle: .vaultUI) } icon: { Image(systemName: "key.fill") }
+                                    }
+                                }
+                                Button(role: .destructive) { store.softDelete(item: item) } label: {
+                                    Label { Text("Move to Trash", bundle: .vaultUI) } icon: { Image(systemName: "trash") }
+                                }
+                                Button { Task { await store.archive(id: item.id) } } label: {
+                                    Label { Text("Archive", bundle: .vaultUI) } icon: { Image(systemName: "archivebox") }
+                                }
+                            }
                         }
                     }
                 } header: {
-                    itemsSectionHeaderView
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(activeChip == .all ? "All Items" : activeChip.labelKey, bundle: .vaultUI)
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(Color(uiColor: .label))
+                            .textCase(nil)
+                        Spacer()
+                        Text(store.sortOrder.headerLabelKey, bundle: .vaultUI)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .textCase(nil)
+                    }
                 }
 
-                if !isScopedSidebarView {
+                if scopedQuery == nil {
                     Section {
-                        NavigationLink(value: IOSVaultRoute.hidden(.archived)) {
-                            countRow(title: Text("Archived", bundle: .vaultUI), systemImage: "archivebox", count: store.archivedCount)
+                        NavigationLink(value: IOSVaultRoute.hidden) {
+                            HStack(spacing: 12) {
+                                Image(systemName: "archivebox")
+                                    .foregroundStyle(Color.accentColor)
+                                    .frame(width: 24)
+                                Text("Archive", bundle: .vaultUI).foregroundStyle(.primary)
+                                Spacer()
+                                Text("\(store.archivedCount)").foregroundStyle(.secondary).monospacedDigit()
+                            }
                         }
-                        NavigationLink(value: IOSVaultRoute.hidden(.trashed)) {
-                            countRow(title: Text("Trash", bundle: .vaultUI), systemImage: "trash", count: store.trashedCount)
+                        NavigationLink(value: IOSVaultRoute.hidden) {
+                            HStack(spacing: 12) {
+                                Image(systemName: "trash")
+                                    .foregroundStyle(Color.accentColor)
+                                    .frame(width: 24)
+                                Text("Trash", bundle: .vaultUI).foregroundStyle(.primary)
+                                Spacer()
+                                Text("\(store.trashedCount)").foregroundStyle(.secondary).monospacedDigit()
+                            }
                         }
-                        .accessibilityIdentifier("hidden-trash-row")
                     } header: {
                         Text("Hidden Items", bundle: .vaultUI)
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(Color(uiColor: .label))
+                            .textCase(nil)
                     }
                 }
             }
             .listStyle(.insetGrouped)
-            .vaultToastHost(coordinator: store.toastCoordinator)
-            .navigationTitle(resolvedNavigationTitle)
             .refreshable {
                 onActivity()
-                _ = await store.sync(forceFullSync: false)
+                _ = await store.sync(forceFullSync: true)
             }
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Menu {
-                        Picker(selection: $store.sortOrder) {
-                            ForEach(VaultSortOrder.allCases) { order in
-                                Text(order.titleKey, bundle: .vaultUI).tag(order)
-                            }
-                        } label: {
-                            Text("Sort By", bundle: .vaultUI)
-                        }
-                        Divider()
-                        Button { store.beginCreateFolder() } label: {
-                            Label { Text("New Folder", bundle: .vaultUI) } icon: { Image(systemName: "folder.badge.plus") }
-                        }
-                        Button {
-                            Task {
-                                if await store.sync(forceFullSync: true) != nil {
-                                    store.toastCoordinator.show(message: String(localized: "Vault synced", bundle: .vaultUI))
-                                }
-                            }
-                        } label: {
-                            Label { Text("Sync Vault", bundle: .vaultUI) } icon: { Image(systemName: "arrow.triangle.2.circlepath") }
-                        }
-                    } label: { Image(systemName: "ellipsis") }
-                    .accessibilityLabel(Text("Vault Options", bundle: .vaultUI))
-                }
-
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        ForEach(CipherType.allCases, id: \.self) { cipherType in
-                            Button { onPresentEdit(makeCreatePresentation(type: cipherType)) } label: {
-                                Label { cipherType.labelText } icon: { Image(systemName: cipherType.symbolName) }
-                            }
-                        }
-                    } label: { Image(systemName: "plus") }
-                    .accessibilityLabel(Text("New Item", bundle: .vaultUI))
-                    .accessibilityIdentifier("new-item-menu-button")
-                }
-
-                ToolbarSpacer(.fixed, placement: .topBarTrailing)
-
-                ToolbarItem(placement: .topBarTrailing) {
-                    IOSSettingsGearButton(action: onOpenSettings)
-                }
-            }
-            .navigationDestination(for: IOSVaultRoute.self) { routeDestination($0) }
-        }
-        .sensoryFeedback(.impact(weight: .medium), trigger: trashHapticTrigger)
-        .sensoryFeedback(.selection, trigger: chipHapticTrigger)
-        .onChange(of: store.folders.map(\.id)) { _, validFolderIDs in
-            let validSet = Set(validFolderIDs)
-            if case .folder(let activeID) = folderFilter, !validSet.contains(activeID) {
-                folderFilter = .all
-            }
-            navigationPath.removeAll { route in
-                if case .folder(let id) = route { return !validSet.contains(id) }
-                return false
-            }
-        }
-        .onChange(of: store.vaultRevision) { _, _ in
-            navigationPath.removeAll { route in
+            .navigationTitle(navigationTitleText)
+            .vaultToastHost(coordinator: store.toastCoordinator)
+            .toolbar { phoneVaultToolbar }
+            .navigationDestination(for: IOSVaultRoute.self) { route in
                 switch route {
-                case .item(let id), .pinnedItem(let id):
-                    return store.item(for: id) == nil
-                default:
-                    return false
+                case .item(let id):
+                    ItemDetailScreen(
+                        store: store,
+                        cipherID: id,
+                        dismissOnDelete: true,
+                        onEdit: { cipher, pw in onPresentEdit(.edit(cipher: cipher, repromptPassword: pw)) },
+                        onCloned: { clonedID in path.append(.item(clonedID)) }
+                    )
+                    .vaultToastHost(coordinator: store.toastCoordinator)
+
+                case .folder(let folderID):
+                    IOSFolderDetailView(
+                        store: store,
+                        folderID: folderID,
+                        onPresentEdit: onPresentEdit,
+                        onActivity: onActivity
+                    )
+                    .vaultToastHost(coordinator: store.toastCoordinator)
+
+                case .unfiled:
+                    IOSFolderDetailView(
+                        store: store,
+                        folderID: nil,
+                        onPresentEdit: onPresentEdit,
+                        onActivity: onActivity
+                    )
+                    .vaultToastHost(coordinator: store.toastCoordinator)
+
+                case .hidden:
+                    IOSCombinedTrashAndArchiveView(
+                        store: store,
+                        onPresentEdit: onPresentEdit
+                    )
+                    .vaultToastHost(coordinator: store.toastCoordinator)
+
+                case .search:
+                    IOSSearchScreen(
+                        store: store,
+                        onPresentEdit: onPresentEdit,
+                        onActivity: onActivity
+                    )
+                    .vaultToastHost(coordinator: store.toastCoordinator)
                 }
             }
         }
     }
 
-    @ViewBuilder
-    private func routeDestination(_ route: IOSVaultRoute) -> some View {
-        switch route {
-        case .item(let cipherID):
-            itemDetailDestination(cipherID: cipherID)
-
-        case .pinnedItem(let cipherID):
-            itemDetailDestination(cipherID: cipherID)
-                .navigationTransition(.zoom(sourceID: cipherID, in: pinnedZoomNamespace))
-
-        case .folder(let folderID):
-            IOSFolderDetailView(
-                store: store,
-                folderID: folderID,
-                onNewItemInFolder: { onPresentEdit(.create(type: .login, folderID: folderID)) }
-            )
-
-        case .hidden(let scope):
-            IOSHiddenItemsView(
-                store: store,
-                scope: scope,
-                onPresentEdit: onPresentEdit
-            )
+    // Use Buttons (not NavigationLinks) inside List so UIKit does not inject disclosure chevrons (`>`).
+    private var phonePinnedGrid: some View {
+        let cols = Array(repeating: GridItem(.flexible(), spacing: 4), count: 4)
+        return LazyVGrid(columns: cols, spacing: 12) {
+            ForEach(pinnedItems.prefix(8)) { item in
+                Button {
+                    onActivity()
+                    path.append(.item(item.id))
+                } label: {
+                    VStack(spacing: 7) {
+                        item.tileBadge(size: 52, showWebsiteIcons: store.policy.showWebsiteIcons)
+                        Text(item.name)
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .matchedTransitionSource(id: item.id, in: pinnedZoomNamespace)
+            }
         }
     }
 
-    private func itemDetailDestination(cipherID: String) -> some View {
-        ItemDetailScreen(
-            store: store,
-            cipherID: cipherID,
-            dismissOnDelete: true,
-            onEdit: { onPresentEdit(.edit($0, repromptPassword: $1)) },
-            onCloned: { clonedID in
-                if onlyFavorites {
-                    onlyFavorites = false
-                    typeFilter = nil
-                    folderFilter = .all
-                }
-                navigationPath = [.item(clonedID)]
-            }
-        )
-        .vaultToastHost(coordinator: store.toastCoordinator)
-    }
+    // MARK: - iPad Two-Column Split Workspace (`iPad-Vault.dc.html`)
 
-    private var foldersSection: some View {
-        Section {
-            if folderFilter != .all {
-                Button {
-                    folderFilter = .all
-                    onActivity()
-                } label: {
-                    Label { Text("All Folders", bundle: .vaultUI) } icon: { Image(systemName: "folder") }
-                }
-            }
+    private var padTwoColumnWorkspace: some View {
+        let items = displayedItems
+        let activeID = padSelectedCipherID.flatMap { id in items.contains(where: { $0.id == id }) ? id : nil } ?? items.first?.id
 
-            if store.folders.isEmpty {
-                Text("No folders yet", bundle: .vaultUI).font(VaultTokens.Typography.subheadline).foregroundStyle(.secondary)
-            }
-
-            ForEach(store.folders) { folder in
-                NavigationLink(value: IOSVaultRoute.folder(folder.id)) {
-                    countRow(title: Text(verbatim: folder.name), systemImage: "folder", count: folder.itemCount)
+        return Group {
+            if isShowingPadSearch {
+                NavigationStack {
+                    IOSSearchScreen(
+                        store: store,
+                        onPresentEdit: onPresentEdit,
+                        onActivity: onActivity,
+                        onClose: { isShowingPadSearch = false }
+                    )
+                    .vaultToastHost(coordinator: store.toastCoordinator)
                 }
-                .contextMenu {
-                    Button { onPresentEdit(.create(type: .login, folderID: folder.id)) } label: {
-                        Label { Text("New Item in Folder", bundle: .vaultUI) } icon: { Image(systemName: "plus") }
-                    }
-                    Button { store.beginRenameFolder(folder) } label: {
-                        Label { Text("Rename Folder", bundle: .vaultUI) } icon: { Image(systemName: "pencil") }
-                    }
-                    Button(role: .destructive) { store.beginDeleteFolder(folder) } label: {
-                        Label { Text("Delete Folder", bundle: .vaultUI) } icon: { Image(systemName: "trash") }
-                    }
-                }
-            }
+            } else {
+                HStack(spacing: 0) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        HStack(alignment: .center, spacing: 8) {
+                            padLeftColumnTitle
+                                .font(.system(size: 28, weight: .bold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
 
-            if store.unfiledCount > 0 {
-                let active = (folderFilter == .unfiled)
-                Button {
-                    folderFilter = active ? .all : .unfiled
-                    onActivity()
-                } label: {
-                    HStack {
-                        Label { Text("Unfiled", bundle: .vaultUI) } icon: { Image(systemName: active ? "tray.fill" : "tray") }
-                            .foregroundStyle(active ? Color.accentColor : .primary)
-                        Spacer()
-                        if active {
-                            Image(systemName: "checkmark")
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(Color.accentColor)
-                                .accessibilityHidden(true)
+                            Spacer(minLength: 8)
+
+                            Button {
+                                onActivity()
+                                isShowingPadSearch = true
+                            } label: {
+                                Image(systemName: "magnifyingglass")
+                                    .font(.system(size: 16, weight: .medium))
+                                    .foregroundStyle(.primary)
+                                    .frame(width: 40, height: 40)
+                                    .glassEffect(.regular.interactive(), in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(Text("Search", bundle: .vaultUI))
+
+                            HStack(spacing: 2) {
+                                Menu {
+                                    Picker(String(localized: "Sort By", bundle: .vaultUI), selection: Binding(
+                                        get: { store.sortOrder },
+                                        set: { store.sortOrder = $0 }
+                                    )) {
+                                        ForEach(VaultSortOrder.allCases) { order in
+                                            Text(order.titleKey, bundle: .vaultUI).tag(order)
+                                        }
+                                    }
+                                } label: {
+                                    Image(systemName: "arrow.up.arrow.down")
+                                        .font(.system(size: 15, weight: .medium))
+                                        .foregroundStyle(.primary)
+                                        .frame(width: 38, height: 40)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(Text("Sort & Filter", bundle: .vaultUI))
+
+                                Button {
+                                    onActivity()
+                                    onPresentEdit(.create(type: defaultNewItemType, folderID: currentFolderIDForNewItem))
+                                } label: {
+                                    Image(systemName: "plus")
+                                        .font(.system(size: 16, weight: .medium))
+                                        .foregroundStyle(.primary)
+                                        .frame(width: 38, height: 40)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(Text("New Item", bundle: .vaultUI))
+                                .accessibilityIdentifier("new-item-menu-button")
+                            }
+                            .padding(.horizontal, 4)
+                            .glassEffect(.regular.interactive(), in: Capsule())
                         }
-                        Text("\(store.unfiledCount)")
-                            .font(VaultTokens.Typography.footnote)
-                            .foregroundStyle(active ? Color.accentColor : .secondary)
+                        .padding(.horizontal, 18)
+                        .padding(.top, 16)
+                        .padding(.bottom, 10)
+
+                        if scopedQuery == nil {
+                            IOSVaultFilterChipStrip(
+                                store: store,
+                                chips: IOSVaultFilterChip.padChips,
+                                selection: $activeChip,
+                                wrapping: true
+                            )
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 12)
+                        }
+
+                        if items.isEmpty {
+                            padEmptyListState
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else {
+                            ScrollView {
+                                LazyVStack(spacing: 2) {
+                                    ForEach(items) { item in
+                                        let isSelected = item.id == activeID
+                                        Button {
+                                            onActivity()
+                                            padSelectedCipherID = item.id
+                                        } label: {
+                                            VaultItemRow(
+                                                summary: item,
+                                                showUsername: store.policy.showUsernamesInList,
+                                                showWebsiteIcons: store.policy.showWebsiteIcons,
+                                                showTrailingPinStar: item.isActive,
+                                                subtitleOverride: item.isActive ? nil : item.hiddenSubtitle(folderNamesByID: store.folderNamesByID)
+                                            )
+                                            .padding(.horizontal, 12)
+                                            .background(
+                                                isSelected ? Color.accentColor.opacity(contrast == .increased ? 0.22 : 0.14) : Color.clear,
+                                                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                            )
+                                            .overlay {
+                                                if isSelected && contrast == .increased {
+                                                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                                        .strokeBorder(Color.accentColor, lineWidth: 1.5)
+                                                }
+                                            }
+                                        }
+                                        .buttonStyle(.plain)
+                                        .contextMenu {
+                                            if item.isActive {
+                                                if item.hasPassword {
+                                                    Button { store.copyPassword(for: item) } label: {
+                                                        Label { Text("Copy Password", bundle: .vaultUI) } icon: { Image(systemName: "key.fill") }
+                                                    }
+                                                }
+                                                Button(role: .destructive) { store.softDelete(item: item) } label: {
+                                                    Label { Text("Move to Trash", bundle: .vaultUI) } icon: { Image(systemName: "trash") }
+                                                }
+                                                Button { Task { await store.archive(id: item.id) } } label: {
+                                                    Label { Text("Archive", bundle: .vaultUI) } icon: { Image(systemName: "archivebox") }
+                                                }
+                                            } else if item.isTrashed {
+                                                Button { Task { await store.restore(id: item.id) } } label: {
+                                                    Label { Text("Restore", bundle: .vaultUI) } icon: { Image(systemName: "arrow.uturn.backward") }
+                                                }
+                                                Button(role: .destructive) { store.activeDialog = .permanentDelete(item) } label: {
+                                                    Label { Text("Delete Permanently", bundle: .vaultUI) } icon: { Image(systemName: "trash.slash") }
+                                                }
+                                            } else if item.isArchived {
+                                                Button { Task { await store.unarchive(id: item.id) } } label: {
+                                                    Label { Text("Unarchive", bundle: .vaultUI) } icon: { Image(systemName: "tray.and.arrow.up") }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.bottom, 24)
+                            }
+                        }
                     }
+                    .frame(width: scopedQuery == nil ? 380 : 340)
+                    .background(VaultTokens.Colors.cardBackground)
+
+                    Divider()
+
+                    NavigationStack {
+                        if let activeID {
+                            ItemDetailScreen(
+                                store: store,
+                                cipherID: activeID,
+                                dismissOnDelete: false,
+                                onEdit: { cipher, pw in onPresentEdit(.edit(cipher: cipher, repromptPassword: pw)) },
+                                onCloned: { clonedID in padSelectedCipherID = clonedID }
+                            )
+                            .id(activeID)
+                        } else {
+                            VStack {
+                                Text("No Item Selected", bundle: .vaultUI)
+                                    .font(.title3.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(VaultTokens.Colors.groupedBackground)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .tint(.primary)
-                .accessibilityAddTraits(active ? .isSelected : [])
+                .vaultToastHost(coordinator: store.toastCoordinator)
             }
-        } header: {
-            HStack {
-                Text("Folders", bundle: .vaultUI)
-                Spacer()
-                Button { store.beginCreateFolder() } label: {
-                    Image(systemName: "plus")
-                        .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: 28, alignment: .trailing)
-                        .contentShape(Rectangle().inset(by: -8))
-                }
-                .accessibilityLabel(Text("New Folder", bundle: .vaultUI))
-            }
+        }
+        .onAppear {
+            if padSelectedCipherID == nil { padSelectedCipherID = store.selectedCipherID ?? items.first?.id }
+        }
+        .onChange(of: store.selectedCipherID) { _, newID in
+            if let newID { padSelectedCipherID = newID }
         }
     }
 
-    private func countRow(title: Text, systemImage: String, count: Int) -> some View {
-        HStack {
-            Label { title } icon: { Image(systemName: systemImage) }
-            Spacer()
-            Text("\(count)").font(VaultTokens.Typography.footnote).foregroundStyle(.secondary)
-        }
-    }
-
-    private var resolvedNavigationTitle: Text {
-        if let forcedVerbatimTitle { return Text(verbatim: forcedVerbatimTitle) }
+    private var padLeftColumnTitle: Text {
+        if let forcedVerbatimTitle { return Text(forcedVerbatimTitle) }
         if let forcedTitleKey { return Text(forcedTitleKey, bundle: .vaultUI) }
+        if activeChip != .all { return Text(activeChip.labelKey, bundle: .vaultUI) }
         return Text("Vault", bundle: .vaultUI)
     }
 
     @ViewBuilder
-    private var itemsSectionHeaderView: some View {
-        switch effectiveQuery.folder {
-        case .unfiled:
-            Text("Unfiled", bundle: .vaultUI)
-        case .folder(let folderID):
-            if let folderName = store.folderNamesByID[folderID] {
-                Text(verbatim: folderName)
-            } else {
-                Text("Folder", bundle: .vaultUI)
+    private var padEmptyListState: some View {
+        switch scopedQuery?.scope {
+        case .trashed:
+            ContentUnavailableView {
+                Label { Text("Trash is Empty", bundle: .vaultUI) } icon: { Image(systemName: "trash") }
+            } description: {
+                Text("Deleted items are placed here first.", bundle: .vaultUI)
             }
-        case .all:
-            if effectiveQuery.favoritesOnly {
-                Text("Pinned", bundle: .vaultUI)
-            } else if let activeType = effectiveQuery.type {
-                activeType.pluralLabelText
-            } else {
-                Text("All Items", bundle: .vaultUI)
+        case .archived:
+            ContentUnavailableView {
+                Label { Text("No Archived Items", bundle: .vaultUI) } icon: { Image(systemName: "archivebox") }
+            } description: {
+                Text("Archived items do not appear in your vault list or AutoFill.", bundle: .vaultUI)
+            }
+        default:
+            ContentUnavailableView {
+                Label { Text("No Items", bundle: .vaultUI) } icon: { Image(systemName: "lock.shield") }
+            } description: {
+                Text("Create a new item or import from another password manager.", bundle: .vaultUI)
             }
         }
     }
-}
 
-// MARK: - Shared iOS Controls
-
-struct IOSSettingsGearButton: View {
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            Image(systemName: "gearshape")
+    @ToolbarContentBuilder
+    private var phoneVaultToolbar: some ToolbarContent {
+        ToolbarItem(placement: .topBarTrailing) {
+            Button {
+                onActivity()
+                path.append(.search)
+            } label: {
+                Image(systemName: "magnifyingglass")
+            }
+            .accessibilityLabel(Text("Search", bundle: .vaultUI))
         }
-        .accessibilityLabel(Text("Settings", bundle: .vaultUI))
-        .accessibilityIdentifier("settings-gear-button")
+
+        ToolbarSpacer(.fixed, placement: .topBarTrailing)
+
+        ToolbarItemGroup(placement: .topBarTrailing) {
+            Menu {
+                Picker(String(localized: "Sort By", bundle: .vaultUI), selection: Binding(
+                    get: { store.sortOrder },
+                    set: { store.sortOrder = $0 }
+                )) {
+                    ForEach(VaultSortOrder.allCases) { order in
+                        Text(order.titleKey, bundle: .vaultUI).tag(order)
+                    }
+                }
+            } label: {
+                Image(systemName: "line.3.horizontal.decrease")
+            }
+            .accessibilityLabel(Text("Sort & Filter", bundle: .vaultUI))
+
+            Button {
+                onActivity()
+                onPresentEdit(.create(type: defaultNewItemType, folderID: currentFolderIDForNewItem))
+            } label: {
+                Image(systemName: "plus")
+            }
+            .accessibilityLabel(Text("New Item", bundle: .vaultUI))
+            .accessibilityIdentifier("new-item-menu-button")
+        }
+    }
+
+    private var navigationTitleText: Text {
+        if let forcedVerbatimTitle { return Text(forcedVerbatimTitle) }
+        if let forcedTitleKey { return Text(forcedTitleKey, bundle: .vaultUI) }
+        return Text("Vault", bundle: .vaultUI)
     }
 }
 
-extension View {
-    func iosVaultRowActions(
-        item: VaultItemIndex,
-        onCopyPassword: @escaping () -> Void,
-        onTrash: @escaping () -> Void,
-        onArchive: @escaping () -> Void
-    ) -> some View {
-        self
-            .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                if item.type == .login {
-                    Button(action: onCopyPassword) {
-                        Label { Text("Copy Password", bundle: .vaultUI) } icon: { Image(systemName: "key.fill") }
-                    }
-                    .tint(.blue)
-                }
-            }
-            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                Button(role: .destructive, action: onTrash) {
-                    Label { Text("Trash", bundle: .vaultUI) } icon: { Image(systemName: "trash") }
-                }
-                Button(action: onArchive) {
-                    Label { Text("Archive", bundle: .vaultUI) } icon: { Image(systemName: "archivebox") }
-                }
-                .tint(.orange)
-            }
-            .contextMenu {
-                if item.type == .login {
-                    Button(action: onCopyPassword) {
-                        Label { Text("Copy Password", bundle: .vaultUI) } icon: { Image(systemName: "key.fill") }
-                    }
-                }
-                Button(role: .destructive, action: onTrash) {
-                    Label { Text("Move to Trash", bundle: .vaultUI) } icon: { Image(systemName: "trash") }
-                }
-                Button(action: onArchive) {
-                    Label { Text("Archive", bundle: .vaultUI) } icon: { Image(systemName: "archivebox") }
-                }
-            }
-    }
-}
+// MARK: - Pure-White-Selected-Count Filter Chip Strip (`CHANGES-2026-12-18.md §8`)
 
-struct IOSTypeFilterStrip: View {
+struct IOSVaultFilterChipStrip: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+
     let store: VaultStore
-    @Binding var typeFilter: CipherType?
-    @Binding var onlyFavorites: Bool
-    var isFolderAll: Bool = true
-    var onResetFolder: (() -> Void)? = nil
-    let onChipChanged: () -> Void
+    let chips: [IOSVaultFilterChip]
+    @Binding var selection: IOSVaultFilterChip
+    let wrapping: Bool
 
-    var body: some View {
-        ScrollView(.horizontal) {
-            HStack(spacing: VaultTokens.Spacing.sm) {
-                chip(
-                    title: "All",
-                    count: store.activeCount(),
-                    systemImage: "square.grid.2x2",
-                    isSelected: typeFilter == nil && !onlyFavorites && isFolderAll
-                ) {
-                    typeFilter = nil
-                    onlyFavorites = false
-                    onResetFolder?()
-                    onChipChanged()
-                }
+    @State private var selectionTrigger = 0
 
-                chip(
-                    title: "Pinned",
-                    count: store.activeCount(favoritesOnly: true),
-                    systemImage: "star",
-                    isSelected: onlyFavorites
-                ) {
-                    typeFilter = nil
-                    onlyFavorites.toggle()
-                    onChipChanged()
-                }
-
-                ForEach(CipherType.allCases, id: \.self) { cipherType in
-                    chip(
-                        title: cipherType.pluralLocalizationKey,
-                        count: store.activeCount(for: cipherType),
-                        systemImage: cipherType.symbolName,
-                        isSelected: typeFilter == cipherType
-                    ) {
-                        typeFilter = (typeFilter == cipherType) ? nil : cipherType
-                        onlyFavorites = false
-                        onChipChanged()
-                    }
-                }
-            }
-            .padding(.horizontal, VaultTokens.Spacing.lg)
+    private func count(for chip: IOSVaultFilterChip) -> Int {
+        switch chip {
+        case .all: return store.activeCount()
+        case .pinned: return store.activeCount(favoritesOnly: true)
+        case .totp: return store.totpItemCount
+        case .type(let t): return store.activeCount(for: t)
         }
-        .scrollIndicators(.hidden)
     }
 
-    private func chip(
-        title: LocalizedStringKey,
-        count: Int,
-        systemImage: String,
-        isSelected: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: VaultTokens.Spacing.xs) {
-                Image(systemName: isSelected ? "checkmark" : systemImage)
-                    .font(.caption.weight(.semibold))
-                    .accessibilityHidden(true)
-                Text(title, bundle: .vaultUI).font(VaultTokens.Typography.footnote.weight(.semibold))
-                if count > 0 {
-                    Text("\(count)")
-                        .font(VaultTokens.Typography.caption.weight(.semibold))
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
+    var body: some View {
+        Group {
+            if wrapping {
+                FlowLayout(spacing: 8) {
+                    ForEach(chips) { chip in chipButton(chip) }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(chips) { chip in chipButton(chip) }
+                    }
+                    .padding(.vertical, 2)
+                }
+                .scrollClipDisabled()
+            }
+        }
+        .sensoryFeedback(.selection, trigger: selectionTrigger)
+    }
+
+    private func chipButton(_ chip: IOSVaultFilterChip) -> some View {
+        let isSelected = selection == chip
+        let onFill = VaultTokens.Colors.onFill(colorScheme: colorScheme, contrast: contrast)
+
+        return Button {
+            selection = chip
+            selectionTrigger &+= 1
+        } label: {
+            HStack(spacing: 6) {
+                Text(chip.labelKey, bundle: .vaultUI)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(isSelected ? onFill : Color.primary)
+                // CHANGES-2026-12-18.md §8: Selected count is pure white (onFill), zero opacity dimming.
+                Text("\(count(for: chip))")
+                    .font(.subheadline)
+                    .monospacedDigit()
+                    .foregroundStyle(isSelected ? onFill : Color.secondary)
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 36)
+            .background(
+                isSelected ? Color.accentColor : VaultTokens.Colors.subtleFill,
+                in: Capsule()
+            )
+            .overlay {
+                if !isSelected && contrast == .increased {
+                    Capsule().strokeBorder(VaultTokens.Colors.separator, lineWidth: 1)
                 }
             }
-            .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.bordered)
-        .buttonBorderShape(.capsule)
-        .tint(isSelected ? .accentColor : .secondary)
+        .buttonStyle(.plain)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+}
+
+/// Wrapping flow layout preserving full proposed width so List/ScrollView never shrinks it to last row width.
+struct FlowLayout: Layout {
+    var spacing: CGFloat = 8
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var maxLineWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > 0 && x + size.width > maxWidth {
+                maxLineWidth = max(maxLineWidth, x - spacing)
+                x = 0
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            rowHeight = max(rowHeight, size.height)
+            x += size.width + spacing
+        }
+        if x > 0 {
+            maxLineWidth = max(maxLineWidth, x - spacing)
+        }
+        let finalWidth = maxWidth.isFinite ? maxWidth : maxLineWidth
+        return CGSize(width: finalWidth, height: y + rowHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + size.width > bounds.maxX {
+                x = bounds.minX
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            rowHeight = max(rowHeight, size.height)
+            x += size.width + spacing
+        }
     }
 }

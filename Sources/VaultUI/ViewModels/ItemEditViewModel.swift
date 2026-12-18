@@ -99,6 +99,103 @@ public final class ItemEditViewModel {
         get { draft.reprompt != 0 }
         set { draft.reprompt = newValue ? 1 : 0 }
     }
+    public var canSave: Bool { validationError == nil && !isSaving }
+
+    public var uris: [EditableLoginURI] {
+        get { loginURIs }
+        set { loginURIs = newValue }
+    }
+
+    public var username: String {
+        get { draft.login?.username ?? "" }
+        set { var l = draft.login ?? PlaintextLogin(); l.username = newValue; draft.login = l }
+    }
+    public var password: String {
+        get { draft.login?.password ?? "" }
+        set { var l = draft.login ?? PlaintextLogin(); l.password = newValue; draft.login = l }
+    }
+    public var totp: String {
+        get { draft.login?.totp ?? "" }
+        set { var l = draft.login ?? PlaintextLogin(); l.totp = newValue; draft.login = l }
+    }
+    public var cardholderName: String {
+        get { draft.card?.cardholderName ?? "" }
+        set { var c = draft.card ?? PlaintextCard(); c.cardholderName = newValue; draft.card = c }
+    }
+    public var cardBrand: String {
+        get { draft.card?.brand ?? "" }
+        set { var c = draft.card ?? PlaintextCard(); c.brand = newValue; draft.card = c }
+    }
+    public var cardNumber: String {
+        get { draft.card?.number ?? "" }
+        set { var c = draft.card ?? PlaintextCard(); c.number = newValue; draft.card = c }
+    }
+    public var cardExpMonth: String {
+        get { draft.card?.expMonth ?? "" }
+        set { var c = draft.card ?? PlaintextCard(); c.expMonth = newValue; draft.card = c }
+    }
+    public var cardExpYear: String {
+        get { draft.card?.expYear ?? "" }
+        set { var c = draft.card ?? PlaintextCard(); c.expYear = newValue; draft.card = c }
+    }
+    public var cardCode: String {
+        get { draft.card?.code ?? "" }
+        set { var c = draft.card ?? PlaintextCard(); c.code = newValue; draft.card = c }
+    }
+    public var identityFirstName: String {
+        get { draft.identity?.firstName ?? "" }
+        set { var i = draft.identity ?? PlaintextIdentity(); i.firstName = newValue; draft.identity = i }
+    }
+    public var identityLastName: String {
+        get { draft.identity?.lastName ?? "" }
+        set { var i = draft.identity ?? PlaintextIdentity(); i.lastName = newValue; draft.identity = i }
+    }
+    public var identityCompany: String {
+        get { draft.identity?.company ?? "" }
+        set { var i = draft.identity ?? PlaintextIdentity(); i.company = newValue; draft.identity = i }
+    }
+    public var identityEmail: String {
+        get { draft.identity?.email ?? "" }
+        set { var i = draft.identity ?? PlaintextIdentity(); i.email = newValue; draft.identity = i }
+    }
+    public var identityPhone: String {
+        get { draft.identity?.phone ?? "" }
+        set { var i = draft.identity ?? PlaintextIdentity(); i.phone = newValue; draft.identity = i }
+    }
+    public var identityPassportNumber: String {
+        get { draft.identity?.passportNumber ?? "" }
+        set { var i = draft.identity ?? PlaintextIdentity(); i.passportNumber = newValue; draft.identity = i }
+    }
+    public var identityCountry: String {
+        get { draft.identity?.country ?? "" }
+        set { var i = draft.identity ?? PlaintextIdentity(); i.country = newValue; draft.identity = i }
+    }
+    public var sshPrivateKey: String {
+        get { draft.sshKey?.privateKey ?? "" }
+        set { var s = draft.sshKey ?? PlaintextSshKey(); s.privateKey = newValue; draft.sshKey = s }
+    }
+    public var sshPublicKey: String {
+        get { draft.sshKey?.publicKey ?? "" }
+        set { var s = draft.sshKey ?? PlaintextSshKey(); s.publicKey = newValue; draft.sshKey = s }
+    }
+    public var sshKeyFingerprint: String {
+        get { draft.sshKey?.keyFingerprint ?? "" }
+        set { var s = draft.sshKey ?? PlaintextSshKey(); s.keyFingerprint = newValue; draft.sshKey = s }
+    }
+
+    public func generateStrongPassword() {
+        _ = generateLoginPassword()
+    }
+
+    public func removeURI(at index: Int) {
+        guard loginURIs.indices.contains(index) else { return }
+        loginURIs.remove(at: index)
+    }
+
+    public func removeCustomField(at index: Int) {
+        guard fields.indices.contains(index) else { return }
+        fields.remove(at: index)
+    }
 
     public func textBinding<Sub>(
         _ sub: WritableKeyPath<PlaintextCipher, Sub?>,

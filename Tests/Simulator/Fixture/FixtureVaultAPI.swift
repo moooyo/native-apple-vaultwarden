@@ -5,10 +5,10 @@ import VaultBase
 /// Intercepts every request made by the fixture's URLSession; unmatched routes fail locally.
 final class FixtureVaultAPI: URLProtocol, @unchecked Sendable {
     static let itemID = "simulator-note"
-    private static let cipher = OSAllocatedUnfairLock<CipherResponse?>(initialState: nil)
+    private static let ciphers = OSAllocatedUnfairLock<[String: CipherResponse]>(initialState: [:])
 
     static func seed(_ value: CipherResponse) {
-        cipher.withLock { $0 = value }
+        ciphers.withLock { $0[value.id] = value }
     }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -29,27 +29,46 @@ final class FixtureVaultAPI: URLProtocol, @unchecked Sendable {
     }
 
     private func response(path: String, method: String?) throws -> (Int, Data) {
-        let cipherPath = "/api/ciphers/\(Self.itemID)"
-        switch (method, path) {
-        case ("POST", "/identity/connect/token"):
+        if method == "POST", path == "/identity/connect/token" {
             return (200, Data(#"{"access_token":"fixture-access","expires_in":3600,"token_type":"Bearer"}"#.utf8))
-        case ("PUT", cipherPath):
-            let input = try BitwardenJSON.decoder().decode(CipherRequest.self, from: bodyData())
-            let updated = CipherResponse(
-                id: Self.itemID, type: input.type, name: input.name, notes: input.notes,
-                favorite: input.favorite, reprompt: input.reprompt, secureNote: input.secureNote,
-                key: input.key, revisionDate: Date()
-            )
-            Self.seed(updated)
-            return (200, try BitwardenJSON.encoder().encode(updated))
-        case ("PUT", "\(cipherPath)/delete"):
-            return (204, Data())
-        case ("PUT", "\(cipherPath)/restore"):
-            let restored = Self.cipher.withLock { $0 }
-            return (200, try BitwardenJSON.encoder().encode(restored))
-        default:
-            return (404, Data())
         }
+        if path.hasPrefix("/api/ciphers/") {
+            let suffix = String(path.dropFirst("/api/ciphers/".count))
+            let parts = suffix.split(separator: "/").map(String.init)
+            if let id = parts.first {
+                if parts.count == 1, method == "PUT" {
+                    let input = try BitwardenJSON.decoder().decode(CipherRequest.self, from: bodyData())
+                    let updated = CipherResponse(
+                        id: id,
+                        folderId: input.folderId,
+                        type: input.type,
+                        name: input.name,
+                        notes: input.notes,
+                        favorite: input.favorite,
+                        reprompt: input.reprompt,
+                        login: input.login,
+                        card: input.card,
+                        identity: input.identity,
+                        secureNote: input.secureNote,
+                        sshKey: input.sshKey,
+                        fields: input.fields,
+                        key: input.key,
+                        revisionDate: Date()
+                    )
+                    Self.seed(updated)
+                    return (200, try BitwardenJSON.encoder().encode(updated))
+                }
+                if parts.count == 2, parts[1] == "delete", method == "PUT" {
+                    return (204, Data())
+                }
+                if parts.count == 2, parts[1] == "restore", method == "PUT" {
+                    if let restored = Self.ciphers.withLock({ $0[id] }) {
+                        return (200, try BitwardenJSON.encoder().encode(restored))
+                    }
+                }
+            }
+        }
+        return (404, Data())
     }
 
     private func bodyData() throws -> Data {

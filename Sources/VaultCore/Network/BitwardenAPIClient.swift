@@ -398,6 +398,74 @@ public final class BitwardenAPIClient: Sendable {
         )
     }
 
+    // MARK: - Sends
+
+    public func createSend(_ requestBody: SendRequest) async throws -> SendResponse {
+        try await performAuthenticatedJSON(
+            url: try environment.apiURL(pathComponents: ["sends"]),
+            method: "POST",
+            body: try encodeJSON(requestBody)
+        )
+    }
+
+    public func createFileSend(_ requestBody: SendRequest) async throws -> SendFileUploadResponse {
+        try await performAuthenticatedJSON(
+            url: try environment.apiURL(pathComponents: ["sends", "file", "v2"]),
+            method: "POST",
+            body: try encodeJSON(requestBody)
+        )
+    }
+
+    public func uploadSendFile(sendID: String, fileID: String, fileURL: URL) async throws {
+        let url = try environment.apiURL(pathComponents: ["sends", sendID, "file", fileID])
+        let boundary = "OpenVault-\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+        let stagedURL = try await Self.writeMultipartTempFile(from: fileURL, boundary: boundary)
+        defer { try? FileManager.default.removeItem(at: stagedURL) }
+
+        try await executeAuthenticated { [self] bearer in
+            var request = self.makeRequest(
+                url: url,
+                method: "POST",
+                contentType: "multipart/form-data; boundary=\(boundary)"
+            )
+            request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
+            let (data, response) = try await self.transport.uploadFile(request, fileURL: stagedURL)
+            try self.checkHTTPStatus(response, data: data)
+        }
+    }
+
+    public func updateSend(id: String, request requestBody: SendRequest) async throws -> SendResponse {
+        try await performAuthenticatedJSON(
+            url: try environment.apiURL(pathComponents: ["sends", id]),
+            method: "PUT",
+            body: try encodeJSON(requestBody)
+        )
+    }
+
+    public func removeSendPassword(id: String) async throws -> SendResponse {
+        try await performAuthenticatedJSON(
+            url: try environment.apiURL(pathComponents: ["sends", id, "remove-password"]),
+            method: "PUT"
+        )
+    }
+
+    public func deleteSend(id: String) async throws {
+        try await performAuthenticatedVoid(
+            url: try environment.apiURL(pathComponents: ["sends", id]),
+            method: "DELETE"
+        )
+    }
+
+    // MARK: - Batch Import
+
+    public func importCiphers(_ requestBody: ImportCiphersRequest) async throws {
+        try await performAuthenticatedVoid(
+            url: try environment.apiURL(pathComponents: ["ciphers", "import"]),
+            method: "POST",
+            body: try encodeJSON(requestBody)
+        )
+    }
+
     // MARK: - Internal Helpers
 
     private func executeAuthenticated<T: Sendable>(
@@ -433,9 +501,14 @@ public final class BitwardenAPIClient: Sendable {
         return try decodeJSON(T.self, from: data)
     }
 
-    private func performAuthenticatedVoid(url: URL, method: String) async throws {
+    private func performAuthenticatedVoid(url: URL, method: String, body: Data? = nil) async throws {
         try await executeAuthenticated { [self] bearer in
-            var request = self.makeRequest(url: url, method: method)
+            var request = self.makeRequest(
+                url: url,
+                method: method,
+                contentType: body != nil ? "application/json" : nil,
+                body: body
+            )
             request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
             let (data, response) = try await self.transport.perform(request)
             try self.checkHTTPStatus(response, data: data)

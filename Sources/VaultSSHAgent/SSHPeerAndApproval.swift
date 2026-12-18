@@ -1,23 +1,43 @@
 #if os(macOS)
+import AppKit
 import Darwin
 import Foundation
 import LocalAuthentication
+import VaultBase
+import VaultCore
 
-/// Authenticated local Unix-domain socket peer identity (UID + executable path).
+/// Authenticated local Unix-domain socket peer identity (UID + executable path + resolved GUI app).
 public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
     public let uid: uid_t
     public let gid: gid_t
     public let pid: pid_t?
     public let executablePath: String?
+    public let callingAppName: String?
+    public let callingAppBundlePath: String?
+    public let commandDescription: String?
 
-    public init(uid: uid_t, gid: gid_t, pid: pid_t? = nil, executablePath: String? = nil) {
+    public init(
+        uid: uid_t,
+        gid: gid_t,
+        pid: pid_t? = nil,
+        executablePath: String? = nil,
+        callingAppName: String? = nil,
+        callingAppBundlePath: String? = nil,
+        commandDescription: String? = nil
+    ) {
         self.uid = uid
         self.gid = gid
         self.pid = pid
         self.executablePath = executablePath
+        self.callingAppName = callingAppName
+        self.callingAppBundlePath = callingAppBundlePath
+        self.commandDescription = commandDescription
     }
 
     public var displayName: String {
+        if let callingAppName, !callingAppName.isEmpty {
+            return callingAppName
+        }
         if let path = executablePath, !path.isEmpty {
             return URL(fileURLWithPath: path).lastPathComponent
         }
@@ -60,16 +80,106 @@ public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
         }
 
         let execPath: String?
+        let resolvedApp: (name: String?, bundlePath: String?)
+        let cmdDesc: String?
         if let pid {
-            var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
-            let len = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
-            execPath = len > 0 ? String(decoding: pathBuf.prefix(Int(len)).map { UInt8(bitPattern: $0) }, as: UTF8.self) : nil
+            execPath = processPath(pid: pid)
+            resolvedApp = resolveCallingGUIApp(startingAt: pid)
+            cmdDesc = execPath.map { URL(fileURLWithPath: $0).lastPathComponent }
         } else {
             execPath = nil
+            resolvedApp = (nil, nil)
+            cmdDesc = nil
         }
-        return SSHPeerIdentity(uid: peerUID, gid: peerGID, pid: pid, executablePath: execPath)
+        return SSHPeerIdentity(
+            uid: peerUID,
+            gid: peerGID,
+            pid: pid,
+            executablePath: execPath,
+            callingAppName: resolvedApp.name,
+            callingAppBundlePath: resolvedApp.bundlePath,
+            commandDescription: cmdDesc
+        )
+    }
+
+    private static func processPath(pid: pid_t) -> String? {
+        var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let len = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
+        guard len > 0 else { return nil }
+        return String(decoding: pathBuf.prefix(Int(len)).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+    }
+
+    private static func parentPID(of pid: pid_t) -> pid_t? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        let res = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size)
+        guard res == size, info.pbi_ppid > 1 else { return nil }
+        return pid_t(info.pbi_ppid)
+    }
+
+    /// Walks up the process tree to find the owning GUI application bundle (e.g. Terminal, iTerm2, VS Code).
+    private static func resolveCallingGUIApp(startingAt pid: pid_t) -> (name: String?, bundlePath: String?) {
+        var current: pid_t = pid
+        for _ in 0..<12 {
+            if let app = NSRunningApplication(processIdentifier: current),
+               let bundleURL = app.bundleURL,
+               bundleURL.pathExtension == "app" {
+                return (app.localizedName ?? bundleURL.deletingPathExtension().lastPathComponent, bundleURL.path)
+            }
+            guard let parent = parentPID(of: current), parent != current else { break }
+            current = parent
+        }
+        return (nil, nil)
     }
 }
+
+/// Request payload passed to the macOS Liquid Glass SSH approval panel.
+public struct SSHApprovalRequest: Sendable, Equatable {
+    public let peer: SSHPeerIdentity
+    public let keyName: String
+    public let keyAlgorithm: String
+    public let fingerprint: String
+    public let operationSummary: String
+    public let isVaultLocked: Bool
+    public let defaultPolicy: SSHApprovalPolicyPreference
+
+    public init(
+        peer: SSHPeerIdentity,
+        keyName: String,
+        keyAlgorithm: String,
+        fingerprint: String,
+        operationSummary: String,
+        isVaultLocked: Bool,
+        defaultPolicy: SSHApprovalPolicyPreference
+    ) {
+        self.peer = peer
+        self.keyName = keyName
+        self.keyAlgorithm = keyAlgorithm
+        self.fingerprint = fingerprint
+        self.operationSummary = operationSummary
+        self.isVaultLocked = isVaultLocked
+        self.defaultPolicy = defaultPolicy
+    }
+}
+
+/// Decision returned by the SSH approval panel, including optional per-request TTL and unlocked key.
+public struct SSHApprovalDecision: Sendable {
+    public let approved: Bool
+    public let ttl: SSHApprovalPolicyPreference
+    public let unlockedUserKey: SymmetricCryptoKey?
+
+    public init(
+        approved: Bool,
+        ttl: SSHApprovalPolicyPreference = .askEveryTime,
+        unlockedUserKey: SymmetricCryptoKey? = nil
+    ) {
+        self.approved = approved
+        self.ttl = ttl
+        self.unlockedUserKey = unlockedUserKey
+    }
+}
+
+public typealias SSHApprovalHandler = @Sendable (SSHApprovalRequest) async -> SSHApprovalDecision
 
 /// Hardware-presence authentication helper (Touch ID, Apple Watch, or macOS login password).
 public enum SSHDeviceOwnerAuth {

@@ -3,7 +3,7 @@ import VaultBase
 import VaultCore
 import VaultUI
 
-// MARK: - List Column
+// MARK: - List Column (`Mac-Vault.dc.html`, `Mac-Trash.dc.html`)
 
 struct MacVaultListColumnView: View {
     let appState: MacAppState
@@ -22,7 +22,6 @@ struct MacVaultListColumnView: View {
         .listStyle(.inset)
         .overlay { listEmptyOverlay(displayedCount: displayed.count) }
         .navigationTitle(listColumnTitle)
-        .navigationSubtitle(Text("\(displayed.count) items", bundle: .vaultUI))
         .toolbar {
             if appState.sidebarSelection == .trash {
                 ToolbarItem(placement: .primaryAction) {
@@ -34,8 +33,8 @@ struct MacVaultListColumnView: View {
                     .disabled(displayed.isEmpty)
                     .help(Text("Empty Trash", bundle: .vaultUI))
                 }
-            } else {
-                ToolbarItem(placement: .primaryAction) {
+            } else if appState.sidebarSelection != .archive {
+                ToolbarItemGroup(placement: .primaryAction) {
                     Menu {
                         Picker(selection: $store.sortOrder) {
                             ForEach(VaultSortOrder.allCases) { order in
@@ -48,9 +47,7 @@ struct MacVaultListColumnView: View {
                         Label { Text("Sort", bundle: .vaultUI) } icon: { Image(systemName: "arrow.up.arrow.down") }
                     }
                     .help(Text("Sort Items", bundle: .vaultUI))
-                }
-                ToolbarSpacer(.fixed, placement: .primaryAction)
-                ToolbarItem(placement: .primaryAction) {
+
                     Button { appState.beginCreatingNewItem() } label: {
                         Label { Text("New Item", bundle: .vaultUI) } icon: { Image(systemName: "plus") }
                     }
@@ -69,6 +66,7 @@ struct MacVaultListColumnView: View {
         VaultItemRow(
             summary: item,
             showUsername: store.policy.showUsernamesInList,
+            showWebsiteIcons: store.policy.showWebsiteIcons,
             subtitleOverride: subtitle
         )
         .tag(item.id)
@@ -101,11 +99,11 @@ struct MacVaultListColumnView: View {
             return ("No Matching Items", "magnifyingglass", "Try a different search term or clear your filter.")
         }
         switch appState.sidebarSelection {
-        case .trash: return ("Trash Is Empty", "trash", "Deleted items appear here before permanent removal.")
-        case .archive: return ("No Archived Items", "archivebox", "Archived items are hidden from your main vault list and search.")
+        case .trash: return ("Trash is Empty", "trash", "Deleted items are placed here first.")
+        case .archive: return ("No Archived Items", "archivebox", "Archived items do not appear in your vault list or AutoFill.")
         case .favorites: return ("No Pinned Items", "star", "Pin frequently used items to access them quickly here.")
         case .folder: return ("Folder Is Empty", "folder", "Create a new item in this folder or move existing items here.")
-        default: return ("No Items", "tray", "Create a new item or sync your vault to see items here.")
+        default: return ("No Items", "tray", "Create a new item or import from another password manager.")
         }
     }
 
@@ -135,7 +133,7 @@ struct MacVaultListColumnView: View {
             .disabled(busy)
         } else {
             Menu {
-                Button { Task { await store.bulkMove(ids: ids, toFolderID: nil) } } label: { Text("Unfiled", bundle: .vaultUI) }
+                Button { Task { await store.bulkMove(ids: ids, toFolderID: nil) } } label: { Text("No Folder", bundle: .vaultUI) }
                     .disabled(busy)
                 if !store.folders.isEmpty {
                     Divider()
@@ -220,12 +218,13 @@ struct MacVaultDetailColumnView: View {
         case .codes:
             CodesScreen(
                 store: store,
-                onAddCodeLogin: { appState.beginCreatingNewItem() }
+                onAddCodeLogin: { appState.beginCreatingNewItem() },
+                onOpenLoginItem: { cipherID in appState.navigateToCipher(id: cipherID) }
             )
         case .generator:
             GeneratorScreen(store: store)
-        case .sync:
-            SyncStatusScreen(store: store)
+        case .send:
+            SendScreen(store: store)
         default:
             if store.selectedCipherIDs.count > 1 {
                 MacBulkSelectionDetailView(appState: appState, store: store, selectedIDs: store.selectedCipherIDs)
@@ -243,9 +242,7 @@ struct MacVaultDetailColumnView: View {
                 )
             } else {
                 ContentUnavailableView {
-                    Label { Text("Select an Item", bundle: .vaultUI) } icon: { Image(systemName: "key.viewfinder") }
-                } description: {
-                    Text("Choose an item from the list to inspect details or copy credentials.", bundle: .vaultUI)
+                    Label { Text("No Item Selected", bundle: .vaultUI) } icon: { Image(systemName: "lock.shield") }
                 }
             }
         }
@@ -295,7 +292,7 @@ private struct MacBulkSelectionDetailView: View {
                         .buttonStyle(.bordered)
                     } else {
                         Menu {
-                            Button { Task { await store.bulkMove(ids: selectedIDs, toFolderID: nil) } } label: { Text("Unfiled", bundle: .vaultUI) }
+                            Button { Task { await store.bulkMove(ids: selectedIDs, toFolderID: nil) } } label: { Text("No Folder", bundle: .vaultUI) }
                             if !store.folders.isEmpty {
                                 Divider()
                                 ForEach(store.folders) { folder in

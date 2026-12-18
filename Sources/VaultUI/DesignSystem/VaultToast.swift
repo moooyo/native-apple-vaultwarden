@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Floating operation toast supporting result-only and undoable notifications.
+/// Floating Liquid Glass operation toast supporting result-only and undoable notifications.
 public struct VaultToastBanner: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -28,44 +28,53 @@ public struct VaultToastBanner: View {
             if dynamicTypeSize.isAccessibilitySize {
                 VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
                     Text(message)
-                        .font(VaultTokens.Typography.subheadline)
+                        .font(VaultTokens.Typography.subheadline.weight(.semibold))
                         .foregroundStyle(.primary)
                         .fixedSize(horizontal: false, vertical: true)
 
-                    HStack(spacing: VaultTokens.Spacing.sm) {
-                        undoButton
-                        Spacer(minLength: 0)
-                        dismissButton
+                    if onUndo != nil {
+                        HStack {
+                            Spacer(minLength: 0)
+                            undoButton
+                        }
                     }
                 }
                 .padding(.horizontal, VaultTokens.Spacing.lg)
                 .padding(.vertical, VaultTokens.Spacing.sm)
                 .glassEffect(.regular, in: accessibilityShape)
             } else {
-                HStack(spacing: VaultTokens.Spacing.xs) {
+                HStack(spacing: VaultTokens.Spacing.sm) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(VaultTokens.Colors.strong)
+                        .accessibilityHidden(true)
+
                     Text(message)
-                        .font(VaultTokens.Typography.subheadline)
+                        #if os(macOS)
+                        .font(VaultTokens.Typography.macBodySemibold)
+                        #else
+                        .font(VaultTokens.Typography.subheadline.weight(.semibold))
+                        #endif
                         .foregroundStyle(.primary)
                         .lineLimit(2)
-                        .padding(.leading, VaultTokens.Spacing.lg)
-                        .padding(.vertical, VaultTokens.Spacing.sm)
 
                     undoButton
-                    dismissButton
                 }
-                .padding(.trailing, VaultTokens.Spacing.xs)
+                .padding(.leading, 14)
+                .padding(.trailing, onUndo != nil ? 12 : 16)
+                #if os(macOS)
+                .frame(minHeight: 40)
+                #else
+                .frame(minHeight: 44)
+                #endif
                 .glassEffect(.regular, in: Capsule())
             }
         }
+        .contentShape(Capsule())
+        .onTapGesture {
+            if onUndo == nil { onDismiss() }
+        }
         .glassEffectTransition(reduceMotion ? .identity : .materialize)
-    }
-
-    private var buttonTargetDimension: CGFloat {
-        #if os(macOS)
-        28
-        #else
-        VaultTokens.Spacing.minTouchTarget
-        #endif
     }
 
     @ViewBuilder
@@ -79,26 +88,25 @@ public struct VaultToastBanner: View {
                         Text("Undo", bundle: .module)
                     }
                 }
+                #if os(macOS)
+                .font(VaultTokens.Typography.macBodySemibold)
+                .padding(.horizontal, 8)
+                .frame(minHeight: 26)
+                #else
                 .font(VaultTokens.Typography.subheadline.weight(.semibold))
-                .padding(.horizontal, VaultTokens.Spacing.sm)
-                .frame(minWidth: buttonTargetDimension, minHeight: buttonTargetDimension)
+                .foregroundStyle(Color.accentColor)
+                .padding(.horizontal, 8)
+                .frame(minHeight: 30)
+                #endif
                 .contentShape(Capsule())
             }
-            .buttonStyle(.borderless)
-            .tint(.accentColor)
+            #if os(macOS)
+            .buttonStyle(.bordered)
+            .buttonBorderShape(.capsule)
+            #else
+            .buttonStyle(.plain)
+            #endif
         }
-    }
-
-    private var dismissButton: some View {
-        Button(action: onDismiss) {
-            Image(systemName: "xmark")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .frame(minWidth: buttonTargetDimension, minHeight: buttonTargetDimension)
-                .contentShape(Circle())
-        }
-        .buttonStyle(.borderless)
-        .accessibilityLabel(Text("Dismiss", bundle: .module))
     }
 }
 
@@ -178,7 +186,7 @@ public final class VaultToastCoordinator {
 }
 
 public extension View {
-    /// On iOS, attach this to a screen inside its navigation stack, not to the stack itself.
+    /// Attaches a bottom-floating Liquid Glass toast host that never obscures top navigation controls.
     func vaultToastHost(coordinator: VaultToastCoordinator) -> some View {
         modifier(VaultToastHostModifier(coordinator: coordinator))
     }
@@ -192,7 +200,7 @@ private struct VaultToastHostModifier: ViewModifier {
         #if os(macOS)
         content.overlay(alignment: .bottom) { banner }
         #else
-        content.safeAreaInset(edge: .top, spacing: 0) { banner }
+        content.safeAreaInset(edge: .bottom, spacing: 0) { banner }
         #endif
     }
 
@@ -213,13 +221,13 @@ private struct VaultToastHostModifier: ViewModifier {
                 )
                 .padding(.horizontal, VaultTokens.Spacing.lg)
                 #if os(macOS)
-                .padding(.bottom, VaultTokens.Spacing.xl)
+                .padding(.bottom, 28)
                 #else
-                .padding(.vertical, VaultTokens.Spacing.sm)
+                .padding(.bottom, 16)
                 #endif
                 .transition(VaultMotion.toastTransition(reduceMotion: reduceMotion))
             }
         }
-        .animation(VaultMotion.feedback(reduceMotion: reduceMotion), value: toast != nil)
+        .animation(VaultMotion.toastSpring(reduceMotion: reduceMotion), value: toast?.id)
     }
 }

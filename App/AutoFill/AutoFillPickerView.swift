@@ -14,87 +14,229 @@ final class AutoFillPickerModel {
     var statusMessage: String?
     var statusKind: StatusKind = .loading
     var searchText: String = ""
+    var isSearchingAll: Bool = false
     var canUnlock: Bool = false
+    var passwordFallback: String = ""
 
     var onSelect: (CredentialCandidate) -> Void = { _ in }
-    var onSearch: (String) -> Void = { _ in }
+    var onSearch: (String, Bool) -> Void = { _, _ in }
     var onUnlock: () -> Void = {}
+    var onUnlockWithPassword: (String) -> Void = { _ in }
     var onCancel: () -> Void = {}
 }
 
-/// Clean native SwiftUI AutoFill picker backed by `@Observable` state and `.searchable`.
+/// AutoFill credential picker aligned with `iPhone-AutoFill.dc.html`:
+/// - Header with 22pt OpenVault icon + "OpenVault" + "Choose a credential for <domain>" + 44pt-hit-target circular glass close button
+/// - 40pt brand tiles (or subtle-gray tile with blue icon for Passkeys), Line 1 = username, Line 2 = "<title> · Password / Password & Code / Passkey"
+/// - "Recently Used" badge on the most recently used match
+/// - "Search Other Credentials" expands an inline search bar inside the sheet searching all vault logins
+/// - Preserves visible unlock action on iOS (commit bf0b034) plus Master Password fallback
 struct AutoFillPickerView: View {
+    @Environment(\.colorSchemeContrast) private var contrast
     @Bindable var model: AutoFillPickerModel
     @State private var selectionTrigger = 0
+    @State private var showPasswordUnlock = false
+    @FocusState private var isSearchFocused: Bool
+
+    private var mostRecentlyUsedID: String? {
+        model.candidates
+            .compactMap { c -> (String, Date)? in c.lastUsedDate.map { (c.id, $0) } }
+            .max(by: { $0.1 < $1.1 })?.0
+    }
 
     var body: some View {
-        NavigationStack {
-            List {
-                if !model.candidates.isEmpty, model.statusKind == .error, let message = model.statusMessage {
-                    ErrorBannerView(message: message, isInline: true)
-                }
-                ForEach(model.candidates) { candidate in
-                    Button {
-                        selectionTrigger &+= 1
-                        model.onSelect(candidate)
-                    } label: {
-                        candidateRow(candidate)
-                    }
-                }
+        VStack(spacing: 0) {
+            headerBar
+
+            if model.isSearchingAll {
+                inlineSearchBar
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 10)
             }
-            #if os(iOS)
-            .listStyle(.insetGrouped)
-            #else
-            .listStyle(.inset)
-            #endif
-            .overlay {
-                if model.candidates.isEmpty {
-                    if let status = model.statusMessage {
-                        statusPlaceholder(message: status)
-                    } else if model.searchText.isEmpty {
-                        ContentUnavailableView {
-                            Label { Text("No Matching Items", bundle: .vaultUI) } icon: { Image(systemName: emptySymbol) }
-                        } description: {
-                            Text("Search your vault to pick a credential.", bundle: .vaultUI)
+
+            if model.candidates.isEmpty, let status = model.statusMessage {
+                statusPlaceholder(message: status)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    VStack(spacing: 12) {
+                        if !model.candidates.isEmpty, model.statusKind == .error, let message = model.statusMessage {
+                            ErrorBannerView(message: message)
+                                .padding(.horizontal, 16)
                         }
-                    } else {
-                        ContentUnavailableView.search(text: model.searchText)
+
+                        if model.candidates.isEmpty {
+                            ContentUnavailableView {
+                                Label {
+                                    Text(model.isSearchingAll ? "No Results" : "No Matching Items", bundle: .vaultUI)
+                                } icon: {
+                                    Image(systemName: model.isSearchingAll ? "magnifyingglass" : emptySymbol)
+                                }
+                            } description: {
+                                if model.isSearchingAll {
+                                    Text("Try searching by item name, username, or website.", bundle: .vaultUI)
+                                }
+                            }
+                            .padding(.top, 32)
+                        } else {
+                            let shape = RoundedRectangle(cornerRadius: VaultTokens.cardCornerRadius, style: .continuous)
+                            VStack(spacing: 0) {
+                                ForEach(Array(model.candidates.enumerated()), id: \.element.id) { idx, candidate in
+                                    if idx > 0 { Divider().padding(.leading, 68) }
+                                    Button {
+                                        selectionTrigger &+= 1
+                                        model.onSelect(candidate)
+                                    } label: {
+                                        candidateRow(candidate, isRecentlyUsed: !model.isSearchingAll && candidate.id == mostRecentlyUsedID)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+
+                                if !model.isSearchingAll && !model.canUnlock {
+                                    Divider().padding(.leading, 16)
+                                    Button {
+                                        enterSearchAllMode()
+                                    } label: {
+                                        HStack(spacing: 10) {
+                                            Image(systemName: "magnifyingglass")
+                                            Text("Search Other Credentials", bundle: .vaultUI)
+                                                .font(.body)
+                                            Spacer()
+                                        }
+                                        .foregroundStyle(Color.accentColor)
+                                        .padding(.horizontal, 16)
+                                        .frame(minHeight: 52)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .background(VaultTokens.Colors.cardBackground, in: shape)
+                            .overlay {
+                                if contrast == .increased {
+                                    shape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 1)
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                        }
+
+                        if model.candidates.isEmpty && !model.isSearchingAll && !model.canUnlock {
+                            Button {
+                                enterSearchAllMode()
+                            } label: {
+                                Label { Text("Search Other Credentials", bundle: .vaultUI) } icon: { Image(systemName: "magnifyingglass") }
+                            }
+                            .buttonStyle(.bordered)
+                            .buttonBorderShape(.capsule)
+                        }
                     }
+                    .padding(.vertical, 8)
                 }
             }
-            .navigationTitle(navigationTitle)
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .searchable(text: $model.searchText, prompt: Text("Search vault…", bundle: .vaultUI))
-            .task(id: model.searchText) {
-                let trimmed = model.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    try? await Task.sleep(for: .milliseconds(120))
-                    guard !Task.isCancelled else { return }
-                }
-                model.onSearch(trimmed)
-            }
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(role: .cancel, action: model.onCancel)
-                }
-            }
-            .sensoryFeedback(.selection, trigger: selectionTrigger)
         }
+        .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
+        .task(id: "\(model.isSearchingAll)-\(model.searchText)") {
+            guard model.isSearchingAll else { return }
+            let trimmed = model.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled else { return }
+            }
+            model.onSearch(trimmed, true)
+        }
+        .sensoryFeedback(.selection, trigger: selectionTrigger)
         #if os(macOS)
         .frame(minWidth: 380, idealWidth: 420, minHeight: 420, idealHeight: 480)
         #endif
     }
 
-    private var navigationTitle: String {
-        model.domainLabel.isEmpty ? "OpenVault" : model.domainLabel
+    private func enterSearchAllMode() {
+        model.isSearchingAll = true
+        model.searchText = ""
+        isSearchFocused = true
+        model.onSearch("", true)
+    }
+
+    private var headerBar: some View {
+        HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    OpenVaultAppIconTile(size: 22)
+                    Text("OpenVault")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                Text(
+                    model.domainLabel.isEmpty
+                        ? String(localized: "Choose a credential", bundle: .vaultUI)
+                        : String(localized: "Choose a credential for \(model.domainLabel)", bundle: .vaultUI)
+                )
+                .font(.title3.weight(.semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+            }
+
+            Spacer(minLength: 8)
+
+            Button(action: model.onCancel) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 16, weight: .semibold))
+                    .frame(width: 36, height: 36)
+                    .glassEffect(.regular.interactive(), in: Circle())
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text("Close", bundle: .vaultUI))
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 16)
+        .padding(.bottom, 12)
+    }
+
+    private var inlineSearchBar: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                TextField(String(localized: "Name, username, or website", bundle: .vaultUI), text: $model.searchText)
+                    .textFieldStyle(.plain)
+                    .focused($isSearchFocused)
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                if !model.searchText.isEmpty {
+                    Button { model.searchText = "" } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(Text("Clear search", bundle: .vaultUI))
+                }
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 44)
+            .background(VaultTokens.Colors.subtleFill, in: Capsule())
+
+            Button {
+                model.isSearchingAll = false
+                model.searchText = ""
+                isSearchFocused = false
+                model.onSearch("", false)
+            } label: {
+                Text("Cancel", bundle: .vaultUI)
+                    .font(.body)
+            }
+            .buttonStyle(.bordered)
+            .buttonBorderShape(.capsule)
+        }
     }
 
     private var emptySymbol: String {
         switch model.kind {
         case .password: "key.fill"
-        case .oneTimeCode: "timer"
+        case .oneTimeCode: "clock.fill"
         case .passkey: "person.badge.key.fill"
         }
     }
@@ -104,43 +246,131 @@ struct AutoFillPickerView: View {
         if model.statusKind == .loading {
             ProgressView(message)
         } else {
-            ContentUnavailableView {
-                Label(message, systemImage: model.statusKind == .error ? "exclamationmark.triangle" : "lock")
-            } actions: {
+            let biometry = VaultBiometryDisplay.current
+            VStack(spacing: 14) {
+                Image(systemName: model.statusKind == .error ? "exclamationmark.triangle" : "lock.fill")
+                    .font(.system(size: 32))
+                    .foregroundStyle(.secondary)
+                Text(message)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+
                 if model.canUnlock {
-                    Button(action: model.onUnlock) {
-                        Text("Unlock with Biometrics", bundle: .vaultUI)
+                    if showPasswordUnlock {
+                        VStack(spacing: 10) {
+                            SecureField(String(localized: "Master Password", bundle: .vaultUI), text: $model.passwordFallback)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(maxWidth: 280)
+                                .onSubmit { submitPasswordFallback() }
+                            Button(action: submitPasswordFallback) {
+                                Text("Unlock", bundle: .vaultUI).frame(minWidth: 160)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .buttonBorderShape(.capsule)
+                            .disabled(model.passwordFallback.isEmpty)
+                        }
+                    } else {
+                        Button(action: model.onUnlock) {
+                            HStack(spacing: 8) {
+                                Image(systemName: biometry.symbolName)
+                                biometry.unlockTitle
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .buttonBorderShape(.capsule)
+                        .controlSize(.large)
+
+                        Button { showPasswordUnlock = true } label: {
+                            Text("Use Master Password", bundle: .vaultUI)
+                                .font(.subheadline)
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(Color.accentColor)
                     }
-                    .buttonStyle(.borderedProminent)
                 }
             }
+            .padding(24)
         }
     }
 
-    private func candidateRow(_ candidate: CredentialCandidate) -> some View {
-        HStack(spacing: VaultTokens.Spacing.md) {
-            ItemTileBadge(
-                symbolName: candidate.kind == .passkey ? "person.badge.key.fill" : (candidate.kind == .oneTimeCode ? "timer" : "key.fill"),
-                monogram: String(candidate.title.prefix(2)),
-                accentColor: candidate.kind == .passkey ? .blue : (candidate.kind == .oneTimeCode ? .orange : .accentColor),
-                size: 34
-            )
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 5) {
-                    Text(candidate.title).font(VaultTokens.Typography.headline).lineLimit(1)
-                    if candidate.favorite {
-                        Image(systemName: "star.fill").font(.caption2).foregroundStyle(VaultTokens.Colors.pinned)
-                    }
+    private func submitPasswordFallback() {
+        let pw = model.passwordFallback
+        guard !pw.isEmpty else { return }
+        model.passwordFallback = ""
+        model.onUnlockWithPassword(pw)
+    }
+
+    private func candidateRow(_ candidate: CredentialCandidate, isRecentlyUsed: Bool) -> some View {
+        let primaryLine = (candidate.username?.isEmpty == false) ? candidate.username! : candidate.title
+        let secondaryLine: String = {
+            if model.isSearchingAll {
+                if let host = candidate.matchedHost, !host.isEmpty {
+                    return "\(candidate.title) · \(host)"
                 }
-                if let sub = candidate.subtitle ?? candidate.username, !sub.isEmpty {
-                    Text(sub).font(VaultTokens.Typography.caption).foregroundStyle(.secondary).lineLimit(1)
-                }
+                return candidate.title
             }
-            Spacer(minLength: 8)
-            if candidate.reprompt != 0 {
-                Image(systemName: "lock.fill").font(.caption).foregroundStyle(VaultTokens.Colors.expiring)
+            switch candidate.kind {
+            case .passkey:
+                return String(localized: "Passkey", bundle: .vaultUI)
+            case .oneTimeCode:
+                return "\(candidate.title) · " + String(localized: "Verification Code", bundle: .vaultUI)
+            case .password:
+                if candidate.hasTOTP {
+                    return "\(candidate.title) · " + String(localized: "Password & Code", bundle: .vaultUI)
+                }
+                return "\(candidate.title) · " + String(localized: "Password", bundle: .vaultUI)
+            }
+        }()
+
+        return HStack(spacing: 12) {
+            if candidate.kind == .passkey {
+                Image(systemName: "person.badge.key.fill")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: 40, height: 40)
+                    .background(
+                        VaultTokens.Colors.subtleFill,
+                        in: RoundedRectangle(cornerRadius: 40 * VaultTokens.tileCornerFraction, style: .continuous)
+                    )
+            } else {
+                ItemTileBadge(
+                    symbolName: "key.fill",
+                    monogram: candidate.title,
+                    accentColor: ItemTileBadge.deterministicBrandColor(for: candidate.title, fallback: .blue),
+                    size: 40
+                )
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(primaryLine)
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text(secondaryLine)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if isRecentlyUsed {
+                Text("Recently Used", bundle: .vaultUI)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(VaultTokens.Colors.subtleFill, in: Capsule())
+            } else if candidate.reprompt != 0 {
+                Image(systemName: "lock.fill")
+                    .font(.caption)
+                    .foregroundStyle(VaultTokens.Colors.expiring)
             }
         }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .frame(minHeight: 62)
         .contentShape(Rectangle())
     }
 }

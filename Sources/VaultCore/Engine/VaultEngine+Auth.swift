@@ -1,4 +1,5 @@
 import Foundation
+import LocalAuthentication
 import VaultBase
 
 extension VaultEngine {
@@ -167,6 +168,7 @@ extension VaultEngine {
             }
             try await keychain.setCustomHeaders(sanitizedHeaders)
             try await database.saveAccount(stored)
+            _ = try? await database.recordRecentServer(url: environment.baseURL.absoluteString)
 
             try await installUnlockedState(account: stored, userKey: userKey, initialGrant: grant)
             return AccountInfo(from: stored)
@@ -242,12 +244,17 @@ extension VaultEngine {
     @discardableResult
     public func unlockWithBiometrics(
         reason: String = "Unlock your OpenVault vault",
-        fallbackTitle: String? = nil
+        fallbackTitle: String? = nil,
+        context externalContext: BiometricContextBox? = nil
     ) async throws -> AccountInfo {
         guard let account = try await database.loadAccount() else { throw VaultCoreError.noAccount }
         let userKey: SymmetricCryptoKey
         do {
-            userKey = try await keychain.unlockWithBiometrics(reason: reason, fallbackTitle: fallbackTitle)
+            userKey = try await keychain.unlockWithBiometrics(
+                reason: reason,
+                fallbackTitle: fallbackTitle,
+                context: externalContext
+            )
         } catch SecurityBridgeError.biometricInvalidated {
             _ = try? await database.mutateAccount { $0.biometricUnlockEnabled = false }
             throw VaultCoreError.securityBridge(.biometricInvalidated)
@@ -304,6 +311,7 @@ extension VaultEngine {
         unlockedAccount = nil
         cachedItemsByID.removeAll()
         cachedFolders.removeAll()
+        cachedSends.removeAll()
         cachedAutoFillLoginItems = nil
         equivalentMatcher = EquivalentDomainMatcher()
         recentUseCache = [:]

@@ -33,6 +33,7 @@ public actor SSHAgentServer: SSHAgentManaging {
     private let database: VaultDatabase
     private weak var engine: VaultEngine?
     private let authorizeUnlockedOverride: (@Sendable (String) async -> Bool)?
+    private var approvalHandler: SSHApprovalHandler?
 
     private var approvalPolicy: SSHApprovalPolicyPreference
     private var lastErrorMessage: String?
@@ -54,13 +55,19 @@ public actor SSHAgentServer: SSHAgentManaging {
         database: VaultDatabase,
         engine: VaultEngine,
         approvalPolicy: SSHApprovalPolicyPreference = .cache15Minutes,
-        authorizeUnlockedOverride: (@Sendable (String) async -> Bool)? = nil
+        authorizeUnlockedOverride: (@Sendable (String) async -> Bool)? = nil,
+        approvalHandler: SSHApprovalHandler? = nil
     ) {
         self.configuration = configuration
         self.database = database
         self.engine = engine
         self.approvalPolicy = approvalPolicy
         self.authorizeUnlockedOverride = authorizeUnlockedOverride
+        self.approvalHandler = approvalHandler
+    }
+
+    public func setApprovalHandler(_ handler: SSHApprovalHandler?) {
+        self.approvalHandler = handler
     }
 
     // MARK: - SSHAgentManaging
@@ -379,14 +386,36 @@ public actor SSHAgentServer: SSHAgentManaging {
             defer { promptInFlight = false }
 
             let reason = "Sign \(summary.label) for \(peer.displayName) using \"\(matched.itemName)\" (\(fingerprint))"
-            if wasLocked {
+            if let handler = approvalHandler, authorizeUnlockedOverride == nil {
+                let algorithmLabel = Self.shortAlgorithmLabel(for: keyBlob)
+                let request = SSHApprovalRequest(
+                    peer: peer,
+                    keyName: matched.itemName,
+                    keyAlgorithm: algorithmLabel,
+                    fingerprint: fingerprint,
+                    operationSummary: summary.label,
+                    isVaultLocked: wasLocked,
+                    defaultPolicy: approvalPolicy
+                )
+                let decision = await authorizeWithPanelTimeout(handler: handler, request: request)
+                guard decision.approved else {
+                    decision.unlockedUserKey?.erase()
+                    return .failure
+                }
+                if let unlockedKey = decision.unlockedUserKey {
+                    ephemeralUserKey = unlockedKey
+                }
+                if await engine.isUnlocked {
+                    recordCachedApproval(for: approvalKey, policy: decision.ttl)
+                }
+            } else if wasLocked {
                 guard await engine.isBiometricUnlockAvailable() else { return .failure }
                 guard let unwrapped = await authorizeLockedWithTimeout(engine: engine, reason: reason) else { return .failure }
                 ephemeralUserKey = unwrapped
             } else {
                 guard await authorizeUnlockedWithTimeout(reason: reason) else { return .failure }
                 if await engine.isUnlocked {
-                    recordCachedApproval(for: approvalKey)
+                    recordCachedApproval(for: approvalKey, policy: approvalPolicy)
                 }
             }
         }
@@ -428,11 +457,43 @@ public actor SSHAgentServer: SSHAgentManaging {
         return true
     }
 
-    private func recordCachedApproval(for key: ApprovalKey) {
-        switch approvalPolicy {
+    private func recordCachedApproval(for key: ApprovalKey, policy: SSHApprovalPolicyPreference) {
+        switch policy {
         case .askEveryTime: break
         case .cache15Minutes: approvals[key] = ContinuousClock.now + .seconds(15 * 60)
         case .untilVaultLocks: approvals[key] = nil
+        }
+    }
+
+    private func authorizeWithPanelTimeout(
+        handler: @escaping SSHApprovalHandler,
+        request: SSHApprovalRequest
+    ) async -> SSHApprovalDecision {
+        let timeout = configuration.approvalTimeout
+        return await withTaskGroup(of: SSHApprovalDecision.self) { group in
+            group.addTask { await handler(request) }
+            group.addTask {
+                try? await Task.sleep(for: timeout)
+                return SSHApprovalDecision(approved: false)
+            }
+            let first = await group.next() ?? SSHApprovalDecision(approved: false)
+            group.cancelAll()
+            while let trailing = await group.next() {
+                trailing.unlockedUserKey?.erase()
+            }
+            return first
+        }
+    }
+
+    private static func shortAlgorithmLabel(for keyBlob: Data) -> String {
+        var reader = SSHWireReader(data: keyBlob)
+        let type = (try? reader.readString()) ?? ""
+        switch type {
+        case "ssh-ed25519": return "ed25519"
+        case "ecdsa-sha2-nistp256": return "ecdsa-p256"
+        case "ecdsa-sha2-nistp384": return "ecdsa-p384"
+        case "ecdsa-sha2-nistp521": return "ecdsa-p521"
+        default: return type.isEmpty ? "ssh" : type
         }
     }
 

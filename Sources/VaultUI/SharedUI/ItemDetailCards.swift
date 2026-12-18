@@ -14,32 +14,47 @@ enum DetailSecretFieldKind: Hashable {
     case passwordHistory(index: Int)
 }
 
-/// Reusable field entry rendered inside a `ConcentricRectangleCard` with automatic inter-row dividers
-/// (guaranteeing no orphan leading divider when optional fields are absent).
+/// Reusable field entry rendered inside a `DividedDetailCard` with automatic inset inter-row dividers.
 @MainActor
 struct DetailCardRow: Identifiable {
     let id: String
+    let dividerInset: CGFloat
     let content: AnyView
 
-    init<V: View>(id: String, @ViewBuilder content: () -> V) {
+    init<V: View>(id: String, dividerInset: CGFloat = 16, @ViewBuilder content: () -> V) {
         self.id = id
+        self.dividerInset = dividerInset
         self.content = AnyView(content())
     }
 }
 
 struct DividedDetailCard: View {
+    @Environment(\.colorSchemeContrast) private var contrast
     let rows: [DetailCardRow]
 
     var body: some View {
         if !rows.isEmpty {
-            ConcentricRectangleCard {
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(Array(rows.enumerated()), id: \.element.id) { idx, row in
-                        if idx > 0 { Divider() }
-                        row.content
+            let shape = RoundedRectangle(cornerRadius: VaultTokens.detailCardCornerRadius, style: .continuous)
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(rows.enumerated()), id: \.element.id) { idx, row in
+                    if idx > 0 {
+                        Divider().padding(.leading, row.dividerInset)
                     }
+                    row.content
                 }
             }
+            .background(VaultTokens.Colors.cardBackground, in: shape)
+            .overlay {
+                if contrast == .increased {
+                    shape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 1)
+                }
+                #if os(macOS)
+                if contrast != .increased {
+                    shape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5)
+                }
+                #endif
+            }
+            .clipShape(shape)
         }
     }
 }
@@ -52,13 +67,22 @@ struct DetailRowActions {
     let beginHoverReveal: (DetailSecretFieldKind) -> Void
     let endHoverReveal: (DetailSecretFieldKind) -> Void
 
-    func secretRow(label: Text, copyLabel: String, value: String, field: DetailSecretFieldKind) -> some View {
+    func secretRow(
+        label: Text,
+        copyLabel: String,
+        value: String,
+        field: DetailSecretFieldKind,
+        maskedDisplayOverride: String? = nil,
+        disableMacHoverReveal: Bool = false
+    ) -> some View {
         CopyableFieldRow(
             label: label,
             value: value,
             isSecret: true,
             isRevealed: isRevealed(field),
             monospaced: true,
+            maskedDisplayOverride: maskedDisplayOverride,
+            disableMacHoverReveal: disableMacHoverReveal,
             onCopy: { copy(value, copyLabel, true, false) },
             onToggleReveal: { toggleReveal(field) },
             onBeginHoverReveal: { beginHoverReveal(field) },
@@ -92,120 +116,17 @@ struct LoginDetailCards: View {
     @Binding var totpCopied: Bool
     @Binding var totpCopyTrigger: Int
 
-    private var iconTarget: CGFloat {
-        #if os(macOS)
-        28
-        #else
-        VaultTokens.Spacing.minTouchTarget
-        #endif
-    }
-
     var body: some View {
         DividedDetailCard(rows: primaryRows)
 
-        if !login.uris.isEmpty {
-            ConcentricRectangleCard {
-                VStack(alignment: .leading, spacing: VaultTokens.Spacing.sm) {
-                    Text("Websites", bundle: .module).font(VaultTokens.Typography.caption).foregroundStyle(.secondary)
-                    ForEach(Array(login.uris.enumerated()), id: \.offset) { idx, entry in
-                        if idx > 0 { Divider() }
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(entry.uri).font(VaultTokens.Typography.body).lineLimit(1)
-                                if let match = entry.match {
-                                    match.labelText.font(VaultTokens.Typography.caption).foregroundStyle(.secondary)
-                                }
-                            }
-                            Spacer()
-                            if let url = Self.normalizedURL(from: entry.uri) {
-                                Button { openURL(url) } label: {
-                                    Image(systemName: "arrow.up.right.square")
-                                        .frame(minWidth: iconTarget, minHeight: iconTarget)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.borderless)
-                                .foregroundStyle(.secondary)
-                                .accessibilityLabel(Text("Open website", bundle: .module))
-                                #if os(macOS)
-                                .help(Text("Open website", bundle: .module))
-                                #endif
-                            }
-                            Button {
-                                actions.copy(entry.uri, String(localized: "Website", bundle: .module), false, true)
-                            } label: {
-                                Image(systemName: "doc.on.doc")
-                                    .frame(minWidth: iconTarget, minHeight: iconTarget)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.borderless)
-                            .foregroundStyle(.secondary)
-                            .accessibilityLabel(Text("Copy website", bundle: .module))
-                            #if os(macOS)
-                            .help(Text("Copy website", bundle: .module))
-                            #endif
-                        }
-                    }
-                }
-            }
+        #if !os(macOS)
+        if !iosLinksAndPasskeyRows.isEmpty {
+            DividedDetailCard(rows: iosLinksAndPasskeyRows)
         }
-
-        if !login.passkeys.isEmpty {
-            ConcentricRectangleCard {
-                VStack(alignment: .leading, spacing: VaultTokens.Spacing.sm) {
-                    Text("Passkeys", bundle: .module).font(VaultTokens.Typography.caption).foregroundStyle(.secondary)
-                    ForEach(Array(login.passkeys.enumerated()), id: \.offset) { idx, pk in
-                        if idx > 0 { Divider() }
-                        HStack {
-                            Image(systemName: "person.badge.key.fill").foregroundStyle(Color.accentColor).accessibilityHidden(true)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(pk.rpName ?? pk.rpID ?? "Passkey").font(VaultTokens.Typography.headline)
-                                if let user = pk.userName, !user.isEmpty {
-                                    Text(user).font(VaultTokens.Typography.caption).foregroundStyle(.secondary)
-                                }
-                                if let created = pk.creationDate {
-                                    Text("Created \(created, format: .dateTime.year().month().day().hour().minute())", bundle: .module)
-                                        .font(VaultTokens.Typography.caption).foregroundStyle(.secondary)
-                                }
-                            }
-                            Spacer()
-                            if cipher.deletedDate == nil {
-                                Button(role: .destructive) { passkeyPendingDeletion = pk } label: {
-                                    Image(systemName: "trash")
-                                        .frame(minWidth: iconTarget, minHeight: iconTarget)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.borderless)
-                                .accessibilityLabel(Text("Remove Passkey", bundle: .module))
-                                #if os(macOS)
-                                .help(Text("Remove Passkey", bundle: .module))
-                                #endif
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        #endif
 
         if !cipher.passwordHistory.isEmpty {
-            ConcentricRectangleCard {
-                DisclosureGroup(isExpanded: $showPasswordHistory) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(Array(cipher.passwordHistory.enumerated()), id: \.offset) { idx, entry in
-                            Divider()
-                            actions.secretRow(
-                                label: Text(entry.lastUsedDate, format: .dateTime.year().month().day()),
-                                copyLabel: String(localized: "Password", bundle: .module),
-                                value: entry.password,
-                                field: .passwordHistory(index: idx)
-                            )
-                        }
-                    }
-                    .padding(.top, 6)
-                } label: {
-                    Text("Password History (\(cipher.passwordHistory.count))", bundle: .module)
-                        .font(VaultTokens.Typography.subheadline.weight(.medium))
-                }
-            }
+            passwordHistoryCard
         }
     }
 
@@ -230,67 +151,305 @@ struct LoginDetailCards: View {
                 )
             })
         }
-        if let totp = currentTOTP {
-            rows.append(DetailCardRow(id: "totp") {
-                totpRow(snapshot: totp)
+        if let totp = currentTOTP, totp.code != nil {
+            rows.append(DetailCardRow(id: "totp") { totpRow(snapshot: totp) })
+        }
+
+        #if os(macOS)
+        // On macOS, Passkeys and Websites sit inside the SAME primary card (`Mac-Vault.dc.html:52-82`).
+        for (idx, pk) in login.passkeys.enumerated() {
+            rows.append(DetailCardRow(id: "pk-\(idx)") {
+                HStack(spacing: 12) {
+                    Text("Passkey", bundle: .module)
+                        .font(VaultTokens.Typography.macBody)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 88, alignment: .leading)
+                    Text(Self.passkeyCreatedLabel(pk.creationDate))
+                        .font(.system(size: 14))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 16)
+                .frame(minHeight: 44)
+                .contextMenu {
+                    Button(role: .destructive) { passkeyPendingDeletion = pk } label: {
+                        Label { Text("Remove Passkey", bundle: .module) } icon: { Image(systemName: "trash") }
+                    }
+                }
+            })
+        }
+        for (idx, entry) in login.uris.enumerated() {
+            let host = Self.displayHost(from: entry.uri)
+            rows.append(DetailCardRow(id: "uri-\(idx)") {
+                HStack(spacing: 12) {
+                    Text("Website", bundle: .module)
+                        .font(VaultTokens.Typography.macBody)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 88, alignment: .leading)
+                    if let url = Self.normalizedURL(from: entry.uri) {
+                        Link(destination: url) {
+                            HStack(spacing: 4) {
+                                Text(host)
+                                    .font(VaultTokens.Typography.macBody)
+                                    .lineLimit(1)
+                                Image(systemName: "arrow.up.right")
+                                    .font(.system(size: 10, weight: .semibold))
+                            }
+                        }
+                    } else {
+                        Text(host)
+                            .font(VaultTokens.Typography.macBody)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 16)
+                .frame(minHeight: 44)
+                .contextMenu {
+                    Button {
+                        actions.copy(entry.uri, String(localized: "Website", bundle: .module), false, true)
+                    } label: {
+                        Label { Text("Copy Website", bundle: .module) } icon: { Image(systemName: "doc.on.doc") }
+                    }
+                }
+            })
+        }
+        #endif
+
+        return rows
+    }
+
+    #if !os(macOS)
+    /// On iPhone & iPad, Websites and Passkeys share ONE grouped card (`iPhone-Item.dc.html:69-79`, `iPad-Vault.dc.html:145-160`).
+    private var iosLinksAndPasskeyRows: [DetailCardRow] {
+        var rows: [DetailCardRow] = []
+        for (idx, entry) in login.uris.enumerated() {
+            let host = Self.displayHost(from: entry.uri)
+            rows.append(DetailCardRow(id: "uri-\(idx)", dividerInset: 58) {
+                Button {
+                    if let url = Self.normalizedURL(from: entry.uri) {
+                        openURL(url)
+                    } else {
+                        actions.copy(entry.uri, String(localized: "Website", bundle: .module), false, true)
+                    }
+                } label: {
+                    HStack(spacing: 12) {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(VaultTokens.Colors.subtleFill)
+                            .frame(width: 30, height: 30)
+                            .overlay {
+                                Image(systemName: "globe")
+                                    .font(.system(size: 15, weight: .medium))
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Website", bundle: .module)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                            Text(host)
+                                .font(.body)
+                                .foregroundStyle(Color.accentColor)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                        Spacer(minLength: 0)
+                        Image(systemName: "arrow.up.right.square")
+                            .font(.subheadline)
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .frame(minHeight: 60)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .contextMenu {
+                    Button {
+                        actions.copy(entry.uri, String(localized: "Website", bundle: .module), false, true)
+                    } label: {
+                        Label { Text("Copy Website", bundle: .module) } icon: { Image(systemName: "doc.on.doc") }
+                    }
+                }
+            })
+        }
+
+        for (idx, pk) in login.passkeys.enumerated() {
+            rows.append(DetailCardRow(id: "pk-\(idx)", dividerInset: 58) {
+                HStack(spacing: 12) {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(VaultTokens.Colors.subtleFill)
+                        .frame(width: 30, height: 30)
+                        .overlay {
+                            Image(systemName: "person.badge.key.fill")
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Passkey", bundle: .module)
+                            .font(.body)
+                            .foregroundStyle(.primary)
+                        Text(Self.passkeyCreatedLabel(pk.creationDate))
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .frame(minHeight: 60)
+                .contextMenu {
+                    Button(role: .destructive) { passkeyPendingDeletion = pk } label: {
+                        Label { Text("Remove Passkey", bundle: .module) } icon: { Image(systemName: "trash") }
+                    }
+                }
             })
         }
         return rows
     }
+    #endif
+
+    private var passwordHistoryCard: some View {
+        ConcentricRectangleCard(cornerRadius: VaultTokens.detailCardCornerRadius, padding: 14) {
+            DisclosureGroup(isExpanded: $showPasswordHistory) {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(cipher.passwordHistory.enumerated()), id: \.offset) { idx, entry in
+                        if idx > 0 { Divider().padding(.leading, 16) }
+                        actions.secretRow(
+                            label: Text(entry.lastUsedDate, format: .dateTime.year().month().day()),
+                            copyLabel: String(localized: "Previous Password", bundle: .module),
+                            value: entry.password,
+                            field: .passwordHistory(index: idx)
+                        )
+                    }
+                }
+                .padding(.top, 6)
+            } label: {
+                Text("Password History (\(cipher.passwordHistory.count))", bundle: .module)
+                    #if os(macOS)
+                    .font(VaultTokens.Typography.macBody)
+                    #else
+                    .font(.subheadline)
+                    #endif
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
 
     private func totpRow(snapshot: TOTPCodeSnapshot) -> some View {
-        let shape = ConcentricRectangle(corners: .concentric(minimum: .fixed(VaultTokens.compactRadius)), isUniform: true)
-        return TimelineView(.periodic(from: .now, by: reduceMotion ? 1.0 : 0.5)) { ctx in
+        TimelineView(.periodic(from: .now, by: reduceMotion ? 1.0 : 0.5)) { ctx in
             let period = Double(max(1, snapshot.period))
             let elapsed = ctx.date.timeIntervalSince1970.truncatingRemainder(dividingBy: period)
             let remaining = max(0, period - (elapsed < 0 ? elapsed + period : elapsed))
+            let wholeSeconds = max(0, Int(ceil(remaining)))
+
             Button {
                 guard let code = snapshot.code else { return }
                 actions.copy(code, String(localized: "Verification Code", bundle: .module), true, false)
                 totpCopyTrigger &+= 1
                 totpCopied = true
             } label: {
-                HStack {
+                #if os(macOS)
+                HStack(spacing: 12) {
+                    Text("Verification Code", bundle: .module)
+                        .font(VaultTokens.Typography.macBody)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 88, alignment: .leading)
+
+                    TOTPLiveCodeDisplay(
+                        code: snapshot.code ?? "------",
+                        remainingSeconds: remaining,
+                        period: period,
+                        font: .system(size: 18, weight: .semibold, design: .monospaced),
+                        showsRing: false
+                    )
+
+                    Spacer(minLength: 0)
+
+                    if totpCopied {
+                        InlineCopyBadge(isPresented: $totpCopied, trigger: totpCopyTrigger)
+                    } else if isHoveringTOTP {
+                        HStack(spacing: 4) {
+                            Image(systemName: "doc.on.doc").font(.system(size: 11))
+                            Text("Copy", bundle: .module).font(.system(size: 12))
+                        }
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                    }
+                }
+                .padding(.horizontal, 16)
+                .frame(minHeight: 46)
+                .overlay(alignment: .bottom) {
+                    OTPProgressBar(secondsRemaining: remaining, period: period)
+                }
+                .background(isHoveringTOTP ? Color.primary.opacity(0.045) : Color.clear)
+                .contentShape(Rectangle())
+                #else
+                HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Verification Code", bundle: .module)
-                            .font(VaultTokens.Typography.caption)
+                            .font(.footnote)
                             .foregroundStyle(.secondary)
                         TOTPLiveCodeDisplay(
                             code: snapshot.code ?? "------",
                             remainingSeconds: remaining,
                             period: period,
+                            font: .system(size: 26, weight: .semibold, design: .monospaced),
                             showsRing: false
                         )
                     }
-                    Spacer()
+                    Spacer(minLength: 0)
                     InlineCopyBadge(isPresented: $totpCopied, trigger: totpCopyTrigger)
-                    OTPRingCountdown(secondsRemaining: remaining, period: period, size: 30)
                 }
-                .padding(.vertical, 6)
-                .padding(.horizontal, 8)
-                .background(isHoveringTOTP ? VaultTokens.Colors.subtleFill : Color.clear, in: shape)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .frame(minHeight: 76)
+                .overlay(alignment: .bottom) {
+                    OTPProgressBar(secondsRemaining: remaining, period: period)
+                }
                 .contentShape(Rectangle())
+                #endif
             }
             .buttonStyle(.plain)
-            .accessibilityHint(Text("Copies to clipboard", bundle: .module))
+            .accessibilityLabel(
+                Text("Copy verification code \(snapshot.code ?? ""), \(wholeSeconds) seconds remaining", bundle: .module)
+            )
             #if os(macOS)
             .onHover { hovering in
-                withAnimation(VaultMotion.snappy(reduceMotion: reduceMotion)) {
-                    isHoveringTOTP = hovering
-                }
+                withAnimation(.easeInOut(duration: 0.12)) { isHoveringTOTP = hovering }
             }
             #endif
             .sensoryFeedback(.impact(weight: .light), trigger: totpCopyTrigger)
         }
     }
 
-    private static func normalizedURL(from raw: String) -> URL? {
+    static func displayHost(from raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return raw }
+        return trimmed
+            .replacingOccurrences(of: "https://", with: "")
+            .replacingOccurrences(of: "http://", with: "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    }
+
+    static func normalizedURL(from raw: String) -> URL? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !trimmed.hasPrefix("//") else { return nil }
         let candidate = (URL(string: trimmed)?.scheme != nil) ? URL(string: trimmed) : URL(string: "https://\(trimmed)")
         guard let url = candidate, let scheme = url.scheme?.lowercased(),
               (scheme == "http" || scheme == "https"), let host = url.host, !host.isEmpty else { return nil }
         return url
+    }
+
+    static func passkeyCreatedLabel(_ date: Date?) -> String {
+        guard let date else { return String(localized: "Passkey", bundle: .module) }
+        let cal = Calendar.current
+        let comps = cal.dateComponents([.year, .month, .day, .hour, .minute], from: date)
+        let formatted = String(
+            format: "%d/%d/%d %02d:%02d",
+            comps.year ?? 2026, comps.month ?? 1, comps.day ?? 1, comps.hour ?? 0, comps.minute ?? 0
+        )
+        return String(localized: "Created \(formatted)", bundle: .module)
     }
 }
 
@@ -309,14 +468,17 @@ struct CardDetailCard: View {
                 actions.plainRow(label: Text("Cardholder Name", bundle: .module), copyLabel: String(localized: "Cardholder Name", bundle: .module), value: holder)
             })
         }
-        if let brand = card.brand, !brand.isEmpty {
-            list.append(DetailCardRow(id: "brand") {
-                actions.plainRow(label: Text("Brand", bundle: .module), copyLabel: String(localized: "Brand", bundle: .module), value: brand)
-            })
-        }
         if let number = card.number, !number.isEmpty {
+            let digits = number.filter(\.isNumber)
+            let tail = digits.count >= 4 ? "•••• •••• •••• \(digits.suffix(4))" : nil
             list.append(DetailCardRow(id: "number") {
-                actions.secretRow(label: Text("Number", bundle: .module), copyLabel: String(localized: "Number", bundle: .module), value: number, field: .cardNumber)
+                actions.secretRow(
+                    label: Text("Number", bundle: .module),
+                    copyLabel: String(localized: "Number", bundle: .module),
+                    value: number,
+                    field: .cardNumber,
+                    maskedDisplayOverride: tail
+                )
             })
         }
         let exp = [card.expMonth, card.expYear].compactMap { $0?.isEmpty == false ? $0 : nil }.joined(separator: " / ")
@@ -327,7 +489,18 @@ struct CardDetailCard: View {
         }
         if let code = card.code, !code.isEmpty {
             list.append(DetailCardRow(id: "code") {
-                actions.secretRow(label: Text("Security Code", bundle: .module), copyLabel: String(localized: "Security Code", bundle: .module), value: code, field: .cardCode)
+                actions.secretRow(
+                    label: Text("Security Code", bundle: .module),
+                    copyLabel: String(localized: "Security Code", bundle: .module),
+                    value: code,
+                    field: .cardCode,
+                    maskedDisplayOverride: String(repeating: "•", count: max(3, min(4, code.count)))
+                )
+            })
+        }
+        if let brand = card.brand, !brand.isEmpty {
+            list.append(DetailCardRow(id: "brand") {
+                actions.plainRow(label: Text("Brand", bundle: .module), copyLabel: String(localized: "Brand", bundle: .module), value: brand)
             })
         }
         return list
@@ -345,7 +518,7 @@ struct IdentityDetailCard: View {
     private var rows: [DetailCardRow] {
         let fullName = [identity.title, identity.firstName, identity.middleName, identity.lastName]
             .compactMap { $0?.isEmpty == false ? $0 : nil }.joined(separator: " ")
-        let address = [identity.address1, identity.address2, identity.address3, identity.city, identity.state, identity.postalCode, identity.country]
+        let address = [identity.address1, identity.address2, identity.address3, identity.city, identity.state, identity.postalCode]
             .compactMap { $0?.isEmpty == false ? $0 : nil }.joined(separator: ", ")
 
         let plainSpecs: [(String, String, String?)] = [
@@ -355,6 +528,7 @@ struct IdentityDetailCard: View {
             ("email", "Email", identity.email),
             ("phone", "Phone", identity.phone),
             ("address", "Address", address.isEmpty ? nil : address),
+            ("country", "Country", identity.country),
         ]
 
         var list: [DetailCardRow] = []
@@ -370,18 +544,21 @@ struct IdentityDetailCard: View {
             }
         }
         if let ssn = identity.ssn, !ssn.isEmpty {
+            let masked = ssn.count > 2 ? String(repeating: "•", count: max(4, ssn.count - 2)) + ssn.suffix(2) : nil
             list.append(DetailCardRow(id: "ssn") {
-                actions.secretRow(label: Text("SSN", bundle: .module), copyLabel: String(localized: "SSN", bundle: .module), value: ssn, field: .identitySSN)
+                actions.secretRow(label: Text("SSN", bundle: .module), copyLabel: String(localized: "SSN", bundle: .module), value: ssn, field: .identitySSN, maskedDisplayOverride: masked)
             })
         }
         if let passport = identity.passportNumber, !passport.isEmpty {
+            let masked = passport.count > 2 ? String(repeating: "•", count: max(4, passport.count - 2)) + passport.suffix(2) : nil
             list.append(DetailCardRow(id: "passport") {
-                actions.secretRow(label: Text("Passport Number", bundle: .module), copyLabel: String(localized: "Passport Number", bundle: .module), value: passport, field: .identityPassportNumber)
+                actions.secretRow(label: Text("Passport Number", bundle: .module), copyLabel: String(localized: "Passport Number", bundle: .module), value: passport, field: .identityPassportNumber, maskedDisplayOverride: masked)
             })
         }
         if let license = identity.licenseNumber, !license.isEmpty {
+            let masked = license.count > 2 ? String(repeating: "•", count: max(4, license.count - 2)) + license.suffix(2) : nil
             list.append(DetailCardRow(id: "license") {
-                actions.secretRow(label: Text("License Number", bundle: .module), copyLabel: String(localized: "License Number", bundle: .module), value: license, field: .identityLicenseNumber)
+                actions.secretRow(label: Text("License Number", bundle: .module), copyLabel: String(localized: "License Number", bundle: .module), value: license, field: .identityLicenseNumber, maskedDisplayOverride: masked)
             })
         }
         return list
@@ -398,19 +575,35 @@ struct SSHKeyDetailCard: View {
 
     private var rows: [DetailCardRow] {
         var list: [DetailCardRow] = []
-        if let fp = ssh.keyFingerprint, !fp.isEmpty {
-            list.append(DetailCardRow(id: "fp") {
-                actions.plainRow(label: Text("Fingerprint", bundle: .module), copyLabel: String(localized: "Fingerprint", bundle: .module), value: fp, monospaced: true)
-            })
-        }
         if let pub = ssh.publicKey, !pub.isEmpty {
             list.append(DetailCardRow(id: "pub") {
                 actions.plainRow(label: Text("Public Key", bundle: .module), copyLabel: String(localized: "Public Key", bundle: .module), value: pub, monospaced: true)
             })
         }
+        if let fp = ssh.keyFingerprint, !fp.isEmpty {
+            list.append(DetailCardRow(id: "fp") {
+                actions.plainRow(label: Text("Fingerprint", bundle: .module), copyLabel: String(localized: "Fingerprint", bundle: .module), value: fp, monospaced: true)
+            })
+        }
         if let priv = ssh.privateKey, !priv.isEmpty {
             list.append(DetailCardRow(id: "priv") {
-                actions.secretRow(label: Text("Private Key", bundle: .module), copyLabel: String(localized: "Private Key", bundle: .module), value: priv, field: .sshPrivateKey)
+                #if os(macOS)
+                actions.secretRow(
+                    label: Text("Private Key", bundle: .module),
+                    copyLabel: String(localized: "Private Key", bundle: .module),
+                    value: priv,
+                    field: .sshPrivateKey,
+                    maskedDisplayOverride: String(localized: "Hidden; decrypted only when copied", bundle: .module),
+                    disableMacHoverReveal: true
+                )
+                #else
+                actions.secretRow(
+                    label: Text("Private Key", bundle: .module),
+                    copyLabel: String(localized: "Private Key", bundle: .module),
+                    value: priv,
+                    field: .sshPrivateKey
+                )
+                #endif
             })
         }
         return list

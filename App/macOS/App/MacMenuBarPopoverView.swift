@@ -4,7 +4,7 @@ import VaultBase
 import VaultCore
 import VaultUI
 
-// MARK: - Menu Bar Extra Popover
+// MARK: - Menu Bar Extra Popover (`Mac-MenuBar.dc.html` + `CHANGES-2026-12-18.md §5`)
 
 struct MacMenuBarPopoverView: View {
     @Environment(\.openWindow) private var openWindow
@@ -26,14 +26,6 @@ struct MacMenuBarPopoverView: View {
     @State private var isUnlockingWithBiometrics = false
     @State private var unlockError: String?
 
-    private var statusPillTitle: LocalizedStringKey {
-        switch store.phase {
-        case .unlocked: "Unlocked"
-        case .locked: "Locked"
-        case .signedOut: "Signed Out"
-        }
-    }
-
     private var displayedQuickItems: [VaultItemIndex] {
         let trimmed = quickQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
@@ -44,16 +36,15 @@ struct MacMenuBarPopoverView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            // CHANGES-2026-12-18.md §5: No redundant `● Unlocked` pill in header when unlocked.
             HStack(spacing: VaultTokens.Spacing.sm) {
                 OpenVaultAppIconTile(size: 24)
-                Text("OpenVault", bundle: .vaultUI).font(VaultTokens.Typography.subheadline.weight(.bold))
+                Text("OpenVault", bundle: .vaultUI)
+                    .font(.system(size: 13, weight: .bold))
                 Spacer()
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(store.isUnlocked ? VaultTokens.Colors.strong : Color.secondary)
-                        .frame(width: 6, height: 6)
-                    Text(statusPillTitle, bundle: .vaultUI)
-                        .font(VaultTokens.Typography.caption.weight(.semibold))
+                if !store.isUnlocked {
+                    Text(store.phase == .signedOut ? "Signed Out" : "Locked", bundle: .vaultUI)
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.secondary)
                 }
             }
@@ -158,18 +149,21 @@ struct MacMenuBarPopoverView: View {
             onSubmit: copyActiveRowPrimarySecret
         )
         .fixedSize(horizontal: false, vertical: true)
-        .padding(.horizontal, VaultTokens.Spacing.md)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 4)
+        .background(VaultTokens.Colors.subtleFill, in: Capsule())
+        .padding(.horizontal, 14)
         .onChange(of: quickQuery) { _, _ in
             selectedRowID = nil
         }
 
         let isSearching = !quickQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         Text(isSearching ? "Results" : "Recent", bundle: .vaultUI)
-            .font(VaultTokens.Typography.caption.weight(.semibold))
+            .font(.system(size: 11, weight: .semibold))
             .foregroundStyle(.secondary)
-            .padding(.horizontal, VaultTokens.Spacing.lg)
-            .padding(.top, VaultTokens.Spacing.md)
-            .padding(.bottom, VaultTokens.Spacing.xs)
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
+            .padding(.bottom, 4)
             .accessibilityAddTraits(.isHeader)
 
         ScrollView {
@@ -177,25 +171,25 @@ struct MacMenuBarPopoverView: View {
                 let items = displayedQuickItems
                 if items.isEmpty {
                     Text(isSearching ? "No matching items" : "No recent items", bundle: .vaultUI)
-                        .font(VaultTokens.Typography.subheadline)
+                        .font(.system(size: 13))
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, VaultTokens.Spacing.xl)
+                        .padding(.vertical, 24)
                 } else {
                     ForEach(items) { quickItemRow(item: $0) }
                 }
             }
-            .padding(.horizontal, VaultTokens.Spacing.sm)
+            .padding(.horizontal, 8)
         }
         .frame(height: 338)
         .scrollEdgeEffectStyle(.soft, for: .vertical)
 
-        Divider().padding(.top, VaultTokens.Spacing.xs)
+        Divider().padding(.top, 4)
 
         VStack(spacing: 1) {
             menuFooterButton(
                 title: copiedKey == "gen" ? "Copied New Password" : "Generate & Copy Password",
-                systemImage: "wand.and.stars",
+                systemImage: "sparkles",
                 shortcutHint: "⌥⌘G"
             ) {
                 if appState.generateAndCopyPassword(showToast: false) {
@@ -211,14 +205,14 @@ struct MacMenuBarPopoverView: View {
             menuFooterButton(
                 title: "Lock Vault",
                 systemImage: "lock.fill",
-                shortcutHint: appState.globalHotKeyManager.isRegistered ? "⇧⌘L" : nil
+                shortcutHint: "⇧⌘L"
             ) {
                 Task { await store.lock() }
             }
             .keyboardShortcut("l", modifiers: [.shift, .command])
         }
-        .padding(.horizontal, VaultTokens.Spacing.sm)
-        .padding(.vertical, VaultTokens.Spacing.xs)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
     }
 
     private func menuFooterButton(
@@ -228,23 +222,26 @@ struct MacMenuBarPopoverView: View {
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            HStack(spacing: VaultTokens.Spacing.sm) {
+            HStack(spacing: 8) {
                 Image(systemName: systemImage)
-                    .font(VaultTokens.Typography.footnote)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Color.accentColor)
                     .frame(width: 16)
                     .accessibilityHidden(true)
-                Text(title, bundle: .vaultUI).font(VaultTokens.Typography.subheadline)
+                Text(title, bundle: .vaultUI)
+                    .font(.system(size: 13))
+                    .foregroundStyle(.primary)
                 Spacer()
                 if let shortcutHint {
                     Text(shortcutHint)
-                        .font(VaultTokens.Typography.caption)
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .environment(\.layoutDirection, .leftToRight)
                         .accessibilityHidden(true)
                 }
             }
-            .padding(.horizontal, VaultTokens.Spacing.sm)
-            .frame(minHeight: 28)
+            .padding(.horizontal, 8)
+            .frame(minHeight: 30)
             .contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
@@ -259,22 +256,26 @@ struct MacMenuBarPopoverView: View {
         let isActive = resolvedActiveRowID(in: displayedQuickItems) == item.id
         let username = (item.type == .login) ? item.subtitle.flatMap { $0.isEmpty ? nil : $0 } : nil
 
-        return HStack(spacing: VaultTokens.Spacing.sm) {
+        return HStack(spacing: 6) {
             Button { selectedRowID = item.id } label: {
                 HStack(spacing: 10) {
-                    ItemTileBadge(
-                        symbolName: item.type.symbolName,
-                        monogram: item.name,
-                        accentColor: item.type.accentColor,
-                        size: 28
-                    )
+                    item.tileBadge(size: 28, showWebsiteIcons: store.policy.showWebsiteIcons)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(item.name).font(VaultTokens.Typography.subheadline.weight(.semibold)).lineLimit(1)
+                        Text(item.name)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
                         if item.type == .secureNote {
-                            Text("Secure Note", bundle: .vaultUI).font(VaultTokens.Typography.footnote).foregroundStyle(.secondary).lineLimit(1)
+                            Text("Secure Note", bundle: .vaultUI)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
                         } else if store.policy.showUsernamesInList,
                                   let subtitle = item.subtitle, !subtitle.isEmpty {
-                            Text(subtitle).font(VaultTokens.Typography.footnote).foregroundStyle(.secondary).lineLimit(1)
+                            Text(subtitle)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
                         }
                     }
                     Spacer(minLength: 4)
@@ -310,7 +311,6 @@ struct MacMenuBarPopoverView: View {
                     ) { copyQuickPassword(item: item) }
                 }
 
-                // Security invariant: never hover-reveal live TOTP for reprompt-protected items.
                 if item.hasValidTOTP && isPopoverVisible {
                     if item.reprompt != 0 {
                         quickActionButton(symbol: "lock.fill", help: "Copy Verification Code") {
@@ -322,11 +322,11 @@ struct MacMenuBarPopoverView: View {
                 }
             }
         }
-        .padding(.horizontal, VaultTokens.Spacing.sm)
-        .frame(minHeight: 44)
+        .padding(.horizontal, 8)
+        .frame(minHeight: 46)
         .background(
             isActive ? VaultTokens.Colors.subtleFill : Color.clear,
-            in: ConcentricRectangle(corners: .concentric(minimum: .fixed(VaultTokens.compactRadius)))
+            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
         )
         .onHover { if $0 { selectedRowID = item.id } }
     }
@@ -334,11 +334,12 @@ struct MacMenuBarPopoverView: View {
     private func quickActionButton(symbol: String, help: LocalizedStringKey, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(VaultTokens.Typography.footnote.weight(.medium))
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(symbol == "checkmark" ? VaultTokens.Colors.strong : .primary)
+                .frame(width: 30, height: 30)
+                .background(VaultTokens.Colors.cardBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
-        .buttonStyle(.bordered)
-        .buttonBorderShape(.circle)
-        .controlSize(.small)
+        .buttonStyle(.plain)
         .help(Text(help, bundle: .vaultUI))
         .accessibilityLabel(Text(help, bundle: .vaultUI))
     }
@@ -353,7 +354,8 @@ struct MacMenuBarPopoverView: View {
             Button { copyQuickTOTP(item: item) } label: {
                 Group {
                     if isCopied {
-                        Text("Copied", bundle: .vaultUI)
+                        Image(systemName: "checkmark")
+                            .foregroundStyle(VaultTokens.Colors.strong)
                     } else if let formattedCode {
                         Text(formattedCode)
                             .environment(\.layoutDirection, .leftToRight)
@@ -362,13 +364,12 @@ struct MacMenuBarPopoverView: View {
                         Text("Code", bundle: .vaultUI)
                     }
                 }
-                .font(.system(.footnote, design: isCopied ? .default : .monospaced).weight(.semibold))
+                .font(.system(size: 12, weight: .semibold, design: isCopied ? .default : .monospaced))
                 .monospacedDigit()
-                .frame(minWidth: 48)
+                .frame(width: 68, height: 30)
+                .background(VaultTokens.Colors.cardBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
-            .buttonStyle(.bordered)
-            .buttonBorderShape(.capsule)
-            .controlSize(.small)
+            .buttonStyle(.plain)
             .help(Text("Copy Verification Code", bundle: .vaultUI))
             .accessibilityLabel(Text("Copy Verification Code", bundle: .vaultUI))
             .accessibilityValue(formattedCode.map(Text.init) ?? Text("Code", bundle: .vaultUI))
@@ -488,9 +489,12 @@ private struct MenuBarVaultSearchField: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSSearchField {
         let field = SearchField()
-        let prompt = String(localized: "Search vault", bundle: .vaultUI)
+        let prompt = String(localized: "Search Vault", bundle: .vaultUI)
         field.placeholderString = prompt
         field.setAccessibilityLabel(prompt)
+        field.isBordered = false
+        field.drawsBackground = false
+        field.focusRingType = .none
         field.sendsSearchStringImmediately = true
         field.target = context.coordinator
         field.action = #selector(Coordinator.queryChanged(_:))

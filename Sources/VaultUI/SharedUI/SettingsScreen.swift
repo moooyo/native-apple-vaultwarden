@@ -2,308 +2,1002 @@ import SwiftUI
 import VaultBase
 import VaultCore
 
-/// Unified cross-platform Store-First Settings screen backed directly by `VaultStore`.
+/// Cross-platform settings screen aligned with:
+/// - `iPhone-Settings` (grouped tab page with inline sync, Manage Folders, Import & Export)
+/// - `iPad-Settings` (`CHANGES §7`: 2-column 7-category split, Account card hostname only)
+/// - `Mac-Settings` (native 6-tab `Settings` `TabView`: General / Account / Security / Sync / SSH / AutoFill)
 public struct SettingsScreen: View {
-    @Bindable private var store: VaultStore
-    private let onLockVault: (() -> Void)?
+    @Environment(\.openURL) private var openURL
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    #if !os(macOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
 
-    @State private var showSignOutConfirmation = false
-    @State private var showHomelabNetworkSheet = false
-    @State private var copiedSocketPath = false
-    @State private var copySocketTask: Task<Void, Never>?
-    @State private var isUpdatingBiometrics = false
-    @State private var isUpdatingSSH = false
+    private let store: VaultStore
+    private let onLock: (() -> Void)?
+    private let onSignOut: (() -> Void)?
 
-    public init(store: VaultStore, onLockVault: (() -> Void)? = nil) {
+    @State private var showSignOutAlert = false
+    @State private var isPresentingHomelabSheet = false
+    @State private var selectedPadCategory: PadSettingsCategory = .account
+
+    public enum PadSettingsCategory: String, CaseIterable, Identifiable {
+        case account, security, autofill, appearance, folders, importExport, about
+        public var id: String { rawValue }
+
+        var titleKey: LocalizedStringKey {
+            switch self {
+            case .account: "Account"
+            case .security: "Security"
+            case .autofill: "AutoFill"
+            case .appearance: "Appearance"
+            case .folders: "Folders"
+            case .importExport: "Import & Export"
+            case .about: "About"
+            }
+        }
+
+        var icon: String {
+            switch self {
+            case .account: "person.fill"
+            case .security: "lock.fill"
+            case .autofill: "key.fill"
+            case .appearance: "paintbrush.fill"
+            case .folders: "folder.fill"
+            case .importExport: "arrow.up.arrow.down"
+            case .about: "info.circle.fill"
+            }
+        }
+
+        var color: Color {
+            switch self {
+            case .account: .blue
+            case .security: .green
+            case .autofill: .indigo
+            case .appearance: .orange
+            case .folders: .cyan
+            case .importExport: .gray
+            case .about: .teal
+            }
+        }
+    }
+
+    public init(
+        store: VaultStore,
+        onLock: (() -> Void)? = nil,
+        onSignOut: (() -> Void)? = nil
+    ) {
         self.store = store
-        self.onLockVault = onLockVault
+        self.onLock = onLock
+        self.onSignOut = onSignOut
+    }
+
+    private var appVersionDisplay: String {
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+        return "\(short) (\(build))"
+    }
+
+    private var signOutConsequenceMessage: String {
+        #if os(macOS)
+        String(localized: "The cached vault on this Mac will be removed. Any unsynced changes will be lost.", bundle: .module)
+        #else
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            return String(localized: "The cached vault on this iPad will be removed. Any unsynced changes will be lost.", bundle: .module)
+        }
+        return String(localized: "The cached vault on this iPhone will be removed. Any unsynced changes will be lost.", bundle: .module)
+        #endif
+    }
+
+    private var biometricToggleBinding: Binding<Bool> {
+        Binding(
+            get: { store.activeAccount?.biometricUnlockEnabled ?? false },
+            set: { newValue in Task { await store.setBiometricUnlock(newValue) } }
+        )
     }
 
     public var body: some View {
-        Form {
-            if let account = store.activeAccount {
-                accountSection(account)
-            }
-            securitySection
-            autoFillSection
+        Group {
             #if os(macOS)
-            sshAgentSection
-            #endif
-            displaySection
-            if store.isUnlocked {
-                foldersSection
-                sessionSection
+            macSettingsTabView
+            #else
+            if horizontalSizeClass == .regular {
+                padSettingsSplit
+            } else {
+                phoneSettingsBody
             }
+            #endif
         }
-        .formStyle(.grouped)
-        .navigationTitle(Text("Settings", bundle: .module))
-        .sheet(isPresented: $showHomelabNetworkSheet) {
-            HomelabNetworkSheet(store: store, onDismiss: { showHomelabNetworkSheet = false })
-        }
-        .confirmationDialog(Text("Sign Out of OpenVault?", bundle: .module), isPresented: $showSignOutConfirmation, titleVisibility: .visible) {
-            Button(role: .destructive) { Task { await store.signOut() } } label: {
+        .alert(Text("Sign Out?", bundle: .module), isPresented: $showSignOutAlert) {
+            Button(role: .cancel) {} label: { Text("Cancel", bundle: .module) }
+            Button(role: .destructive) {
+                if let onSignOut { onSignOut() } else { Task { await store.signOut() } }
+            } label: {
                 Text("Sign Out", bundle: .module)
             }
-            Button(role: .cancel) {} label: { Text("Cancel", bundle: .module) }
+        } message: {
+            Text(signOutConsequenceMessage)
+        }
+        .sheet(isPresented: $isPresentingHomelabSheet) {
+            HomelabNetworkSheet(store: store, onDismiss: { isPresentingHomelabSheet = false })
         }
     }
 
-    private func accountSection(_ account: AccountInfo) -> some View {
-        Section {
-            HStack(spacing: VaultTokens.Spacing.md) {
-                AccountInitialsAvatar(email: account.email, size: 36)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(account.email).font(VaultTokens.Typography.headline)
-                    Text(account.serverURL).font(VaultTokens.Typography.caption).foregroundStyle(.secondary)
-                }
-            }
+    // MARK: - iPhone Settings (`iPhone-Settings.dc.html`)
 
-            if store.isUnlocked {
-                LabeledContent {
-                    Text("\(store.allItems.count)").foregroundStyle(.secondary)
-                } label: { Text("Vault Items", bundle: .module) }
-
-                Button { showHomelabNetworkSheet = true } label: {
-                    Label { Text("Homelab Networking", bundle: .module) } icon: { Image(systemName: "network.badge.shield.half.filled") }
-                }
-            }
-        } header: { Text("Account", bundle: .module) }
-    }
-
-    private var securitySection: some View {
-        Section {
-            if store.isUnlocked {
-                Toggle(isOn: Binding(
-                    get: { store.biometricAvailable },
-                    set: { enabled in
-                        isUpdatingBiometrics = true
-                        Task {
-                            await store.setBiometricUnlock(enabled)
-                            isUpdatingBiometrics = false
+    #if !os(macOS)
+    private var phoneSettingsBody: some View {
+        List {
+            // Account Card (no section header)
+            if let account = store.activeAccount {
+                Section {
+                    HStack(spacing: 14) {
+                        AccountInitialsAvatar(email: account.email, name: account.name, size: 54)
+                        VStack(alignment: .leading, spacing: 2) {
+                            if let name = account.name, !name.isEmpty {
+                                Text(name).font(.headline)
+                            }
+                            Text(account.email)
+                                .font(account.name?.isEmpty == false ? .subheadline : .headline)
+                                .foregroundStyle(account.name?.isEmpty == false ? .secondary : .primary)
+                                .lineLimit(1)
+                            Text(hostDisplay(from: account.serverURL))
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
                         }
                     }
+                    .padding(.vertical, 4)
+
+                    HStack(spacing: 10) {
+                        Circle()
+                            .fill(store.syncStatus.lastError == nil ? Color.green : Color.orange)
+                            .frame(width: 8, height: 8)
+                        Text(syncStatusSummary)
+                            .font(.subheadline)
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Button {
+                            Task { _ = await store.sync(forceFullSync: true) }
+                        } label: {
+                            Label { Text("Sync Now", bundle: .module) } icon: { Image(systemName: "arrow.clockwise") }
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .buttonBorderShape(.capsule)
+                        .controlSize(.small)
+                        .disabled(store.isSyncing)
+                    }
+                }
+            }
+
+            // Security
+            Section {
+                Toggle(isOn: biometricToggleBinding) {
+                    settingsIconRow(title: biometryToggleTitle, icon: VaultBiometryDisplay().symbolName, color: .green)
+                }
+
+                Picker(selection: Binding(
+                    get: { store.policy.autoLockPolicy },
+                    set: { val in Task { await store.updatePolicy { $0.autoLockPolicy = val } } }
                 )) {
-                    VaultBiometryDisplay().unlockTitle
+                    ForEach(AutoLockPolicy.iosPresets, id: \.self) { p in
+                        p.labelText.tag(p)
+                    }
+                } label: {
+                    settingsIconRow(title: Text("Auto-Lock", bundle: .module), icon: "lock.fill", color: .orange)
                 }
-                .disabled(isUpdatingBiometrics)
+
+                Picker(selection: Binding(
+                    get: { store.policy.clipboardClearSeconds },
+                    set: { val in Task { await store.updatePolicy { $0.clipboardClearSeconds = val } } }
+                )) {
+                    Text("30 seconds", bundle: .module).tag(30)
+                    Text("1 minute", bundle: .module).tag(60)
+                    Text("2 minutes", bundle: .module).tag(120)
+                    Text("Never", bundle: .module).tag(0)
+                } label: {
+                    settingsIconRow(title: Text("Clear Clipboard", bundle: .module), icon: "doc.on.doc.fill", color: .blue)
+                }
+            } header: {
+                Text("Security", bundle: .module)
             }
 
-            Picker(selection: Binding(
-                get: { store.policy.autoLockPolicy },
-                set: { next in Task { await store.updatePolicy { $0.autoLockPolicy = next } } }
-            )) {
-                ForEach(AutoLockPolicy.standardPresets, id: \.self) { preset in preset.labelText.tag(preset) }
-            } label: { Text("Auto-Lock", bundle: .module) }
-
-            Picker(selection: Binding(
-                get: { store.policy.timeoutAction },
-                set: { next in Task { await store.updatePolicy { $0.timeoutAction = next } } }
-            )) {
-                ForEach(TimeoutAction.allCases, id: \.self) { a in a.labelText.tag(a) }
-            } label: { Text("Timeout Action", bundle: .module) }
-
-            Toggle(isOn: Binding(
-                get: { store.policy.lockOnSleep || store.policy.lockOnScreenLock },
-                set: { next in Task { await store.updatePolicy { $0.lockOnSleep = next; $0.lockOnScreenLock = next } } }
-            )) {
-                Text("Lock on Sleep / Screen Lock", bundle: .module)
-            }
-
-            Picker(selection: Binding(
-                get: { store.policy.clipboardClearSeconds },
-                set: { next in Task { await store.updatePolicy { $0.clipboardClearSeconds = next } } }
-            )) {
-                Text("Never", bundle: .module).tag(0)
-                Text("10 seconds", bundle: .module).tag(10)
-                Text("30 seconds", bundle: .module).tag(30)
-                Text("1 minute", bundle: .module).tag(60)
-                Text("2 minutes", bundle: .module).tag(120)
-                Text("5 minutes", bundle: .module).tag(300)
-            } label: { Text("Clear Clipboard", bundle: .module) }
-
-            Picker(selection: Binding(
-                get: { store.policy.syncIntervalSeconds },
-                set: { next in Task { await store.updatePolicy { $0.syncIntervalSeconds = next } } }
-            )) {
-                Text("1 minute", bundle: .module).tag(60)
-                Text("5 minutes", bundle: .module).tag(300)
-                Text("15 minutes", bundle: .module).tag(900)
-                Text("30 minutes", bundle: .module).tag(1800)
-            } label: { Text("Background Sync", bundle: .module) }
-
-            #if os(macOS)
-            Toggle(isOn: Binding(
-                get: { store.policy.globalLockHotKeyEnabled },
-                set: { next in Task { await store.updatePolicy { $0.globalLockHotKeyEnabled = next } } }
-            )) {
-                Text("Global Lock Shortcut (⇧⌘L)", bundle: .module)
-            }
-            #endif
-        } header: { Text("Security", bundle: .module) }
-    }
-
-    private var autoFillSection: some View {
-        Section {
-            Toggle(isOn: Binding(
-                get: { store.policy.autoCopyTOTPOnFill },
-                set: { next in Task { await store.updatePolicy { $0.autoCopyTOTPOnFill = next } } }
-            )) {
-                Text("Copy Verification Code After AutoFill", bundle: .module)
-            }
-        } header: { Text("AutoFill & Passkeys", bundle: .module) }
-    }
-
-    #if os(macOS)
-    private var sshAgentSection: some View {
-        let status = store.sshAgentStatus
-        return Section {
-            Toggle(isOn: Binding(
-                get: { status.enabled },
-                set: { enabled in
-                    isUpdatingSSH = true
-                    Task {
-                        await store.setSSHAgentEnabled(enabled)
-                        isUpdatingSSH = false
+            // AutoFill
+            Section {
+                Button {
+                    openSystemSettings()
+                } label: {
+                    HStack {
+                        settingsIconRow(title: Text("Password & Passkey AutoFill", bundle: .module), icon: "key.fill", color: .indigo)
+                        Spacer()
+                        Text("System Settings", bundle: .module)
+                            .foregroundStyle(.secondary)
+                        Image(systemName: "arrow.up.right.square")
+                            .font(.subheadline)
+                            .foregroundStyle(.tertiary)
                     }
                 }
-            )) {
-                Text("Enable SSH Agent", bundle: .module)
-            }
-            .disabled(isUpdatingSSH)
-
-            Picker(selection: Binding(
-                get: { store.policy.sshApprovalPolicy },
-                set: { next in Task { await store.setSSHApprovalPolicy(next) } }
-            )) {
-                Text("Ask every time", bundle: .module).tag(SSHApprovalPolicyPreference.askEveryTime)
-                Text("Cache for 15 minutes", bundle: .module).tag(SSHApprovalPolicyPreference.cache15Minutes)
-                Text("Until vault locks", bundle: .module).tag(SSHApprovalPolicyPreference.untilVaultLocks)
-            } label: { Text("Approval Policy", bundle: .module) }
-            .disabled(!status.enabled || isUpdatingSSH)
-
-            LabeledContent { Text("\(status.identityCount)").foregroundStyle(.secondary) } label: {
-                Text("Available SSH Keys", bundle: .module)
+                .buttonStyle(.plain)
+            } header: {
+                Text("AutoFill", bundle: .module)
             }
 
-            if let sshError = status.errorMessage, !sshError.isEmpty {
-                ErrorBannerView(message: sshError, isInline: true)
+            // Appearance (NO theme switcher — follows system automatically per HANDOFF §4.12)
+            Section {
+                Toggle(isOn: Binding(
+                    get: { store.policy.showWebsiteIcons },
+                    set: { val in Task { await store.updatePolicy { $0.showWebsiteIcons = val } } }
+                )) {
+                    Text("Show Website Icons", bundle: .module)
+                }
+
+                Toggle(isOn: Binding(
+                    get: { store.policy.showUsernamesInList },
+                    set: { val in Task { await store.updatePolicy { $0.showUsernamesInList = val } } }
+                )) {
+                    Text("Show Usernames in List", bundle: .module)
+                }
+            } header: {
+                Text("Appearance", bundle: .module)
             }
 
-            if !status.socketPath.isEmpty {
-                HStack {
-                    Text(status.socketPath)
-                        .font(VaultTokens.Typography.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Spacer()
-                    Button {
-                        VaultClipboard.shared.copyPlaintext(status.socketPath)
-                        copiedSocketPath = true
-                        copySocketTask?.cancel()
-                        copySocketTask = Task {
-                            try? await Task.sleep(for: VaultMotion.copyBadgeDuration)
-                            guard !Task.isCancelled else { return }
-                            copiedSocketPath = false
+            // Vault
+            Section {
+                NavigationLink {
+                    ManageFoldersScreen(store: store)
+                } label: {
+                    HStack {
+                        settingsIconRow(title: Text("Folders", bundle: .module), icon: "folder.fill", color: .cyan)
+                        Spacer()
+                        Text("\(store.folders.count)", bundle: .module)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                NavigationLink {
+                    ImportExportScreen(store: store)
+                } label: {
+                    settingsIconRow(title: Text("Import & Export", bundle: .module), icon: "arrow.up.arrow.down", color: .gray)
+                }
+
+                Button {
+                    isPresentingHomelabSheet = true
+                } label: {
+                    settingsIconRow(title: Text("Homelab Networking", bundle: .module), icon: "network", color: .teal)
+                }
+                .buttonStyle(.plain)
+            } header: {
+                Text("Vault", bundle: .module)
+            }
+
+            // Centered Lock Now & Sign Out card
+            Section {
+                Button {
+                    if let onLock { onLock() } else { Task { await store.lock() } }
+                } label: {
+                    Text("Lock Now", bundle: .module)
+                        .font(.body.weight(.medium))
+                        .frame(maxWidth: .infinity)
+                }
+
+                Button(role: .destructive) {
+                    showSignOutAlert = true
+                } label: {
+                    Text("Sign Out", bundle: .module)
+                        .font(.body.weight(.medium))
+                        .frame(maxWidth: .infinity)
+                }
+            } footer: {
+                Text("OpenVault \(appVersionDisplay)")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.top, 8)
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle(Text("Settings", bundle: .module))
+    }
+
+    // MARK: - iPad 2-Column Split Settings (`iPad-Settings.dc.html` & `CHANGES-2026-12-18.md §7`)
+
+    private var padSettingsSplit: some View {
+        HStack(spacing: 0) {
+            // Left categories list
+            VStack(alignment: .leading, spacing: 0) {
+                Text("Settings", bundle: .module)
+                    .font(.title.weight(.bold))
+                    .padding(.horizontal, 20)
+                    .padding(.top, 16)
+                    .padding(.bottom, 12)
+
+                ScrollView {
+                    VStack(spacing: 2) {
+                        ForEach(PadSettingsCategory.allCases) { category in
+                            let selected = selectedPadCategory == category
+                            let onFill = VaultTokens.Colors.onFill(colorScheme: colorScheme, contrast: contrast)
+                            Button {
+                                selectedPadCategory = category
+                            } label: {
+                                HStack(spacing: 12) {
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(category.color)
+                                        .frame(width: 28, height: 28)
+                                        .overlay {
+                                            Image(systemName: category.icon)
+                                                .font(.system(size: 14, weight: .semibold))
+                                                .foregroundStyle(onFill)
+                                        }
+                                    Text(category.titleKey, bundle: .module)
+                                        .font(.body.weight(selected ? .semibold : .regular))
+                                        .foregroundStyle(selected ? onFill : .primary)
+                                    Spacer()
+                                }
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 44)
+                                .background(
+                                    selected ? Color.accentColor : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                )
+                            }
+                            .buttonStyle(.plain)
                         }
-                    } label: {
-                        Text(copiedSocketPath ? "Copied" : "Copy Path", bundle: .module)
-                            .font(VaultTokens.Typography.caption)
                     }
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 24)
                 }
             }
+            .frame(width: 280)
+            .background(VaultTokens.Colors.cardBackground)
 
-            Button { Task { await store.engine.clearSSHApprovals() } } label: {
-                Text("Clear Cached Approvals", bundle: .module)
+            Divider()
+
+            // Right detail pane
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    Text(selectedPadCategory.titleKey, bundle: .module)
+                        .font(.title.weight(.bold))
+                        .padding(.horizontal, 4)
+
+                    padCategoryDetail(selectedPadCategory)
+                }
+                .frame(maxWidth: 600, alignment: .leading)
+                .padding(.horizontal, 24)
+                .padding(.top, 24)
+                .padding(.bottom, 48)
+                .frame(maxWidth: .infinity)
             }
-            .disabled(!status.running)
-        } header: { Text("SSH Agent", bundle: .module) } footer: {
-            Text("Supports Ed25519 and ECDSA keys. Add `IdentityAgent \"\(status.socketPath)\"` to `~/.ssh/config`.", bundle: .module)
+            .background(VaultTokens.Colors.groupedBackground)
+        }
+    }
+
+    @ViewBuilder
+    private func padCategoryDetail(_ category: PadSettingsCategory) -> some View {
+        let shape = RoundedRectangle(cornerRadius: VaultTokens.cardCornerRadius, style: .continuous)
+
+        switch category {
+        case .account:
+            if let account = store.activeAccount {
+                VStack(spacing: 0) {
+                    HStack(spacing: 14) {
+                        AccountInitialsAvatar(email: account.email, name: account.name, size: 56)
+                        VStack(alignment: .leading, spacing: 2) {
+                            if let name = account.name, !name.isEmpty {
+                                Text(name).font(.headline)
+                            }
+                            Text(account.email).font(.subheadline).foregroundStyle(.secondary)
+                            // CHANGES-2026-12-18.md §7: hostname ONLY (server version lives in About)
+                            Text(hostDisplay(from: account.serverURL)).font(.footnote).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+                    .padding(16)
+
+                    Divider().padding(.leading, 16)
+
+                    HStack(spacing: 10) {
+                        Circle()
+                            .fill(store.syncStatus.lastError == nil ? Color.green : Color.orange)
+                            .frame(width: 8, height: 8)
+                        Text(syncStatusSummary).font(.subheadline)
+                        Spacer()
+                        Button {
+                            Task { _ = await store.sync(forceFullSync: true) }
+                        } label: {
+                            Label { Text("Sync Now", bundle: .module) } icon: { Image(systemName: "arrow.clockwise") }
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .buttonBorderShape(.capsule)
+                        .controlSize(.small)
+                        .disabled(store.isSyncing)
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 52)
+                }
+                .background(VaultTokens.Colors.cardBackground, in: shape)
+
+                VStack(spacing: 0) {
+                    Button { isPresentingHomelabSheet = true } label: {
+                        HStack {
+                            Text("Homelab Networking", bundle: .module).font(.body)
+                            Spacer()
+                            Image(systemName: "chevron.right").font(.footnote).foregroundStyle(.tertiary)
+                        }
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 52)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .background(VaultTokens.Colors.cardBackground, in: shape)
+
+                VStack(spacing: 0) {
+                    Button {
+                        if let onLock { onLock() } else { Task { await store.lock() } }
+                    } label: {
+                        Text("Lock Now", bundle: .module)
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(Color.accentColor)
+                            .frame(maxWidth: .infinity)
+                            .frame(minHeight: 52)
+                    }
+                    .buttonStyle(.plain)
+
+                    Divider().padding(.leading, 16)
+
+                    Button(role: .destructive) {
+                        showSignOutAlert = true
+                    } label: {
+                        Text("Sign Out", bundle: .module)
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(.red)
+                            .frame(maxWidth: .infinity)
+                            .frame(minHeight: 52)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .background(VaultTokens.Colors.cardBackground, in: shape)
+            }
+
+        case .security:
+            VStack(spacing: 0) {
+                Toggle(isOn: biometricToggleBinding) {
+                    settingsIconRow(title: biometryToggleTitle, icon: VaultBiometryDisplay().symbolName, color: .green)
+                }
+                .padding(.horizontal, 16)
+                .frame(minHeight: 52)
+
+                Divider().padding(.leading, 58)
+
+                HStack {
+                    settingsIconRow(title: Text("Auto-Lock", bundle: .module), icon: "lock.fill", color: .orange)
+                    Spacer()
+                    Picker("", selection: Binding(
+                        get: { store.policy.autoLockPolicy },
+                        set: { val in Task { await store.updatePolicy { $0.autoLockPolicy = val } } }
+                    )) {
+                        ForEach(AutoLockPolicy.iosPresets, id: \.self) { p in p.labelText.tag(p) }
+                    }
+                    .labelsHidden()
+                }
+                .padding(.horizontal, 16)
+                .frame(minHeight: 52)
+
+                Divider().padding(.leading, 58)
+
+                HStack {
+                    settingsIconRow(title: Text("Action After Lock", bundle: .module), icon: "trash.fill", color: .red)
+                    Spacer()
+                    Picker("", selection: Binding(
+                        get: { store.policy.timeoutAction },
+                        set: { val in Task { await store.updatePolicy { $0.timeoutAction = val } } }
+                    )) {
+                        Text("Lock", bundle: .module).tag(TimeoutAction.lock)
+                        Text("Sign Out", bundle: .module).tag(TimeoutAction.signOut)
+                    }
+                    .labelsHidden()
+                }
+                .padding(.horizontal, 16)
+                .frame(minHeight: 52)
+
+                Divider().padding(.leading, 58)
+
+                HStack {
+                    settingsIconRow(title: Text("Clear Clipboard", bundle: .module), icon: "doc.on.doc.fill", color: .blue)
+                    Spacer()
+                    Picker("", selection: Binding(
+                        get: { store.policy.clipboardClearSeconds },
+                        set: { val in Task { await store.updatePolicy { $0.clipboardClearSeconds = val } } }
+                    )) {
+                        Text("30 seconds", bundle: .module).tag(30)
+                        Text("1 minute", bundle: .module).tag(60)
+                        Text("2 minutes", bundle: .module).tag(120)
+                        Text("Never", bundle: .module).tag(0)
+                    }
+                    .labelsHidden()
+                }
+                .padding(.horizontal, 16)
+                .frame(minHeight: 52)
+            }
+            .background(VaultTokens.Colors.cardBackground, in: shape)
+
+            if store.policy.timeoutAction == .signOut {
+                Text("Signs out and removes the cached vault on this iPad after timeout.", bundle: .module)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 16)
+            }
+
+        case .autofill:
+            VStack(spacing: 0) {
+                Button { openSystemSettings() } label: {
+                    HStack {
+                        settingsIconRow(title: Text("Password & Passkey AutoFill", bundle: .module), icon: "key.fill", color: .indigo)
+                        Spacer()
+                        Text("System Settings", bundle: .module).foregroundStyle(.secondary)
+                        Image(systemName: "chevron.right").font(.footnote).foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 52)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Divider().padding(.leading, 58)
+
+                Toggle(isOn: Binding(
+                    get: { store.policy.autoCopyTOTPOnFill },
+                    set: { val in Task { await store.updatePolicy { $0.autoCopyTOTPOnFill = val } } }
+                )) {
+                    settingsIconRow(title: Text("Copy Verification Code After AutoFill", bundle: .module), icon: "clock.fill", color: .teal)
+                }
+                .padding(.horizontal, 16)
+                .frame(minHeight: 52)
+            }
+            .background(VaultTokens.Colors.cardBackground, in: shape)
+
+            Text("Select OpenVault in Settings › General › AutoFill & Passwords.", bundle: .module)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 16)
+
+        case .appearance:
+            VStack(spacing: 0) {
+                Toggle(isOn: Binding(
+                    get: { store.policy.showWebsiteIcons },
+                    set: { val in Task { await store.updatePolicy { $0.showWebsiteIcons = val } } }
+                )) {
+                    Text("Show Website Icons", bundle: .module)
+                }
+                .padding(.horizontal, 16)
+                .frame(minHeight: 52)
+
+                Divider().padding(.leading, 16)
+
+                Toggle(isOn: Binding(
+                    get: { store.policy.showUsernamesInList },
+                    set: { val in Task { await store.updatePolicy { $0.showUsernamesInList = val } } }
+                )) {
+                    Text("Show Usernames in List", bundle: .module)
+                }
+                .padding(.horizontal, 16)
+                .frame(minHeight: 52)
+            }
+            .background(VaultTokens.Colors.cardBackground, in: shape)
+
+        case .folders:
+            VStack(spacing: 0) {
+                ForEach(Array(store.folders.enumerated()), id: \.element.id) { idx, folder in
+                    if idx > 0 { Divider().padding(.leading, 58) }
+                    HStack(spacing: 12) {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(VaultTokens.Colors.subtleFill)
+                            .frame(width: 30, height: 30)
+                            .overlay {
+                                Image(systemName: "folder.fill").foregroundStyle(Color.accentColor)
+                            }
+                        Text(folder.name).font(.body)
+                        Spacer()
+                        Text("\(folder.itemCount) items", bundle: .module)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        Button(role: .destructive) {
+                            store.beginDeleteFolder(folder)
+                        } label: {
+                            Image(systemName: "trash")
+                                .foregroundStyle(.red)
+                                .frame(width: 36, height: 36)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(Text("Delete folder \"\(folder.name)\"", bundle: .module))
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 52)
+                }
+
+                if !store.folders.isEmpty { Divider().padding(.leading, 58) }
+                Button { store.beginCreateFolder() } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "plus")
+                            .frame(width: 30, height: 30)
+                        Text("New Folder", bundle: .module).font(.body)
+                        Spacer()
+                    }
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 52)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            .background(VaultTokens.Colors.cardBackground, in: shape)
+
+        case .importExport:
+            ImportExportScreen(store: store, embedded: true)
+
+        case .about:
+            VStack(spacing: 16) {
+                VStack(spacing: 8) {
+                    OpenVaultAppIconTile(size: 84)
+                    Text("OpenVault").font(.title3.weight(.semibold))
+                    Text("Version \(appVersionDisplay)", bundle: .module)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+
+                VStack(spacing: 0) {
+                    if let account = store.activeAccount {
+                        aboutRow("Server", value: hostDisplay(from: account.serverURL))
+                        Divider().padding(.leading, 16)
+                        aboutRow("KDF", value: account.kdfConfig.detailedDisplayName)
+                        Divider().padding(.leading, 16)
+                    }
+                    if let repoURL = URL(string: "https://github.com/moooyo/native-apple-vaultwarden") {
+                        Link(destination: repoURL) {
+                            HStack {
+                                Text("Source Code", bundle: .module).foregroundStyle(.primary)
+                                Spacer()
+                                Image(systemName: "chevron.right").font(.footnote).foregroundStyle(.tertiary)
+                            }
+                            .padding(.horizontal, 16)
+                            .frame(minHeight: 52)
+                        }
+                        Divider().padding(.leading, 16)
+                    }
+                    if let issuesURL = URL(string: "https://github.com/moooyo/native-apple-vaultwarden/issues") {
+                        Link(destination: issuesURL) {
+                            HStack {
+                                Text("Report an Issue", bundle: .module).foregroundStyle(.primary)
+                                Spacer()
+                                Image(systemName: "chevron.right").font(.footnote).foregroundStyle(.tertiary)
+                            }
+                            .padding(.horizontal, 16)
+                            .frame(minHeight: 52)
+                        }
+                    }
+                }
+                .background(VaultTokens.Colors.cardBackground, in: shape)
+            }
+        }
+    }
+
+    private func aboutRow(_ key: LocalizedStringKey, value: String) -> some View {
+        HStack {
+            Text(key, bundle: .module).font(.body)
+            Spacer()
+            Text(value).font(.body).foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 16)
+        .frame(minHeight: 52)
+    }
+
+    private func settingsIconRow(title: Text, icon: String, color: Color) -> some View {
+        let onFill = VaultTokens.Colors.onFill(colorScheme: colorScheme, contrast: contrast)
+        return HStack(spacing: 12) {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(color)
+                .frame(width: 30, height: 30)
+                .overlay {
+                    Image(systemName: icon)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(onFill)
+                }
+            title.font(.body).foregroundStyle(.primary)
+        }
+    }
+
+    private func openSystemSettings() {
+        if let url = URL(string: UIApplication.openSettingsURLString) {
+            openURL(url)
         }
     }
     #endif
 
-    private var displaySection: some View {
-        Section {
-            Picker(selection: Binding(
-                get: { store.policy.appearanceMode },
-                set: { next in Task { await store.updatePolicy { $0.appearanceMode = next } } }
-            )) {
-                Text("System", bundle: .module).tag(VaultAppearanceMode.system)
-                Text("Light", bundle: .module).tag(VaultAppearanceMode.light)
-                Text("Dark", bundle: .module).tag(VaultAppearanceMode.dark)
-            } label: { Text("Appearance", bundle: .module) }
+    // MARK: - macOS Native 6-Tab Settings Window (`Mac-Settings.dc.html`)
 
-            Toggle(isOn: Binding(
-                get: { store.policy.showUsernamesInList },
-                set: { next in Task { await store.updatePolicy { $0.showUsernamesInList = next } } }
-            )) {
-                Text("Show Usernames in List", bundle: .module)
+    #if os(macOS)
+    private var macSettingsTabView: some View {
+        TabView {
+            // 1. General
+            Form {
+                Toggle(isOn: Binding(
+                    get: { store.policy.showInMenuBar },
+                    set: { val in Task { await store.updatePolicy { $0.showInMenuBar = val } } }
+                )) {
+                    Text("Show OpenVault in Menu Bar", bundle: .module)
+                }
+
+                Picker(String(localized: "Clear Clipboard", bundle: .module), selection: Binding(
+                    get: { store.policy.clipboardClearSeconds },
+                    set: { val in Task { await store.updatePolicy { $0.clipboardClearSeconds = val } } }
+                )) {
+                    Text("After 30 seconds", bundle: .module).tag(30)
+                    Text("After 1 minute", bundle: .module).tag(60)
+                    Text("After 2 minutes", bundle: .module).tag(120)
+                    Text("After 5 minutes", bundle: .module).tag(300)
+                    Text("Never", bundle: .module).tag(0)
+                }
             }
+            .formStyle(.grouped)
+            .tabItem { Label { Text("General", bundle: .module) } icon: { Image(systemName: "gearshape") } }
 
-            #if os(macOS)
-            Toggle(isOn: Binding(
-                get: { store.policy.showInMenuBar },
-                set: { next in Task { await store.updatePolicy { $0.showInMenuBar = next } } }
-            )) {
-                Text("Show in Menu Bar", bundle: .module)
-            }
-            #endif
-        } header: { Text("Display", bundle: .module) }
-    }
-
-    private var foldersSection: some View {
-        Section {
-            ForEach(store.folders) { folder in
-                LabeledContent {
-                    HStack {
-                        Text(folder.itemCount, format: .number).monospacedDigit()
-                        Menu {
-                            Button { store.beginRenameFolder(folder) } label: {
-                                Label { Text("Rename Folder", bundle: .module) } icon: { Image(systemName: "pencil") }
+            // 2. Account
+            Form {
+                if let account = store.activeAccount {
+                    Section {
+                        HStack(spacing: 12) {
+                            AccountInitialsAvatar(email: account.email, name: account.name, size: 44)
+                            VStack(alignment: .leading, spacing: 2) {
+                                if let name = account.name, !name.isEmpty {
+                                    Text(name).font(.headline)
+                                }
+                                Text(account.email).font(.subheadline).foregroundStyle(.secondary)
                             }
-                            Button(role: .destructive) { store.beginDeleteFolder(folder) } label: {
-                                Label { Text("Delete Folder", bundle: .module) } icon: { Image(systemName: "trash") }
+                        }
+                        LabeledContent {
+                            Text(hostDisplay(from: account.serverURL)).foregroundStyle(.secondary)
+                        } label: {
+                            Text("Server", bundle: .module)
+                        }
+                        LabeledContent {
+                            Text(account.kdfConfig.displayName).foregroundStyle(.secondary)
+                        } label: {
+                            Text("Key Derivation", bundle: .module)
+                        }
+                        HStack {
+                            Button { isPresentingHomelabSheet = true } label: {
+                                Text("Homelab Networking…", bundle: .module)
+                            }
+                            Spacer()
+                            Button(role: .destructive) { showSignOutAlert = true } label: {
+                                Text("Sign Out…", bundle: .module)
+                            }
+                        }
+                    }
+                }
+            }
+            .formStyle(.grouped)
+            .tabItem { Label { Text("Account", bundle: .module) } icon: { Image(systemName: "person.crop.circle") } }
+
+            // 3. Security
+            Form {
+                Toggle(isOn: biometricToggleBinding) {
+                    Text("Unlock with Touch ID", bundle: .module)
+                }
+                Picker(String(localized: "Auto-Lock", bundle: .module), selection: Binding(
+                    get: { store.policy.autoLockPolicy },
+                    set: { val in Task { await store.updatePolicy { $0.autoLockPolicy = val } } }
+                )) {
+                    ForEach(AutoLockPolicy.macPresets, id: \.self) { p in p.labelText.tag(p) }
+                }
+                Toggle(isOn: Binding(
+                    get: { store.policy.lockOnSleep && store.policy.lockOnScreenLock },
+                    set: { val in
+                        Task {
+                            await store.updatePolicy {
+                                $0.lockOnSleep = val
+                                $0.lockOnScreenLock = val
+                            }
+                        }
+                    }
+                )) {
+                    Text("Lock immediately when Mac sleeps or locks screen", bundle: .module)
+                }
+            }
+            .formStyle(.grouped)
+            .tabItem { Label { Text("Security", bundle: .module) } icon: { Image(systemName: "lock.shield") } }
+
+            // 4. Sync
+            Form {
+                HStack(spacing: 10) {
+                    Circle()
+                        .fill(store.syncStatus.lastError == nil ? Color.green : Color.orange)
+                        .frame(width: 8, height: 8)
+                    Text(syncStatusSummary)
+                    Spacer()
+                    Button {
+                        Task { _ = await store.sync(forceFullSync: true) }
+                    } label: {
+                        Text(store.isSyncing ? "Syncing…" : "Sync Now", bundle: .module)
+                    }
+                    .disabled(store.isSyncing)
+                }
+                if let err = store.syncStatus.lastError {
+                    ErrorBannerView(message: err, isInline: true)
+                }
+            }
+            .formStyle(.grouped)
+            .tabItem { Label { Text("Sync", bundle: .module) } icon: { Image(systemName: "arrow.triangle.2.circlepath") } }
+
+            // 5. SSH
+            Form {
+                Section {
+                    Toggle(isOn: Binding(
+                        get: { store.policy.sshAgentEnabled },
+                        set: { val in Task { await store.setSSHAgentEnabled(val) } }
+                    )) {
+                        Text("Enable SSH Agent", bundle: .module)
+                    }
+
+                    Picker(String(localized: "Before Using Key", bundle: .module), selection: Binding(
+                        get: { store.policy.sshApprovalPolicy },
+                        set: { val in Task { await store.setSSHApprovalPolicy(val) } }
+                    )) {
+                        Text("Ask Every Time", bundle: .module).tag(SSHApprovalPolicyPreference.askEveryTime)
+                        Text("Don't ask again for 15 minutes per app", bundle: .module).tag(SSHApprovalPolicyPreference.cache15Minutes)
+                        Text("Don't ask again while vault is unlocked", bundle: .module).tag(SSHApprovalPolicyPreference.untilVaultLocks)
+                    }
+                    .disabled(!store.policy.sshAgentEnabled)
+                } footer: {
+                    let count = store.sshAgentStatus.identityCount
+                    Text("Loaded \(count) SSH keys. Run `export SSH_AUTH_SOCK=~/.openvault/agent.sock` in Terminal to use them.", bundle: .module)
+                }
+            }
+            .formStyle(.grouped)
+            .tabItem { Label { Text("SSH", bundle: .module) } icon: { Image(systemName: "terminal") } }
+
+            // 6. AutoFill
+            Form {
+                Section {
+                    HStack {
+                        Text("Password & Passkey AutoFill", bundle: .module)
+                        Spacer()
+                        Text("Managed by System Settings", bundle: .module)
+                            .foregroundStyle(.secondary)
+                        Button {
+                            if let url = URL(string: "x-apple.systempreferences:com.apple.Passwords-Settings.extension") {
+                                openURL(url)
                             }
                         } label: {
-                            Label { Text("Folder Actions", bundle: .module) } icon: { Image(systemName: "ellipsis") }
-                                .labelStyle(.iconOnly)
-                                #if os(iOS)
-                                .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
-                                .contentShape(Rectangle())
-                                #endif
+                            Text("Open System Settings…", bundle: .module)
                         }
-                        #if os(macOS)
-                        .menuStyle(.borderlessButton)
-                        #endif
                     }
-                } label: {
-                    Label(folder.name, systemImage: "folder")
+                    Toggle(isOn: Binding(
+                        get: { store.policy.autoCopyTOTPOnFill },
+                        set: { val in Task { await store.updatePolicy { $0.autoCopyTOTPOnFill = val } } }
+                    )) {
+                        Text("Copy Verification Code After AutoFill", bundle: .module)
+                    }
+                } footer: {
+                    Text("Select OpenVault in System Settings › General › AutoFill & Passwords.", bundle: .module)
                 }
             }
-            Button { store.beginCreateFolder() } label: {
-                Label { Text("New Folder", bundle: .module) } icon: { Image(systemName: "folder.badge.plus") }
-            }
-        } header: { Text("Folders", bundle: .module) }
+            .formStyle(.grouped)
+            .tabItem { Label { Text("AutoFill", bundle: .module) } icon: { Image(systemName: "key") } }
+        }
+        .frame(width: 680)
+        .padding(.vertical, 4)
+    }
+    #endif
+
+    // MARK: - Helpers
+
+    private var biometryToggleTitle: Text {
+        let display = VaultBiometryDisplay()
+        return display.unlockTitle
     }
 
-    private var sessionSection: some View {
-        Section {
-            NavigationLink {
-                SyncStatusScreen(store: store)
-            } label: {
-                Label { Text("Sync Status", bundle: .module) } icon: { Image(systemName: "arrow.triangle.2.circlepath") }
-            }
+    private var syncStatusSummary: String {
+        if store.isSyncing {
+            return String(localized: "Syncing…", bundle: .module)
+        }
+        if let date = store.syncStatus.lastSyncDate {
+            let rel = date.formatted(.relative(presentation: .named))
+            return String(localized: "Synced · \(rel)", bundle: .module)
+        }
+        return String(localized: "Not synced yet", bundle: .module)
+    }
 
-            if let onLockVault {
-                Button(action: onLockVault) {
-                    Label { Text("Lock Vault Now", bundle: .module) } icon: { Image(systemName: "lock.fill") }
+    private func hostDisplay(from rawURL: String) -> String {
+        let candidate = rawURL.contains("://") ? rawURL : "https://\(rawURL)"
+        if let comps = URLComponents(string: candidate), let host = comps.host, !host.isEmpty {
+            if let port = comps.port { return "\(host):\(port)" }
+            return host
+        }
+        return rawURL.replacingOccurrences(of: "https://", with: "").replacingOccurrences(of: "http://", with: "")
+    }
+}
+
+// MARK: - Manage Folders Screen (`iPhone-Folders.dc.html`)
+
+public struct ManageFoldersScreen: View {
+    private let store: VaultStore
+    @State private var folderPendingDelete: FolderSummary?
+
+    public init(store: VaultStore) {
+        self.store = store
+    }
+
+    public var body: some View {
+        List {
+            if store.folders.isEmpty {
+                Text("No folders yet", bundle: .module)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(store.folders) { folder in
+                    HStack {
+                        Image(systemName: "folder.fill")
+                            .foregroundStyle(Color.accentColor)
+                        Text(folder.name)
+                        Spacer()
+                        Text("\(folder.itemCount)")
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        Button(role: .destructive) {
+                            if folder.itemCount == 0 {
+                                Task { await store.confirmDeleteFolder(folder) }
+                            } else {
+                                folderPendingDelete = folder
+                            }
+                        } label: {
+                            Text("Delete", bundle: .module)
+                        }
+                        Button {
+                            store.beginRenameFolder(folder)
+                        } label: {
+                            Text("Rename", bundle: .module)
+                        }
+                        .tint(.blue)
+                    }
                 }
             }
-
-            Button(role: .destructive) { showSignOutConfirmation = true } label: {
-                Label { Text("Sign Out", bundle: .module) } icon: { Image(systemName: "rectangle.portrait.and.arrow.right") }
+        }
+        #if !os(macOS)
+        .listStyle(.insetGrouped)
+        #endif
+        .navigationTitle(Text("Folders", bundle: .module))
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button { store.beginCreateFolder() } label: {
+                    Image(systemName: "plus")
+                }
+                .accessibilityLabel(Text("New Folder", bundle: .module))
             }
-        } header: { Text("Session", bundle: .module) }
+        }
+        .alert(
+            Text("Delete Folder?", bundle: .module),
+            isPresented: Binding(get: { folderPendingDelete != nil }, set: { if !$0 { folderPendingDelete = nil } })
+        ) {
+            Button(role: .cancel) { folderPendingDelete = nil } label: { Text("Cancel", bundle: .module) }
+            if let folder = folderPendingDelete {
+                Button(role: .destructive) {
+                    folderPendingDelete = nil
+                    Task { await store.confirmDeleteFolder(folder) }
+                } label: {
+                    Text("Delete", bundle: .module)
+                }
+            }
+        } message: {
+            if let folder = folderPendingDelete {
+                Text("The \(folder.itemCount) items in this folder will not be deleted and will be moved to \"No Folder\".", bundle: .module)
+            }
+        }
     }
 }

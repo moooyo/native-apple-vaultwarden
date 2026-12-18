@@ -144,7 +144,7 @@ public final class WebAuthnTwoFactorAssertionSession: NSObject,
         )
     }
 
-    private static func defaultPresentationAnchor() -> ASPresentationAnchor? {
+    static func defaultPresentationAnchor() -> ASPresentationAnchor? {
         #if os(macOS)
         NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first(where: \.isVisible)
         #elseif os(iOS)

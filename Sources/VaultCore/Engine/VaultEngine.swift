@@ -52,6 +52,7 @@ public actor VaultEngine {
 
     var cachedItemsByID: [String: VaultItemIndex] = [:]
     var cachedFolders: [FolderSummary] = []
+    var cachedSends: [SendSummary] = []
     var projectionRevision: UInt64 = 0
     var lastLoadedDBRevision: UInt64 = 0
 
@@ -177,7 +178,8 @@ public actor VaultEngine {
         VaultSnapshot(
             revision: projectionRevision,
             items: Array(cachedItemsByID.values),
-            folders: cachedFolders
+            folders: cachedFolders,
+            sends: cachedSends
         )
     }
 
@@ -324,6 +326,8 @@ public actor VaultEngine {
     func applyProjections(
         items: [VaultItemIndex],
         folders: [FolderResponse],
+        sends: [SendResponse]? = nil,
+        serverBaseURL: String? = nil,
         userKey: SymmetricCryptoKey
     ) {
         var map: [String: VaultItemIndex] = Dictionary(minimumCapacity: items.count)
@@ -338,6 +342,11 @@ public actor VaultEngine {
         cachedFolders = folders
             .map { VaultCrypto.decryptFolder($0, itemCount: folderCounts[$0.id] ?? 0, using: userKey) }
             .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        if let sends {
+            let baseURL = serverBaseURL ?? unlockedAccount?.serverURL ?? ""
+            cachedSends = sends.compactMap { try? SendCrypto.decrypt($0, serverBaseURL: baseURL, using: userKey) }
+            sortCachedSends()
+        }
         projectionRevision &+= 1
     }
 
@@ -345,12 +354,13 @@ public actor VaultEngine {
         let dbRev = (try? await database.localMutationRevision()) ?? 0
         let ciphers = try await database.allCiphers()
         let folders = try await database.allFolders()
+        let sends = (try? await database.allSends()) ?? []
         try requireEpoch(expectedEpoch)
 
         let items = try await VaultCrypto.buildItemIndicesOffloaded(from: ciphers, using: userKey)
         try requireEpoch(expectedEpoch)
 
-        applyProjections(items: items, folders: folders, userKey: userKey)
+        applyProjections(items: items, folders: folders, sends: sends, userKey: userKey)
         lastLoadedDBRevision = dbRev
     }
 

@@ -3,21 +3,27 @@ import UniformTypeIdentifiers
 import VaultBase
 import VaultCore
 
-/// Unified cross-platform cipher editor supporting all 5 Bitwarden cipher types,
-/// login URIs, TOTP QR import, custom fields, folder assignment, and reprompt.
+/// Cross-platform New / Edit Item sheet aligned with `iPhone-NewItem`, `iPad-NewItem`, and `Mac-Edit`.
 public struct ItemEditSheet: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+
     private let viewModel: ItemEditViewModel
     private let onSaved: (PlaintextCipher) -> Void
     private let onCancel: () -> Void
 
     @State private var showLoginPassword = false
     @State private var showCardCode = false
+    @State private var showMoreOptions = false
     @State private var isConfirmingDiscard = false
     @State private var isImportingQRImage = false
     @State private var isScanningQRCamera = false
     @State private var qrScanErrorMessage: String?
     @State private var saveSuccessTrigger = 0
     @State private var saveErrorTrigger = 0
+    @FocusState private var isNameFocused: Bool
+
+    private static let orderedTypes: [CipherType] = [.login, .card, .identity, .secureNote, .sshKey]
 
     public init(
         viewModel: ItemEditViewModel,
@@ -32,399 +38,828 @@ public struct ItemEditSheet: View {
     public var body: some View {
         @Bindable var viewModel = viewModel
 
-        NavigationStack {
-            Form {
-                if let error = viewModel.errorMessage {
-                    Section { ErrorBannerView(message: error, isInline: true) }
-                }
-
-                Section {
-                    if !viewModel.isEditing {
-                        Picker(selection: $viewModel.type) {
-                            ForEach(CipherType.allCases, id: \.self) { t in
-                                Label { t.labelText } icon: { Image(systemName: t.symbolName) }.tag(t)
-                            }
-                        } label: { Text("Type", bundle: .module) }
-                    }
-                    TextField(text: $viewModel.name, prompt: Text("Item name", bundle: .module)) {
-                        Text("Name", bundle: .module)
-                    }
-                    Picker(selection: $viewModel.folderID) {
-                        Text("No Folder", bundle: .module).tag(String?.none)
-                        ForEach(viewModel.store.folders) { folder in
-                            Text(folder.name).tag(Optional(folder.id))
-                        }
-                    } label: { Text("Folder", bundle: .module) }
-                    Toggle(isOn: $viewModel.favorite) { Text("Pinned", bundle: .module) }
-                    Toggle(isOn: $viewModel.reprompt) { Text("Master Password Reprompt", bundle: .module) }
-                } header: { Text("General", bundle: .module) }
-
-                switch viewModel.type {
-                case .login:
-                    loginSection(viewModel: viewModel)
-                    loginURIsSection(viewModel: viewModel)
-                case .card: cardSection(viewModel: viewModel)
-                case .identity: identitySection(viewModel: viewModel)
-                case .sshKey: sshKeySection(viewModel: viewModel)
-                case .secureNote: EmptyView()
-                }
-
-                Section {
-                    TextEditor(text: $viewModel.notes).frame(minHeight: 88)
-                } header: { Text("Notes", bundle: .module) }
-
-                customFieldsSection(viewModel: viewModel)
-            }
-            .formStyle(.grouped)
-            .navigationTitle(sheetTitle)
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(role: .cancel) {
-                        if viewModel.hasUnsavedChanges { isConfirmingDiscard = true } else { onCancel() }
-                    }
-                    .confirmationDialog(Text("Discard Changes?", bundle: .module), isPresented: $isConfirmingDiscard, titleVisibility: .visible) {
-                        Button(role: .destructive, action: onCancel) { Text("Discard Changes", bundle: .module) }
-                        Button(role: .cancel) {} label: { Text("Keep Editing", bundle: .module) }
-                    }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(role: .confirm) { Task { await performSave() } } label: {
-                        if viewModel.isSaving {
-                            ProgressView()
-                                .controlSize(.small)
-                                .accessibilityLabel(Text("Saving…", bundle: .module))
-                        } else {
-                            Text("Save", bundle: .module)
-                        }
-                    }
-                    .disabled(viewModel.validationError != nil || viewModel.isSaving)
-                }
-            }
-            .interactiveDismissDisabled(viewModel.hasUnsavedChanges)
-            .sensoryFeedback(.success, trigger: saveSuccessTrigger)
-            .sensoryFeedback(.error, trigger: saveErrorTrigger)
-            .fileImporter(isPresented: $isImportingQRImage, allowedContentTypes: [.image]) { result in
-                qrScanErrorMessage = nil
-                if case .success(let url) = result {
-                    let scoped = url.startAccessingSecurityScopedResource()
-                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                    do {
-                        let data = try Data(contentsOf: url)
-                        let uri = try TOTPQRCodeDecoder.decodeOTPURI(from: data)
-                        try viewModel.applyScannedTOTP(uri)
-                    } catch {
-                        qrScanErrorMessage = error.localizedDescription
-                    }
-                }
-            }
-            #if os(iOS)
-            .sheet(isPresented: $isScanningQRCamera) {
-                TOTPQRCodeScannerSheet(
-                    onScanned: { uri in
-                        isScanningQRCamera = false
-                        do { try viewModel.applyScannedTOTP(uri) }
-                        catch { qrScanErrorMessage = error.localizedDescription }
-                    },
-                    onError: { msg in
-                        isScanningQRCamera = false
-                        qrScanErrorMessage = msg
-                    },
-                    onCancel: { isScanningQRCamera = false }
-                )
-            }
+        Group {
+            #if os(macOS)
+            macSheetBody(viewModel: viewModel)
+            #else
+            iosSheetBody(viewModel: viewModel)
             #endif
         }
-        #if os(macOS)
-        .frame(minWidth: 520, idealWidth: 560, minHeight: 560, idealHeight: 680)
-        .macScreenCaptureProtected()
-        #else
-        .presentationSizing(.form)
+        .interactiveDismissDisabled(viewModel.hasUnsavedChanges)
+        .sensoryFeedback(.success, trigger: saveSuccessTrigger)
+        .sensoryFeedback(.error, trigger: saveErrorTrigger)
+        .alert(Text("Discard Changes?", bundle: .module), isPresented: $isConfirmingDiscard) {
+            Button(role: .cancel) {} label: { Text("Keep Editing", bundle: .module) }
+            Button(role: .destructive, action: onCancel) { Text("Discard Changes", bundle: .module) }
+        }
+        .fileImporter(isPresented: $isImportingQRImage, allowedContentTypes: [.image]) { result in
+            qrScanErrorMessage = nil
+            if case .success(let url) = result {
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                do {
+                    let data = try Data(contentsOf: url)
+                    let uri = try TOTPQRCodeDecoder.decodeOTPURI(from: data)
+                    try viewModel.applyScannedTOTP(uri)
+                } catch {
+                    qrScanErrorMessage = error.localizedDescription
+                }
+            }
+        }
+        #if os(iOS)
+        .sheet(isPresented: $isScanningQRCamera) {
+            TOTPQRCodeScannerSheet(
+                onScanned: { uri in
+                    isScanningQRCamera = false
+                    do { try viewModel.applyScannedTOTP(uri) }
+                    catch { qrScanErrorMessage = error.localizedDescription }
+                },
+                onError: { msg in
+                    isScanningQRCamera = false
+                    qrScanErrorMessage = msg
+                },
+                onCancel: { isScanningQRCamera = false }
+            )
+        }
         #endif
+        .onAppear {
+            if !viewModel.isEditing && viewModel.type == .login && viewModel.uris.isEmpty {
+                viewModel.uris.append(.init(uri: ""))
+            }
+            if !viewModel.isEditing {
+                isNameFocused = true
+            }
+        }
     }
+
+    // MARK: - iPhone & iPad Sheet (`iPhone-NewItem`, `iPad-NewItem`)
+
+    #if !os(macOS)
+    private func iosSheetBody(viewModel: ItemEditViewModel) -> some View {
+        @Bindable var viewModel = viewModel
+        return NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    if let error = viewModel.errorMessage {
+                        ErrorBannerView(message: error)
+                    }
+
+                    // 5-item horizontal icon-tile type picker strip
+                    if !viewModel.isEditing {
+                        HStack(spacing: 8) {
+                            ForEach(Self.orderedTypes, id: \.self) { t in
+                                let selected = viewModel.type == t
+                                Button {
+                                    viewModel.type = t
+                                    if t == .login && viewModel.uris.isEmpty {
+                                        viewModel.uris.append(.init(uri: ""))
+                                    }
+                                } label: {
+                                    VStack(spacing: 6) {
+                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                            .fill(selected ? Color.accentColor : VaultTokens.Colors.cardBackground)
+                                            .frame(width: 48, height: 48)
+                                            .overlay {
+                                                Image(systemName: t.symbolName)
+                                                    .font(.system(size: 20, weight: .semibold))
+                                                    .foregroundStyle(
+                                                        selected
+                                                            ? VaultTokens.Colors.onFill(colorScheme: colorScheme, contrast: contrast)
+                                                            : Color.accentColor
+                                                    )
+                                            }
+                                            .overlay {
+                                                if !selected && contrast == .increased {
+                                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                                        .strokeBorder(VaultTokens.Colors.separator, lineWidth: 1)
+                                                }
+                                            }
+                                        t.labelText
+                                            .font(.caption.weight(selected ? .semibold : .regular))
+                                            .foregroundStyle(selected ? Color.accentColor : .secondary)
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.8)
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityAddTraits(selected ? .isSelected : [])
+                            }
+                        }
+                        .padding(.top, 4)
+                    }
+
+                    // Name & Folder group (no "General" header)
+                    iosGroupCard {
+                        iosFieldRow("Name") {
+                            TextField(text: $viewModel.name, prompt: Text("Required", bundle: .module)) {
+                                Text("Item name", bundle: .module)
+                            }
+                            .textFieldStyle(.plain)
+                            .focused($isNameFocused)
+                            .accessibilityLabel(Text("Item name", bundle: .module))
+                        }
+                        Divider().padding(.leading, 16)
+                        iosFieldRow("Folder") {
+                            let currentFolderName = viewModel.folderID.flatMap { id in
+                                viewModel.store.folders.first(where: { $0.id == id })?.name
+                            } ?? String(localized: "No Folder", bundle: .module)
+                            Menu {
+                                Button { viewModel.folderID = nil } label: {
+                                    if viewModel.folderID == nil {
+                                        Label(String(localized: "No Folder", bundle: .module), systemImage: "checkmark")
+                                    } else {
+                                        Text("No Folder", bundle: .module)
+                                    }
+                                }
+                                ForEach(viewModel.store.folders) { folder in
+                                    Button { viewModel.folderID = folder.id } label: {
+                                        if viewModel.folderID == folder.id {
+                                            Label(folder.name, systemImage: "checkmark")
+                                        } else {
+                                            Text(folder.name)
+                                        }
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Text(currentFolderName)
+                                        .font(.body)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 0)
+                                    Image(systemName: "chevron.up.chevron.down")
+                                        .imageScale(.small)
+                                        .foregroundStyle(Color.secondary.opacity(0.6))
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .tint(.primary)
+                            .menuIndicator(.hidden)
+                        }
+                    }
+
+                    // Type-specific fields
+                    switch viewModel.type {
+                    case .login:
+                        iosSectionTitle("Login Credentials")
+                        iosGroupCard {
+                            iosFieldRow("Username") {
+                                TextField("name@example.com", text: $viewModel.username)
+                                    .textFieldStyle(.plain)
+                                    .textContentType(.username)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                            }
+                            Divider().padding(.leading, 16)
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 12) {
+                                    Text("Password", bundle: .module)
+                                        .font(.body)
+                                        .frame(width: 108, alignment: .leading)
+                                    Group {
+                                        if showLoginPassword {
+                                            TextField("", text: $viewModel.password)
+                                                .textInputAutocapitalization(.never)
+                                                .autocorrectionDisabled()
+                                        } else {
+                                            SecureField("", text: $viewModel.password)
+                                        }
+                                    }
+                                    .textFieldStyle(.plain)
+                                    .font(.system(.body, design: .monospaced))
+                                    .privacySensitive()
+
+                                    Button { showLoginPassword.toggle() } label: {
+                                        Image(systemName: showLoginPassword ? "eye.slash" : "eye")
+                                            .foregroundStyle(Color.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    Button { viewModel.generateStrongPassword() } label: {
+                                        Image(systemName: "sparkles")
+                                            .foregroundStyle(Color.accentColor)
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .accessibilityLabel(Text("Generate password", bundle: .module))
+                                }
+                                if !viewModel.password.isEmpty {
+                                    let bits = PasswordGenerator.entropyBits(for: viewModel.password)
+                                    let level = PasswordGenerator.strengthLevel(forEntropyBits: bits)
+                                    PasswordStrengthBar(
+                                        segmentsFilled: level.filledSegments,
+                                        tint: level.strengthColor,
+                                        label: strengthLabel(for: level)
+                                    )
+                                    .padding(.leading, 96)
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 12)
+
+                            Divider().padding(.leading, 16)
+
+                            iosFieldRow("Codes") {
+                                TextField(String(localized: "Authenticator key", bundle: .module), text: $viewModel.totp)
+                                    .textFieldStyle(.plain)
+                                    .font(.system(.body, design: .monospaced))
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                Menu {
+                                    Button { isScanningQRCamera = true } label: {
+                                        Label { Text("Scan QR Code", bundle: .module) } icon: { Image(systemName: "qrcode.viewfinder") }
+                                    }
+                                    Button { isImportingQRImage = true } label: {
+                                        Label { Text("Import QR Image…", bundle: .module) } icon: { Image(systemName: "photo") }
+                                    }
+                                } label: {
+                                    Image(systemName: "qrcode")
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                            }
+                        }
+
+                        if let qrError = qrScanErrorMessage {
+                            ErrorBannerView(message: qrError)
+                        }
+
+                        iosSectionTitle("Website")
+                        iosGroupCard {
+                            ForEach($viewModel.uris) { $uriRow in
+                                if uriRow.id != viewModel.uris.first?.id { Divider().padding(.leading, 16) }
+                                HStack(spacing: 12) {
+                                    TextField("https://example.com", text: $uriRow.uri)
+                                        .textFieldStyle(.plain)
+                                        .textInputAutocapitalization(.never)
+                                        .keyboardType(.URL)
+                                        .autocorrectionDisabled()
+                                    if viewModel.uris.count > 1 {
+                                        Button(role: .destructive) { viewModel.removeURI(id: uriRow.id) } label: {
+                                            Image(systemName: "minus.circle.fill")
+                                                .foregroundStyle(.red)
+                                        }
+                                        .buttonStyle(.borderless)
+                                    }
+                                }
+                                .padding(.horizontal, 16)
+                                .frame(minHeight: 52)
+                            }
+                            Divider().padding(.leading, 16)
+                            Button { viewModel.addURI() } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "plus")
+                                    Text("Add Website", bundle: .module)
+                                }
+                                .font(.body)
+                                .foregroundStyle(Color.accentColor)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 16)
+                                .frame(minHeight: 48)
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                    case .card:
+                        iosSectionTitle("Card")
+                        iosGroupCard {
+                            iosFieldRow("Cardholder Name") {
+                                TextField("", text: $viewModel.cardholderName).textFieldStyle(.plain)
+                            }
+                            Divider().padding(.leading, 16)
+                            iosFieldRow("Number") {
+                                TextField("", text: $viewModel.cardNumber)
+                                    .textFieldStyle(.plain)
+                                    .font(.system(.body, design: .monospaced))
+                                    .keyboardType(.numberPad)
+                            }
+                            Divider().padding(.leading, 16)
+                            iosFieldRow("Expiration") {
+                                HStack(spacing: 6) {
+                                    TextField(String(localized: "MM", bundle: .module), text: $viewModel.cardExpMonth)
+                                        .textFieldStyle(.plain)
+                                        .keyboardType(.numberPad)
+                                        .frame(width: 46)
+                                    Text("/").foregroundStyle(.secondary)
+                                    TextField(String(localized: "YYYY", bundle: .module), text: $viewModel.cardExpYear)
+                                        .textFieldStyle(.plain)
+                                        .keyboardType(.numberPad)
+                                        .frame(width: 68)
+                                    Spacer(minLength: 0)
+                                }
+                            }
+                            Divider().padding(.leading, 16)
+                            iosFieldRow("Security Code") {
+                                Group {
+                                    if showCardCode { TextField("", text: $viewModel.cardCode) }
+                                    else { SecureField("", text: $viewModel.cardCode) }
+                                }
+                                .textFieldStyle(.plain)
+                                .font(.system(.body, design: .monospaced))
+                                .keyboardType(.numberPad)
+                                Button { showCardCode.toggle() } label: {
+                                    Image(systemName: showCardCode ? "eye.slash" : "eye").foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                        }
+
+                    case .identity:
+                        iosSectionTitle("Name & Contact")
+                        iosGroupCard {
+                            iosFieldRow("First Name") { TextField("", text: $viewModel.identityFirstName).textFieldStyle(.plain) }
+                            Divider().padding(.leading, 16)
+                            iosFieldRow("Last Name") { TextField("", text: $viewModel.identityLastName).textFieldStyle(.plain) }
+                            Divider().padding(.leading, 16)
+                            iosFieldRow("Email") {
+                                TextField("", text: $viewModel.identityEmail)
+                                    .textFieldStyle(.plain)
+                                    .textInputAutocapitalization(.never)
+                                    .keyboardType(.emailAddress)
+                            }
+                            Divider().padding(.leading, 16)
+                            iosFieldRow("Phone") {
+                                TextField("", text: $viewModel.identityPhone)
+                                    .textFieldStyle(.plain)
+                                    .keyboardType(.phonePad)
+                            }
+                            Divider().padding(.leading, 16)
+                            iosFieldRow("Passport Number") {
+                                TextField(String(localized: "Passport or ID number", bundle: .module), text: $viewModel.identityPassportNumber)
+                                    .textFieldStyle(.plain)
+                            }
+                        }
+
+                    case .sshKey:
+                        iosSectionTitle("SSH Key")
+                        iosGroupCard {
+                            iosFieldRow("Private Key") {
+                                TextField("", text: $viewModel.sshPrivateKey)
+                                    .textFieldStyle(.plain)
+                                    .font(.system(.body, design: .monospaced))
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                            }
+                            Divider().padding(.leading, 16)
+                            iosFieldRow("Public Key") {
+                                TextField("", text: $viewModel.sshPublicKey)
+                                    .textFieldStyle(.plain)
+                                    .font(.system(.body, design: .monospaced))
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                            }
+                            Divider().padding(.leading, 16)
+                            iosFieldRow("Fingerprint") {
+                                TextField("", text: $viewModel.sshKeyFingerprint)
+                                    .textFieldStyle(.plain)
+                                    .font(.system(.body, design: .monospaced))
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                            }
+                        }
+
+                    case .secureNote:
+                        EmptyView()
+                    }
+
+                    // Bottom group: Pinned + Notes/Content
+                    iosGroupCard {
+                        Toggle(isOn: $viewModel.favorite) {
+                            Text("Pinned", bundle: .module).font(.body)
+                        }
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 52)
+
+                        Divider().padding(.leading, 16)
+
+                        HStack(alignment: .top, spacing: 12) {
+                            Text(viewModel.type == .secureNote ? "Content" : "Notes", bundle: .module)
+                                .font(.body)
+                                .frame(width: 84, alignment: .leading)
+                                .padding(.top, 6)
+                            TextEditor(text: $viewModel.notes)
+                                .scrollContentBackground(.hidden)
+                                .frame(minHeight: 80)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                    }
+
+                    // Expandable More Options (preserves Reprompt, Custom Fields, extra Identity fields)
+                    iosGroupCard {
+                        DisclosureGroup(isExpanded: $showMoreOptions) {
+                            VStack(spacing: 0) {
+                                Divider().padding(.leading, 16)
+                                Toggle(isOn: $viewModel.reprompt) {
+                                    Text("Master Password Reprompt", bundle: .module).font(.body)
+                                }
+                                .padding(.horizontal, 16)
+                                .frame(minHeight: 52)
+
+                                ForEach($viewModel.fields) { $field in
+                                    Divider().padding(.leading, 16)
+                                    HStack(spacing: 8) {
+                                        TextField(String(localized: "Field Name", bundle: .module), text: $field.name)
+                                            .textFieldStyle(.plain)
+                                            .frame(width: 100)
+                                        TextField(String(localized: "Value", bundle: .module), text: $field.value)
+                                            .textFieldStyle(.plain)
+                                        Button(role: .destructive) { viewModel.removeCustomField(id: field.id) } label: {
+                                            Image(systemName: "minus.circle.fill").foregroundStyle(.red)
+                                        }
+                                        .buttonStyle(.borderless)
+                                    }
+                                    .padding(.horizontal, 16)
+                                    .frame(minHeight: 48)
+                                }
+
+                                Divider().padding(.leading, 16)
+                                Button { viewModel.addCustomField() } label: {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: "plus")
+                                        Text("Add Custom Field", bundle: .module)
+                                    }
+                                    .foregroundStyle(Color.accentColor)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 16)
+                                    .frame(minHeight: 48)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        } label: {
+                            Text("More Options", bundle: .module)
+                                .font(.body)
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 16)
+                                .frame(minHeight: 48)
+                        }
+                        .padding(.trailing, 16)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 32)
+            }
+            .background(VaultTokens.Colors.groupedBackground)
+            .navigationTitle(sheetTitle)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button {
+                        if viewModel.hasUnsavedChanges { isConfirmingDiscard = true } else { onCancel() }
+                    } label: {
+                        Image(systemName: "xmark")
+                    }
+                    .accessibilityLabel(Text("Cancel", bundle: .module))
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button { Task { await performSave() } } label: {
+                        if viewModel.isSaving {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                    .buttonStyle(.glassProminent)
+                    .disabled(viewModel.validationError != nil || viewModel.isSaving)
+                    .accessibilityLabel(
+                        viewModel.validationError != nil
+                            ? Text("Save (enter a name first)", bundle: .module)
+                            : Text("Save", bundle: .module)
+                    )
+                }
+            }
+        }
+        .presentationSizing(.form)
+    }
+
+    private func iosSectionTitle(_ key: LocalizedStringKey) -> some View {
+        Text(key, bundle: .module)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 16)
+            .padding(.bottom, -10)
+    }
+
+    private func iosGroupCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: VaultTokens.cardCornerRadius, style: .continuous)
+        return VStack(spacing: 0) {
+            content()
+        }
+        .background(VaultTokens.Colors.cardBackground, in: shape)
+        .overlay {
+            if contrast == .increased {
+                shape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 1)
+            }
+        }
+    }
+
+    private func iosFieldRow<Content: View>(_ labelKey: LocalizedStringKey, @ViewBuilder content: () -> Content) -> some View {
+        HStack(spacing: 12) {
+            Text(labelKey, bundle: .module)
+                .font(.body)
+                .frame(width: 108, alignment: .leading)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+            content()
+        }
+        .padding(.horizontal, 16)
+        .frame(minHeight: 52)
+    }
+    #endif
+
+    // MARK: - macOS Fixed 600×614 Dialog Sheet (`Mac-Edit.dc.html`)
+
+    #if os(macOS)
+    private func macSheetBody(viewModel: ItemEditViewModel) -> some View {
+        @Bindable var viewModel = viewModel
+        let cardShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+
+        return VStack(spacing: 0) {
+            // Top bar: "New Item" + right-aligned Type popup
+            HStack {
+                Text(viewModel.isEditing ? "Edit Item" : "New Item", bundle: .module)
+                    .font(.system(size: 16, weight: .bold))
+                Spacer()
+                if !viewModel.isEditing {
+                    HStack(spacing: 8) {
+                        Text("Type", bundle: .module)
+                            .font(VaultTokens.Typography.macBody)
+                            .foregroundStyle(.secondary)
+                        Picker(String(localized: "Type", bundle: .module), selection: $viewModel.type) {
+                            ForEach(Self.orderedTypes, id: \.self) { t in
+                                t.labelText.tag(t)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 130)
+                        .onChange(of: viewModel.type) { _, newType in
+                            if newType == .login && viewModel.uris.isEmpty {
+                                viewModel.addURI()
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 18)
+            .padding(.bottom, 14)
+
+            ScrollView {
+                VStack(spacing: 12) {
+                    if let error = viewModel.errorMessage {
+                        ErrorBannerView(message: error)
+                    }
+
+                    // Name & Folder
+                    VStack(spacing: 0) {
+                        macFormRow("Name") {
+                            TextField(text: $viewModel.name, prompt: Text("Required", bundle: .module)) {
+                                Text("Item name", bundle: .module)
+                            }
+                            .textFieldStyle(.plain)
+                            .focused($isNameFocused)
+                            .accessibilityLabel(Text("Item name", bundle: .module))
+                        }
+                        Divider().padding(.leading, 12)
+                        macFormRow("Folder") {
+                            Picker(String(localized: "Folder", bundle: .module), selection: $viewModel.folderID) {
+                                Text("No Folder", bundle: .module).tag(String?.none)
+                                ForEach(viewModel.store.folders) { folder in
+                                    Text(folder.name).tag(Optional(folder.id))
+                                }
+                            }
+                            .labelsHidden()
+                            Spacer(minLength: 0)
+                        }
+                    }
+                    .background(VaultTokens.Colors.cardBackground, in: cardShape)
+                    .overlay(cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5))
+
+                    // Type-specific fields (omit empty container for Secure Note)
+                    if viewModel.type != .secureNote {
+                    VStack(spacing: 0) {
+                        switch viewModel.type {
+                        case .login:
+                            macFormRow("Username") {
+                                TextField(String(localized: "Username or email", bundle: .module), text: $viewModel.username)
+                                    .textFieldStyle(.plain)
+                            }
+                            Divider().padding(.leading, 12)
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 10) {
+                                    Text("Password", bundle: .module)
+                                        .font(VaultTokens.Typography.macBody)
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 96, alignment: .leading)
+                                    Group {
+                                        if showLoginPassword { TextField("", text: $viewModel.password) }
+                                        else { SecureField("", text: $viewModel.password) }
+                                    }
+                                    .textFieldStyle(.plain)
+                                    .font(.system(size: 13, design: .monospaced))
+                                    Button { showLoginPassword.toggle() } label: {
+                                        Image(systemName: showLoginPassword ? "eye.slash" : "eye")
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    Button { viewModel.generateStrongPassword() } label: {
+                                        Label { Text("Generate", bundle: .module) } icon: { Image(systemName: "sparkles") }
+                                            .font(.system(size: 12))
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .buttonBorderShape(.capsule)
+                                    .controlSize(.small)
+                                }
+                                if !viewModel.password.isEmpty {
+                                    let bits = PasswordGenerator.entropyBits(for: viewModel.password)
+                                    let level = PasswordGenerator.strengthLevel(forEntropyBits: bits)
+                                    PasswordStrengthBar(
+                                        segmentsFilled: level.filledSegments,
+                                        tint: level.strengthColor,
+                                        label: strengthLabel(for: level)
+                                    )
+                                    .padding(.leading, 106)
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            Divider().padding(.leading, 12)
+                            macFormRow("Authenticator Key") {
+                                TextField("otpauth://...", text: $viewModel.totp)
+                                    .textFieldStyle(.plain)
+                                    .font(.system(size: 13, design: .monospaced))
+                            }
+                            Divider().padding(.leading, 12)
+                            ForEach($viewModel.uris) { $uriRow in
+                                let isFirst = uriRow.id == viewModel.uris.first?.id
+                                if !isFirst { Divider().padding(.leading, 12) }
+                                macFormRow(isFirst ? "Website" : "Other Website") {
+                                    TextField("https://example.com", text: $uriRow.uri)
+                                        .textFieldStyle(.plain)
+                                    if isFirst {
+                                        Button { viewModel.addURI() } label: {
+                                            Image(systemName: "plus")
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel(Text("Add Website", bundle: .module))
+                                    } else {
+                                        Button(role: .destructive) { viewModel.removeURI(id: uriRow.id) } label: {
+                                            Image(systemName: "minus.circle")
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+
+                        case .card:
+                            macFormRow("Cardholder Name") { TextField("", text: $viewModel.cardholderName).textFieldStyle(.plain) }
+                            Divider().padding(.leading, 12)
+                            macFormRow("Brand") { TextField("", text: $viewModel.cardBrand).textFieldStyle(.plain) }
+                            Divider().padding(.leading, 12)
+                            macFormRow("Number") { TextField("", text: $viewModel.cardNumber).textFieldStyle(.plain).font(.system(size: 13, design: .monospaced)) }
+                            Divider().padding(.leading, 12)
+                            macFormRow("Expiration") {
+                                HStack(spacing: 6) {
+                                    TextField("MM", text: $viewModel.cardExpMonth).textFieldStyle(.plain).frame(width: 40)
+                                    Text("/").foregroundStyle(.secondary)
+                                    TextField("YYYY", text: $viewModel.cardExpYear).textFieldStyle(.plain).frame(width: 60)
+                                    Spacer()
+                                }
+                            }
+                            Divider().padding(.leading, 12)
+                            macFormRow("Security Code") { SecureField("", text: $viewModel.cardCode).textFieldStyle(.plain).font(.system(size: 13, design: .monospaced)) }
+
+                        case .identity:
+                            macFormRow("First Name") { TextField("", text: $viewModel.identityFirstName).textFieldStyle(.plain) }
+                            Divider().padding(.leading, 12)
+                            macFormRow("Last Name") { TextField("", text: $viewModel.identityLastName).textFieldStyle(.plain) }
+                            Divider().padding(.leading, 12)
+                            macFormRow("Company") { TextField("", text: $viewModel.identityCompany).textFieldStyle(.plain) }
+                            Divider().padding(.leading, 12)
+                            macFormRow("Passport Number") { TextField("", text: $viewModel.identityPassportNumber).textFieldStyle(.plain) }
+                            Divider().padding(.leading, 12)
+                            macFormRow("Email") { TextField("", text: $viewModel.identityEmail).textFieldStyle(.plain) }
+                            Divider().padding(.leading, 12)
+                            macFormRow("Country") { TextField("", text: $viewModel.identityCountry).textFieldStyle(.plain) }
+
+                        case .sshKey:
+                            macFormRow("Private Key") { TextField("", text: $viewModel.sshPrivateKey).textFieldStyle(.plain).font(.system(size: 13, design: .monospaced)) }
+                            Divider().padding(.leading, 12)
+                            macFormRow("Public Key") { TextField("", text: $viewModel.sshPublicKey).textFieldStyle(.plain).font(.system(size: 13, design: .monospaced)) }
+                            Divider().padding(.leading, 12)
+                            macFormRow("Fingerprint") { TextField("", text: $viewModel.sshKeyFingerprint).textFieldStyle(.plain).font(.system(size: 13, design: .monospaced)) }
+
+                        case .secureNote:
+                            EmptyView()
+                        }
+                    }
+                    .background(VaultTokens.Colors.cardBackground, in: cardShape)
+                    .overlay(cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5))
+                    }
+
+                    // Pinned + Notes/Content
+                    VStack(spacing: 0) {
+                        HStack {
+                            Toggle(isOn: $viewModel.favorite) {
+                                Text("Pinned", bundle: .module).font(VaultTokens.Typography.macBody)
+                            }
+                            .toggleStyle(.checkbox)
+                            Spacer()
+                            Toggle(isOn: $viewModel.reprompt) {
+                                Text("Master Password Reprompt", bundle: .module).font(VaultTokens.Typography.macBody)
+                            }
+                            .toggleStyle(.checkbox)
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 38)
+
+                        Divider().padding(.leading, 12)
+
+                        HStack(alignment: .top, spacing: 10) {
+                            Text(viewModel.type == .secureNote ? "Content" : "Notes", bundle: .module)
+                                .font(VaultTokens.Typography.macBody)
+                                .foregroundStyle(.secondary)
+                                .frame(width: 96, alignment: .leading)
+                                .padding(.top, 4)
+                            TextEditor(text: $viewModel.notes)
+                                .scrollContentBackground(.hidden)
+                                .font(VaultTokens.Typography.macBody)
+                                .frame(minHeight: 96)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                    }
+                    .background(VaultTokens.Colors.cardBackground, in: cardShape)
+                    .overlay(cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5))
+                }
+                .padding(.horizontal, 20)
+                .padding(.bottom, 16)
+            }
+
+            Divider()
+
+            HStack {
+                Spacer()
+                Button {
+                    if viewModel.hasUnsavedChanges { isConfirmingDiscard = true } else { onCancel() }
+                } label: {
+                    Text("Cancel", bundle: .module)
+                }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+                .controlSize(.large)
+                .keyboardShortcut(.cancelAction)
+
+                Button { Task { await performSave() } } label: {
+                    if viewModel.isSaving {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Text("Save", bundle: .module)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .controlSize(.large)
+                .disabled(viewModel.validationError != nil || viewModel.isSaving)
+                .keyboardShortcut(.defaultAction)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+        }
+        .frame(width: 600, height: 614)
+        .background(VaultTokens.Colors.groupedBackground)
+        .macScreenCaptureProtected()
+    }
+
+    private func macFormRow<Content: View>(_ labelKey: LocalizedStringKey, @ViewBuilder content: () -> Content) -> some View {
+        HStack(spacing: 10) {
+            Text(labelKey, bundle: .module)
+                .font(VaultTokens.Typography.macBody)
+                .foregroundStyle(.secondary)
+                .frame(width: 96, alignment: .leading)
+                .lineLimit(1)
+            content()
+        }
+        .padding(.horizontal, 12)
+        .frame(minHeight: 38)
+    }
+    #endif
+
+    // MARK: - Helpers
 
     private var sheetTitle: Text {
         if viewModel.isEditing { return Text("Edit Item", bundle: .module) }
-        switch viewModel.type {
-        case .login: return Text("New Login", bundle: .module)
-        case .secureNote: return Text("New Secure Note", bundle: .module)
-        case .card: return Text("New Card", bundle: .module)
-        case .identity: return Text("New Identity", bundle: .module)
-        case .sshKey: return Text("New SSH Key", bundle: .module)
+        return Text("New Item", bundle: .module)
+    }
+
+    private func strengthLabel(for level: PasswordStrengthLevel) -> String {
+        let key: String = switch level {
+        case .veryWeak, .weak: "Weak"
+        case .fair: "Fair"
+        case .strong: "Good"
+        case .veryStrong: "Strong"
         }
-    }
-
-    // MARK: - Type Sections
-
-    private func loginSection(viewModel: ItemEditViewModel) -> some View {
-        let username = viewModel.textBinding(\.login, default: PlaintextLogin(), \.username)
-        let password = viewModel.textBinding(\.login, default: PlaintextLogin(), \.password)
-        let totp = viewModel.textBinding(\.login, default: PlaintextLogin(), \.totp)
-
-        return Section {
-            TextField(text: username, prompt: Text("Username or email", bundle: .module)) {
-                Text("Username", bundle: .module)
-            }
-            .autocorrectionDisabled()
-            #if os(iOS)
-            .textInputAutocapitalization(.never)
-            #endif
-
-            HStack {
-                Group {
-                    if showLoginPassword {
-                        TextField(text: password, prompt: Text("Password", bundle: .module)) { Text("Password", bundle: .module) }
-                            .font(VaultTokens.Typography.monospacedSecret)
-                    } else {
-                        SecureField(text: password, prompt: Text("Password", bundle: .module)) { Text("Password", bundle: .module) }
-                    }
-                }
-                .privacySensitive()
-                .autocorrectionDisabled()
-                #if os(iOS)
-                .textInputAutocapitalization(.never)
-                #endif
-
-                editorIconButton(
-                    Text(showLoginPassword ? "Hide password" : "Show password", bundle: .module),
-                    systemImage: showLoginPassword ? "eye.slash" : "eye"
-                ) { showLoginPassword.toggle() }
-                editorIconButton(Text("Generate Password", bundle: .module), systemImage: "wand.and.stars") {
-                    _ = viewModel.generateLoginPassword()
-                }
-            }
-
-            HStack {
-                TextField(text: totp, prompt: Text("otpauth:// or Base32 secret", bundle: .module)) {
-                    Text("Authenticator Key", bundle: .module)
-                }
-                .font(VaultTokens.Typography.monospacedSecret)
-                .privacySensitive()
-                .autocorrectionDisabled()
-                #if os(iOS)
-                .textInputAutocapitalization(.never)
-                #endif
-
-                Menu {
-                    if TOTPQRCodeDecoder.isCameraQRScanningSupported {
-                        Button { isScanningQRCamera = true } label: {
-                            Label { Text("Scan QR Code", bundle: .module) } icon: { Image(systemName: "qrcode.viewfinder") }
-                        }
-                    }
-                    Button { isImportingQRImage = true } label: {
-                        Label { Text("Choose QR Image…", bundle: .module) } icon: { Image(systemName: "photo") }
-                    }
-                    Button { pasteQRFromClipboard() } label: {
-                        Label { Text("Paste QR from Clipboard", bundle: .module) } icon: { Image(systemName: "doc.on.clipboard") }
-                    }
-                } label: {
-                    Label { Text("Import QR Code", bundle: .module) } icon: { Image(systemName: "qrcode") }
-                        .labelStyle(.iconOnly)
-                        #if os(iOS)
-                        .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
-                        .contentShape(Rectangle())
-                        #endif
-                }
-            }
-
-            if let qrErr = qrScanErrorMessage {
-                ErrorBannerView(message: qrErr, isInline: true)
-            }
-        } header: { Text("Login", bundle: .module) }
-    }
-
-    private func loginURIsSection(viewModel: ItemEditViewModel) -> some View {
-        @Bindable var viewModel = viewModel
-        return Section {
-            ForEach($viewModel.loginURIs) { $uri in
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        TextField(text: $uri.uri, prompt: Text("https://example.com", bundle: .module)) {
-                            Text("URI", bundle: .module)
-                        }
-                        .autocorrectionDisabled()
-                        #if os(iOS)
-                        .textInputAutocapitalization(.never)
-                        .keyboardType(.URL)
-                        #endif
-                        editorIconButton(Text("Remove Website", bundle: .module), systemImage: "minus.circle", role: .destructive) {
-                            viewModel.removeURI(id: uri.id)
-                        }
-                    }
-                    Picker(selection: $uri.match) {
-                        Text("Default", bundle: .module).tag(UriMatchType?.none)
-                        ForEach(UriMatchType.allCases, id: \.self) { m in m.labelText.tag(Optional(m)) }
-                    } label: { Text("Match", bundle: .module) }
-                }
-            }
-            Button { viewModel.addURI() } label: {
-                Label { Text("Add Website", bundle: .module) } icon: { Image(systemName: "plus.circle") }
-            }
-        } header: { Text("Websites", bundle: .module) }
-    }
-
-    private func cardSection(viewModel: ItemEditViewModel) -> some View {
-        let b = { (kp: WritableKeyPath<PlaintextCard, String?>) in viewModel.textBinding(\.card, default: PlaintextCard(), kp) }
-        return Section {
-            TextField(text: b(\.cardholderName)) { Text("Cardholder Name", bundle: .module) }
-            TextField(text: b(\.brand)) { Text("Brand", bundle: .module) }
-            Group {
-                TextField(text: b(\.number)) { Text("Number", bundle: .module) }
-                    .font(VaultTokens.Typography.monospacedSecret)
-                    .privacySensitive()
-                TextField(text: b(\.expMonth), prompt: Text("MM", bundle: .module)) { Text("Expiration Month", bundle: .module) }
-                TextField(text: b(\.expYear), prompt: Text("YYYY", bundle: .module)) { Text("Expiration Year", bundle: .module) }
-            }
-            #if os(iOS)
-            .keyboardType(.numberPad)
-            #endif
-            HStack {
-                Group {
-                    if showCardCode {
-                        TextField(text: b(\.code)) { Text("Security Code", bundle: .module) }
-                    } else {
-                        SecureField(text: b(\.code)) { Text("Security Code", bundle: .module) }
-                    }
-                }
-                .privacySensitive()
-                #if os(iOS)
-                .keyboardType(.numberPad)
-                #endif
-                editorIconButton(
-                    Text(showCardCode ? "Hide security code" : "Show security code", bundle: .module),
-                    systemImage: showCardCode ? "eye.slash" : "eye"
-                ) { showCardCode.toggle() }
-            }
-        } header: { Text("Card", bundle: .module) }
-    }
-
-    private func identitySection(viewModel: ItemEditViewModel) -> some View {
-        let b = { (kp: WritableKeyPath<PlaintextIdentity, String?>) in viewModel.textBinding(\.identity, default: PlaintextIdentity(), kp) }
-        return Group {
-            Section {
-                TextField(text: b(\.title)) { Text("Title", bundle: .module) }
-                TextField(text: b(\.firstName)) { Text("First Name", bundle: .module) }
-                TextField(text: b(\.middleName)) { Text("Middle Name", bundle: .module) }
-                TextField(text: b(\.lastName)) { Text("Last Name", bundle: .module) }
-                TextField(text: b(\.username)) { Text("Username", bundle: .module) }
-                TextField(text: b(\.company)) { Text("Company", bundle: .module) }
-                TextField(text: b(\.email)) { Text("Email", bundle: .module) }
-                    .autocorrectionDisabled()
-                    #if os(iOS)
-                    .textInputAutocapitalization(.never)
-                    .keyboardType(.emailAddress)
-                    #endif
-                TextField(text: b(\.phone)) { Text("Phone", bundle: .module) }
-                    #if os(iOS)
-                    .keyboardType(.phonePad)
-                    #endif
-            } header: { Text("Identity", bundle: .module) }
-
-            Section {
-                TextField(text: b(\.ssn)) { Text("SSN", bundle: .module) }
-                TextField(text: b(\.passportNumber)) { Text("Passport Number", bundle: .module) }
-                TextField(text: b(\.licenseNumber)) { Text("License Number", bundle: .module) }
-                TextField(text: b(\.address1)) { Text("Address 1", bundle: .module) }
-                TextField(text: b(\.address2)) { Text("Address 2", bundle: .module) }
-                TextField(text: b(\.address3)) { Text("Address 3", bundle: .module) }
-                TextField(text: b(\.city)) { Text("City", bundle: .module) }
-                TextField(text: b(\.state)) { Text("State / Province", bundle: .module) }
-                TextField(text: b(\.postalCode)) { Text("Postal Code", bundle: .module) }
-                TextField(text: b(\.country)) { Text("Country", bundle: .module) }
-            } header: { Text("Identification & Address", bundle: .module) }
-        }
-    }
-
-    private func sshKeySection(viewModel: ItemEditViewModel) -> some View {
-        let b = { (kp: WritableKeyPath<PlaintextSshKey, String?>) in viewModel.textBinding(\.sshKey, default: PlaintextSshKey(), kp) }
-        return Section {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Private Key", bundle: .module).font(VaultTokens.Typography.caption).foregroundStyle(.secondary)
-                TextEditor(text: b(\.privateKey))
-                    .font(VaultTokens.Typography.monospacedSecret)
-                    .frame(minHeight: 96)
-                    .privacySensitive()
-                    .autocorrectionDisabled()
-                    #if os(iOS)
-                    .textInputAutocapitalization(.never)
-                    #endif
-            }
-            TextField(text: b(\.publicKey), prompt: Text("ssh-ed25519 AAAA...", bundle: .module)) {
-                Text("Public Key", bundle: .module)
-            }
-            .font(VaultTokens.Typography.monospacedSecret)
-            TextField(text: b(\.keyFingerprint), prompt: Text("SHA256:...", bundle: .module)) {
-                Text("Fingerprint", bundle: .module)
-            }
-            .font(VaultTokens.Typography.monospacedSecret)
-        } header: { Text("SSH Key", bundle: .module) } footer: {
-            if viewModel.validationError == .incompleteSSHKey {
-                Text("SSH keys require a private key and public key.", bundle: .module).foregroundStyle(.red)
-            }
-        }
-    }
-
-    private func customFieldsSection(viewModel: ItemEditViewModel) -> some View {
-        @Bindable var viewModel = viewModel
-        return Section {
-            ForEach($viewModel.fields) { $field in
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        TextField(text: $field.name, prompt: Text("Field name", bundle: .module)) { Text("Name", bundle: .module) }
-                        Picker(selection: $field.type) {
-                            Text("Text", bundle: .module).tag(FieldType.text)
-                            Text("Hidden", bundle: .module).tag(FieldType.hidden)
-                            Text("Boolean", bundle: .module).tag(FieldType.boolean)
-                        } label: { Text("Field Type", bundle: .module) }
-                        .labelsHidden()
-                        editorIconButton(Text("Remove Custom Field", bundle: .module), systemImage: "minus.circle", role: .destructive) {
-                            viewModel.removeCustomField(id: field.id)
-                        }
-                    }
-                    if field.type == .hidden {
-                        SecureField(text: $field.value, prompt: Text("Value", bundle: .module)) { Text("Value", bundle: .module) }
-                    } else if field.type == .boolean {
-                        Toggle(isOn: Binding(
-                            get: { field.value.lowercased() == "true" },
-                            set: { field.value = $0 ? "true" : "false" }
-                        )) {
-                            Text("Value", bundle: .module)
-                        }
-                    } else {
-                        TextField(text: $field.value, prompt: Text("Value", bundle: .module)) { Text("Value", bundle: .module) }
-                    }
-                }
-            }
-            Button { viewModel.addCustomField() } label: {
-                Label { Text("Add Custom Field", bundle: .module) } icon: { Image(systemName: "plus.circle") }
-            }
-        } header: { Text("Custom Fields", bundle: .module) }
-    }
-
-    private func editorIconButton(_ title: Text, systemImage: String, role: ButtonRole? = nil, action: @escaping () -> Void) -> some View {
-        Button(role: role, action: action) {
-            Label { title } icon: { Image(systemName: systemImage) }
-                .labelStyle(.iconOnly)
-                #if os(iOS)
-                .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
-                .contentShape(Rectangle())
-                #endif
-        }
-        .buttonStyle(.borderless)
-        .help(title)
-    }
-
-    private func pasteQRFromClipboard() {
-        qrScanErrorMessage = nil
-        do {
-            guard let data = TOTPQRCodeDecoder.readClipboardImageData() else { throw TOTPQRCodeError.noQRCodeFound }
-            let uri = try TOTPQRCodeDecoder.decodeOTPURI(from: data)
-            try viewModel.applyScannedTOTP(uri)
-        } catch {
-            qrScanErrorMessage = error.localizedDescription
-        }
+        return Bundle.module.localizedString(forKey: key, value: key, table: nil)
     }
 
     private func performSave() async {

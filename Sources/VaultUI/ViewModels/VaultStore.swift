@@ -6,18 +6,24 @@ import VaultCore
 
 public enum VaultSortOrder: String, Sendable, Equatable, Hashable, CaseIterable, Identifiable {
     case nameAscending
-    case nameDescending
     case modifiedDescending
-    case createdDescending
+    case type
 
     public var id: String { rawValue }
 
     public var titleKey: LocalizedStringKey {
         switch self {
-        case .nameAscending: return "Name (A–Z)"
-        case .nameDescending: return "Name (Z–A)"
-        case .modifiedDescending: return "Recently Modified"
-        case .createdDescending: return "Recently Created"
+        case .nameAscending: return "Name"
+        case .modifiedDescending: return "Modified Date"
+        case .type: return "Type"
+        }
+    }
+
+    public var headerLabelKey: LocalizedStringKey {
+        switch self {
+        case .nameAscending: return "By Name"
+        case .modifiedDescending: return "By Modified Date"
+        case .type: return "By Type"
         }
     }
 }
@@ -35,6 +41,8 @@ public struct VaultQuery: Sendable, Equatable, Hashable {
     public var type: CipherType?
     public var folder: VaultFolderFilter
     public var favoritesOnly: Bool
+    public var totpOnly: Bool
+    public var pinnedFirst: Bool
     public var searchQuery: String
     public var sortOrder: VaultSortOrder
 
@@ -43,6 +51,8 @@ public struct VaultQuery: Sendable, Equatable, Hashable {
         type: CipherType? = nil,
         folder: VaultFolderFilter = .all,
         favoritesOnly: Bool = false,
+        totpOnly: Bool = false,
+        pinnedFirst: Bool = false,
         searchQuery: String = "",
         sortOrder: VaultSortOrder = .nameAscending
     ) {
@@ -50,6 +60,8 @@ public struct VaultQuery: Sendable, Equatable, Hashable {
         self.type = type
         self.folder = folder
         self.favoritesOnly = favoritesOnly
+        self.totpOnly = totpOnly
+        self.pinnedFirst = pinnedFirst
         self.searchQuery = searchQuery
         self.sortOrder = sortOrder
     }
@@ -112,6 +124,8 @@ public final class VaultStore {
     public private(set) var itemsByID: [String: VaultItemIndex] = [:]
     public private(set) var folders: [FolderSummary] = []
     public private(set) var folderNamesByID: [String: String] = [:]
+    public private(set) var sends: [SendSummary] = []
+    public private(set) var recentServers: [RecentServerRecord] = []
     public private(set) var vaultRevision: UInt64 = 0
 
     /// Shared user-preferred list sort order across vault lists.
@@ -157,13 +171,7 @@ public final class VaultStore {
         policy.clipboardClearSeconds > 0 ? TimeInterval(policy.clipboardClearSeconds) : nil
     }
 
-    public var colorSchemeOverride: ColorScheme? {
-        switch policy.appearanceMode {
-        case .system: return nil
-        case .light: return .light
-        case .dark: return .dark
-        }
-    }
+    public var colorSchemeOverride: ColorScheme? { nil }
 
     public func clearSelection() { selectedCipherIDs.removeAll() }
 
@@ -201,6 +209,7 @@ public final class VaultStore {
             }
             if let type = query.type, item.type != type { return false }
             if query.favoritesOnly && !item.favorite { return false }
+            if query.totpOnly && !(item.type == .login && item.hasValidTOTP) { return false }
             switch query.folder {
             case .all: break
             case .unfiled: guard item.folderID == nil else { return false }
@@ -210,11 +219,18 @@ public final class VaultStore {
         }
 
         return matched.sorted { a, b in
+            if query.pinnedFirst && a.favorite != b.favorite {
+                return a.favorite
+            }
             switch query.sortOrder {
-            case .nameAscending: return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
-            case .nameDescending: return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedDescending
-            case .modifiedDescending: return a.revisionDate > b.revisionDate
-            case .createdDescending: return (a.creationDate ?? a.revisionDate) > (b.creationDate ?? b.revisionDate)
+            case .nameAscending:
+                return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+            case .modifiedDescending:
+                if a.revisionDate != b.revisionDate { return a.revisionDate > b.revisionDate }
+                return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+            case .type:
+                if a.type.rawValue != b.type.rawValue { return a.type.rawValue < b.type.rawValue }
+                return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
             }
         }
     }
@@ -285,6 +301,7 @@ public final class VaultStore {
         let acct = await engine.accountInfo()
         let unlocked = await engine.isUnlocked
         biometricAvailable = await engine.isBiometricUnlockAvailable()
+        recentServers = await engine.recentServers()
         syncStatus = await engine.syncStatus()
         isSyncing = syncStatus.isSyncing
         sshAgentStatus = await engine.sshAgentStatus()
@@ -298,6 +315,7 @@ public final class VaultStore {
             itemsByID = [:]
             folders = []
             folderNamesByID = [:]
+            sends = []
             selectedCipherIDs.removeAll()
             pendingReprompt = nil
             activeDialog = nil
@@ -310,12 +328,13 @@ public final class VaultStore {
 
     public func refreshProjections() async {
         let snap = await engine.snapshot()
-        guard snap.revision != vaultRevision || allItems.count != snap.items.count else { return }
+        guard snap.revision != vaultRevision || allItems.count != snap.items.count || sends.count != snap.sends.count else { return }
         vaultRevision = snap.revision
         allItems = snap.items
         itemsByID = Dictionary(uniqueKeysWithValues: snap.items.map { ($0.id, $0) })
         folders = snap.folders
         folderNamesByID = Dictionary(uniqueKeysWithValues: snap.folders.map { ($0.id, $0.name) })
+        sends = snap.sends
         selectedCipherIDs = selectedCipherIDs.intersection(Set(itemsByID.keys))
     }
 
@@ -331,12 +350,21 @@ public final class VaultStore {
         await refreshAll()
     }
 
-    public func unlockWithBiometrics(reason: String? = nil) async throws {
+    public func unlockWithBiometrics(reason: String? = nil, context: BiometricContextBox? = nil) async throws {
         _ = try await engine.unlockWithBiometrics(
             reason: reason ?? String(localized: "Unlock OpenVault", bundle: .module),
-            fallbackTitle: String(localized: "Use Master Password", bundle: .module)
+            fallbackTitle: String(localized: "Use Master Password", bundle: .module),
+            context: context
         )
         await refreshAll()
+    }
+
+    public func loadRecentServers() async {
+        recentServers = await engine.recentServers()
+    }
+
+    public func recordRecentServer(url: String) async {
+        recentServers = await engine.recordRecentServer(url: url)
     }
 
     public func lock() async {
@@ -637,6 +665,101 @@ public final class VaultStore {
             try await self.engine.deleteFolder(id: folder.id)
             onDeleted?()
         }
+    }
+
+    // MARK: - Send CRUD
+
+    @discardableResult
+    public func createTextSend(_ draft: SendDraft) async throws -> SendSummary {
+        isMutating = true
+        defer { isMutating = false }
+        let created = try await engine.createTextSend(draft)
+        await ensureSyncedIfNotStreaming()
+        VaultClipboard.shared.copyPlaintext(created.shareURL)
+        toastCoordinator.show(message: String(localized: "Created and link copied", bundle: .module))
+        return created
+    }
+
+    @discardableResult
+    public func createFileSend(_ draft: SendDraft, fileURL: URL) async throws -> SendSummary {
+        isMutating = true
+        defer { isMutating = false }
+        let created = try await engine.createFileSend(draft, fileURL: fileURL)
+        await ensureSyncedIfNotStreaming()
+        VaultClipboard.shared.copyPlaintext(created.shareURL)
+        toastCoordinator.show(message: String(localized: "Created and link copied", bundle: .module))
+        return created
+    }
+
+    @discardableResult
+    public func updateSend(id: String, draft: SendDraft) async throws -> SendSummary {
+        isMutating = true
+        defer { isMutating = false }
+        let updated = try await engine.updateSend(id: id, draft: draft)
+        await ensureSyncedIfNotStreaming()
+        toastCoordinator.show(message: String(localized: "Saved", bundle: .module))
+        return updated
+    }
+
+    public func toggleSendDisabled(_ send: SendSummary) async {
+        let draft = SendDraft(
+            id: send.id,
+            type: send.type,
+            name: send.name,
+            text: send.text ?? "",
+            textHidden: send.textHidden,
+            fileName: send.fileName,
+            notes: send.notes ?? "",
+            deletionDate: send.deletionDate,
+            expirationDate: send.expirationDate,
+            maxAccessCount: send.maxAccessCount,
+            password: nil,
+            disabled: !send.disabled,
+            hideEmail: send.hideEmail
+        )
+        let msg = send.disabled
+            ? String(localized: "Re-enabled", bundle: .module)
+            : String(localized: "Disabled; link temporarily unavailable", bundle: .module)
+        await performMutation(toast: msg) {
+            _ = try await self.engine.updateSend(id: send.id, draft: draft)
+        }
+    }
+
+    public func removeSendPassword(_ send: SendSummary) async {
+        await performMutation(toast: String(localized: "Access password removed", bundle: .module)) {
+            _ = try await self.engine.removeSendPassword(id: send.id)
+        }
+    }
+
+    public func deleteSend(_ send: SendSummary) async {
+        await performMutation(toast: String(localized: "Deleted \"\(send.name)\"", bundle: .module)) {
+            try await self.engine.deleteSend(id: send.id)
+        }
+    }
+
+    // MARK: - Import & Export
+
+    public func importVault(
+        from data: Data,
+        source: VaultImportSource,
+        targetFolder: ImportTargetFolder
+    ) async throws -> ImportOutcome {
+        isMutating = true
+        defer { isMutating = false }
+        let outcome = try await engine.importVault(from: data, source: source, targetFolder: targetFolder)
+        await ensureSyncedIfNotStreaming(full: true)
+        toastCoordinator.show(message: String(localized: "Imported \(outcome.importedCount) items", bundle: .module))
+        return outcome
+    }
+
+    public func exportVault(
+        format: VaultExportFormat,
+        masterPassword: String,
+        filePassword: String?
+    ) async throws -> ExportArtifact {
+        isMutating = true
+        defer { isMutating = false }
+        return try await engine.exportVault(format: format, masterPassword: masterPassword, filePassword: filePassword)
     }
 
     // MARK: - Settings & Policy Updates

@@ -435,7 +435,8 @@ extension VaultEngine {
         CredentialCandidate(
             cipherID: item.id, title: item.name, subtitle: item.subtitle, username: item.username,
             matchedHost: matchedHost, kind: kind, hasPassword: item.hasPassword, hasTOTP: item.hasValidTOTP,
-            reprompt: item.reprompt, isExactMatch: isExact, favorite: item.favorite
+            reprompt: item.reprompt, isExactMatch: isExact, favorite: item.favorite,
+            lastUsedDate: recentUseCache[item.id]
         )
     }
 
@@ -449,7 +450,8 @@ extension VaultEngine {
             username: pk.userName ?? item.username, matchedHost: pk.rpID, kind: .passkey,
             hasPassword: item.hasPassword, hasTOTP: item.hasValidTOTP,
             passkeyCredentialID: pk.credentialID, passkeyRPID: pk.rpID,
-            reprompt: item.reprompt, isExactMatch: isExact, favorite: item.favorite
+            reprompt: item.reprompt, isExactMatch: isExact, favorite: item.favorite,
+            lastUsedDate: recentUseCache[item.id]
         )
     }
 

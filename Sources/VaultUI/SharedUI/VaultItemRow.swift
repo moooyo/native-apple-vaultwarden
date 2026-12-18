@@ -2,191 +2,127 @@ import SwiftUI
 import VaultBase
 
 /// Summary-first vault list row consuming ONLY zero-secret `VaultItemIndex`.
+/// Aligned with `Main.dc.html` (36pt tile, no star/indicators), `iPad-Vault.dc.html` (38pt tile + trailing pin star),
+/// and `Mac-Vault.dc.html` (30pt tile, 13pt name / 12pt subtitle, 50pt row).
 public struct VaultItemRow: View, Equatable {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     private let summary: VaultItemIndex
     private let showUsername: Bool
+    private let showWebsiteIcons: Bool
+    private let showTrailingPinStar: Bool
     private let subtitleOverride: String?
 
     public nonisolated static func == (lhs: VaultItemRow, rhs: VaultItemRow) -> Bool {
         lhs.summary == rhs.summary
             && lhs.showUsername == rhs.showUsername
+            && lhs.showWebsiteIcons == rhs.showWebsiteIcons
+            && lhs.showTrailingPinStar == rhs.showTrailingPinStar
             && lhs.subtitleOverride == rhs.subtitleOverride
     }
 
     public init(
         summary: VaultItemIndex,
         showUsername: Bool = true,
+        showWebsiteIcons: Bool = true,
+        showTrailingPinStar: Bool = false,
         subtitleOverride: String? = nil
     ) {
         self.summary = summary
         self.showUsername = showUsername
+        self.showWebsiteIcons = showWebsiteIcons
+        self.showTrailingPinStar = showTrailingPinStar
         self.subtitleOverride = subtitleOverride
+    }
+
+    private var tileSize: CGFloat {
+        #if os(macOS)
+        30
+        #else
+        showTrailingPinStar ? 38 : 36
+        #endif
     }
 
     public var body: some View {
         let isAccessibility = dynamicTypeSize.isAccessibilitySize
         let lineLimit = isAccessibility ? 3 : 1
-        let hasIndicators = summary.hasTOTP || summary.hasPasskey || summary.hasAttachments
 
-        Group {
-            if isAccessibility {
-                VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
-                    HStack(alignment: .center, spacing: VaultTokens.Spacing.sm) {
-                        ItemTileBadge(
-                            symbolName: summary.type.symbolName,
-                            monogram: summary.name,
-                            accentColor: summary.type.accentColor,
-                            size: 36
-                        )
-                        Text(summary.name)
-                            .font(VaultTokens.Typography.headline)
-                            .foregroundStyle(.primary)
-                            .lineLimit(lineLimit)
-                            .fixedSize(horizontal: false, vertical: true)
+        HStack(alignment: .center, spacing: VaultTokens.Spacing.md) {
+            summary.tileBadge(size: tileSize, showWebsiteIcons: showWebsiteIcons)
 
-                        if summary.favorite {
-                            Image(systemName: "star.fill")
-                                .font(.caption)
-                                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-                                .foregroundStyle(VaultTokens.Colors.pinned)
-                                .accessibilityLabel(Text("Pinned", bundle: .module))
-                        }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(summary.name)
+                    #if os(macOS)
+                    .font(VaultTokens.Typography.macBodySemibold)
+                    #else
+                    .font(VaultTokens.Typography.body)
+                    #endif
+                    .foregroundStyle(.primary)
+                    .lineLimit(lineLimit)
 
-                        Spacer(minLength: 0)
-                    }
-
-                    if let subtitle = resolvedSubtitle {
-                        subtitle
-                            .font(VaultTokens.Typography.subheadline)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(lineLimit)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-
-                    if hasIndicators {
-                        indicatorBadges
-                            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-                            .padding(.top, 2)
-                    }
+                if let subtitle = resolvedSubtitle {
+                    Text(subtitle)
+                        #if os(macOS)
+                        .font(VaultTokens.Typography.macSubheadline)
+                        #else
+                        .font(VaultTokens.Typography.subheadline)
+                        #endif
+                        .foregroundStyle(.secondary)
+                        .lineLimit(lineLimit)
+                        .truncationMode(.tail)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            } else {
-                HStack(alignment: .center, spacing: VaultTokens.Spacing.md) {
-                    ItemTileBadge(
-                        symbolName: summary.type.symbolName,
-                        monogram: summary.name,
-                        accentColor: summary.type.accentColor,
-                        size: 36
-                    )
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
 
-                    VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
-                        HStack(spacing: VaultTokens.Spacing.xs) {
-                            Text(summary.name)
-                                .font(VaultTokens.Typography.headline)
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-
-                            if summary.favorite {
-                                Image(systemName: "star.fill")
-                                    .font(.caption)
-                                    .foregroundStyle(VaultTokens.Colors.pinned)
-                                    .accessibilityLabel(Text("Pinned", bundle: .module))
-                            }
-                        }
-
-                        if let subtitle = resolvedSubtitle {
-                            subtitle
-                                .font(VaultTokens.Typography.subheadline)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                    }
-                    .alignmentGuide(.listRowSeparatorLeading) { dimensions in
-                        dimensions[.leading]
-                    }
-
-                    Spacer(minLength: VaultTokens.Spacing.sm)
-
-                    indicatorBadges
-                }
+            if showTrailingPinStar && summary.favorite {
+                Image(systemName: "star.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(VaultTokens.Colors.pinned)
+                    .accessibilityLabel(Text("Pinned", bundle: .module))
             }
         }
         #if os(macOS)
-        .padding(.vertical, VaultTokens.Spacing.xxs)
-        .frame(minHeight: 40)
+        .frame(minHeight: 46)
+        .padding(.vertical, 2)
         #else
-        .padding(.vertical, VaultTokens.Spacing.xs)
         .frame(minHeight: 52)
+        .padding(.vertical, 2)
         #endif
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("vault-item-\(summary.id)")
     }
 
-    private var resolvedSubtitle: Text? {
+    private var resolvedSubtitle: String? {
         if let subtitleOverride, !subtitleOverride.isEmpty {
-            return Text(subtitleOverride)
+            return subtitleOverride
         }
         switch summary.type {
-        case .secureNote:
-            return Text("Secure Note", bundle: .module)
-        case .login:
-            guard showUsername, let sub = summary.subtitle, !sub.isEmpty else {
-                return nil
-            }
-            return Text(sub)
-        case .card:
-            if let sub = summary.subtitle, !sub.isEmpty {
-                return Text(sub)
-            }
-            return summary.type.labelText
         case .identity:
-            let identityLabel = String(localized: "Identity", bundle: .module)
-            if let sub = summary.subtitle, !sub.isEmpty {
-                return Text(sub.hasPrefix(identityLabel) ? sub : "\(identityLabel) · \(sub)")
+            if showUsername, let sub = summary.subtitle, !sub.isEmpty {
+                return "\(fallbackTypeSubtitle) · \(sub)"
             }
-            return Text("\(identityLabel) · \(summary.name)")
+            return fallbackTypeSubtitle
         case .sshKey:
-            let sshLabel = String(localized: "SSH Key", bundle: .module)
-            if let algo = inferredSSHAlgorithm {
-                return Text("\(sshLabel) · \(algo)")
+            if let sub = summary.subtitle, !sub.isEmpty, !sub.hasPrefix("SHA256:") {
+                return "\(fallbackTypeSubtitle) · \(sub)"
             }
-            return Text(sshLabel)
+            return fallbackTypeSubtitle
+        default:
+            if showUsername, let sub = summary.subtitle, !sub.isEmpty {
+                return sub
+            }
+            return summary.type == .login ? nil : fallbackTypeSubtitle
         }
     }
 
-    private var inferredSSHAlgorithm: String? {
-        let combined = "\(summary.name) \(summary.subtitle ?? "")".lowercased()
-        if combined.contains("ed25519") { return "ed25519" }
-        if combined.contains("ecdsa") { return "ecdsa" }
-        if combined.contains("rsa") { return "rsa" }
-        return nil
-    }
-
-    @ViewBuilder
-    private var indicatorBadges: some View {
-        HStack(spacing: VaultTokens.Spacing.xs) {
-            if summary.hasTOTP {
-                Image(systemName: "timer")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Color.secondary)
-                    .accessibilityLabel(Text("Verification code configured", bundle: .module))
-            }
-
-            if summary.hasPasskey {
-                Image(systemName: "person.badge.key.fill")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Color.accentColor)
-                    .accessibilityLabel(Text("Passkey", bundle: .module))
-            }
-
-            if summary.hasAttachments {
-                Image(systemName: "paperclip")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Color.secondary)
-                    .accessibilityLabel(Text("Has attachments", bundle: .module))
-            }
+    private var fallbackTypeSubtitle: String {
+        switch summary.type {
+        case .login: String(localized: "Login", bundle: .module)
+        case .secureNote: String(localized: "Secure Note", bundle: .module)
+        case .card: String(localized: "Card", bundle: .module)
+        case .identity: String(localized: "Identity", bundle: .module)
+        case .sshKey: String(localized: "SSH Key", bundle: .module)
         }
     }
 }

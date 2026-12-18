@@ -26,7 +26,7 @@ public final class GeneratorViewModel {
     public var mode: GeneratorMode = .password {
         didSet { if !suppressAutoRegenerate, mode != oldValue { _ = generate() } }
     }
-    public var passwordOptions: PasswordOptions = PasswordOptions() {
+    public var passwordOptions: PasswordOptions = PasswordOptions(length: 20) {
         didSet {
             var clamped = passwordOptions
             let length = max(0, clamped.length)
@@ -48,8 +48,21 @@ public final class GeneratorViewModel {
         didSet { if !suppressAutoRegenerate, passphraseOptions != oldValue, mode == .passphrase { _ = generate() } }
     }
 
-    public var usernameStrategy: UsernameStrategy = .randomWord {
+    public var usernameStrategy: UsernameStrategy = .plusAddressedEmail {
         didSet { if !suppressAutoRegenerate, usernameStrategy != oldValue, mode == .username { _ = generate() } }
+    }
+    public var aliasBaseName: String = "" {
+        didSet { if !suppressAutoRegenerate, aliasBaseName != oldValue, mode == .username { refreshAliasPreservingSuffix() } }
+    }
+    public var aliasDomain: String = "" {
+        didSet { if !suppressAutoRegenerate, aliasDomain != oldValue, mode == .username { refreshAliasPreservingSuffix() } }
+    }
+    public var aliasSuffixLength: Int = 4 {
+        didSet {
+            let clamped = min(max(aliasSuffixLength, 2), 12)
+            if clamped != aliasSuffixLength { aliasSuffixLength = clamped; return }
+            if !suppressAutoRegenerate, aliasSuffixLength != oldValue, mode == .username { _ = generate() }
+        }
     }
     public var usernameBaseEmail: String = "" {
         didSet { if !suppressAutoRegenerate, usernameBaseEmail != oldValue, mode == .username { refreshUsernamePreservingRandomPart() } }
@@ -78,12 +91,62 @@ public final class GeneratorViewModel {
     public var errorMessage: String?
 
     @ObservationIgnored private let engine: VaultEngine?
+    @ObservationIgnored private var lastAliasSuffix: String?
     @ObservationIgnored private var lastPlusTag: String?
     @ObservationIgnored private var lastCatchAllLocalPart: String?
     @ObservationIgnored private var suppressAutoRegenerate = false
 
-    public init(engine: VaultEngine? = nil) {
+    public init(engine: VaultEngine? = nil, defaultEmail: String? = nil) {
         self.engine = engine
+        if let defaultEmail, let at = defaultEmail.firstIndex(of: "@") {
+            let local = String(defaultEmail[..<at]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let domain = String(defaultEmail[defaultEmail.index(after: at)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !local.isEmpty { self.aliasBaseName = local }
+            if !domain.isEmpty { self.aliasDomain = domain }
+        }
+    }
+
+    public func configureDefaultAlias(fromEmail email: String?) {
+        guard aliasBaseName.isEmpty, aliasDomain.isEmpty, let email, let at = email.firstIndex(of: "@") else { return }
+        suppressAutoRegenerate = true
+        aliasBaseName = String(email[..<at]).trimmingCharacters(in: .whitespacesAndNewlines)
+        aliasDomain = String(email[email.index(after: at)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        suppressAutoRegenerate = false
+        if mode == .username { refreshAliasPreservingSuffix() }
+    }
+
+    public func refreshAliasPreservingSuffix() {
+        guard mode == .username else { return }
+        errorMessage = nil
+        let previousValue = generatedValue
+        let suffix = lastAliasSuffix ?? randomAliasSuffix(length: aliasSuffixLength)
+        lastAliasSuffix = suffix
+        generatedValue = formatAlias(suffix: suffix)
+        if !generatedValue.isEmpty, !previousValue.isEmpty, generatedValue != previousValue,
+           let first = history.first, first.value == previousValue {
+            history[0] = GeneratorHistoryItem(id: first.id, value: generatedValue, createdAt: first.createdAt, mode: first.mode)
+        }
+    }
+
+    private func formatAlias(suffix: String) -> String {
+        let base = aliasBaseName
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .filter { !$0.isWhitespace }
+            .lowercased()
+        let domain = aliasDomain
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "@"))
+            .lowercased()
+        let effectiveBase = base.isEmpty ? "user" : base
+        let effectiveDomain = domain.isEmpty ? "example.com" : domain
+        return "\(effectiveBase).\(suffix)@\(effectiveDomain)"
+    }
+
+    private func randomAliasSuffix(length: Int) -> String {
+        let alphabet = Array("abcdefghjkmnpqrstuvwxyz23456789")
+        let count = max(2, min(12, length))
+        let bytes = (try? SecureRandom.bytes(count)) ?? Data((0..<count).map { _ in UInt8.random(in: 0...255) })
+        return String(bytes.map { alphabet[Int($0) % alphabet.count] })
     }
 
     public func refreshUsernamePreservingRandomPart() {
@@ -144,19 +207,12 @@ public final class GeneratorViewModel {
                 return value
 
             case .username:
-                if usernameStrategy == .plusAddressedEmail,
-                   usernameBaseEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    generatedValue = ""; entropyBits = 0; strengthLevel = .veryWeak; return ""
-                }
-                if usernameStrategy == .catchAllEmail,
-                   usernameCatchAllDomain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    generatedValue = ""; entropyBits = 0; strengthLevel = .veryWeak; return ""
-                }
-                let value = try UsernameGenerator.generate(buildUsernameMode())
+                let suffix = randomAliasSuffix(length: aliasSuffixLength)
+                lastAliasSuffix = suffix
+                let value = formatAlias(suffix: suffix)
                 generatedValue = value
                 entropyBits = 0
                 strengthLevel = .veryWeak
-                captureUsernameRandomPart(from: value)
                 return value
             }
         } catch {
@@ -195,10 +251,10 @@ public final class GeneratorViewModel {
         await recordSecret(generatedValue)
     }
 
-    public func recordSecret(_ value: String) async {
+    public func recordSecret(_ value: String, mode overrideMode: GeneratorMode? = nil) async {
         guard let engine, !value.isEmpty else { return }
         errorMessage = nil
-        do { history = try await engine.recordGeneratedPassword(value) }
+        do { history = try await engine.recordGeneratedPassword(value, mode: (overrideMode ?? mode).rawValue) }
         catch { errorMessage = error.localizedDescription }
     }
 
