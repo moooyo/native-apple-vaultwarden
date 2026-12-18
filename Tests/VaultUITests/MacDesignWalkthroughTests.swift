@@ -365,6 +365,26 @@ struct MacDesignWalkthroughTests {
         await emptyUnlockedStore.bootstrap()
         try await emptyUnlockedStore.unlockWithPassword(Self.masterPassword)
 
+        // Locked account store for Menu Bar Locked popover verification
+        let lockedDir = dir.appendingPathComponent("locked-menubar", isDirectory: true)
+        try FileManager.default.createDirectory(at: lockedDir, withIntermediateDirectories: true)
+        let lockedDB = VaultDatabase(directoryURL: lockedDir)
+        let lockedKeychain = KeychainStore(
+            configuration: .dataProtection(accessGroup: "walkthrough-locked", service: "walkthrough-locked"),
+            itemStore: WalkthroughKeychainStore()
+        )
+        try await lockedDB.saveAccount(StoredAccount(
+            id: "walkthrough-locked-account",
+            email: "alex@example.com",
+            name: "Alex Chen",
+            serverURL: "https://vault.example.com",
+            kdfConfig: emptyKdf,
+            protectedUserKey: emptyProtectedUK.stringValue,
+            lastSyncDate: Date()
+        ))
+        let lockedStore = VaultStore(engine: VaultEngine(database: lockedDB, keychain: lockedKeychain))
+        await lockedStore.bootstrap()
+
         for (themeName, appearanceName, scheme) in [
             ("light", NSAppearance.Name.aqua, ColorScheme.light),
             ("dark", NSAppearance.Name.darkAqua, ColorScheme.dark),
@@ -374,7 +394,7 @@ struct MacDesignWalkthroughTests {
             let appearance = NSAppearance(named: appearanceName)
             app.appearance = appearance
 
-            func snap<V: View>(_ name: String, size: CGSize, waitMs: Int = 250, @ViewBuilder content: () -> V) async throws {
+            func snap<V: View>(_ name: String, size: CGSize, waitMs: Int = 250, borderless: Bool = false, @ViewBuilder content: () -> V) async throws {
                 let rootView = content()
                     .environment(\.colorScheme, scheme)
                     .environment(\.locale, Locale(identifier: "zh-Hans"))
@@ -387,7 +407,7 @@ struct MacDesignWalkthroughTests {
 
                 let window = NSWindow(
                     contentRect: NSRect(origin: .zero, size: size),
-                    styleMask: [.titled, .fullSizeContentView],
+                    styleMask: borderless ? [.borderless] : [.titled, .fullSizeContentView],
                     backing: .buffered,
                     defer: false
                 )
@@ -501,6 +521,100 @@ struct MacDesignWalkthroughTests {
             }
             try await snap("Mac-E12-Export-EmptyVault", size: CGSize(width: 560, height: 336)) {
                 MacExportSheet(store: emptyUnlockedStore, onDismiss: {})
+            }
+
+            // Menu Bar Popover (all 4 states) & SSH Approval Panel (all 3 states)
+            try await snap("Mac-M01-MenuBar-Unlocked", size: CGSize(width: 380, height: 560), waitMs: 350, borderless: true) {
+                MacMenuBarPopoverContent(
+                    store: store,
+                    onNavigateToCipher: { _ in },
+                    onGenerateAndCopyPassword: { true },
+                    onOpenMainWindow: {}
+                )
+            }
+            try await snap("Mac-M02-MenuBar-Empty", size: CGSize(width: 380, height: 560), waitMs: 250, borderless: true) {
+                MacMenuBarPopoverContent(
+                    store: emptyUnlockedStore,
+                    onNavigateToCipher: { _ in },
+                    onGenerateAndCopyPassword: { true },
+                    onOpenMainWindow: {}
+                )
+            }
+            try await snap("Mac-M03-MenuBar-Locked", size: CGSize(width: 380, height: 170), borderless: true) {
+                MacMenuBarPopoverContent(
+                    store: lockedStore,
+                    onNavigateToCipher: { _ in },
+                    onGenerateAndCopyPassword: { true },
+                    onOpenMainWindow: {}
+                )
+            }
+            try await snap("Mac-M04-MenuBar-SignedOut", size: CGSize(width: 380, height: 160), borderless: true) {
+                MacMenuBarPopoverContent(
+                    store: emptyStore,
+                    onNavigateToCipher: { _ in },
+                    onGenerateAndCopyPassword: { true },
+                    onOpenMainWindow: {}
+                )
+            }
+
+            let sshUnlockedPrompt = MacSSHApprovalPrompt(
+                callingAppName: "Terminal",
+                callingAppBundlePath: "/System/Applications/Utilities/Terminal.app",
+                commandDescription: "git push origin main",
+                keyName: "GitHub",
+                keyAlgorithm: "ed25519",
+                fingerprint: "SHA256:q3XfVb7Lr2mK9pT0sWc4nYh1Jd6Ze8uQaG5xRtE8kPw",
+                isVaultLocked: false,
+                defaultPolicy: .askEveryTime
+            )
+            let sshLockedPrompt = MacSSHApprovalPrompt(
+                callingAppName: "Terminal",
+                callingAppBundlePath: "/System/Applications/Utilities/Terminal.app",
+                commandDescription: "git push origin main",
+                keyName: "GitHub",
+                keyAlgorithm: "ed25519",
+                fingerprint: "SHA256:q3XfVb7Lr2mK9pT0sWc4nYh1Jd6Ze8uQaG5xRtE8kPw",
+                isVaultLocked: true,
+                defaultPolicy: .askEveryTime
+            )
+
+            try await snap("Mac-S01-SSHApprove-Unlocked", size: CGSize(width: 400, height: 444), borderless: true) {
+                MacSSHApprovalPanelContent(
+                    prompt: sshUnlockedPrompt,
+                    canUseBiometrics: true,
+                    autoPromptBiometrics: false,
+                    forceActiveAppearance: true,
+                    onAuthenticateUnlocked: { _ in nil },
+                    onUnlockWithBiometrics: { _ in nil },
+                    onUnlockWithPassword: { _, _ in nil },
+                    onCancel: {}
+                )
+            }
+            try await snap("Mac-S02-SSHApprove-Locked-TouchID", size: CGSize(width: 400, height: 444), borderless: true) {
+                MacSSHApprovalPanelContent(
+                    prompt: sshLockedPrompt,
+                    canUseBiometrics: true,
+                    initialShowPasswordField: false,
+                    autoPromptBiometrics: false,
+                    forceActiveAppearance: true,
+                    onAuthenticateUnlocked: { _ in nil },
+                    onUnlockWithBiometrics: { _ in nil },
+                    onUnlockWithPassword: { _, _ in nil },
+                    onCancel: {}
+                )
+            }
+            try await snap("Mac-S03-SSHApprove-Locked-Password", size: CGSize(width: 400, height: 444), borderless: true) {
+                MacSSHApprovalPanelContent(
+                    prompt: sshLockedPrompt,
+                    canUseBiometrics: false,
+                    initialShowPasswordField: true,
+                    autoPromptBiometrics: false,
+                    forceActiveAppearance: true,
+                    onAuthenticateUnlocked: { _ in nil },
+                    onUnlockWithBiometrics: { _ in nil },
+                    onUnlockWithPassword: { _, _ in nil },
+                    onCancel: {}
+                )
             }
         }
     }

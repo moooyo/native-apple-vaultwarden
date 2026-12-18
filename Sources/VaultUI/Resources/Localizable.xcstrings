@@ -1009,7 +1009,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "允许时长"
+            "value": "批准有效期"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allow For"
           }
         }
       }
@@ -6474,7 +6480,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "无匹配项目"
+            "value": "没有匹配的条目"
           }
         }
       }
@@ -6490,7 +6496,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "无最近项目"
+            "value": "暂无最近条目"
           }
         }
       }
@@ -6640,7 +6646,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "仅本次"
+            "value": "仅这一次"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Once"
           }
         }
       }
@@ -8728,7 +8740,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "登录以从菜单栏访问您的保险库。"
+            "value": "登录后即可从菜单栏访问你的保险库。"
           }
         }
       }
@@ -10018,7 +10030,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "直至保险库锁定"
+            "value": "直到保险库锁定"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Until Vault Locks"
           }
         }
       }
